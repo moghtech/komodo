@@ -1,83 +1,45 @@
-use anyhow::{Context, anyhow};
-use database::mungos::mongodb::bson::doc;
-use komodo_client::entities::{komodo_timestamp, user::User};
-use mogh_auth_server::RequestAuthentication;
+use std::net::IpAddr;
+
+use anyhow::anyhow;
+use komodo_client::entities::user::User;
+use mogh_auth_server::{
+  AuthImpl, RequestAuthentication,
+  middleware::check_user_cidr_whitelist,
+};
+use mogh_error::{AddStatusCode, AddStatusCodeError, StatusCode};
 
 use crate::{
-  auth::JWT_PROVIDER, helpers::query::get_user, state::db_client,
+  auth::{AuthUser, KomodoAuthImpl},
+  helpers::query::get_user,
 };
 
-pub async fn extract_user_from_auth(
+/// Authenticate request credentials to a Komodo [User].
+///
+/// - Jwt: validated (signature, expiry, iss / aud).
+/// - Api key: expiry checked, secret bcrypt verified,
+///   and the api key cidr whitelist enforced against `ip`.
+/// - Public key: not supported for Komodo users.
+///
+/// Then loads the user, optionally requires it to be enabled,
+/// and enforces the user cidr whitelist against `ip`.
+pub async fn authenticate_user(
   auth: RequestAuthentication,
+  ip: IpAddr,
   require_user_enabled: bool,
-) -> anyhow::Result<User> {
-  let user_id = match auth {
-    RequestAuthentication::UserId(user_id) => user_id,
-    RequestAuthentication::KeyAndSecret { key, secret } => {
-      auth_api_key_get_user_id(&key, &secret).await?
-    }
-    RequestAuthentication::PublicKey(_) => todo!(),
-  };
-  if require_user_enabled {
-    check_enabled(&user_id).await
-  } else {
-    get_user(&user_id).await
-  }
-}
-
-pub async fn auth_jwt_check_enabled(
-  jwt: &str,
-) -> anyhow::Result<User> {
-  let user_id = JWT_PROVIDER.decode_sub(jwt)?;
-  check_enabled(&user_id).await
-}
-
-pub async fn auth_api_key_check_enabled(
-  key: &str,
-  secret: &str,
-) -> anyhow::Result<User> {
-  let user_id = auth_api_key_get_user_id(key, secret).await?;
-  check_enabled(&user_id).await
-}
-
-/// Api Key Clock skew tolerance in milliseconds (5 minutes for Api Keys)
-const API_KEY_CLOCK_SKEW_TOLERANCE_MS: i64 = 5 * 60 * 1000;
-
-pub async fn auth_api_key_get_user_id(
-  key: &str,
-  secret: &str,
-) -> anyhow::Result<String> {
-  let key = db_client()
-    .api_keys
-    .find_one(doc! { "key": key })
+) -> mogh_error::Result<User> {
+  let user_id = KomodoAuthImpl
+    .get_user_id_from_request_authentication(auth, ip)
+    .await?;
+  let user = get_user(&user_id)
     .await
-    .context("Failed to query db")?
-    .context("Invalid user credentials")?;
-  // Apply clock skew tolerance.
-  // Token is invalid if expiration is less than (now - tolerance)
-  if key.expires != 0
-    && key.expires
-      < komodo_timestamp()
-        .saturating_sub(API_KEY_CLOCK_SKEW_TOLERANCE_MS)
-  {
-    return Err(anyhow!("Invalid user credentials"));
+    .status_code(StatusCode::UNAUTHORIZED)?;
+  if require_user_enabled && !user.enabled {
+    return Err(
+      anyhow!("Invalid user credentials")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
   }
-  if bcrypt::verify(secret, &key.secret)
-    .map_err(|_| anyhow!("Invalid user credentials"))?
-  {
-    // secret matches
-    Ok(key.user_id)
-  } else {
-    // secret mismatch
-    Err(anyhow!("Invalid user credentials"))
-  }
-}
-
-async fn check_enabled(user_id: &str) -> anyhow::Result<User> {
-  let user = get_user(user_id).await?;
-  if user.enabled {
-    Ok(user)
-  } else {
-    Err(anyhow!("Invalid user credentials"))
-  }
+  let user = AuthUser(user);
+  check_user_cidr_whitelist(&user, ip)?;
+  Ok(user.0)
 }

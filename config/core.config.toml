@@ -42,6 +42,19 @@ port = 9120
 ## Default: [::]
 bind_ip = "[::]"
 
+## Which connecting peers are trusted to set the real client ip through
+## the `X-Forwarded-For` / `X-Real-IP` headers, ie the reverse proxies in front of Core.
+## The client ip is used for auth rate limiting and api key / user CIDR whitelists.
+##  - Empty (default): trust loopback and private ranges (RFC 1918 / ULA),
+##    which covers a reverse proxy on the same host, container, or private network.
+##  - ["all"]: trust the headers from any peer. Only safe when Core is unreachable except through the proxy.
+##  - ["none"]: never trust the headers, always use the socket peer ip.
+##  - Otherwise a list of CIDR ranges / ips, where the keyword "private" expands to the private ranges.
+## Examples: trusted_proxies = ["private", "203.0.113.10"]
+## Env: KOMODO_TRUSTED_PROXIES (comma separated)
+## Default: empty
+trusted_proxies = []
+
 ## Default private key to use with Noise handshake to authenticate with Periphery agents.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Core will generate and write new key to the path.
@@ -330,7 +343,8 @@ github_oauth.secret = ""
 ######################
 
 ## By default, all authenticated requests have a global failure rate limiter
-## by client IP address (X-FORWARDED-FOR, X-REAL-IP headers).
+## by client IP address: the socket peer, or the X-Forwarded-For / X-Real-IP
+## value when the peer is one of `trusted_proxies` (see that option above).
 ## If clients try too many calls which fail to authenticate,
 ## they will be temporarily blocked from making further attempts,
 ## mitigating brute force attacks. 
@@ -485,10 +499,11 @@ database.app_name = "komodo_core"
 
 ## This token must be given to git provider during repo webhook config.
 ## The secret configured on the git provider side must match the secret configured here.
-## If not provided, 
+## If not provided, incoming webhooks are rejected unless the resource
+## configures its own custom webhook secret.
 ## Env: KOMODO_WEBHOOK_SECRET or KOMODO_WEBHOOK_SECRET_FILE
 ## Optional, no default.
-webhook_secret = "a_random_webhook_secret"
+# webhook_secret = "a_random_webhook_secret"
 
 ## An alternate base url that is used to recieve git webhook requests.
 ## If empty or not specified, will use 'host' address as base.

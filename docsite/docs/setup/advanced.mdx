@@ -75,6 +75,20 @@ komodo.example.com {
 Your reverse proxy should set `X-FORWARDED-HOST` header to your Komodo Core domain, which caddy does by default.
 :::
 
+## Trusted Proxies
+
+Komodo Core uses the real client ip for auth rate limiting and for api key / user CIDR whitelists.
+The `X-Forwarded-For` / `X-Real-IP` headers set by your reverse proxy are only trusted when the
+connecting peer is a trusted proxy. By default this is loopback and private ranges (RFC 1918 / ULA),
+which covers a reverse proxy on the same host or container network.
+
+If your reverse proxy connects to Core from a public ip, list it (or `"all"` if Core is only reachable through the proxy):
+
+```toml
+## Env: KOMODO_TRUSTED_PROXIES="private,203.0.113.10"
+trusted_proxies = ["private", "203.0.113.10"]
+```
+
 ## Mount a Config File
 
 If you prefer to keep sensitive information out of environment variables, you can optionally

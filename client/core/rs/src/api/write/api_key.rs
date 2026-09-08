@@ -16,7 +16,7 @@ use super::KomodoWriteRequest;
   description = "**Admin only**. Create an api key for a service user.",
   request_body(content = CreateApiKeyForServiceUser),
   responses(
-    (status = 200, description = "The new alerter", body = crate::entities::alerter::AlerterSchema),
+    (status = 200, description = "The new api key and secret", body = CreateApiKeyForServiceUserResponse),
   ),
 )]
 pub fn create_api_key_for_service_user() {}
@@ -38,6 +38,11 @@ pub struct CreateApiKeyForServiceUser {
   /// Default is 0, which means no expiry.
   #[serde(default)]
   pub expires: I64,
+  /// Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+  /// from which requests using this api key are accepted.
+  /// Empty (the default) means all ips are allowed.
+  #[serde(default)]
+  pub cidr_whitelist: Vec<String>,
 }
 
 #[typeshare]
@@ -52,7 +57,7 @@ pub type CreateApiKeyForServiceUserResponse = CreateApiKeyResponse;
   description = "**Admin only.** Delete an api key for a service user.",
   request_body(content = DeleteApiKeyForServiceUser),
   responses(
-    (status = 200, description = "The new alerter", body = crate::entities::alerter::AlerterSchema),
+    (status = 200, description = "No data", body = DeleteApiKeyForServiceUserResponse),
   ),
 )]
 pub fn delete_api_key_for_service_user() {}

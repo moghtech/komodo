@@ -1,11 +1,16 @@
-use std::sync::{Arc, LazyLock};
+use std::{
+  net::IpAddr,
+  str::FromStr,
+  sync::{Arc, LazyLock},
+  time::Duration,
+};
 
 use anyhow::{Context as _, anyhow};
 use async_timing_util::{
   Timelength, get_timelength_in_ms, unix_timestamp_ms,
 };
 use database::{
-  bson::{Document, doc, to_bson},
+  bson::{Document, doc, oid::ObjectId, to_bson},
   mungos::by_id::update_one_by_id,
 };
 use komodo_client::entities::{
@@ -19,6 +24,8 @@ use mogh_auth_client::{
 };
 use mogh_auth_server::{
   AuthImpl,
+  api_key::{AuthApiKey, BoxAuthApiKey},
+  middleware::verify_api_key_secret,
   provider::{
     jwt::JwtProvider, oidc::SubjectIdentifier,
     passkey::PasskeyProvider,
@@ -63,7 +70,12 @@ pub static JWT_PROVIDER: LazyLock<JwtProvider> =
         Timelength::OneDay
       }),
     );
+    // Fixed app-specific iss / aud claims. Note this is a
+    // one-time forced re-login when upgrading from JWTs
+    // issued without these claims.
     JwtProvider::new(secret.as_bytes(), ttl_ms)
+      .with_iss("Komodo")
+      .with_aud("Komodo")
   });
 
 pub static GENERAL_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
@@ -72,7 +84,7 @@ pub static GENERAL_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
     RateLimiter::new(
       config.auth_rate_limit_disabled,
       config.auth_rate_limit_max_attempts as usize,
-      config.auth_rate_limit_window_seconds,
+      Duration::from_secs(config.auth_rate_limit_window_seconds),
     )
   });
 
@@ -82,7 +94,7 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
     RateLimiter::new(
       config.auth_rate_limit_disabled,
       config.auth_rate_limit_max_attempts as usize,
-      config.auth_rate_limit_window_seconds,
+      Duration::from_secs(config.auth_rate_limit_window_seconds),
     )
   });
 
@@ -124,6 +136,10 @@ impl AuthUserImpl for AuthUser {
 
   fn totp_secret(&self) -> Option<&str> {
     optional_str(&self.0.totp.secret)
+  }
+
+  fn hashed_totp_recovery_codes(&self) -> &[String] {
+    &self.0.totp.recovery_codes
   }
 
   fn external_skip_2fa(&self) -> bool {
@@ -169,18 +185,16 @@ impl AuthImpl for KomodoAuthImpl {
   fn handle_request_authentication(
     &self,
     auth: mogh_auth_server::RequestAuthentication,
+    ip: IpAddr,
     require_user_enabled: bool,
     mut req: axum::extract::Request,
   ) -> mogh_auth_server::DynFuture<
     mogh_error::Result<axum::extract::Request>,
   > {
     Box::pin(async move {
-      let mut user = middleware::extract_user_from_auth(
-        auth,
-        require_user_enabled,
-      )
-      .await
-      .status_code(StatusCode::UNAUTHORIZED)?;
+      let mut user =
+        middleware::authenticate_user(auth, ip, require_user_enabled)
+          .await?;
       // Sanitize the user for safety before
       // attaching to the request handlers.
       user.sanitize();
@@ -747,6 +761,62 @@ impl AuthImpl for KomodoAuthImpl {
     })
   }
 
+  fn consume_totp_step(
+    &self,
+    user_id: String,
+    step: u64,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<bool>> {
+    Box::pin(async move {
+      // Persist the last accepted TOTP step on the user, so a code
+      // cannot be replayed within its window across Core restarts.
+      // The filter + update is a single atomic operation.
+      let step = step as i64;
+      let user_id = ObjectId::from_str(&user_id)
+        .context("User id is not valid ObjectId")?;
+      let res = db_client()
+        .users
+        .update_one(
+          doc! {
+            "_id": user_id,
+            "$or": [
+              { "totp.last_step": { "$exists": false } },
+              { "totp.last_step": { "$lt": step } },
+            ]
+          },
+          doc! { "$set": { "totp.last_step": step } },
+        )
+        .await
+        .context(
+          "Failed to update user totp last step on database",
+        )?;
+      Ok(res.matched_count == 1)
+    })
+  }
+
+  fn remove_totp_recovery_code(
+    &self,
+    user_id: String,
+    hashed_code: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      update_one_by_id(
+        &db_client().users,
+        &user_id,
+        doc! {
+          "$pull": {
+            "totp.recovery_codes": hashed_code,
+          }
+        },
+        None,
+      )
+      .await
+      .context(
+        "Failed to remove used totp recovery code on database",
+      )?;
+      Ok(())
+    })
+  }
+
   // ============
   // = SKIP 2FA =
   // ============
@@ -783,19 +853,52 @@ impl AuthImpl for KomodoAuthImpl {
       .status_code(StatusCode::BAD_REQUEST)
   }
 
-  fn get_api_key_user_id(
+  fn get_api_key(
+    &self,
+    key: String,
+    secret: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthApiKey>>
+  {
+    Box::pin(async move {
+      let api_key = api_key::find_api_key(&key)
+        .await?
+        // Treat expired keys the same as missing keys.
+        .filter(|api_key| !api_key::api_key_expired(api_key));
+      // Runs a dummy hash when the key is missing, so response
+      // timing does not reveal whether the key exists.
+      // bcrypt is CPU heavy, keep it off the async runtime.
+      let hashed_secret =
+        api_key.as_ref().map(|api_key| api_key.secret.clone());
+      tokio::task::spawn_blocking(move || {
+        verify_api_key_secret(
+          &KomodoAuthImpl,
+          &secret,
+          hashed_secret.as_deref(),
+        )
+      })
+      .await
+      .context("Failed to run api secret verification")??;
+      let api_key = api_key.context("Invalid client credentials")?;
+      Ok(
+        AuthApiKey {
+          user_id: api_key.user_id,
+          cidr_whitelist: api_key.cidr_whitelist,
+        }
+        .into(),
+      )
+    })
+  }
+
+  fn get_api_key_owner_id(
     &self,
     key: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
-      let key = db_client()
-        .api_keys
-        .find_one(doc! { "key": key })
-        .await
-        .context("Failed at database query")?
+      let api_key = api_key::find_api_key(&key)
+        .await?
         .context("No api key with key found")
         .status_code(StatusCode::NOT_FOUND)?;
-      Ok(key.user_id)
+      Ok(api_key.user_id)
     })
   }
 
@@ -825,4 +928,49 @@ impl AuthImpl for KomodoAuthImpl {
   fn server_private_key(&self) -> Option<&RotatableKeyPair> {
     Some(core_keys())
   }
+
+  // Api key v2 (public key handshake) is not supported by Komodo.
+  // Override the defaults so requests get a clear 4xx
+  // rather than the crate's "Must implement" 500s.
+
+  fn create_api_key_v2(
+    &self,
+    _user_id: String,
+    _body: mogh_auth_client::api::manage::CreateApiKey,
+    _public_key: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async {
+      Err(
+        api_key_v2_unsupported().status_code(StatusCode::BAD_REQUEST),
+      )
+    })
+  }
+
+  fn get_api_key_v2(
+    &self,
+    _public_key: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthApiKey>>
+  {
+    Box::pin(async {
+      Err(
+        api_key_v2_unsupported()
+          .status_code(StatusCode::UNAUTHORIZED),
+      )
+    })
+  }
+
+  fn delete_api_key_v2(
+    &self,
+    _public_key: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async {
+      Err(
+        api_key_v2_unsupported().status_code(StatusCode::BAD_REQUEST),
+      )
+    })
+  }
+}
+
+fn api_key_v2_unsupported() -> anyhow::Error {
+  anyhow!("Api key v2 (public key) authentication is not supported")
 }

@@ -31,6 +31,12 @@ pub struct ApiKey {
 
   /// Expiry of key, or 0 if never expires
   pub expires: I64,
+
+  /// Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+  /// from which requests using this api key are accepted.
+  /// Empty (the default) means all ips are allowed.
+  #[serde(default)]
+  pub cidr_whitelist: Vec<String>,
 }
 
 impl ApiKey {

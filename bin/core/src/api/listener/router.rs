@@ -1,12 +1,13 @@
 use std::net::IpAddr;
 
+use anyhow::anyhow;
 use axum::{Router, extract::Path, http::HeaderMap, routing::post};
 use komodo_client::entities::{
   action::Action, build::Build, procedure::Procedure, repo::Repo,
   resource::Resource, stack::Stack, sync::ResourceSync,
 };
 use mogh_auth_server::request_ip::RequestIp;
-use mogh_error::AddStatusCode;
+use mogh_error::AddStatusCodeError;
 use mogh_rate_limit::WithFailureRateLimit;
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -217,11 +218,37 @@ where
   R: KomodoResource + CustomSecret,
 {
   async {
-    let resource = crate::resource::get::<R>(id)
-      .await
-      .status_code(StatusCode::BAD_REQUEST)?;
-    P::verify_secret(headers, body, R::custom_secret(&resource))
-      .status_code(StatusCode::UNAUTHORIZED)?;
+    // Unknown resources and bad secrets both produce the same
+    // response, so unauthenticated callers cannot probe resource
+    // names / ids. The specific cause is only logged.
+    let resource = match crate::resource::get::<R>(id).await {
+      Ok(resource) => resource,
+      Err(e) => {
+        warn!(
+          resource_id = id,
+          source_ip = ip.to_string(),
+          "Incoming webhook for unknown resource | {e:#}"
+        );
+        // Do comparable work to the found case.
+        let _ = P::verify_secret(headers, body, "");
+        return Err(
+          anyhow!("Unauthorized")
+            .status_code(StatusCode::UNAUTHORIZED),
+        );
+      }
+    };
+    if let Err(e) =
+      P::verify_secret(headers, body, R::custom_secret(&resource))
+    {
+      warn!(
+        resource_id = id,
+        source_ip = ip.to_string(),
+        "Incoming webhook failed secret verification | {e:#}"
+      );
+      return Err(
+        anyhow!("Unauthorized").status_code(StatusCode::UNAUTHORIZED),
+      );
+    }
 
     info!(
       resource_type = R::resource_type().to_string(),

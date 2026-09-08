@@ -248,6 +248,10 @@ pub struct UserTotpConfig {
   pub confirmed_at: I64,
   /// Hashed recovery codes.
   pub recovery_codes: Vec<String>,
+  /// The last accepted TOTP time step, to reject reuse
+  /// of an already accepted code within its window.
+  #[serde(default)]
+  pub last_step: I64,
 }
 
 impl UserTotpConfig {

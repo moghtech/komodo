@@ -34,6 +34,11 @@ impl VerifySecret for Github {
     } else {
       custom_secret.as_bytes()
     };
+    if secret_bytes.is_empty() {
+      return Err(anyhow!(
+        "Webhook secret is not configured. Set 'webhook_secret' in the Core config, or a custom webhook secret on the resource."
+      ));
+    }
     let mut mac = HmacSha256::new_from_slice(secret_bytes)
       .context("Failed to create hmac sha256 from secret")?;
     mac.update(body.as_bytes());

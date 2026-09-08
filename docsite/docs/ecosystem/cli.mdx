@@ -143,6 +143,11 @@ you can make a `.kminclude` file inside one of the configured directories.
 
 Note that wildcards in these paths are **not supported**.
 
+Included paths are loaded **after** the directory's own config files, so they override them.
+Includes apply in the order listed (later includes override earlier ones), recursively,
+and a file reached more than once takes its last position. End of line comments in the
+include file require whitespace before the `#`.
+
 #### Profiles
 
 In the files, you can configure multiple profiles, each with a name / aliases. Then you

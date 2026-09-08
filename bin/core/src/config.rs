@@ -286,6 +286,9 @@ pub fn core_config() -> &'static CoreConfig {
       host: env.komodo_host.unwrap_or(config.host),
       port: env.komodo_port.unwrap_or(config.port),
       bind_ip: env.komodo_bind_ip.unwrap_or(config.bind_ip),
+      trusted_proxies: env
+        .komodo_trusted_proxies
+        .unwrap_or(config.trusted_proxies),
       timezone: env.komodo_timezone.unwrap_or(config.timezone),
       periphery_public_keys: env
         .komodo_periphery_public_keys

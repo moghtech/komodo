@@ -11,13 +11,10 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_rate_limit::WithFailureRateLimit;
 use reqwest::StatusCode;
 
+use mogh_auth_server::RequestAuthentication;
+
 use crate::{
-  auth::{
-    GENERAL_RATE_LIMITER,
-    middleware::{
-      auth_api_key_check_enabled, auth_jwt_check_enabled,
-    },
-  },
+  auth::{GENERAL_RATE_LIMITER, middleware::authenticate_user},
   helpers::query::get_user,
 };
 
@@ -61,19 +58,16 @@ async fn user_ws_login(
       }
     };
 
-    match WsLoginMessage::from_json_str(&message)
+    let auth = match WsLoginMessage::from_json_str(&message)
       .context("Invalid login message")
       .status_code(StatusCode::BAD_REQUEST)?
     {
-      WsLoginMessage::Jwt { jwt } => auth_jwt_check_enabled(&jwt)
-        .await
-        .status_code(StatusCode::UNAUTHORIZED),
+      WsLoginMessage::Jwt { jwt } => RequestAuthentication::Jwt(jwt),
       WsLoginMessage::ApiKeys { key, secret } => {
-        auth_api_key_check_enabled(&key, &secret)
-          .await
-          .status_code(StatusCode::UNAUTHORIZED)
+        RequestAuthentication::ApiKey { key, secret }
       }
-    }
+    };
+    authenticate_user(auth, ip, true).await
   }
   .with_failure_rate_limit_using_ip(&GENERAL_RATE_LIMITER, &ip)
   .await;

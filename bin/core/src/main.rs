@@ -51,6 +51,16 @@ async fn app() -> anyhow::Result<()> {
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", core_keys().load().public);
 
+    match config.webhook_secret.as_str() {
+      "" => warn!(
+        "'webhook_secret' is not configured. Incoming webhooks will be rejected unless the resource configures a custom webhook secret."
+      ),
+      "a_random_webhook_secret" | "a_random_secret" => warn!(
+        "'webhook_secret' is set to the example placeholder value. Change it to a strong random secret."
+      ),
+      _ => {}
+    }
+
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()
       .expect("Failed to install default crypto provider");

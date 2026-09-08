@@ -136,6 +136,7 @@ impl Resolve<WriteArgs> for CreateApiKeyForServiceUser {
       service_user = self.user_id,
       name = self.name,
       expires = self.expires,
+      cidr_whitelist = ?self.cidr_whitelist,
     )
   )]
   async fn resolve(
@@ -168,6 +169,7 @@ impl Resolve<WriteArgs> for CreateApiKeyForServiceUser {
       CreateApiKey {
         name: self.name,
         expires: self.expires as u64,
+        cidr_whitelist: self.cidr_whitelist,
       },
     )
     .await

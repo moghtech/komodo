@@ -1,5 +1,6 @@
 use anyhow::{Context, anyhow};
 use axum::http::HeaderMap;
+use mogh_auth_server::validations::constant_time_eq;
 use serde::Deserialize;
 
 use crate::config::core_config;
@@ -26,7 +27,12 @@ impl VerifySecret for Gitlab {
     } else {
       custom_secret
     };
-    if token == secret {
+    if secret.is_empty() {
+      return Err(anyhow!(
+        "Webhook secret is not configured. Set 'webhook_secret' in the Core config, or a custom webhook secret on the resource."
+      ));
+    }
+    if constant_time_eq(token, secret) {
       Ok(())
     } else {
       Err(anyhow!("Webhook secret does not match expected."))

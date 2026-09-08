@@ -75,6 +75,8 @@ pub struct Env {
   pub komodo_port: Option<u16>,
   /// Override `bind_ip`
   pub komodo_bind_ip: Option<String>,
+  /// Override `trusted_proxies`
+  pub komodo_trusted_proxies: Option<Vec<String>>,
   /// Override `private_key`
   pub komodo_private_key: Option<String>,
   /// Override `private_key` with file
@@ -355,6 +357,23 @@ pub struct CoreConfig {
   /// Default: [::].
   #[serde(default = "default_core_bind_ip")]
   pub bind_ip: String,
+
+  /// Which connecting peers are trusted to set the real client ip
+  /// through the `X-Forwarded-For` / `X-Real-IP` headers, ie
+  /// the reverse proxies in front of Core. The client ip is used
+  /// for auth rate limiting and api key / user CIDR whitelists.
+  ///
+  /// - Empty (default): trust loopback and private ranges
+  ///   (RFC 1918 / ULA), which covers a reverse proxy on the same
+  ///   host, container, or private network.
+  /// - `["all"]`: trust the headers from any peer. Only safe when
+  ///   Core is unreachable except through the proxy.
+  /// - `["none"]`: never trust the headers, always use the socket peer ip.
+  /// - Otherwise a list of CIDR ranges / ips, where the keyword
+  ///   `private` expands to the private ranges,
+  ///   eg `["private", "203.0.113.10"]`.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub trusted_proxies: Vec<String>,
 
   /// Interface to use as default route in multi-NIC environments.
   #[serde(default)]
@@ -935,6 +954,7 @@ impl Default for CoreConfig {
       host: default_host(),
       port: default_core_port(),
       bind_ip: default_core_bind_ip(),
+      trusted_proxies: Default::default(),
       internet_interface: Default::default(),
       private_key: default_private_key(),
       periphery_public_keys: Default::default(),
@@ -1020,6 +1040,7 @@ impl CoreConfig {
       host: config.host,
       port: config.port,
       bind_ip: config.bind_ip,
+      trusted_proxies: config.trusted_proxies,
       private_key: if self.private_key.starts_with("file:") {
         self.private_key.clone()
       } else {
@@ -1181,6 +1202,14 @@ impl mogh_server::ServerConfig for &CoreConfig {
   }
   fn port(&self) -> u16 {
     self.port
+  }
+  fn trusted_proxies(&self) -> mogh_server::TrustedProxies {
+    // Only called once at server startup, an invalid
+    // config value should fail loudly there.
+    mogh_server::TrustedProxies::from_config(&self.trusted_proxies)
+      .unwrap_or_else(|e| {
+        panic!("Invalid 'trusted_proxies' config | {e:#}")
+      })
   }
   fn ssl_enabled(&self) -> bool {
     self.ssl_enabled
