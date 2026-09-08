@@ -1,6 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::{
+  path::{Path, PathBuf},
+  sync::{Arc, atomic},
+};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use async_compression::tokio::bufread::GzipDecoder;
 use futures_util::{
   StreamExt, TryStreamExt, stream::FuturesUnordered,
@@ -35,10 +38,13 @@ pub async fn restore(
   let restore_files =
     get_restore_files(backups_folder, &restore_folder).await?;
 
+  let has_error = Arc::new(atomic::AtomicBool::new(false));
+
   let mut handles = restore_files
     .into_iter()
     .map(|(collection, restore_file)| {
       let db = db.clone();
+      let has_error = has_error.clone();
       async {
         let col = collection.clone();
         tokio::join!(
@@ -86,15 +92,16 @@ pub async fn restore(
                 count += 1;
                 buffer.push(BulkUpdate { query: doc! { "_id": id }, update: doc! { "$set": document } });
                 if buffer.len() >= max_buffer {
-                  if let Err(e) = bulk_update_retry_too_big(&db, &collection, &buffer, true).await.context("Failed to flush documents")
+                  if let Err(e) = bulk_update_retry_too_big(&db, &collection, &buffer, true).await.and_then(|res| check_bulk_write_result(&res)).context("Failed to flush documents")
                   {
                     error!("Failed to flush document batch in {collection} collection | {e:#}");
+                    has_error.store(true, atomic::Ordering::Relaxed);
                   };
                   buffer.clear();
                 }
               }
               if !buffer.is_empty() {
-                bulk_update_retry_too_big(&db, &collection, &buffer, true).await.context("Failed to flush documents")?;
+                bulk_update_retry_too_big(&db, &collection, &buffer, true).await.and_then(|res| check_bulk_write_result(&res)).context("Failed to flush documents")?;
               }
               anyhow::Ok(count)
             }.await;
@@ -106,6 +113,7 @@ pub async fn restore(
               }
               Err(e) => {
                 error!("[{collection}]: {e:#}");
+                has_error.store(true, atomic::Ordering::Relaxed);
               }
             }
           })
@@ -119,14 +127,18 @@ pub async fn restore(
       Some((_collection, Ok(()))) => {}
       Some((collection, Err(e))) => {
         error!("[{collection}]: {e:#}");
+        has_error.store(true, atomic::Ordering::Relaxed);
       }
       None => break,
     }
   }
 
-  info!("Finished restoring database ✅");
-
-  Ok(())
+  if has_error.load(atomic::Ordering::Relaxed) {
+    Err(anyhow!("Finished restoring database with errors 🚨"))
+  } else {
+    info!("Finished restoring database ✅");
+    Ok(())
+  }
 }
 
 async fn latest_restore_folder(
@@ -150,8 +162,10 @@ async fn latest_restore_folder(
       }
       Ok(None) => break,
       Err(e) => {
+        // A persistent read_dir error cannot make progress,
+        // break instead of looping forever.
         warn!("{e:#}");
-        continue;
+        break;
       }
     }
   }
@@ -167,10 +181,19 @@ async fn get_restore_files(
       format!("Failed to read restore directory {restore_folder:?}")
     })?;
 
-  let mut restore_files: Vec<(String, PathBuf)> = vec![(
-    String::from("Stats"),
-    backups_folder.join("Stats.gz").components().collect(),
-  )];
+  let mut restore_files: Vec<(String, PathBuf)> = Vec::new();
+
+  // Stats are backed up outside the dated folders, and only
+  // exist if the source database had a Stats collection.
+  let stats_path: PathBuf =
+    backups_folder.join("Stats.gz").components().collect();
+  if tokio::fs::try_exists(&stats_path).await.unwrap_or(false) {
+    restore_files.push((String::from("Stats"), stats_path));
+  } else {
+    info!(
+      "No Stats.gz found in backups folder, skipping Stats restore"
+    );
+  }
 
   loop {
     match restore_dir
@@ -196,11 +219,51 @@ async fn get_restore_files(
       }
       Ok(None) => break,
       Err(e) => {
+        // A persistent read_dir error cannot make progress,
+        // break instead of looping forever.
         warn!("{e:#}");
-        continue;
+        break;
       }
     }
   }
 
   Ok(restore_files)
+}
+
+/// The bulk `update` command returns `ok: 1` even when individual
+/// documents failed to write (eg. a duplicate key on a unique index),
+/// reporting them in `writeErrors`. Surface those as an error.
+pub(crate) fn check_bulk_write_result(
+  res: &Document,
+) -> anyhow::Result<()> {
+  let mut errors = Vec::new();
+  if let Ok(write_errors) = res.get_array("writeErrors") {
+    for error in write_errors {
+      if let Some(error) = error.as_document() {
+        errors.push(
+          error
+            .get_str("errmsg")
+            .unwrap_or("unknown write error")
+            .to_string(),
+        );
+      }
+    }
+  }
+  if let Ok(error) = res.get_document("writeConcernError") {
+    errors.push(
+      error
+        .get_str("errmsg")
+        .unwrap_or("write concern error")
+        .to_string(),
+    );
+  }
+  if errors.is_empty() {
+    Ok(())
+  } else {
+    Err(anyhow!(
+      "{} document write error(s) | {}",
+      errors.len(),
+      errors.join(" | ")
+    ))
+  }
 }

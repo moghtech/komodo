@@ -85,12 +85,7 @@ where
     .await;
     // Sanitize the output
     if let Some(token) = access_token {
-      set_remote.command =
-        set_remote.command.replace(&token, "<TOKEN>");
-      set_remote.stdout =
-        set_remote.stdout.replace(&token, "<TOKEN>");
-      set_remote.stderr =
-        set_remote.stderr.replace(&token, "<TOKEN>");
+      crate::sanitize_log(&mut set_remote, &token);
     }
     res.logs.push(set_remote);
     if !all_logs_success(&res.logs) {

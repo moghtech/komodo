@@ -83,7 +83,10 @@ impl<'de, T: Deserialize<'de>> Visitor<'de>
         }
         Ok(None) => break,
         Err(e) => {
+          // The sequence itself is broken (not just one item),
+          // no progress can be made - break to avoid infinite loop.
           eprintln!("WARN: failed to get item in list | {e:?}");
+          break;
         }
       }
     }

@@ -41,8 +41,16 @@ impl KomodoClient {
     path: &str,
     query: Option<&str>,
   ) -> anyhow::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
-    let mut endpoint =
-      format!("{}/ws{path}", self.address.replacen("http", "ws", 1));
+    let ws_address = if let Some(rest) =
+      self.address.strip_prefix("http://")
+    {
+      format!("ws://{rest}")
+    } else if let Some(rest) = self.address.strip_prefix("https://") {
+      format!("wss://{rest}")
+    } else {
+      self.address.clone()
+    };
+    let mut endpoint = format!("{ws_address}/ws{path}");
     if let Some(query) = query {
       write!(&mut endpoint, "?{query}")?;
     }

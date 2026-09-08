@@ -252,6 +252,12 @@ async fn resource_collection<T: Send + Sync>(
 
   create_index(&coll, "tags").await?;
 
+  // The monitor queries Stacks / Deployments / Repos by server
+  // (and swarm) on every tick, index adds efficiency.
+  // Harmless for resource types without these fields.
+  create_index(&coll, "config.server_id").await?;
+  create_index(&coll, "config.swarm_id").await?;
+
   Ok(coll)
 }
 

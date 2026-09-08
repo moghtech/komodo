@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumDiscriminants, EnumString};
 use typeshare::typeshare;
 
+#[cfg(feature = "utoipa")]
+pub mod openapi;
+
 mod action;
 mod alerter;
 mod build;
@@ -32,9 +35,6 @@ use crate::{
   api::write::CommitSync,
   entities::{_Serror, I64, NoData, update::Update},
 };
-
-#[cfg(feature = "utoipa")]
-pub mod openapi;
 
 pub trait KomodoExecuteRequest: HasResponse {}
 

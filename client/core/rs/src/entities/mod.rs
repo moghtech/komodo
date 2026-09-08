@@ -154,8 +154,41 @@ pub fn to_general_name(name: &str) -> String {
   name.trim().replace('\n', "_").to_string()
 }
 
+/// Produces a single, safe path component from a resource name.
+/// Spaces, newlines and path separators are replaced with `_`,
+/// and names which would resolve to the current / parent directory
+/// (or nothing) become `_`.
 pub fn to_path_compatible_name(name: &str) -> String {
-  name.trim().replace([' ', '\n'], "_").to_string()
+  let name = name.trim().replace([' ', '\n', '/', '\\'], "_");
+  if name.is_empty() || name == "." || name == ".." {
+    String::from("_")
+  } else {
+    name
+  }
+}
+
+/// Validate a user provided path is safe to join onto a Komodo
+/// managed directory: it must not contain `..` components, and
+/// unless `allow_absolute`, must be relative.
+pub fn validate_safe_path(
+  path: &str,
+  allow_absolute: bool,
+) -> anyhow::Result<()> {
+  use std::path::Component;
+  for component in Path::new(path).components() {
+    match component {
+      Component::ParentDir => {
+        return Err(anyhow!("Path {path:?} cannot contain '..'"));
+      }
+      Component::RootDir | Component::Prefix(_)
+        if !allow_absolute =>
+      {
+        return Err(anyhow!("Path {path:?} must be relative"));
+      }
+      _ => {}
+    }
+  }
+  Ok(())
 }
 
 /// Enforce docker container / service naming rules:
@@ -612,9 +645,41 @@ pub struct RepoExecutionArgs {
   pub default_folder: DefaultRepoFolder,
 }
 
+/// The url-encoded `user:secret` userinfo which [RepoExecutionArgs::remote_url]
+/// embeds in the remote url for the given access token
+/// (without the trailing `@`). Also used to sanitize the token
+/// from command logs, where it appears in this encoded form.
+pub fn encode_git_userinfo(access_token: &str) -> String {
+  match access_token.split_once(':') {
+    Some((username, token)) => format!(
+      "{}:{}",
+      urlencoding::encode(username.trim()),
+      urlencoding::encode(token.trim())
+    ),
+    None => {
+      format!("token:{}", urlencoding::encode(access_token.trim()))
+    }
+  }
+}
+
 impl RepoExecutionArgs {
   pub fn path(&self, root_repo_dir: &Path) -> PathBuf {
     match &self.destination {
+      // A relative destination may not escape the resource folder,
+      // any `..` components are dropped. Core validates this
+      // up front, this is defense in depth.
+      Some(destination) if !Path::new(destination).is_absolute() => {
+        root_repo_dir
+          .join(to_path_compatible_name(&self.name))
+          .join(
+            Path::new(destination)
+              .components()
+              .filter(|c| {
+                !matches!(c, std::path::Component::ParentDir)
+              })
+              .collect::<PathBuf>(),
+          )
+      }
       Some(destination) => root_repo_dir
         .join(to_path_compatible_name(&self.name))
         .join(destination),
@@ -629,16 +694,7 @@ impl RepoExecutionArgs {
     access_token: Option<&str>,
   ) -> anyhow::Result<String> {
     let access_token_at = match access_token {
-      Some(token) => match token.split_once(':') {
-        Some((username, token)) => format!(
-          "{}:{}@",
-          urlencoding::encode(username.trim()),
-          urlencoding::encode(token.trim())
-        ),
-        None => {
-          format!("token:{}@", urlencoding::encode(token.trim()))
-        }
-      },
+      Some(token) => format!("{}@", encode_git_userinfo(token)),
       None => String::new(),
     };
     let protocol = if self.https { "https" } else { "http" };
@@ -660,11 +716,26 @@ impl RepoExecutionArgs {
       .repo
       .as_ref()
       .context("resource has no repo attached")?;
+    // These are user controlled and joined onto the Core repo cache,
+    // none of them may escape it (eg. `commit = "../../etc"`).
+    let provider = self.provider.replace('/', "-");
+    let repo = repo.replace('/', "-");
+    let branch = self.branch.replace('/', "-");
+    let commit = self.commit.as_deref().unwrap_or("latest");
+    for (field, value) in [
+      ("provider", provider.as_str()),
+      ("repo", repo.as_str()),
+      ("branch", branch.as_str()),
+      ("commit", commit),
+    ] {
+      validate_safe_path(value, false)
+        .with_context(|| format!("Invalid {field}"))?;
+    }
     let res = repo_dir
-      .join(self.provider.replace('/', "-"))
-      .join(repo.replace('/', "-"))
-      .join(self.branch.replace('/', "-"))
-      .join(self.commit.as_deref().unwrap_or("latest"))
+      .join(provider)
+      .join(repo)
+      .join(branch)
+      .join(commit)
       .components()
       .collect();
     Ok(res)

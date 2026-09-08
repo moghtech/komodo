@@ -2,6 +2,9 @@ use mogh_resolver::{HasResponse, Resolve};
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
+#[cfg(feature = "utoipa")]
+pub mod openapi;
+
 mod action;
 mod alert;
 mod alerter;
@@ -56,9 +59,6 @@ use crate::entities::{
   ResourceTarget, Timelength, U64,
   config::{GitProvider, ImageRegistry},
 };
-
-#[cfg(feature = "utoipa")]
-pub mod openapi;
 
 pub trait KomodoReadRequest: HasResponse {}
 

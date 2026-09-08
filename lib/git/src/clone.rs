@@ -49,6 +49,14 @@ where
     return Ok(res);
   }
 
+  if res.path.parent().is_none() {
+    res.logs.push(Log::error(
+      "Clean Repo Root",
+      format!("Refusing to clone into root path {:?}", res.path),
+    ));
+    return Ok(res);
+  }
+
   match tokio::fs::remove_dir_all(&res.path).await {
     Err(e) if e.kind() != ErrorKind::NotFound => {
       let e: anyhow::Error = e.into();
@@ -80,9 +88,7 @@ where
   .await;
 
   if let Some(token) = access_token {
-    log.command = log.command.replace(&token, "<TOKEN>");
-    log.stdout = log.stdout.replace(&token, "<TOKEN>");
-    log.stderr = log.stderr.replace(&token, "<TOKEN>");
+    crate::sanitize_log(&mut log, &token);
   }
 
   res.logs.push(log);

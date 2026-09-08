@@ -1,4 +1,6 @@
-use anyhow::Context;
+use std::sync::{Arc, atomic};
+
+use anyhow::{Context, anyhow};
 use futures_util::{
   StreamExt, TryStreamExt, stream::FuturesUnordered,
 };
@@ -11,16 +13,20 @@ use mungos::{
 };
 use tracing::{error, info};
 
+use super::restore::check_bulk_write_result;
+
 pub async fn copy(
   source_db: &Database,
   target_db: &Database,
 ) -> anyhow::Result<()> {
+  let has_error = Arc::new(atomic::AtomicBool::new(false));
   let mut handles = source_db
     .list_collection_names()
     .await
     .context("Failed to list collections on source db")?.into_iter().map(|collection| {
       let source = source_db.collection::<Document>(&collection);
       let target_db = target_db.clone();
+      let has_error = has_error.clone();
       tokio::spawn(async move {
         let res = async {
           let mut buffer = Vec::<BulkUpdate>::new();
@@ -47,9 +53,10 @@ pub async fn copy(
             count += 1;
             buffer.push(BulkUpdate { query: doc! { "_id": id }, update: doc! { "$set": document } });
             if buffer.len() >= max_buffer {
-              if let Err(e) = bulk_update_retry_too_big(&target_db, &collection, &buffer, true).await.context("Failed to flush documents")
+              if let Err(e) = bulk_update_retry_too_big(&target_db, &collection, &buffer, true).await.and_then(|res| check_bulk_write_result(&res)).context("Failed to flush documents")
               {
                 error!("Failed to flush document batch in {collection} collection | {e:#}");
+                has_error.store(true, atomic::Ordering::Relaxed);
               };
               buffer.clear();
             }
@@ -57,6 +64,7 @@ pub async fn copy(
           if !buffer.is_empty() {
             bulk_update_retry_too_big(&target_db, &collection, &buffer, true)
               .await
+              .and_then(|res| check_bulk_write_result(&res))
               .context("Failed to flush documents")?;
           }
           anyhow::Ok(count)
@@ -69,7 +77,8 @@ pub async fn copy(
             }
           }
           Err(e) => {
-            error!("Failed to copy {collection} collection | {e:#}")
+            error!("Failed to copy {collection} collection | {e:#}");
+            has_error.store(true, atomic::Ordering::Relaxed);
           }
         }
       })
@@ -80,12 +89,16 @@ pub async fn copy(
       Some(Ok(())) => {}
       Some(Err(e)) => {
         error!("{e:#}");
+        has_error.store(true, atomic::Ordering::Relaxed);
       }
       None => break,
     }
   }
 
-  info!("Finished copying database ✅");
-
-  Ok(())
+  if has_error.load(atomic::Ordering::Relaxed) {
+    Err(anyhow!("Finished copying database with errors 🚨"))
+  } else {
+    info!("Finished copying database ✅");
+    Ok(())
+  }
 }

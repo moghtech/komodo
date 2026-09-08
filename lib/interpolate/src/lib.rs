@@ -109,7 +109,13 @@ impl<'a> Interpolator<'a> {
           "failed to interpolate variables into target '{target}'",
         )
       })?;
-      self.variable_replacers.extend(more_replacers);
+      // Filter out empty values, they cannot be
+      // meaningfully replaced in logs and would garble them.
+      self.variable_replacers.extend(
+        more_replacers
+          .into_iter()
+          .filter(|(value, _)| !value.is_empty()),
+      );
       res
     } else {
       target.to_string()
@@ -125,7 +131,11 @@ impl<'a> Interpolator<'a> {
     .with_context(|| {
       format!("failed to interpolate secrets into target '{target}'",)
     })?;
-    self.secret_replacers.extend(more_replacers);
+    self.secret_replacers.extend(
+      more_replacers
+        .into_iter()
+        .filter(|(value, _)| !value.is_empty()),
+    );
 
     // Set with result
     *target = res;
@@ -160,23 +170,35 @@ impl<'a> Interpolator<'a> {
   pub fn push_logs(&self, logs: &mut Vec<Log>) {
     // Show which variables / values were interpolated
     if !self.variable_replacers.is_empty() {
-      logs.push(Log::simple("Interpolate Variables", self.variable_replacers
-        .iter()
-        .map(|(value, variable)| format!("<span class=\"text-muted-foreground\">{variable} =></span> {value}"))
-        .collect::<Vec<_>>()
-        .join("\n")));
+      logs.push(Log::simple(
+        "Interpolate Variables",
+        self
+          .variable_replacers
+          .iter()
+          .map(|(value, variable)| {
+            format!(
+              "{} {value}",
+              formatting::muted(format!("{variable} =>"))
+            )
+          })
+          .collect::<Vec<_>>()
+          .join("\n"),
+      ));
     }
 
     // Only show names of interpolated secrets
     if !self.secret_replacers.is_empty() {
-      logs.push(
-        Log::simple("Interpolate Secrets",
-        self.secret_replacers
+      logs.push(Log::simple(
+        "Interpolate Secrets",
+        self
+          .secret_replacers
           .iter()
-          .map(|(_, variable)| format!("<span class=\"text-muted-foreground\">replaced:</span> {variable}"))
+          .map(|(_, variable)| {
+            format!("{} {variable}", formatting::muted("replaced:"))
+          })
           .collect::<Vec<_>>()
-          .join("\n"),)
-      );
+          .join("\n"),
+      ));
     }
   }
 }

@@ -35,6 +35,7 @@ use crate::api::write;
     write::write_stack_file_contents,
     write::refresh_stack_cache,
     write::check_stack_for_update,
+    write::batch_check_stack_for_update,
     // deployment
     write::create_deployment,
     write::copy_deployment,
@@ -43,6 +44,7 @@ use crate::api::write;
     write::update_deployment,
     write::rename_deployment,
     write::check_deployment_for_update,
+    write::batch_check_deployment_for_update,
     // build
     write::create_build,
     write::copy_build,

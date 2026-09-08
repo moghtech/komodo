@@ -16,10 +16,8 @@ impl CommandOutput {
     match output {
       Ok(output) => Self {
         status: output.status,
-        stdout: String::from_utf8(output.stdout)
-          .unwrap_or("failed to generate stdout".to_string()),
-        stderr: String::from_utf8(output.stderr)
-          .unwrap_or("failed to generate stderr".to_string()),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
       },
       Err(e) => CommandOutput::from_err(e),
     }

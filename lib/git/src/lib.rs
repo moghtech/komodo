@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use command::{CommandOptions, run_standard_command};
 use formatting::{bold, muted};
 use komodo_client::entities::{
-  LatestCommit, komodo_timestamp, update::Log,
+  LatestCommit, encode_git_userinfo, komodo_timestamp, update::Log,
 };
 
 mod clone;
@@ -86,30 +86,33 @@ pub async fn get_commit_hash_log(
   Ok((log, hash, message))
 }
 
-/// Gets the remote url, with `.git` stripped from the end.
-pub async fn get_remote_url(path: &Path) -> anyhow::Result<String> {
-  check_installed().await?;
-  let output = run_standard_command(
-    "git remote show origin",
-    CommandOptions::default()
-      .path(path)
-      .timeout(Duration::from_secs(2)),
-  )
-  .await;
-  if output.success() {
-    Ok(
-      output
-        .stdout
-        .trim()
-        .strip_suffix(".git")
-        .map(str::to_string)
-        .unwrap_or(output.stdout),
-    )
-  } else {
-    Err(anyhow!(
-      "Failed to get remote url | stdout: {} | stderr: {}",
-      output.stdout,
-      output.stderr
-    ))
+/// Replace an access token (in both its raw and url-encoded forms,
+/// as the encoded form is what appears in remote urls) with `<TOKEN>`
+/// in a command log.
+pub(crate) fn sanitize_log(log: &mut Log, token: &str) {
+  // The remote url embeds the token as url-encoded userinfo
+  // (`user:secret` or `token:secret`), so scrub that exact form,
+  // plus the raw / encoded token and secret half on their own.
+  let userinfo = encode_git_userinfo(token);
+  let secret = token.split_once(':').map(|(_, s)| s).unwrap_or(token);
+  let encoded_secret =
+    urlencoding::encode(secret.trim()).into_owned();
+  let mut candidates = vec![
+    userinfo.as_str(),
+    token.trim(),
+    secret.trim(),
+    encoded_secret.as_str(),
+  ];
+  // Longest first, and never an empty pattern
+  // (which would insert `<TOKEN>` between every character).
+  candidates.sort_by_key(|c| std::cmp::Reverse(c.len()));
+  candidates.dedup();
+  for candidate in candidates {
+    if candidate.is_empty() {
+      continue;
+    }
+    log.command = log.command.replace(candidate, "<TOKEN>");
+    log.stdout = log.stdout.replace(candidate, "<TOKEN>");
+    log.stderr = log.stderr.replace(candidate, "<TOKEN>");
   }
 }

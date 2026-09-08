@@ -17,11 +17,11 @@ pub fn fix_ws_address(address: &str) -> String {
   if address.starts_with("ws://") || address.starts_with("wss://") {
     return address.to_string();
   }
-  if address.starts_with("http://") {
-    return address.replace("http://", "ws://");
+  if let Some(rest) = address.strip_prefix("http://") {
+    return format!("ws://{rest}");
   }
-  if address.starts_with("https://") {
-    return address.replace("https://", "wss://");
+  if let Some(rest) = address.strip_prefix("https://") {
+    return format!("wss://{rest}");
   }
   // When using direct IPs, always use ws://
   if SocketAddr::from_str(address).is_ok()

@@ -119,7 +119,7 @@ impl KomodoClient {
                   }
                 }
               }
-              Ok(Some(Message::Close(_))) => {
+              Ok(Some(Message::Close(_))) | Ok(None) => {
                 let _ = tx.send(UpdateWsMessage::Disconnected);
                 let _ = ws.close(None).await;
                 break;
