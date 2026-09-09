@@ -51,16 +51,6 @@ impl ReplaceIds for Swarm {
         .map(|s| s.name.clone())
         .unwrap_or_default();
     });
-    let mut res = Vec::with_capacity(config.server_ids.capacity());
-    for server_id in &config.server_ids {
-      res.push(
-        all
-          .servers
-          .get(server_id)
-          .map(|s| s.name.clone())
-          .unwrap_or_default(),
-      );
-    }
   }
 }
 

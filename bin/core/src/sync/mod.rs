@@ -36,6 +36,29 @@ impl<T: Default> SyncDeltas<T> {
       && self.to_update.is_empty()
       && self.to_delete.is_empty()
   }
+
+  /// Splits the creates / updates from the deletes.
+  ///
+  /// Deletes are executed in their own pass, after every resource type
+  /// has been created / updated, and in reverse dependency order, so
+  /// eg. a Deployment is deleted (destroying its container) before the
+  /// Server it runs on. See `RunSync`.
+  pub fn split(self) -> (SyncUpdates<T>, Vec<String>) {
+    (
+      SyncUpdates {
+        to_create: self.to_create,
+        to_update: self.to_update,
+      },
+      self.to_delete,
+    )
+  }
+}
+
+/// The create / update half of [SyncDeltas].
+#[derive(Default)]
+pub struct SyncUpdates<T: Default> {
+  pub to_create: Vec<ResourceToml<T>>,
+  pub to_update: Vec<ToUpdateItem<T>>,
 }
 
 pub struct ToUpdateItem<T: Default> {
@@ -106,6 +129,25 @@ pub trait ResourceSyncTrait: ToToml + Sized {
   /// Apply any changes to computed config diff
   /// before logging
   fn validate_diff(_diff: &mut Self::ConfigDiff) {}
+}
+
+/// Toml tags may be given as tag ids or names. Normalize to names
+/// (unknown ids are left as is) so they compare equal to the
+/// stored tags, otherwise the resource is diffed as changed forever.
+pub fn normalize_tag_names(
+  tags: &[String],
+  id_to_tags: &HashMap<String, Tag>,
+) -> Vec<String> {
+  tags
+    .iter()
+    .map(|tag| match ObjectId::from_str(tag) {
+      Ok(_) => id_to_tags
+        .get(tag)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| tag.clone()),
+      Err(_) => tag.clone(),
+    })
+    .collect()
 }
 
 pub fn include_resource_by_tags(

@@ -11,7 +11,10 @@ use partial_derive2::MaybeNone;
 
 use crate::{api::write::WriteArgs, resource::ResourceMetaUpdate};
 
-use super::{ResourceSyncTrait, SyncDeltas, ToUpdateItem};
+use super::{
+  ResourceSyncTrait, SyncDeltas, SyncUpdates, ToUpdateItem,
+  normalize_tag_names,
+};
 
 /// Gets all the resources to update. For use in sync execution.
 pub async fn get_updates_for_execution<
@@ -67,6 +70,7 @@ pub async fn get_updates_for_execution<
   }
 
   for mut resource in resources {
+    resource.tags = normalize_tag_names(&resource.tags, id_to_tags);
     match map.get(&resource.name) {
       Some(original) => {
         // First merge toml resource config (partial) onto default resource config.
@@ -121,17 +125,15 @@ pub async fn get_updates_for_execution<
 }
 
 pub trait ExecuteResourceSync: ResourceSyncTrait {
+  /// Runs only the creates / updates. Deletes are a separate pass,
+  /// see [ExecuteResourceSync::execute_sync_deletes].
   async fn execute_sync_updates(
-    SyncDeltas {
+    SyncUpdates {
       to_create,
       to_update,
-      to_delete,
-    }: SyncDeltas<Self::PartialConfig>,
+    }: SyncUpdates<Self::PartialConfig>,
   ) -> Option<Log> {
-    if to_create.is_empty()
-      && to_update.is_empty()
-      && to_delete.is_empty()
-    {
+    if to_create.is_empty() && to_update.is_empty() {
       return None;
     }
 
@@ -238,6 +240,28 @@ pub trait ExecuteResourceSync: ResourceSyncTrait {
       }
     }
 
+    let stage = format!("Update {}s", Self::resource_type());
+    let log = if has_error {
+      Log::error(&stage, log)
+    } else {
+      Log::simple(&stage, log)
+    };
+
+    Some(log)
+  }
+
+  /// Runs only the deletes. Used to run deletes after all creates / updates,
+  /// in reverse dependency order, so eg. a Deployment is deleted
+  /// (destroying its container) before the Server it runs on.
+  async fn execute_sync_deletes(
+    to_delete: Vec<String>,
+  ) -> Option<Log> {
+    if to_delete.is_empty() {
+      return None;
+    }
+    let mut has_error = false;
+    let mut log =
+      format!("running deletes on {}s", Self::resource_type());
     for resource in to_delete {
       if let Err(e) =
         crate::resource::delete::<Self>(&resource, sync_user()).await
@@ -259,8 +283,7 @@ pub trait ExecuteResourceSync: ResourceSyncTrait {
         ));
       }
     }
-
-    let stage = format!("Update {}s", Self::resource_type());
+    let stage = format!("Delete {}s", Self::resource_type());
     Some(if has_error {
       Log::error(&stage, log)
     } else {

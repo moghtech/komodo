@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-  ResourceSyncTrait, SyncDeltas, execute::ExecuteResourceSync,
+  ResourceSyncTrait, SyncUpdates, execute::ExecuteResourceSync,
   include_resource_by_resource_type_and_name,
   include_resource_by_tags,
 };
@@ -146,53 +146,18 @@ impl ResourceSyncTrait for Procedure {}
 
 impl ExecuteResourceSync for Procedure {
   async fn execute_sync_updates(
-    SyncDeltas {
+    SyncUpdates {
       mut to_create,
       mut to_update,
-      to_delete,
-    }: SyncDeltas<Self::PartialConfig>,
+    }: SyncUpdates<Self::PartialConfig>,
   ) -> Option<Log> {
-    if to_create.is_empty()
-      && to_update.is_empty()
-      && to_delete.is_empty()
-    {
+    if to_create.is_empty() && to_update.is_empty() {
       return None;
     }
 
     let mut has_error = false;
     let mut log =
       format!("running updates on {}s", Self::resource_type());
-
-    for name in to_delete {
-      if let Err(e) =
-        crate::resource::delete::<Procedure>(&name, sync_user()).await
-      {
-        has_error = true;
-        log.push_str(&format!(
-          "\n{}: failed to delete {} '{}' | {e:#}",
-          colored("ERROR", Color::Red),
-          Self::resource_type(),
-          bold(&name),
-        ))
-      } else {
-        log.push_str(&format!(
-          "\n{}: {} {} '{}'",
-          muted("INFO"),
-          colored("deleted", Color::Red),
-          Self::resource_type(),
-          bold(&name)
-        ));
-      }
-    }
-
-    if to_update.is_empty() && to_create.is_empty() {
-      let stage = "Update Procedures";
-      return Some(if has_error {
-        Log::error(stage, log)
-      } else {
-        Log::simple(stage, log)
-      });
-    }
 
     for i in 0..10 {
       let mut to_pull = Vec::new();

@@ -23,6 +23,20 @@ pub fn variable_to_toml(
   Ok(format!("[[variable]]\n{inner}"))
 }
 
+/// The pending view is stored on the sync and shown to anyone
+/// who can read the sync. Never expose secret values there.
+fn variable_to_masked_toml(
+  variable: &Variable,
+  mask: bool,
+) -> anyhow::Result<String> {
+  if !mask {
+    return variable_to_toml(variable);
+  }
+  let mut variable = variable.clone();
+  variable.value = "#".repeat(variable.value.len());
+  variable_to_toml(&variable)
+}
+
 pub struct ToUpdateItem {
   pub variable: Variable,
   pub update_value: bool,
@@ -47,7 +61,10 @@ pub async fn get_updates_for_view(
     for variable in map.values() {
       if !variables.iter().any(|v| v.name == variable.name) {
         diffs.push(DiffData::Delete {
-          current: variable_to_toml(variable)?,
+          current: variable_to_masked_toml(
+            variable,
+            variable.is_secret,
+          )?,
         });
       }
     }
@@ -58,18 +75,23 @@ pub async fn get_updates_for_view(
       Some(original) => {
         if original.value == variable.value
           && original.description == variable.description
+          && original.is_secret == variable.is_secret
         {
           continue;
         }
+        let mask = original.is_secret || variable.is_secret;
         diffs.push(DiffData::Update {
-          proposed: variable_to_toml(variable)?,
-          current: variable_to_toml(original)?,
+          proposed: variable_to_masked_toml(variable, mask)?,
+          current: variable_to_masked_toml(original, mask)?,
         });
       }
       None => {
         diffs.push(DiffData::Create {
           name: variable.name.clone(),
-          proposed: variable_to_toml(variable)?,
+          proposed: variable_to_masked_toml(
+            variable,
+            variable.is_secret,
+          )?,
         });
       }
     }

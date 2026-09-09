@@ -1,4 +1,7 @@
-use std::{collections::HashMap, str::FromStr};
+use std::{
+  collections::{HashMap, HashSet},
+  str::FromStr,
+};
 
 use anyhow::{Context, anyhow};
 use database::mungos::{
@@ -9,7 +12,7 @@ use formatting::{Color, colored, format_serror};
 use komodo_client::{
   api::{execute::RunSync, write::RefreshResourceSyncPending},
   entities::{
-    self, ResourceTargetVariant,
+    self, ResourceTarget, ResourceTargetVariant,
     action::Action,
     alerter::Alerter,
     build::Build,
@@ -38,7 +41,7 @@ use crate::{
   permission::get_check_permissions,
   state::{action_states, db_client},
   sync::{
-    ResourceSyncTrait,
+    ResourceSyncTrait, SyncUpdates,
     deploy::{
       SyncDeployParams, build_deploy_cache, deploy_from_cache,
     },
@@ -173,11 +176,27 @@ impl Resolve<ExecuteArgs> for RunSync {
         .collect::<Vec<_>>()
     });
 
+    // The full (unfiltered) maps are used to build the deploy cache,
+    // so 'after' dependencies resolve and existing resources
+    // are never mistaken for "deploy on creation".
     let deployments_by_name = all_resources
       .deployments
       .values()
+      .map(|deployment| (deployment.name.clone(), deployment.clone()))
+      .collect::<HashMap<_, _>>();
+    let stacks_by_name = all_resources
+      .stacks
+      .values()
+      .map(|stack| (stack.name.clone(), stack.clone()))
+      .collect::<HashMap<_, _>>();
+
+    // The names which match the (optional) resource type / names / tags
+    // filters. Only these are deployed by a (partial) RunSync.
+    let included_deployments = resources
+      .deployments
+      .iter()
       .filter(|deployment| {
-        Deployment::include_resource(
+        Deployment::include_resource_partial(
           &deployment.name,
           &deployment.config,
           match_resource_type,
@@ -187,13 +206,13 @@ impl Resolve<ExecuteArgs> for RunSync {
           &sync.config.match_tags,
         )
       })
-      .map(|deployment| (deployment.name.clone(), deployment.clone()))
-      .collect::<HashMap<_, _>>();
-    let stacks_by_name = all_resources
+      .map(|deployment| deployment.name.clone())
+      .collect::<HashSet<_>>();
+    let included_stacks = resources
       .stacks
-      .values()
+      .iter()
       .filter(|stack| {
-        Stack::include_resource(
+        Stack::include_resource_partial(
           &stack.name,
           &stack.config,
           match_resource_type,
@@ -203,16 +222,25 @@ impl Resolve<ExecuteArgs> for RunSync {
           &sync.config.match_tags,
         )
       })
-      .map(|stack| (stack.name.clone(), stack.clone()))
-      .collect::<HashMap<_, _>>();
+      .map(|stack| stack.name.clone())
+      .collect::<HashSet<_>>();
 
-    let deploy_cache = build_deploy_cache(SyncDeployParams {
+    let deploy_cache: Vec<_> = build_deploy_cache(SyncDeployParams {
       deployments: &resources.deployments,
       deployment_map: &deployments_by_name,
       stacks: &resources.stacks,
       stack_map: &stacks_by_name,
     })
-    .await?;
+    .await?
+    .into_iter()
+    .filter(|entry| match &entry.target {
+      ResourceTarget::Deployment(name) => {
+        included_deployments.contains(name)
+      }
+      ResourceTarget::Stack(name) => included_stacks.contains(name),
+      _ => false,
+    })
+    .collect();
 
     let delete = sync.config.managed || sync.config.delete;
 
@@ -319,6 +347,47 @@ impl Resolve<ExecuteArgs> for RunSync {
       return Ok(update);
     }
 
+    // Deletes are run in their own pass after all creates / updates,
+    // in reverse dependency order (eg. Deployments are deleted,
+    // destroying their containers, before the Server they run on).
+    macro_rules! split_deltas {
+      ($(($deltas:ident, $updates:ident, $deletes:ident)),* $(,)?) => {
+        $( let ($updates, $deletes) = $deltas.split(); )*
+      };
+    }
+    split_deltas!(
+      (server_deltas, server_updates, server_deletes),
+      (swarm_deltas, swarm_updates, swarm_deletes),
+      (stack_deltas, stack_updates, stack_deletes),
+      (deployment_deltas, deployment_updates, deployment_deletes),
+      (build_deltas, build_updates, build_deletes),
+      (repo_deltas, repo_updates, repo_deletes),
+      (procedure_deltas, procedure_updates, procedure_deletes),
+      (action_deltas, action_updates, action_deletes),
+      (builder_deltas, builder_updates, builder_deletes),
+      (alerter_deltas, alerter_updates, alerter_deletes),
+      (
+        resource_sync_deltas,
+        resource_sync_updates,
+        resource_sync_deletes
+      ),
+    );
+
+    // The running sync cannot update / delete itself while its
+    // action guard is held. Its own update is applied after the
+    // guard is released below, and self deletion is refused.
+    let mut resource_sync_updates = resource_sync_updates;
+    let self_update = resource_sync_updates
+      .to_update
+      .iter()
+      .position(|item| item.id == sync.id)
+      .map(|i| resource_sync_updates.to_update.remove(i));
+    let mut resource_sync_deletes = resource_sync_deletes;
+    let self_delete = resource_sync_deletes
+      .iter()
+      .position(|name| name == &sync.name)
+      .map(|i| resource_sync_deletes.remove(i));
+
     // =====================================================
     // The ordering these are executed does matter, since
     // latter resources may depend on prior synced resources
@@ -347,57 +416,104 @@ impl Resolve<ExecuteArgs> for RunSync {
 
     maybe_extend(
       &mut update.logs,
-      Server::execute_sync_updates(server_deltas).await,
+      Server::execute_sync_updates(server_updates).await,
     );
     maybe_extend(
       &mut update.logs,
-      Alerter::execute_sync_updates(alerter_deltas).await,
-    );
-    maybe_extend(
-      &mut update.logs,
-      Action::execute_sync_updates(action_deltas).await,
+      Action::execute_sync_updates(action_updates).await,
     );
 
     // Depends on server
     maybe_extend(
       &mut update.logs,
-      Swarm::execute_sync_updates(swarm_deltas).await,
+      Swarm::execute_sync_updates(swarm_updates).await,
     );
     // Depends on server
     maybe_extend(
       &mut update.logs,
-      Builder::execute_sync_updates(builder_deltas).await,
+      Builder::execute_sync_updates(builder_updates).await,
     );
     // Depends on server / builder
     maybe_extend(
       &mut update.logs,
-      Repo::execute_sync_updates(repo_deltas).await,
+      Repo::execute_sync_updates(repo_updates).await,
     );
 
     // Depends on builder / repo
     maybe_extend(
       &mut update.logs,
-      Build::execute_sync_updates(build_deltas).await,
+      Build::execute_sync_updates(build_updates).await,
     );
     // Depends on server / repo
     maybe_extend(
       &mut update.logs,
-      Stack::execute_sync_updates(stack_deltas).await,
+      Stack::execute_sync_updates(stack_updates).await,
     );
     // Depends on repo
     maybe_extend(
       &mut update.logs,
-      ResourceSync::execute_sync_updates(resource_sync_deltas).await,
+      ResourceSync::execute_sync_updates(resource_sync_updates).await,
     );
     // Depends on server / build
     maybe_extend(
       &mut update.logs,
-      Deployment::execute_sync_updates(deployment_deltas).await,
+      Deployment::execute_sync_updates(deployment_updates).await,
+    );
+    // Alerter resource filters can reference any resource
+    maybe_extend(
+      &mut update.logs,
+      Alerter::execute_sync_updates(alerter_updates).await,
     );
     // Depends on everything
     maybe_extend(
       &mut update.logs,
-      Procedure::execute_sync_updates(procedure_deltas).await,
+      Procedure::execute_sync_updates(procedure_updates).await,
+    );
+
+    // Deletes in reverse dependency order
+    maybe_extend(
+      &mut update.logs,
+      Procedure::execute_sync_deletes(procedure_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      Alerter::execute_sync_deletes(alerter_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      Deployment::execute_sync_deletes(deployment_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      ResourceSync::execute_sync_deletes(resource_sync_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      Stack::execute_sync_deletes(stack_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      Build::execute_sync_deletes(build_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      Repo::execute_sync_deletes(repo_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      Builder::execute_sync_deletes(builder_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      Swarm::execute_sync_deletes(swarm_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      Action::execute_sync_deletes(action_deletes).await,
+    );
+    maybe_extend(
+      &mut update.logs,
+      Server::execute_sync_deletes(server_deletes).await,
     );
 
     // Execute the deploy cache
@@ -445,11 +561,30 @@ impl Resolve<ExecuteArgs> for RunSync {
       );
     }
 
-    update.finalize();
-
     // Drop action guard before updating
     // clients to requery action state
     drop(action_guard);
+
+    // Apply any update to the running sync itself,
+    // now that its action guard is released.
+    if let Some(self_update) = self_update {
+      maybe_extend(
+        &mut update.logs,
+        ResourceSync::execute_sync_updates(SyncUpdates {
+          to_create: Vec::new(),
+          to_update: vec![self_update],
+        })
+        .await,
+      );
+    }
+    if self_delete.is_some() {
+      update.push_error_log(
+        "Delete ResourceSync",
+        "The running sync cannot delete itself. It must be deleted manually.",
+      );
+    }
+
+    update.finalize();
     update_update(update.clone()).await?;
 
     Ok(update)

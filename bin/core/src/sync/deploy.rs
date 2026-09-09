@@ -32,7 +32,7 @@ use crate::{
     execute::{ExecuteArgs, ExecuteRequest},
     read::ReadArgs,
   },
-  helpers::update::init_execution_update,
+  helpers::update::{handle_resolve_result, init_execution_update},
   state::{deployment_status_cache, stack_status_cache},
 };
 
@@ -97,16 +97,22 @@ pub async fn deploy_from_cache(
               });
 
               let update = init_execution_update(&req, user).await?;
+              let update_id = update.id.clone();
               let ExecuteRequest::Deploy(req) = req else {
                 unreachable!()
               };
-              req
-                .resolve(&ExecuteArgs {
-                  user: user.to_owned(),
-                  update,
-                  task_id: id,
-                })
-                .await
+              handle_resolve_result(
+                req
+                  .resolve(&ExecuteArgs {
+                    user: user.to_owned(),
+                    update,
+                    task_id: id,
+                  })
+                  .await
+                  .map_err(|e| e.error),
+                &update_id,
+              )
+              .await
             }
             ResourceTarget::Stack(name) => {
               let req = ExecuteRequest::DeployStack(DeployStack {
@@ -116,16 +122,22 @@ pub async fn deploy_from_cache(
               });
 
               let update = init_execution_update(&req, user).await?;
+              let update_id = update.id.clone();
               let ExecuteRequest::DeployStack(req) = req else {
                 unreachable!()
               };
-              req
-                .resolve(&ExecuteArgs {
-                  user: user.to_owned(),
-                  update,
-                  task_id: id,
-                })
-                .await
+              handle_resolve_result(
+                req
+                  .resolve(&ExecuteArgs {
+                    user: user.to_owned(),
+                    update,
+                    task_id: id,
+                  })
+                  .await
+                  .map_err(|e| e.error),
+                &update_id,
+              )
+              .await
             }
             _ => unreachable!(),
           }
@@ -141,22 +153,35 @@ pub async fn deploy_from_cache(
     // Log results of deploy
     for (target, reason, res) in res {
       let (resource, name) = target.extract_variant_id();
-      if let Err(e) = res {
-        has_error = true;
-        log.push_str(&format!(
-          "\n{}: failed to deploy {resource} '{}' in round {} | {:#}",
-          colored("ERROR", Color::Red),
-          bold(name),
-          bold(round),
-          e.error
-        ));
-      } else {
-        log.push_str(&format!(
-          "\n{}: deployed {resource} '{}' in round {} with reason: {reason}",
-          muted("INFO"),
-          bold(name),
-          bold(round)
-        ));
+      match res {
+        Err(e) => {
+          has_error = true;
+          log.push_str(&format!(
+            "\n{}: failed to deploy {resource} '{}' in round {} | {e:#}",
+            colored("ERROR", Color::Red),
+            bold(name),
+            bold(round),
+          ));
+        }
+        // A finished execution with success = false is a failed deploy.
+        Ok(update) if !update.success => {
+          has_error = true;
+          log.push_str(&format!(
+            "\n{}: failed to deploy {resource} '{}' in round {} | see update {}",
+            colored("ERROR", Color::Red),
+            bold(name),
+            bold(round),
+            update.id
+          ));
+        }
+        Ok(_) => {
+          log.push_str(&format!(
+            "\n{}: deployed {resource} '{}' in round {} with reason: {reason}",
+            muted("INFO"),
+            bold(name),
+            bold(round)
+          ));
+        }
       }
     }
 
@@ -346,6 +371,9 @@ fn build_cache_for_deployment<'a>(
         Deployment::validate_diff(&mut diff);
         // Needs to only check config fields that affect docker run
         let changed = diff.server_id.is_some()
+          || diff.swarm_id.is_some()
+          || diff.custom_name.is_some()
+          || diff.replicas.is_some()
           || diff.image.is_some()
           || diff.image_registry_account.is_some()
           || diff.skip_secret_interp.is_some()
@@ -389,13 +417,28 @@ fn build_cache_for_deployment<'a>(
     if let DeploymentImage::Build { build_id, version } =
       &original.config.image
     {
-      // check if version is none, ie use latest build
+      let deployed_version = status
+        .container
+        .as_ref()
+        .and_then(|c| c.image.as_ref()?.split(':').next_back())
+        .unwrap_or("0.0.0");
       if !version.is_none() {
-        let deployed_version = status
-          .container
-          .as_ref()
-          .and_then(|c| c.image.as_ref()?.split(':').next_back())
-          .unwrap_or("0.0.0");
+        // Pinned to a specific build version.
+        // Only redeploy if the deployed tag differs from the pin.
+        let pinned = version.to_string();
+        if deployed_version != pinned {
+          cache.insert(
+            target,
+            Some((
+              format!("deployed version does not match pinned version: {pinned}"),
+              after,
+            )),
+          );
+          return Ok(());
+        }
+      } else {
+        // Tracking the latest build version, redeploy
+        // if the build has a newer version than deployed.
         match build_version_cache.get(build_id) {
           Some(version) if deployed_version != version => {
             cache.insert(
@@ -578,6 +621,9 @@ fn build_cache_for_stack<'a>(
         Stack::validate_diff(&mut diff);
         // Needs to only check config fields that affect docker compose command
         let changed = diff.server_id.is_some()
+          || diff.swarm_id.is_some()
+          || diff.ignore_services.is_some()
+          || diff.config_files.is_some()
           || diff.project_name.is_some()
           || diff.run_directory.is_some()
           || diff.file_paths.is_some()
@@ -783,7 +829,7 @@ fn get_after_as_resource_targets(
       None => {
         if deployments
           .iter()
-          .any(|deployment| deployment.name.as_str() == resource_name)
+          .any(|deployment| deployment.name.as_str() == name)
         {
           Ok(ResourceTarget::Deployment(name.clone()))
         } else {
@@ -792,7 +838,7 @@ fn get_after_as_resource_targets(
             None => {
               if stacks
                 .iter()
-                .any(|stack| stack.name.as_str() == resource_name)
+                .any(|stack| stack.name.as_str() == name)
               {
                 Ok(ResourceTarget::Stack(name.clone()))
               } else {

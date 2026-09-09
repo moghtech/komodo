@@ -10,7 +10,7 @@ use komodo_client::entities::{
 };
 use partial_derive2::MaybeNone;
 
-use super::ResourceSyncTrait;
+use super::{ResourceSyncTrait, normalize_tag_names};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
@@ -76,6 +76,8 @@ pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
   }
 
   for mut proposed_resource in resources {
+    proposed_resource.tags =
+      normalize_tag_names(&proposed_resource.tags, id_to_tags);
     match current_map.get(&proposed_resource.name) {
       Some(current_resource) => {
         // First merge toml resource config (partial) onto default resource config.
@@ -106,11 +108,12 @@ pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
           .collect::<Vec<_>>();
 
         // Only proceed if there are any fields to update,
-        // or a change to tags / description
+        // or a change to tags / description / template
         if diff.is_none()
           && proposed_resource.description
             == current_resource.description
           && proposed_resource.tags == current_tags
+          && proposed_resource.template == current_resource.template
         {
           continue;
         }

@@ -1,16 +1,29 @@
 use database::mungos::mongodb::Collection;
 use komodo_client::entities::{
   Operation, ResourceTarget, ResourceTargetVariant,
+  action::Action,
   alerter::{
     Alerter, AlerterConfig, AlerterConfigDiff, AlerterListItem,
     AlerterListItemInfo, AlerterQuerySpecifics, PartialAlerterConfig,
   },
+  build::Build,
+  builder::Builder,
+  deployment::Deployment,
+  permission::PermissionLevel,
+  procedure::Procedure,
+  repo::Repo,
   resource::Resource,
+  server::Server,
+  stack::Stack,
+  swarm::Swarm,
+  sync::ResourceSync,
   update::Update,
   user::User,
 };
 
 use crate::state::db_client;
+
+use super::get_check_permissions;
 
 impl super::KomodoResource for Alerter {
   type Config = AlerterConfig;
@@ -64,10 +77,10 @@ impl super::KomodoResource for Alerter {
   }
 
   async fn validate_create_config(
-    _config: &mut Self::PartialConfig,
-    _user: &User,
+    config: &mut Self::PartialConfig,
+    user: &User,
   ) -> anyhow::Result<()> {
-    Ok(())
+    validate_config(config, user).await
   }
 
   async fn post_create(
@@ -85,10 +98,10 @@ impl super::KomodoResource for Alerter {
 
   async fn validate_update_config(
     _id: &str,
-    _config: &mut Self::PartialConfig,
-    _user: &User,
+    config: &mut Self::PartialConfig,
+    user: &User,
   ) -> anyhow::Result<()> {
-    Ok(())
+    validate_config(config, user).await
   }
 
   async fn post_update(
@@ -123,4 +136,61 @@ impl super::KomodoResource for Alerter {
   ) -> anyhow::Result<()> {
     Ok(())
   }
+}
+
+/// The alert resource filters are matched against alert targets by id,
+/// but may be given by name (eg. from sync toml). Resolve them to ids.
+#[instrument("ValidateAlerterConfig", skip_all)]
+async fn validate_config(
+  config: &mut PartialAlerterConfig,
+  user: &User,
+) -> anyhow::Result<()> {
+  if let Some(resources) = &mut config.resources {
+    resolve_targets(resources, user).await?;
+  }
+  if let Some(resources) = &mut config.except_resources {
+    resolve_targets(resources, user).await?;
+  }
+  Ok(())
+}
+
+async fn resolve_targets(
+  targets: &mut [ResourceTarget],
+  user: &User,
+) -> anyhow::Result<()> {
+  for target in targets {
+    macro_rules! resolve_target_id {
+      ($(($Variant:ident, $Type:ty)),* $(,)?) => {
+        match target {
+          $(
+            ResourceTarget::$Variant(id) => {
+              *id = get_check_permissions::<$Type>(
+                id,
+                user,
+                PermissionLevel::Read.attach(),
+              )
+              .await?
+              .id;
+            }
+          )*
+          ResourceTarget::System(_) => {}
+        }
+      };
+    }
+    // New resource types need to be added here manually.
+    resolve_target_id!(
+      (Server, Server),
+      (Swarm, Swarm),
+      (Stack, Stack),
+      (Deployment, Deployment),
+      (Build, Build),
+      (Repo, Repo),
+      (Procedure, Procedure),
+      (Action, Action),
+      (ResourceSync, ResourceSync),
+      (Builder, Builder),
+      (Alerter, Alerter),
+    );
+  }
+  Ok(())
 }
