@@ -73,6 +73,7 @@ export type ReadResponses = {
   SearchStackLog: Types.SearchStackLogResponse;
   InspectStackContainer: Types.InspectStackContainerResponse;
   InspectStackSwarmService: Types.InspectStackSwarmServiceResponse;
+  InspectStackSwarmInfo: Types.InspectStackSwarmInfoResponse;
   ListStacks: Types.ListStacksResponse;
   ListFullStacks: Types.ListFullStacksResponse;
   ListStackServices: Types.ListStackServicesResponse;

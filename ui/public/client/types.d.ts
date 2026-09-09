@@ -799,6 +799,8 @@ export interface BuildListItemInfo {
     version: Version;
     /** The builder attached to build. */
     builder_id: string;
+    /** The name of the builder attached to build. */
+    builder_name?: string;
     /** Whether build is in files on host mode. */
     files_on_host: boolean;
     /** Whether build has UI defined dockerfile contents */
@@ -1320,6 +1322,11 @@ export interface UserTotpConfig {
     confirmed_at: I64;
     /** Hashed recovery codes. */
     recovery_codes: string[];
+    /**
+     * The last accepted TOTP time step, to reject reuse
+     * of an already accepted code within its window.
+     */
+    last_step?: I64;
 }
 export type JsonValue = any;
 export interface UserPasskeyConfig {
@@ -5066,6 +5073,12 @@ export interface ApiKey {
     created_at: I64;
     /** Expiry of key, or 0 if never expires */
     expires: I64;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests using this api key are accepted.
+     * Empty (the default) means all ips are allowed.
+     */
+    cidr_whitelist?: string[];
 }
 export type ListApiKeysForServiceUserResponse = ApiKey[];
 export type ListApiKeysResponse = ApiKey[];
@@ -5262,6 +5275,8 @@ export interface RepoListItemInfo {
     server_name?: string;
     /** The builder that builds the repo. */
     builder_id: string;
+    /** The name of the builder that builds the repo. */
+    builder_name?: string;
     /** Repo last cloned / pulled timestamp in ms. */
     last_pulled_at: I64;
     /** Repo last built timestamp in ms. */
@@ -6833,6 +6848,12 @@ export interface CreateApiKeyForServiceUser {
      * Default is 0, which means no expiry.
      */
     expires?: I64;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests using this api key are accepted.
+     * Empty (the default) means all ips are allowed.
+     */
+    cidr_whitelist?: string[];
 }
 /** Create a build. Response: [Build]. */
 export interface CreateBuild {
@@ -11703,6 +11724,9 @@ export type ReadRequest = {
 } | {
     type: "InspectStackSwarmService";
     params: InspectStackSwarmService;
+} | {
+    type: "InspectStackSwarmInfo";
+    params: InspectStackSwarmInfo;
 } | {
     type: "ListStacks";
     params: ListStacks;

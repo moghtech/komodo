@@ -107,7 +107,7 @@ export function KomodoClient(url, options) {
         }
     };
     const core_version = () => read("GetVersion", {}).then((res) => res.version);
-    const get_update_websocket = ({ on_update, on_login, on_open, on_close, }) => {
+    const get_update_websocket = ({ on_update, on_login, on_open, on_close, on_invalid_user, }) => {
         const ws = new WebSocket(url.replace("http", "ws") + "/ws/update");
         // Handle login on websocket open
         ws.addEventListener("open", () => {
@@ -131,7 +131,22 @@ export function KomodoClient(url, options) {
         ws.addEventListener("message", ({ data }) => {
             if (data == "LOGGED_IN")
                 return on_login?.();
-            on_update(JSON.parse(data));
+            let message;
+            try {
+                message = JSON.parse(data);
+            }
+            catch {
+                // eg. the "[401]: ..." login failure text
+                return on_invalid_user?.(String(data));
+            }
+            // Control frame sent by Core before it closes the socket
+            // when the user is no longer valid (disabled / deleted).
+            if (message?.type === "INVALID_USER") {
+                return on_invalid_user?.(message.msg);
+            }
+            if (!message?.target || !message?.operation)
+                return;
+            on_update(message);
         });
         if (on_close) {
             ws.addEventListener("close", on_close);

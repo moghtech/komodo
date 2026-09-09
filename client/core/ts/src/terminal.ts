@@ -31,16 +31,16 @@ export const terminal_methods = (url: string, state: ClientState) => {
   } & TerminalCallbacks) => {
     let url_query = connect_terminal_target_query(target);
     if (terminal) {
-      url_query += `&terminal=${terminal}`;
+      url_query += `&terminal=${encodeURIComponent(terminal)}`;
     }
     if (init?.command) {
-      url_query += `&init[command]=${init.command}`;
+      url_query += `&init[command]=${encodeURIComponent(init.command)}`;
     }
     if (init?.recreate) {
-      url_query += `&init[recreate]=${init.recreate}`;
+      url_query += `&init[recreate]=${encodeURIComponent(init.recreate)}`;
     }
     if (init?.mode) {
-      url_query += `&init[mode]=${init.mode}`;
+      url_query += `&init[mode]=${encodeURIComponent(init.mode)}`;
     }
     const ws = new WebSocket(
       url.replace("http", "ws") + "/ws/terminal?" + url_query,
@@ -402,22 +402,27 @@ export const terminal_methods = (url: string, state: ClientState) => {
   };
 };
 
+// Values are user provided (names may contain '&', '#', '+' etc.)
+// and must be encoded to survive the query string.
+const enc = encodeURIComponent;
 const connect_terminal_target_query = (target: TerminalTarget) => {
   const base = `target[type]=${target.type}&`;
   switch (target.type) {
     case "Server":
-      return base + `target[params][server]=${target.params.server}`;
+      return base + `target[params][server]=${enc(target.params.server ?? "")}`;
     case "Container":
       return (
         base +
-        `target[params][server]=${target.params.server}&target[params][container]=${target.params.container}`
+        `target[params][server]=${enc(target.params.server ?? "")}&target[params][container]=${enc(target.params.container ?? "")}`
       );
     case "Stack":
       return (
         base +
-        `target[params][stack]=${target.params.stack}&target[params][service]=${target.params.service}`
+        `target[params][stack]=${enc(target.params.stack ?? "")}&target[params][service]=${enc(target.params.service ?? "")}`
       );
     case "Deployment":
-      return base + `target[params][deployment]=${target.params.deployment}`;
+      return (
+        base + `target[params][deployment]=${enc(target.params.deployment ?? "")}`
+      );
   }
 };

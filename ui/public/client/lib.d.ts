@@ -135,11 +135,13 @@ export declare function KomodoClient(url: string, options: InitOptions): {
      * Connects to update websocket, performs login and attaches handlers,
      * and returns the WebSocket handle.
      */
-    get_update_websocket: ({ on_update, on_login, on_open, on_close, }: {
+    get_update_websocket: ({ on_update, on_login, on_open, on_close, on_invalid_user, }: {
         on_update: (update: UpdateListItem) => void;
         on_login?: () => void;
         on_open?: () => void;
         on_close?: () => void;
+        /** The user is no longer valid (disabled / deleted / bad credentials). */
+        on_invalid_user?: (msg: any) => void;
     }) => WebSocket;
     /**
      * Subscribes to the update websocket with automatic reconnect loop.
