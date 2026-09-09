@@ -46,9 +46,13 @@ pub mod client;
 pub mod server;
 
 #[derive(Default)]
-pub struct PeripheryConnections(
-  CloneCache<String, Arc<PeripheryConnection>>,
-);
+pub struct PeripheryConnections {
+  connections: CloneCache<String, Arc<PeripheryConnection>>,
+  /// Serializes `insert`, which is a remove + rebuild + insert
+  /// sequence, so two concurrent inserts for the same server
+  /// cannot leave a connection running uncancelled.
+  insert_lock: tokio::sync::Mutex<()>,
+}
 
 impl PeripheryConnections {
   /// Insert a recreated connection.
@@ -62,15 +66,23 @@ impl PeripheryConnections {
     Arc<PeripheryConnection>,
     BufferedReceiver<EncodedTransportMessage>,
   ) {
+    let _lock = self.insert_lock.lock().await;
+
     let (connection, receiver) = if let Some(existing_connection) =
-      self.0.remove(&server_id).await
+      self.connections.remove(&server_id).await
     {
       existing_connection.with_new_args(args)
     } else {
       PeripheryConnection::new(args)
     };
 
-    self.0.insert(server_id, connection.clone()).await;
+    if let Some(displaced) =
+      self.connections.insert(server_id, connection.clone()).await
+    {
+      // Should not happen under the insert lock,
+      // but never leave a displaced connection running.
+      displaced.cancel();
+    }
 
     (connection, receiver)
   }
@@ -79,7 +91,7 @@ impl PeripheryConnections {
     &self,
     server_id: &String,
   ) -> Option<Arc<PeripheryConnection>> {
-    self.0.get(server_id).await
+    self.connections.get(server_id).await
   }
 
   /// Remove and cancel connection
@@ -88,7 +100,7 @@ impl PeripheryConnections {
     server_id: &String,
   ) -> Option<Arc<PeripheryConnection>> {
     self
-      .0
+      .connections
       .remove(server_id)
       .await
       .inspect(|connection| connection.cancel())
