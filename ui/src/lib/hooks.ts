@@ -41,7 +41,7 @@ import { DockerResourceType } from "@/components/docker";
 export function komodo_client() {
   return KomodoClient(KOMODO_BASE_URL, {
     type: "jwt",
-    params: { jwt: MoghAuth.LOGIN_TOKENS.jwt() },
+    params: { jwt: MoghAuth.LOGIN_TOKENS!.jwt() },
   });
 }
 
@@ -49,7 +49,7 @@ export function komodo_client() {
 
 export function useUser() {
   const userReset = useUserReset();
-  const hasJwt = !!MoghAuth.LOGIN_TOKENS.jwt();
+  const hasJwt = !!MoghAuth.LOGIN_TOKENS!.jwt();
 
   const query = useQuery({
     queryKey: ["GetUser"],
@@ -95,7 +95,7 @@ export function useRead<
     "queryFn" | "queryKey"
   >,
 >(type: T, params: P, config?: C) {
-  const hasJwt = !!MoghAuth.LOGIN_TOKENS.jwt();
+  const hasJwt = !!MoghAuth.LOGIN_TOKENS!.jwt();
   return useQuery({
     ...config,
     queryKey: [type, params],
@@ -346,7 +346,7 @@ export function useListItemQuery(
   id: string | undefined,
   refetchInterval: number | false = 15_000,
 ) {
-  const hasJwt = !!MoghAuth.LOGIN_TOKENS.jwt();
+  const hasJwt = !!MoghAuth.LOGIN_TOKENS!.jwt();
   return useQuery({
     queryKey: [`List${type}s`, { query: { names: id ? [id] : [] } }],
     queryFn: () => batchedListItemFetch(type, id!),

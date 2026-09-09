@@ -139,7 +139,7 @@ const RequireAuth = () => {
     return <LoadingScreen />;
   }
 
-  if (!MoghAuth.LOGIN_TOKENS.jwt() || error) {
+  if (!MoghAuth.LOGIN_TOKENS!.jwt() || error) {
     if (location.pathname === "/") {
       return <Navigate to="/login" replace />;
     }

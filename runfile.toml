@@ -15,13 +15,13 @@ alias = "dpo"
 description = "runs periphery --release pointing to .dev/periphery.config.toml and .dev/outbound.periphery.config.toml"
 cmd = "cargo run -p komodo_periphery --release -- -c .dev/periphery.config.toml -c .dev/outbound.periphery.config.toml"
 
-[yarn-install]
-alias = "yi"
+[npm-install]
+alias = "ni"
 description = "downloads latest javacript dependencies for client and ui"
 cmd = """
-cd ui && yarn && \
-cd ../docsite && yarn && \
-cd ../client/core/ts && yarn
+cd client/core/ts && npm install && \
+cd ../../../docsite && npm install && \
+cd ../ui && npm install
 """
 
 [gen-resource-schema]
@@ -34,19 +34,17 @@ cargo xtask generate resource-schema --pretty --file=./ui/public/schema/resource
 [gen-client]
 alias = "gc"
 description = "generates typescript types and build the ts client"
-after = "yarn-install"
+after = "npm-install"
 cmd = """
 node ./client/core/ts/generate_types.mjs && \
-cd ./client/core/ts && yarn build && \
+cd ./client/core/ts && npm run build && \
 cp -r dist/. ../../../ui/public/client/. &&
 cd ../../../ui && node fix_public_client.mjs"""
 
 [link-client]
-description = "yarn links the ts client to the ui"
+description = "installs the ui, symlinking the local ts client (file:../client/core/ts)"
 after = "gen-client"
-cmd = """
-cd ./client/core/ts && yarn link && \
-cd ../../../ui && yarn link komodo_client && yarn"""
+cmd = "cd ./ui && npm install"
 
 [dev-compose]
 description = "deploys dev.compose.yaml"

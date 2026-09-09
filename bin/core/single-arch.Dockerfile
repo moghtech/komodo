@@ -7,12 +7,12 @@ ARG BINARIES_IMAGE=ghcr.io/moghtech/komodo-binaries:2
 FROM ${BINARIES_IMAGE} AS binaries
 
 # Build UI
-FROM node:22.12-alpine AS ui-builder
+FROM node:26-alpine AS ui-builder
 WORKDIR /builder
 COPY ./ui ./ui
-COPY ./client/core/ts ./client
-RUN cd client && yarn && yarn build && yarn link
-RUN cd ui && yarn link komodo_client && yarn && yarn build
+COPY ./client/core/ts ./client/core/ts
+RUN cd client/core/ts && npm ci && npm run build
+RUN cd ui && npm ci && npm run build
 
 FROM debian:trixie-slim
 

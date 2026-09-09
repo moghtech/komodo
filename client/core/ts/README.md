@@ -6,12 +6,6 @@ _A system to build and deploy software across many servers_. [https://komo.do](h
 npm install komodo_client
 ```
 
-or
-
-```sh
-yarn add komodo_client
-```
-
 ```ts
 import { KomodoClient, Types } from "komodo_client";
 

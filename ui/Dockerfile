@@ -1,17 +1,17 @@
-FROM node:22.12-alpine AS builder
+FROM node:26-alpine AS builder
 
 WORKDIR /builder
 
 COPY ./ui ./ui
-COPY ./client/core/ts ./client
+COPY ./client/core/ts ./client/core/ts
 
 # Optionally specify a specific Komodo host.
 ARG VITE_KOMODO_HOST=""
 ENV VITE_KOMODO_HOST=$VITE_KOMODO_HOST
 
-# Build and link the client
-RUN cd client && yarn && yarn build && yarn link
-RUN cd ui && yarn link komodo_client && yarn && yarn build
+# Build the client, then the ui (which links it via `file:../client/core/ts`)
+RUN cd client/core/ts && npm ci && npm run build
+RUN cd ui && npm ci && npm run build
 
 # Copy just the static ui to scratch image
 FROM scratch

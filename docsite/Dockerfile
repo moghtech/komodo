@@ -1,12 +1,12 @@
-FROM node:22.12-alpine AS builder
+FROM node:26-alpine AS builder
 
 ARG DOCSITE_URL
 ARG DOCSITE_BASE_URL=/
 
 WORKDIR /builder
 
-COPY package.json yarn.lock ./
-RUN yarn install --frozen-lockfile
+COPY package.json package-lock.json ./
+RUN npm ci
 
 COPY ./docs ./docs
 COPY ./src ./src
@@ -16,7 +16,7 @@ COPY ./docusaurus.config.ts ./docusaurus.config.ts
 COPY ./sidebars.ts ./sidebars.ts
 COPY ./tsconfig.json ./tsconfig.json
 
-RUN DOCSITE_URL=${DOCSITE_URL} DOCSITE_BASE_URL=${DOCSITE_BASE_URL} yarn build
+RUN DOCSITE_URL=${DOCSITE_URL} DOCSITE_BASE_URL=${DOCSITE_BASE_URL} npm run build
 
 FROM caddy:latest
 
