@@ -1428,10 +1428,12 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
     params: { skip_auto_update: false },
     Component: ({ params, setParams, disabled }) => (
       <Group
-        style={{ cursor: "pointer" }}
-        onClick={() =>
-          setParams({ skip_auto_update: !params.skip_auto_update })
-        }
+        style={{ cursor: !disabled ? "pointer" : undefined }}
+        onClick={() => {
+          if (!disabled) {
+            setParams({ skip_auto_update: !params.skip_auto_update });
+          }
+        }}
       >
         <Switch checked={params.skip_auto_update} disabled={disabled} />
         Skip redeploy

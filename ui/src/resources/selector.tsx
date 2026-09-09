@@ -81,7 +81,7 @@ export default function ResourceSelector({
           (!state || (r.info as any).state === state) &&
           (!excludeIds || r.id === selected || !excludeIds?.includes(r.id)),
       ) ?? []) as Array<Types.ResourceListItem<any>>,
-    [__resources],
+    [__resources, state, excludeIds, selected],
   );
 
   useEffect(() => {

@@ -15,7 +15,9 @@ export default function UrlBuilderConfig({ id }: { id: string }) {
 
   if (!config) return null;
 
-  const disabled = !canWrite;
+  const global_disabled =
+    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
+  const disabled = global_disabled || !canWrite;
   const params = config.params as Types.UrlBuilderConfig;
   const address = update.address ?? params.address;
   const tls_address = !!address && !address.startsWith("ws://");

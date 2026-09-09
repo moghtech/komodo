@@ -51,7 +51,7 @@ export default function BuildTabs({ id }: { id: string }) {
         icon: ICONS.Deployment,
       },
     ],
-    [deploymentsDisabled],
+    [deploymentsDisabled, showInfo],
   );
 
   const Selector = (

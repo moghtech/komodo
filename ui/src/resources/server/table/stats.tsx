@@ -27,6 +27,9 @@ export default function StatsServerTable({
     <DataTable
       {...boxProps}
       manualSorting={!!onServerSort}
+      // Descending first (highest usage on top), the applied
+      // direction must match the header indicator.
+      sortDescFirst
       onSortingStateChange={
         onServerSort &&
         ((sorting) => {
@@ -35,8 +38,7 @@ export default function StatsServerTable({
             sort
               ? {
                   sort_by: sort.id,
-                  // Descending first
-                  sort_desc: !sort.desc,
+                  sort_desc: sort.desc,
                 }
               : {},
           );

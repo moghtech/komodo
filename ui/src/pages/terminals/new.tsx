@@ -309,7 +309,10 @@ function CreateContainerTerminal({
   };
   useEffect(() => {
     if (changed) return;
-    setParams({ ...params, server: firstServer });
+    // Use the raw setter here: the wrapped one marks the value
+    // as user-changed, which would block applying the default
+    // when the list query resolves after mount.
+    _setParams({ ...params, server: firstServer });
   }, [opened, firstServer]);
   return (
     <CreateTerminalLayout
@@ -393,7 +396,10 @@ function CreateStackServiceTerminal({
   };
   useEffect(() => {
     if (changed) return;
-    setParams({ ...params, stack: firstStack });
+    // Use the raw setter here: the wrapped one marks the value
+    // as user-changed, which would block applying the default
+    // when the list query resolves after mount.
+    _setParams({ ...params, stack: firstStack });
   }, [opened, firstStack]);
   return (
     <CreateTerminalLayout

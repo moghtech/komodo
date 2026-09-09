@@ -21,8 +21,10 @@ export default function TimezoneSelector({
       {...selectProps}
       value={timezone}
       onChange={(tz) => {
-        if (!tz) return;
-        onChange(tz as Types.IanaTimezone);
+        // Empty string is the valid "Default (Core TZ)" option,
+        // only null (cleared) is ignored.
+        if (tz === null) return;
+        onChange(tz as "" | Types.IanaTimezone);
       }}
       data={[
         { value: "", label: `Default (${coreTz})` },

@@ -45,14 +45,15 @@ export default function TagMultiSelector({
       <Tags
         tagIds={
           tags
-            ?.filter((tag) => value.includes(tag.name))
-            .map((tag) => tag.name) ?? []
+            ?.filter((tag) =>
+              value.includes(useName ? tag.name : tag._id?.$oid!),
+            )
+            .map((tag) => (useName ? tag.name : tag._id?.$oid!)) ?? []
         }
         onBadgeClick={
           disabled
             ? undefined
-            : (toRemove) =>
-                onChange(value.filter((tagName) => tagName !== toRemove))
+            : (toRemove) => onChange(value.filter((v) => v !== toRemove))
         }
         icon={<CircleMinus size="1rem" />}
         fz="1rem"

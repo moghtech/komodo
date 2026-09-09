@@ -76,7 +76,7 @@ export default function ServerTabs({ id }: { id: string }) {
         icon: ICONS.Terminal,
       },
     ],
-    [noResources, terminalDisabled],
+    [noResources, terminalDisabled, notReachable],
   );
 
   const Selector = (

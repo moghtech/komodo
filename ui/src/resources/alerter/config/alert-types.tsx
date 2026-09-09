@@ -49,6 +49,7 @@ export default function AlerterConfigAlertTypes({
       <Group wrap="nowrap">
         <Select
           placeholder="Add Filter"
+          disabled={disabled}
           value={null}
           onChange={(type) =>
             set([...alertTypes, type as Types.AlertData["type"]])

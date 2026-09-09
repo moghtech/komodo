@@ -55,7 +55,7 @@ export default function SwarmSecretEditSection({
       error={
         isError
           ? "Failed to inspect swarm secret."
-          : !secret
+          : !inspect
             ? `No swarm secret found with given name: ${secret}`
             : undefined
       }

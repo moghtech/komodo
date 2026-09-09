@@ -24,7 +24,7 @@ export default function SwarmStackTabs({
   intent,
 }: SwarmStackTabsProps) {
   const [_view, setView] = useLocalStorage<SwarmStackTabsView>({
-    key: `swarm-${swarm.id}-stack-${stack}-tabs-v2`,
+    key: `swarm-${swarm.id}-stack-${stack.Name}-tabs-v2`,
     defaultValue: "Services",
   });
   const _search = useState("");

@@ -109,10 +109,11 @@ export const DestroyStack = ({
       : undefined) ?? Types.ContainerStateStatusEnum.Empty;
 
   if (
-    !stack || service !== undefined
+    !stack ||
+    (service !== undefined
       ? container_state === Types.ContainerStateStatusEnum.Empty
       : state === undefined ||
-        [Types.StackState.Unknown, Types.StackState.Down].includes(state!)
+        [Types.StackState.Unknown, Types.StackState.Down].includes(state!))
   ) {
     return null;
   }

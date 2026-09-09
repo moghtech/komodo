@@ -79,19 +79,20 @@ export default function SwarmConfig({
                             clearable={false}
                           />
                           {!disabled && (
-                            <ActionIcon variant="filled" color="red">
-                              <ICONS.Remove
-                                size="1rem"
-                                onClick={() =>
-                                  set({
-                                    server_ids: [
-                                      ...serverIds?.filter(
-                                        (_, i) => i !== index,
-                                      ),
-                                    ],
-                                  })
-                                }
-                              />
+                            <ActionIcon
+                              variant="filled"
+                              color="red"
+                              onClick={() =>
+                                set({
+                                  server_ids: [
+                                    ...serverIds?.filter(
+                                      (_, i) => i !== index,
+                                    ),
+                                  ],
+                                })
+                              }
+                            >
+                              <ICONS.Remove size="1rem" />
                             </ActionIcon>
                           )}
                         </Group>

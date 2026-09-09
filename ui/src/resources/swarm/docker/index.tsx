@@ -44,19 +44,7 @@ export default function SwarmDockerResources({
     defaultValue: "Nodes",
   });
 
-  if (state === Types.SwarmState.Unknown) {
-    return (
-      <Section titleOther={titleOther}>
-        <Center h="20vh">
-          <Stack align="center" justify="center" gap="0">
-            <Text fz="h2">Swarm unreachable</Text>
-            <Text c="dimmed">Docker resources are not available</Text>
-          </Stack>
-        </Center>
-      </Section>
-    );
-  }
-
+  // Hooks must run on every render, before any early return.
   const tabsNoContent = useMemo<TabNoContent[]>(
     () => [
       {
@@ -86,6 +74,20 @@ export default function SwarmDockerResources({
     ],
     [],
   );
+
+  if (state === Types.SwarmState.Unknown) {
+    return (
+      <Section titleOther={titleOther}>
+        <Center h="20vh">
+          <Stack align="center" justify="center" gap="0">
+            <Text fz="h2">Swarm unreachable</Text>
+            <Text c="dimmed">Docker resources are not available</Text>
+          </Stack>
+        </Center>
+      </Section>
+    );
+  }
+
 
   const Selector = (
     <MobileFriendlyTabsSelector

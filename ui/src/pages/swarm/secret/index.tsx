@@ -42,7 +42,7 @@ export default function SwarmSecret() {
       }
     >
       <ResourceSubPage
-        entityTypeName="Swarm Config"
+        entityTypeName="Swarm Secret"
         parentType="Swarm"
         parentId={swarmId}
         name={secret?.Spec?.Name}

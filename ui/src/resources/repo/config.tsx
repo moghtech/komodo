@@ -254,7 +254,7 @@ export default function RepoConfig({
           },
           {
             label: "Webhooks",
-            description: `Copy the webhook given here, and  your ${webhookIntegration}-style repo provider to send webhooks to Komodo`,
+            description: `Copy the webhook given here, and configure your ${webhookIntegration}-style repo provider to send webhooks to Komodo`,
             fields: {
               ["Guard" as any]: () => {
                 if (update.branch ?? config.branch) {

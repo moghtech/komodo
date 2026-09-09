@@ -81,7 +81,13 @@ export default function DeploymentTabs({ id }: { id: string }) {
         disabled: terminalDisabled,
       },
     ],
-    [logsDisabled, inspectDisabled, terminalDisabled, info?.swarm_id],
+    [
+      logsDisabled,
+      inspectDisabled,
+      terminalDisabled,
+      info?.swarm_id,
+      downOrUnknown,
+    ],
   );
 
   const Selector = (

@@ -28,7 +28,7 @@ export default function SwarmNodeTabs({
   intent,
 }: SwarmNodeTabsProps) {
   const [_view, setView] = useLocalStorage<SwarmNodeTabsView>({
-    key: `swarm-${swarm.id}-node-${node}-tabs-v1`,
+    key: `swarm-${swarm.id}-node-${_node}-tabs-v1`,
     defaultValue: "Tasks",
   });
   const { specificInspect } = usePermissions({

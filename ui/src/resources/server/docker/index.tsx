@@ -38,20 +38,7 @@ export default function ServerDockerResources({
     key: "server-info-view-v1",
     defaultValue: "Containers",
   });
-
-  if ([Types.ServerState.NotOk, Types.ServerState.Disabled].includes(state)) {
-    return (
-      <Section titleOther={titleOther}>
-        <Center h="20vh">
-          <Stack align="center" justify="center" gap="0">
-            <Text fz="h2">Server unreachable</Text>
-            <Text c="dimmed">Docker resources are not available</Text>
-          </Stack>
-        </Center>
-      </Section>
-    );
-  }
-
+  
   const tabsNoContent = useMemo<TabNoContent[]>(
     () => [
       {
@@ -73,6 +60,20 @@ export default function ServerDockerResources({
     ],
     [],
   );
+
+  if ([Types.ServerState.NotOk, Types.ServerState.Disabled].includes(state)) {
+    return (
+      <Section titleOther={titleOther}>
+        <Center h="20vh">
+          <Stack align="center" justify="center" gap="0">
+            <Text fz="h2">Server unreachable</Text>
+            <Text c="dimmed">Docker resources are not available</Text>
+          </Stack>
+        </Center>
+      </Section>
+    );
+  }
+
 
   const Selector = (
     <MobileFriendlyTabsSelector

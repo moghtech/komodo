@@ -56,7 +56,7 @@ export default function SwarmConfigEditSection({
       error={
         isError
           ? "Failed to inspect swarm config."
-          : !config
+          : !inspect
             ? `No swarm config found with given name: ${config}`
             : undefined
       }

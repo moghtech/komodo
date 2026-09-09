@@ -92,6 +92,38 @@ export default function AlerterConfigResources({
         ? true
         : false,
     })) ?? []),
+    // Alerts also target these resource types
+    // (ActionFailed, ProcedureFailed, AwsBuilderTerminationFailed).
+    ...(resourcesMap.Action?.map((action) => ({
+      type: "Action",
+      id: action.id,
+      name: action.name.toLowerCase(),
+      enabled: resources.find(
+        (r) => r.type === "Action" && r.id === action.id,
+      )
+        ? true
+        : false,
+    })) ?? []),
+    ...(resourcesMap.Procedure?.map((procedure) => ({
+      type: "Procedure",
+      id: procedure.id,
+      name: procedure.name.toLowerCase(),
+      enabled: resources.find(
+        (r) => r.type === "Procedure" && r.id === procedure.id,
+      )
+        ? true
+        : false,
+    })) ?? []),
+    ...(resourcesMap.Builder?.map((builder) => ({
+      type: "Builder",
+      id: builder.id,
+      name: builder.name.toLowerCase(),
+      enabled: resources.find(
+        (r) => r.type === "Builder" && r.id === builder.id,
+      )
+        ? true
+        : false,
+    })) ?? []),
   ];
 
   const [opened, { open, close }] = useDisclosure();

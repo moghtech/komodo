@@ -181,7 +181,7 @@ export const SwarmComponents: RequiredResourceComponents<
         <SwarmHeaderInfo<Types.SwarmConfigListItem>
           swarmId={id}
           type="Config"
-          resourceId={(config) => config.ID}
+          resourceId={(config) => config.Name}
           resourceName={(config) => config.Name}
           resourceState={(config) => (config.InUse ? "In Use" : "Unused")}
           resourceStateIntent={(config) => (config.InUse ? "Good" : "Critical")}
@@ -193,7 +193,7 @@ export const SwarmComponents: RequiredResourceComponents<
         <SwarmHeaderInfo<Types.SwarmSecretListItem>
           swarmId={id}
           type="Secret"
-          resourceId={(secret) => secret.ID}
+          resourceId={(secret) => secret.Name}
           resourceName={(secret) => secret.Name}
           resourceState={(secret) => (secret.InUse ? "In Use" : "Unused")}
           resourceStateIntent={(secret) => (secret.InUse ? "Good" : "Critical")}

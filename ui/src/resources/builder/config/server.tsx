@@ -19,7 +19,9 @@ export default function ServerBuilderConfig({ id }: { id: string }) {
   const { mutateAsync } = useWrite("UpdateBuilder");
   if (!config) return null;
 
-  const disabled = !canWrite;
+  const global_disabled =
+    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
+  const disabled = global_disabled || !canWrite;
 
   return (
     <Config
@@ -70,19 +72,20 @@ export default function ServerBuilderConfig({ id }: { id: string }) {
                             clearable={false}
                           />
                           {!disabled && (
-                            <ActionIcon variant="filled" color="red">
-                              <ICONS.Remove
-                                size="1rem"
-                                onClick={() =>
-                                  set({
-                                    server_ids: [
-                                      ...serverIds?.filter(
-                                        (_, i) => i !== index,
-                                      ),
-                                    ],
-                                  })
-                                }
-                              />
+                            <ActionIcon
+                              variant="filled"
+                              color="red"
+                              onClick={() =>
+                                set({
+                                  server_ids: [
+                                    ...serverIds?.filter(
+                                      (_, i) => i !== index,
+                                    ),
+                                  ],
+                                })
+                              }
+                            >
+                              <ICONS.Remove size="1rem" />
                             </ActionIcon>
                           )}
                         </Group>
