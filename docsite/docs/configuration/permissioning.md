@@ -23,6 +23,16 @@ There are 4 permission levels a user / group can be given on a Resource:
 
  4. **Write**. The user has full config write access to the resource, **they can execute any actions, update the configuration, and delete the resource**.
 
+:::warning
+**Write on an `Action` or `Resource Sync` is equivalent giving Admin.**
+
+An `Action` executes its user-provided code with an API key for the built-in `Action` user, and a `Resource Sync` applies its contents as the built-in `Resource Sync` user. **Both of those are admins.** A user with Write can change what runs, and so can create, update, delete and deploy **any** resource, and grant **any** permission if the sync sets `include_user_groups`.
+
+Only admins can create these two resource types, and only admins can grant Write on them, so both gates are already in admin hands. Just treat granting Write here as promoting the user, rather than as scoped access to a single resource.
+
+**Execute** permission is narrower. It only runs whatever an admin has already configured.
+:::
+
 ## Specific Permissions
 
 Permission levels alone are not quite enough to provide granular access control.
