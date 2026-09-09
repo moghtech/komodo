@@ -29,8 +29,8 @@ use crate::{
   api::execute::{ExecuteArgs, ExecuteRequest},
   config::core_config,
   helpers::{
-    procedure::handle_resolve_result, query::id_or_name_filter,
-    update::init_execution_update,
+    query::id_or_name_filter,
+    update::{handle_resolve_result, init_execution_update},
   },
   resource::KomodoResource,
   state::db_client,

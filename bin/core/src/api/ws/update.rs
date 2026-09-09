@@ -52,7 +52,20 @@ pub async fn handler(
             }
             continue;
           }
-          update = receiver.recv() => {update.expect("failed to recv update msg")}
+          update = receiver.recv() => match update {
+            Ok(update) => update,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+              warn!(
+                "Update websocket for user {} lagged, skipped {skipped} updates",
+                user.id
+              );
+              continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+              cancel_clone.cancel();
+              break;
+            }
+          }
         };
 
         // before sending every update, verify user is still valid.

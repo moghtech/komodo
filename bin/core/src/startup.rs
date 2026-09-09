@@ -44,8 +44,7 @@ use crate::{
   },
   auth::KomodoAuthImpl,
   config::core_config,
-  helpers::procedure::handle_resolve_result,
-  helpers::update::init_execution_update,
+  helpers::update::{handle_resolve_result, init_execution_update},
   network, resource,
   state::db_client,
 };

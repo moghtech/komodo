@@ -49,13 +49,14 @@ use crate::{
     build_git_token,
     builder::{cleanup_builder_instance, connect_builder_periphery},
     channel::build_cancel_channel,
-    procedure::handle_resolve_result,
     query::{
       VariablesAndSecrets, get_deployment_state,
       get_variables_and_secrets,
     },
     registry_token,
-    update::{init_execution_update, update_update},
+    update::{
+      handle_resolve_result, init_execution_update, update_update,
+    },
   },
   permission::get_check_permissions,
   resource::{self, refresh_build_state_cache},

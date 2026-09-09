@@ -30,13 +30,12 @@ use crate::{
   api::write::WriteArgs,
   helpers::{
     periphery_client,
-    procedure::handle_resolve_result,
     query::{VariablesAndSecrets, get_variables_and_secrets},
     stack_git_token,
     swarm::swarm_request,
     update::{
-      add_update, add_update_without_send, init_execution_update,
-      update_update,
+      add_update, add_update_without_send, handle_resolve_result,
+      init_execution_update, update_update,
     },
   },
   monitor::{refresh_server_cache, refresh_swarm_cache},
