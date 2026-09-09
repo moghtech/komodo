@@ -160,18 +160,7 @@ pub async fn validate_files(
       res.missing_files.push(file.path.clone());
     }
   }
-  if !res.missing_files.is_empty() {
-    res.logs.push(Log::error(
-      "Validate Files",
-      format_serror(
-        &anyhow!(
-          "Missing files: {}", res.missing_files.join(", ")
-        )
-        .context("Ensure the run_directory and all file paths are correct.")
-        .context("A file doesn't exist after writing stack.")
-        .into(),
-      ),
-    ));
+  if log_missing_files(&res.missing_files, &mut res.logs) {
     return;
   }
 
@@ -201,4 +190,69 @@ pub async fn validate_files(
       requires: file.requires,
     });
   }
+}
+
+/// Apply compose_cmd_wrapper to command if the subcommand is in wrapper_include list.
+/// Returns Ok((command, wrapped)) where `wrapped` indicates if wrapper was applied.
+/// Returns Err(Log) if wrapper is invalid (missing placeholder).
+pub fn maybe_wrap_command(
+  command: String,
+  wrapper: &str,
+  wrapper_include: &[String],
+  subcommand: &str,
+) -> Result<(String, bool), Log> {
+  // Skip wrapping if wrapper is empty or subcommand is not in include list
+  if wrapper.is_empty()
+    || !wrapper_include.iter().any(|c| c == subcommand)
+  {
+    return Ok((command, false));
+  }
+
+  // Validate wrapper contains placeholder
+  if !wrapper.contains("[[COMPOSE_COMMAND]]") {
+    return Err(Log::error(
+      "Compose Command Wrapper",
+      "compose_cmd_wrapper is configured but does not contain [[COMPOSE_COMMAND]] placeholder. The placeholder is required to inject the compose command.".to_string(),
+    ));
+  }
+
+  Ok((wrapper.replace("[[COMPOSE_COMMAND]]", &command), true))
+}
+
+/// Resolve the effective `compose_cmd_wrapper_include` list.
+/// If it is empty but a wrapper is set, fall back to the given
+/// default subcommand for backward compatibility.
+pub fn wrapper_include<'a>(
+  configured: &'a [String],
+  wrapper: &str,
+  default_subcommand: &str,
+) -> std::borrow::Cow<'a, [String]> {
+  if configured.is_empty() && !wrapper.is_empty() {
+    std::borrow::Cow::Owned(vec![default_subcommand.to_string()])
+  } else {
+    std::borrow::Cow::Borrowed(configured)
+  }
+}
+
+/// Pushes the "Validate Files" error log if any files are missing.
+/// Returns whether any files were missing.
+pub fn log_missing_files(
+  missing_files: &[String],
+  logs: &mut Vec<Log>,
+) -> bool {
+  if missing_files.is_empty() {
+    return false;
+  }
+  logs.push(Log::error(
+    "Validate Files",
+    format_serror(
+      &anyhow!("Missing files: {}", missing_files.join(", "))
+        .context(
+          "Ensure the run_directory and all file paths are correct.",
+        )
+        .context("A file doesn't exist after writing stack.")
+        .into(),
+    ),
+  ));
+  true
 }

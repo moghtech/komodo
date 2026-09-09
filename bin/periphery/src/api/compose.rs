@@ -1,7 +1,4 @@
-use std::{
-  borrow::Cow, fmt::Write, path::PathBuf, sync::LazyLock,
-  time::Duration,
-};
+use std::{borrow::Cow, fmt::Write, path::PathBuf, time::Duration};
 
 use anyhow::{Context, anyhow};
 use command::{
@@ -31,7 +28,8 @@ use crate::{
   docker::compose::{docker_compose, parse_compose_services},
   helpers::{format_extra_args, format_log_grep},
   stack::{
-    maybe_login_registry, pull_or_clone_stack, validate_files,
+    log_missing_files, maybe_login_registry, maybe_wrap_command,
+    pull_or_clone_stack, validate_files, wrapper_include,
     write::write_stack,
   },
 };
@@ -54,8 +52,13 @@ impl Resolve<crate::api::Args> for GetComposeLog {
       Default::default()
     };
     let command = format!(
-      "{docker_compose} -p {project} logs --tail {tail}{timestamps} -- {}",
-      services.join(" ")
+      "{docker_compose} -p {} logs --tail {tail}{timestamps} -- {}",
+      escape(project.into()),
+      services
+        .iter()
+        .map(|service| escape(service.into()))
+        .collect::<Vec<_>>()
+        .join(" ")
     );
     Ok(
       run_komodo_standard_command(
@@ -339,8 +342,11 @@ impl Resolve<crate::api::Args> for ComposePull {
     // Validate files
     for (full_path, path) in &file_paths {
       if !full_path.exists() {
-        return Err(anyhow!("Missing compose file at {path}"));
+        res.missing_files.push(path.clone());
       }
+    }
+    if log_missing_files(&res.missing_files, &mut res.logs) {
+      return Ok(res);
     }
 
     maybe_login_registry(&stack, registry_token, &mut res.logs).await;
@@ -354,7 +360,7 @@ impl Resolve<crate::api::Args> for ComposePull {
       String::new()
     } else {
       // `--` so a service beginning with `-` is not parsed as a flag.
-      format!(" -- {}", services.join(" "))
+      format!(" -- {}", escaped_services(&services))
     };
 
     let file_args = stack.compose_file_paths().join(" -f ");
@@ -369,16 +375,11 @@ impl Resolve<crate::api::Args> for ComposePull {
     // Parse wrapper configuration
     let compose_cmd_wrapper =
       parse_multiline_command(&stack.config.compose_cmd_wrapper);
-    // If wrapper_include is empty but wrapper is set, use default ["up"] for backward compatibility
-    let default_include = vec![String::from("up")];
-    let wrapper_include =
-      if stack.config.compose_cmd_wrapper_include.is_empty()
-        && !compose_cmd_wrapper.is_empty()
-      {
-        &default_include
-      } else {
-        &stack.config.compose_cmd_wrapper_include
-      };
+    let wrapper_include = wrapper_include(
+      &stack.config.compose_cmd_wrapper_include,
+      &compose_cmd_wrapper,
+      "up",
+    );
 
     let pull_command = format!(
       "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull{service_args}",
@@ -386,7 +387,7 @@ impl Resolve<crate::api::Args> for ComposePull {
     let (pull_command, wrapped) = match maybe_wrap_command(
       pull_command,
       &compose_cmd_wrapper,
-      wrapper_include,
+      &wrapper_include,
       "pull",
     ) {
       Ok(result) => result,
@@ -527,7 +528,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       String::new()
     } else {
       // `--` so a service beginning with `-` is not parsed as a flag.
-      format!(" -- {}", services.join(" "))
+      format!(" -- {}", escaped_services(&services))
     };
 
     let file_args = stack.compose_file_paths().join(" -f ");
@@ -545,16 +546,11 @@ impl Resolve<crate::api::Args> for ComposeUp {
     // Parse wrapper configuration once for reuse
     let compose_cmd_wrapper =
       parse_multiline_command(&stack.config.compose_cmd_wrapper);
-    // If wrapper_include is empty but wrapper is set, use default ["up"] for backward compatibility
-    let default_include = vec![String::from("up")];
-    let wrapper_include =
-      if stack.config.compose_cmd_wrapper_include.is_empty()
-        && !compose_cmd_wrapper.is_empty()
-      {
-        &default_include
-      } else {
-        &stack.config.compose_cmd_wrapper_include
-      };
+    let wrapper_include = wrapper_include(
+      &stack.config.compose_cmd_wrapper_include,
+      &compose_cmd_wrapper,
+      "up",
+    );
 
     // Uses 'docker compose config' command to extract services (including image)
     // after performing interpolation
@@ -565,7 +561,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       let (command, wrapped) = match maybe_wrap_command(
         command,
         &compose_cmd_wrapper,
-        wrapper_include,
+        &wrapper_include,
         "config",
       ) {
         Ok(result) => result,
@@ -634,7 +630,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       let (command, wrapped) = match maybe_wrap_command(
         command,
         &compose_cmd_wrapper,
-        wrapper_include,
+        &wrapper_include,
         "build",
       ) {
         Ok(result) => result,
@@ -677,7 +673,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       let (command, wrapped) = match maybe_wrap_command(
         command,
         &compose_cmd_wrapper,
-        wrapper_include,
+        &wrapper_include,
         "pull",
       ) {
         Ok(result) => result,
@@ -729,7 +725,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
     let (command, _) = match maybe_wrap_command(
       command,
       &compose_cmd_wrapper,
-      wrapper_include,
+      &wrapper_include,
       "up",
     ) {
       Ok(result) => result,
@@ -875,6 +871,23 @@ impl Resolve<crate::api::Args> for ComposeRun {
       }
     };
 
+    // Eg. the repo pull failed. Never run against a stale checkout.
+    if !all_logs_success(&res.logs) {
+      let failed = res
+        .logs
+        .iter()
+        .filter(|log| !log.success)
+        .map(|log| format!("[{}]\n{}", log.stage, log.stderr))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+      return Ok(Log::error(
+        "Write Stack",
+        format!(
+          "Failed to write Stack before compose run. The command was not run.\n\n{failed}"
+        ),
+      ));
+    }
+
     let run_directory = run_directory.canonicalize().with_context(||
       format!("Failed to validate run directory on host after stack write (canonicalize error), path={}", run_directory.to_string_lossy())
     )?;
@@ -904,17 +917,11 @@ impl Resolve<crate::api::Args> for ComposeRun {
     // Parse wrapper configuration
     let compose_cmd_wrapper =
       parse_multiline_command(&stack.config.compose_cmd_wrapper);
-    // If wrapper_include is empty but wrapper is set, use default ["up"] for backward compatibility
-    static DEFAULT_INCLUDE: LazyLock<Vec<String>> =
-      LazyLock::new(|| vec![String::from("up")]);
-    let wrapper_include =
-      if stack.config.compose_cmd_wrapper_include.is_empty()
-        && !compose_cmd_wrapper.is_empty()
-      {
-        &DEFAULT_INCLUDE
-      } else {
-        &stack.config.compose_cmd_wrapper_include
-      };
+    let wrapper_include = wrapper_include(
+      &stack.config.compose_cmd_wrapper_include,
+      &compose_cmd_wrapper,
+      "up",
+    );
 
     if pull.unwrap_or_default() {
       let pull_command = format!(
@@ -923,7 +930,7 @@ impl Resolve<crate::api::Args> for ComposeRun {
       let (pull_command, wrapped) = match maybe_wrap_command(
         pull_command,
         &compose_cmd_wrapper,
-        wrapper_include,
+        &wrapper_include,
         "pull",
       ) {
         Ok(result) => result,
@@ -1005,7 +1012,7 @@ impl Resolve<crate::api::Args> for ComposeRun {
     let (run_command, _) = match maybe_wrap_command(
       run_command,
       &compose_cmd_wrapper,
-      wrapper_include,
+      &wrapper_include,
       "run",
     ) {
       Ok(result) => result,
@@ -1057,33 +1064,6 @@ fn env_file_args(
   Ok(res)
 }
 
-/// Apply compose_cmd_wrapper to command if the subcommand is in wrapper_include list.
-/// Returns Ok((command, wrapped)) where `wrapped` indicates if wrapper was applied.
-/// Returns Err(Log) if wrapper is invalid (missing placeholder).
-fn maybe_wrap_command(
-  command: String,
-  wrapper: &str,
-  wrapper_include: &[String],
-  subcommand: &str,
-) -> Result<(String, bool), Log> {
-  // Skip wrapping if wrapper is empty or subcommand is not in include list
-  if wrapper.is_empty()
-    || !wrapper_include.iter().any(|c| c == subcommand)
-  {
-    return Ok((command, false));
-  }
-
-  // Validate wrapper contains placeholder
-  if !wrapper.contains("[[COMPOSE_COMMAND]]") {
-    return Err(Log::error(
-      "Compose Command Wrapper",
-      "compose_cmd_wrapper is configured but does not contain [[COMPOSE_COMMAND]] placeholder. The placeholder is required to inject the compose command.".to_string(),
-    ));
-  }
-
-  Ok((wrapper.replace("[[COMPOSE_COMMAND]]", &command), true))
-}
-
 #[instrument("ComposeDown", skip(res))]
 async fn compose_down(
   project: &str,
@@ -1095,7 +1075,7 @@ async fn compose_down(
     String::new()
   } else {
     // `--` so a service beginning with `-` is not parsed as a flag.
-    format!(" -- {}", services.join(" "))
+    format!(" -- {}", escaped_services(services))
   };
   let log = run_komodo_standard_command(
     "Compose Down",
@@ -1112,4 +1092,15 @@ async fn compose_down(
   }
 
   Ok(())
+}
+
+/// Shell escape each service name. Services come straight off the
+/// request and are interpolated into commands which may run
+/// through `sh -c` (eg. when a compose command wrapper is set).
+fn escaped_services(services: &[String]) -> String {
+  services
+    .iter()
+    .map(|service| escape(service.into()))
+    .collect::<Vec<_>>()
+    .join(" ")
 }

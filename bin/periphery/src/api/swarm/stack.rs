@@ -29,35 +29,12 @@ use tracing::Instrument as _;
 use crate::{
   config::periphery_config,
   helpers::push_extra_args,
-  stack::{maybe_login_registry, validate_files, write::write_stack},
+  stack::{
+    maybe_login_registry, maybe_wrap_command, validate_files,
+    wrapper_include, write::write_stack,
+  },
   state::docker_client,
 };
-
-/// Apply compose_cmd_wrapper to command if the subcommand is in wrapper_include list.
-/// Returns Ok((command, wrapped)) where `wrapped` indicates if wrapper was applied.
-fn maybe_wrap_command(
-  command: String,
-  wrapper: &str,
-  wrapper_include: &[String],
-  subcommand: &str,
-) -> Result<(String, bool), Log> {
-  // Skip wrapping if wrapper is empty or subcommand is not in include list
-  if wrapper.is_empty()
-    || !wrapper_include.iter().any(|c| c == subcommand)
-  {
-    return Ok((command, false));
-  }
-
-  // Validate wrapper contains placeholder
-  if !wrapper.contains("[[COMPOSE_COMMAND]]") {
-    return Err(Log::error(
-      "Compose Command Wrapper",
-      "compose_cmd_wrapper is configured but does not contain [[COMPOSE_COMMAND]] placeholder. The placeholder is required to inject the compose command.".to_string(),
-    ));
-  }
-
-  Ok((wrapper.replace("[[COMPOSE_COMMAND]]", &command), true))
-}
 
 impl Resolve<crate::api::Args> for InspectSwarmStack {
   async fn resolve(
@@ -189,7 +166,11 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
         "Pre Deploy",
         &stack.config.pre_deploy.command,
         CommandOptions::default().path(pre_deploy_path.as_path()),
-        KomodoCommandMode::Multiline,
+        if stack.config.pre_deploy.shell_mode {
+          KomodoCommandMode::Shell
+        } else {
+          KomodoCommandMode::Multiline
+        },
         &replacers,
       )
       .instrument(span)
@@ -212,16 +193,11 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
     // Parse wrapper configuration once for reuse
     let compose_cmd_wrapper =
       parse_multiline_command(&stack.config.compose_cmd_wrapper);
-    // If wrapper_include is empty but wrapper is set, use default ["deploy"] for backward compatibility
-    let default_include = vec![String::from("deploy")];
-    let wrapper_include =
-      if stack.config.compose_cmd_wrapper_include.is_empty()
-        && !compose_cmd_wrapper.is_empty()
-      {
-        &default_include
-      } else {
-        &stack.config.compose_cmd_wrapper_include
-      };
+    let wrapper_include = wrapper_include(
+      &stack.config.compose_cmd_wrapper_include,
+      &compose_cmd_wrapper,
+      "deploy",
+    );
 
     let env_file_args = env_file_args(
       env_file_path,
@@ -236,7 +212,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       let (command, wrapped) = match maybe_wrap_command(
         command,
         &compose_cmd_wrapper,
-        wrapper_include,
+        &wrapper_include,
         "config",
       ) {
         Ok(result) => result,
@@ -313,7 +289,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
     let (command, _) = match maybe_wrap_command(
       command,
       &compose_cmd_wrapper,
-      wrapper_include,
+      &wrapper_include,
       "deploy",
     ) {
       Ok(result) => result,
@@ -348,7 +324,11 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
         "Post Deploy",
         &stack.config.post_deploy.command,
         CommandOptions::default().path(post_deploy_path.as_path()),
-        KomodoCommandMode::Multiline,
+        if stack.config.post_deploy.shell_mode {
+          KomodoCommandMode::Shell
+        } else {
+          KomodoCommandMode::Multiline
+        },
         &replacers,
       )
       .instrument(span)

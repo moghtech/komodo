@@ -5,7 +5,7 @@ use command::{
   CommandOptions, run_komodo_shell_command,
   run_komodo_standard_command,
 };
-use data_encoding::BASE64URL;
+use data_encoding::{BASE64, BASE64URL};
 use futures_util::{TryStreamExt as _, stream::FuturesUnordered};
 use komodo_client::entities::{
   all_logs_success,
@@ -96,8 +96,11 @@ pub async fn inspect_swarm_config(
   // Convert data back to readable / editable format
   res.spec.iter_mut().next().map(|spec| {
     spec.data.iter_mut().next().map(|data| {
-      if let Ok(res) = BASE64URL
+      // Docker marshals the data with standard base64,
+      // but fall back to URL-safe in case it is encountered.
+      if let Ok(res) = BASE64
         .decode(data.as_bytes())
+        .or_else(|_| BASE64URL.decode(data.as_bytes()))
         .map_err(anyhow::Error::new)
         .and_then(|data| {
           String::from_utf8(data).map_err(anyhow::Error::new)

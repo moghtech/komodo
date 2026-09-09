@@ -1,7 +1,8 @@
 use anyhow::{Context, anyhow};
 use formatting::format_serror;
 use komodo_client::entities::{
-  DefaultRepoFolder, LatestCommit, update::Log,
+  DefaultRepoFolder, LatestCommit, to_path_compatible_name,
+  update::Log, validate_safe_path,
 };
 use mogh_resolver::Resolve;
 use periphery_client::api::git::{
@@ -23,7 +24,9 @@ impl Resolve<crate::api::Args> for GetLatestCommit {
   ) -> anyhow::Result<Option<LatestCommit>> {
     let repo_path = match self.path {
       Some(p) => PathBuf::from(p),
-      None => periphery_config().repo_dir().join(self.name),
+      None => periphery_config()
+        .repo_dir()
+        .join(to_path_compatible_name(&self.name)),
     };
     // Make sure its a repo, or return null to avoid log spam
     if !repo_path.is_dir() || !repo_path.join(".git").is_dir() {
@@ -227,7 +230,20 @@ impl Resolve<crate::api::Args> for DeleteRepo {
     } else {
       periphery_config().repo_dir()
     };
-    let full_path = root.join(&name);
+    let full_path: PathBuf = root.join(&name).components().collect();
+    // Never delete the Komodo managed directories themselves,
+    // anything above them, or a path escaping via '..'.
+    let root_directory = &periphery_config().root_directory;
+    if validate_safe_path(&name, true).is_err()
+      || full_path.parent().is_none()
+      || root.starts_with(&full_path)
+      || root_directory.starts_with(&full_path)
+    {
+      return Ok(Log::error(
+        "Delete repo",
+        format!("Refusing to delete unsafe repo path {full_path:?}"),
+      ));
+    }
     let deleted =
       fs::remove_dir_all(&full_path).await.with_context(|| {
         format!("Failed to delete repo at {full_path:?}")

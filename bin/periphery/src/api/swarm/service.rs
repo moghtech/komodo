@@ -437,9 +437,9 @@ impl Resolve<crate::api::Args> for UpdateSwarmService {
     // `--` so a name beginning with `-` is not parsed as a flag.
     write!(&mut command, " -- {service}")?;
 
-    let span = info_span!("ExecuteDockerServiceCreate");
+    let span = info_span!("ExecuteDockerServiceUpdate");
     let log = run_komodo_standard_command(
-      "Docker Service Create",
+      "Docker Service Update",
       command,
       CommandOptions::default(),
     )

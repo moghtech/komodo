@@ -29,8 +29,6 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       .as_ref()
       .unwrap_or(&env.periphery_config_paths);
 
-    println!("{config_paths:?}");
-
     let config = if config_paths.is_empty() {
       println!(
         "{}: No config paths found, using default config",

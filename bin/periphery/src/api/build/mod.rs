@@ -338,8 +338,8 @@ impl Resolve<crate::api::Args> for build::Build {
 
       let secret_args = environment_vars_from_str(secret_args)
         .context("Invalid secret_args")?;
-      let command_secret_args =
-        parse_secret_args(&secret_args, &build_path).await?;
+      let (command_secret_args, secrets_dir) =
+        parse_secret_args(&secret_args).await?;
 
       let labels = format_labels(
         &environment_vars_from_str(labels)
@@ -364,10 +364,10 @@ impl Resolve<crate::api::Args> for build::Build {
         "docker{buildx} build{build_args}{command_secret_args}{extra_args}{labels}{image_tags}{maybe_push} -f {dockerfile_path} .",
       );
 
-      anyhow::Ok(command)
+      anyhow::Ok((command, secrets_dir))
     }.await;
 
-    let command = match command {
+    let (command, secrets_dir) = match command {
       Ok(command) => command,
       Err(e) => {
         build_cancel_cache().remove(&build.id).await;
@@ -390,6 +390,15 @@ impl Resolve<crate::api::Args> for build::Build {
     {
       logs.push(build_log);
     };
+
+    // Build secrets are only needed during the build.
+    if let Some(secrets_dir) = secrets_dir
+      && let Err(e) = tokio::fs::remove_dir_all(&secrets_dir).await
+    {
+      warn!(
+        "Failed to clean up build secrets directory {secrets_dir:?} | {e:?}"
+      );
+    }
 
     build_cancel_cache().remove(&build.id).await;
 

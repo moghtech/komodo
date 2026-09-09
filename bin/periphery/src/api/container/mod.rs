@@ -421,6 +421,41 @@ impl Resolve<crate::api::Args> for PruneContainers {
 
 //
 
+/// Shared implementation for the `*AllContainers` handlers.
+/// Runs `docker {verb} -- {name}` for every container on the host
+/// not labeled with `komodo.skip`.
+async fn all_containers_command(
+  verb: &str,
+) -> anyhow::Result<Vec<Log>> {
+  let client = docker_client().load();
+  let client = client
+    .iter()
+    .next()
+    .context("Could not connect to docker client")?;
+  let containers = client
+    .list_containers()
+    .await
+    .context("failed to list all containers on host")?;
+  let futures = containers.iter().filter_map(
+    |ContainerListItem { name, labels, .. }| {
+      if let Some(skip) = labels.get("komodo.skip")
+        && skip != "false"
+      {
+        return None;
+      }
+      Some(async move {
+        run_komodo_standard_command(
+          &format!("Docker {verb} {name}"),
+          format!("docker {verb} -- {name}"),
+          CommandOptions::default(),
+        )
+        .await
+      })
+    },
+  );
+  Ok(join_all(futures).await)
+}
+
 impl Resolve<crate::api::Args> for StartAllContainers {
   #[instrument(
     "StartAllContainers",
@@ -434,34 +469,7 @@ impl Resolve<crate::api::Args> for StartAllContainers {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Vec<Log>> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    let containers = client
-      .list_containers()
-      .await
-      .context("failed to list all containers on host")?;
-    let futures = containers.iter().filter_map(
-      |ContainerListItem { name, labels, .. }| {
-        if let Some(skip) = labels.get("komodo.skip")
-          && skip != "false"
-        {
-          return None;
-        }
-        let command = format!("docker start -- {name}");
-        Some(async move {
-          run_komodo_standard_command(
-            &command.clone(),
-            command,
-            CommandOptions::default(),
-          )
-          .await
-        })
-      },
-    );
-    Ok(join_all(futures).await)
+    all_containers_command("start").await
   }
 }
 
@@ -480,34 +488,7 @@ impl Resolve<crate::api::Args> for RestartAllContainers {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Vec<Log>> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    let containers = client
-      .list_containers()
-      .await
-      .context("failed to list all containers on host")?;
-    let futures = containers.iter().filter_map(
-      |ContainerListItem { name, labels, .. }| {
-        if let Some(skip) = labels.get("komodo.skip")
-          && skip != "false"
-        {
-          return None;
-        }
-        let command = format!("docker restart -- {name}");
-        Some(async move {
-          run_komodo_standard_command(
-            &command.clone(),
-            command,
-            CommandOptions::default(),
-          )
-          .await
-        })
-      },
-    );
-    Ok(join_all(futures).await)
+    all_containers_command("restart").await
   }
 }
 
@@ -526,34 +507,7 @@ impl Resolve<crate::api::Args> for PauseAllContainers {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Vec<Log>> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    let containers = client
-      .list_containers()
-      .await
-      .context("failed to list all containers on host")?;
-    let futures = containers.iter().filter_map(
-      |ContainerListItem { name, labels, .. }| {
-        if let Some(skip) = labels.get("komodo.skip")
-          && skip != "false"
-        {
-          return None;
-        }
-        let command = format!("docker pause -- {name}");
-        Some(async move {
-          run_komodo_standard_command(
-            &command.clone(),
-            command,
-            CommandOptions::default(),
-          )
-          .await
-        })
-      },
-    );
-    Ok(join_all(futures).await)
+    all_containers_command("pause").await
   }
 }
 
@@ -572,34 +526,7 @@ impl Resolve<crate::api::Args> for UnpauseAllContainers {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Vec<Log>> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    let containers = client
-      .list_containers()
-      .await
-      .context("failed to list all containers on host")?;
-    let futures = containers.iter().filter_map(
-      |ContainerListItem { name, labels, .. }| {
-        if let Some(skip) = labels.get("komodo.skip")
-          && skip != "false"
-        {
-          return None;
-        }
-        let command = format!("docker unpause -- {name}");
-        Some(async move {
-          run_komodo_standard_command(
-            &command.clone(),
-            command,
-            CommandOptions::default(),
-          )
-          .await
-        })
-      },
-    );
-    Ok(join_all(futures).await)
+    all_containers_command("unpause").await
   }
 }
 

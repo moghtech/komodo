@@ -47,21 +47,24 @@ pub fn push_extra_args(
   Ok(())
 }
 
+/// Format an [EnvironmentVar] as ` {flag} {variable}="{value}"`,
+/// not re-wrapping values which are already wrapped in quotes.
+pub fn format_flag_var(flag: &str, var: &EnvironmentVar) -> String {
+  if var.value.starts_with(QUOTE_PATTERN)
+    && var.value.ends_with(QUOTE_PATTERN)
+  {
+    // If the value already wrapped in quotes, don't wrap it again
+    format!(" {flag} {}={}", var.variable, var.value)
+  } else {
+    format!(" {flag} {}=\"{}\"", var.variable, var.value)
+  }
+}
+
 pub fn format_labels(labels: &[EnvironmentVar]) -> String {
   labels
     .iter()
-    .map(|p| {
-      if p.value.starts_with(QUOTE_PATTERN)
-        && p.value.ends_with(QUOTE_PATTERN)
-      {
-        // If the value already wrapped in quotes, don't wrap it again
-        format!(" --label {}={}", p.variable, p.value)
-      } else {
-        format!(" --label {}=\"{}\"", p.variable, p.value)
-      }
-    })
-    .collect::<Vec<_>>()
-    .join("")
+    .map(|label| format_flag_var("--label", label))
+    .collect::<String>()
 }
 
 pub fn push_labels(
@@ -69,18 +72,7 @@ pub fn push_labels(
   labels: &[EnvironmentVar],
 ) -> anyhow::Result<()> {
   for label in labels {
-    if label.value.starts_with(QUOTE_PATTERN)
-      && label.value.ends_with(QUOTE_PATTERN)
-    {
-      write!(command, " --label {}={}", label.variable, label.value)
-    } else {
-      write!(
-        command,
-        " --label {}=\"{}\"",
-        label.variable, label.value
-      )
-    }
-    .context("Failed to write labels to command")?;
+    command.push_str(&format_flag_var("--label", label));
   }
   Ok(())
 }
@@ -101,15 +93,8 @@ pub fn push_environment(
   command: &mut String,
   environment: &[EnvironmentVar],
 ) -> anyhow::Result<()> {
-  for EnvironmentVar { variable, value } in environment {
-    if value.starts_with(QUOTE_PATTERN)
-      && value.ends_with(QUOTE_PATTERN)
-    {
-      write!(command, " --env {variable}={value}")
-    } else {
-      write!(command, " --env {variable}=\"{value}\"")
-    }
-    .context("Failed to format environment")?;
+  for var in environment {
+    command.push_str(&format_flag_var("--env", var));
   }
   Ok(())
 }

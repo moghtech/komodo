@@ -42,6 +42,9 @@ impl WriteStackRes for &mut ComposePullResponse {
   fn logs(&mut self) -> &mut Vec<Log> {
     &mut self.logs
   }
+  fn add_remote_error(&mut self, contents: FileContents) {
+    self.remote_errors.push(contents);
+  }
 }
 
 impl WriteStackRes for &mut ComposeRunResponse {
