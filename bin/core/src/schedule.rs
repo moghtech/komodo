@@ -349,6 +349,10 @@ fn cron_parser() -> &'static CronParser {
     CronParser::builder()
       .seconds(croner::parser::Seconds::Required)
       .dom_and_dow(true)
+      // croner v4 requires .sloppy_ranges(true) to accept shortcut
+      // step syntax produced by english_to_cron.
+      // https://github.com/moghtech/komodo/issues/1616
+      .sloppy_ranges(true)
       .build()
   })
 }
