@@ -26,6 +26,7 @@ use komodo_client::{
     komodo_timestamp,
     procedure::{EnabledExecution, ProcedureConfig, ProcedureStage},
     server::{PartialServerConfig, Server, ServerInfo},
+    swarm::Swarm,
     sync::ResourceSync,
     tag::TagColor,
     update::Log,
@@ -43,6 +44,7 @@ use crate::{
   },
   auth::KomodoAuthImpl,
   config::core_config,
+  helpers::procedure::handle_resolve_result,
   helpers::update::init_execution_update,
   network, resource,
   state::db_client,
@@ -85,15 +87,23 @@ pub async fn run_startup_actions() {
       }
     };
 
-    if let Err(e) = (RunAction {
-      action: name.clone(),
-      args: Default::default(),
-    })
-    .resolve(&ExecuteArgs {
-      user: action_user().to_owned(),
-      update,
-      task_id: Uuid::new_v4(),
-    })
+    let update_id = update.id.clone();
+    // Finalize the update on Err, it is not
+    // going through the /execute handler monitor.
+    if let Err(e) = handle_resolve_result(
+      (RunAction {
+        action: name.clone(),
+        args: Default::default(),
+      })
+      .resolve(&ExecuteArgs {
+        user: action_user().to_owned(),
+        update,
+        task_id: Uuid::new_v4(),
+      })
+      .await
+      .map_err(|e| e.error),
+      &update_id,
+    )
     .await
     {
       error!(
@@ -187,6 +197,12 @@ async fn open_alert_cleanup() {
       }
       ResourceTarget::ResourceSync(id) => {
         resource::get::<ResourceSync>(&id)
+          .await
+          .is_err()
+          .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
+      }
+      ResourceTarget::Swarm(id) => {
+        resource::get::<Swarm>(&id)
           .await
           .is_err()
           .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()

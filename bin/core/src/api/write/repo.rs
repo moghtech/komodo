@@ -1,8 +1,6 @@
 use anyhow::Context;
 use database::mongo_indexed::doc;
-use database::mungos::{
-  by_id::update_one_by_id, mongodb::bson::to_document,
-};
+use database::mungos::by_id::update_one_by_id;
 use formatting::format_serror;
 use komodo_client::{
   api::write::*,
@@ -252,17 +250,16 @@ impl Resolve<WriteArgs> for RefreshRepoCache {
       latest_message: res.commit_message,
     };
 
-    let info = to_document(&info)
-      .context("failed to serialize repo info to bson")?;
-
-    db_client()
-      .repos
-      .update_one(
-        doc! { "name": &repo.name },
-        doc! { "$set": { "info": info } },
-      )
-      .await
-      .context("failed to update repo info on db")?;
+    // Only the fields computed by this refresh are written.
+    // `last_pulled_at` / `built_*` are owned by the repo executions,
+    // which may have finished while the repo was pulled above.
+    resource::update_info_fields::<Repo>(
+      &repo.id,
+      &info,
+      &["latest_hash", "latest_message"],
+    )
+    .await
+    .context("failed to update repo info on db")?;
 
     Ok(NoData {})
   }

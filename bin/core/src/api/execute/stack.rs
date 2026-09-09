@@ -1,15 +1,13 @@
 use std::{collections::HashSet, str::FromStr};
 
 use anyhow::{Context, anyhow};
-use database::mungos::mongodb::bson::{
-  doc, oid::ObjectId, to_bson, to_document,
-};
+use database::mungos::mongodb::bson::{doc, oid::ObjectId, to_bson};
 use formatting::format_serror;
 use interpolate::Interpolator;
 use komodo_client::{
   api::{execute::*, write::RefreshStackCache},
   entities::{
-    FileContents, SwarmOrServer,
+    FileContents, SwarmOrServer, all_logs_success,
     permission::PermissionLevel,
     repo::Repo,
     server::Server,
@@ -32,11 +30,13 @@ use crate::{
   api::write::WriteArgs,
   helpers::{
     periphery_client,
+    procedure::handle_resolve_result,
     query::{VariablesAndSecrets, get_variables_and_secrets},
     stack_git_token,
     swarm::swarm_request,
     update::{
-      add_update_without_send, init_execution_update, update_update,
+      add_update, add_update_without_send, init_execution_update,
+      update_update,
     },
   },
   monitor::{refresh_server_cache, refresh_swarm_cache},
@@ -294,17 +294,29 @@ impl Resolve<ExecuteArgs> for DeployStack {
         latest_message: commit_message,
       };
 
-      let info = to_document(&info)
-        .context("Failed to serialize stack info to bson")?;
-
-      db_client()
-        .stacks
-        .update_one(
-          doc! { "name": &stack.name },
-          doc! { "$set": { "info": info } },
+      if deployed {
+        resource::update_info::<Stack>(&stack.id, &info).await
+      } else {
+        // A failed deploy only refreshes the latest / remote fields.
+        // The `deployed_*` fields above are the snapshot read before
+        // the deploy started, and must not overwrite what the last
+        // successful deploy recorded.
+        resource::update_info_fields::<Stack>(
+          &stack.id,
+          &info,
+          &[
+            "missing_files",
+            "deployed_project_name",
+            "latest_services",
+            "remote_contents",
+            "remote_errors",
+            "latest_hash",
+            "latest_message",
+          ],
         )
         .await
-        .context("Failed to update stack info on db")?;
+      }
+      .context("Failed to update stack info on db")?;
       anyhow::Ok(())
     };
 
@@ -443,24 +455,36 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
         // Don't actually send it here, let the handler send it after it can set action state.
         // This is usually done in crate::helpers::update::init_execution_update.
         update.id = add_update_without_send(&update).await?;
+        let update_id = update.id.clone();
 
-        DeployStack {
-          stack: stack.name,
-          services: Vec::new(),
-          stop_time: self.stop_time,
-        }
-        .resolve(&ExecuteArgs {
-          user: user.clone(),
-          update,
-          task_id: *task_id,
-        })
-        .await
+        // The update was inserted here rather than by the /execute
+        // handler, so an Err must be finalized onto it here as well.
+        Ok(
+          handle_resolve_result(
+            DeployStack {
+              stack: stack.name,
+              services: Vec::new(),
+              stop_time: self.stop_time,
+            }
+            .resolve(&ExecuteArgs {
+              user: user.clone(),
+              update,
+              task_id: *task_id,
+            })
+            .await
+            .map_err(|e| e.error),
+            &update_id,
+          )
+          .await?,
+        )
       }
       DeployIfChangedAction::FullRestart => {
         // For git repo based stacks, need to do a
         // PullStack in order to ensure latest repo contents on the
         // host before restart.
-        maybe_pull_stack(&stack, Some(&mut update)).await?;
+        if let Err(e) = maybe_pull_stack(&stack, &mut update).await {
+          return finalize_failed_pull(update, e).await;
+        }
 
         let mut update =
           restart_services(stack.name, Vec::new(), user).await?;
@@ -496,7 +520,11 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
             // For git repo based stacks, need to do a
             // PullStack in order to ensure latest repo contents on the
             // host before restart. Only necessary if no "deploys" (deploy already pulls stack).
-            maybe_pull_stack(&stack, Some(&mut update)).await?;
+            if let Err(e) =
+              maybe_pull_stack(&stack, &mut update).await
+            {
+              return finalize_failed_pull(update, e).await;
+            }
 
             let mut update =
               restart_services(stack.name, restart, user).await?;
@@ -584,16 +612,24 @@ async fn deploy_services(
     stop_time: None,
   });
   let update = init_execution_update(&req, user).await?;
+  let update_id = update.id.clone();
   let ExecuteRequest::DeployStack(req) = req else {
     unreachable!()
   };
-  req
-    .resolve(&ExecuteArgs {
-      user: user.clone(),
-      update,
-      task_id: Uuid::new_v4(),
-    })
-    .await
+  Ok(
+    handle_resolve_result(
+      req
+        .resolve(&ExecuteArgs {
+          user: user.clone(),
+          update,
+          task_id: Uuid::new_v4(),
+        })
+        .await
+        .map_err(|e| e.error),
+      &update_id,
+    )
+    .await?,
+  )
 }
 
 #[instrument(
@@ -615,16 +651,24 @@ async fn restart_services(
   let req =
     ExecuteRequest::RestartStack(RestartStack { stack, services });
   let update = init_execution_update(&req, user).await?;
+  let update_id = update.id.clone();
   let ExecuteRequest::RestartStack(req) = req else {
     unreachable!()
   };
-  req
-    .resolve(&ExecuteArgs {
-      user: user.clone(),
-      update,
-      task_id: Uuid::new_v4(),
-    })
-    .await
+  Ok(
+    handle_resolve_result(
+      req
+        .resolve(&ExecuteArgs {
+          user: user.clone(),
+          update,
+          task_id: Uuid::new_v4(),
+        })
+        .await
+        .map_err(|e| e.error),
+      &update_id,
+    )
+    .await?,
+  )
 }
 
 /// This can safely be called in [DeployStackIfChanged]
@@ -806,9 +850,23 @@ impl Resolve<ExecuteArgs> for BatchPullStack {
   }
 }
 
+/// The pull before restart failed. The (not yet inserted) update
+/// is finalized with the error and persisted, so the failure is visible.
+async fn finalize_failed_pull(
+  mut update: Update,
+  e: anyhow::Error,
+) -> mogh_error::Result<Update> {
+  update.push_error_log("Pull Stack", format_serror(&e.into()));
+  update.finalize();
+  update.id = add_update(update.clone()).await?;
+  Ok(update)
+}
+
+/// Pulls repo based stacks before a restart, attaching the pull logs
+/// to the update. Returns Err if the pull did not succeed.
 async fn maybe_pull_stack(
   stack: &Stack,
-  update: Option<&mut Update>,
+  update: &mut Update,
 ) -> anyhow::Result<()> {
   if stack.config.files_on_host
     || (stack.config.repo.is_empty()
@@ -826,8 +884,20 @@ async fn maybe_pull_stack(
   } else {
     None
   };
-  pull_stack_inner(stack.clone(), Vec::new(), &server, repo, update)
-    .await?;
+  let res = pull_stack_inner(
+    stack.clone(),
+    Vec::new(),
+    &server,
+    repo,
+    Some(update),
+  )
+  .await?;
+  update.logs.extend(res.logs.iter().cloned());
+  if !res.missing_files.is_empty() || !all_logs_success(&res.logs) {
+    return Err(anyhow!(
+      "Failed to pull Stack before restart. See logs."
+    ));
+  }
   Ok(())
 }
 

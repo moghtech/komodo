@@ -4,10 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use database::mungos::{
-  by_id::update_one_by_id,
-  mongodb::bson::{doc, to_document},
-};
+use database::mungos::{by_id::update_one_by_id, mongodb::bson::doc};
 use formatting::format_serror;
 use komodo_client::{
   api::{read::ExportAllResourcesToToml, write::*},
@@ -380,6 +377,7 @@ async fn write_sync_file_contents_git(
     Err(e) => {
       update.push_error_log("Pull Repo", format_serror(&e.into()));
       update.finalize();
+      update.id = add_update(update.clone()).await?;
       return Ok(update);
     }
   };
@@ -537,6 +535,9 @@ impl Resolve<WriteArgs> for CommitSync {
     .await?;
 
     let mut update = make_update(&sync, Operation::CommitSync, user);
+    // Inserted as in progress, every following return
+    // must `update_update` the finalized update.
+    update.in_progress();
     update.id = add_update(update.clone()).await?;
 
     update.logs.push(Log::simple("Resources", res.toml.clone()));
@@ -564,7 +565,7 @@ impl Resolve<WriteArgs> for CommitSync {
           format_serror(&e.into()),
         );
         update.finalize();
-        add_update(update.clone()).await?;
+        update_update(update.clone()).await?;
         return Ok(update);
       } else {
         update.push_simple_log(
@@ -587,7 +588,7 @@ impl Resolve<WriteArgs> for CommitSync {
           format_serror(&e.into()),
         );
         update.finalize();
-        add_update(update.clone()).await?;
+        update_update(update.clone()).await?;
         return Ok(update);
       }
     } else if !sync.config.repo.is_empty() {
@@ -605,33 +606,35 @@ impl Resolve<WriteArgs> for CommitSync {
           format_serror(&e.into()),
         );
         update.finalize();
-        add_update(update.clone()).await?;
+        update_update(update.clone()).await?;
         return Ok(update);
       }
 
       // ===========
       // UI DEFINED
-    } else if let Err(e) = db_client()
-      .resource_syncs
-      .update_one(
-        doc! { "name": &sync.name },
-        doc! { "$set": { "config.file_contents": res.toml } },
-      )
-      .await
-      .context("failed to update file_contents on db")
+    } else if let Err(e) = update_one_by_id(
+      &db_client().resource_syncs,
+      &sync.id,
+      doc! { "$set": { "config.file_contents": res.toml } },
+      None,
+    )
+    .await
+    .context("failed to update file_contents on db")
     {
       update.push_error_log(
         "Write resource to database",
         format_serror(&e.into()),
       );
       update.finalize();
-      add_update(update.clone()).await?;
+      update_update(update.clone()).await?;
       return Ok(update);
     }
 
-    if let Err(e) = (RefreshResourceSyncPending { sync: sync.name })
-      .resolve(args)
-      .await
+    if let Err(e) = (RefreshResourceSyncPending {
+      sync: sync.id.clone(),
+    })
+    .resolve(args)
+    .await
     {
       update.push_error_log(
         "Refresh sync pending",
@@ -888,16 +891,27 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
       pending_error,
     };
 
-    let info = to_document(&info)
-      .context("failed to serialize pending to document")?;
-
-    update_one_by_id(
-      &db_client().resource_syncs,
+    // Only the fields computed by this refresh are written.
+    // The `last_sync_*` fields are owned by RunSync, which may have
+    // finished while the remote resources were fetched above.
+    resource::update_info_fields::<ResourceSync>(
       &sync.id,
-      doc! { "$set": { "info": info } },
-      None,
+      &info,
+      &[
+        "remote_contents",
+        "remote_errors",
+        "pending_hash",
+        "pending_message",
+        "pending_deploys",
+        "pending_deploy_error",
+        "resource_updates",
+        "variable_updates",
+        "user_group_updates",
+        "pending_error",
+      ],
     )
-    .await?;
+    .await
+    .context("failed to update resource sync info on db")?;
 
     // check to update alert
     let id = sync.id.clone();

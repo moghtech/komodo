@@ -49,6 +49,7 @@ use crate::{
     build_git_token,
     builder::{cleanup_builder_instance, connect_builder_periphery},
     channel::build_cancel_channel,
+    procedure::handle_resolve_result,
     query::{
       VariablesAndSecrets, get_deployment_state,
       get_variables_and_secrets,
@@ -171,6 +172,26 @@ impl Resolve<ExecuteArgs> for RunBuild {
     let registry_tokens =
       validate_account_extract_registry_tokens(&build).await?;
 
+    // INTERPOLATE VARIABLES
+    // Done before connecting the builder, so no fallible step
+    // sits between builder connection and builder cleanup.
+    let secret_replacers = if !build.config.skip_secret_interp {
+      let mut interpolator =
+        Interpolator::new(Some(&variables), &secrets);
+
+      interpolator.interpolate_build(&mut build)?;
+
+      if let Some(repo) = repo.as_mut() {
+        interpolator.interpolate_repo(repo)?;
+      }
+
+      interpolator.push_logs(&mut update.logs);
+
+      interpolator.secret_replacers
+    } else {
+      Default::default()
+    };
+
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
     let mut cancel_recv =
@@ -231,24 +252,6 @@ impl Resolve<ExecuteArgs> for RunBuild {
         )
         .await;
       }
-    };
-
-    // INTERPOLATE VARIABLES
-    let secret_replacers = if !build.config.skip_secret_interp {
-      let mut interpolator =
-        Interpolator::new(Some(&variables), &secrets);
-
-      interpolator.interpolate_build(&mut build)?;
-
-      if let Some(repo) = repo.as_mut() {
-        interpolator.interpolate_repo(repo)?;
-      }
-
-      interpolator.push_logs(&mut update.logs);
-
-      interpolator.secret_replacers
-    } else {
-      Default::default()
     };
 
     let commit_message = if !build.config.files_on_host
@@ -353,19 +356,19 @@ impl Resolve<ExecuteArgs> for RunBuild {
     let db = db_client();
 
     if update.success {
-      let _ = db
-        .builds
-        .update_one(
-          doc! { "name": &build.name },
-          doc! { "$set": {
-            "config.version": to_bson(&build.config.version)
-              .context("failed at converting version to bson")?,
-            "info.last_built_at": komodo_timestamp(),
-            "info.built_hash": &update.commit_hash,
-            "info.built_message": commit_message
-          }},
-        )
-        .await;
+      let _ = update_one_by_id(
+        &db.builds,
+        &build.id,
+        doc! { "$set": {
+          "config.version": to_bson(&build.config.version)
+            .context("failed at converting version to bson")?,
+          "info.last_built_at": komodo_timestamp(),
+          "info.built_hash": &update.commit_hash,
+          "info.built_message": commit_message
+        }},
+        None,
+      )
+      .await;
     }
 
     // stop the cancel listening task from going forever
@@ -395,6 +398,19 @@ impl Resolve<ExecuteArgs> for RunBuild {
       refresh_build_state_cache().await;
     }
 
+    // Refresh cache before the final broadcast
+    if let Err(e) = (RefreshBuildCache {
+      build: build.name.clone(),
+    })
+    .resolve(&WriteArgs { user: user.clone() })
+    .await
+    {
+      update.push_error_log(
+        "Refresh build cache",
+        format_serror(&e.error.into()),
+      );
+    }
+
     update_update(update.clone()).await?;
 
     let Build { id, name, .. } = build;
@@ -422,17 +438,7 @@ impl Resolve<ExecuteArgs> for RunBuild {
       });
     }
 
-    if let Err(e) = (RefreshBuildCache { build: name })
-      .resolve(&WriteArgs { user: user.clone() })
-      .await
-    {
-      update.push_error_log(
-        "Refresh build cache",
-        format_serror(&e.error.into()),
-      );
-    }
-
-    Ok(update.clone())
+    Ok(update)
   }
 }
 
@@ -639,16 +645,24 @@ async fn handle_post_build_redeploy(build_id: &str) {
           let user = auto_redeploy_user().to_owned();
           let res = async {
             let update = init_execution_update(&req, &user).await?;
-            Deploy {
-              deployment: deployment.id.clone(),
-              stop_signal: None,
-              stop_time: None,
-            }
-            .resolve(&ExecuteArgs {
-              user,
-              update,
-              task_id: Uuid::new_v4(),
-            })
+            let update_id = update.id.clone();
+            // Finalize the update on Err, it is not
+            // going through the /execute handler monitor.
+            handle_resolve_result(
+              Deploy {
+                deployment: deployment.id.clone(),
+                stop_signal: None,
+                stop_time: None,
+              }
+              .resolve(&ExecuteArgs {
+                user,
+                update,
+                task_id: Uuid::new_v4(),
+              })
+              .await
+              .map_err(|e| e.error),
+              &update_id,
+            )
             .await
           }
           .await;
@@ -662,11 +676,15 @@ async fn handle_post_build_redeploy(build_id: &str) {
     let Some((id, res)) = res else {
       continue;
     };
-    if let Err(e) = res {
-      warn!(
-        "failed post build redeploy for deployment {id}: {:#}",
-        e.error
-      );
+    match res {
+      Err(e) => {
+        warn!("failed post build redeploy for deployment {id}: {e:#}")
+      }
+      Ok(update) if !update.success => warn!(
+        "post build redeploy for deployment {id} failed, see update {}",
+        update.id
+      ),
+      Ok(_) => {}
     }
   }
 }

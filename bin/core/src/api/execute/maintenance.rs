@@ -610,7 +610,15 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
 
     info!("New Public Key: {public_key}");
 
-    let mut log = format!("New Public Key: {public_key}\n");
+    // Persist the new public key immediately, so it is
+    // available for manual recovery even if the rest fails.
+    update.push_simple_log(
+      "New Core Public Key",
+      format!("New Public Key: {public_key}"),
+    );
+    update_update(update.clone()).await?;
+
+    let mut log = String::new();
 
     for (server, state) in servers {
       match state {
@@ -633,7 +641,22 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
         }
         _ => {}
       }
-      let periphery = periphery_client(&server).await?;
+      let periphery = match periphery_client(&server).await {
+        Ok(periphery) => periphery,
+        Err(e) => {
+          update.push_error_log(
+            "Key Rotation Failure",
+            format_serror(
+              &e.context(format!(
+                "Failed to connect to {}. The new Core public key will have to be added manually.",
+                bold(&server.name)
+              ))
+              .into(),
+            ),
+          );
+          continue;
+        }
+      };
       let res = periphery
         .request(api::keys::RotateCorePublicKey {
           public_key: public_key.clone(),

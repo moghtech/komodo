@@ -502,12 +502,16 @@ pub async fn check_deployment_for_update_inner(
     .get(swarm_or_server, image, account, token)
     .await?;
 
-  resource::update_info::<Deployment>(
+  // `deployed_name` is owned by Deploy / Destroy / rename, any of which
+  // may have run during the registry query above, so only the digest
+  // computed here is written.
+  resource::update_info_fields::<Deployment>(
     &deployment.id,
     &DeploymentInfo {
       latest_image_digest: latest_digest.clone(),
-      deployed_name: deployment.info.deployed_name.clone(),
+      deployed_name: Default::default(),
     },
+    &["latest_image_digest"],
   )
   .await?;
 

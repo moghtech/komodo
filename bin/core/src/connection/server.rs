@@ -309,8 +309,10 @@ async fn fix_server(
     },
     // Move address to external_address if not set.
     // This helps preserve container port link behavior.
-    external_address: if !server.config.external_address.is_empty() {
-      Some(server.config.address)
+    external_address: if server.config.external_address.is_empty()
+      && !server.config.address.is_empty()
+    {
+      Some(server.config.address.clone())
     } else {
       None
     },
@@ -319,11 +321,7 @@ async fn fix_server(
   if !config.is_none() {
     UpdateServer {
       id: server.id,
-      config: PartialServerConfig {
-        enabled: Some(true),
-        address: Some(String::default()),
-        ..Default::default()
-      },
+      config,
     }
     .resolve(&args)
     .await

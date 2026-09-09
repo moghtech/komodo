@@ -3,10 +3,7 @@ use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
 use anyhow::{Context, anyhow};
 use database::{
   bson::to_bson,
-  mungos::{
-    by_id::update_one_by_id,
-    mongodb::bson::{doc, to_document},
-  },
+  mungos::{by_id::update_one_by_id, mongodb::bson::doc},
 };
 use formatting::format_serror;
 use futures_util::{StreamExt as _, stream::FuturesOrdered};
@@ -394,6 +391,7 @@ async fn write_stack_file_contents_git(
     Err(e) => {
       update.push_error_log("Pull Repo", format_serror(&e.into()));
       update.finalize();
+      update.id = add_update(update.clone()).await?;
       return Ok(update);
     }
   };
@@ -661,17 +659,23 @@ impl Resolve<WriteArgs> for RefreshStackCache {
       latest_message,
     };
 
-    let info = to_document(&info)
-      .context("failed to serialize stack info to bson")?;
-
-    db_client()
-      .stacks
-      .update_one(
-        doc! { "name": &stack.name },
-        doc! { "$set": { "info": info } },
-      )
-      .await
-      .context("failed to update stack info on db")?;
+    // Only the fields computed by this refresh are written.
+    // The `deployed_*` fields are owned by DeployStack, and a deploy
+    // may have finished while the remote contents were fetched above.
+    resource::update_info_fields::<Stack>(
+      &stack.id,
+      &info,
+      &[
+        "missing_files",
+        "latest_services",
+        "remote_contents",
+        "remote_errors",
+        "latest_hash",
+        "latest_message",
+      ],
+    )
+    .await
+    .context("failed to update stack info on db")?;
 
     Ok(NoData {})
   }

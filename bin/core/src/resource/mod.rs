@@ -52,6 +52,7 @@ use crate::{
   },
   permission::{get_check_permissions, list_resources_for_user},
   state::db_client,
+  sync::include_resource_by_tags,
 };
 
 mod action;
@@ -572,32 +573,7 @@ pub async fn get_id_to_resource_map<T: KomodoResource>(
     })?
     .into_iter()
     .filter(|resource| {
-      if match_tags.is_empty() {
-        return true;
-      }
-      for tag in match_tags.iter() {
-        for resource_tag in &resource.tags {
-          match ObjectId::from_str(resource_tag) {
-            Ok(_) => match id_to_tags
-              .get(resource_tag)
-              .map(|tag| tag.name.as_str())
-            {
-              Some(name) => {
-                if tag != name {
-                  return false;
-                }
-              }
-              None => return false,
-            },
-            Err(_) => {
-              if resource_tag != tag {
-                return false;
-              }
-            }
-          }
-        }
-      }
-      true
+      include_resource_by_tags(&resource.tags, id_to_tags, match_tags)
     })
     .map(|r| (r.id.clone(), r))
     .collect();
@@ -903,6 +879,12 @@ pub async fn update_meta<T: KomodoResource>(
   Ok(())
 }
 
+/// Replaces the whole `info` document.
+///
+/// Only use this when every field of `info` was computed by the caller.
+/// If some fields are carried over from an earlier read of the resource,
+/// use [update_info_fields] so a concurrent writer of those fields
+/// is not clobbered with a stale snapshot.
 pub async fn update_info<T: KomodoResource>(
   id_or_name: &str,
   info: &T::Info,
@@ -917,6 +899,53 @@ pub async fn update_info<T: KomodoResource>(
     .await
     .context("Failed to update resource info on database")?;
   Ok(())
+}
+
+/// Writes only the given `fields` of `info`, as `info.<field>` paths.
+///
+/// The cache refreshers read the resource, do seconds of network I/O,
+/// and then write back what they computed. Writing the whole `info`
+/// document there would overwrite the fields an execution finished
+/// in the meantime (`deployed_*`, `built_*`, `last_*`) with the
+/// snapshot read before the I/O started.
+pub async fn update_info_fields<T: KomodoResource>(
+  id_or_name: &str,
+  info: &T::Info,
+  fields: &[&str],
+) -> anyhow::Result<()> {
+  let update = partial_info_update(info, fields)?;
+  T::coll()
+    .update_one(id_or_name_filter(id_or_name), update)
+    .await
+    .context("Failed to update resource info on database")?;
+  Ok(())
+}
+
+/// Builds the update document for [update_info_fields]:
+/// `$set` for every requested field present in the serialized `info`,
+/// `$unset` for requested fields the serializer omitted.
+pub fn partial_info_update<I: Serialize>(
+  info: &I,
+  fields: &[&str],
+) -> anyhow::Result<Document> {
+  let mut info = to_document(info)
+    .context("Failed to serialize resource info to BSON")?;
+  let mut set = Document::new();
+  let mut unset = Document::new();
+  for field in fields {
+    match info.remove(field) {
+      Some(value) => set.insert(format!("info.{field}"), value),
+      None => unset.insert(format!("info.{field}"), ""),
+    };
+  }
+  let mut update = Document::new();
+  if !set.is_empty() {
+    update.insert("$set", set);
+  }
+  if !unset.is_empty() {
+    update.insert("$unset", unset);
+  }
+  Ok(update)
 }
 
 pub async fn remove_tag_from_all<T: KomodoResource>(

@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, anyhow};
-use database::mongo_indexed::doc;
-use database::mungos::mongodb::bson::to_document;
 use formatting::format_serror;
 use komodo_client::{
   api::write::*,
@@ -32,7 +30,6 @@ use crate::{
   periphery::PeripheryClient,
   permission::get_check_permissions,
   resource,
-  state::db_client,
 };
 
 use super::WriteArgs;
@@ -306,6 +303,7 @@ async fn write_dockerfile_contents_git(
     Err(e) => {
       update.push_error_log("Pull Repo", format_serror(&e.into()));
       update.finalize();
+      update.id = add_update(update.clone()).await?;
       return Ok(update);
     }
   };
@@ -445,17 +443,22 @@ impl Resolve<WriteArgs> for RefreshBuildCache {
       latest_message: message,
     };
 
-    let info = to_document(&info)
-      .context("failed to serialize build info to bson")?;
-
-    db_client()
-      .builds
-      .update_one(
-        doc! { "name": &build.name },
-        doc! { "$set": { "info": info } },
-      )
-      .await
-      .context("failed to update build info on db")?;
+    // Only the fields computed by this refresh are written.
+    // The `built_*` fields are owned by RunBuild, and a build
+    // may have finished while the remote contents were fetched above.
+    resource::update_info_fields::<Build>(
+      &build.id,
+      &info,
+      &[
+        "remote_path",
+        "remote_contents",
+        "remote_error",
+        "latest_hash",
+        "latest_message",
+      ],
+    )
+    .await
+    .context("failed to update build info on db")?;
 
     Ok(NoData {})
   }

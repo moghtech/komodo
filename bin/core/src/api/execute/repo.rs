@@ -164,7 +164,7 @@ impl Resolve<ExecuteArgs> for CloneRepo {
     update.finalize();
 
     if update.success {
-      update_last_pulled_time(&repo.name).await;
+      update_last_pulled_time(&repo.id).await;
     }
 
     if let Err(e) = (RefreshRepoCache { repo: repo.id })
@@ -312,7 +312,7 @@ impl Resolve<ExecuteArgs> for PullRepo {
     update.finalize();
 
     if update.success {
-      update_last_pulled_time(&repo.name).await;
+      update_last_pulled_time(&repo.id).await;
     }
 
     if let Err(e) = (RefreshRepoCache { repo: repo.id })
@@ -362,17 +362,17 @@ async fn handle_repo_update_return(
 }
 
 #[instrument("UpdateLastPulledTime")]
-async fn update_last_pulled_time(repo_name: &str) {
-  let res = db_client()
-    .repos
-    .update_one(
-      doc! { "name": repo_name },
-      doc! { "$set": { "info.last_pulled_at": komodo_timestamp() } },
-    )
-    .await;
+async fn update_last_pulled_time(repo_id: &str) {
+  let res = update_one_by_id(
+    &db_client().repos,
+    repo_id,
+    doc! { "$set": { "info.last_pulled_at": komodo_timestamp() } },
+    None,
+  )
+  .await;
   if let Err(e) = res {
     warn!(
-      "failed to update repo last_pulled_at | repo: {repo_name} | {e:#}",
+      "failed to update repo last_pulled_at | repo: {repo_id} | {e:#}",
     );
   }
 }
@@ -380,7 +380,7 @@ async fn update_last_pulled_time(repo_name: &str) {
 impl super::BatchExecute for BatchBuildRepo {
   type Resource = Repo;
   fn single_request(repo: String) -> ExecuteRequest {
-    ExecuteRequest::CloneRepo(CloneRepo { repo })
+    ExecuteRequest::BuildRepo(BuildRepo { repo })
   }
 }
 
@@ -462,6 +462,14 @@ impl Resolve<ExecuteArgs> for BuildRepo {
       || format!("Failed to get git token in call to db. This is a database error, not a token exisitence error. Stopping run. | {} | {}", repo.config.git_provider, repo.config.git_account),
     )?;
 
+    // Interpolate variables / secrets before connecting the builder,
+    // so no fallible step sits between builder connection and cleanup.
+    // Returns the sanitizing replacers to send to periphery so it may
+    // sanitize the final command for safe logging.
+    let secret_replacers =
+      interpolate(&mut repo, &mut update).await?;
+    let environment = repo.config.env_vars()?;
+
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
     let mut cancel_recv =
@@ -536,17 +544,12 @@ impl Resolve<ExecuteArgs> for BuildRepo {
 
     // CLONE REPO
 
-    // interpolate variables / secrets, returning the sanitizing replacers to send to
-    // periphery so it may sanitize the final command for safe logging (avoids exposing secret values)
-    let secret_replacers =
-      interpolate(&mut repo, &mut update).await?;
-
     let res = tokio::select! {
       res = periphery
         .request(api::git::CloneRepo {
           args: (&repo).into(),
           git_token,
-          environment: repo.config.env_vars()?,
+          environment,
           env_file_path: repo.config.env_file_path,
           on_clone: repo.config.on_clone.into(),
           on_pull: repo.config.on_pull.into(),
@@ -588,17 +591,17 @@ impl Resolve<ExecuteArgs> for BuildRepo {
     let db = db_client();
 
     if update.success {
-      let _ = db
-        .repos
-        .update_one(
-          doc! { "name": &repo.name },
-          doc! { "$set": {
-            "info.last_built_at": komodo_timestamp(),
-            "info.built_hash": &update.commit_hash,
-            "info.built_message": commit_message
-          }},
-        )
-        .await;
+      let _ = update_one_by_id(
+        &db.repos,
+        &repo.id,
+        doc! { "$set": {
+          "info.last_built_at": komodo_timestamp(),
+          "info.built_hash": &update.commit_hash,
+          "info.built_message": commit_message
+        }},
+        None,
+      )
+      .await;
     }
 
     // stop the cancel listening task from going forever

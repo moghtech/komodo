@@ -17,6 +17,7 @@ use komodo_client::{
     alert::{Alert, AlertData, SeverityLevel},
     komodo_timestamp,
     procedure::Procedure,
+    resource::Resource,
     user::{action_user, procedure_user},
   },
 };
@@ -27,7 +28,11 @@ use crate::{
   alert::send_alerts,
   api::execute::{ExecuteArgs, ExecuteRequest},
   config::core_config,
-  helpers::update::init_execution_update,
+  helpers::{
+    procedure::handle_resolve_result, query::id_or_name_filter,
+    update::init_execution_update,
+  },
+  resource::KomodoResource,
   state::db_client,
 };
 
@@ -49,19 +54,19 @@ pub fn spawn_schedule_executor() {
             tokio::spawn(async move {
               match target {
                 ResourceTarget::Action(id) => {
-                  let action = match crate::resource::get::<Action>(
-                    &id,
-                  )
-                  .await
-                  {
-                    Ok(action) => action,
-                    Err(e) => {
-                      warn!(
-                        "Scheduled action run on {id} failed | failed to get procedure | {e:?}"
-                      );
-                      return;
-                    }
+                  let Some(action) =
+                    get_scheduled_resource::<Action>(
+                      &id,
+                      current_time + SCHEDULE_RETRY_MS,
+                    )
+                    .await
+                  else {
+                    return;
                   };
+
+                  // Schedule the next run before running, so any
+                  // schedule change made during the run is authoritative.
+                  update_schedule(&action);
 
                   if action.config.schedule_alert {
                     let alert = Alert {
@@ -105,35 +110,41 @@ pub fn spawn_schedule_executor() {
                     unreachable!()
                   };
 
-                  if let Err(e) = request
-                    .resolve(&ExecuteArgs {
-                      user: action_user().to_owned(),
-                      update,
-                      task_id: Uuid::new_v4(),
-                    })
-                    .await
+                  let update_id = update.id.clone();
+                  // Finalize the update on Err, it is not
+                  // going through the /execute handler monitor.
+                  if let Err(e) = handle_resolve_result(
+                    request
+                      .resolve(&ExecuteArgs {
+                        user: action_user().to_owned(),
+                        update,
+                        task_id: Uuid::new_v4(),
+                      })
+                      .await
+                      .map_err(|e| e.error),
+                    &update_id,
+                  )
+                  .await
                   {
                     warn!(
                       "Scheduled action run on {id} failed | {e:?}"
                     );
                   }
-
-                  update_schedule(&action);
                 }
                 ResourceTarget::Procedure(id) => {
-                  let procedure = match crate::resource::get::<
-                    Procedure,
-                  >(&id)
-                  .await
-                  {
-                    Ok(procedure) => procedure,
-                    Err(e) => {
-                      warn!(
-                        "Scheduled procedure run on {id} failed | failed to get procedure | {e:?}"
-                      );
-                      return;
-                    }
+                  let Some(procedure) =
+                    get_scheduled_resource::<Procedure>(
+                      &id,
+                      current_time + SCHEDULE_RETRY_MS,
+                    )
+                    .await
+                  else {
+                    return;
                   };
+
+                  // Schedule the next run before running, so any
+                  // schedule change made during the run is authoritative.
+                  update_schedule(&procedure);
 
                   if procedure.config.schedule_alert {
                     let alert = Alert {
@@ -176,20 +187,26 @@ pub fn spawn_schedule_executor() {
                   else {
                     unreachable!()
                   };
-                  if let Err(e) = request
-                    .resolve(&ExecuteArgs {
-                      user: procedure_user().to_owned(),
-                      update,
-                      task_id: Uuid::new_v4(),
-                    })
-                    .await
+                  let update_id = update.id.clone();
+                  // Finalize the update on Err, it is not
+                  // going through the /execute handler monitor.
+                  if let Err(e) = handle_resolve_result(
+                    request
+                      .resolve(&ExecuteArgs {
+                        user: procedure_user().to_owned(),
+                        update,
+                        task_id: Uuid::new_v4(),
+                      })
+                      .await
+                      .map_err(|e| e.error),
+                    &update_id,
+                  )
+                  .await
                   {
                     warn!(
                       "Scheduled procedure run on {id} failed | {e:?}"
                     );
                   }
-
-                  update_schedule(&procedure);
                 }
                 _ => unreachable!(),
               }
@@ -203,6 +220,45 @@ pub fn spawn_schedule_executor() {
       }
     }
   });
+}
+
+/// A due schedule whose resource cannot be read is retried after this
+/// delay, instead of being dropped.
+const SCHEDULE_RETRY_MS: i64 = 60_000;
+
+/// Loads the resource for a schedule which is due to run.
+///
+/// The due entry has already been drained from the schedule map, and
+/// the caller is what re-arms it. So a database error has to put the
+/// schedule back here, or it is silently lost until Core restarts
+/// (`update_schedules` only runs at startup).
+async fn get_scheduled_resource<T: KomodoResource>(
+  id: &str,
+  retry_at: UnixTimestampMs,
+) -> Option<Resource<T::Config, T::Info>> {
+  match T::coll().find_one(id_or_name_filter(id)).await {
+    Ok(Some(resource)) => Some(resource),
+    // Deleted since the schedule was armed. `post_delete` already
+    // cancels the schedule, so leaving it off the map is correct.
+    Ok(None) => {
+      info!(
+        "Scheduled {} run on {id} skipped, resource no longer exists",
+        T::resource_type()
+      );
+      None
+    }
+    Err(e) => {
+      warn!(
+        "Scheduled {} run on {id} failed | failed to get resource, retrying | {e:?}",
+        T::resource_type()
+      );
+      schedules()
+        .write()
+        .unwrap()
+        .insert(T::resource_target(id), Ok(retry_at));
+      None
+    }
+  }
 }
 
 type UnixTimestampMs = i64;

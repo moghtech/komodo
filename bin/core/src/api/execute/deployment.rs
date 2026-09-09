@@ -1025,15 +1025,10 @@ impl Resolve<ExecuteArgs> for DestroyDeployment {
     // Clear the tracked deployed name once the container / service
     // is confirmed removed, so the next deploy uses the fresh name.
     if log.success
-      && let Err(e) = resource::update_info::<Deployment>(
+      && let Err(e) = resource::update_info_fields::<Deployment>(
         &deployment.id,
-        &DeploymentInfo {
-          latest_image_digest: deployment
-            .info
-            .latest_image_digest
-            .clone(),
-          deployed_name: Default::default(),
-        },
+        &DeploymentInfo::default(),
+        &["deployed_name"],
       )
       .await
     {

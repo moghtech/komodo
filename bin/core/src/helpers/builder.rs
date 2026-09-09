@@ -81,6 +81,8 @@ pub async fn connect_builder_periphery(
           Err(e) => err = Some(e),
         };
       }
+      // Never became healthy, clean up the connection loop.
+      periphery.cleanup().await;
       Err(err.context("Missing error")?)
     }
     BuilderConfig::Server(config) => {
@@ -118,16 +120,35 @@ pub async fn connect_builder_periphery(
         .flatten()
         .collect::<Vec<_>>();
 
-      let selected = builder_usage_cache()
+      let usage = builder_usage_cache()
         .get_or_insert_default(&builder.id)
-        .await
+        .await;
+      let selected = usage
         .select(&available_server_ids)
         .await
-        .context("Server builder has no available servers")?;
+        .context("Server builder has no available servers")?
+        .to_string();
 
-      let server = resource::get::<Server>(selected).await?;
-      let periphery = periphery_client(&server).await?;
-      Ok((periphery, BuildCleanupData::Server(Some(server.id))))
+      let res = async {
+        let server = resource::get::<Server>(&selected).await?;
+        periphery_client(&server).await
+      }
+      .await;
+
+      match res {
+        // Store the builder id so cleanup releases the server
+        // from the correct builder_usage_cache entry.
+        Ok(periphery) => Ok((
+          periphery,
+          BuildCleanupData::Server(Some(builder.id.clone())),
+        )),
+        Err(e) => {
+          // The usage count was incremented by `select`,
+          // release it since the build will not run there.
+          usage.release(&selected).await;
+          Err(e)
+        }
+      }
     }
   }
 }
@@ -169,7 +190,6 @@ async fn get_aws_builder(
 
   let protocol = if config.use_https { "wss" } else { "ws" };
 
-  // TODO: Handle ad-hoc (non server) periphery connections. These don't have ids.
   let periphery_address =
     format!("{protocol}://{ip}:{}", config.port);
   let periphery = PeripheryClient::new(
@@ -193,7 +213,7 @@ async fn get_aws_builder(
       .context("failed to reach periphery client on builder");
     if let Ok(GetVersionResponse { version }) = &version {
       let connect_log = Log {
-        stage: "build instance connected".to_string(),
+        stage: "Build instance connected".to_string(),
         success: true,
         stdout: format!(
           "established contact with periphery on builder\nperiphery version: v{version}"
@@ -218,6 +238,9 @@ async fn get_aws_builder(
     tokio::time::sleep(Duration::from_secs(BUILDER_POLL_RATE_SECS))
       .await;
   }
+
+  // Clean up the periphery connection loop for the unusable builder.
+  periphery.cleanup().await;
 
   // Spawn terminate task in failure case (if loop is passed without return)
   tokio::spawn(async move {

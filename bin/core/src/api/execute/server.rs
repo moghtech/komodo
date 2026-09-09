@@ -58,7 +58,10 @@ impl Resolve<ExecuteArgs> for StartContainer {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.starting_containers += 1,
-      |state| state.starting_containers -= 1,
+      |state| {
+        state.starting_containers =
+          state.starting_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -133,7 +136,10 @@ impl Resolve<ExecuteArgs> for RestartContainer {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.restarting_containers += 1,
-      |state| state.restarting_containers -= 1,
+      |state| {
+        state.restarting_containers =
+          state.restarting_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -210,7 +216,10 @@ impl Resolve<ExecuteArgs> for PauseContainer {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.pausing_containers += 1,
-      |state| state.pausing_containers -= 1,
+      |state| {
+        state.pausing_containers =
+          state.pausing_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -285,7 +294,10 @@ impl Resolve<ExecuteArgs> for UnpauseContainer {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.unpausing_containers += 1,
-      |state| state.unpausing_containers -= 1,
+      |state| {
+        state.unpausing_containers =
+          state.unpausing_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -364,7 +376,10 @@ impl Resolve<ExecuteArgs> for StopContainer {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.stopping_containers += 1,
-      |state| state.stopping_containers -= 1,
+      |state| {
+        state.stopping_containers =
+          state.stopping_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -449,7 +464,10 @@ impl Resolve<ExecuteArgs> for DestroyContainer {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.destroying_containers += 1,
-      |state| state.destroying_containers -= 1,
+      |state| {
+        state.destroying_containers =
+          state.destroying_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -527,7 +545,10 @@ impl Resolve<ExecuteArgs> for StartAllContainers {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.starting_containers += 1,
-      |state| state.starting_containers -= 1,
+      |state| {
+        state.starting_containers =
+          state.starting_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -598,7 +619,10 @@ impl Resolve<ExecuteArgs> for RestartAllContainers {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.restarting_containers += 1,
-      |state| state.restarting_containers -= 1,
+      |state| {
+        state.restarting_containers =
+          state.restarting_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -671,7 +695,10 @@ impl Resolve<ExecuteArgs> for PauseAllContainers {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.pausing_containers += 1,
-      |state| state.pausing_containers -= 1,
+      |state| {
+        state.pausing_containers =
+          state.pausing_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -742,7 +769,10 @@ impl Resolve<ExecuteArgs> for UnpauseAllContainers {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.unpausing_containers += 1,
-      |state| state.unpausing_containers -= 1,
+      |state| {
+        state.unpausing_containers =
+          state.unpausing_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -815,7 +845,10 @@ impl Resolve<ExecuteArgs> for StopAllContainers {
     // The returned guard will set the action state back to default when dropped.
     let action_guard = action_state.update_custom(
       |state| state.stopping_containers += 1,
-      |state| state.stopping_containers -= 1,
+      |state| {
+        state.stopping_containers =
+          state.stopping_containers.saturating_sub(1)
+      },
       false,
     )?;
 
@@ -884,8 +917,11 @@ impl Resolve<ExecuteArgs> for PruneContainers {
 
     // Will check to ensure server not already busy before updating, and return Err if so.
     // The returned guard will set the action state back to default when dropped.
-    let action_guard =
-      action_state.update(|state| state.pruning_containers = true)?;
+    let action_guard = action_state.update_custom(
+      |state| state.pruning_containers = true,
+      |state| state.pruning_containers = false,
+      true,
+    )?;
 
     let mut update = update.clone();
 
@@ -1022,8 +1058,11 @@ impl Resolve<ExecuteArgs> for PruneNetworks {
 
     // Will check to ensure server not already busy before updating, and return Err if so.
     // The returned guard will set the action state back to default when dropped.
-    let action_guard =
-      action_state.update(|state| state.pruning_networks = true)?;
+    let action_guard = action_state.update_custom(
+      |state| state.pruning_networks = true,
+      |state| state.pruning_networks = false,
+      true,
+    )?;
 
     let mut update = update.clone();
 
@@ -1155,8 +1194,11 @@ impl Resolve<ExecuteArgs> for PruneImages {
 
     // Will check to ensure server not already busy before updating, and return Err if so.
     // The returned guard will set the action state back to default when dropped.
-    let action_guard =
-      action_state.update(|state| state.pruning_images = true)?;
+    let action_guard = action_state.update_custom(
+      |state| state.pruning_images = true,
+      |state| state.pruning_images = false,
+      true,
+    )?;
 
     let mut update = update.clone();
 
@@ -1289,8 +1331,11 @@ impl Resolve<ExecuteArgs> for PruneVolumes {
 
     // Will check to ensure server not already busy before updating, and return Err if so.
     // The returned guard will set the action state back to default when dropped.
-    let action_guard =
-      action_state.update(|state| state.pruning_volumes = true)?;
+    let action_guard = action_state.update_custom(
+      |state| state.pruning_volumes = true,
+      |state| state.pruning_volumes = false,
+      true,
+    )?;
 
     let mut update = update.clone();
 
@@ -1358,8 +1403,11 @@ impl Resolve<ExecuteArgs> for PruneDockerBuilders {
 
     // Will check to ensure server not already busy before updating, and return Err if so.
     // The returned guard will set the action state back to default when dropped.
-    let action_guard =
-      action_state.update(|state| state.pruning_builders = true)?;
+    let action_guard = action_state.update_custom(
+      |state| state.pruning_builders = true,
+      |state| state.pruning_builders = false,
+      true,
+    )?;
 
     let mut update = update.clone();
 
@@ -1427,8 +1475,11 @@ impl Resolve<ExecuteArgs> for PruneBuildx {
 
     // Will check to ensure server not already busy before updating, and return Err if so.
     // The returned guard will set the action state back to default when dropped.
-    let action_guard =
-      action_state.update(|state| state.pruning_buildx = true)?;
+    let action_guard = action_state.update_custom(
+      |state| state.pruning_buildx = true,
+      |state| state.pruning_buildx = false,
+      true,
+    )?;
 
     let mut update = update.clone();
 
@@ -1496,8 +1547,11 @@ impl Resolve<ExecuteArgs> for PruneSystem {
 
     // Will check to ensure server not already busy before updating, and return Err if so.
     // The returned guard will set the action state back to default when dropped.
-    let action_guard =
-      action_state.update(|state| state.pruning_system = true)?;
+    let action_guard = action_state.update_custom(
+      |state| state.pruning_system = true,
+      |state| state.pruning_system = false,
+      true,
+    )?;
 
     let mut update = update.clone();
 
