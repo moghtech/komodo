@@ -665,21 +665,6 @@ pub fn encode_git_userinfo(access_token: &str) -> String {
 impl RepoExecutionArgs {
   pub fn path(&self, root_repo_dir: &Path) -> PathBuf {
     match &self.destination {
-      // A relative destination may not escape the resource folder,
-      // any `..` components are dropped. Core validates this
-      // up front, this is defense in depth.
-      Some(destination) if !Path::new(destination).is_absolute() => {
-        root_repo_dir
-          .join(to_path_compatible_name(&self.name))
-          .join(
-            Path::new(destination)
-              .components()
-              .filter(|c| {
-                !matches!(c, std::path::Component::ParentDir)
-              })
-              .collect::<PathBuf>(),
-          )
-      }
       Some(destination) => root_repo_dir
         .join(to_path_compatible_name(&self.name))
         .join(destination),
