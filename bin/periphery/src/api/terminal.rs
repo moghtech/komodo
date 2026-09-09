@@ -1,4 +1,10 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+/// How long to wait for Core to send the Begin trigger
+/// before giving up on a terminal connection / execution.
+const BEGIN_TRIGGER_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait for the start sentinel of a terminal execution.
+const START_SENTINEL_TIMEOUT: Duration = Duration::from_secs(30);
 
 use anyhow::{Context, anyhow};
 use futures_util::{Stream, StreamExt, TryStreamExt};
@@ -375,11 +381,19 @@ async fn handle_terminal_forwarding(
 ) {
   // This waits to begin forwarding until Core sends the None byte start trigger.
   // This ensures no messages are lost before channels on both sides are set up.
-  if let Err(e) = terminal_triggers().recv(&channel).await {
+  // Bounded, so a Begin which never arrives cannot leak this task and the terminal.
+  let trigger = tokio::select! {
+    res = terminal_triggers().recv(&channel) => res,
+    _ = cancel.cancelled() => Err(anyhow!("Cancelled before begin trigger")),
+    _ = terminal.cancel.cancelled() => Err(anyhow!("Terminal exited before begin trigger")),
+    _ = tokio::time::sleep(BEGIN_TRIGGER_TIMEOUT) => Err(anyhow!("Timed out waiting for begin trigger")),
+  };
+  if let Err(e) = trigger {
     warn!(
       "Failed to init terminal | Failed to receive begin trigger | {e:#}"
     );
     terminal_channels().remove(&channel).await;
+    terminal_triggers().remove(&channel).await;
     return;
   }
 
@@ -483,21 +497,38 @@ async fn setup_execute_command_on_terminal(
     .await
     .context("Failed to send command to terminal stdin")?;
 
-  // Only start the response AFTER the start sentinel is printed
-  loop {
-    match stdout
-      .try_next()
-      .await
-      .context("Failed to read stdout line")?
-    {
-      Some(line) if line == START_OF_OUTPUT => break,
-      // Keep looping until the start sentinel received.
-      Some(_) => {}
-      None => {
-        return Err(anyhow!(
-          "Stdout stream terminated before start sentinel received"
-        ));
+  // Only start the response AFTER the start sentinel is printed.
+  // Bounded, a terminal which is not at a prompt (eg. running another
+  // program) would otherwise hang the execution forever.
+  let wait_for_start = async {
+    loop {
+      match stdout
+        .try_next()
+        .await
+        .context("Failed to read stdout line")?
+      {
+        Some(line) if line == START_OF_OUTPUT => break,
+        // Keep looping until the start sentinel received.
+        Some(_) => {}
+        None => {
+          return Err(anyhow!(
+            "Stdout stream terminated before start sentinel received"
+          ));
+        }
       }
+    }
+    anyhow::Ok(())
+  };
+  
+  tokio::select! {
+    res = wait_for_start => res?,
+    _ = terminal.cancel.cancelled() => {
+      return Err(anyhow!("Terminal exited before the command started"));
+    }
+    _ = tokio::time::sleep(START_SENTINEL_TIMEOUT) => {
+      return Err(anyhow!(
+        "Timed out waiting for the terminal to be ready to run the command. The terminal may be busy running another program."
+      ));
     }
   }
 
@@ -513,8 +544,13 @@ async fn forward_execute_command_on_terminal_response(
 ) {
   // This waits to begin forwarding until Core sends the Begin byte start trigger.
   // This ensures no messages are lost before channels on both sides are set up.
-  if let Err(e) = terminal_triggers().recv(&channel).await {
+  let trigger = tokio::select! {
+    res = terminal_triggers().recv(&channel) => res,
+    _ = tokio::time::sleep(BEGIN_TRIGGER_TIMEOUT) => Err(anyhow!("Timed out waiting for begin trigger")),
+  };
+  if let Err(e) = trigger {
     warn!("{e:#}");
+    terminal_triggers().remove(&channel).await;
     return;
   }
 

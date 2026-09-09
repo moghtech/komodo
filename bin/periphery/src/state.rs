@@ -257,6 +257,12 @@ impl TerminalTriggers {
     self.0.remove(channel).await;
     Ok(())
   }
+
+  /// Remove a trigger which will never be received,
+  /// eg. after a timeout waiting for it.
+  pub async fn remove(&self, channel: &Uuid) {
+    self.0.remove(channel).await;
+  }
 }
 
 #[derive(Debug)]

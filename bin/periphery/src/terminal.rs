@@ -68,8 +68,10 @@ pub async fn handle_message(message: EncodedTerminalMessage) {
     return;
   };
 
-  if let Err(e) = channel.sender.send(message).await {
-    warn!("No receiver for {channel_id} | {e:?}");
+  // Never block the Core connection read loop on a single terminal
+  // whose stdin is not being consumed, drop the message instead.
+  if let Err(e) = channel.sender.try_send(message) {
+    warn!("Failed to forward stdin for {channel_id} | {e:?}");
   };
 }
 
@@ -93,6 +95,8 @@ pub async fn create_terminal(
       .find(|terminal| {
         terminal.target.matches_on_server(&target)
           && terminal.name == name
+          // An exited terminal is replaced rather than returned
+          && !terminal.cancel.is_cancelled()
       })
       .await
   {
