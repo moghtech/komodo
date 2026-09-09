@@ -418,18 +418,9 @@ impl ListResources for StackListItem {
     page: u64,
     _minimal: bool,
   ) -> anyhow::Result<Vec<Self>> {
-    let (servers, mut stacks) = tokio::try_join!(
-      client
-        .read(ListServers {
-          query: ResourceQuery::builder().build(),
-          limit: Some(0),
-          ..Default::default()
-        })
-        .map(|res| res.map(|res| res
-          .into_iter()
-          .map(|s| (s.id.clone(), s))
-          .collect::<HashMap<_, _>>())),
-      client.read(ListStacks {
+    // Stacks carry `server_name` inline, no Server lookup needed.
+    let stacks = client
+      .read(ListStacks {
         query: ResourceQuery::builder()
           .tags(filters.tags.clone())
           // .tag_behavior(TagQueryBehavior::Any)
@@ -438,18 +429,9 @@ impl ListResources for StackListItem {
         limit: None,
         page: page.saturating_sub(1),
         sort_by: Default::default(),
-        sort_desc: false
+        sort_desc: false,
       })
-    )?;
-    stacks.iter_mut().for_each(|stack| {
-      if stack.info.server_id.is_empty() {
-        return;
-      }
-      let Some(server) = servers.get(&stack.info.server_id) else {
-        return;
-      };
-      stack.info.server_id.clone_from(&server.name);
-    });
+      .await?;
     let names = parse_wildcards(&filters.names);
     let servers = parse_wildcards(&filters.servers);
     let mut stacks = stacks
@@ -474,7 +456,7 @@ impl ListResources for StackListItem {
           && matches_wildcards(&names, &[stack.name.as_str()])
           && matches_wildcards(
             &servers,
-            &[stack.info.server_id.as_str()],
+            &[stack.info.server_name.as_str()],
           )
       })
       .collect::<Vec<_>>();
@@ -483,7 +465,7 @@ impl ListResources for StackListItem {
         .state
         .cmp(&b.info.state)
         .then(a.name.cmp(&b.name))
-        .then(a.info.server_id.cmp(&b.info.server_id))
+        .then(a.info.server_name.cmp(&b.info.server_name))
     });
     Ok(stacks)
   }
@@ -497,18 +479,9 @@ impl ListResources for DeploymentListItem {
     page: u64,
     _minimal: bool,
   ) -> anyhow::Result<Vec<Self>> {
-    let (servers, mut deployments) = tokio::try_join!(
-      client
-        .read(ListServers {
-          query: ResourceQuery::builder().build(),
-          limit: Some(0),
-          ..Default::default()
-        })
-        .map(|res| res.map(|res| res
-          .into_iter()
-          .map(|s| (s.id.clone(), s))
-          .collect::<HashMap<_, _>>())),
-      client.read(ListDeployments {
+    // Deployments carry `server_name` inline, no Server lookup needed.
+    let deployments = client
+      .read(ListDeployments {
         query: ResourceQuery::builder()
           .tags(filters.tags.clone())
           // .tag_behavior(TagQueryBehavior::Any)
@@ -517,19 +490,9 @@ impl ListResources for DeploymentListItem {
         limit: None,
         page: page.saturating_sub(1),
         sort_by: Default::default(),
-        sort_desc: false
+        sort_desc: false,
       })
-    )?;
-    deployments.iter_mut().for_each(|deployment| {
-      if deployment.info.server_id.is_empty() {
-        return;
-      }
-      let Some(server) = servers.get(&deployment.info.server_id)
-      else {
-        return;
-      };
-      deployment.info.server_id.clone_from(&server.name);
-    });
+      .await?;
     let names = parse_wildcards(&filters.names);
     let servers = parse_wildcards(&filters.servers);
     let mut deployments = deployments
@@ -554,7 +517,7 @@ impl ListResources for DeploymentListItem {
           && matches_wildcards(&names, &[deployment.name.as_str()])
           && matches_wildcards(
             &servers,
-            &[deployment.info.server_id.as_str()],
+            &[deployment.info.server_name.as_str()],
           )
       })
       .collect::<Vec<_>>();
@@ -563,7 +526,7 @@ impl ListResources for DeploymentListItem {
         .state
         .cmp(&b.info.state)
         .then(a.name.cmp(&b.name))
-        .then(a.info.server_id.cmp(&b.info.server_id))
+        .then(a.info.server_name.cmp(&b.info.server_name))
     });
     Ok(deployments)
   }
@@ -577,18 +540,9 @@ impl ListResources for BuildListItem {
     page: u64,
     minimal: bool,
   ) -> anyhow::Result<Vec<Self>> {
-    let (builders, mut builds) = tokio::try_join!(
-      client
-        .read(ListBuilders {
-          query: ResourceQuery::builder().build(),
-          limit: Some(0),
-          ..Default::default()
-        })
-        .map(|res| res.map(|res| res
-          .into_iter()
-          .map(|s| (s.id.clone(), s))
-          .collect::<HashMap<_, _>>())),
-      client.read(ListBuilds {
+    // Builds carry `builder_name` inline, no Builder lookup needed.
+    let builds = client
+      .read(ListBuilds {
         query: ResourceQuery::builder()
           .tags(filters.tags.clone())
           // .tag_behavior(TagQueryBehavior::Any)
@@ -597,18 +551,9 @@ impl ListResources for BuildListItem {
         limit: None,
         page: page.saturating_sub(1),
         sort_by: Default::default(),
-        sort_desc: false
+        sort_desc: false,
       })
-    )?;
-    builds.iter_mut().for_each(|build| {
-      if build.info.builder_id.is_empty() {
-        return;
-      }
-      let Some(builder) = builders.get(&build.info.builder_id) else {
-        return;
-      };
-      build.info.builder_id.clone_from(&builder.name);
-    });
+      .await?;
     let names = parse_wildcards(&filters.names);
     let builders = parse_wildcards(&filters.builders);
     let mut builds = builds
@@ -630,7 +575,7 @@ impl ListResources for BuildListItem {
           && matches_wildcards(&names, &[build.name.as_str()])
           && matches_wildcards(
             &builders,
-            &[build.info.builder_id.as_str()],
+            &[build.info.builder_name.as_str()],
           )
       })
       .collect::<Vec<_>>();
@@ -687,8 +632,8 @@ impl ListResources for RepoListItem {
     repos.sort_by(|a, b| {
       a.name
         .cmp(&b.name)
-        .then(a.info.server_id.cmp(&b.info.server_id))
-        .then(a.info.builder_id.cmp(&b.info.builder_id))
+        .then(a.info.server_name.cmp(&b.info.server_name))
+        .then(a.info.builder_name.cmp(&b.info.builder_name))
     });
     Ok(repos)
   }
@@ -986,7 +931,7 @@ impl PrintTable for ResourceListItem<SwarmListItemInfo> {
     if links {
       res.push(Cell::new(resource_link(
         &cli_config().host,
-        ResourceTargetVariant::Server,
+        ResourceTargetVariant::Swarm,
         &self.id,
       )))
     }
@@ -1023,7 +968,7 @@ impl PrintTable for ResourceListItem<StackListItemInfo> {
       Cell::new(self.info.state.to_string())
         .fg(color)
         .add_attribute(Attribute::Bold),
-      Cell::new(self.info.server_id),
+      Cell::new(self.info.server_name),
       // Cell::new(source),
       Cell::new(self.tags.join(", ")),
     ];
@@ -1060,7 +1005,7 @@ impl PrintTable for ResourceListItem<DeploymentListItemInfo> {
       Cell::new(self.info.state.to_string())
         .fg(color)
         .add_attribute(Attribute::Bold),
-      Cell::new(self.info.server_id),
+      Cell::new(self.info.server_name),
       Cell::new(self.tags.join(", ")),
     ];
     if links {
@@ -1094,7 +1039,7 @@ impl PrintTable for ResourceListItem<BuildListItemInfo> {
       Cell::new(self.info.state.to_string())
         .fg(color)
         .add_attribute(Attribute::Bold),
-      Cell::new(self.info.builder_id),
+      Cell::new(self.info.builder_name),
       Cell::new(self.tags.join(", ")),
     ];
     if links {
@@ -1111,9 +1056,9 @@ impl PrintTable for ResourceListItem<BuildListItemInfo> {
 impl PrintTable for ResourceListItem<RepoListItemInfo> {
   fn header(links: bool) -> &'static [&'static str] {
     if links {
-      &["Repo", "State", "Link", "Tags", "Link"]
+      &["Repo", "State", "Repo Link", "Tags", "Link"]
     } else {
-      &["Repo", "State", "Link", "Tags"]
+      &["Repo", "State", "Repo Link", "Tags"]
     }
   }
   fn row(self, links: bool) -> Vec<comfy_table::Cell> {
@@ -1332,7 +1277,7 @@ impl PrintTable for Terminal {
       Cell::new(if self.stored_size_kb < 1.0 {
         format!("{:.1} KiB", self.stored_size_kb)
       } else {
-        format!("{:.} KiB", self.stored_size_kb)
+        format!("{:.0} KiB", self.stored_size_kb)
       }),
       Cell::new(
         format_timetamp(self.created_at)

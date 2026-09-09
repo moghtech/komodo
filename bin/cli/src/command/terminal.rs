@@ -1,13 +1,9 @@
 use anyhow::{Context, anyhow};
 use colored::Colorize;
 use komodo_client::{
-  api::{
-    read::{GetServer, ListAllContainers, ListServers},
-    terminal::InitTerminal,
-  },
+  api::{read::ListAllContainers, terminal::InitTerminal},
   entities::{
     config::cli::args::terminal::{Attach, Connect, Exec},
-    server::ServerQuery,
     terminal::{
       ContainerTerminalMode, TerminalRecreateMode,
       TerminalResizeMessage, TerminalStdinMessage,
@@ -146,30 +142,23 @@ async fn get_server(
   }
 
   if containers.len() == 1 {
-    let server_id = containers
+    return containers
       .pop()
       .context("Shouldn't happen")?
-      .server_id
-      .context("Container doesn't have server_id")?;
-    let server_name =
-      client.read(GetServer { server: server_id }).await?.name;
-    return Ok(server_name);
+      .server_name
+      .context("Container doesn't have server_name");
   }
 
-  let servers = containers
+  let mut servers = containers
     .into_iter()
-    .flat_map(|container| container.server_id)
+    .flat_map(|container| container.server_name)
     .collect::<Vec<_>>();
+  servers.sort();
+  servers.dedup();
 
-  let servers = client
-    .read(ListServers {
-      query: ServerQuery::builder().names(servers).build(),
-      limit: Some(0),
-      ..Default::default()
-    })
-    .await?
-    .into_iter()
-    .map(|server| format!("\t- {}", server.name.bold()))
+  let servers = servers
+    .iter()
+    .map(|name| format!("\t- {}", name.bold()))
     .collect::<Vec<_>>()
     .join("\n");
 

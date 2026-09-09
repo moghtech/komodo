@@ -210,6 +210,9 @@ pub struct BuildListItemInfo {
   pub version: Version,
   /// The builder attached to build.
   pub builder_id: String,
+  /// The name of the builder attached to build.
+  #[serde(default)]
+  pub builder_name: String,
 
   /// Whether build is in files on host mode.
   pub files_on_host: bool,

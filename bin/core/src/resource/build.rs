@@ -97,6 +97,13 @@ impl super::KomodoResource for Build {
           .unwrap_or(default_git)
       };
 
+    let builder_name = all_resources_cache()
+      .load()
+      .builders
+      .get(&build.config.builder_id)
+      .map(|builder| builder.name.clone())
+      .unwrap_or_default();
+
     BuildListItem {
       name: build.name,
       id: build.id,
@@ -107,6 +114,7 @@ impl super::KomodoResource for Build {
         last_built_at: build.info.last_built_at,
         version: build.config.version,
         builder_id: build.config.builder_id,
+        builder_name,
         files_on_host: build.config.files_on_host,
         dockerfile_contents: !build.config.dockerfile.is_empty(),
         linked_repo: build.config.linked_repo,

@@ -34,6 +34,9 @@ pub struct RepoListItemInfo {
   pub server_name: String,
   /// The builder that builds the repo.
   pub builder_id: String,
+  /// The name of the builder that builds the repo.
+  #[serde(default)]
+  pub builder_name: String,
   /// Repo last cloned / pulled timestamp in ms.
   pub last_pulled_at: I64,
   /// Repo last built timestamp in ms.
