@@ -50,7 +50,7 @@ pub async fn send_alert(
               "Swarm *{name}* is *unhealthy* ❌{err}"
             )),
             Block::section(resource_link(
-              ResourceTargetVariant::Server,
+              ResourceTargetVariant::Swarm,
               id,
             )),
           ];
@@ -542,8 +542,19 @@ pub async fn send_alert(
     }
     AlertData::Custom { message, details } => {
       let text = format!("{level} | {message}");
-      let blocks =
-        vec![Block::header(text.clone()), Block::section(details)];
+      // Slack rejects headers over 150 characters and empty sections.
+      let header = if text.chars().count() > 150 {
+        format!("{}…", text.chars().take(149).collect::<String>())
+      } else {
+        text.clone()
+      };
+      let mut blocks = vec![Block::header(header)];
+      if text.chars().count() > 150 {
+        blocks.push(Block::section(text.clone()));
+      }
+      if !details.is_empty() {
+        blocks.push(Block::section(details));
+      }
       (text, blocks.into())
     }
     AlertData::None {} => Default::default(),

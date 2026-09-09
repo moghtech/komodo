@@ -1,7 +1,7 @@
 use anyhow::Context;
-use database::mungos::mongodb::Collection;
+use database::mungos::mongodb::{Collection, bson::doc};
 use komodo_client::entities::{
-  Operation, ResourceTarget, ResourceTargetVariant,
+  Operation, ResourceTarget, ResourceTargetVariant, komodo_timestamp,
   permission::PermissionLevel,
   resource::Resource,
   server::Server,
@@ -128,9 +128,22 @@ impl super::KomodoResource for Swarm {
   }
 
   async fn pre_delete(
-    _swarm: &Self,
+    swarm: &Self,
     _update: &mut Update,
   ) -> anyhow::Result<()> {
+    // Resolve any open alerts on the swarm, they will
+    // never be resolved by the monitor once it is deleted.
+    db_client()
+      .alerts
+      .update_many(
+        doc! { "target.type": "Swarm", "target.id": &swarm.id },
+        doc! { "$set": {
+          "resolved": true,
+          "resolved_ts": komodo_timestamp()
+        } },
+      )
+      .await
+      .context("failed to resolve open alerts for deleted swarm")?;
     Ok(())
   }
 

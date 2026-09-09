@@ -233,12 +233,22 @@ pub async fn alert_servers(
           server.config.send_version_mismatch_alerts,
         ));
       }
-      (None, Some(alert), _) => {
-        // Version is now correct, close the alert
+      (None, Some(alert), _)
+        if matches!(
+          server_status.state,
+          ServerState::Ok | ServerState::Disabled
+        ) =>
+      {
+        // Version is now correct (or server disabled), close the alert
         alerts_to_close.push((
           alert.clone(),
           server.config.send_version_mismatch_alerts,
         ));
+      }
+      (None, Some(_), _) => {
+        // Server is unreachable, so the periphery version is unknown.
+        // Leave the existing alert untouched rather than resolving it
+        // with a "version now matches" notification.
       }
       (None, None, _) => {
         // Reset buffer state when no mismatch and no alert
@@ -250,6 +260,36 @@ pub async fn alert_servers(
     }
 
     let Some(health) = &server_status.health else {
+      // Health is unavailable when the server is disabled, unreachable,
+      // or has stats monitoring turned off. Close any open stats alerts
+      // when they can never resolve on their own (disabled / monitoring off),
+      // leaving them open across transient unreachability.
+      if server_status.state == ServerState::Disabled
+        || !server.config.stats_monitoring
+      {
+        if let Some(alerts) = server_alerts.as_ref() {
+          if let Some(alert) =
+            alerts.get(&AlertDataVariant::ServerCpu)
+          {
+            alerts_to_close
+              .push((alert.clone(), server.config.send_cpu_alerts));
+          }
+          if let Some(alert) =
+            alerts.get(&AlertDataVariant::ServerMem)
+          {
+            alerts_to_close
+              .push((alert.clone(), server.config.send_mem_alerts));
+          }
+        }
+        if let Some(disk_alerts) = open_disk_alerts
+          .get(&ResourceTarget::Server(server_status.id.clone()))
+        {
+          for alert in disk_alerts.values() {
+            alerts_to_close
+              .push((alert.clone(), server.config.send_disk_alerts));
+          }
+        }
+      }
       continue;
     };
 
@@ -502,10 +542,12 @@ pub async fn alert_servers(
           _,
           true,
         ) => {
-          // Only open disk alert if disk alerts enabled and not in maintenance and buffer is ready
+          // Only open disk alert if disk alerts enabled and not in maintenance and buffer is ready.
+          // The buffer is keyed per disk path so one disk cannot
+          // affect the debounce state of another.
           if !in_maintenance
             && buffer.ready_to_open(
-              server_status.id.clone(),
+              format!("{}|{}", server_status.id, path.display()),
               AlertDataVariant::ServerDisk,
             )
           {
@@ -544,7 +586,7 @@ pub async fn alert_servers(
           true,
         ) => {
           // modify alert level only if it has increased and not in maintenance
-          if !in_maintenance && health.level < alert.level {
+          if !in_maintenance && alert.level < health.level {
             let disk =
               server_status.system_stats.as_ref().and_then(|stats| {
                 stats.disks.iter().find(|disk| disk.mount == *path)
@@ -589,7 +631,7 @@ pub async fn alert_servers(
             .push((alert, server.config.send_disk_alerts))
         }
         (SeverityLevel::Ok, _, _, _) => buffer.reset(
-          server_status.id.clone(),
+          format!("{}|{}", server_status.id, path.display()),
           AlertDataVariant::ServerDisk,
         ),
       }

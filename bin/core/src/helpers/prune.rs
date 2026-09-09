@@ -93,6 +93,8 @@ async fn prune_alerts() -> anyhow::Result<()> {
   let res = db_client()
     .alerts
     .delete_many(doc! {
+      // Never prune alerts which are still open.
+      "resolved": true,
       "ts": { "$lt": delete_before_ts }
     })
     .await?;

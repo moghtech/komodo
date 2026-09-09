@@ -64,20 +64,30 @@ async fn send_alert_to_alerters(alerters: &[Alerter], alert: &Alert) {
     .for_each(|e| error!("{e:#}"));
 }
 
+/// Whether an alert was actually sent to an alerter,
+/// or skipped by one of the alerter's filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertSendResult {
+  Sent,
+  Skipped(&'static str),
+}
+
 pub async fn send_alert_to_alerter(
   alerter: &Alerter,
   alert: &Alert,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<AlertSendResult> {
   // Don't send if not enabled
   if !alerter.config.enabled {
-    return Ok(());
+    return Ok(AlertSendResult::Skipped("the Alerter is disabled"));
   }
 
   if is_in_maintenance(
     &alerter.config.maintenance_windows,
     komodo_timestamp(),
   ) {
-    return Ok(());
+    return Ok(AlertSendResult::Skipped(
+      "the Alerter is in a maintenance window",
+    ));
   }
 
   let alert_variant: AlertDataVariant = (&alert.data).into();
@@ -89,23 +99,29 @@ pub async fn send_alert_to_alerter(
     if !alerter.config.alert_types.is_empty()
       && !alerter.config.alert_types.contains(&alert_variant)
     {
-      return Ok(());
+      return Ok(AlertSendResult::Skipped(
+        "the alert type is not in the Alerter's alert types",
+      ));
     }
 
     // Don't send if resource is in the blacklist
     if alerter.config.except_resources.contains(&alert.target) {
-      return Ok(());
+      return Ok(AlertSendResult::Skipped(
+        "the target resource is excluded by the Alerter",
+      ));
     }
 
     // Don't send if whitelist configured and target is not included
     if !alerter.config.resources.is_empty()
       && !alerter.config.resources.contains(&alert.target)
     {
-      return Ok(());
+      return Ok(AlertSendResult::Skipped(
+        "the target resource is not in the Alerter's resources",
+      ));
     }
   }
 
-  match &alerter.config.endpoint {
+  let res = match &alerter.config.endpoint {
     AlerterEndpoint::Custom(CustomAlerterEndpoint { url }) => {
       send_custom_alert(url, alert).await.with_context(|| {
         format!(
@@ -148,7 +164,8 @@ pub async fn send_alert_to_alerter(
         )
       })
     }
-  }
+  };
+  res.map(|_| AlertSendResult::Sent)
 }
 
 async fn send_custom_alert(
