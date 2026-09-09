@@ -2679,7 +2679,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -3498,9 +3498,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "2.0.1"
+version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7e3aa8fc2f7872e662559c75f585aed2b62ae38fac1e2647297702f83a3f087"
+checksum = "e00a8ef178db445310219847c4e1e80e42eb1427ca1008fe089b021017e9d14e"
 dependencies = [
  "cicada_loader",
  "colored",
@@ -4581,7 +4581,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls 0.23.44",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -4619,7 +4619,7 @@ dependencies = [
  "cfg_aliases 0.2.1",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "tracing",
  "windows-sys 0.60.2",
 ]
