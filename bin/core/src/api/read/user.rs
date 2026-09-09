@@ -57,7 +57,11 @@ impl Resolve<ReadArgs> for FindUser {
     if !admin.admin {
       return Err(anyhow!("This method is admin only.").into());
     }
-    Ok(get_user(&self.user).await?)
+    let mut user = get_user(&self.user).await?;
+    // Never return credential material (password hash,
+    // TOTP secret / recovery codes, passkey) to callers.
+    user.sanitize();
+    Ok(user)
   }
 }
 

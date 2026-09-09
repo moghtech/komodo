@@ -216,7 +216,7 @@ impl Resolve<WriteArgs> for DeleteUser {
 
     let db = db_client();
 
-    let Some(user) = db
+    let Some(mut user) = db
       .users
       .find_one(query.clone())
       .await
@@ -253,6 +253,27 @@ impl Resolve<WriteArgs> for DeleteUser {
     {
       warn!("Failed to remove deleted user from user groups | {e:?}");
     };
+
+    // Clean up the user's permissions
+    if let Err(e) = db
+      .permissions
+      .delete_many(doc! {
+        "user_target.type": "User",
+        "user_target.id": &user.id,
+      })
+      .await
+    {
+      warn!("Failed to clean up deleted user's permissions | {e:?}");
+    };
+
+    // Clean up the user's api keys
+    if let Err(e) =
+      db.api_keys.delete_many(doc! { "user_id": &user.id }).await
+    {
+      warn!("Failed to clean up deleted user's api keys | {e:?}");
+    };
+
+    user.sanitize();
 
     Ok(user)
   }

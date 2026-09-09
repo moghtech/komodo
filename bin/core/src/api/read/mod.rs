@@ -33,6 +33,7 @@ use crate::{
   auth::KomodoAuthImpl,
   config::{core_config, core_keys},
   helpers::periphery_client,
+  permission::get_check_permissions,
   resource,
 };
 
@@ -167,6 +168,7 @@ enum ReadRequest {
   SearchStackLog(SearchStackLog),
   InspectStackContainer(InspectStackContainer),
   InspectStackSwarmService(InspectStackSwarmService),
+  InspectStackSwarmInfo(InspectStackSwarmInfo),
   ListStacks(ListStacks),
   ListFullStacks(ListFullStacks),
   ListStackServices(ListStackServices),
@@ -388,7 +390,7 @@ impl Resolve<ReadArgs> for GetCoreInfo {
 impl Resolve<ReadArgs> for ListSecrets {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListSecretsResponse> {
     let mut secrets = core_config()
       .secrets
@@ -398,9 +400,24 @@ impl Resolve<ReadArgs> for ListSecrets {
 
     if let Some(target) = self.target {
       let server_id = match target {
-        ResourceTarget::Server(id) => Some(id),
+        ResourceTarget::Server(id) => {
+          get_check_permissions::<Server>(
+            &id,
+            user,
+            PermissionLevel::Read.into(),
+          )
+          .await?;
+          Some(id)
+        }
         ResourceTarget::Builder(id) => {
-          match resource::get::<Builder>(&id).await?.config {
+          match get_check_permissions::<Builder>(
+            &id,
+            user,
+            PermissionLevel::Read.into(),
+          )
+          .await?
+          .config
+          {
             BuilderConfig::Url(_) => None,
             BuilderConfig::Server(config) => {
               config.server_ids.first().cloned()
@@ -453,28 +470,38 @@ impl Resolve<ReadArgs> for ListGitProvidersFromConfig {
     if let Some(target) = self.target {
       match target {
         ResourceTarget::Server(id) => {
+          get_check_permissions::<Server>(
+            &id,
+            user,
+            PermissionLevel::Read.into(),
+          )
+          .await?;
           merge_git_providers_for_server(&mut providers, &id).await?;
         }
-        ResourceTarget::Builder(id) => {
-          match resource::get::<Builder>(&id).await?.config {
-            BuilderConfig::Url(_) => {}
-            BuilderConfig::Server(config) => {
-              if let Some(server_id) = config.server_ids.first() {
-                merge_git_providers_for_server(
-                  &mut providers,
-                  server_id,
-                )
-                .await?;
-              }
-            }
-            BuilderConfig::Aws(config) => {
-              merge_git_providers(
+        ResourceTarget::Builder(id) => match get_check_permissions::<
+          Builder,
+        >(
+          &id,
+          user,
+          PermissionLevel::Read.into(),
+        )
+        .await?
+        .config
+        {
+          BuilderConfig::Url(_) => {}
+          BuilderConfig::Server(config) => {
+            if let Some(server_id) = config.server_ids.first() {
+              merge_git_providers_for_server(
                 &mut providers,
-                config.git_providers,
-              );
+                server_id,
+              )
+              .await?;
             }
           }
-        }
+          BuilderConfig::Aws(config) => {
+            merge_git_providers(&mut providers, config.git_providers);
+          }
+        },
         _ => {
           return Err(
             anyhow!("target must be `Server` or `Builder`")
@@ -559,18 +586,31 @@ impl Resolve<ReadArgs> for ListGitProvidersFromConfig {
 impl Resolve<ReadArgs> for ListImageRegistriesFromConfig {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListImageRegistriesFromConfigResponse> {
     let mut registries = core_config().image_registries.clone();
 
     if let Some(target) = self.target {
       match target {
         ResourceTarget::Server(id) => {
+          get_check_permissions::<Server>(
+            &id,
+            user,
+            PermissionLevel::Read.into(),
+          )
+          .await?;
           merge_image_registries_for_server(&mut registries, &id)
             .await?;
         }
         ResourceTarget::Builder(id) => {
-          match resource::get::<Builder>(&id).await?.config {
+          match get_check_permissions::<Builder>(
+            &id,
+            user,
+            PermissionLevel::Read.into(),
+          )
+          .await?
+          .config
+          {
             BuilderConfig::Url(_) => {}
             BuilderConfig::Server(config) => {
               if let Some(server_id) = config.server_ids.first() {

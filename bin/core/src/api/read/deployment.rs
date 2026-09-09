@@ -358,7 +358,7 @@ impl Resolve<ReadArgs> for InspectDeploymentSwarmService {
     let (deployment, swarm_or_server) = setup_deployment_execution(
       &deployment,
       user,
-      PermissionLevel::Read.logs(),
+      PermissionLevel::Read.inspect(),
     )
     .await?;
 

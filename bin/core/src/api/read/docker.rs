@@ -250,12 +250,21 @@ impl Resolve<ReadArgs> for GetResourceMatchingContainer {
       && let Ok(Some(deployment)) = db_client()
         .deployments
         .find_one(doc! {
+          "config.server_id": &server.id,
           "$or": [
             { "info.deployed_name": &self.container },
             { "config.custom_name": &self.container },
           ]
         })
         .await
+      // Only reveal deployments the user can read.
+      && get_check_permissions::<Deployment>(
+        &deployment.id,
+        user,
+        PermissionLevel::Read.into(),
+      )
+      .await
+      .is_ok()
     {
       return Ok(GetResourceMatchingContainerResponse {
         resource: ResourceTarget::Deployment(deployment.id).into(),
@@ -263,8 +272,13 @@ impl Resolve<ReadArgs> for GetResourceMatchingContainer {
     }
 
     // Then check deployments matching by name
-    if let Ok(deployment) =
-      resource::get::<Deployment>(&self.container).await
+    if let Ok(deployment) = get_check_permissions::<Deployment>(
+      &self.container,
+      user,
+      PermissionLevel::Read.into(),
+    )
+    .await
+      && deployment.config.server_id == server.id
       && deployment.custom_name() == self.container
     {
       return Ok(GetResourceMatchingContainerResponse {

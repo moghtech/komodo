@@ -4,11 +4,14 @@ use std::{
   sync::OnceLock,
 };
 
-use anyhow::Context as _;
+use anyhow::{Context as _, anyhow};
 use command::{CommandOptions, run_komodo_standard_command};
 use database::{
   bson::doc,
-  mungos::{by_id::update_one_by_id, mongodb::bson::to_document},
+  mungos::{
+    by_id::{find_one_by_id, update_one_by_id},
+    mongodb::bson::to_document,
+  },
 };
 use interpolate::Interpolator;
 use komodo_client::{
@@ -16,7 +19,7 @@ use komodo_client::{
     BatchExecutionResponse, BatchRunAction, CancelAction, RunAction,
   },
   entities::{
-    FileFormat, JsonObject, Operation,
+    FileFormat, JsonObject, Operation, ResourceTarget,
     action::Action,
     alert::{Alert, AlertData, SeverityLevel},
     config::core::CoreConfig,
@@ -158,6 +161,7 @@ impl Resolve<ExecuteArgs> for RunAction {
       CreateApiKey {
         name: update.id.clone(),
         expires: 0,
+        cidr_whitelist: Default::default(),
       },
     )
     .await?;
@@ -510,6 +514,18 @@ impl Resolve<ExecuteArgs> for CancelAction {
     let update_id = if let Some(update_id) = self.update_id
       && !update_id.is_empty()
     {
+      // Ensure the update belongs to the permission-checked Action
+      // before cancelling it.
+      let target = find_one_by_id(&db_client().updates, &update_id)
+        .await?
+        .context("No update found with given id")?
+        .target;
+      if target != ResourceTarget::Action(action.id.clone()) {
+        return Err(
+          anyhow!("Update does not belong to the given Action")
+            .into(),
+        );
+      }
       update_id
     } else {
       db_client()

@@ -242,7 +242,7 @@ impl Resolve<WriteArgs> for RemoveUserFromUserGroup {
         doc! { "$pull": { "users": &user.id } },
       )
       .await
-      .context("failed to add user to group on db")?;
+      .context("failed to remove user from group on db")?;
     let res = db
       .user_groups
       .find_one(filter)

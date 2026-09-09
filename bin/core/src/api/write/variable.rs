@@ -1,5 +1,6 @@
 use anyhow::{Context, anyhow};
 use database::mungos::mongodb::bson::doc;
+use formatting::{Color, colored, muted};
 use komodo_client::{
   api::write::*,
   entities::{Operation, ResourceTarget, variable::Variable},
@@ -131,17 +132,23 @@ impl Resolve<WriteArgs> for UpdateVariableValue {
       user,
     );
 
-    let log = if variable.is_secret {
-      format!(
-        "<span class=\"text-muted-foreground\">variable</span>: '{name}'\n<span class=\"text-muted-foreground\">from</span>: <span class=\"text-red-500\">{}</span>\n<span class=\"text-muted-foreground\">to</span>:   <span class=\"text-green-500\">{value}</span>",
-        variable.value.replace(|_| true, "#")
+    // Mask secret values in the update log
+    let (from, to) = if variable.is_secret {
+      (
+        variable.value.replace(|_| true, "#"),
+        value.replace(|_| true, "#"),
       )
     } else {
-      format!(
-        "<span class=\"text-muted-foreground\">variable</span>: '{name}'\n<span class=\"text-muted-foreground\">from</span>: <span class=\"text-red-500\">{}</span>\n<span class=\"text-muted-foreground\">to</span>:   <span class=\"text-green-500\">{value}</span>",
-        variable.value
-      )
+      (variable.value.clone(), value)
     };
+    let log = format!(
+      "{}: '{name}'\n{}: {}\n{}:   {}",
+      muted("variable"),
+      muted("from"),
+      colored(from, Color::Red),
+      muted("to"),
+      colored(to, Color::Green),
+    );
 
     update.push_simple_log("Update Variable Value", log);
     update.finalize();

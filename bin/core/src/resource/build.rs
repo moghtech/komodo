@@ -9,7 +9,7 @@ use formatting::format_serror;
 use komodo_client::{
   api::write::RefreshBuildCache,
   entities::{
-    Operation, ResourceTarget, ResourceTargetVariant,
+    EnvironmentVar, Operation, ResourceTarget, ResourceTargetVariant,
     build::{
       Build, BuildConfig, BuildConfigDiff, BuildInfo, BuildListItem,
       BuildListItemInfo, BuildQuerySpecifics, BuildState,
@@ -32,6 +32,7 @@ use crate::{
   config::core_config,
   helpers::{
     empty_or_only_spaces, query::get_latest_update, repo_link,
+    validations::validate_build_secret_name,
   },
   permission::get_check_permissions,
   state::{
@@ -291,8 +292,14 @@ async fn validate_config(
       .context("Invalid build_args")?;
   }
   if let Some(secret_args) = &config.secret_args {
-    environment_vars_from_str(secret_args)
-      .context("Invalid secret_args")?;
+    for EnvironmentVar { variable, .. } in
+      environment_vars_from_str(secret_args)
+        .context("Invalid secret_args")?
+    {
+      // The secret name is used as a file name on the builder.
+      validate_build_secret_name(&variable)
+        .context("Invalid secret_args")?;
+    }
   }
   if let Some(extra_args) = &mut config.extra_args {
     extra_args.retain(|v| !empty_or_only_spaces(v))

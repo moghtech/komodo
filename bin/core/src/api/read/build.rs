@@ -22,7 +22,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::query::get_all_tags,
-  permission::get_check_permissions,
+  permission::{get_check_permissions, list_resource_ids_for_user},
   resource,
   state::{action_states, build_state_cache, db_client},
 };
@@ -212,7 +212,7 @@ const ONE_DAY_MS: i64 = 86400000;
 impl Resolve<ReadArgs> for GetBuildMonthlyStats {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetBuildMonthlyStatsResponse> {
     let curr_ts = unix_timestamp_ms() as i64;
     let next_day = curr_ts - curr_ts % ONE_DAY_MS + ONE_DAY_MS;
@@ -221,15 +221,31 @@ impl Resolve<ReadArgs> for GetBuildMonthlyStats {
       next_day - (self.page as i64).saturating_mul(30 * ONE_DAY_MS);
     let open_ts = close_ts - 30 * ONE_DAY_MS;
 
+    let mut filter = doc! {
+      "start_ts": {
+        "$gte": open_ts,
+        "$lt": close_ts
+      },
+      "operation": Operation::RunBuild.to_string(),
+    };
+    // Only aggregate builds the user is allowed to read.
+    // `None` means the user can read all builds.
+    if let Some(build_ids) = list_resource_ids_for_user::<Build>(
+      None,
+      None,
+      None,
+      user,
+      PermissionLevel::Read.into(),
+    )
+    .await?
+    {
+      filter.insert("target.type", "Build");
+      filter.insert("target.id", doc! { "$in": build_ids });
+    }
+
     let mut build_updates = db_client()
       .updates
-      .find(doc! {
-        "start_ts": {
-          "$gte": open_ts,
-          "$lt": close_ts
-        },
-        "operation": Operation::RunBuild.to_string(),
-      })
+      .find(filter)
       .await
       .context("failed to get updates cursor")?;
 

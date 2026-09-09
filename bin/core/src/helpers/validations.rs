@@ -3,7 +3,7 @@
 //! This module provides validation functions for user inputs to prevent
 //! invalid data from entering the system and improve security.
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use mogh_validations::{StringValidator, StringValidatorMatches};
 
 use crate::config::core_config;
@@ -82,4 +82,22 @@ pub fn validate_variable_value(value: &str) -> anyhow::Result<()> {
     .max_length(MAX_VARIABLE_VALUE_LENGTH)
     .validate(value)
     .context("Failed to validate variable value")
+}
+
+/// Build secret names are used as file names on the builder
+/// (`--secret id={name},src=...`), restrict to docker's own charset.
+pub fn validate_build_secret_name(name: &str) -> anyhow::Result<()> {
+  if name.is_empty() {
+    return Err(anyhow!("Build secret name cannot be empty"));
+  }
+  if !name.chars().all(|c| {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+  }) || name == "."
+    || name == ".."
+  {
+    return Err(anyhow!(
+      "Invalid build secret name '{name}'. Only [A-Za-z0-9_.-] are allowed."
+    ));
+  }
+  Ok(())
 }
