@@ -1,7 +1,13 @@
 import { atom, useAtom } from "jotai";
 import { ReactNode, useCallback, useEffect, useRef } from "react";
 import { Types } from "komodo_client";
-import { useInvalidate, komodo_client, useRead, useUser } from "@/lib/hooks";
+import {
+  useInvalidate,
+  komodo_client,
+  useRead,
+  useUser,
+  useUserInvalidate,
+} from "@/lib/hooks";
 import { ResourceComponents, UsableResource } from "@/resources";
 import { notifications } from "@mantine/notifications";
 import { Badge, Group, Text } from "@mantine/core";
@@ -26,8 +32,11 @@ export function useWebsocketReconnect() {
   const [ws, set] = useAtom(wsAtom);
 
   return () => {
-    if (ws.ws?.readyState === WebSocket.OPEN) {
-      ws.ws?.close();
+    // Close any socket which is not already closing / closed,
+    // including one still CONNECTING, so it cannot leak a second
+    // logged in socket which duplicates every update.
+    if (ws.ws && ws.ws.readyState < WebSocket.CLOSING) {
+      ws.ws.close();
     }
     set((ws) => ({
       ws: undefined,
@@ -45,18 +54,26 @@ export function useWebsocketMessages(
   key: string,
   handler: (update: Types.UpdateListItem) => void,
 ) {
-  onMessageHandlers[key] = handler;
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
   useEffect(() => {
-    // Clean up on unmount
+    const wrapped = (update: Types.UpdateListItem) =>
+      handlerRef.current(update);
+    onMessageHandlers[key] = wrapped;
     return () => {
-      delete onMessageHandlers[key];
+      // Only clean up this component's own registration -
+      // another mount may have since taken over the key.
+      if (onMessageHandlers[key] === wrapped) {
+        delete onMessageHandlers[key];
+      }
     };
-  }, []);
+  }, [key]);
 }
 
 export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
   const user = useUser().data;
   const invalidate = useInvalidate();
+  const userInvalidate = useUserInvalidate();
   const [ws, setWs] = useAtom(wsAtom);
   const countRef = useRef<number>(ws.count);
   const reconnect = useWebsocketReconnect();
@@ -73,6 +90,15 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
   );
 
   useEffect(() => {
+    if (!user && ws.ws) {
+      // Logged out, tear down the socket so a logged out
+      // tab does not keep receiving the previous user's updates.
+      if (ws.ws.readyState < WebSocket.CLOSING) {
+        ws.ws.close();
+      }
+      setWs((ws) => ({ ...ws, ws: undefined, connected: false }));
+      return;
+    }
     if (user && disable_reconnect !== undefined && ws.ws === undefined) {
       // make a copy of the count to not change.
       const count = ws.count;
@@ -83,6 +109,11 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
           setWs((ws) => ({ ...ws, connected: true }));
         },
         on_update: on_update_fn,
+        on_invalid_user: (msg) => {
+          console.warn(count, "| Update websocket user invalid", msg);
+          // Requery the user so the UI can show the disabled / login state.
+          userInvalidate();
+        },
         on_close: () => {
           console.info(count, "| Update websocket connection closed");
           setWs((ws) => ({ ...ws, connected: false }));
@@ -111,6 +142,7 @@ function onUpdate(
   update: Types.UpdateListItem,
   invalidate: ReturnType<typeof useInvalidate>,
 ) {
+  if (!update?.target) return;
   const RC = ResourceComponents[update.target.type as UsableResource];
   const [state, color] =
     update.status !== Types.UpdateStatus.Complete

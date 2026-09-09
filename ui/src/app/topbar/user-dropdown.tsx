@@ -1,3 +1,4 @@
+import { clearLocalDrafts } from "@/lib/utils";
 import {
   ActionIcon,
   Box,
@@ -20,7 +21,7 @@ import {
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { MoghAuth } from "komodo_client";
-import { useRead, useUser, useUserInvalidate } from "@/lib/hooks";
+import { useRead, useUser } from "@/lib/hooks";
 import { hexColorByIntention } from "mogh_ui";
 
 export default function UserDropdown() {
@@ -36,7 +37,6 @@ export default function UserDropdown() {
   };
   const user = useUser().data;
   const avatar = (user?.config.data as { avatar?: string }).avatar;
-  const userInvalidate = useUserInvalidate();
   const accounts = MoghAuth.LOGIN_TOKENS.accounts();
   const nav = useNavigate();
   return (
@@ -135,7 +135,8 @@ export default function UserDropdown() {
               fullWidth
               onClick={() => {
                 MoghAuth.LOGIN_TOKENS.remove_all();
-                userInvalidate();
+                clearLocalDrafts();
+                location.reload();
               }}
             >
               Log Out All
@@ -192,6 +193,7 @@ function Account({
             return;
           }
           MoghAuth.LOGIN_TOKENS.change(userId);
+          clearLocalDrafts();
           location.reload();
         }}
       >
@@ -214,6 +216,7 @@ function Account({
           onClick={() => {
             MoghAuth.LOGIN_TOKENS.remove(userId);
             if (selected) {
+              clearLocalDrafts();
               location.reload();
             } else {
               rerender();

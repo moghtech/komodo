@@ -1,6 +1,7 @@
 import TagsFilter from "@/components/tags/filter";
 import { keepPreviousData } from "@tanstack/react-query";
 import {
+  useCanCreate,
   useDebouncedTermSearch,
   useRead,
   useTagsFilter,
@@ -62,6 +63,7 @@ function TableSection({
   RC: RequiredResourceComponents;
   terms: string[];
 }) {
+  const canCreate = useCanCreate(type);
   const [show, setShow] = useState(true);
   const tags = useTagsFilter();
   const [templates] = useTemplatesQueryBehavior();
@@ -124,7 +126,7 @@ function TableSection({
       titleRight={
         <Group>
           <ShowHideButton show={show} setShow={setShow} />
-          <RC.New />
+          {canCreate && <RC.New />}
           <RC.BatchExecutions />
           <ListPagination
             page={page}

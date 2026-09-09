@@ -42,10 +42,11 @@ export default function UpdateDetails({
   // https://github.com/remix-run/react-router/discussions/9788#discussioncomment-4604278
   const navTo = (useLocation().key === "default" ? "/" : -1) as To;
   const nav = useNavigate();
+  const onClose = __updateId ? () => nav(navTo) : close;
   return (
     <Drawer
       opened={!!updateId}
-      onClose={__updateId ? () => nav(navTo) : close}
+      onClose={onClose}
       styles={{
         content: {
           flex: "none",
@@ -56,13 +57,30 @@ export default function UpdateDetails({
       }}
       withCloseButton={false}
     >
-      {updateId && <UpdateDetailsContent id={updateId} />}
+      {updateId && (
+        <UpdateDetailsContent
+          id={updateId}
+          close={onClose}
+          // On the standalone page the link navigates on its own,
+          // in drawer mode the drawer must be dismissed as well.
+          onNavigate={__updateId ? undefined : close}
+        />
+      )}
     </Drawer>
   );
 }
 
-export function UpdateDetailsContent({ id }: { id: string }) {
-  const { close } = useUpdateDetails();
+export function UpdateDetailsContent({
+  id,
+  close: __close,
+  onNavigate,
+}: {
+  id: string;
+  close?: () => void;
+  onNavigate?: () => void;
+}) {
+  const { close: _close } = useUpdateDetails();
+  const close = __close ?? _close;
   const { data: update, refetch } = useRead("GetUpdate", { id });
   // Listen for updates on the update id and refetch
   useWebsocketMessages("update-details", (update) => {
@@ -103,7 +121,7 @@ export function UpdateDetailsContent({ id }: { id: string }) {
             <ResourceLink
               type={update.target.type as UsableResource}
               id={update.target.id}
-              onClick={close}
+              onClick={onNavigate}
               fz="md"
             />
           ) : (

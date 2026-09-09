@@ -35,10 +35,11 @@ export default function AlertDetails({
   // https://github.com/remix-run/react-router/discussions/9788#discussioncomment-4604278
   const navTo = (useLocation().key === "default" ? "/" : -1) as To;
   const nav = useNavigate();
+  const onClose = __alertId ? () => nav(navTo) : close;
   return (
     <Drawer
       opened={!!alertId}
-      onClose={__alertId ? () => nav(navTo) : close}
+      onClose={onClose}
       styles={{
         content: {
           flex: "none",
@@ -49,7 +50,15 @@ export default function AlertDetails({
       }}
       withCloseButton={false}
     >
-      {alertId && <AlertDetailsContent id={alertId} close={close} />}
+      {alertId && (
+        <AlertDetailsContent
+          id={alertId}
+          close={onClose}
+          // On the standalone page the link navigates on its own,
+          // in drawer mode the drawer must be dismissed as well.
+          onNavigate={__alertId ? undefined : close}
+        />
+      )}
     </Drawer>
   );
 }
@@ -57,9 +66,11 @@ export default function AlertDetails({
 export function AlertDetailsContent({
   id,
   close,
+  onNavigate,
 }: {
   id: string;
   close: () => void;
+  onNavigate?: () => void;
 }) {
   const { data: alert } = useRead(
     "GetAlert",
@@ -107,7 +118,7 @@ export function AlertDetailsContent({
             <ResourceLink
               type={alert.target.type as UsableResource}
               id={alert.target.id}
-              onClick={close}
+              onClick={onNavigate}
               fz="md"
             />
           ) : (

@@ -7,18 +7,6 @@ import { Crumb } from "mogh_ui";
 
 export const EXECUTION_ACTION_STATE_REQUERY_MS = 500;
 
-export function objectKeys<T extends object>(o: T): (keyof T)[] {
-  return Object.keys(o) as (keyof T)[];
-}
-
-export function envToText(envVars: Types.EnvironmentVar[] | undefined) {
-  return envVars?.reduce(
-    (prev, { variable, value }) =>
-      prev + (prev ? "\n" : "") + `${variable}: ${value}`,
-    "",
-  );
-}
-
 export function textToEnv(env: string): Types.EnvironmentVar[] {
   return env
     .split("\n")
@@ -167,21 +155,7 @@ export function updateLogToHtml(log: string) {
   return convert_ansi.toHtml(sanitizeOnlySpan(log));
 }
 
-/**
- * Converts the ansi colors in log to html.
- * sanitizes incoming log first for any eg. script tags.
- * @param log incoming log string
- */
-export function logToHtml(log: string) {
-  if (!log) return "No log.";
-  const sanitized = sanitizeHtml(log, {
-    allowedTags: sanitizeHtml.defaults.allowedTags.filter(
-      (tag) => tag !== "script",
-    ),
-    allowedAttributes: sanitizeHtml.defaults.allowedAttributes,
-  });
-  return convert_ansi.toHtml(sanitized);
-}
+
 
 export function getUpdateQuery(target: Types.ResourceTarget, buildId?: string) {
   if (buildId) {
@@ -326,4 +300,24 @@ export function parseVersion(version: string): Types.Version {
 export function resourceTypeCrumb(type: UsableResource): Crumb {
   const name = type === "ResourceSync" ? "Resource Sync" : type;
   return { label: `${name}s`, to: `/${usableResourcePath(type)}` };
+}
+
+/**
+ * Unsaved config drafts / file edits are kept in localStorage under
+ * resource keyed names. Clear them on logout / account switch so they
+ * never carry over to another user of the same browser.
+ */
+export function clearLocalDrafts() {
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && /-(update-v\d+|edits(-v\d+)?)$/.test(key)) {
+        keys.push(key);
+      }
+    }
+    keys.forEach((key) => localStorage.removeItem(key));
+  } catch {
+    // storage unavailable
+  }
 }

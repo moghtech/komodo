@@ -45,9 +45,10 @@ export default function Terminal({
           rows: term.rows,
           cols: term.cols,
         });
-        const buf = new Uint8Array(json.length + 1);
-        for (let i = 0; i < json.length; i++) buf[i] = json.charCodeAt(i);
-        buf[json.length] = 0xff; // resize postfix
+        const encoded = new TextEncoder().encode(json);
+        const buf = new Uint8Array(encoded.length + 1);
+        buf.set(encoded);
+        buf[encoded.length] = 0xff; // resize postfix
         wsRef.current.send(buf);
       }
       term.focus();
@@ -58,9 +59,12 @@ export default function Terminal({
     // This is data user writes to stdin
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
-    const buf = new Uint8Array(data.length + 1);
-    for (let i = 0; i < data.length; i++) buf[i] = data.charCodeAt(i);
-    buf[data.length] = 0x01; // forward data postfix
+    // TextEncoder handles non-ASCII input correctly,
+    // charCodeAt would truncate it to garbage bytes.
+    const encoded = new TextEncoder().encode(data);
+    const buf = new Uint8Array(encoded.length + 1);
+    buf.set(encoded);
+    buf[encoded.length] = 0x01; // forward data postfix
     wsRef.current.send(buf);
   };
 
@@ -124,7 +128,13 @@ export default function Terminal({
       },
       on_open: resize,
       on_message: (e: MessageEvent<any>) => {
-        term.write(new Uint8Array(e.data as ArrayBuffer), () => {
+        // Core sends errors / exit notices as text frames,
+        // the PTY output as binary frames.
+        const data =
+          typeof e.data === "string"
+            ? e.data
+            : new Uint8Array(e.data as ArrayBuffer);
+        term.write(data, () => {
           if (viewport) {
             viewport.scrollTop = viewport.scrollHeight - viewport.clientHeight;
           }

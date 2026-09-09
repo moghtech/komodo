@@ -16,7 +16,7 @@ import {
   useRead,
   useTagsFilter,
   useTemplatesQueryBehavior,
-  useUser,
+  useCanCreate,
 } from "@/lib/hooks";
 import { Types } from "komodo_client";
 
@@ -40,9 +40,8 @@ export default function ResourceTable({
   specific,
   ...stackProps
 }: ResourceTableProps) {
-  const isAdmin = useUser().data?.admin ?? false;
-  const disableNonAdminCreate =
-    useRead("GetCoreInfo", {}).data?.disable_non_admin_create ?? true;
+  // Mirrors the backend create permission for this resource type.
+  const canCreate = useCanCreate(type);
 
   const [page, setPage] = useState(0);
 
@@ -148,7 +147,7 @@ export default function ResourceTable({
     <Stack {...stackProps}>
       <Group justify="space-between" w="100%">
         <Group w={{ base: "100%", xs: "fit-content" }}>
-          {(isAdmin || !disableNonAdminCreate) && <RC.New {...newProps} />}
+          {canCreate && <RC.New {...newProps} />}
           <RC.BatchExecutions />
           <ListPagination
             page={page}

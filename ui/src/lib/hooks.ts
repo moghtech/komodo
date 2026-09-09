@@ -19,6 +19,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -35,7 +36,6 @@ import {
 } from "@/lib/utils";
 import { notifications } from "@mantine/notifications";
 import { useDebounce } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
 import { DockerResourceType } from "@/components/docker";
 
 export function komodo_client() {
@@ -97,10 +97,11 @@ export function useRead<
 >(type: T, params: P, config?: C) {
   const hasJwt = !!MoghAuth.LOGIN_TOKENS.jwt();
   return useQuery({
+    ...config,
     queryKey: [type, params],
     queryFn: () => komodo_client().read<T, R>(type, params),
+    // Always apply the JWT guard, even if config passes `enabled`.
     enabled: hasJwt && config?.enabled !== false,
-    ...config,
   });
 }
 
@@ -124,6 +125,7 @@ export function useWrite<
   >,
 >(type: T, config?: C) {
   return useMutation({
+    ...config,
     mutationKey: [type],
     mutationFn: (params: P) => komodo_client().write<T, R>(type, params),
     onError: (e: { result: { error?: string; trace?: string[] } }, ...args) => {
@@ -143,7 +145,6 @@ export function useWrite<
       });
       config?.onError && config.onError(e, ...args);
     },
-    ...config,
   });
 }
 
@@ -157,6 +158,7 @@ export function useExecute<
   >,
 >(type: T, config?: C) {
   return useMutation({
+    ...config,
     mutationKey: [type],
     mutationFn: (params: P) => komodo_client().execute<T, R>(type, params),
     onError: (e: { result: { error?: string; trace?: string[] } }, ...args) => {
@@ -176,18 +178,27 @@ export function useExecute<
       });
       config?.onError && config.onError(e, ...args);
     },
-    ...config,
   });
 }
 
 // ============== UTILITY ==============
 
 export function atomWithStorage<T>(key: string, init: T) {
-  const stored = localStorage.getItem(key);
-  const inner = atom(stored ? JSON.parse(stored) : init);
+  let initial = init;
+  try {
+    const stored = localStorage.getItem(key);
+    if (stored) initial = JSON.parse(stored);
+  } catch {
+    // Corrupt / inaccessible storage must not crash the app at module load.
+  }
+  const inner = atom(initial);
   return atom(
     (get) => get(inner),
-    (_, set, newValue) => {
+    (get, set, update: SetStateAction<T>) => {
+      const newValue =
+        typeof update === "function"
+          ? (update as (prev: T) => T)(get(inner))
+          : update;
       set(inner, newValue);
       localStorage.setItem(key, JSON.stringify(newValue));
     },
@@ -200,12 +211,45 @@ export function useDebouncedTermSearch(props?: {
   localStorageKey?: string;
 }) {
   const { debounce = 200, onUpdate, localStorageKey } = props ?? {};
-  const [search, setSearch] = localStorageKey
-    ? useLocalStorage({ key: localStorageKey, defaultValue: "" })
-    : useState("");
+  // Plain state, optionally seeded from / persisted to localStorage
+  // (JSON encoded, compatible with mantine's useLocalStorage format).
+  // Keeps hook order fixed without touching storage for keyless callers.
+  const [search, setSearch] = useState(() => {
+    if (!localStorageKey) return "";
+    try {
+      const raw = localStorage.getItem(localStorageKey);
+      if (raw === null) return "";
+      try {
+        const parsed = JSON.parse(raw);
+        return typeof parsed === "string" ? parsed : "";
+      } catch {
+        return raw;
+      }
+    } catch {
+      return "";
+    }
+  });
+  useEffect(() => {
+    if (!localStorageKey) return;
+    try {
+      localStorage.setItem(localStorageKey, JSON.stringify(search));
+    } catch {
+      // storage unavailable, keep working in memory
+    }
+  }, [localStorageKey, search]);
   const debouncedSearch = useDebounce(search, debounce);
+  const onUpdateRef = useRef(onUpdate);
+  onUpdateRef.current = onUpdate;
+  const initialized = useRef(false);
+  useEffect(() => {
+    // Only fire on actual search changes, not on mount.
+    if (initialized.current) {
+      onUpdateRef.current?.();
+    } else {
+      initialized.current = true;
+    }
+  }, [debouncedSearch]);
   const terms = useMemo(() => {
-    onUpdate?.();
     return debouncedSearch
       .toLowerCase()
       .split(" ")
@@ -502,7 +546,7 @@ export function usePushRecentlyViewed({ type, id }: Types.ResourceTarget) {
 
   useEffect(() => {
     exists && push({ resource: { type, id } });
-  }, [exists, push]);
+  }, [exists, push, type, id]);
 
   return () => push({ resource: { type, id } });
 }
@@ -718,19 +762,11 @@ export function usePermissions({ type, id }: Types.ResourceTarget) {
     specific.includes(Types.SpecificPermission.Processes),
   ];
 
-  const canCreate =
-    type === "Server"
-      ? user?.admin ||
-        (!disable_non_admin_create && user?.create_server_permissions)
-      : type === "Build"
-        ? user?.admin ||
-          (!disable_non_admin_create && user?.create_build_permissions)
-        : type === "Alerter" ||
-            type === "Builder" ||
-            type === "Procedure" ||
-            type === "Action"
-          ? user?.admin
-          : user?.admin || !disable_non_admin_create;
+  const canCreate = canCreateResource(
+    type,
+    user,
+    disable_non_admin_create,
+  );
 
   return {
     canWrite,
@@ -792,7 +828,7 @@ export function useContainerPortsMap(ports: Types.Port[]) {
       }
     }
     for (const key in map) {
-      map[key].sort();
+      map[key].sort((a, b) => (a.PrivatePort ?? 0) - (b.PrivatePort ?? 0));
     }
     return map;
   }, [ports]);
@@ -867,4 +903,36 @@ export function useIsCancelling(
     }
   }
   return false;
+}
+
+/// Mirrors the backend `user_can_create` for each resource type.
+function canCreateResource(
+  type: UsableResource | "System",
+  user: Types.User | undefined,
+  disable_non_admin_create: boolean,
+): boolean {
+  if (!user) return false;
+  if (user.admin) return true;
+  switch (type) {
+    case "Server":
+      return !disable_non_admin_create && !!user.create_server_permissions;
+    case "Build":
+      return !disable_non_admin_create && !!user.create_build_permissions;
+    // Admin only server side
+    case "Alerter":
+    case "Builder":
+    case "Action":
+    case "ResourceSync":
+      return false;
+    default:
+      return !disable_non_admin_create;
+  }
+}
+
+/** Whether the current user can create the given resource type. */
+export function useCanCreate(type: UsableResource): boolean {
+  const user = useUser().data;
+  const disable_non_admin_create =
+    useRead("GetCoreInfo", {}).data?.disable_non_admin_create ?? false;
+  return canCreateResource(type, user, disable_non_admin_create);
 }
