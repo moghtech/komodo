@@ -11,6 +11,7 @@ use komodo_client::{
   },
 };
 use periphery_client::api::compose::*;
+use shell_escape::unix::escape;
 
 use crate::{
   helpers::{periphery_client, update::update_update},
@@ -114,12 +115,21 @@ pub async fn execute_compose_with_stack_and_server<
   Ok(update)
 }
 
+/// Services come straight off the request and are interpolated into
+/// a compose command which periphery may run through `sh -c` (eg. when
+/// a compose command wrapper is set). Escape each one and terminate the
+/// flag list with `--`, so a "service" cannot inject compose flags
+/// (eg. `down -v`, `--rmi all`) or shell.
 fn service_args(services: &[String]) -> String {
-  if !services.is_empty() {
-    format!(" {}", services.join(" "))
-  } else {
-    String::new()
+  if services.is_empty() {
+    return String::new();
   }
+  let services = services
+    .iter()
+    .map(|service| escape(service.into()))
+    .collect::<Vec<_>>()
+    .join(" ");
+  format!(" -- {services}")
 }
 
 impl ExecuteCompose for StartStack {
