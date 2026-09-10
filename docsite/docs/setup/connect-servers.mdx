@@ -95,6 +95,11 @@ You can use a docker compose file:
 />
 ```
 
+:::info
+The Periphery image defines a Docker healthcheck which reports `healthy` only while Periphery is connected to Core.
+See [Container Healthchecks](./advanced.mdx#container-healthchecks).
+:::
+
 ### Binary
 
 1.  Download the periphery binary from the latest [release](https://github.com/moghtech/komodo/releases).

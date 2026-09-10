@@ -105,6 +105,15 @@ include_disk_mounts = []
 ## Default: empty, which won't exclude any disks.
 exclude_disk_mounts = []
 
+## Optional. Path to a file Periphery maintains to reflect its connection status.
+## The file is created (containing the connected Core hosts) once a Core connection
+## is logged in, in either connection direction, and removed when the last connection drops.
+## Any stale file is removed on startup. The Periphery Docker image uses this for its HEALTHCHECK.
+## Env: PERIPHERY_HEALTH_FILE
+## Default: none, no file is written.
+## Image Default: /tmp/periphery-healthy
+# health_file = "/tmp/periphery-healthy"
+
 ########
 # AUTH #
 ########

@@ -89,6 +89,28 @@ If your reverse proxy connects to Core from a public ip, list it (or `"all"` if 
 trusted_proxies = ["private", "203.0.113.10"]
 ```
 
+## Container Healthchecks
+
+The Core and Periphery images both define a Docker `HEALTHCHECK`, so `docker ps` (and Komodo itself,
+when the Komodo containers are managed as a Stack or Deployment) reports them as `healthy` or `unhealthy`.
+A container only goes `unhealthy` after 3 consecutive failed checks 30 seconds apart, so a brief reconnect does not flip the state.
+
+- **Core** is healthy while its `/version` route responds. The check reads `KOMODO_PORT` and `KOMODO_SSL_ENABLED`
+  from the environment. SSL enabled only through a mounted config file still works (the check falls back to https),
+  but a port changed only through the config file will not be found.
+- **Periphery** is healthy while it has an active, logged in connection to Core, in either connection direction.
+  Periphery maintains the file at `PERIPHERY_HEALTH_FILE` (`/tmp/periphery-healthy` in the image) while connected,
+  and the healthcheck tests for it. A Periphery which has not been added to Core yet, or whose Server is disabled, reports `unhealthy`.
+
+Either healthcheck can be overridden or disabled in the compose file:
+
+```yaml
+services:
+  periphery:
+    healthcheck:
+      disable: true
+```
+
 ## Mount a Config File
 
 If you prefer to keep sensitive information out of environment variables, you can optionally

@@ -34,7 +34,8 @@ RUN mkdir /action-cache && \
 	deno install jsr:@std/yaml jsr:@std/toml
 
 COPY ./bin/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+COPY ./bin/core/healthcheck.sh /usr/local/bin/healthcheck.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/healthcheck.sh
 
 # Hint at the port
 EXPOSE 9120
@@ -45,6 +46,11 @@ ENV KOMODO_CLI_CONFIG_KEYWORDS="*config.*,*komodo.cli*.*"
 
 ENTRYPOINT [ "entrypoint.sh" ]
 CMD [ "core" ]
+
+# Healthy while the Core /version route responds.
+# Honors KOMODO_PORT / KOMODO_SSL_ENABLED, see ./bin/core/healthcheck.sh
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD healthcheck.sh
 
 # Label to prevent Komodo from stopping with StopAllContainers
 LABEL komodo.skip="true"

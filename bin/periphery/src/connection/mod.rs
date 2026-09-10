@@ -79,6 +79,8 @@ async fn handle_socket<W: Websocket>(
     }
   );
 
+  crate::health::core_connected(core).await;
+
   let (mut ws_write, mut ws_read) = socket.split();
 
   let forward_writes = async {
@@ -138,6 +140,8 @@ async fn handle_socket<W: Websocket>(
     _ = forward_writes => {},
     _ = handle_reads => {},
   }
+
+  crate::health::core_disconnected(core).await;
 }
 
 fn handle_request(

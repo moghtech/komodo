@@ -187,6 +187,8 @@ pub struct Env {
   pub periphery_container_stats_polling_rate: Option<Timelength>,
   /// Override `legacy_compose_cli`
   pub periphery_legacy_compose_cli: Option<bool>,
+  /// Override `health_file`
+  pub periphery_health_file: Option<PathBuf>,
 
   // LOGGING
   /// Override `logging.level`
@@ -397,6 +399,17 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub legacy_compose_cli: bool,
 
+  /// Optional. Path to a file Periphery maintains to reflect its connection status.
+  ///
+  /// The file is created (containing the connected Core hosts) once a Core connection
+  /// is logged in, in either connection direction, and removed when the last connection drops.
+  /// Any stale file is removed on startup. The Periphery Docker image uses this for its HEALTHCHECK.
+  ///
+  /// Default: none, no file is written.
+  /// Image Default: `/tmp/periphery-healthy`
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub health_file: Option<PathBuf>,
+
   /// Logging configuration
   #[serde(default)]
   pub logging: LogConfig,
@@ -488,6 +501,7 @@ impl Default for PeripheryConfig {
       container_stats_polling_rate:
         default_container_stats_polling_rate(),
       legacy_compose_cli: Default::default(),
+      health_file: None,
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       allowed_ips: Default::default(),
@@ -538,6 +552,7 @@ impl PeripheryConfig {
       stats_polling_rate: self.stats_polling_rate,
       container_stats_polling_rate: self.container_stats_polling_rate,
       legacy_compose_cli: self.legacy_compose_cli,
+      health_file: self.health_file.clone(),
       logging: self.logging.clone(),
       pretty_startup_config: self.pretty_startup_config,
       allowed_ips: self.allowed_ips.clone(),

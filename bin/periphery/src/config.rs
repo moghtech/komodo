@@ -124,6 +124,11 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       legacy_compose_cli: env
         .periphery_legacy_compose_cli
         .unwrap_or(config.legacy_compose_cli),
+      // Empty path (eg. `PERIPHERY_HEALTH_FILE=`) disables the file.
+      health_file: env
+        .periphery_health_file
+        .or(config.health_file)
+        .filter(|path| !path.as_os_str().is_empty()),
       logging: LogConfig {
         level: args
           .log_level

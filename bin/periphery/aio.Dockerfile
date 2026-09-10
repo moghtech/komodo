@@ -37,9 +37,16 @@ EXPOSE 8120
 ENV PERIPHERY_CONFIG_PATHS="/config"
 # Change the default in container to /config/keys to match Core
 ENV PERIPHERY_PRIVATE_KEY="file:/config/keys/periphery.key"
+# Periphery creates this file while connected to Core, and removes it on disconnect.
+ENV PERIPHERY_HEALTH_FILE="/tmp/periphery-healthy"
 
 ENTRYPOINT [ "entrypoint.sh" ]
 CMD [ "periphery" ]
+
+# Healthy while Periphery has an active connection to Core (either direction).
+# Can be disabled with `healthcheck: disable: true` in compose.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD test -f "$PERIPHERY_HEALTH_FILE"
 
 # Label to prevent Komodo from stopping with StopAllContainers
 LABEL komodo.skip="true"

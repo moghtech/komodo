@@ -14,6 +14,7 @@ mod api;
 mod config;
 mod connection;
 mod docker;
+mod health;
 mod helpers;
 mod stack;
 mod state;
@@ -41,6 +42,9 @@ async fn app() -> anyhow::Result<()> {
 
     // Init core public keys. Will crash if invalid core public keys here.
     core_public_keys();
+
+    // Clear any stale health file before connections are made.
+    health::init().await;
 
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()
