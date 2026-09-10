@@ -351,7 +351,14 @@ export var Timelength;
 })(Timelength || (Timelength = {}));
 export var StackFileRequires;
 (function (StackFileRequires) {
-    /** Diff requires service redeploy. */
+    /**
+     * Diff requires service redeploy.
+     *
+     * A config file lives outside the compose config, so its contents
+     * do not change `docker compose config` and a plain `compose up`
+     * would find nothing to do. The redeploy therefore passes
+     * `--force-recreate` to actually replace the running containers.
+     */
     StackFileRequires["Redeploy"] = "Redeploy";
     /** Diff requires service restart */
     StackFileRequires["Restart"] = "Restart";

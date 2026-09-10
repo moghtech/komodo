@@ -371,7 +371,9 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             selected={params.stack}
             onSelect={(id) =>
               setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
+                id
+                  ? { ...params, stack: id }
+                  : { ...params, stack: id, services: [] },
               )
             }
             disabled={disabled}
@@ -423,7 +425,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Stack"
         selected={params.stack}
-        onSelect={(id) => setParams({ stack: id })}
+        onSelect={(id) => setParams({ ...params, stack: id })}
         disabled={disabled}
       />
     ),

@@ -210,6 +210,7 @@ pub struct CreateSwarmConfig {
   #[serde(default)]
   pub labels: Vec<String>,
   /// Optional custom template driver
+  #[arg(long, short = 't')]
   pub template_driver: Option<String>,
 }
 
@@ -327,11 +328,13 @@ pub struct CreateSwarmSecret {
   /// The data to store in the secret
   pub data: String,
   /// Optional custom secret driver
+  #[arg(long, short = 'd')]
   pub driver: Option<String>,
   /// Docker labels to give the secret
   #[serde(default)]
   pub labels: Vec<String>,
   /// Optional custom template driver
+  #[arg(long, short = 't')]
   pub template_driver: Option<String>,
 }
 

@@ -423,7 +423,8 @@ export default function StackConfig({
             </ConfigItem>
           ),
         auto_update: {
-          description: "Trigger a redeploy if a newer image is found.",
+          description:
+            "Trigger a redeploy if a newer image is found. The redeploy always pulls, regardless of Pre Pull Images.",
         },
         auto_update_all_services: (value, set) => {
           return (
@@ -671,7 +672,7 @@ export default function StackConfig({
           label: "Pre Pull Images",
           hidden: !!currSwarmId,
           description:
-            "Ensure 'docker compose pull' is run before redeploying the Stack. Otherwise, use 'pull_policy' in docker compose file.",
+            "Ensure 'docker compose pull --ignore-buildable' is run before redeploying the Stack. Services with a 'build' section are skipped. Otherwise, use 'pull_policy' in docker compose file. Auto Update always pulls, regardless of this setting.",
         },
       },
     },
@@ -722,6 +723,12 @@ export default function StackConfig({
       label: "Destroy",
       labelHidden: true,
       fields: {
+        force_recreate: {
+          label: "Force Recreate",
+          hidden: !!currSwarmId,
+          description:
+            "Add '--force-recreate' to 'docker compose up', recreating the containers even when the compose config and images are unchanged. Unlike Destroy Before Deploy, the network and anonymous volumes are kept.",
+        },
         destroy_before_deploy: {
           label: "Destroy Before Deploy",
           description: `Ensure '${

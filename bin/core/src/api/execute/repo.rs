@@ -45,7 +45,7 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchCloneRepo {
   type Resource = Repo;
-  fn single_request(repo: String) -> ExecuteRequest {
+  fn single_request(&self, repo: String) -> ExecuteRequest {
     ExecuteRequest::CloneRepo(CloneRepo { repo })
   }
 }
@@ -66,12 +66,8 @@ impl Resolve<ExecuteArgs> for BatchCloneRepo {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchCloneRepo>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }
@@ -189,7 +185,7 @@ impl Resolve<ExecuteArgs> for CloneRepo {
 
 impl super::BatchExecute for BatchPullRepo {
   type Resource = Repo;
-  fn single_request(repo: String) -> ExecuteRequest {
+  fn single_request(&self, repo: String) -> ExecuteRequest {
     ExecuteRequest::PullRepo(PullRepo { repo })
   }
 }
@@ -210,12 +206,8 @@ impl Resolve<ExecuteArgs> for BatchPullRepo {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchPullRepo>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }
@@ -379,7 +371,7 @@ async fn update_last_pulled_time(repo_id: &str) {
 
 impl super::BatchExecute for BatchBuildRepo {
   type Resource = Repo;
-  fn single_request(repo: String) -> ExecuteRequest {
+  fn single_request(&self, repo: String) -> ExecuteRequest {
     ExecuteRequest::BuildRepo(BuildRepo { repo })
   }
 }
@@ -400,12 +392,8 @@ impl Resolve<ExecuteArgs> for BatchBuildRepo {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchBuildRepo>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }

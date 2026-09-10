@@ -67,7 +67,7 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchRunBuild {
   type Resource = Build;
-  fn single_request(build: String) -> ExecuteRequest {
+  fn single_request(&self, build: String) -> ExecuteRequest {
     ExecuteRequest::RunBuild(RunBuild { build })
   }
 }
@@ -88,12 +88,8 @@ impl Resolve<ExecuteArgs> for BatchRunBuild {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchRunBuild>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }

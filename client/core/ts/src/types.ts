@@ -2473,7 +2473,14 @@ export interface AdditionalEnvFile {
 }
 
 export enum StackFileRequires {
-	/** Diff requires service redeploy. */
+	/**
+	 * Diff requires service redeploy.
+	 * 
+	 * A config file lives outside the compose config, so its contents
+	 * do not change `docker compose config` and a plain `compose up`
+	 * would find nothing to do. The redeploy therefore passes
+	 * `--force-recreate` to actually replace the running containers.
+	 */
 	Redeploy = "Redeploy",
 	/** Diff requires service restart */
 	Restart = "Restart",
@@ -2519,8 +2526,15 @@ export interface StackConfig {
 	project_name?: string;
 	/**
 	 * Whether to automatically `compose pull` before redeploying stack.
-	 * Ensured latest images are deployed.
-	 * Will fail if the compose file specifies a locally build image.
+	 * Ensures the latest images are deployed.
+	 * 
+	 * The pull passes `--ignore-buildable`, so services with a `build`
+	 * section are skipped rather than failing the pull. Note this also
+	 * means a service declaring both `image` and `build` is not pulled.
+	 * 
+	 * Note. Auto Update ignores this and always pulls. Without a pull
+	 * `compose up` finds nothing to do, and the same image update
+	 * would be rediscovered on every poll.
 	 * 
 	 * Note. Not used in Swarm mode.
 	 */
@@ -2539,6 +2553,8 @@ export interface StackConfig {
 	 * newer images are found. Will implicitly
 	 * enable `poll_for_updates`, you don't need to
 	 * enable both.
+	 * 
+	 * The redeploy always pulls, regardless of `auto_pull`.
 	 */
 	auto_update?: boolean;
 	/**
@@ -2554,6 +2570,18 @@ export interface StackConfig {
 	 * Manual checks still include all services.
 	 */
 	auto_update_skip_services?: string[];
+	/**
+	 * Whether to pass `--force-recreate` to `docker compose up`.
+	 * Recreates the containers even if the compose config and images
+	 * are unchanged, eg. to pick up changes to a bind mounted config file.
+	 * 
+	 * Unlike `destroy_before_deploy`, the project network and any
+	 * anonymous volumes are preserved, and services are recreated
+	 * one at a time rather than the whole Stack being taken down first.
+	 * 
+	 * Note. Not used in Swarm mode.
+	 */
+	force_recreate?: boolean;
 	/** Whether to run `docker compose down` before `compose up`. */
 	destroy_before_deploy?: boolean;
 	/** Whether to skip secret interpolation into the stack environment variables. */
@@ -6333,6 +6361,21 @@ export interface BatchDeployStack {
 	 * If empty, skips tag filtering.
 	 */
 	tags?: string[];
+	/**
+	 * Override the Stack's `auto_pull` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	auto_pull?: boolean;
+	/**
+	 * Override the Stack's `force_recreate` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	force_recreate?: boolean;
+	/**
+	 * Override the Stack's `destroy_before_deploy` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	destroy_before_deploy?: boolean;
 }
 
 /** Deploys multiple Stacks if changed in parallel that match pattern. Response: [BatchExecutionResponse]. */
@@ -6355,6 +6398,21 @@ export interface BatchDeployStackIfChanged {
 	 * If empty, skips tag filtering.
 	 */
 	tags?: string[];
+	/**
+	 * Override the Stack's `auto_pull` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	auto_pull?: boolean;
+	/**
+	 * Override the Stack's `force_recreate` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	force_recreate?: boolean;
+	/**
+	 * Override the Stack's `destroy_before_deploy` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	destroy_before_deploy?: boolean;
 }
 
 /** Destroys multiple Deployments in parallel that match pattern. Response: [BatchExecutionResponse]. */
@@ -7672,6 +7730,21 @@ export interface DeployStack {
 	 * Only used if the stack needs to be taken down first.
 	 */
 	stop_time?: number;
+	/**
+	 * Override the Stack's `auto_pull` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	auto_pull?: boolean;
+	/**
+	 * Override the Stack's `force_recreate` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	force_recreate?: boolean;
+	/**
+	 * Override the Stack's `destroy_before_deploy` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	destroy_before_deploy?: boolean;
 }
 
 /**
@@ -7687,6 +7760,21 @@ export interface DeployStackIfChanged {
 	 * Only used if the stack needs to be taken down first.
 	 */
 	stop_time?: number;
+	/**
+	 * Override the Stack's `auto_pull` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	auto_pull?: boolean;
+	/**
+	 * Override the Stack's `force_recreate` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	force_recreate?: boolean;
+	/**
+	 * Override the Stack's `destroy_before_deploy` for this run only.
+	 * If null, the Stack config is used.
+	 */
+	destroy_before_deploy?: boolean;
 }
 
 /**
@@ -10445,7 +10533,12 @@ export interface PullRepo {
 	repo: string;
 }
 
-/** Pulls images for the target stack. `docker compose pull`. Response: [Update] */
+/**
+ * Pulls images for the target stack. `docker compose pull`. Response: [Update]
+ * 
+ * Passes `--ignore-buildable`, so services with a `build` section
+ * are skipped rather than failing the pull.
+ */
 export interface PullStack {
 	/** Id or name */
 	stack: string;

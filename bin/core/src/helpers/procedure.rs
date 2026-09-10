@@ -122,7 +122,8 @@ async fn execute_procedure_stage(
         match execution {
           $(
             Execution::$Variant(exec) => {
-              extend_batch_execution::<$Variant>(
+              extend_batch_execution(
+                &exec,
                 &exec.pattern,
                 &exec.tags,
                 &mut executions,
@@ -479,6 +480,7 @@ async fn add_line_to_update(update: &Mutex<Update>, line: &str) {
 }
 
 async fn extend_batch_execution<E: ExtendBatch>(
+  batch: &E,
   pattern: &str,
   tags: &[String],
   executions: &mut Vec<Execution>,
@@ -502,26 +504,28 @@ async fn extend_batch_execution<E: ExtendBatch>(
   )
   .await?
   .into_iter()
-  .map(|resource| E::single_execution(resource.name));
+  .map(|resource| batch.single_execution(resource.name));
   executions.extend(more);
   Ok(())
 }
 
 trait ExtendBatch {
   type Resource: KomodoResource;
-  fn single_execution(name: String) -> Execution;
+  /// Takes `&self` so the batch execution can pass any
+  /// per run overrides down to the single executions.
+  fn single_execution(&self, name: String) -> Execution;
 }
 
 impl ExtendBatch for BatchRunProcedure {
   type Resource = Procedure;
-  fn single_execution(procedure: String) -> Execution {
+  fn single_execution(&self, procedure: String) -> Execution {
     Execution::RunProcedure(RunProcedure { procedure })
   }
 }
 
 impl ExtendBatch for BatchRunAction {
   type Resource = Action;
-  fn single_execution(action: String) -> Execution {
+  fn single_execution(&self, action: String) -> Execution {
     Execution::RunAction(RunAction {
       action,
       args: Default::default(),
@@ -531,35 +535,35 @@ impl ExtendBatch for BatchRunAction {
 
 impl ExtendBatch for BatchRunBuild {
   type Resource = Build;
-  fn single_execution(build: String) -> Execution {
+  fn single_execution(&self, build: String) -> Execution {
     Execution::RunBuild(RunBuild { build })
   }
 }
 
 impl ExtendBatch for BatchCloneRepo {
   type Resource = Repo;
-  fn single_execution(repo: String) -> Execution {
+  fn single_execution(&self, repo: String) -> Execution {
     Execution::CloneRepo(CloneRepo { repo })
   }
 }
 
 impl ExtendBatch for BatchPullRepo {
   type Resource = Repo;
-  fn single_execution(repo: String) -> Execution {
+  fn single_execution(&self, repo: String) -> Execution {
     Execution::PullRepo(PullRepo { repo })
   }
 }
 
 impl ExtendBatch for BatchBuildRepo {
   type Resource = Repo;
-  fn single_execution(repo: String) -> Execution {
+  fn single_execution(&self, repo: String) -> Execution {
     Execution::BuildRepo(BuildRepo { repo })
   }
 }
 
 impl ExtendBatch for BatchDeploy {
   type Resource = Deployment;
-  fn single_execution(deployment: String) -> Execution {
+  fn single_execution(&self, deployment: String) -> Execution {
     Execution::Deploy(Deploy {
       deployment,
       stop_signal: None,
@@ -570,7 +574,7 @@ impl ExtendBatch for BatchDeploy {
 
 impl ExtendBatch for BatchDestroyDeployment {
   type Resource = Deployment;
-  fn single_execution(deployment: String) -> Execution {
+  fn single_execution(&self, deployment: String) -> Execution {
     Execution::DestroyDeployment(DestroyDeployment {
       deployment,
       signal: None,
@@ -581,28 +585,34 @@ impl ExtendBatch for BatchDestroyDeployment {
 
 impl ExtendBatch for BatchDeployStack {
   type Resource = Stack;
-  fn single_execution(stack: String) -> Execution {
+  fn single_execution(&self, stack: String) -> Execution {
     Execution::DeployStack(DeployStack {
       stack,
       services: Vec::new(),
       stop_time: None,
+      auto_pull: self.auto_pull,
+      force_recreate: self.force_recreate,
+      destroy_before_deploy: self.destroy_before_deploy,
     })
   }
 }
 
 impl ExtendBatch for BatchDeployStackIfChanged {
   type Resource = Stack;
-  fn single_execution(stack: String) -> Execution {
+  fn single_execution(&self, stack: String) -> Execution {
     Execution::DeployStackIfChanged(DeployStackIfChanged {
       stack,
       stop_time: None,
+      auto_pull: self.auto_pull,
+      force_recreate: self.force_recreate,
+      destroy_before_deploy: self.destroy_before_deploy,
     })
   }
 }
 
 impl ExtendBatch for BatchPullStack {
   type Resource = Stack;
-  fn single_execution(stack: String) -> Execution {
+  fn single_execution(&self, stack: String) -> Execution {
     Execution::PullStack(PullStack {
       stack,
       services: Vec::new(),
@@ -612,7 +622,7 @@ impl ExtendBatch for BatchPullStack {
 
 impl ExtendBatch for BatchDestroyStack {
   type Resource = Stack;
-  fn single_execution(stack: String) -> Execution {
+  fn single_execution(&self, stack: String) -> Execution {
     Execution::DestroyStack(DestroyStack {
       stack,
       services: Vec::new(),

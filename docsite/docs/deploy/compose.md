@@ -29,6 +29,9 @@ LOG_LEVEL = info
 | `project_name` | Override the compose project name. Defaults to the Stack name. | Stack name |
 | `environment` | Environment variables written to a `.env` file and passed via `--env-file`. Supports [variable interpolation](../configuration/variables.md). | `""` |
 | `extra_args` | Additional flags passed to `docker compose up`. | `""` |
+| `auto_pull` | Run `docker compose pull --ignore-buildable` before deploying. Services with a `build` section are skipped. | `true` |
+| `force_recreate` | Pass `--force-recreate` to `docker compose up`, recreating containers even when the compose config and images are unchanged. Keeps the project network and anonymous volumes. | `false` |
+| `destroy_before_deploy` | Run `docker compose down` before `docker compose up`. Tears down the whole project, including its network and anonymous volumes. | `false` |
 | `ignore_services` | Services to exclude from health checks (e.g. init containers that exit after startup). | `[]` |
 | `git_provider` | Git provider domain. | `github.com` |
 | `git_account` | Git provider account for private repos. | — |

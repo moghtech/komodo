@@ -35,7 +35,7 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchRunProcedure {
   type Resource = Procedure;
-  fn single_request(procedure: String) -> ExecuteRequest {
+  fn single_request(&self, procedure: String) -> ExecuteRequest {
     ExecuteRequest::RunProcedure(RunProcedure { procedure })
   }
 }
@@ -51,12 +51,8 @@ impl Resolve<ExecuteArgs> for BatchRunProcedure {
     ExecuteArgs { user, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchRunProcedure>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }

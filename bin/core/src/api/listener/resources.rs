@@ -312,6 +312,9 @@ impl StackExecution for DeployStack {
         stack: stack.id,
         services: Vec::new(),
         stop_time: None,
+        auto_pull: None,
+        force_recreate: None,
+        destroy_before_deploy: None,
       });
       let update = init_execution_update(&req, &user).await?;
       let ExecuteRequest::DeployStack(req) = req else {
@@ -330,6 +333,9 @@ impl StackExecution for DeployStack {
         ExecuteRequest::DeployStackIfChanged(DeployStackIfChanged {
           stack: stack.id,
           stop_time: None,
+          auto_pull: None,
+          force_recreate: None,
+          destroy_before_deploy: None,
         });
       let update = init_execution_update(&req, &user).await?;
       let ExecuteRequest::DeployStackIfChanged(req) = req else {

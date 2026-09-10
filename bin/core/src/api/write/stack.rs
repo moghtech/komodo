@@ -994,6 +994,14 @@ pub async fn check_stack_for_update_inner(
         stack: stack.id.clone(),
         services: deploy_services,
         stop_time: None,
+        // An auto update deploy has to pull, otherwise `compose up`
+        // sees no change, the container keeps running the old digest,
+        // and the very same update is found again on the next poll.
+        // Only overridden when the Stack has `auto_pull` off, so the
+        // override is logged just when it actually changes something.
+        auto_pull: (!stack.config.auto_pull).then_some(true),
+        force_recreate: None,
+        destroy_before_deploy: None,
       }),
       auto_redeploy_user().to_owned(),
     )

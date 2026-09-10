@@ -583,7 +583,7 @@
           ]
         },
         "auto_pull": {
-          "description": "Whether to automatically `compose pull` before redeploying stack.\nEnsured latest images are deployed.\nWill fail if the compose file specifies a locally build image.\n\nNote. Not used in Swarm mode.",
+          "description": "Whether to automatically `compose pull` before redeploying stack.\nEnsures the latest images are deployed.\n\nThe pull passes `--ignore-buildable`, so services with a `build`\nsection are skipped rather than failing the pull. Note this also\nmeans a service declaring both `image` and `build` is not pulled.\n\nNote. Auto Update ignores this and always pulls. Without a pull\n`compose up` finds nothing to do, and the same image update\nwould be rediscovered on every poll.\n\nNote. Not used in Swarm mode.",
           "type": [
             "boolean",
             "null"
@@ -604,7 +604,7 @@
           ]
         },
         "auto_update": {
-          "description": "Whether to automatically redeploy when\nnewer images are found. Will implicitly\nenable `poll_for_updates`, you don't need to\nenable both.",
+          "description": "Whether to automatically redeploy when\nnewer images are found. Will implicitly\nenable `poll_for_updates`, you don't need to\nenable both.\n\nThe redeploy always pulls, regardless of `auto_pull`.",
           "type": [
             "boolean",
             "null"
@@ -626,6 +626,13 @@
           "items": {
             "type": "string"
           }
+        },
+        "force_recreate": {
+          "description": "Whether to pass `--force-recreate` to `docker compose up`.\nRecreates the containers even if the compose config and images\nare unchanged, eg. to pick up changes to a bind mounted config file.\n\nUnlike `destroy_before_deploy`, the project network and any\nanonymous volumes are preserved, and services are recreated\none at a time rather than the whole Stack being taken down first.\n\nNote. Not used in Swarm mode.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "destroy_before_deploy": {
           "description": "Whether to run `docker compose down` before `compose up`.",
@@ -931,7 +938,7 @@
     "StackFileRequires": {
       "oneOf": [
         {
-          "description": "Diff requires service redeploy.",
+          "description": "Diff requires service redeploy.\n\nA config file lives outside the compose config, so its contents\ndo not change `docker compose config` and a plain `compose up`\nwould find nothing to do. The redeploy therefore passes\n`--force-recreate` to actually replace the running containers.",
           "type": "string",
           "const": "Redeploy"
         },
@@ -1022,6 +1029,13 @@
         },
         "server": {
           "description": "The Server to deploy the Deployment on, setting the Deployment into Container mode.\n\nNote. If both swarm_id and server_id are set,\nswarm_id overrides server_id and the Deployment will be in Swarm mode.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "custom_name": {
+          "description": "Specify a custom container / service name,\nif different from Deployment name.",
           "type": [
             "string",
             "null"
@@ -3299,6 +3313,27 @@
             "null"
           ],
           "format": "int32"
+        },
+        "auto_pull": {
+          "description": "Override the Stack's `auto_pull` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "force_recreate": {
+          "description": "Override the Stack's `force_recreate` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "destroy_before_deploy": {
+          "description": "Override the Stack's `destroy_before_deploy` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3312,6 +3347,35 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* stacks\nfoo-*\n# add some more\nextra-stack-1, extra-stack-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "auto_pull": {
+          "description": "Override the Stack's `auto_pull` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "force_recreate": {
+          "description": "Override the Stack's `force_recreate` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "destroy_before_deploy": {
+          "description": "Override the Stack's `destroy_before_deploy` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3333,6 +3397,27 @@
             "null"
           ],
           "format": "int32"
+        },
+        "auto_pull": {
+          "description": "Override the Stack's `auto_pull` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "force_recreate": {
+          "description": "Override the Stack's `force_recreate` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "destroy_before_deploy": {
+          "description": "Override the Stack's `destroy_before_deploy` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3346,6 +3431,35 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* stacks\nfoo-*\n# add some more\nextra-stack-1, extra-stack-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "auto_pull": {
+          "description": "Override the Stack's `auto_pull` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "force_recreate": {
+          "description": "Override the Stack's `force_recreate` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "destroy_before_deploy": {
+          "description": "Override the Stack's `destroy_before_deploy` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3353,7 +3467,7 @@
       ]
     },
     "PullStack": {
-      "description": "Pulls images for the target stack. `docker compose pull`. Response: [Update]",
+      "description": "Pulls images for the target stack. `docker compose pull`. Response: [Update]\n\nPasses `--ignore-buildable`, so services with a `build` section\nare skipped rather than failing the pull.",
       "type": "object",
       "properties": {
         "stack": {
@@ -3380,6 +3494,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* stacks\nfoo-*\n# add some more\nextra-stack-1, extra-stack-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3540,6 +3662,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* stacks\nfoo-*\n# add some more\nextra-stack-1, extra-stack-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3679,6 +3809,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* deployments\nfoo-*\n# add some more\nextra-deployment-1, extra-deployment-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3821,6 +3959,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* deployments\nfoo-*\n# add some more\nextra-deployment-1, extra-deployment-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3847,6 +3993,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* builds\nfoo-*\n# add some more\nextra-build-1, extra-build-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3886,6 +4040,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* repos\nfoo-*\n# add some more\nextra-repo-1, extra-repo-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3912,6 +4074,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* repos\nfoo-*\n# add some more\nextra-repo-1, extra-repo-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3938,6 +4108,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* repos\nfoo-*\n# add some more\nextra-repo-1, extra-repo-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3977,6 +4155,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* procedures\nfoo-*\n# add some more\nextra-procedure-1, extra-procedure-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -4031,6 +4217,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* actions\nfoo-*\n# add some more\nextra-action-1, extra-action-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [

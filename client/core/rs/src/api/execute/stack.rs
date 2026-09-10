@@ -42,7 +42,20 @@ pub struct DeployStack {
   pub services: Vec<String>,
   /// Override the default termination max time.
   /// Only used if the stack needs to be taken down first.
+  #[arg(long, short = 's')]
   pub stop_time: Option<i32>,
+  /// Override the Stack's `auto_pull` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long, short = 'p', num_args = 0..=1, default_missing_value = "true")]
+  pub auto_pull: Option<bool>,
+  /// Override the Stack's `force_recreate` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long, short = 'f', num_args = 0..=1, default_missing_value = "true")]
+  pub force_recreate: Option<bool>,
+  /// Override the Stack's `destroy_before_deploy` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long, short = 'd', num_args = 0..=1, default_missing_value = "true")]
+  pub destroy_before_deploy: Option<bool>,
 }
 
 //
@@ -86,6 +99,18 @@ pub struct BatchDeployStack {
   /// If empty, skips tag filtering.
   #[serde(default)]
   pub tags: Vec<String>,
+  /// Override the Stack's `auto_pull` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "auto-pull", num_args = 0..=1, default_missing_value = "true")]
+  pub auto_pull: Option<bool>,
+  /// Override the Stack's `force_recreate` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "force-recreate", num_args = 0..=1, default_missing_value = "true")]
+  pub force_recreate: Option<bool>,
+  /// Override the Stack's `destroy_before_deploy` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "destroy-before-deploy", num_args = 0..=1, default_missing_value = "true")]
+  pub destroy_before_deploy: Option<bool>,
 }
 
 //
@@ -120,6 +145,18 @@ pub struct DeployStackIfChanged {
   /// Override the default termination max time.
   /// Only used if the stack needs to be taken down first.
   pub stop_time: Option<i32>,
+  /// Override the Stack's `auto_pull` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "auto-pull", num_args = 0..=1, default_missing_value = "true")]
+  pub auto_pull: Option<bool>,
+  /// Override the Stack's `force_recreate` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "force-recreate", num_args = 0..=1, default_missing_value = "true")]
+  pub force_recreate: Option<bool>,
+  /// Override the Stack's `destroy_before_deploy` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "destroy-before-deploy", num_args = 0..=1, default_missing_value = "true")]
+  pub destroy_before_deploy: Option<bool>,
 }
 
 //
@@ -163,6 +200,18 @@ pub struct BatchDeployStackIfChanged {
   /// If empty, skips tag filtering.
   #[serde(default)]
   pub tags: Vec<String>,
+  /// Override the Stack's `auto_pull` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "auto-pull", num_args = 0..=1, default_missing_value = "true")]
+  pub auto_pull: Option<bool>,
+  /// Override the Stack's `force_recreate` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "force-recreate", num_args = 0..=1, default_missing_value = "true")]
+  pub force_recreate: Option<bool>,
+  /// Override the Stack's `destroy_before_deploy` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "destroy-before-deploy", num_args = 0..=1, default_missing_value = "true")]
+  pub destroy_before_deploy: Option<bool>,
 }
 
 //
@@ -180,6 +229,9 @@ pub struct BatchDeployStackIfChanged {
 pub fn pull_stack() {}
 
 /// Pulls images for the target stack. `docker compose pull`. Response: [Update]
+///
+/// Passes `--ignore-buildable`, so services with a `build` section
+/// are skipped rather than failing the pull.
 #[typeshare]
 #[derive(
   Debug, Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,
@@ -443,8 +495,10 @@ pub struct DestroyStack {
   pub services: Vec<String>,
   /// Pass `--remove-orphans`
   #[serde(default)]
+  #[arg(long, short = 'r')]
   pub remove_orphans: bool,
   /// Override the default termination max time.
+  #[arg(long, short = 's')]
   pub stop_time: Option<i32>,
 }
 

@@ -41,7 +41,7 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchDeploy {
   type Resource = Deployment;
-  fn single_request(deployment: String) -> ExecuteRequest {
+  fn single_request(&self, deployment: String) -> ExecuteRequest {
     ExecuteRequest::Deploy(Deploy {
       deployment,
       stop_signal: None,
@@ -66,12 +66,8 @@ impl Resolve<ExecuteArgs> for BatchDeploy {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchDeploy>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }
@@ -888,7 +884,7 @@ impl Resolve<ExecuteArgs> for StopDeployment {
 
 impl super::BatchExecute for BatchDestroyDeployment {
   type Resource = Deployment;
-  fn single_request(deployment: String) -> ExecuteRequest {
+  fn single_request(&self, deployment: String) -> ExecuteRequest {
     ExecuteRequest::DestroyDeployment(DestroyDeployment {
       deployment,
       signal: None,
@@ -913,12 +909,8 @@ impl Resolve<ExecuteArgs> for BatchDestroyDeployment {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchDestroyDeployment>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }

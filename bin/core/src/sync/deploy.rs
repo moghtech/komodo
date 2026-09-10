@@ -119,6 +119,9 @@ pub async fn deploy_from_cache(
                 stack: name.to_string(),
                 services: Vec::new(),
                 stop_time: None,
+                auto_pull: None,
+                force_recreate: None,
+                destroy_before_deploy: None,
               });
 
               let update = init_execution_update(&req, user).await?;

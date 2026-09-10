@@ -54,11 +54,14 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchDeployStack {
   type Resource = Stack;
-  fn single_request(stack: String) -> ExecuteRequest {
+  fn single_request(&self, stack: String) -> ExecuteRequest {
     ExecuteRequest::DeployStack(DeployStack {
       stack,
       services: Vec::new(),
       stop_time: None,
+      auto_pull: self.auto_pull,
+      force_recreate: self.force_recreate,
+      destroy_before_deploy: self.destroy_before_deploy,
     })
   }
 }
@@ -79,12 +82,8 @@ impl Resolve<ExecuteArgs> for BatchDeployStack {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchDeployStack>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }
@@ -100,6 +99,9 @@ impl Resolve<ExecuteArgs> for DeployStack {
       stack = self.stack,
       services = format!("{:?}", self.services),
       stop_time = self.stop_time,
+      auto_pull = self.auto_pull,
+      force_recreate = self.force_recreate,
+      destroy_before_deploy = self.destroy_before_deploy,
     )
   )]
   async fn resolve(
@@ -148,6 +150,33 @@ impl Resolve<ExecuteArgs> for DeployStack {
         format!(
           "Execution requested for Stack service/s {}",
           self.services.join(", ")
+        ),
+      ))
+    }
+
+    // Apply any per run overrides on top of the Stack config.
+    // Everything downstream, including Periphery, reads these off the config.
+    let mut overrides = Vec::<String>::new();
+    if let Some(auto_pull) = self.auto_pull {
+      stack.config.auto_pull = auto_pull;
+      overrides.push(format!("auto_pull: {auto_pull}"));
+    }
+    if let Some(force_recreate) = self.force_recreate {
+      stack.config.force_recreate = force_recreate;
+      overrides.push(format!("force_recreate: {force_recreate}"));
+    }
+    if let Some(destroy_before_deploy) = self.destroy_before_deploy {
+      stack.config.destroy_before_deploy = destroy_before_deploy;
+      overrides.push(format!(
+        "destroy_before_deploy: {destroy_before_deploy}"
+      ));
+    }
+    if !overrides.is_empty() {
+      update.logs.push(Log::simple(
+        "Run Overrides",
+        format!(
+          "Deploying with Stack config overrides | {}",
+          overrides.join(", ")
         ),
       ))
     }
@@ -353,10 +382,13 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
 impl super::BatchExecute for BatchDeployStackIfChanged {
   type Resource = Stack;
-  fn single_request(stack: String) -> ExecuteRequest {
+  fn single_request(&self, stack: String) -> ExecuteRequest {
     ExecuteRequest::DeployStackIfChanged(DeployStackIfChanged {
       stack,
       stop_time: None,
+      auto_pull: self.auto_pull,
+      force_recreate: self.force_recreate,
+      destroy_before_deploy: self.destroy_before_deploy,
     })
   }
 }
@@ -377,12 +409,8 @@ impl Resolve<ExecuteArgs> for BatchDeployStackIfChanged {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchDeployStackIfChanged>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }
@@ -397,6 +425,9 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
       update_id = update.id,
       stack = self.stack,
       stop_time = self.stop_time,
+      auto_pull = self.auto_pull,
+      force_recreate = self.force_recreate,
+      destroy_before_deploy = self.destroy_before_deploy,
     )
   )]
   async fn resolve(
@@ -434,15 +465,20 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
           .map(|s| s.service_name.clone())
           .collect::<Vec<_>>();
         resolve_deploy_if_changed_action(
+          &stack,
           deployed_contents,
           latest_contents,
           &services,
         )
       }
-      (None, _) => DeployIfChangedAction::FullDeploy,
+      // Nothing deployed yet, so there is nothing to force recreate.
+      (None, _) => DeployIfChangedAction::FullDeploy {
+        force_recreate: false,
+      },
       _ => DeployIfChangedAction::Services {
         deploy: Vec::new(),
         restart: Vec::new(),
+        force_recreate: false,
       },
     };
 
@@ -450,7 +486,7 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
 
     match action {
       // Existing path pre 1.19.1
-      DeployIfChangedAction::FullDeploy => {
+      DeployIfChangedAction::FullDeploy { force_recreate } => {
         // Don't actually send it here, let the handler send it after it can set action state.
         // This is usually done in crate::helpers::update::init_execution_update.
         update.id = add_update_without_send(&update).await?;
@@ -464,6 +500,13 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
               stack: stack.name,
               services: Vec::new(),
               stop_time: self.stop_time,
+              auto_pull: self.auto_pull,
+              // An explicit per run override wins, otherwise force the
+              // recreate only when the diff actually needs it.
+              force_recreate: self
+                .force_recreate
+                .or(force_recreate.then_some(true)),
+              destroy_before_deploy: self.destroy_before_deploy,
             }
             .resolve(&ExecuteArgs {
               user: user.clone(),
@@ -501,7 +544,15 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
 
         Ok(update)
       }
-      DeployIfChangedAction::Services { deploy, restart } => {
+      DeployIfChangedAction::Services {
+        deploy,
+        restart,
+        force_recreate,
+      } => {
+        // An explicit per run override wins, otherwise force the
+        // recreate only when the diff actually needs it.
+        let force_recreate =
+          self.force_recreate.or(force_recreate.then_some(true));
         match (deploy.is_empty(), restart.is_empty()) {
           // Both empty, nothing to do
           (true, true) => {
@@ -543,7 +594,14 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
           }
           // Only deploy
           (false, true) => {
-            deploy_services(stack.name, deploy, user).await
+            deploy_services(
+              stack.name,
+              deploy,
+              &self,
+              force_recreate,
+              user,
+            )
+            .await
           }
           // Deploy then restart, returning non-db update with executed services.
           (false, false) => {
@@ -553,9 +611,14 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
             );
             // This already updates 'stack.info.deployed_services',
             // restart doesn't require this again.
-            let deploy_update =
-              deploy_services(stack.name.clone(), deploy, user)
-                .await?;
+            let deploy_update = deploy_services(
+              stack.name.clone(),
+              deploy,
+              &self,
+              force_recreate,
+              user,
+            )
+            .await?;
             if !deploy_update.success {
               update.push_error_log(
                 "Execute Deploys",
@@ -600,6 +663,9 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
 async fn deploy_services(
   stack: String,
   services: Vec<String>,
+  origin: &DeployStackIfChanged,
+  // Already resolved against `origin.force_recreate`.
+  force_recreate: Option<bool>,
   user: &User,
 ) -> mogh_error::Result<Update> {
   // The existing update is initialized to DeployStack,
@@ -608,7 +674,10 @@ async fn deploy_services(
   let req = ExecuteRequest::DeployStack(DeployStack {
     stack,
     services,
-    stop_time: None,
+    stop_time: origin.stop_time,
+    auto_pull: origin.auto_pull,
+    force_recreate,
+    destroy_before_deploy: origin.destroy_before_deploy,
   });
   let update = init_execution_update(&req, user).await?;
   let update_id = update.id.clone();
@@ -731,7 +800,10 @@ async fn update_deployed_contents_with_latest(
 enum DeployIfChangedAction {
   /// Changes to any compose or env files
   /// always lead to this.
-  FullDeploy,
+  FullDeploy {
+    /// See [DeployIfChangedAction::Services::force_recreate].
+    force_recreate: bool,
+  },
   /// If the above is not met, then changes to
   /// any changed additional file with `requires = "Restart"`
   /// and empty services array will lead to this.
@@ -744,25 +816,43 @@ enum DeployIfChangedAction {
   Services {
     deploy: Vec<String>,
     restart: Vec<String>,
+    /// Whether the deploy has to pass `--force-recreate`.
+    ///
+    /// A config file lives outside the compose config (it is usually
+    /// bind mounted in), so changing it leaves `docker compose config`
+    /// byte for byte identical. Without `--force-recreate` the
+    /// `compose up` is a no-op and the container keeps running against
+    /// the old file, making `requires = "Redeploy"` do nothing at all.
+    force_recreate: bool,
   },
 }
 
 fn resolve_deploy_if_changed_action(
+  stack: &Stack,
   deployed_contents: &[FileContents],
   latest_contents: &[StackRemoteFileContents],
   all_services: &[String],
 ) -> DeployIfChangedAction {
+  let mut full_deploy = false;
+  let mut full_deploy_force_recreate = false;
   let mut full_restart = false;
   let mut deploy = HashSet::<String>::new();
+  let mut deploy_force_recreate = false;
   let mut restart = HashSet::<String>::new();
 
   for latest in latest_contents {
+    // A compose / env file diff shows up in `docker compose config`,
+    // so `compose up` recreates on its own. A config file diff does not,
+    // and needs `--force-recreate` to reach the running container.
+    let needs_force_recreate = stack.is_config_file(&latest.path);
     let Some(deployed) =
       deployed_contents.iter().find(|c| c.path == latest.path)
     else {
       // If file doesn't exist in deployed contents, do full
       // deploy to align this.
-      return DeployIfChangedAction::FullDeploy;
+      full_deploy = true;
+      full_deploy_force_recreate |= needs_force_recreate;
+      continue;
     };
     // Ignore unchanged files
     if latest.contents == deployed.contents {
@@ -771,12 +861,14 @@ fn resolve_deploy_if_changed_action(
     match (latest.requires, latest.services.is_empty()) {
       (StackFileRequires::Redeploy, true) => {
         // File has requires = "Redeploy" at global level.
-        // Can do early return here.
-        return DeployIfChangedAction::FullDeploy;
+        // Keep scanning, a later config file may still force the recreate.
+        full_deploy = true;
+        full_deploy_force_recreate |= needs_force_recreate;
       }
       (StackFileRequires::Redeploy, false) => {
         // Requires redeploy on specific services
         deploy.extend(latest.services.clone());
+        deploy_force_recreate |= needs_force_recreate;
       }
       (StackFileRequires::Restart, true) => {
         // Services empty -> Full restart
@@ -792,6 +884,12 @@ fn resolve_deploy_if_changed_action(
     }
   }
 
+  if full_deploy {
+    return DeployIfChangedAction::FullDeploy {
+      force_recreate: full_deploy_force_recreate,
+    };
+  }
+
   match (full_restart, deploy.is_empty()) {
     // Full restart required with NO deploys needed -> Full Restart
     (true, true) => DeployIfChangedAction::FullRestart,
@@ -804,18 +902,20 @@ fn resolve_deploy_if_changed_action(
         .cloned()
         .collect(),
       deploy: deploy.into_iter().collect(),
+      force_recreate: deploy_force_recreate,
     },
     // No full restart needed -> Deploy / restart as. pickedup.
     (false, _) => DeployIfChangedAction::Services {
       deploy: deploy.into_iter().collect(),
       restart: restart.into_iter().collect(),
+      force_recreate: deploy_force_recreate,
     },
   }
 }
 
 impl super::BatchExecute for BatchPullStack {
   type Resource = Stack;
-  fn single_request(stack: String) -> ExecuteRequest {
+  fn single_request(&self, stack: String) -> ExecuteRequest {
     ExecuteRequest::PullStack(PullStack {
       stack,
       services: Vec::new(),
@@ -839,12 +939,8 @@ impl Resolve<ExecuteArgs> for BatchPullStack {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchPullStack>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }
@@ -1224,7 +1320,7 @@ impl Resolve<ExecuteArgs> for StopStack {
 
 impl super::BatchExecute for BatchDestroyStack {
   type Resource = Stack;
-  fn single_request(stack: String) -> ExecuteRequest {
+  fn single_request(&self, stack: String) -> ExecuteRequest {
     ExecuteRequest::DestroyStack(DestroyStack {
       stack,
       services: Vec::new(),
@@ -1249,13 +1345,9 @@ impl Resolve<ExecuteArgs> for BatchDestroyStack {
     self,
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
-    super::batch_execute::<BatchDestroyStack>(
-      &self.pattern,
-      self.tags,
-      user,
-    )
-    .await
-    .map_err(Into::into)
+    super::batch_execute(&self, &self.pattern, &self.tags, user)
+      .await
+      .map_err(Into::into)
   }
 }
 

@@ -369,8 +369,15 @@ pub struct StackConfig {
   pub project_name: String,
 
   /// Whether to automatically `compose pull` before redeploying stack.
-  /// Ensured latest images are deployed.
-  /// Will fail if the compose file specifies a locally build image.
+  /// Ensures the latest images are deployed.
+  ///
+  /// The pull passes `--ignore-buildable`, so services with a `build`
+  /// section are skipped rather than failing the pull. Note this also
+  /// means a service declaring both `image` and `build` is not pulled.
+  ///
+  /// Note. Auto Update ignores this and always pulls. Without a pull
+  /// `compose up` finds nothing to do, and the same image update
+  /// would be rediscovered on every poll.
   ///
   /// Note. Not used in Swarm mode.
   #[serde(default = "default_auto_pull")]
@@ -395,6 +402,8 @@ pub struct StackConfig {
   /// newer images are found. Will implicitly
   /// enable `poll_for_updates`, you don't need to
   /// enable both.
+  ///
+  /// The redeploy always pulls, regardless of `auto_pull`.
   #[serde(default)]
   #[builder(default)]
   pub auto_update: bool,
@@ -417,6 +426,19 @@ pub struct StackConfig {
   ))]
   #[builder(default)]
   pub auto_update_skip_services: Vec<String>,
+
+  /// Whether to pass `--force-recreate` to `docker compose up`.
+  /// Recreates the containers even if the compose config and images
+  /// are unchanged, eg. to pick up changes to a bind mounted config file.
+  ///
+  /// Unlike `destroy_before_deploy`, the project network and any
+  /// anonymous volumes are preserved, and services are recreated
+  /// one at a time rather than the whole Stack being taken down first.
+  ///
+  /// Note. Not used in Swarm mode.
+  #[serde(default)]
+  #[builder(default)]
+  pub force_recreate: bool,
 
   /// Whether to run `docker compose down` before `compose up`.
   #[serde(default)]
@@ -745,6 +767,7 @@ impl Default for StackConfig {
       additional_env_files: Default::default(),
       config_files: Default::default(),
       run_build: Default::default(),
+      force_recreate: Default::default(),
       destroy_before_deploy: Default::default(),
       build_extra_args: Default::default(),
       compose_cmd_wrapper: Default::default(),
@@ -1082,6 +1105,11 @@ pub struct StackRemoteFileContents {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum StackFileRequires {
   /// Diff requires service redeploy.
+  ///
+  /// A config file lives outside the compose config, so its contents
+  /// do not change `docker compose config` and a plain `compose up`
+  /// would find nothing to do. The redeploy therefore passes
+  /// `--force-recreate` to actually replace the running containers.
   #[serde(alias = "redeploy")]
   Redeploy,
   /// Diff requires service restart

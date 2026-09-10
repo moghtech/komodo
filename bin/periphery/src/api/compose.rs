@@ -25,7 +25,9 @@ use tracing::Instrument;
 
 use crate::{
   config::periphery_config,
-  docker::compose::{docker_compose, parse_compose_services},
+  docker::compose::{
+    docker_compose, ignore_buildable, parse_compose_services,
+  },
   helpers::{format_extra_args, format_log_grep},
   stack::{
     log_missing_files, maybe_login_registry, maybe_wrap_command,
@@ -381,8 +383,9 @@ impl Resolve<crate::api::Args> for ComposePull {
       "up",
     );
 
+    let ignore_buildable = ignore_buildable();
     let pull_command = format!(
-      "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull{service_args}",
+      "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull{ignore_buildable}{service_args}",
     );
     let (pull_command, wrapped) = match maybe_wrap_command(
       pull_command,
@@ -667,8 +670,9 @@ impl Resolve<crate::api::Args> for ComposeUp {
     if stack.config.auto_pull {
       // Pull images before destroying to minimize downtime.
       // If this fails, do not continue.
+      let ignore_buildable = ignore_buildable();
       let command = format!(
-        "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull{service_args}",
+        "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull{ignore_buildable}{service_args}",
       );
       let (command, wrapped) = match maybe_wrap_command(
         command,
@@ -718,9 +722,14 @@ impl Resolve<crate::api::Args> for ComposeUp {
     }
 
     // Run compose up
+    let force_recreate = if stack.config.force_recreate {
+      " --force-recreate"
+    } else {
+      ""
+    };
     let extra_args = format_extra_args(&stack.config.extra_args);
     let command = format!(
-      "{docker_compose} -p {project_name} -f {file_args}{env_file_args} up -d{extra_args}{service_args}",
+      "{docker_compose} -p {project_name} -f {file_args}{env_file_args} up -d{force_recreate}{extra_args}{service_args}",
     );
     let (command, _) = match maybe_wrap_command(
       command,

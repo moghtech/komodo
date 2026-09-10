@@ -15,6 +15,19 @@ pub fn docker_compose() -> &'static str {
   }
 }
 
+/// The `compose pull` flag to skip services with a `build` section, which
+/// would otherwise fail the whole pull for a locally built image.
+///
+/// Empty for the legacy `docker-compose` (Compose v1) CLI, which does not
+/// have the flag and would reject the command outright.
+pub fn ignore_buildable() -> &'static str {
+  if periphery_config().legacy_compose_cli {
+    ""
+  } else {
+    " --ignore-buildable"
+  }
+}
+
 pub async fn list_compose_projects()
 -> anyhow::Result<Vec<ComposeProject>> {
   let docker_compose = docker_compose();
