@@ -474,6 +474,133 @@ export default function StackConfig({
       },
     },
     {
+      label: "Ignore Services",
+      labelHidden: true,
+      fields: {
+        ignore_services: (values, set) => (
+          <ConfigItem
+            label="Ignore Services"
+            description="If your compose file has init services that exit early, ignore them here so your stack will report the correct health."
+          >
+            <MultiSelect
+              leftSection={<ICONS.Service size="1rem" />}
+              placeholder={values?.length ? "Add services" : "Select services"}
+              value={values}
+              data={allServices}
+              onChange={(ignore_services) => set({ ignore_services })}
+              disabled={disabled}
+              w="fit-content"
+              searchable
+              clearable
+            />
+          </ConfigItem>
+        ),
+      },
+    },
+    {
+      label: "Pull Images",
+      labelHidden: true,
+      fields: {
+        registry_provider: (provider, set) => {
+          return (
+            <ProviderSelectorConfig
+              description="Login to a registry for private image access."
+              accountType="docker"
+              selected={provider}
+              disabled={disabled}
+              onSelect={(registry_provider) => set({ registry_provider })}
+            />
+          );
+        },
+        registry_account: (value, set) => {
+          const server_id = update.server_id || config.server_id;
+          const provider = update.registry_provider ?? config.registry_provider;
+          if (!provider) {
+            return null;
+          }
+          return (
+            <AccountSelectorConfig
+              id={server_id}
+              type={server_id ? "Server" : "None"}
+              accountType="docker"
+              provider={provider}
+              selected={value}
+              onSelect={(registry_account) => set({ registry_account })}
+              disabled={disabled}
+              placeholder="None"
+            />
+          );
+        },
+        auto_pull: {
+          label: "Pre Pull Images",
+          hidden: !!currSwarmId,
+          description:
+            "Run 'docker compose pull --ignore-buildable' before redeploying the Stack. Services with a 'build' section are skipped. Otherwise, use 'pull_policy' in docker compose file. Auto Update always pulls, regardless of this setting.",
+        },
+      },
+    },
+    {
+      label: "Build Images",
+      hidden: !!currSwarmId,
+      labelHidden: true,
+      fields: {
+        run_build: {
+          label: "Pre Build Images",
+          description:
+            "Run 'docker compose build' before redeploying the Stack. Otherwise, can use '--build' as an Extra Arg.",
+        },
+        build_extra_args: (value, set) =>
+          runBuild && (
+            <ConfigItem
+              label="Build Extra Args"
+              description="Add extra args inserted after 'docker compose build'"
+            >
+              {!disabled && (
+                <AddExtraArg
+                  type="StackBuild"
+                  onSelect={(suggestion) =>
+                    set({
+                      build_extra_args: [
+                        ...(update.build_extra_args ??
+                          config.build_extra_args ??
+                          []),
+                        suggestion,
+                      ],
+                    })
+                  }
+                  disabled={disabled}
+                />
+              )}
+              <InputList
+                field="build_extra_args"
+                values={value ?? []}
+                set={set}
+                disabled={disabled}
+                placeholder="--extra-arg=value"
+              />
+            </ConfigItem>
+          ),
+      },
+    },
+    {
+      label: "Destroy",
+      labelHidden: true,
+      fields: {
+        force_recreate: {
+          label: "Force Recreate",
+          hidden: !!currSwarmId,
+          description:
+            "Add '--force-recreate' to 'docker compose up', recreating the containers even when the compose config and images are unchanged. Unlike Destroy Before Deploy, the network and anonymous volumes are kept.",
+        },
+        destroy_before_deploy: {
+          label: "Destroy Before Deploy",
+          description: `Run '${
+            currSwarmId ? "docker stack rm" : "docker compose down"
+          }' before redeploying the Stack.`,
+        },
+      },
+    },
+    {
       label: "Pre Deploy",
       labelHidden: true,
       fields: {
@@ -608,133 +735,6 @@ export default function StackConfig({
             )}
           </ConfigItem>
         ),
-      },
-    },
-    {
-      label: "Ignore Services",
-      labelHidden: true,
-      fields: {
-        ignore_services: (values, set) => (
-          <ConfigItem
-            label="Ignore Services"
-            description="If your compose file has init services that exit early, ignore them here so your stack will report the correct health."
-          >
-            <MultiSelect
-              leftSection={<ICONS.Service size="1rem" />}
-              placeholder={values?.length ? "Add services" : "Select services"}
-              value={values}
-              data={allServices}
-              onChange={(ignore_services) => set({ ignore_services })}
-              disabled={disabled}
-              w="fit-content"
-              searchable
-              clearable
-            />
-          </ConfigItem>
-        ),
-      },
-    },
-    {
-      label: "Pull Images",
-      labelHidden: true,
-      fields: {
-        registry_provider: (provider, set) => {
-          return (
-            <ProviderSelectorConfig
-              description="Login to a registry for private image access."
-              accountType="docker"
-              selected={provider}
-              disabled={disabled}
-              onSelect={(registry_provider) => set({ registry_provider })}
-            />
-          );
-        },
-        registry_account: (value, set) => {
-          const server_id = update.server_id || config.server_id;
-          const provider = update.registry_provider ?? config.registry_provider;
-          if (!provider) {
-            return null;
-          }
-          return (
-            <AccountSelectorConfig
-              id={server_id}
-              type={server_id ? "Server" : "None"}
-              accountType="docker"
-              provider={provider}
-              selected={value}
-              onSelect={(registry_account) => set({ registry_account })}
-              disabled={disabled}
-              placeholder="None"
-            />
-          );
-        },
-        auto_pull: {
-          label: "Pre Pull Images",
-          hidden: !!currSwarmId,
-          description:
-            "Run 'docker compose pull --ignore-buildable' before redeploying the Stack. Services with a 'build' section are skipped. Otherwise, use 'pull_policy' in docker compose file. Auto Update always pulls, regardless of this setting.",
-        },
-      },
-    },
-    {
-      label: "Build Images",
-      hidden: !!currSwarmId,
-      labelHidden: true,
-      fields: {
-        run_build: {
-          label: "Pre Build Images",
-          description:
-            "Run 'docker compose build' before redeploying the Stack. Otherwise, can use '--build' as an Extra Arg.",
-        },
-        build_extra_args: (value, set) =>
-          runBuild && (
-            <ConfigItem
-              label="Build Extra Args"
-              description="Add extra args inserted after 'docker compose build'"
-            >
-              {!disabled && (
-                <AddExtraArg
-                  type="StackBuild"
-                  onSelect={(suggestion) =>
-                    set({
-                      build_extra_args: [
-                        ...(update.build_extra_args ??
-                          config.build_extra_args ??
-                          []),
-                        suggestion,
-                      ],
-                    })
-                  }
-                  disabled={disabled}
-                />
-              )}
-              <InputList
-                field="build_extra_args"
-                values={value ?? []}
-                set={set}
-                disabled={disabled}
-                placeholder="--extra-arg=value"
-              />
-            </ConfigItem>
-          ),
-      },
-    },
-    {
-      label: "Destroy",
-      labelHidden: true,
-      fields: {
-        force_recreate: {
-          label: "Force Recreate",
-          hidden: !!currSwarmId,
-          description:
-            "Add '--force-recreate' to 'docker compose up', recreating the containers even when the compose config and images are unchanged. Unlike Destroy Before Deploy, the network and anonymous volumes are kept.",
-        },
-        destroy_before_deploy: {
-          label: "Destroy Before Deploy",
-          description: `Run '${
-            currSwarmId ? "docker stack rm" : "docker compose down"
-          }' before redeploying the Stack.`,
-        },
       },
     },
   ];
