@@ -672,7 +672,7 @@ export default function StackConfig({
           label: "Pre Pull Images",
           hidden: !!currSwarmId,
           description:
-            "Ensure 'docker compose pull --ignore-buildable' is run before redeploying the Stack. Services with a 'build' section are skipped. Otherwise, use 'pull_policy' in docker compose file. Auto Update always pulls, regardless of this setting.",
+            "Run 'docker compose pull --ignore-buildable' before redeploying the Stack. Services with a 'build' section are skipped. Otherwise, use 'pull_policy' in docker compose file. Auto Update always pulls, regardless of this setting.",
         },
       },
     },
@@ -684,7 +684,7 @@ export default function StackConfig({
         run_build: {
           label: "Pre Build Images",
           description:
-            "Ensure 'docker compose build' is run before redeploying the Stack. Otherwise, can use '--build' as an Extra Arg.",
+            "Run 'docker compose build' before redeploying the Stack. Otherwise, can use '--build' as an Extra Arg.",
         },
         build_extra_args: (value, set) =>
           runBuild && (
@@ -731,9 +731,9 @@ export default function StackConfig({
         },
         destroy_before_deploy: {
           label: "Destroy Before Deploy",
-          description: `Ensure '${
+          description: `Run '${
             currSwarmId ? "docker stack rm" : "docker compose down"
-          }' is run before redeploying the Stack.`,
+          }' before redeploying the Stack.`,
         },
       },
     },
