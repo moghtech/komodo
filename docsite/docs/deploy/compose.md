@@ -31,7 +31,7 @@ LOG_LEVEL = info
 | `extra_args` | Additional flags passed to `docker compose up`. | `""` |
 | `auto_pull` | Run `docker compose pull --ignore-buildable` before deploying. Services with a `build` section are skipped. | `true` |
 | `force_recreate` | Pass `--force-recreate` to `docker compose up`, recreating containers even when the compose config and images are unchanged. Keeps the project network and anonymous volumes. | `false` |
-| `destroy_before_deploy` | Run `docker compose down` before `docker compose up`. Tears down the whole project, including its network and anonymous volumes. | `false` |
+| `destroy_before_deploy` | Run `docker compose down` before `docker compose up`. Tears down the whole project, including its network and anonymous volumes. On a partial (per service) deploy, just the given services are removed (`compose rm -sf`), keeping the project network and any services which `depends_on` them running. | `false` |
 | `ignore_services` | Services to exclude from health checks (e.g. init containers that exit after startup). | `[]` |
 | `git_provider` | Git provider domain. | `github.com` |
 | `git_account` | Git provider account for private repos. | — |

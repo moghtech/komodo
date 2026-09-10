@@ -2730,7 +2730,16 @@ export interface StackConfig {
      * Note. Not used in Swarm mode.
      */
     force_recreate?: boolean;
-    /** Whether to run `docker compose down` before `compose up`. */
+    /**
+     * Whether to run `docker compose down` before `compose up`.
+     *
+     * Note. A partial (per service) deploy removes just the given
+     * services (`compose rm -sf`) rather than taking down the whole
+     * project, so the project network and any services which
+     * `depends_on` them keep running.
+     *
+     * Note. In Swarm mode this runs `docker stack rm` instead.
+     */
     destroy_before_deploy?: boolean;
     /** Whether to skip secret interpolation into the stack environment variables. */
     skip_secret_interp?: boolean;

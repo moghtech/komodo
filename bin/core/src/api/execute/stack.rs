@@ -334,7 +334,6 @@ impl Resolve<ExecuteArgs> for DeployStack {
           &info,
           &[
             "missing_files",
-            "deployed_project_name",
             "latest_services",
             "remote_contents",
             "remote_errors",

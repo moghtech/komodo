@@ -635,7 +635,7 @@
           ]
         },
         "destroy_before_deploy": {
-          "description": "Whether to run `docker compose down` before `compose up`.",
+          "description": "Whether to run `docker compose down` before `compose up`.\n\nNote. A partial (per service) deploy removes just the given\nservices (`compose rm -sf`) rather than taking down the whole\nproject, so the project network and any services which\n`depends_on` them keep running.\n\nNote. In Swarm mode this runs `docker stack rm` instead.",
           "type": [
             "boolean",
             "null"

@@ -527,19 +527,38 @@ impl Resolve<crate::api::Args> for ComposeUp {
 
     let docker_compose = docker_compose();
 
-    let service_args = if services.is_empty() {
-      String::new()
-    } else {
-      // `--` so a service beginning with `-` is not parsed as a flag.
-      format!(" -- {}", escaped_services(&services))
-    };
-
     let file_args = stack.compose_file_paths().join(" -f ");
 
     // This will be the last project name, which is the one that needs to be destroyed.
     // Might be different from the current project name, if user renames stack / changes to custom project name.
     let last_project_name = stack.project_name(false);
     let project_name = stack.project_name(true);
+
+    // A rename moves the whole project, so a service filter cannot be honored:
+    // the old project has to come down entirely, and everything has to come back
+    // under the new name. Deploying only the given services would leave the rest
+    // running under the old project name, where Komodo can no longer find them
+    // once `deployed_project_name` advances to the new one.
+    let services = if !services.is_empty()
+      && last_project_name != project_name
+    {
+      res.logs.push(Log::simple(
+        "Deploy All Services",
+        format!(
+          "Project renamed '{last_project_name}' -> '{project_name}', deploying all services."
+        ),
+      ));
+      Vec::new()
+    } else {
+      services
+    };
+
+    let service_args = if services.is_empty() {
+      String::new()
+    } else {
+      // `--` so a service beginning with `-` is not parsed as a flag.
+      format!(" -- {}", escaped_services(&services))
+    };
 
     let env_file_args = env_file_args(
       env_file_path,
@@ -715,7 +734,10 @@ impl Resolve<crate::api::Args> for ComposeUp {
       || last_project_name != project_name
     {
       // Take down the existing compose stack.
-      // This one tries to use the previously deployed service name, to ensure the right stack is taken down.
+      // This one tries to use the previously deployed project name,
+      // to ensure the right stack is taken down.
+      // A partial deploy only takes down the services it deploys again
+      // (on a rename the filter was cleared above).
       compose_down(&last_project_name, &services, &mut res)
         .await
         .context("Failed to take down existing compose stack")?;
@@ -1073,6 +1095,15 @@ fn env_file_args(
   Ok(res)
 }
 
+/// Takes down the currently deployed container(s) before `compose up`.
+///
+/// A full deploy uses `compose down`, taking the project network with it.
+/// A partial (per service) deploy uses `compose rm -sf` instead, because
+/// `compose down` expands the given services to include everything which
+/// `depends_on` them, while the following `compose up` only brings back
+/// the given services - leaving those dependents stopped. `compose rm`
+/// touches just the given services, and matches `compose down` in leaving
+/// named / anonymous volumes alone.
 #[instrument("ComposeDown", skip(res))]
 async fn compose_down(
   project: &str,
@@ -1080,15 +1111,24 @@ async fn compose_down(
   res: &mut DeployStackResponse,
 ) -> anyhow::Result<()> {
   let docker_compose = docker_compose();
-  let service_args = if services.is_empty() {
-    String::new()
+  let (stage, command) = if services.is_empty() {
+    (
+      "Compose Down",
+      format!("{docker_compose} -p {project} down"),
+    )
   } else {
-    // `--` so a service beginning with `-` is not parsed as a flag.
-    format!(" -- {}", escaped_services(services))
+    (
+      "Compose Remove",
+      format!(
+        // `--` so a service beginning with `-` is not parsed as a flag.
+        "{docker_compose} -p {project} rm -sf -- {}",
+        escaped_services(services)
+      ),
+    )
   };
   let log = run_komodo_standard_command(
-    "Compose Down",
-    format!("{docker_compose} -p {project} down{service_args}"),
+    stage,
+    command,
     CommandOptions::default(),
   )
   .await;
@@ -1096,7 +1136,7 @@ async fn compose_down(
   res.logs.push(log);
   if !success {
     return Err(anyhow!(
-      "Failed to bring down existing container(s) with docker compose down. Stopping run."
+      "Failed to bring down existing container(s). Stopping run."
     ));
   }
 

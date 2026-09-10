@@ -594,9 +594,9 @@ export default function StackConfig({
         },
         destroy_before_deploy: {
           label: "Destroy Before Deploy",
-          description: `Run '${
-            currSwarmId ? "docker stack rm" : "docker compose down"
-          }' before redeploying the Stack.`,
+          description: currSwarmId
+            ? "Run 'docker stack rm' before redeploying the Stack."
+            : "Run 'docker compose down' before redeploying the Stack. Note: a partial (per service) deploy removes just the given services ('compose rm -sf'), keeping the project network and any services which 'depends_on' them running.",
         },
       },
     },
