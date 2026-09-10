@@ -6,6 +6,7 @@ import {
   type WriteResponses,
 } from "komodo_client";
 import {
+  QueryClient,
   UseMutationOptions,
   UseQueryOptions,
   keepPreviousData,
@@ -115,6 +116,86 @@ export function useInvalidate() {
   ) => keys.forEach((key) => qc.invalidateQueries({ queryKey: key }));
 }
 
+/**
+ * Resource CRUD write types, split into operation + resource type.
+ *
+ * Kept as a literal (rather than derived from `RESOURCE_TARGETS`) to avoid
+ * touching the circular `@/resources` import at module init.
+ */
+const RESOURCE_WRITE_REGEX =
+  /^(Create|Update|Rename|Delete|Copy)(Swarm|Server|Stack|Deployment|Build|Repo|Procedure|Action|ResourceSync|Builder|Alerter)$/;
+
+/** The param key each `Get<Resource>` read takes its id / name under. */
+const GET_RESOURCE_PARAM: { [key in UsableResource]: string } = {
+  Swarm: "swarm",
+  Server: "server",
+  Stack: "stack",
+  Deployment: "deployment",
+  Build: "build",
+  Repo: "repo",
+  Procedure: "procedure",
+  Action: "action",
+  ResourceSync: "sync",
+  Builder: "builder",
+  Alerter: "alerter",
+};
+
+function invalidateResourceReads(qc: QueryClient, resource: string) {
+  for (const key of [
+    `Get${resource}`,
+    `List${resource}s`,
+    `ListFull${resource}s`,
+    `Get${resource}sSummary`,
+  ]) {
+    qc.invalidateQueries({ queryKey: [key] });
+  }
+}
+
+/**
+ * Resync the reads a successful write invalidates.
+ *
+ * `onUpdate` in [lib/socket] does this too when the resulting Update comes in
+ * over the websocket, but a write must not *depend* on that: a dead or half
+ * open socket would otherwise leave the page rendering the pre-write config,
+ * with the local draft already cleared so nothing hints that it is stale.
+ */
+function resyncAfterWrite(
+  qc: QueryClient,
+  type: string,
+  data: unknown,
+  variables: unknown,
+) {
+  // Common meta (name / description / tags / template), targeted by ResourceTarget
+  // rather than by a per-resource-type write.
+  if (type === "UpdateResourceMeta") {
+    const target = (variables as Types.UpdateResourceMeta | undefined)?.target;
+    if (target && target.type !== "System") {
+      invalidateResourceReads(qc, target.type);
+      qc.invalidateQueries({ queryKey: ["ListTags"] });
+    }
+    return;
+  }
+
+  const match = RESOURCE_WRITE_REGEX.exec(type);
+  if (!match) return;
+  const [, operation, resource] = match;
+
+  // `Update<Resource>` returns exactly the `Get<Resource>` response, so the
+  // fresh config can go straight into the cache. This makes the config page
+  // correct on the very next render after save, without waiting on a refetch.
+  // Only `Update` - `Rename` returns an Update, and `Delete` returns the
+  // resource it just removed.
+  if (operation === "Update") {
+    const id = (variables as { id?: string } | undefined)?.id;
+    const param = GET_RESOURCE_PARAM[resource as UsableResource];
+    if (id && param) {
+      qc.setQueryData([`Get${resource}`, { [param]: id }], data);
+    }
+  }
+
+  invalidateResourceReads(qc, resource);
+}
+
 export function useWrite<
   T extends Types.WriteRequest["type"],
   R extends Extract<Types.WriteRequest, { type: T }>,
@@ -124,10 +205,15 @@ export function useWrite<
     "mutationKey" | "mutationFn"
   >,
 >(type: T, config?: C) {
+  const qc = useQueryClient();
   return useMutation({
     ...config,
     mutationKey: [type],
     mutationFn: (params: P) => komodo_client().write<T, R>(type, params),
+    onSuccess: (data, variables, ...args) => {
+      resyncAfterWrite(qc, type, data, variables);
+      (config?.onSuccess as any)?.(data, variables, ...args);
+    },
     onError: (e: { result: { error?: string; trace?: string[] } }, ...args) => {
       console.log("Write error:", e);
       const msg = e.result.error ?? "Unknown error. See console.";
