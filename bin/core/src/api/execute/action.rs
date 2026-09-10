@@ -29,7 +29,7 @@ use komodo_client::{
     update::{Update, UpdateStatus},
     user::action_user,
   },
-  parsers::parse_key_value_list,
+  parsers::{QUOTE_PATTERN, parse_key_value_list},
 };
 use mogh_auth_client::api::manage::{
   CreateApiKey, CreateApiKeyResponse,
@@ -140,16 +140,13 @@ impl Resolve<ExecuteArgs> for RunAction {
     )
     .context("Failed to parse default Action arguments")?;
 
-    let args = merge_objects(
+    let mut args = merge_objects(
       default_args,
       self.args.unwrap_or_default(),
       true,
       true,
     )
     .context("Failed to merge request args with default args")?;
-
-    let args = serde_json::to_string(&args)
-      .context("Failed to serialize action run arguments")?;
 
     let CreateApiKeyResponse { key, secret } = create_api_key(
       &KomodoAuthImpl,
@@ -170,10 +167,12 @@ impl Resolve<ExecuteArgs> for RunAction {
     let res = async {
       let contents = &mut action.config.file_contents;
 
-      // Wrap the file contents in the execution context.
-      *contents = full_contents(contents, &args, &key, &secret);
-
+      // Interpolate the args values and the user script separately,
+      // before the args are serialized. Interpolating the serialized
+      // JSON as text would let a value containing quotes, backslashes
+      // or newlines break the generated script.
       let replacers = interpolate(
+        &mut args,
         contents,
         &mut update,
         key.clone(),
@@ -182,6 +181,12 @@ impl Resolve<ExecuteArgs> for RunAction {
       .await?
       .into_iter()
       .collect::<Vec<_>>();
+
+      let args = serde_json::to_string(&args)
+        .context("Failed to serialize action run arguments")?;
+
+      // Wrap the file contents in the execution context.
+      *contents = full_contents(contents, &args, &key, &secret);
 
       let file = format!("{}.ts", random_string(10));
       let path = core_config().action_directory.join(&file);
@@ -294,8 +299,9 @@ impl Resolve<ExecuteArgs> for RunAction {
   }
 }
 
-#[instrument("Interpolate", skip(contents, update, secret))]
+#[instrument("Interpolate", skip(args, contents, update, secret))]
 async fn interpolate(
+  args: &mut JsonObject,
   contents: &mut String,
   update: &mut Update,
   key: String,
@@ -312,11 +318,46 @@ async fn interpolate(
   let mut interpolator =
     Interpolator::new(Some(&variables), &secrets);
 
+  interpolate_json_object(&mut interpolator, args)?;
+
   interpolator
     .interpolate_string(contents)?
     .push_logs(&mut update.logs);
 
   Ok(interpolator.secret_replacers)
+}
+
+/// Interpolates variables / secrets into every string
+/// nested anywhere in the object, leaving the structure intact.
+fn interpolate_json_object(
+  interpolator: &mut Interpolator,
+  object: &mut JsonObject,
+) -> anyhow::Result<()> {
+  for value in object.values_mut() {
+    interpolate_json_value(interpolator, value)?;
+  }
+  Ok(())
+}
+
+fn interpolate_json_value(
+  interpolator: &mut Interpolator,
+  value: &mut serde_json::Value,
+) -> anyhow::Result<()> {
+  match value {
+    serde_json::Value::String(string) => {
+      interpolator.interpolate_string(string)?;
+    }
+    serde_json::Value::Array(array) => {
+      for value in array {
+        interpolate_json_value(interpolator, value)?;
+      }
+    }
+    serde_json::Value::Object(object) => {
+      interpolate_json_object(interpolator, object)?;
+    }
+    _ => {}
+  }
+  Ok(())
 }
 
 fn full_contents(
@@ -468,7 +509,14 @@ fn parse_action_arguments(
       let args = parse_key_value_list(args)
         .context("Failed to parse args as key value list")?
         .into_iter()
-        .map(|(k, v)| (k, serde_json::Value::String(v)))
+        .map(|(k, v)| {
+          (
+            k,
+            serde_json::Value::String(
+              strip_wrapping_quotes(&v).to_string(),
+            ),
+          )
+        })
         .collect();
       Ok(args)
     }
@@ -478,6 +526,22 @@ fn parse_action_arguments(
       .context("Failed to parse Yaml to action args"),
     FileFormat::Json => serde_json::from_str(args)
       .context("Failed to parse Json to action args"),
+  }
+}
+
+/// [parse_key_value_list] keeps the quotes wrapping a value,
+/// as env files are written back out verbatim. Action args become
+/// JSON strings, so `KEY = "value"` should give `value`,
+/// not a string with literal quotes in it.
+fn strip_wrapping_quotes(value: &str) -> &str {
+  let mut chars = value.chars();
+  match (chars.next(), chars.next_back()) {
+    (Some(first), Some(last))
+      if first == last && QUOTE_PATTERN.contains(&first) =>
+    {
+      &value[1..value.len() - 1]
+    }
+    _ => value,
   }
 }
 
@@ -552,5 +616,83 @@ impl Resolve<ExecuteArgs> for CancelAction {
     update_update(update.clone()).await?;
 
     Ok(update)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::HashMap;
+
+  use super::*;
+
+  #[test]
+  fn strips_only_matching_wrapping_quotes() {
+    assert_eq!(strip_wrapping_quotes("\"value\""), "value");
+    assert_eq!(strip_wrapping_quotes("'value'"), "value");
+    assert_eq!(strip_wrapping_quotes("value"), "value");
+    assert_eq!(strip_wrapping_quotes("\"\""), "");
+    // Inner quotes are kept
+    assert_eq!(strip_wrapping_quotes("\"say \"hi\"\""), "say \"hi\"");
+    // Mismatched / lone quotes are left alone
+    assert_eq!(strip_wrapping_quotes("\"value'"), "\"value'");
+    assert_eq!(strip_wrapping_quotes("\""), "\"");
+    assert_eq!(strip_wrapping_quotes(""), "");
+  }
+
+  #[test]
+  fn key_value_args_drop_wrapping_quotes() {
+    let args = parse_action_arguments(
+      "VERSION = \"[[KOMODO_VERSION]]\"\nNAME = 'single'\nPLAIN = plain",
+      FileFormat::KeyValue,
+    )
+    .unwrap();
+    assert_eq!(args["VERSION"], "[[KOMODO_VERSION]]");
+    assert_eq!(args["NAME"], "single");
+    assert_eq!(args["PLAIN"], "plain");
+  }
+
+  #[test]
+  fn interpolated_args_stay_valid_json() {
+    // Values with characters that would break the generated
+    // script if interpolated into the serialized JSON as text.
+    let variables = HashMap::from([(
+      String::from("KOMODO_VERSION"),
+      String::from("\"2.4.0-dev-13\"\\\n"),
+    )]);
+    let secrets = HashMap::from([(
+      String::from("TOKEN"),
+      String::from("s3cret"),
+    )]);
+    let mut interpolator =
+      Interpolator::new(Some(&variables), &secrets);
+
+    let mut args = parse_action_arguments(
+      r#"{
+        "VERSION": "[[KOMODO_VERSION]]",
+        "count": 2,
+        "nested": { "list": ["[[KOMODO_VERSION]]", "[[TOKEN]]"] }
+      }"#,
+      FileFormat::Json,
+    )
+    .unwrap();
+
+    interpolate_json_object(&mut interpolator, &mut args).unwrap();
+
+    let serialized = serde_json::to_string(&args).unwrap();
+    assert!(serialized.contains("\\\"2.4.0-dev-13\\\""));
+
+    let parsed: JsonObject =
+      serde_json::from_str(&serialized).unwrap();
+    assert_eq!(parsed["VERSION"], "\"2.4.0-dev-13\"\\\n");
+    assert_eq!(parsed["count"], 2);
+    assert_eq!(
+      parsed["nested"]["list"],
+      serde_json::json!(["\"2.4.0-dev-13\"\\\n", "s3cret"])
+    );
+    assert!(
+      interpolator
+        .secret_replacers
+        .contains(&(String::from("s3cret"), String::from("TOKEN")))
+    );
   }
 }
