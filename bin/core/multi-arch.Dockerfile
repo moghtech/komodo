@@ -60,7 +60,7 @@ CMD [ "core" ]
 
 # Healthy while the Core /version route responds.
 # Honors KOMODO_PORT / KOMODO_SSL_ENABLED, see ./bin/core/healthcheck.sh
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+HEALTHCHECK --timeout=5s --start-period=30s --start-interval=1s \
   CMD healthcheck.sh
 
 # Label to prevent Komodo from stopping with StopAllContainers

@@ -31,7 +31,7 @@ CMD [ "periphery" ]
 
 # Healthy while Periphery has an active connection to Core (either direction).
 # Can be disabled with `healthcheck: disable: true` in compose.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+HEALTHCHECK --timeout=5s --start-period=30s --start-interval=1s \
   CMD test -f "$PERIPHERY_HEALTH_FILE"
 
 # Label to prevent Komodo from stopping with StopAllContainers
