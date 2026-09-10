@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, anyhow};
 use async_timing_util::Timelength;
 use chrono::Local;
-use croner::parser::CronParser;
+use croner::{Cron, parser::CronParser};
 use database::mungos::find::find_collect;
 use formatting::format_serror;
 use komodo_client::{
@@ -361,45 +361,75 @@ fn cron_parser() -> &'static CronParser {
 fn find_next_occurrence(
   schedule: impl HasSchedule,
 ) -> anyhow::Result<i64> {
-  let cron = match schedule.format() {
+  let cron =
+    parse_schedule_cron(schedule.format(), schedule.schedule())?;
+  // The resource timezone wins, falling back to the Core timezone,
+  // and finally to the system local timezone when both are empty.
+  let timezone =
+    match (schedule.timezone(), core_config().timezone.as_str()) {
+      ("", "") => "",
+      ("", timezone) | (timezone, _) => timezone,
+    };
+  next_occurrence_ms(&cron, timezone)
+}
+
+/// Parses the schedule expression into a [Cron],
+/// first converting from english if the format calls for it.
+fn parse_schedule_cron(
+  format: ScheduleFormat,
+  schedule: &str,
+) -> anyhow::Result<Cron> {
+  match format {
     ScheduleFormat::Cron => cron_parser()
-      .parse(schedule.schedule())
-      .context("Invalid CRON schedule")?,
+      .parse(schedule)
+      .context("Invalid CRON schedule"),
     ScheduleFormat::English => {
-      let cron =
-        english_to_cron::str_cron_syntax(schedule.schedule())
-          .map_err(|e| {
-            anyhow!("Failed to parse english to cron | {e:?}")
-          })?
-          .split(' ')
-          // croner does not accept year
-          .take(6)
-          .collect::<Vec<_>>()
-          .join(" ");
+      let cron = english_to_cron::str_cron_syntax(schedule)
+        .map_err(|e| {
+          anyhow!("Failed to parse english to cron | {e:?}")
+        })?
+        .split(' ')
+        // croner does not accept year
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" ");
       cron_parser()
         .parse(&cron)
-        .with_context(|| format!("English expression produced invalid CRON schedule | produced: {cron}"))?
+        .with_context(|| format!("English expression produced invalid CRON schedule | produced: {cron}"))
     }
+  }
+}
+
+/// Finds the next occurrence of the cron after now, in UTC ms.
+/// An empty `timezone` uses the system local timezone.
+fn next_occurrence_ms(
+  cron: &Cron,
+  timezone: &str,
+) -> anyhow::Result<i64> {
+  next_occurrence_ms_after(cron, timezone, chrono::Utc::now())
+}
+
+/// Finds the next occurrence of the cron strictly after `after`, in UTC ms.
+fn next_occurrence_ms_after(
+  cron: &Cron,
+  timezone: &str,
+  after: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<i64> {
+  let next = if timezone.is_empty() {
+    let tz_time = after.with_timezone(&Local);
+    cron
+      .find_next_occurrence(&tz_time, false)
+      .context("Failed to find next run time")?
+      .timestamp_millis()
+  } else {
+    let tz: chrono_tz::Tz =
+      timezone.parse().context("Failed to parse timezone")?;
+    let tz_time = after.with_timezone(&tz);
+    cron
+      .find_next_occurrence(&tz_time, false)
+      .context("Failed to find next run time")?
+      .timestamp_millis()
   };
-  let next =
-    match (schedule.timezone(), core_config().timezone.as_str()) {
-      ("", "") => {
-        let tz_time = chrono::Local::now().with_timezone(&Local);
-        cron
-          .find_next_occurrence(&tz_time, false)
-          .context("Failed to find next run time")?
-          .timestamp_millis()
-      }
-      ("", timezone) | (timezone, _) => {
-        let tz: chrono_tz::Tz =
-          timezone.parse().context("Failed to parse timezone")?;
-        let tz_time = chrono::Local::now().with_timezone(&tz);
-        cron
-          .find_next_occurrence(&tz_time, false)
-          .context("Failed to find next run time")?
-          .timestamp_millis()
-      }
-    };
   Ok(next)
 }
 
@@ -444,5 +474,260 @@ impl HasSchedule for &Action {
   }
   fn timezone(&self) -> &str {
     &self.config.schedule_timezone
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// English expressions Komodo users are likely to write, alongside
+  /// the CRON that english_to_cron produces for them today.
+  /// The produced CRON must stay parsable by croner - a croner bump
+  /// tightening its syntax broke this before:
+  /// https://github.com/moghtech/komodo/issues/1616
+  /// The `0/N` steps below are the ones that regressed: croner v4
+  /// rejects single number steps unless `.sloppy_ranges(true)` is set.
+  const ENGLISH_CASES: &[(&str, &str)] = &[
+    // Seconds
+    ("Run second", "* * * * * ?"),
+    ("every 5 second", "0/5 * * * * ?"),
+    ("every 5 second on september", "0/5 * * * SEP ?"),
+    ("Every 2 seconds, only on thursday", "0/2 * * ? * THU"),
+    ("Run every 2 second on the 12th day", "0/2 0 0 12 * ?"),
+    (
+      "Run every 2 second on Monday thursday",
+      "0/2 * * ? * MON,THU",
+    ),
+    (
+      "Run every 10 seconds Monday through thursday between 6:00 am and 8:00 pm",
+      "0/10 * 6-20 ? * MON-THU",
+    ),
+    (
+      "Run every 30 seconds only on weekends",
+      "0/30 * * ? * SAT,SUN",
+    ),
+    // Minutes
+    ("Run every minute", "0 * * * * ?"),
+    ("Run every 5 minutes", "0 0/5 * * * ?"),
+    ("Run every 15 minutes", "0 0/15 * * * ?"),
+    ("every minutes on thursday", "0 * * ? * THU"),
+    ("every 2 minutes on Thursday", "0 0/2 * ? * THU"),
+    (
+      "Run every 10 minutes Monday through Friday every month",
+      "0 0/10 * ? * MON-FRI",
+    ),
+    (
+      "Run every 5 minutes Monday through Thursday between 6:00 am and 9:00 am",
+      "0 0/5 6-9 ? * MON-THU",
+    ),
+    ("Every 5 minutes, only on Friday", "0 0/5 * ? * FRI"),
+    // Hours
+    ("Run every hour", "0 0 * * * ?"),
+    ("Run every 3 hours", "0 0 0/3 * * ?"),
+    (
+      "Run every 6 hours, starting at 1:00 pm on day Monday",
+      "0 0 0/6 ? * MON",
+    ),
+    ("Run every 1 hour only on weekends", "0 0 0/1 ? * SAT,SUN"),
+    ("Run every hour only on Monday", "0 0 * ? * MON"),
+    (
+      "2pm on Tuesday, Wednesday and Thursday",
+      "0 0 14 ? * TUE,WED,THU",
+    ),
+    // Days
+    ("Run every day", "0 0 0 */1 * ?"),
+    ("Run every 4 days", "0 0 0 */4 * ?"),
+    ("Every day at 03:00", "0 0 3 */1 * ?"),
+    ("every day at 4:00 pm", "0 0 16 */1 * ?"),
+    ("every 2 day at 4:00 pm", "0 0 16 */2 * ?"),
+    (
+      "every 5 day at 4:30 pm only in September",
+      "0 30 16 */5 SEP ?",
+    ),
+    (
+      "every 5 day at 4:30 pm Monday through Thursday",
+      "0 30 16 ? * MON-THU",
+    ),
+    ("Run every day from January to March", "0 0 0 */1 JAN-MAR ?"),
+    ("Run every 3 days at noon", "0 0 12 */3 * ?"),
+    ("Run every 2nd day of the month", "0 0 0 2 * ?"),
+    // Month
+    (
+      "Run every minute from January to March",
+      "0 * * * JAN-MAR ?",
+    ),
+    ("Run every hours from January to March", "0 0 * * JAN-MAR ?"),
+    // Year - the year field is dropped before croner sees it
+    (
+      "every 2 day from January to August in 2020 and 2024",
+      "0 0 0 */2 JAN-AUG ?",
+    ),
+    // Specific times
+    ("Run at 10:00 am", "0 0 10 * * ?"),
+    ("Run at 12:15 pm", "0 15 12 * * ?"),
+    (
+      "Run at 6:00 pm every Monday through Friday",
+      "0 0 18 ? * MON-FRI",
+    ),
+    ("Run at noon every Sunday", "0 0 12 ? * SUN"),
+    ("Every Monday at 09:00", "0 0 9 ? * MON"),
+    (
+      "At midnight on the 1st and 15th of the month",
+      "0 0 0 1,15 * ?",
+    ),
+    ("midnight on Tuesdays", "0 0 0 ? * TUE"),
+    ("Run at 5:15am every Tuesday", "0 15 5 ? * TUE"),
+    ("7pm every Thursday", "0 0 19 ? * THU"),
+    ("2pm and 6pm", "0 0 14,18 * * ?"),
+    ("5am, 10am and 3pm", "0 0 5,10,15 * * ?"),
+    ("4pm, 5pm, and 7pm", "0 0 16,17,19 * * ?"),
+  ];
+
+  /// The english to cron output must survive the year field trim
+  /// and land on the 6 field CRON croner is configured to parse.
+  #[test]
+  fn english_produces_expected_cron() {
+    for (english, expected) in ENGLISH_CASES {
+      let produced = english_to_cron::str_cron_syntax(english)
+        .unwrap_or_else(|e| {
+          panic!(
+            "Failed to convert english to cron: {english:?} | {e:?}"
+          )
+        })
+        .split(' ')
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" ");
+      assert_eq!(
+        &produced, expected,
+        "Unexpected cron for english expression {english:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn english_schedules_parse() {
+    for (english, _) in ENGLISH_CASES {
+      if let Err(e) =
+        parse_schedule_cron(ScheduleFormat::English, english)
+      {
+        panic!(
+          "Failed to parse english schedule {english:?} | {e:#}"
+        );
+      }
+    }
+  }
+
+  /// Every english schedule must also resolve to a real future run time.
+  #[test]
+  fn english_schedules_find_next_occurrence() {
+    let after = chrono::Utc::now();
+    for (english, _) in ENGLISH_CASES {
+      let cron =
+        parse_schedule_cron(ScheduleFormat::English, english)
+          .unwrap_or_else(|e| {
+            panic!(
+              "Failed to parse english schedule {english:?} | {e:#}"
+            )
+          });
+      for timezone in ["", "UTC", "America/New_York", "Asia/Tokyo"] {
+        let next = next_occurrence_ms_after(&cron, timezone, after)
+          .unwrap_or_else(|e| {
+            panic!(
+              "Failed to find next occurrence for {english:?} in {timezone:?} | {e:#}"
+            )
+          });
+        assert!(
+          next > after.timestamp_millis(),
+          "Next occurrence for {english:?} in {timezone:?} is not in the future"
+        );
+      }
+    }
+  }
+
+  /// The 6 field CRON expressions documented in docsite/docs/automate/schedules.md.
+  #[test]
+  fn documented_cron_schedules_parse() {
+    for cron in [
+      "0 0 3 * * ?",
+      "0 */5 * * * ?",
+      "0 0 0 1,15 * ?",
+      "0 0 9 ? * MON",
+      "0 30 8 * * MON-FRI",
+      "*/10 * * * * *",
+    ] {
+      if let Err(e) = parse_schedule_cron(ScheduleFormat::Cron, cron)
+      {
+        panic!("Failed to parse cron schedule {cron:?} | {e:#}");
+      }
+    }
+  }
+
+  /// Seconds are required, so a standard 5 field CRON must be rejected
+  /// rather than silently interpreted with the fields shifted over.
+  #[test]
+  fn five_field_cron_is_rejected() {
+    assert!(
+      parse_schedule_cron(ScheduleFormat::Cron, "0 3 * * *").is_err()
+    );
+  }
+
+  #[test]
+  fn invalid_schedules_are_rejected() {
+    assert!(parse_schedule_cron(ScheduleFormat::Cron, "").is_err());
+    assert!(
+      parse_schedule_cron(ScheduleFormat::Cron, "not a cron")
+        .is_err()
+    );
+    assert!(
+      parse_schedule_cron(ScheduleFormat::Cron, "0 0 99 * * ?")
+        .is_err()
+    );
+    assert!(
+      parse_schedule_cron(ScheduleFormat::English, "").is_err()
+    );
+    assert!(
+      parse_schedule_cron(
+        ScheduleFormat::English,
+        "whenever it feels right"
+      )
+      .is_err()
+    );
+  }
+
+  #[test]
+  fn timezone_shifts_the_next_occurrence() {
+    let cron = parse_schedule_cron(
+      ScheduleFormat::English,
+      "Every day at 03:00",
+    )
+    .unwrap();
+    // 2026-09-10T00:00:00Z
+    let after = chrono::DateTime::from_timestamp(1_788_048_000, 0)
+      .expect("valid timestamp");
+
+    let utc = next_occurrence_ms_after(&cron, "UTC", after).unwrap();
+    let new_york =
+      next_occurrence_ms_after(&cron, "America/New_York", after)
+        .unwrap();
+    let tokyo =
+      next_occurrence_ms_after(&cron, "Asia/Tokyo", after).unwrap();
+
+    // 2026-09-10 03:00 in each zone. New York is UTC-4 (EDT) and
+    // Tokyo is UTC+9 on this date, and 03:00 Tokyo has already passed,
+    // so it lands on the next day.
+    assert_eq!(utc, 1_788_058_800_000);
+    assert_eq!(new_york, 1_788_073_200_000);
+    assert_eq!(tokyo, 1_788_112_800_000);
+  }
+
+  #[test]
+  fn invalid_timezone_is_rejected() {
+    let cron =
+      parse_schedule_cron(ScheduleFormat::Cron, "0 0 3 * * ?")
+        .unwrap();
+    assert!(next_occurrence_ms(&cron, "Not/AZone").is_err());
+    assert!(next_occurrence_ms(&cron, "UTC+5").is_err());
   }
 }
