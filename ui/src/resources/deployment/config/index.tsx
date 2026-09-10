@@ -296,6 +296,23 @@ export default function DeploymentConfig({
               },
             },
           },
+          {
+            label: "Alerts",
+            labelHidden: true,
+            fields: {
+              send_alerts: {
+                label: "Send State Change Alerts",
+                description: currSwarmId
+                  ? "Send an alert when the service is deployed to or removed from the Swarm."
+                  : "Send an alert when the container state changes (starting, stopping, crashing).",
+              },
+              send_unhealthy_alerts: {
+                description: currSwarmId
+                  ? "Send an alert when the service is running, but its tasks don't match their desired state."
+                  : "Send an alert when the container is running, but failing its healthcheck.",
+              },
+            },
+          },
         ],
         advanced: [
           {

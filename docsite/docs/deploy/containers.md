@@ -25,22 +25,23 @@ volumes = """
 
 ### Config fields
 
-| Field              | Description                                                                                                    | Default          |
-| ------------------ | -------------------------------------------------------------------------------------------------------------- | ---------------- |
-| `server`           | The Server to deploy on.                                                                                       | —                |
-| `image`            | Docker image — either a custom image string or an attached Komodo Build.                                       | —                |
-| `network`          | Docker network to connect to. `host` bypasses the virtual network layer.                                       | `host`           |
-| `restart`          | Restart policy (`no`, `on-failure`, `always`, `unless-stopped`).                                               | `unless-stopped` |
-| `ports`            | Port mappings when not using `host` network (e.g. `27018:27017`).                                              | `[]`             |
-| `volumes`          | Bind mounts in `host_path:container_path` format.                                                              | `""`             |
-| `environment`      | Environment variables in `KEY=value` format. Supports [variable interpolation](../configuration/variables.md). | `""`             |
-| `labels`           | Docker labels in `key=value` format.                                                                           | `""`             |
-| `command`          | Override the default image command. Appended after the image in `docker run`.                                  | `""`             |
-| `extra_args`       | Additional flags passed directly to `docker run`.                                                              | `""`             |
-| `send_alerts`      | Send alerts on container state changes.                                                                        | `true`           |
-| `auto_update`      | Automatically redeploy when a newer image digest is available (same tag).                                      | `false`          |
-| `poll_for_updates` | Check for newer images and show an update indicator (without auto-deploying).                                  | `false`          |
-| `links`            | Quick links displayed in the resource header.                                                                  | `[]`             |
+| Field                   | Description                                                                                                    | Default          |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------- |
+| `server`                | The Server to deploy on.                                                                                       | —                |
+| `image`                 | Docker image — either a custom image string or an attached Komodo Build.                                       | —                |
+| `network`               | Docker network to connect to. `host` bypasses the virtual network layer.                                       | `host`           |
+| `restart`               | Restart policy (`no`, `on-failure`, `always`, `unless-stopped`).                                               | `unless-stopped` |
+| `ports`                 | Port mappings when not using `host` network (e.g. `27018:27017`).                                              | `[]`             |
+| `volumes`               | Bind mounts in `host_path:container_path` format.                                                              | `""`             |
+| `environment`           | Environment variables in `KEY=value` format. Supports [variable interpolation](../configuration/variables.md). | `""`             |
+| `labels`                | Docker labels in `key=value` format.                                                                           | `""`             |
+| `command`               | Override the default image command. Appended after the image in `docker run`.                                  | `""`             |
+| `extra_args`            | Additional flags passed directly to `docker run`.                                                              | `""`             |
+| `send_alerts`           | Send alerts on container state changes.                                                                        | `true`           |
+| `send_unhealthy_alerts` | Send alerts when the container is running but failing its healthcheck.                                         | `true`           |
+| `auto_update`           | Automatically redeploy when a newer image digest is available (same tag).                                      | `false`          |
+| `poll_for_updates`      | Check for newer images and show an update indicator (without auto-deploying).                                  | `false`          |
+| `links`                 | Quick links displayed in the resource header.                                                                  | `[]`             |
 
 ### Image source
 
@@ -68,7 +69,7 @@ Stopping and starting a container does **not** apply config changes — you must
 
 If the image or the Deployment config defines a Docker `HEALTHCHECK`, Komodo uses the result when computing the Deployment state. A running container whose healthcheck reports `unhealthy` puts the Deployment in the **Unhealthy** state. A healthcheck that is still `starting` counts as running.
 
-When `send_alerts` is enabled, a `ContainerUnhealthy` alert is opened once the container has been unhealthy for the core `unhealthy_alert_dwell` (default `1-min`), and resolved once the healthcheck passes again. Changes to the container lifecycle state (starting, stopping, crashing) still trigger `ContainerStateChange` alerts. In Swarm mode, the Deployment counts as unhealthy while its service tasks don't match their desired state, and gets the same alert.
+When `send_unhealthy_alerts` is enabled, a `ContainerUnhealthy` alert is opened once the container has been unhealthy for the core `unhealthy_alert_dwell` (default `1-min`), and resolved once the healthcheck passes again. Changes to the container lifecycle state (starting, stopping, crashing) still trigger `ContainerStateChange` alerts, controlled separately by `send_alerts`. In Swarm mode, the Deployment counts as unhealthy while its service tasks don't match their desired state, and gets the same alert.
 
 Resource Syncs, update checks and auto update look at the lifecycle state only, so an unhealthy container is redeployed by a Sync only when its config changed, and still receives image updates.
 

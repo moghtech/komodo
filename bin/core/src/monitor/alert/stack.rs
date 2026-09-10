@@ -141,7 +141,7 @@ pub async fn alert_stacks(
       continue;
     }
 
-    // Need the config for `ignore_services` / `send_alerts`
+    // Need the config for `ignore_services` / `send_unhealthy_alerts`
     let Ok(stack) =
       resource::get::<Stack>(&status.curr.id).await.inspect_err(
         |e| error!("failed to get stack from db | {e:#?}"),
@@ -169,7 +169,7 @@ pub async fn alert_stacks(
     match (unhealthy_services.is_empty(), starting, health_alert) {
       (false, _, None) => {
         // Only open once a service has been unhealthy for the dwell time.
-        if !stack.config.send_alerts
+        if !stack.config.send_unhealthy_alerts
           || !dwell.ready_to_open(
             status.curr.id.clone(),
             AlertDataVariant::StackUnhealthy,
@@ -203,7 +203,7 @@ pub async fn alert_stacks(
         alerts_to_open.push((alert, true));
       }
       (false, _, Some(alert)) => {
-        if !stack.config.send_alerts {
+        if !stack.config.send_unhealthy_alerts {
           // Alerts disabled in the meantime, close silently.
           alerts_to_close.push((alert.clone(), false));
           continue;
@@ -262,7 +262,7 @@ pub async fn alert_stacks(
         // Notify when the healthchecks pass again with all containers running.
         // Otherwise (containers stopped / removed) the state change alert
         // covers it, so resolve silently.
-        let send = stack.config.send_alerts
+        let send = stack.config.send_unhealthy_alerts
           && status.curr.lifecycle_state == StackState::Running;
         alerts_to_close.push((alert.clone(), send));
       }

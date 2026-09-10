@@ -442,6 +442,23 @@ export default function StackConfig({
       },
     },
     {
+      label: "Alerts",
+      labelHidden: true,
+      fields: {
+        send_alerts: {
+          label: "Send State Change Alerts",
+          description: currSwarmId
+            ? "Send an alert when the stack is deployed to or removed from the Swarm."
+            : "Send an alert when the stack state changes (containers starting, stopping, crashing).",
+        },
+        send_unhealthy_alerts: {
+          description: currSwarmId
+            ? "Send an alert when a service's tasks don't match their desired state."
+            : "Send an alert when a service's container is running, but failing its healthcheck.",
+        },
+      },
+    },
+    {
       label: "Links",
       labelHidden: true,
       fields: {

@@ -206,6 +206,13 @@ pub struct DeploymentConfig {
   #[partial_default(default_send_alerts())]
   pub send_alerts: bool,
 
+  /// Whether to send ContainerUnhealthy alerts for this deployment,
+  /// opened when the container is running but failing its healthcheck.
+  #[serde(default = "default_send_alerts")]
+  #[builder(default = "default_send_alerts()")]
+  #[partial_default(default_send_alerts())]
+  pub send_unhealthy_alerts: bool,
+
   /// Configure quick links that are displayed in the resource header
   #[serde(default)]
   #[builder(default)]
@@ -355,6 +362,7 @@ impl Default for DeploymentConfig {
       poll_for_updates: Default::default(),
       auto_update: Default::default(),
       send_alerts: default_send_alerts(),
+      send_unhealthy_alerts: default_send_alerts(),
       links: Default::default(),
       network: default_network(),
       restart: Default::default(),

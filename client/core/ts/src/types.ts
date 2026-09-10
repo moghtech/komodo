@@ -1383,6 +1383,11 @@ export interface DeploymentConfig {
 	auto_update?: boolean;
 	/** Whether to send ContainerStateChange alerts for this deployment. */
 	send_alerts: boolean;
+	/**
+	 * Whether to send ContainerUnhealthy alerts for this deployment,
+	 * opened when the container is running but failing its healthcheck.
+	 */
+	send_unhealthy_alerts: boolean;
 	/** Configure quick links that are displayed in the resource header */
 	links?: string[];
 	/**
@@ -2728,6 +2733,11 @@ export interface StackConfig {
 	config_files?: StackFileDependency[];
 	/** Whether to send StackStateChange alerts for this stack. */
 	send_alerts: boolean;
+	/**
+	 * Whether to send StackUnhealthy alerts for this stack,
+	 * opened when a service's container is running but failing its healthcheck.
+	 */
+	send_unhealthy_alerts: boolean;
 	/** Used with `registry_account` to login to a registry before docker compose up. */
 	registry_provider?: string;
 	/** Used with `registry_provider` to login to a registry before docker compose up. */

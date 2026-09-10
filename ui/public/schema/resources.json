@@ -790,6 +790,13 @@
             "null"
           ]
         },
+        "send_unhealthy_alerts": {
+          "description": "Whether to send StackUnhealthy alerts for this stack,\nopened when a service's container is running but failing its healthcheck.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "registry_provider": {
           "description": "Used with `registry_account` to login to a registry before docker compose up.",
           "type": [
@@ -1089,6 +1096,13 @@
         },
         "send_alerts": {
           "description": "Whether to send ContainerStateChange alerts for this deployment.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "send_unhealthy_alerts": {
+          "description": "Whether to send ContainerUnhealthy alerts for this deployment,\nopened when the container is running but failing its healthcheck.",
           "type": [
             "boolean",
             "null"
@@ -5581,7 +5595,7 @@
           "const": "ContainerStateChange"
         },
         {
-          "description": "A Deployment's container is running, but its Docker healthcheck reports unhealthy.\nOpened once the container has been continuously unhealthy for `unhealthy_alert_dwell`,\nand resolved once the healthcheck passes again.",
+          "description": "A Deployment's container is running, but its Docker healthcheck reports unhealthy.\nIn Swarm mode, the service's tasks don't match their desired state.\nOpened once the deployment has been continuously unhealthy for `unhealthy_alert_dwell`,\nand resolved once it is healthy again.",
           "type": "string",
           "const": "ContainerUnhealthy"
         },
@@ -5601,7 +5615,7 @@
           "const": "StackStateChange"
         },
         {
-          "description": "One or more of a Stack's containers are running, but their Docker healthcheck reports unhealthy.\nOpened once a container has been continuously unhealthy for `unhealthy_alert_dwell`,\nand resolved once all healthchecks pass again.",
+          "description": "One or more of a Stack's containers are running, but their Docker healthcheck reports unhealthy.\nIn Swarm mode, some services' tasks don't match their desired state.\nOpened once a service has been continuously unhealthy for `unhealthy_alert_dwell`,\nand resolved once all services are healthy again.",
           "type": "string",
           "const": "StackUnhealthy"
         },

@@ -40,6 +40,7 @@ LOG_LEVEL = info
 | `auto_update` | Automatically redeploy when newer image digests are available. | `false` |
 | `poll_for_updates` | Check for newer images and show an update indicator. | `false` |
 | `send_alerts` | Send alerts on stack state changes. | `true` |
+| `send_unhealthy_alerts` | Send alerts when a service's container is running but failing its healthcheck. | `true` |
 | `links` | Quick links displayed in the resource header. | `[]` |
 
 ## Defining Compose Files
@@ -63,7 +64,7 @@ The Stack state is derived from the containers of each service, excluding any li
 - **Stopped**, **Paused**, etc.: all containers share that state.
 - **Down**: no containers exist for the project.
 
-Changes to the lifecycle state (containers starting, stopping, crashing) trigger a `StackStateChange` alert when `send_alerts` is enabled. Failing healthchecks instead open a `StackUnhealthy` alert once a service has been unhealthy for the core `unhealthy_alert_dwell` (default `1-min`), listing the unhealthy services, and resolve it once all healthchecks pass again. Services in `ignore_services` are excluded. In Swarm mode, a service counts as unhealthy while its tasks don't match their desired state.
+Changes to the lifecycle state (containers starting, stopping, crashing) trigger a `StackStateChange` alert when `send_alerts` is enabled. When `send_unhealthy_alerts` is enabled, failing healthchecks instead open a `StackUnhealthy` alert once a service has been unhealthy for the core `unhealthy_alert_dwell` (default `1-min`), listing the unhealthy services, and resolve it once all healthchecks pass again. Services in `ignore_services` are excluded. In Swarm mode, a service counts as unhealthy while its tasks don't match their desired state.
 
 Resource Syncs, update checks and auto update use the lifecycle state, so a Stack with a failing healthcheck is redeployed by a Sync only when its config or files changed, and still receives image updates.
 

@@ -149,7 +149,7 @@ pub async fn alert_deployments(
         else {
           continue;
         };
-        if !deployment.config.send_alerts {
+        if !deployment.config.send_unhealthy_alerts {
           continue;
         }
         let alert = Alert {
@@ -191,7 +191,7 @@ pub async fn alert_deployments(
         else {
           continue;
         };
-        if !deployment.config.send_alerts {
+        if !deployment.config.send_unhealthy_alerts {
           alerts_to_close.push((alert.clone(), false));
         }
       }
@@ -206,8 +206,10 @@ pub async fn alert_deployments(
         else {
           continue;
         };
-        alerts_to_close
-          .push((alert.clone(), deployment.config.send_alerts));
+        alerts_to_close.push((
+          alert.clone(),
+          deployment.config.send_unhealthy_alerts,
+        ));
       }
       (ContainerHealthState::NotRunning, Some(alert)) => {
         // The container stopped or was removed. That is covered
