@@ -35,13 +35,6 @@ impl Resolve<ReadArgs> for ListUpdates {
   ) -> mogh_error::Result<ListUpdatesResponse> {
     let query = user_resource_target_query(user, self.query).await?;
 
-    let usernames = find_collect(&db_client().users, None, None)
-      .await
-      .context("failed to pull users from db")?
-      .into_iter()
-      .map(|u| (u.id, u.username))
-      .collect::<HashMap<_, _>>();
-
     let updates = find_collect(
       &db_client().updates,
       query,
@@ -54,7 +47,36 @@ impl Resolve<ReadArgs> for ListUpdates {
         .build(),
     )
     .await
-    .context("failed to pull updates from db")?
+    .context("failed to pull updates from db")?;
+
+    let updates = to_update_list_items(updates).await?;
+
+    let next_page = if updates.len() == UPDATES_PER_PAGE as usize {
+      Some(self.page + 1)
+    } else {
+      None
+    };
+
+    Ok(ListUpdatesResponse { updates, next_page })
+  }
+}
+
+/// Convert updates to their list items, resolving
+/// the operator user ids to usernames.
+pub async fn to_update_list_items(
+  updates: Vec<Update>,
+) -> anyhow::Result<Vec<UpdateListItem>> {
+  if updates.is_empty() {
+    return Ok(Vec::new());
+  }
+  let usernames = find_collect(&db_client().users, None, None)
+    .await
+    .context("failed to pull users from db")?
+    .into_iter()
+    .map(|u| (u.id, u.username))
+    .collect::<HashMap<_, _>>();
+
+  let updates = updates
     .into_iter()
     .map(|u| {
       let username = if User::is_service_user(&u.operator) {
@@ -78,16 +100,9 @@ impl Resolve<ReadArgs> for ListUpdates {
         other_data: u.other_data,
       }
     })
-    .collect::<Vec<_>>();
+    .collect();
 
-    let next_page = if updates.len() == UPDATES_PER_PAGE as usize {
-      Some(self.page + 1)
-    } else {
-      None
-    };
-
-    Ok(ListUpdatesResponse { updates, next_page })
-  }
+  Ok(updates)
 }
 
 impl Resolve<ReadArgs> for GetUpdate {

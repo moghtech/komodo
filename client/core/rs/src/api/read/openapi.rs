@@ -11,6 +11,7 @@ use crate::api::read;
     read::list_secrets,
     read::list_onboarding_keys,
     read::list_schedules,
+    read::list_active_resources,
     // git / registry providers
     read::get_git_provider_account,
     read::list_git_provider_accounts,

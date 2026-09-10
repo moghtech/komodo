@@ -6,6 +6,7 @@ export type ReadResponses = {
   ListSecrets: Types.ListSecretsResponse;
   ListGitProvidersFromConfig: Types.ListGitProvidersFromConfigResponse;
   ListImageRegistriesFromConfig: Types.ListImageRegistriesFromConfigResponse;
+  ListActiveResources: Types.ListActiveResourcesResponse;
 
   // ==== SWARM ====
   GetSwarmsSummary: Types.GetSwarmsSummaryResponse;

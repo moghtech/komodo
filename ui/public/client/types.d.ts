@@ -8738,6 +8738,77 @@ export interface ListActions {
     /** Reverse the sort direction. */
     sort_desc?: boolean;
 }
+/**
+ * List all resources the user can read which currently have
+ * an operation in progress, grouped by resource type.
+ * Response: [ListActiveResourcesResponse].
+ *
+ * Includes:
+ * - Stacks: `Deploying`, `Restarting`, `Removing`
+ * - Deployments: `Deploying`, `Restarting`, `Removing`
+ * - Builds: `Building`
+ * - Repos: `Cloning`, `Pulling`, `Building`
+ * - Procedures: `Running`
+ * - Actions: `Running`
+ * - In progress `GlobalAutoUpdate` updates (admins, or all users in transparent mode)
+ */
+export interface ListActiveResources {
+}
+/** Minimal representation of an action performed by Komodo. */
+export interface UpdateListItem {
+    /** The id of the update */
+    id: string;
+    /** Which operation was run */
+    operation: Operation;
+    /** The starting time of the operation */
+    start_ts: I64;
+    /** Whether the operation was successful */
+    success: boolean;
+    /** The username of the user performing update */
+    username: string;
+    /**
+     * The user id that triggered the update.
+     *
+     * Also can take these values for operations triggered automatically:
+     * - `Procedure`: The operation was triggered as part of a procedure run
+     * - `Github`: The operation was triggered by a github webhook
+     * - `Auto Redeploy`: The operation (always `Deploy`) was triggered by an attached build finishing.
+     */
+    operator: string;
+    /** The target resource to which this update refers */
+    target: ResourceTarget;
+    /**
+     * The status of the update
+     * - `Queued`
+     * - `InProgress`
+     * - `Complete`
+     */
+    status: UpdateStatus;
+    /** An optional version on the update, ie build version or deployed version. */
+    version?: Version;
+    /** Some unstructured, operation specific data. Not for general usage. */
+    other_data?: string;
+}
+/** Response for [ListActiveResources]. */
+export interface ListActiveResourcesResponse {
+    /** Stacks which are `Deploying`, `Restarting`, or `Removing`. */
+    stacks: StackListItem[];
+    /** Deployments which are `Deploying`, `Restarting`, or `Removing`. */
+    deployments: DeploymentListItem[];
+    /** Builds which are `Building`. */
+    builds: BuildListItem[];
+    /** Repos which are `Cloning`, `Pulling`, or `Building`. */
+    repos: RepoListItem[];
+    /** Procedures which are `Running`. */
+    procedures: ProcedureListItem[];
+    /** Actions which are `Running`. */
+    actions: ActionListItem[];
+    /**
+     * `GlobalAutoUpdate` updates which are `InProgress`.
+     * Only populated for admins (or in transparent mode).
+     */
+    global_auto_updates: UpdateListItem[];
+}
 export declare enum AlerterSortBy {
     /** Sort by name. Default. */
     Name = "Name",
@@ -9884,41 +9955,6 @@ export interface ListUpdates {
      * Use with the `next_page` field of the response.
      */
     page?: number;
-}
-/** Minimal representation of an action performed by Komodo. */
-export interface UpdateListItem {
-    /** The id of the update */
-    id: string;
-    /** Which operation was run */
-    operation: Operation;
-    /** The starting time of the operation */
-    start_ts: I64;
-    /** Whether the operation was successful */
-    success: boolean;
-    /** The username of the user performing update */
-    username: string;
-    /**
-     * The user id that triggered the update.
-     *
-     * Also can take these values for operations triggered automatically:
-     * - `Procedure`: The operation was triggered as part of a procedure run
-     * - `Github`: The operation was triggered by a github webhook
-     * - `Auto Redeploy`: The operation (always `Deploy`) was triggered by an attached build finishing.
-     */
-    operator: string;
-    /** The target resource to which this update refers */
-    target: ResourceTarget;
-    /**
-     * The status of the update
-     * - `Queued`
-     * - `InProgress`
-     * - `Complete`
-     */
-    status: UpdateStatus;
-    /** An optional version on the update, ie build version or deployed version. */
-    version?: Version;
-    /** Some unstructured, operation specific data. Not for general usage. */
-    other_data?: string;
 }
 /** Response for [ListUpdates]. */
 export interface ListUpdatesResponse {
@@ -11735,6 +11771,9 @@ export type ReadRequest = {
 } | {
     type: "ListImageRegistriesFromConfig";
     params: ListImageRegistriesFromConfig;
+} | {
+    type: "ListActiveResources";
+    params: ListActiveResources;
 } | {
     type: "GetSwarmsSummary";
     params: GetSwarmsSummary;

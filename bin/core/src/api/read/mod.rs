@@ -4,17 +4,26 @@ use anyhow::{Context, anyhow};
 use axum::{
   Extension, Router, extract::Path, middleware, routing::post,
 };
+use database::mungos::{
+  find::find_collect,
+  mongodb::{bson::doc, options::FindOptions},
+};
 use komodo_client::{
   api::read::*,
   entities::{
-    ResourceTarget,
-    build::Build,
+    Operation, ResourceTarget,
+    action::{Action, ActionState},
+    build::{Build, BuildState},
     builder::{Builder, BuilderConfig},
     config::{GitProvider, ImageRegistry},
+    deployment::{Deployment, DeploymentState},
     permission::PermissionLevel,
-    repo::Repo,
+    procedure::{Procedure, ProcedureState},
+    repo::{Repo, RepoState},
     server::Server,
+    stack::{Stack, StackState},
     sync::ResourceSync,
+    update::{UpdateListItem, UpdateStatus},
     user::User,
   },
 };
@@ -34,7 +43,8 @@ use crate::{
   config::{core_config, core_keys},
   helpers::periphery_client,
   permission::get_check_permissions,
-  resource,
+  resource::{self, KomodoResource},
+  state::db_client,
 };
 
 use super::Variant;
@@ -90,6 +100,7 @@ enum ReadRequest {
   ListGitProvidersFromConfig(ListGitProvidersFromConfig),
   #[serde(alias = "ListDockerRegistriesFromConfig")]
   ListImageRegistriesFromConfig(ListImageRegistriesFromConfig),
+  ListActiveResources(ListActiveResources),
 
   // ==== SWARM ====
   GetSwarmsSummary(GetSwarmsSummary),
@@ -641,6 +652,131 @@ impl Resolve<ReadArgs> for ListImageRegistriesFromConfig {
 
     Ok(registries)
   }
+}
+
+impl Resolve<ReadArgs> for ListActiveResources {
+  async fn resolve(
+    self,
+    ReadArgs { user }: &ReadArgs,
+  ) -> mogh_error::Result<ListActiveResourcesResponse> {
+    let (
+      stacks,
+      deployments,
+      builds,
+      repos,
+      procedures,
+      actions,
+      global_auto_updates,
+    ) = tokio::join!(
+      list_active_items::<Stack>(user, |stack| matches!(
+        stack.info.state,
+        StackState::Deploying
+          | StackState::Restarting
+          | StackState::Removing
+      )),
+      list_active_items::<Deployment>(user, |deployment| matches!(
+        deployment.info.state,
+        DeploymentState::Deploying
+          | DeploymentState::Restarting
+          | DeploymentState::Removing
+      )),
+      list_active_items::<Build>(user, |build| matches!(
+        build.info.state,
+        BuildState::Building
+      )),
+      list_active_items::<Repo>(user, |repo| matches!(
+        repo.info.state,
+        RepoState::Cloning | RepoState::Pulling | RepoState::Building
+      )),
+      list_active_items::<Procedure>(user, |procedure| matches!(
+        procedure.info.state,
+        ProcedureState::Running
+      )),
+      list_active_items::<Action>(user, |action| matches!(
+        action.info.state,
+        ActionState::Running
+      )),
+      list_active_global_auto_updates(user),
+    );
+    Ok(ListActiveResourcesResponse {
+      stacks,
+      deployments,
+      builds,
+      repos,
+      procedures,
+      actions,
+      global_auto_updates,
+    })
+  }
+}
+
+/// List all of the given resource type readable by the user,
+/// keeping only the items passing `filter` (the active states).
+///
+/// Best effort: a failure listing this type is logged
+/// and returns an empty list, so the other types in
+/// [ListActiveResources] still come through.
+async fn list_active_items<T: KomodoResource>(
+  user: &User,
+  filter: impl Fn(&T::ListItem) -> bool,
+) -> Vec<T::ListItem> {
+  resource::list_items_for_user::<T>(
+    Default::default(),
+    resource::ListItemsQueryOptions {
+      // Unlimited
+      limit: 0,
+      page: 0,
+      sort_desc: false,
+      sort_by: resource::ListItemSort::Name,
+    },
+    user,
+    PermissionLevel::Read.into(),
+    &[],
+    filter,
+  )
+  .await
+  .inspect_err(|e| {
+    warn!(
+      "Failed to list active {}s for {} | {e:#}",
+      T::resource_type(),
+      user.username
+    )
+  })
+  .unwrap_or_default()
+}
+
+/// `GlobalAutoUpdate` targets `System`, which only admins
+/// (or all users in transparent mode) can see updates for.
+/// Matches the visibility rules of `ListUpdates`.
+///
+/// Best effort, same as [list_active_items].
+async fn list_active_global_auto_updates(
+  user: &User,
+) -> Vec<UpdateListItem> {
+  if !user.admin && !core_config().transparent_mode {
+    return Vec::new();
+  }
+  async {
+    let updates = find_collect(
+      &db_client().updates,
+      doc! {
+        "operation": Operation::GlobalAutoUpdate.to_string(),
+        "status": UpdateStatus::InProgress.to_string(),
+      },
+      FindOptions::builder().sort(doc! { "start_ts": -1 }).build(),
+    )
+    .await
+    .context("failed to pull global auto updates from db")?;
+    update::to_update_list_items(updates).await
+  }
+  .await
+  .inspect_err(|e: &anyhow::Error| {
+    warn!(
+      "Failed to list active global auto updates for {} | {e:#}",
+      user.username
+    )
+  })
+  .unwrap_or_default()
 }
 
 async fn merge_git_providers_for_server(

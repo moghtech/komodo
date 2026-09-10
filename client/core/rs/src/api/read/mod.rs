@@ -57,7 +57,14 @@ pub use variable::*;
 
 use crate::entities::{
   ResourceTarget, Timelength, U64,
+  action::ActionListItem,
+  build::BuildListItem,
   config::{GitProvider, ImageRegistry},
+  deployment::DeploymentListItem,
+  procedure::ProcedureListItem,
+  repo::RepoListItem,
+  stack::StackListItem,
+  update::UpdateListItem,
 };
 
 pub trait KomodoReadRequest: HasResponse {}
@@ -260,3 +267,59 @@ pub struct ListSecrets {
 
 #[typeshare]
 pub type ListSecretsResponse = Vec<String>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/ListActiveResources",
+  description = "List all resources the user can read which currently have an operation in progress.",
+  request_body(content = ListActiveResources),
+  responses(
+    (status = 200, description = "The active resources", body = ListActiveResourcesResponse),
+  ),
+)]
+pub fn list_active_resources() {}
+
+/// List all resources the user can read which currently have
+/// an operation in progress, grouped by resource type.
+/// Response: [ListActiveResourcesResponse].
+///
+/// Includes:
+///   - Stacks: `Deploying`, `Restarting`, `Removing`
+///   - Deployments: `Deploying`, `Restarting`, `Removing`
+///   - Builds: `Building`
+///   - Repos: `Cloning`, `Pulling`, `Building`
+///   - Procedures: `Running`
+///   - Actions: `Running`
+///   - In progress `GlobalAutoUpdate` updates (admins, or all users in transparent mode)
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(KomodoReadRequest)]
+#[response(ListActiveResourcesResponse)]
+#[error(mogh_error::Error)]
+pub struct ListActiveResources {}
+
+/// Response for [ListActiveResources].
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ListActiveResourcesResponse {
+  /// Stacks which are `Deploying`, `Restarting`, or `Removing`.
+  pub stacks: Vec<StackListItem>,
+  /// Deployments which are `Deploying`, `Restarting`, or `Removing`.
+  pub deployments: Vec<DeploymentListItem>,
+  /// Builds which are `Building`.
+  pub builds: Vec<BuildListItem>,
+  /// Repos which are `Cloning`, `Pulling`, or `Building`.
+  pub repos: Vec<RepoListItem>,
+  /// Procedures which are `Running`.
+  pub procedures: Vec<ProcedureListItem>,
+  /// Actions which are `Running`.
+  pub actions: Vec<ActionListItem>,
+  /// `GlobalAutoUpdate` updates which are `InProgress`.
+  /// Only populated for admins (or in transparent mode).
+  pub global_auto_updates: Vec<UpdateListItem>,
+}

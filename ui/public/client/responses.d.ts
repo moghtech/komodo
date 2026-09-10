@@ -5,6 +5,7 @@ export type ReadResponses = {
     ListSecrets: Types.ListSecretsResponse;
     ListGitProvidersFromConfig: Types.ListGitProvidersFromConfigResponse;
     ListImageRegistriesFromConfig: Types.ListImageRegistriesFromConfigResponse;
+    ListActiveResources: Types.ListActiveResourcesResponse;
     GetSwarmsSummary: Types.GetSwarmsSummaryResponse;
     GetSwarm: Types.GetSwarmResponse;
     GetSwarmActionState: Types.GetSwarmActionStateResponse;

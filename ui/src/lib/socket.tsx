@@ -295,6 +295,7 @@ function onUpdate(
 
   // Invalidate these every time
   invalidate(["ListUpdates"]);
+  invalidate(["ListActiveResources"]);
   invalidate(["GetUpdate", { id: update.id }]);
   if (update.target.type === "Swarm") {
     invalidate(["GetSwarmActionState", { swarm: update.target.id }]);
