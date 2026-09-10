@@ -3,6 +3,7 @@
 #[macro_use]
 extern crate tracing;
 
+use anyhow::anyhow;
 use mogh_server::axum_server::Handle;
 use tracing::Instrument;
 
@@ -48,6 +49,16 @@ async fn app() -> anyhow::Result<()> {
       (false, false) => info!("{:?}", config.sanitized()),
     }
 
+    // Setting zero for max attempts would refuse every
+    // authentication attempt, locking the instance out.
+    if config.auth_rate_limit_max_attempts < 1 {
+      return Err(anyhow::Error::msg(
+        "[FATAL] Invalid 'auth_rate_limit_max_attempts' config: must be at \
+         least 1 (use 'auth_rate_limit_disabled' to turn the \
+         limiter off)",
+      ));
+    }
+
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", core_keys().load().public);
 
@@ -63,7 +74,7 @@ async fn app() -> anyhow::Result<()> {
 
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()
-      .expect("Failed to install default crypto provider");
+      .map_err(|e| anyhow!("[FATAL] Failed to install default crypto provider | {e:?}"))?;
 
     // Init jwt provider to crash on failure
     let _ = &auth::JWT_PROVIDER;
@@ -83,9 +94,11 @@ async fn app() -> anyhow::Result<()> {
     schedule::spawn_schedule_executor();
     helpers::prune::spawn_prune_loop();
     report::spawn_reporting_loop();
+
+    anyhow::Ok(())
   }
   .instrument(startup_span)
-  .await;
+  .await?;
 
   let handle = Handle::new();
   tokio::spawn({
