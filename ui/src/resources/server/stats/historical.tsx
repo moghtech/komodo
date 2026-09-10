@@ -336,13 +336,15 @@ function StatChart({
               }}
               labelStyle={{ color: "var(--mantine-color-dimmed)" }}
               labelFormatter={(label) => new Date(Number(label)).toLocaleString()}
-              // Memory tooltip lists top-of-stack first, matching the chart.
-              itemSorter={
-                isMemory
-                  ? (item) =>
-                      -seriesData.findIndex((s) => s.label === item.dataKey)
-                  : undefined
-              }
+              // Recharts sorts tooltip items by name by default, so sort by
+              // series order instead. Memory is reversed to list top-of-stack
+              // first, matching the chart.
+              itemSorter={(item) => {
+                const index = seriesData.findIndex(
+                  (s) => s.label === item.dataKey,
+                );
+                return isMemory ? -index : index;
+              }}
               formatter={(value, name) => {
                 const v = Number(value);
                 const formatted = isNetwork
@@ -359,6 +361,9 @@ function StatChart({
               <Legend
                 iconType="line"
                 wrapperStyle={{ fontSize: 11, paddingTop: 4 }}
+                // Recharts sorts legend items by label by default, which puts
+                // 15m ahead of 1m. Null keeps the series order.
+                itemSorter={null}
                 // Reversed so the legend reads top-of-stack first, like the chart.
                 content={
                   isMemory
