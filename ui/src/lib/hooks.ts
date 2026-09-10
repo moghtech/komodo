@@ -48,37 +48,63 @@ export function komodo_client() {
 
 // ============== RESOLVER ==============
 
+const USER_QUERY_KEY = ["GetUser"];
+
+/**
+ * A token Core has already rejected. Core counts every request which
+ * fails auth against a per IP rate limit (5 attempts / 15 seconds by
+ * default), so once a token comes back 401 the app has to stop sending
+ * it, otherwise a user can end up rate limited out of the login.
+ * Logging in clears this by storing a different token.
+ */
+let rejectedJwt: string | undefined = undefined;
+
+/**
+ * The app's only authenticated request while the stored token is
+ * unproven. Every other authenticated query waits on it through
+ * [useIsAuthenticated], so a token Core rejects (after an upgrade which
+ * invalidates old JWTs, say) costs exactly one rejected request.
+ */
 export function useUser() {
-  const userReset = useUserReset();
-  const hasJwt = !!MoghAuth.LOGIN_TOKENS!.jwt();
+  const jwt = MoghAuth.LOGIN_TOKENS!.jwt();
 
-  const query = useQuery({
-    queryKey: ["GetUser"],
-    queryFn: () => komodo_client().getUser(),
+  return useQuery({
+    queryKey: USER_QUERY_KEY,
+    queryFn: () =>
+      komodo_client()
+        .getUser()
+        .catch((e) => {
+          // Latch before the error reaches the observer, so the
+          // re-render it triggers already sees the query disabled.
+          if ((e as { status?: number } | undefined)?.status === 401) {
+            rejectedJwt = jwt;
+          }
+          throw e;
+        }),
     refetchInterval: 30_000,
-    enabled: hasJwt,
+    enabled: !!jwt && jwt !== rejectedJwt,
   });
+}
 
-  useEffect(() => {
-    if (query.data && query.error) {
-      userReset();
-    }
-  }, [query.data, query.error]);
-
-  return query;
+/**
+ * Whether Core has confirmed the stored token, via the single request
+ * [useUser] makes at the app root. Doesn't make a request of it's own
+ * (`enabled: false`).
+ */
+export function useIsAuthenticated() {
+  return (
+    useQuery({
+      queryKey: USER_QUERY_KEY,
+      queryFn: () => komodo_client().getUser(),
+      enabled: false,
+    }).data !== undefined
+  );
 }
 
 export function useUserInvalidate() {
   const qc = useQueryClient();
   return () => {
-    qc.invalidateQueries({ queryKey: ["GetUser"] });
-  };
-}
-
-export function useUserReset() {
-  const qc = useQueryClient();
-  return () => {
-    qc.resetQueries({ queryKey: ["GetUser"] });
+    qc.invalidateQueries({ queryKey: USER_QUERY_KEY });
   };
 }
 
@@ -96,13 +122,13 @@ export function useRead<
     "queryFn" | "queryKey"
   >,
 >(type: T, params: P, config?: C) {
-  const hasJwt = !!MoghAuth.LOGIN_TOKENS!.jwt();
+  const authenticated = useIsAuthenticated();
   return useQuery({
     ...config,
     queryKey: [type, params],
     queryFn: () => komodo_client().read<T, R>(type, params),
-    // Always apply the JWT guard, even if config passes `enabled`.
-    enabled: hasJwt && config?.enabled !== false,
+    // Always apply the auth guard, even if config passes `enabled`.
+    enabled: authenticated && config?.enabled !== false,
   });
 }
 
@@ -432,11 +458,11 @@ export function useListItemQuery(
   id: string | undefined,
   refetchInterval: number | false = 15_000,
 ) {
-  const hasJwt = !!MoghAuth.LOGIN_TOKENS!.jwt();
+  const authenticated = useIsAuthenticated();
   return useQuery({
     queryKey: [`List${type}s`, { query: { names: id ? [id] : [] } }],
     queryFn: () => batchedListItemFetch(type, id!),
-    enabled: hasJwt && !!id,
+    enabled: authenticated && !!id,
     refetchInterval,
   });
 }
@@ -796,9 +822,7 @@ export function usePermissions({ type, id }: Types.ResourceTarget) {
     // skip call for admins
     { enabled: user ? !user?.admin : false },
   ).data as
-    | Types.PermissionLevelAndSpecifics
-    | Types.PermissionLevel
-    | undefined;
+    Types.PermissionLevelAndSpecifics | Types.PermissionLevel | undefined;
   const info = useRead("GetCoreInfo", {}).data;
   const ui_write_disabled = info?.ui_write_disabled ?? false;
   const disable_non_admin_create = info?.disable_non_admin_create ?? false;
@@ -848,11 +872,7 @@ export function usePermissions({ type, id }: Types.ResourceTarget) {
     specific.includes(Types.SpecificPermission.Processes),
   ];
 
-  const canCreate = canCreateResource(
-    type,
-    user,
-    disable_non_admin_create,
-  );
+  const canCreate = canCreateResource(type, user, disable_non_admin_create);
 
   return {
     canWrite,
