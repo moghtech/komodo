@@ -158,7 +158,13 @@ export default function BuildInfo({
                         return await mutateAsync({
                           build: build.name,
                           contents: edits.contents!,
-                        }).then(() => setEdits({ contents: undefined }));
+                        }).then((res) => {
+                          // Keep the edits if the write failed,
+                          // so it can be retried.
+                          if (res.success) {
+                            setEdits({ contents: undefined });
+                          }
+                        });
                       }
                     }}
                     disabled={!edits.contents}

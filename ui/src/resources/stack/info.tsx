@@ -166,12 +166,16 @@ export default function StackInfo({
                               stack: stack.name,
                               file_path: content.path,
                               contents: edits[content.path]!,
-                            }).then(() =>
-                              setEdits({
-                                ...edits,
-                                [content.path]: undefined,
-                              }),
-                            );
+                            }).then((res) => {
+                              // Keep the edits if the write failed,
+                              // so it can be retried.
+                              if (res.success) {
+                                setEdits({
+                                  ...edits,
+                                  [content.path]: undefined,
+                                });
+                              }
+                            });
                           }
                         }}
                         disabled={!edits[content.path]}

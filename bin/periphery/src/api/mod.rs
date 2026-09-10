@@ -79,7 +79,6 @@ pub enum PeripheryRequest {
 
   // Compose (Write)
   WriteComposeContentsToHost(WriteComposeContentsToHost),
-  WriteCommitComposeContents(WriteCommitComposeContents),
   ComposePull(ComposePull),
   ComposeUp(ComposeUp),
   ComposeExecution(ComposeExecution),

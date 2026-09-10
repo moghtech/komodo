@@ -347,16 +347,6 @@ async fn write_stack_file_contents_git(
     .parse::<PathBuf>()
     .context("Run directory is not a valid path")?
     .join(file_path);
-  let full_path =
-    root.join(&file_path).components().collect::<PathBuf>();
-
-  if let Some(parent) = full_path.parent() {
-    tokio::fs::create_dir_all(parent).await.with_context(|| {
-      format!(
-        "Failed to initialize stack file parent directory {parent:?}"
-      )
-    })?;
-  }
 
   // Ensure the folder is initialized as git repo.
   // This allows a new file to be committed on a branch that may not exist.
@@ -402,33 +392,14 @@ async fn write_stack_file_contents_git(
     return Ok(update);
   }
 
-  if let Err(e) = tokio::fs::write(&full_path, &contents)
-    .await
-    .with_context(|| {
-      format!(
-        "Failed to write compose file contents to {full_path:?}"
-      )
-    })
-  {
-    update.push_error_log("Write File", format_serror(&e.into()));
-  } else {
-    update.push_simple_log(
-      "Write File",
-      format!("File written to {full_path:?}"),
-    );
-  };
-
-  if !all_logs_success(&update.logs) {
-    update.finalize();
-    update.id = add_update(update.clone()).await?;
-
-    return Ok(update);
-  }
-
-  let commit_res = git::commit_file(
+  // This resets the local repo if the write / commit / push fails, so
+  // the local changes don't mask the remote contents
+  // when the stack cache is refreshed after.
+  let commit_res = git::write_commit_file_or_reset(
     &format!("{username}: Write Stack File"),
     &root,
     &file_path,
+    contents,
     &branch,
   )
   .await;

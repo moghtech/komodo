@@ -326,9 +326,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ec2"
-version = "1.255.0"
+version = "1.256.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e72cff06d654eeea3fc9880ecdb4443525182b9ca61e822863f4ba72557684f9"
+checksum = "34faed82d9c84d0465ef919ec92876bbf4117eff97b4308156f615c9d813145c"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -2254,6 +2254,7 @@ dependencies = [
  "formatting",
  "komodo_client",
  "mogh_cache",
+ "mogh_secret_file",
  "tokio",
  "urlencoding",
 ]
@@ -3617,9 +3618,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_secret_file"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73c08211b8001b2a408eecd33f268a039207adf3842210839e61e8796992c9b8"
+checksum = "472617c2ad539e5a696ad13490b849d2200e2995b44f4b904da752a87b289c60"
 dependencies = [
  "thiserror 2.0.20",
  "tokio",

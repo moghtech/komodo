@@ -7,11 +7,10 @@ use command::{
   run_komodo_standard_command,
 };
 use formatting::format_serror;
-use git::write_commit_file;
 use interpolate::Interpolator;
 use komodo_client::{
   entities::{
-    FileContents, RepoExecutionResponse, all_logs_success,
+    FileContents, all_logs_success,
     stack::{AdditionalEnvFile, StackRemoteFileContents},
     to_path_compatible_name,
     update::Log,
@@ -31,8 +30,7 @@ use crate::{
   helpers::{format_extra_args, format_log_grep},
   stack::{
     log_missing_files, maybe_login_registry, maybe_wrap_command,
-    pull_or_clone_stack, validate_files, wrapper_include,
-    write::write_stack,
+    validate_files, wrapper_include, write::write_stack,
   },
 };
 
@@ -210,61 +208,6 @@ impl Resolve<crate::api::Args> for WriteComposeContentsToHost {
       "Write contents to host",
       format!("File contents written to {file_path:?}"),
     ))
-  }
-}
-
-//
-
-impl Resolve<crate::api::Args> for WriteCommitComposeContents {
-  #[instrument(
-    "WriteCommitComposeContents",
-    skip_all,
-    fields(
-      id = args.id.to_string(),
-      core = args.core,
-      stack = &self.stack.name,
-      username = &self.username,
-      file_path = &self.file_path,
-    )
-  )]
-  async fn resolve(
-    self,
-    args: &crate::api::Args,
-  ) -> anyhow::Result<RepoExecutionResponse> {
-    let WriteCommitComposeContents {
-      stack,
-      repo,
-      username,
-      file_path,
-      contents,
-      git_token,
-    } = self;
-
-    let root =
-      pull_or_clone_stack(&stack, repo.as_ref(), git_token, args)
-        .await?;
-
-    let file_path = stack
-      .config
-      .run_directory
-      .parse::<PathBuf>()
-      .context("Run directory is not a valid path")?
-      .join(&file_path);
-
-    let msg = if let Some(username) = username {
-      format!("{username}: Write Compose File")
-    } else {
-      "Write Compose File".to_string()
-    };
-
-    write_commit_file(
-      &msg,
-      &root,
-      &file_path,
-      &contents,
-      &stack.config.branch,
-    )
-    .await
   }
 }
 

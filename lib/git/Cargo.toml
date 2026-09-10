@@ -11,6 +11,7 @@ komodo_client.workspace = true
 formatting.workspace = true
 command.workspace = true
 mogh_cache.workspace = true
+mogh_secret_file = { workspace = true, features = ["write", "tokio"] }
 #
 anyhow.workspace = true
 tokio.workspace = true

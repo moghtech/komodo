@@ -177,9 +177,13 @@ export default function ResourceSyncInfo({
                               resource_path: content.resource_path ?? "",
                               file_path: content.path,
                               contents: edits[keyPath]!,
-                            }).then(() =>
-                              setEdits({ ...edits, [keyPath]: undefined }),
-                            );
+                            }).then((res) => {
+                              // Keep the edits if the write failed,
+                              // so it can be retried.
+                              if (res.success) {
+                                setEdits({ ...edits, [keyPath]: undefined });
+                              }
+                            });
                           }
                         }}
                         disabled={!edits[keyPath]}

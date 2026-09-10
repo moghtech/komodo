@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use anyhow::Context;
 use command::{CommandOptions, run_komodo_standard_command};
 use formatting::format_serror;
 use komodo_client::entities::{
@@ -18,6 +19,17 @@ pub async fn init_folder_as_repo(
     logs.push(Log::error("Git Init", format_serror(&e.into())));
     return;
   };
+
+  // 'git init' runs in the folder, it has to exist first.
+  if let Err(e) = tokio::fs::create_dir_all(folder_path)
+    .await
+    .with_context(|| {
+      format!("Failed to initialize folder {folder_path:?}")
+    })
+  {
+    logs.push(Log::error("Git Init", format_serror(&e.into())));
+    return;
+  }
 
   // Initialize the folder as a git repo
   let init_repo = run_komodo_standard_command(
@@ -65,5 +77,51 @@ pub async fn init_folder_as_repo(
   .await;
   if !init_repo.success {
     logs.push(init_repo);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::DefaultRepoFolder;
+
+  use super::*;
+
+  /// The folder to initialize may not exist yet,
+  /// eg the first file written to a fresh resource.
+  #[tokio::test]
+  async fn init_creates_the_folder() {
+    let folder = std::env::temp_dir().join(format!(
+      "komodo-git-init-test-{}/nested",
+      std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(folder.parent().unwrap()).await;
+
+    let args = RepoExecutionArgs {
+      name: String::from("test"),
+      provider: String::from("github.com"),
+      https: true,
+      account: None,
+      repo: Some(String::from("moghtech/komodo")),
+      branch: String::from("main"),
+      commit: None,
+      destination: None,
+      default_folder: DefaultRepoFolder::NotApplicable,
+    };
+
+    let mut logs = Vec::new();
+    init_folder_as_repo(&folder, &args, None, &mut logs).await;
+
+    assert!(
+      all_logs_success(&logs),
+      "init should succeed | {logs:#?}"
+    );
+    assert!(
+      folder.join(".git").exists(),
+      "repo should be initialized"
+    );
+
+    tokio::fs::remove_dir_all(folder.parent().unwrap())
+      .await
+      .expect("Failed to clean up test folder");
   }
 }

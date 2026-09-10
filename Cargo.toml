@@ -35,7 +35,7 @@ derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
 mogh_auth_client = "2.1.0"
 mogh_auth_server = "2.2.0"
-mogh_secret_file = "1.0.2"
+mogh_secret_file = "1.1.0"
 mogh_validations = "1.0.2"
 mogh_rate_limit = "2.0.0"
 partial_derive2 = "0.5.0"
@@ -118,7 +118,7 @@ shlex = "2.0.1"
 
 # CLOUD
 aws-config = "1.12.0"
-aws-sdk-ec2 = "1.255.0"
+aws-sdk-ec2 = "1.256.0"
 aws-credential-types = "1.3.0"
 
 ## CRON

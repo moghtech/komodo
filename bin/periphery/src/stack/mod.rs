@@ -5,20 +5,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, anyhow};
 use formatting::format_serror;
 use komodo_client::entities::{
-  FileContents, RepoExecutionArgs,
-  repo::Repo,
+  FileContents,
   stack::{Stack, StackRemoteFileContents},
-  to_path_compatible_name,
   update::Log,
 };
-use mogh_resolver::Resolve as _;
-use periphery_client::api::{
-  DeployStackResponse, git::PullOrCloneRepo,
-};
+use periphery_client::api::DeployStackResponse;
 
-use crate::{
-  api::Args, config::periphery_config, docker::docker_login,
-};
+use crate::docker::docker_login;
 
 pub mod write;
 
@@ -58,75 +51,6 @@ pub async fn maybe_login_registry(
   } else {
     false
   }
-}
-
-/// Only for git repo based Stacks.
-/// Returns path to root directory of the stack repo.
-///
-/// Both Stack and Repo environment, on clone, on pull are ignored.
-#[instrument(
-  "PullOrCloneStack",
-  skip_all,
-  fields(
-    stack = stack.name,
-    repo = repo.as_ref().map(|repo| &repo.name),
-  )
-)]
-pub async fn pull_or_clone_stack(
-  stack: &Stack,
-  repo: Option<&Repo>,
-  git_token: Option<String>,
-  req_args: &Args,
-) -> anyhow::Result<PathBuf> {
-  if stack.config.files_on_host {
-    return Err(anyhow!(
-      "Wrong method called for files on host stack"
-    ));
-  }
-  if repo.is_none() && stack.config.repo.is_empty() {
-    return Err(anyhow!("Repo is not configured"));
-  }
-
-  let (root, mut args) = if let Some(repo) = repo {
-    let root = periphery_config()
-      .repo_dir()
-      .join(to_path_compatible_name(&repo.name))
-      .join(&repo.config.path)
-      .components()
-      .collect::<PathBuf>();
-    let args: RepoExecutionArgs = repo.into();
-    (root, args)
-  } else {
-    let root = periphery_config()
-      .stack_dir()
-      .join(to_path_compatible_name(&stack.name))
-      .join(&stack.config.clone_path)
-      .components()
-      .collect::<PathBuf>();
-    let args: RepoExecutionArgs = stack.into();
-    (root, args)
-  };
-  args.destination = Some(root.display().to_string());
-
-  let git_token = crate::helpers::git_token(git_token, &args)?;
-
-  PullOrCloneRepo {
-    args,
-    git_token,
-    // All the extra pull functions
-    // (env, on clone, on pull)
-    // are disabled with this method.
-    environment: Default::default(),
-    env_file_path: Default::default(),
-    on_clone: Default::default(),
-    on_pull: Default::default(),
-    skip_secret_interp: Default::default(),
-    replacers: Default::default(),
-  }
-  .resolve(req_args)
-  .await?;
-
-  Ok(root)
 }
 
 #[instrument(

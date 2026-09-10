@@ -330,19 +330,6 @@ async fn write_sync_file_contents_git(
     resource_path.parse::<PathBuf>().with_context(|| {
       format!("Resource path is not a valid path: {resource_path}")
     })?;
-  let full_path = root
-    .join(&resource_path)
-    .join(&file_path)
-    .components()
-    .collect::<PathBuf>();
-
-  if let Some(parent) = full_path.parent() {
-    tokio::fs::create_dir_all(parent).await.with_context(|| {
-      format!(
-        "Failed to initialize resource file parent directory {parent:?}"
-      )
-    })?;
-  }
 
   // Ensure the folder is initialized as git repo.
   // This allows a new file to be committed on a branch that may not exist.
@@ -388,33 +375,14 @@ async fn write_sync_file_contents_git(
     return Ok(update);
   }
 
-  if let Err(e) = tokio::fs::write(&full_path, &contents)
-    .await
-    .with_context(|| {
-      format!(
-        "Failed to write resource file contents to {full_path:?}"
-      )
-    })
-  {
-    update.push_error_log("Write File", format_serror(&e.into()));
-  } else {
-    update.push_simple_log(
-      "Write File",
-      format!("File written to {full_path:?}"),
-    );
-  };
-
-  if !all_logs_success(&update.logs) {
-    update.finalize();
-    update.id = add_update(update.clone()).await?;
-
-    return Ok(update);
-  }
-
-  let commit_res = git::commit_file(
+  // This resets the local repo if the write / commit / push fails, so
+  // the local changes don't mask the pending remote contents
+  // when the sync is refreshed after.
+  let commit_res = git::write_commit_file_or_reset(
     &format!("{}: Commit Resource File", args.user.username),
     &root,
     &resource_path.join(&file_path),
+    &contents,
     &branch,
   )
   .await;
@@ -680,14 +648,17 @@ async fn commit_git_sync(
     return Ok(());
   }
 
-  let res = git::write_commit_file(
+  // This resets the local repo if the commit / push fails,
+  // so the local changes don't mask the pending remote contents
+  // when the sync is refreshed after.
+  let res = git::write_commit_file_or_reset(
     "Commit Sync",
     &root,
     resource_path,
     toml,
     &args.branch,
   )
-  .await?;
+  .await;
   update.logs.extend(res.logs);
 
   Ok(())

@@ -249,16 +249,6 @@ async fn write_dockerfile_contents_git(
     .parse::<PathBuf>()
     .context("Invalid dockerfile path")?;
 
-  let full_path = root.join(&build_path).join(&dockerfile_path);
-
-  if let Some(parent) = full_path.parent() {
-    fs::create_dir_all(parent).await.with_context(|| {
-      format!(
-        "Failed to initialize dockerfile parent directory {parent:?}"
-      )
-    })?;
-  }
-
   let access_token = if let Some(account) = &repo_args.account {
     git_token(&repo_args.provider, account, |https| repo_args.https = https)
     .await
@@ -315,32 +305,14 @@ async fn write_dockerfile_contents_git(
     return Ok(update);
   }
 
-  if let Err(e) = mogh_secret_file::write_async(&full_path, &contents)
-    .await
-    .with_context(|| {
-      format!("Failed to write dockerfile contents to {full_path:?}")
-    })
-  {
-    update
-      .push_error_log("Write Dockerfile", format_serror(&e.into()));
-  } else {
-    update.push_simple_log(
-      "Write Dockerfile",
-      format!("File written to {full_path:?}"),
-    );
-  };
-
-  if !all_logs_success(&update.logs) {
-    update.finalize();
-    update.id = add_update(update.clone()).await?;
-
-    return Ok(update);
-  }
-
-  let commit_res = git::commit_file(
+  // This resets the local repo if the write / commit / push fails, so
+  // the local changes don't mask the remote contents
+  // when the build cache is refreshed after.
+  let commit_res = git::write_commit_file_or_reset(
     &format!("{}: Commit Dockerfile", args.user.username),
     &root,
     &build_path.join(&dockerfile_path),
+    &contents,
     &branch,
   )
   .await;

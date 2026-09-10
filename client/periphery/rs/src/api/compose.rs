@@ -1,5 +1,5 @@
 use komodo_client::entities::{
-  FileContents, RepoExecutionResponse, SearchCombinator,
+  FileContents, SearchCombinator,
   repo::Repo,
   stack::{Stack, StackFileDependency, StackRemoteFileContents},
   update::Log,
@@ -100,28 +100,6 @@ pub struct WriteComposeContentsToHost {
   pub file_path: String,
   /// The contents to write.
   pub contents: String,
-}
-
-//
-
-/// Write and commit compose contents.
-/// Only works with git repo based stacks.
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
-#[response(RepoExecutionResponse)]
-#[error(anyhow::Error)]
-pub struct WriteCommitComposeContents {
-  /// The stack to write to.
-  pub stack: Stack,
-  /// Optional linked repo.
-  pub repo: Option<Repo>,
-  /// The username of user which committed the file.
-  pub username: Option<String>,
-  /// Relative to the stack folder + run directory.
-  pub file_path: String,
-  /// The contents to write.
-  pub contents: String,
-  /// If provided, use it to login in. Otherwise check periphery local git providers.
-  pub git_token: Option<String>,
 }
 
 //
