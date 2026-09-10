@@ -14,7 +14,7 @@ use komodo_client::entities::{
 };
 
 use crate::{
-  helpers::query::get_stack_state_from_containers,
+  helpers::query::{StackStates, get_stack_state_from_containers},
   stack::{
     compose_container_match_regex,
     services::extract_services_from_stack,
@@ -123,11 +123,17 @@ pub async fn update_swarm_stack_cache(
     let prev_state = stack_status_cache
       .get(&stack.id)
       .await
-      .map(|s| s.curr.state);
+      .map(|s| s.curr.lifecycle_state);
 
     let status = CachedStackStatus {
       id: stack.id.clone(),
       state: current_state,
+      // Unhealthy (tasks not matching desired state) is the Swarm
+      // equivalent of a failing healthcheck, so the lifecycle state is Running.
+      lifecycle_state: match current_state {
+        StackState::Unhealthy => StackState::Running,
+        state => state,
+      },
       services: services_with_swarm_services,
     };
 
@@ -189,7 +195,7 @@ pub async fn update_server_stack_cache(
 
       let state = container
         .as_ref()
-        .map(|c| c.state.into())
+        .map(StackServiceState::from)
         .unwrap_or(StackServiceState::Unknown);
 
       StackService {
@@ -204,7 +210,10 @@ pub async fn update_server_stack_cache(
       }
     }).collect::<Vec<_>>();
 
-    let current_state = get_stack_state_from_containers(
+    let StackStates {
+      state: current_state,
+      lifecycle_state,
+    } = get_stack_state_from_containers(
       &stack.config.ignore_services,
       &services,
       containers,
@@ -216,7 +225,7 @@ pub async fn update_server_stack_cache(
     let prev_state = stack_status_cache
       .get(&stack.id)
       .await
-      .map(|s| s.curr.state);
+      .map(|s| s.curr.lifecycle_state);
 
     stack_status_cache
       .insert(
@@ -225,6 +234,7 @@ pub async fn update_server_stack_cache(
           curr: CachedStackStatus {
             id: stack.id,
             state: current_state,
+            lifecycle_state,
             services: services_with_containers,
           },
           prev: prev_state,
@@ -260,7 +270,7 @@ pub async fn update_swarm_deployment_cache(
     let prev_state = deployment_status_cache
       .get(&deployment.id)
       .await
-      .map(|s| s.curr.state);
+      .map(|s| s.curr.lifecycle_state);
 
     let current_state = service
       .as_ref()
@@ -279,6 +289,12 @@ pub async fn update_swarm_deployment_cache(
           curr: CachedDeploymentStatus {
             id: deployment.id,
             state: current_state,
+            // Unhealthy (tasks not matching desired state) is the Swarm
+            // equivalent of a failing healthcheck, so the lifecycle state is Running.
+            lifecycle_state: match current_state {
+              DeploymentState::Unhealthy => DeploymentState::Running,
+              state => state,
+            },
             container: None,
             service,
             image_digests,
@@ -320,11 +336,16 @@ pub async fn update_server_deployment_cache(
     let prev_state = deployment_status_cache
       .get(&deployment.id)
       .await
-      .map(|s| s.curr.state);
+      .map(|s| s.curr.lifecycle_state);
 
     let current_state = container
       .as_ref()
-      .map(|c| c.state.into())
+      .map(DeploymentState::from)
+      .unwrap_or(DeploymentState::NotDeployed);
+    // Ignoring healthcheck results
+    let lifecycle_state = container
+      .as_ref()
+      .map(|container| container.state.into())
       .unwrap_or(DeploymentState::NotDeployed);
 
     deployment_status_cache
@@ -334,6 +355,7 @@ pub async fn update_server_deployment_cache(
           curr: CachedDeploymentStatus {
             id: deployment.id,
             state: current_state,
+            lifecycle_state,
             container,
             service: None,
             image_digests,

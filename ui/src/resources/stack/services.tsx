@@ -7,6 +7,7 @@ import { DataTable, SortableHeader } from "mogh_ui";
 import StackServiceLink from "@/components/stack-service-link";
 import { StatusBadge } from "mogh_ui";
 import { containerStateIntention, swarmStateIntention } from "@/lib/color";
+import { fmtContainerState } from "@/lib/formatting";
 import DockerResourceLink from "@/components/docker/link";
 import { Group } from "@mantine/core";
 import ContainerPorts from "@/components/docker/container-ports";
@@ -141,12 +142,16 @@ function StackServicesServer({
           ),
           cell: ({ row }) => {
             const state = row.original.container?.state;
+            const health = row.original.container?.health;
             return (
               <StatusBadge
-                text={state ?? (isUnknown ? "Unknown" : "Down")}
+                text={
+                  fmtContainerState(state, health) ??
+                  (isUnknown ? "Unknown" : "Down")
+                }
                 intent={
                   state
-                    ? containerStateIntention(state)
+                    ? containerStateIntention(state, health)
                     : isUnknown
                       ? "Unknown"
                       : "Neutral"

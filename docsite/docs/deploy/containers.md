@@ -64,6 +64,14 @@ Komodo tracks container state and provides actions to manage the lifecycle:
 Stopping and starting a container does **not** apply config changes — you must redeploy for that.
 :::
 
+## Container Health
+
+If the image or the Deployment config defines a Docker `HEALTHCHECK`, Komodo uses the result when computing the Deployment state. A running container whose healthcheck reports `unhealthy` puts the Deployment in the **Unhealthy** state. A healthcheck that is still `starting` counts as running.
+
+When `send_alerts` is enabled, a `ContainerUnhealthy` alert is opened once the container has been unhealthy for the core `unhealthy_alert_dwell` (default `1-min`), and resolved once the healthcheck passes again. Changes to the container lifecycle state (starting, stopping, crashing) still trigger `ContainerStateChange` alerts. In Swarm mode, the Deployment counts as unhealthy while its service tasks don't match their desired state, and gets the same alert.
+
+Resource Syncs, update checks and auto update look at the lifecycle state only, so an unhealthy container is redeployed by a Sync only when its config changed, and still receives image updates.
+
 ## Deploying to a Swarm
 
 Instead of targeting a single Server, a Deployment can target a **Swarm** to deploy the container as a Swarm service. You can attach Swarm configs and secrets to the service. See [Swarm](../swarm.md) for details.

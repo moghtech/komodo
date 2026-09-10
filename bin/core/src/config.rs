@@ -105,6 +105,24 @@ pub fn monitoring_interval() -> async_timing_util::Timelength {
   })
 }
 
+/// How long a container must be continuously unhealthy before
+/// a ContainerUnhealthy / StackUnhealthy alert is opened, in ms.
+pub fn unhealthy_alert_dwell_ms() -> i64 {
+  static DWELL_MS: OnceLock<i64> = OnceLock::new();
+  *DWELL_MS.get_or_init(|| {
+    let dwell: async_timing_util::Timelength = core_config()
+      .unhealthy_alert_dwell
+      .try_into()
+      .unwrap_or_else(|_| {
+        error!(
+          "Invalid 'unhealthy_alert_dwell', using default 1-min"
+        );
+        async_timing_util::Timelength::OneMinute
+      });
+    async_timing_util::get_timelength_in_ms(dwell) as i64
+  })
+}
+
 pub fn core_config() -> &'static CoreConfig {
   static CORE_CONFIG: OnceLock<CoreConfig> = OnceLock::new();
   CORE_CONFIG.get_or_init(|| {
@@ -339,6 +357,9 @@ pub fn core_config() -> &'static CoreConfig {
       monitoring_interval: env
         .komodo_monitoring_interval
         .unwrap_or(config.monitoring_interval),
+      unhealthy_alert_dwell: env
+        .komodo_unhealthy_alert_dwell
+        .unwrap_or(config.unhealthy_alert_dwell),
       keep_stats_for_days: env
         .komodo_keep_stats_for_days
         .unwrap_or(config.keep_stats_for_days),

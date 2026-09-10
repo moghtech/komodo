@@ -1,11 +1,12 @@
 use anyhow::Context;
-use database::mungos::mongodb::Collection;
+use database::mungos::mongodb::{Collection, bson::doc};
 use formatting::format_serror;
 use indexmap::IndexSet;
 use komodo_client::{
   api::write::RefreshStackCache,
   entities::{
     Operation, ResourceTarget, ResourceTargetVariant, SwarmOrServer,
+    komodo_timestamp,
     permission::{PermissionLevel, SpecificPermission},
     repo::Repo,
     resource::Resource,
@@ -469,6 +470,19 @@ impl super::KomodoResource for Stack {
     _update: &mut Update,
   ) -> anyhow::Result<()> {
     stack_status_cache().remove(&resource.id).await;
+    // Resolve any open alerts on the stack, they will
+    // never be resolved by the monitor once it is deleted.
+    db_client()
+      .alerts
+      .update_many(
+        doc! { "target.type": "Stack", "target.id": &resource.id },
+        doc! { "$set": {
+          "resolved": true,
+          "resolved_ts": komodo_timestamp()
+        } },
+      )
+      .await
+      .context("failed to resolve open alerts for deleted stack")?;
     Ok(())
   }
 }

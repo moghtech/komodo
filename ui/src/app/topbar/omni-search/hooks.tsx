@@ -248,7 +248,10 @@ export function useOmniSearch(opened: boolean) {
           services?.map((service) => {
             const intention = service?.swarm_service?.State
               ? swarmStateIntention(service?.swarm_service?.State)
-              : containerStateIntention(service?.container?.state);
+              : containerStateIntention(
+                  service?.container?.state,
+                  service?.container?.health,
+                );
             const color = hexColorByIntention(intention);
             return {
               id: service.stack_id + " " + service.service,

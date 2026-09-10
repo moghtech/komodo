@@ -223,6 +223,7 @@ fn fmt_docker_container_state(state: &DeploymentState) -> String {
     DeploymentState::Running => String::from("Running ▶️"),
     DeploymentState::Exited => String::from("Exited 🛑"),
     DeploymentState::Restarting => String::from("Restarting 🔄"),
+    DeploymentState::Unhealthy => String::from("Unhealthy 🤒"),
     DeploymentState::NotDeployed => String::from("Not Deployed"),
     _ => state.to_string(),
   }
@@ -233,8 +234,18 @@ fn fmt_stack_state(state: &StackState) -> String {
     StackState::Running => String::from("Running ▶️"),
     StackState::Stopped => String::from("Stopped 🛑"),
     StackState::Restarting => String::from("Restarting 🔄"),
+    StackState::Unhealthy => String::from("Unhealthy 🤒"),
     StackState::Down => String::from("Down ⬇️"),
     _ => state.to_string(),
+  }
+}
+
+/// Why a Deployment / Stack is unhealthy, for the Unhealthy alerts.
+fn unhealthy_reason(swarm_name: &Option<String>) -> &'static str {
+  if swarm_name.is_some() {
+    "tasks don't match desired state"
+  } else {
+    "failing healthcheck"
   }
 }
 
@@ -396,6 +407,32 @@ fn standard_alert_content(alert: &Alert) -> String {
         "📦Deployment {name} is now {to_state}{target}\nprevious: {from}\n{link}",
       )
     }
+    AlertData::ContainerUnhealthy {
+      id,
+      name,
+      server_id: _server_id,
+      server_name,
+      swarm_id: _swarm_id,
+      swarm_name,
+    } => {
+      let link = resource_link(ResourceTargetVariant::Deployment, id);
+      let target = if let Some(swarm) = swarm_name {
+        format!("\nswarm: {swarm}")
+      } else if let Some(server) = server_name {
+        format!("\nserver: {server}")
+      } else {
+        String::new()
+      };
+      let reason = unhealthy_reason(swarm_name);
+      match alert.level {
+        SeverityLevel::Ok => format!(
+          "{level} | Deployment {name} is healthy again{target}\n{link}"
+        ),
+        _ => format!(
+          "{level} | Deployment {name} is unhealthy 🤒 ({reason}){target}\n{link}"
+        ),
+      }
+    }
     AlertData::DeploymentImageUpdateAvailable {
       id,
       name,
@@ -460,6 +497,36 @@ fn standard_alert_content(alert: &Alert) -> String {
       format!(
         "🥞 Stack {name} is now {to_state}{target}\nprevious: {from}\n{link}",
       )
+    }
+    AlertData::StackUnhealthy {
+      id,
+      name,
+      server_id: _server_id,
+      server_name,
+      swarm_id: _swarm_id,
+      swarm_name,
+      services,
+    } => {
+      let link = resource_link(ResourceTargetVariant::Stack, id);
+      let target = if let Some(swarm) = swarm_name {
+        format!("\nswarm: {swarm}")
+      } else if let Some(server) = server_name {
+        format!("\nserver: {server}")
+      } else {
+        String::new()
+      };
+      let reason = unhealthy_reason(swarm_name);
+      match alert.level {
+        SeverityLevel::Ok => format!(
+          "{level} | Stack {name} is healthy again{target}\n{link}"
+        ),
+        _ => {
+          let services = services.join(", ");
+          format!(
+            "{level} | Stack {name} has unhealthy services 🤒 ({reason}){target}\nservices: {services}\n{link}"
+          )
+        }
+      }
     }
     AlertData::StackImageUpdateAvailable {
       id,

@@ -99,6 +99,8 @@ Komodo tracks the overall health of each Swarm:
 
 When `send_unhealthy_alerts` is enabled, Komodo will route alerts through your configured [Alerters](resources#alerter).
 
+Deployments and Stacks deployed to a Swarm also get the `ContainerUnhealthy` / `StackUnhealthy` alerts described in [Containers](deploy/containers.md#container-health) and [Compose](deploy/compose.md#stack-state) while their service tasks don't match the desired state, after the core `unhealthy_alert_dwell`.
+
 ## Deploying to a Swarm
 
 Both **Deployments** and **Stacks** can target a Swarm instead of a single Server:

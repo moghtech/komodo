@@ -4,7 +4,7 @@ import { useStack } from ".";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
-import { EXECUTION_ACTION_STATE_REQUERY_MS } from "@/lib/utils";
+import { EXECUTION_ACTION_STATE_REQUERY_MS, stackIsUp } from "@/lib/utils";
 
 const useInvalidateActionState = () => {
   const invalidate = useInvalidate();
@@ -201,7 +201,7 @@ export const RestartStack = ({
     stack?.info.project_missing ||
     (service && container_state !== Types.ContainerStateStatusEnum.Running) ||
     // Only show if running or unhealthy
-    (state !== Types.StackState.Running && state !== Types.StackState.Unhealthy)
+    !stackIsUp(state)
   ) {
     return null;
   }
@@ -350,7 +350,7 @@ export const PauseUnpauseStack = ({
   }
   if (
     (service && container_state === Types.ContainerStateStatusEnum.Running) ||
-    state === Types.StackState.Running
+    stackIsUp(state)
   ) {
     return (
       <ConfirmModalWithDisable

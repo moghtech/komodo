@@ -107,6 +107,8 @@ pub struct Env {
   pub komodo_resource_poll_interval: Option<Timelength>,
   /// Override `monitoring_interval`
   pub komodo_monitoring_interval: Option<Timelength>,
+  /// Override `unhealthy_alert_dwell`
+  pub komodo_unhealthy_alert_dwell: Option<Timelength>,
   /// Override `keep_stats_for_days`
   pub komodo_keep_stats_for_days: Option<u64>,
   /// Override `keep_alerts_for_days`
@@ -735,6 +737,13 @@ pub struct CoreConfig {
   #[serde(default = "default_monitoring_interval")]
   pub monitoring_interval: Timelength,
 
+  /// How long a container must be continuously unhealthy (failing its Docker healthcheck)
+  /// before a `ContainerUnhealthy` / `StackUnhealthy` alert is opened.
+  /// Dampens alerts from healthchecks which flap between healthy and unhealthy.
+  /// Default: `1-min`
+  #[serde(default = "default_unhealthy_alert_dwell")]
+  pub unhealthy_alert_dwell: Timelength,
+
   // ===================
   // = Cloud Providers =
   // ===================
@@ -939,6 +948,10 @@ fn default_monitoring_interval() -> Timelength {
   Timelength::FifteenSeconds
 }
 
+fn default_unhealthy_alert_dwell() -> Timelength {
+  Timelength::OneMinute
+}
+
 fn default_ssl_key_file() -> String {
   "/config/ssl/key.pem".to_string()
 }
@@ -1014,6 +1027,7 @@ impl Default for CoreConfig {
       keep_alerts_for_days: default_prune_days(),
       resource_poll_interval: default_poll_interval(),
       monitoring_interval: default_monitoring_interval(),
+      unhealthy_alert_dwell: default_unhealthy_alert_dwell(),
       aws: Default::default(),
       git_providers: Default::default(),
       image_registries: Default::default(),
@@ -1057,6 +1071,7 @@ impl CoreConfig {
       internet_interface: config.internet_interface,
       resource_poll_interval: config.resource_poll_interval,
       monitoring_interval: config.monitoring_interval,
+      unhealthy_alert_dwell: config.unhealthy_alert_dwell,
       keep_stats_for_days: config.keep_stats_for_days,
       keep_alerts_for_days: config.keep_alerts_for_days,
       logging: config.logging,

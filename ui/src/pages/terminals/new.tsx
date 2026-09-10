@@ -468,7 +468,14 @@ function CreateDeploymentTerminal({
   const nav = useNavigate();
   const firstDeployment =
     (useRead("ListDeployments", {
-      query: { specific: { states: [Types.DeploymentState.Running] } },
+      query: {
+        specific: {
+          states: [
+            Types.DeploymentState.Running,
+            Types.DeploymentState.Unhealthy,
+          ],
+        },
+      },
       limit: 1,
     }).data ?? [])[0]?.id ?? "";
   const [deployment, _setDeployment] = useState(firstDeployment);

@@ -254,13 +254,22 @@ pub enum StackState {
   Dead,
   /// All containers are removing
   Removing,
-  /// The containers are in a mix of states
+  /// The containers are in a mix of states, a service is missing its container,
+  /// or a running container's healthcheck reports `unhealthy`.
   Unhealthy,
   /// The stack is not deployed
   Down,
   /// Server not reachable for status
   #[default]
   Unknown,
+}
+
+impl StackState {
+  /// The stack is up: `Running`, or `Unhealthy`
+  /// (containers running but failing healthchecks, in mixed states, or missing).
+  pub fn is_up(&self) -> bool {
+    matches!(self, StackState::Running | StackState::Unhealthy)
+  }
 }
 
 #[typeshare]
@@ -667,7 +676,8 @@ pub struct StackConfig {
   pub compose_cmd_wrapper_include: Vec<String>,
 
   /// Ignore certain services declared in the compose file when checking
-  /// the stack status. For example, an init service might be exited, but the
+  /// the stack status (container state and healthcheck results).
+  /// For example, an init service might be exited, but the
   /// stack should be healthy. This init service should be in `ignore_services`
   #[serde(default, deserialize_with = "string_list_deserializer")]
   #[partial_attr(serde(
@@ -901,7 +911,8 @@ pub struct StackService {
 pub enum StackServiceState {
   /// (Swarm) All tasks OK
   Healthy,
-  /// (Swarm) Some tasks don't match desired state
+  /// (Swarm) Some tasks don't match desired state.
+  /// (Container) Container is running, but its healthcheck reports `unhealthy`.
   Unhealthy,
   /// (Swarm) All tasks down.
   Down,
@@ -955,6 +966,17 @@ impl From<ContainerStateStatusEnum> for StackServiceState {
       }
       ContainerStateStatusEnum::Dead => StackServiceState::Dead,
       ContainerStateStatusEnum::Empty => StackServiceState::Unknown,
+    }
+  }
+}
+
+/// The effective state of a container, considering healthcheck results.
+impl From<&ContainerListItem> for StackServiceState {
+  fn from(container: &ContainerListItem) -> Self {
+    if container.is_unhealthy() {
+      StackServiceState::Unhealthy
+    } else {
+      container.state.into()
     }
   }
 }

@@ -153,12 +153,35 @@ pub async fn get_deployment_state(
   Ok(state)
 }
 
-/// Can pass all the containers from the same server
+/// The states of a Stack, derived from its containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StackStates {
+  /// The state considering healthcheck results.
+  /// A running container whose healthcheck reports `unhealthy`
+  /// makes the stack `Unhealthy`.
+  pub state: StackState,
+  /// The state derived from the container lifecycle states only,
+  /// ignoring healthcheck results. Used to decide whether
+  /// a redeploy / update would change anything.
+  pub lifecycle_state: StackState,
+}
+
+impl StackStates {
+  fn both(state: StackState) -> Self {
+    Self {
+      state,
+      lifecycle_state: state,
+    }
+  }
+}
+
+/// Can pass all the containers from the same server.
+/// Services in `ignore_services` are excluded.
 pub fn get_stack_state_from_containers(
   ignore_services: &[String],
   services: &[StackServiceNames],
   containers: &[ContainerListItem],
-) -> StackState {
+) -> StackStates {
   // first filter the containers to only ones which match the service
   let services = services
     .iter()
@@ -180,48 +203,48 @@ pub fn get_stack_state_from_containers(
     })
   }).collect::<Vec<_>>();
   if containers.is_empty() {
-    return StackState::Down;
+    return StackStates::both(StackState::Down);
   }
   if services.len() > containers.len() {
-    return StackState::Unhealthy;
+    return StackStates::both(StackState::Unhealthy);
   }
-  let running = containers.iter().all(|container| {
-    container.state == ContainerStateStatusEnum::Running
-  });
-  if running {
-    return StackState::Running;
+  let lifecycle_state = stack_lifecycle_state(&containers);
+  let state = if lifecycle_state == StackState::Running
+    && containers.iter().any(|container| container.is_unhealthy())
+  {
+    StackState::Unhealthy
+  } else {
+    lifecycle_state
+  };
+  StackStates {
+    state,
+    lifecycle_state,
   }
-  let paused = containers.iter().all(|container| {
-    container.state == ContainerStateStatusEnum::Paused
-  });
-  if paused {
-    return StackState::Paused;
+}
+
+/// The stack state from the container lifecycle states only.
+fn stack_lifecycle_state(
+  containers: &[&ContainerListItem],
+) -> StackState {
+  let all = |state: ContainerStateStatusEnum| {
+    containers.iter().all(|container| container.state == state)
+  };
+  if all(ContainerStateStatusEnum::Running) {
+    StackState::Running
+  } else if all(ContainerStateStatusEnum::Paused) {
+    StackState::Paused
+  } else if all(ContainerStateStatusEnum::Exited) {
+    StackState::Stopped
+  } else if all(ContainerStateStatusEnum::Restarting) {
+    StackState::Restarting
+  } else if all(ContainerStateStatusEnum::Dead) {
+    StackState::Dead
+  } else if all(ContainerStateStatusEnum::Removing) {
+    StackState::Removing
+  } else {
+    // Mix of states
+    StackState::Unhealthy
   }
-  let stopped = containers.iter().all(|container| {
-    container.state == ContainerStateStatusEnum::Exited
-  });
-  if stopped {
-    return StackState::Stopped;
-  }
-  let restarting = containers.iter().all(|container| {
-    container.state == ContainerStateStatusEnum::Restarting
-  });
-  if restarting {
-    return StackState::Restarting;
-  }
-  let dead = containers.iter().all(|container| {
-    container.state == ContainerStateStatusEnum::Dead
-  });
-  if dead {
-    return StackState::Dead;
-  }
-  let removing = containers.iter().all(|container| {
-    container.state == ContainerStateStatusEnum::Removing
-  });
-  if removing {
-    return StackState::Removing;
-  }
-  StackState::Unhealthy
 }
 
 pub async fn get_stack_state(
@@ -620,4 +643,230 @@ pub async fn find_oidc_user(
     })
     .await
     .context("Failed at find user query from database")
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::docker::container::HealthStatusEnum;
+
+  use super::*;
+
+  fn service(name: &str) -> StackServiceNames {
+    StackServiceNames {
+      service_name: name.to_string(),
+      container_name: format!("stack-{name}"),
+      ..Default::default()
+    }
+  }
+
+  fn container(
+    name: &str,
+    state: ContainerStateStatusEnum,
+    health: HealthStatusEnum,
+  ) -> ContainerListItem {
+    ContainerListItem {
+      name: name.to_string(),
+      state,
+      health,
+      ..Default::default()
+    }
+  }
+
+  fn states(
+    ignore_services: &[String],
+    services: &[StackServiceNames],
+    containers: &[ContainerListItem],
+  ) -> (StackState, StackState) {
+    let StackStates {
+      state,
+      lifecycle_state,
+    } = get_stack_state_from_containers(
+      ignore_services,
+      services,
+      containers,
+    );
+    (state, lifecycle_state)
+  }
+
+  #[test]
+  fn all_running_healthy_is_running() {
+    let services = [service("web"), service("db")];
+    let containers = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Healthy,
+      ),
+      // No healthcheck configured
+      container(
+        "stack-db-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::None,
+      ),
+    ];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Running, StackState::Running)
+    );
+  }
+
+  #[test]
+  fn running_unhealthy_container_is_unhealthy_but_lifecycle_running()
+  {
+    let services = [service("web"), service("db")];
+    let containers = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Unhealthy,
+      ),
+      container(
+        "stack-db-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Healthy,
+      ),
+    ];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Unhealthy, StackState::Running)
+    );
+  }
+
+  #[test]
+  fn unhealthy_ignored_service_is_running() {
+    let ignore_services = [String::from("init")];
+    let services = [service("web"), service("init")];
+    let containers = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Healthy,
+      ),
+      container(
+        "stack-init-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Unhealthy,
+      ),
+    ];
+    assert_eq!(
+      states(&ignore_services, &services, &containers),
+      (StackState::Running, StackState::Running)
+    );
+  }
+
+  /// Existing behavior: ignored services' container state is also excluded.
+  #[test]
+  fn exited_ignored_service_is_running() {
+    let ignore_services = [String::from("init")];
+    let services = [service("web"), service("init")];
+    let containers = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Healthy,
+      ),
+      container(
+        "stack-init-1",
+        ContainerStateStatusEnum::Exited,
+        HealthStatusEnum::None,
+      ),
+    ];
+    assert_eq!(
+      states(&ignore_services, &services, &containers),
+      (StackState::Running, StackState::Running)
+    );
+  }
+
+  #[test]
+  fn starting_health_is_running() {
+    let services = [service("web")];
+    let containers = [container(
+      "stack-web-1",
+      ContainerStateStatusEnum::Running,
+      HealthStatusEnum::Starting,
+    )];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Running, StackState::Running)
+    );
+  }
+
+  #[test]
+  fn empty_health_from_older_periphery_is_running() {
+    let services = [service("web")];
+    let containers = [container(
+      "stack-web-1",
+      ContainerStateStatusEnum::Running,
+      HealthStatusEnum::Empty,
+    )];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Running, StackState::Running)
+    );
+  }
+
+  #[test]
+  fn missing_service_container_is_unhealthy() {
+    let services = [service("web"), service("db")];
+    let containers = [container(
+      "stack-web-1",
+      ContainerStateStatusEnum::Running,
+      HealthStatusEnum::Healthy,
+    )];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Unhealthy, StackState::Unhealthy)
+    );
+  }
+
+  #[test]
+  fn mixed_states_is_unhealthy_in_both() {
+    let services = [service("web"), service("db")];
+    let containers = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Healthy,
+      ),
+      container(
+        "stack-db-1",
+        ContainerStateStatusEnum::Exited,
+        HealthStatusEnum::None,
+      ),
+    ];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Unhealthy, StackState::Unhealthy)
+    );
+  }
+
+  #[test]
+  fn all_exited_is_stopped() {
+    let services = [service("web"), service("db")];
+    let containers = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Exited,
+        HealthStatusEnum::None,
+      ),
+      container(
+        "stack-db-1",
+        ContainerStateStatusEnum::Exited,
+        HealthStatusEnum::None,
+      ),
+    ];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Stopped, StackState::Stopped)
+    );
+  }
+
+  #[test]
+  fn no_containers_is_down() {
+    let services = [service("web")];
+    assert_eq!(
+      states(&[], &services, &[]),
+      (StackState::Down, StackState::Down)
+    );
+  }
 }

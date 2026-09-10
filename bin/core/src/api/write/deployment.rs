@@ -519,7 +519,9 @@ pub async fn check_deployment_for_update_inner(
     deployment_status_cache()
       .get(&deployment.id)
       .await
-      .map(|s| (s.curr.state, s.curr.image_digests.clone()))
+      .map(|s| {
+        (s.curr.lifecycle_state, s.curr.image_digests.clone())
+      })
   else {
     alert_cache.remove(&deployment.id).await;
     return Ok(CheckDeploymentForUpdateResponse {
@@ -528,8 +530,9 @@ pub async fn check_deployment_for_update_inner(
     });
   };
 
-  // If not running or latest digest matches current, early return
-  if !matches!(state, DeploymentState::Running)
+  // If not running (ignoring healthcheck results, an update may be the fix)
+  // or latest digest matches current, early return
+  if state != DeploymentState::Running
     || !latest_digest.update_available(&current_digests)
   {
     alert_cache.remove(&deployment.id).await;

@@ -256,8 +256,8 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
         continue;
       };
 
-      // Only check running stacks.
-      if !matches!(status.curr.state, StackState::Running) {
+      // Only check running stacks (ignoring healthcheck results).
+      if status.curr.lifecycle_state != StackState::Running {
         continue;
       }
 
@@ -336,8 +336,8 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
         continue;
       };
 
-      // Only check running deployments.
-      if !matches!(status.curr.state, DeploymentState::Running) {
+      // Only check running deployments (ignoring healthcheck results).
+      if status.curr.lifecycle_state != DeploymentState::Running {
         continue;
       }
 

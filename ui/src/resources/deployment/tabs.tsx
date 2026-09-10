@@ -8,6 +8,7 @@ import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import { Tabs } from "@mantine/core";
 import { deploymentStateIntention } from "@/lib/color";
+import { deploymentIsUp } from "@/lib/utils";
 import DeploymentConfig from "./config";
 import LogSection from "@/components/log-section";
 import TerminalSection from "@/components/terminal/section";
@@ -42,7 +43,7 @@ export default function DeploymentTabs({ id }: { id: string }) {
   const terminalDisabled =
     !specificTerminal ||
     containerTerminalsDisabled ||
-    state !== Types.DeploymentState.Running ||
+    !deploymentIsUp(state) ||
     !!info?.swarm_id;
 
   const view =

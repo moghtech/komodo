@@ -220,7 +220,9 @@ impl PrintTable for ContainerListItem {
     }
   }
   fn row(self, links: bool) -> Vec<Cell> {
+    let unhealthy = self.is_unhealthy();
     let color = match self.state {
+      ContainerStateStatusEnum::Running if unhealthy => Color::Red,
       ContainerStateStatusEnum::Running => Color::Green,
       ContainerStateStatusEnum::Paused => Color::DarkYellow,
       ContainerStateStatusEnum::Empty => Color::Grey,
@@ -252,9 +254,13 @@ impl PrintTable for ContainerListItem {
     let image = self.image.as_deref().unwrap_or("Unknown");
     let mut res = vec![
       Cell::new(self.name.clone()).add_attribute(Attribute::Bold),
-      Cell::new(self.state.to_string())
-        .fg(color)
-        .add_attribute(Attribute::Bold),
+      Cell::new(if unhealthy {
+        format!("{} (unhealthy)", self.state)
+      } else {
+        self.state.to_string()
+      })
+      .fg(color)
+      .add_attribute(Attribute::Bold),
       Cell::new(self.server_name.as_deref().unwrap_or("Unknown")),
       ports,
       Cell::new(networks.join(", ")),

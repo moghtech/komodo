@@ -2,7 +2,11 @@ import { useEffect, useState } from "react";
 import { Group, Select, Stack, Text } from "@mantine/core";
 import { useExecute, useInvalidate, useListItem, useRead } from "@/lib/hooks";
 import { Types } from "komodo_client";
-import { EXECUTION_ACTION_STATE_REQUERY_MS, parseKeyValue } from "@/lib/utils";
+import {
+  EXECUTION_ACTION_STATE_REQUERY_MS,
+  deploymentIsUp,
+  parseKeyValue,
+} from "@/lib/utils";
 import { useDeployment } from ".";
 import { ICONS } from "@/lib/icons";
 import { ConfirmButton } from "mogh_ui";
@@ -197,7 +201,7 @@ export function RestartDeployment({ id }: DeploymentId) {
 
   if (!deployment || deployment.info.swarm_id) return null;
 
-  if (state !== Types.DeploymentState.Running) {
+  if (!deploymentIsUp(state)) {
     return null;
   }
 
@@ -363,7 +367,7 @@ export function PauseUnpauseDeployment({ id }: DeploymentId) {
       </ConfirmButton>
     );
   }
-  if (state === Types.DeploymentState.Running) {
+  if (deploymentIsUp(state)) {
     return (
       <ConfirmModalWithDisable
         confirmText={deployment.name}

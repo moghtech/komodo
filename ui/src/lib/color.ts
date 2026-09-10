@@ -164,9 +164,24 @@ export function deploymentStateIntention(
   }
 }
 
+/** Running, but the Docker healthcheck reports `unhealthy`. */
+export function isContainerUnhealthy(
+  state?: Types.ContainerStateStatusEnum,
+  health?: Types.HealthStatusEnum,
+) {
+  return (
+    state === Types.ContainerStateStatusEnum.Running &&
+    health === Types.HealthStatusEnum.Unhealthy
+  );
+}
+
 export function containerStateIntention(
   state?: Types.ContainerStateStatusEnum,
+  health?: Types.HealthStatusEnum,
 ): ColorIntention {
+  if (isContainerUnhealthy(state, health)) {
+    return "Critical";
+  }
   switch (state) {
     case undefined:
       return "None";

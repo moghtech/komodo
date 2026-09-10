@@ -11,6 +11,7 @@ import { Types } from "komodo_client";
 import DockerResourceLink from "./link";
 import { StatusBadge } from "mogh_ui";
 import { containerStateIntention } from "@/lib/color";
+import { fmtContainerState } from "@/lib/formatting";
 import ContainerPorts from "@/components/docker/container-ports";
 import { SearchInput } from "mogh_ui";
 import { DividedChildren } from "mogh_ui";
@@ -112,10 +113,11 @@ export default function ContainersSection({
                 ),
                 cell: ({ row }) => {
                   const state = row.original?.state;
+                  const health = row.original?.health;
                   return (
                     <StatusBadge
-                      text={state}
-                      intent={containerStateIntention(state)}
+                      text={fmtContainerState(state, health)}
+                      intent={containerStateIntention(state, health)}
                     />
                   );
                 },

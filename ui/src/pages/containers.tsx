@@ -1,6 +1,7 @@
 import ContainerPorts from "@/components/docker/container-ports";
 import DockerResourceLink from "@/components/docker/link";
 import { containerStateIntention } from "@/lib/color";
+import { fmtContainerState } from "@/lib/formatting";
 import {
   useDebouncedTermSearch,
   useDockerSelectionState,
@@ -137,10 +138,11 @@ export default function Containers() {
             ),
             cell: ({ row }) => {
               const state = row.original?.state;
+              const health = row.original?.health;
               return (
                 <StatusBadge
-                  text={state}
-                  intent={containerStateIntention(state)}
+                  text={fmtContainerState(state, health)}
+                  intent={containerStateIntention(state, health)}
                 />
               );
             },

@@ -13,7 +13,7 @@ use komodo_client::entities::{
     DeploymentListItemInfo, DeploymentQuerySpecifics,
     DeploymentState, PartialDeploymentConfig, conversions_from_str,
   },
-  environment_vars_from_str, optional_string,
+  environment_vars_from_str, komodo_timestamp, optional_string,
   permission::{
     PermissionLevel, PermissionLevelAndSpecifics, SpecificPermission,
   },
@@ -388,6 +388,19 @@ impl super::KomodoResource for Deployment {
     _update: &mut Update,
   ) -> anyhow::Result<()> {
     deployment_status_cache().remove(&resource.id).await;
+    // Resolve any open alerts on the deployment, they will
+    // never be resolved by the monitor once it is deleted.
+    db_client()
+      .alerts
+      .update_many(
+        doc! { "target.type": "Deployment", "target.id": &resource.id },
+        doc! { "$set": {
+          "resolved": true,
+          "resolved_ts": komodo_timestamp()
+        } },
+      )
+      .await
+      .context("failed to resolve open alerts for deleted deployment")?;
     Ok(())
   }
 }

@@ -78,6 +78,8 @@ pub fn action_states() -> &'static ActionStates {
 #[derive(Default, Debug)]
 pub struct History<Curr: Default, Prev> {
   pub curr: Curr,
+  /// For the Stack / Deployment status caches,
+  /// this is the previous lifecycle state.
   pub prev: Option<Prev>,
 }
 
@@ -126,8 +128,11 @@ pub fn server_status_cache() -> &'static ServerStatusCache {
 pub struct CachedStackStatus {
   /// The stack id
   pub id: String,
-  /// The stack state
+  /// The stack state, considering healthcheck results.
   pub state: StackState,
+  /// The stack state, ignoring healthcheck results.
+  /// Used to decide whether a redeploy / update would change anything.
+  pub lifecycle_state: StackState,
   /// The services connected to the stack
   pub services: Vec<StackService>,
 }
@@ -145,7 +150,11 @@ pub fn stack_status_cache() -> &'static StackStatusCache {
 pub struct CachedDeploymentStatus {
   /// The deployment id
   pub id: String,
+  /// The deployment state, considering healthcheck results.
   pub state: DeploymentState,
+  /// The deployment state, ignoring healthcheck results.
+  /// Used to decide whether a redeploy / update would change anything.
+  pub lifecycle_state: DeploymentState,
   pub container: Option<ContainerListItem>,
   pub service: Option<SwarmServiceListItem>,
   pub image_digests: Option<Vec<ImageDigest>>,

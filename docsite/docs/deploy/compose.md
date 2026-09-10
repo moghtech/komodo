@@ -32,7 +32,7 @@ LOG_LEVEL = info
 | `auto_pull` | Run `docker compose pull --ignore-buildable` before deploying. Services with a `build` section are skipped. | `true` |
 | `force_recreate` | Pass `--force-recreate` to `docker compose up`, recreating containers even when the compose config and images are unchanged. Keeps the project network and anonymous volumes. | `false` |
 | `destroy_before_deploy` | Run `docker compose down` before `docker compose up`. Tears down the whole project, including its network and anonymous volumes. On a partial (per service) deploy, just the given services are removed (`compose rm -sf`), keeping the project network and any services which `depends_on` them running. | `false` |
-| `ignore_services` | Services to exclude from health checks (e.g. init containers that exit after startup). | `[]` |
+| `ignore_services` | Services to exclude when computing the Stack state (container state and healthcheck results), e.g. init containers that exit after startup. | `[]` |
 | `git_provider` | Git provider domain. | `github.com` |
 | `git_account` | Git provider account for private repos. | — |
 | `repo` | Repository in `owner/repo` format. | — |
@@ -53,6 +53,19 @@ Stacks support three ways to provide compose files:
 ## Importing Existing Projects
 
 To import a running compose project, create a Stack in Komodo with access to the same compose files and attach the correct Server. Komodo matches projects by compose project name — if the running project name differs from the Stack name, set a custom `project_name` in the config. Run `docker compose ls` on the host to find existing project names.
+
+## Stack State
+
+The Stack state is derived from the containers of each service, excluding any listed in `ignore_services`:
+
+- **Running**: all containers are running, and none has a failing healthcheck.
+- **Unhealthy**: the containers are in a mix of states, a service is missing its container, or a running container's Docker `healthcheck` reports `unhealthy`. A healthcheck that is still `starting` counts as running.
+- **Stopped**, **Paused**, etc.: all containers share that state.
+- **Down**: no containers exist for the project.
+
+Changes to the lifecycle state (containers starting, stopping, crashing) trigger a `StackStateChange` alert when `send_alerts` is enabled. Failing healthchecks instead open a `StackUnhealthy` alert once a service has been unhealthy for the core `unhealthy_alert_dwell` (default `1-min`), listing the unhealthy services, and resolve it once all healthchecks pass again. Services in `ignore_services` are excluded. In Swarm mode, a service counts as unhealthy while its tasks don't match their desired state.
+
+Resource Syncs, update checks and auto update use the lifecycle state, so a Stack with a failing healthcheck is redeployed by a Sync only when its config or files changed, and still receives image updates.
 
 ## Deploying to a Swarm
 

@@ -432,6 +432,14 @@ content_security_policy = ""
 ## Default: 15-sec
 monitoring_interval = "15-sec"
 
+## How long a container must be continuously unhealthy (failing its Docker healthcheck)
+## before a ContainerUnhealthy / StackUnhealthy alert is opened.
+## Dampens alerts from healthchecks which flap between healthy and unhealthy.
+## Env: KOMODO_UNHEALTHY_ALERT_DWELL
+## Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html
+## Default: 1-min
+unhealthy_alert_dwell = "1-min"
+
 ## Interval at which to poll Resources for any updates / automated actions.
 ## Env: KOMODO_RESOURCE_POLL_INTERVAL
 ## Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html

@@ -1490,7 +1490,10 @@ export enum DeploymentState {
 	Exited = "exited",
 	/** Server mode only. Container is dead */
 	Dead = "dead",
-	/** Swarm mode only. Some tasks don't match their desired state. */
+	/**
+	 * Swarm mode: Some tasks don't match their desired state.
+	 * Server mode: Container is running, but its healthcheck reports `unhealthy`.
+	 */
 	Unhealthy = "unhealthy",
 	/** The deployment is not deployed (no matching Container / Service) */
 	NotDeployed = "not_deployed",
@@ -1726,6 +1729,26 @@ export type AlertData =
 	/** The current container state */
 	to: DeploymentState;
 }}
+	/**
+	 * A Deployment's container is running, but its Docker healthcheck reports unhealthy.
+	 * In Swarm mode, the service's tasks don't match their desired state.
+	 * Opened once the deployment has been continuously unhealthy for `unhealthy_alert_dwell`,
+	 * and resolved once it is healthy again.
+	 */
+	| { type: "ContainerUnhealthy", data: {
+	/** The id of the deployment */
+	id: string;
+	/** The name of the deployment */
+	name: string;
+	/** The server id of server that the deployment is on */
+	server_id?: string;
+	/** The server name */
+	server_name?: string;
+	/** The swarm id of swarm that the deployment is on */
+	swarm_id?: string;
+	/** The swarm name */
+	swarm_name?: string;
+}}
 	/** A Deployment has an image update available */
 	| { type: "DeploymentImageUpdateAvailable", data: {
 	/** The id of the deployment */
@@ -1778,6 +1801,28 @@ export type AlertData =
 	from: StackState;
 	/** The current stack state */
 	to: StackState;
+}}
+	/**
+	 * One or more of a Stack's containers are running, but their Docker healthcheck reports unhealthy.
+	 * In Swarm mode, some services' tasks don't match their desired state.
+	 * Opened once a service has been continuously unhealthy for `unhealthy_alert_dwell`,
+	 * and resolved once all services are healthy again.
+	 */
+	| { type: "StackUnhealthy", data: {
+	/** The id of the stack */
+	id: string;
+	/** The name of the stack */
+	name: string;
+	/** The server id of server that the stack is on */
+	server_id?: string;
+	/** The server name */
+	server_name?: string;
+	/** The swarm id of swarm that the stack is on */
+	swarm_id?: string;
+	/** The swarm name */
+	swarm_name?: string;
+	/** The unhealthy services */
+	services: string[];
 }}
 	/** A Stack has an image update available */
 	| { type: "StackImageUpdateAvailable", data: {
@@ -2728,7 +2773,8 @@ export interface StackConfig {
 	compose_cmd_wrapper_include: string[];
 	/**
 	 * Ignore certain services declared in the compose file when checking
-	 * the stack status. For example, an init service might be exited, but the
+	 * the stack status (container state and healthcheck results).
+	 * For example, an init service might be exited, but the
 	 * stack should be healthy. This init service should be in `ignore_services`
 	 */
 	ignore_services?: string[];
@@ -5084,6 +5130,12 @@ export interface ContainerListItem {
 	state: ContainerStateStatusEnum;
 	/** Additional human-readable status of this container (e.g. `Exit 0`) */
 	status?: string;
+	/**
+	 * The healthcheck status of this container.
+	 * `none` if no healthcheck is configured,
+	 * `Empty` if reported by an older Periphery.
+	 */
+	health?: HealthStatusEnum;
 	/** The network mode */
 	network_mode?: string;
 	/** The network names attached to container */
@@ -5111,7 +5163,10 @@ export type ListAllContainersResponse = ContainerListItem[];
 export enum StackServiceState {
 	/** (Swarm) All tasks OK */
 	Healthy = "Healthy",
-	/** (Swarm) Some tasks don't match desired state */
+	/**
+	 * (Swarm) Some tasks don't match desired state.
+	 * (Container) Container is running, but its healthcheck reports `unhealthy`.
+	 */
 	Unhealthy = "Unhealthy",
 	/** (Swarm) All tasks down. */
 	Down = "Down",
@@ -5676,7 +5731,10 @@ export enum StackState {
 	Dead = "dead",
 	/** All containers are removing */
 	Removing = "removing",
-	/** The containers are in a mix of states */
+	/**
+	 * The containers are in a mix of states, a service is missing its container,
+	 * or a running container's healthcheck reports `unhealthy`.
+	 */
 	Unhealthy = "unhealthy",
 	/** The stack is not deployed */
 	Down = "down",

@@ -18,7 +18,7 @@ use crate::{
 
 use super::{
   TerminationSignal, Version,
-  docker::container::ContainerStateStatusEnum,
+  docker::container::{ContainerListItem, ContainerStateStatusEnum},
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
@@ -523,13 +523,25 @@ pub enum DeploymentState {
   Exited,
   /// Server mode only. Container is dead
   Dead,
-  /// Swarm mode only. Some tasks don't match their desired state.
+  /// Swarm mode: Some tasks don't match their desired state.
+  /// Server mode: Container is running, but its healthcheck reports `unhealthy`.
   Unhealthy,
   /// The deployment is not deployed (no matching Container / Service)
   NotDeployed,
   /// Server / Swarm not reachable for status
   #[default]
   Unknown,
+}
+
+impl DeploymentState {
+  /// The container / service is up: `Running`, or `Unhealthy`
+  /// (running, but failing its healthcheck / some Swarm tasks not matching desired state).
+  pub fn is_up(&self) -> bool {
+    matches!(
+      self,
+      DeploymentState::Running | DeploymentState::Unhealthy
+    )
+  }
 }
 
 impl From<ContainerStateStatusEnum> for DeploymentState {
@@ -546,6 +558,17 @@ impl From<ContainerStateStatusEnum> for DeploymentState {
       ContainerStateStatusEnum::Removing => DeploymentState::Removing,
       ContainerStateStatusEnum::Exited => DeploymentState::Exited,
       ContainerStateStatusEnum::Dead => DeploymentState::Dead,
+    }
+  }
+}
+
+/// The effective state of a container, considering healthcheck results.
+impl From<&ContainerListItem> for DeploymentState {
+  fn from(container: &ContainerListItem) -> Self {
+    if container.is_unhealthy() {
+      DeploymentState::Unhealthy
+    } else {
+      container.state.into()
     }
   }
 }

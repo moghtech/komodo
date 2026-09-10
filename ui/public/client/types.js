@@ -265,7 +265,10 @@ export var DeploymentState;
     DeploymentState["Exited"] = "exited";
     /** Server mode only. Container is dead */
     DeploymentState["Dead"] = "dead";
-    /** Swarm mode only. Some tasks don't match their desired state. */
+    /**
+     * Swarm mode: Some tasks don't match their desired state.
+     * Server mode: Container is running, but its healthcheck reports `unhealthy`.
+     */
     DeploymentState["Unhealthy"] = "unhealthy";
     /** The deployment is not deployed (no matching Container / Service) */
     DeploymentState["NotDeployed"] = "not_deployed";
@@ -708,7 +711,10 @@ export var StackServiceState;
 (function (StackServiceState) {
     /** (Swarm) All tasks OK */
     StackServiceState["Healthy"] = "Healthy";
-    /** (Swarm) Some tasks don't match desired state */
+    /**
+     * (Swarm) Some tasks don't match desired state.
+     * (Container) Container is running, but its healthcheck reports `unhealthy`.
+     */
     StackServiceState["Unhealthy"] = "Unhealthy";
     /** (Swarm) All tasks down. */
     StackServiceState["Down"] = "Down";
@@ -797,7 +803,10 @@ export var StackState;
     StackState["Dead"] = "dead";
     /** All containers are removing */
     StackState["Removing"] = "removing";
-    /** The containers are in a mix of states */
+    /**
+     * The containers are in a mix of states, a service is missing its container,
+     * or a running container's healthcheck reports `unhealthy`.
+     */
     StackState["Unhealthy"] = "unhealthy";
     /** The stack is not deployed */
     StackState["Down"] = "down";

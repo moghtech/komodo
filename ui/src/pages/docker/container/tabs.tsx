@@ -1,7 +1,10 @@
-import { containerStateIntention } from "@/lib/color";
 import { usePermissions } from "@/lib/hooks";
 import { useServer } from "@/resources/server";
-import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
+import {
+  ColorIntention,
+  MobileFriendlyTabsSelector,
+  TabNoContent,
+} from "mogh_ui";
 import { Tabs } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
@@ -17,6 +20,7 @@ export interface ContainerTabsProps {
   server: string;
   container: string;
   state: Types.ContainerStateStatusEnum;
+  intent: ColorIntention;
   inspect: Types.Container | undefined;
 }
 
@@ -24,6 +28,7 @@ export default function ContainerTabs({
   server,
   container,
   state,
+  intent,
   inspect,
 }: ContainerTabsProps) {
   const [_view, setView] = useLocalStorage<ContainerTabsView>({
@@ -120,7 +125,7 @@ export default function ContainerTabs({
   }
 
   return (
-    <Tabs color={containerStateIntention(state)} value={view}>
+    <Tabs color={intent} value={view}>
       {View}
     </Tabs>
   );

@@ -15,10 +15,12 @@ const ALERT_TYPES: Types.AlertData["type"][] = [
   "SwarmUnhealthy",
   // Stack
   "StackStateChange",
+  "StackUnhealthy",
   "StackImageUpdateAvailable",
   "StackAutoUpdated",
   // Deployment
   "ContainerStateChange",
+  "ContainerUnhealthy",
   "DeploymentImageUpdateAvailable",
   "DeploymentAutoUpdated",
   // Misc

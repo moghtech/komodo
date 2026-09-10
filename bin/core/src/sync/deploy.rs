@@ -351,7 +351,9 @@ fn build_cache_for_deployment<'a>(
       .get_or_insert_default(&original.id)
       .await
       .curr;
-    let state = status.state;
+    // The lifecycle state ignores healthcheck results, so a running
+    // container failing its healthcheck only redeploys if its config changed.
+    let state = status.lifecycle_state;
 
     match state {
       DeploymentState::Unknown => {
@@ -557,7 +559,9 @@ fn build_cache_for_stack<'a>(
       .get_or_insert_default(&original.id)
       .await
       .curr;
-    let state = status.state;
+    // The lifecycle state ignores healthcheck results, so a running
+    // container failing its healthcheck only redeploys if its config changed.
+    let state = status.lifecycle_state;
 
     match state {
       StackState::Unknown => {

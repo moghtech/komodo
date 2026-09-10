@@ -35,6 +35,22 @@ impl DockerClient {
           .context("no names on container (empty vec)")?
           .replace('/', "");
         let stats = stats.get(&name).cloned();
+        let health = container
+          .health
+          .and_then(|health| health.status)
+          .filter(|status| {
+            *status
+              != bollard::config::ContainerSummaryHealthStatusEnum::EMPTY
+          })
+          .map(convert_summary_health_status)
+          .unwrap_or_else(|| {
+            // Docker API < 1.52 and the Podman compat API don't include
+            // `Health` in the container summary (or leave it empty).
+            // Fall back to the status suffix.
+            parse_health_from_status(
+              container.status.as_deref().unwrap_or_default(),
+            )
+          });
         anyhow::Ok(ContainerListItem {
           server_id: None,
           server_name: None,
@@ -50,6 +66,7 @@ impl DockerClient {
             container.state.context("no container state")?,
           ),
           status: container.status,
+          health,
           network_mode: container
             .host_config
             .and_then(|config| config.network_mode),
@@ -567,6 +584,43 @@ fn convert_health_status(
   }
 }
 
+fn convert_summary_health_status(
+  status: bollard::config::ContainerSummaryHealthStatusEnum,
+) -> HealthStatusEnum {
+  match status {
+    bollard::config::ContainerSummaryHealthStatusEnum::EMPTY => {
+      HealthStatusEnum::Empty
+    }
+    bollard::config::ContainerSummaryHealthStatusEnum::NONE => {
+      HealthStatusEnum::None
+    }
+    bollard::config::ContainerSummaryHealthStatusEnum::STARTING => {
+      HealthStatusEnum::Starting
+    }
+    bollard::config::ContainerSummaryHealthStatusEnum::HEALTHY => {
+      HealthStatusEnum::Healthy
+    }
+    bollard::config::ContainerSummaryHealthStatusEnum::UNHEALTHY => {
+      HealthStatusEnum::Unhealthy
+    }
+  }
+}
+
+/// Docker formats the status of a running container with a healthcheck as
+/// `Up <duration> (healthy|unhealthy|health: starting)`.
+/// Anything else (no healthcheck, not running) resolves to `None`.
+fn parse_health_from_status(status: &str) -> HealthStatusEnum {
+  if status.ends_with("(healthy)") {
+    HealthStatusEnum::Healthy
+  } else if status.ends_with("(unhealthy)") {
+    HealthStatusEnum::Unhealthy
+  } else if status.ends_with("(health: starting)") {
+    HealthStatusEnum::Starting
+  } else {
+    HealthStatusEnum::None
+  }
+}
+
 fn convert_health_check_result(
   check: bollard::config::HealthcheckResult,
 ) -> HealthcheckResult {
@@ -631,6 +685,34 @@ fn convert_isolation_mode(
     }
     bollard::config::HostConfigIsolationEnum::HYPERV => {
       HostConfigIsolationEnum::Hyperv
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parses_health_from_docker_status() {
+    let cases = [
+      ("Up 3 hours (healthy)", HealthStatusEnum::Healthy),
+      (
+        "Up 5 seconds (health: starting)",
+        HealthStatusEnum::Starting,
+      ),
+      ("Up 2 minutes (unhealthy)", HealthStatusEnum::Unhealthy),
+      ("Up 3 hours", HealthStatusEnum::None),
+      ("Exited (1) 5 minutes ago", HealthStatusEnum::None),
+      ("Up 3 hours (Paused)", HealthStatusEnum::None),
+      ("", HealthStatusEnum::None),
+    ];
+    for (status, expected) in cases {
+      assert_eq!(
+        parse_health_from_status(status),
+        expected,
+        "status: {status:?}"
+      );
     }
   }
 }

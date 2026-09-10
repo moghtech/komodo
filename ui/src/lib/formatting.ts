@@ -1,5 +1,6 @@
 import { Types } from "komodo_client";
 import { UsableResource } from "@/resources";
+import { isContainerUnhealthy } from "@/lib/color";
 
 export const fmtVersion = (version: Types.Version | undefined) => {
   if (!version) return "...";
@@ -13,6 +14,20 @@ export function fmtResourceType(type: UsableResource) {
     return "Resource Sync";
   }
   return type;
+}
+
+/**
+ * The container state for display, including the healthcheck
+ * status when it is `unhealthy`, e.g. `running (unhealthy)`.
+ */
+export function fmtContainerState(
+  state: Types.ContainerStateStatusEnum | undefined,
+  health?: Types.HealthStatusEnum,
+): string | undefined {
+  if (isContainerUnhealthy(state, health)) {
+    return `${state} (unhealthy)`;
+  }
+  return state;
 }
 
 export function fmtUtcOffset(tz: Types.IanaTimezone): string {

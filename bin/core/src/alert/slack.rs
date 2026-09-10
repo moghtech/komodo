@@ -301,6 +301,44 @@ pub async fn send_alert(
       ];
       (text, blocks.into())
     }
+    AlertData::ContainerUnhealthy {
+      id,
+      name,
+      server_id: _server_id,
+      server_name,
+      swarm_id: _swarm_id,
+      swarm_name,
+    } => {
+      let target = if let Some(swarm) = swarm_name {
+        format!("\nswarm: *{swarm}*")
+      } else if let Some(server) = server_name {
+        format!("\nserver: *{server}*")
+      } else {
+        String::new()
+      };
+      let reason = super::unhealthy_reason(swarm_name);
+      let (text, message) = match alert.level {
+        SeverityLevel::Ok => (
+          format!("{level} | Deployment *{name}* is *healthy* again"),
+          format!("Deployment *{name}* is *healthy* again{target}"),
+        ),
+        _ => (
+          format!("{level} | Deployment *{name}* is *unhealthy* 🤒"),
+          format!(
+            "Deployment *{name}* is *unhealthy* 🤒 ({reason}){target}"
+          ),
+        ),
+      };
+      let blocks = vec![
+        Block::header(level),
+        Block::section(message),
+        Block::section(resource_link(
+          ResourceTargetVariant::Deployment,
+          id,
+        )),
+      ];
+      (text, blocks.into())
+    }
     AlertData::DeploymentImageUpdateAvailable {
       id,
       name,
@@ -379,6 +417,50 @@ pub async fn send_alert(
       let blocks = vec![
         Block::header(text.clone()),
         Block::section(format!("{target}previous: *{from}*",)),
+        Block::section(resource_link(
+          ResourceTargetVariant::Stack,
+          id,
+        )),
+      ];
+      (text, blocks.into())
+    }
+    AlertData::StackUnhealthy {
+      id,
+      name,
+      server_id: _server_id,
+      server_name,
+      swarm_id: _swarm_id,
+      swarm_name,
+      services,
+    } => {
+      let target = if let Some(swarm) = swarm_name {
+        format!("\nswarm: *{swarm}*")
+      } else if let Some(server) = server_name {
+        format!("\nserver: *{server}*")
+      } else {
+        String::new()
+      };
+      let reason = super::unhealthy_reason(swarm_name);
+      let (text, message) = match alert.level {
+        SeverityLevel::Ok => (
+          format!("{level} | Stack *{name}* is *healthy* again"),
+          format!("Stack *{name}* is *healthy* again{target}"),
+        ),
+        _ => {
+          let services = services.join(", ");
+          (
+            format!(
+              "{level} | Stack *{name}* has *unhealthy* services 🤒"
+            ),
+            format!(
+              "Stack *{name}* has *unhealthy* services 🤒 ({reason}){target}\nservices: *{services}*"
+            ),
+          )
+        }
+      };
+      let blocks = vec![
+        Block::header(level),
+        Block::section(message),
         Block::section(resource_link(
           ResourceTargetVariant::Stack,
           id,

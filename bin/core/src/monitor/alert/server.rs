@@ -1,31 +1,23 @@
-use std::{
-  collections::HashMap, path::PathBuf, str::FromStr, sync::OnceLock,
-};
+use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
 
 use anyhow::Context;
-use database::mongo_indexed::Indexed;
-use database::mungos::{
-  bulk_update::{self, BulkUpdate},
-  find::find_collect,
-  mongodb::bson::{doc, oid::ObjectId, to_bson},
-};
+use database::mungos::{find::find_collect, mongodb::bson::doc};
 use komodo_client::entities::{
   ResourceTarget,
   alert::{Alert, AlertData, AlertDataVariant, SeverityLevel},
-  komodo_timestamp, optional_string,
+  optional_string,
   server::{Server, ServerState},
 };
 
 use crate::{
-  alert::send_alerts,
   helpers::maintenance::is_in_maintenance,
-  monitor::alert::AlertBuffer,
+  monitor::alert::{
+    AlertBuffer, OpenAlertMap, SendAlerts, open_new_alerts,
+    resolve_alerts, update_alerts,
+  },
   state::{db_client, server_status_cache},
 };
 
-type SendAlerts = bool;
-type OpenAlertMap<T = AlertDataVariant> =
-  HashMap<ResourceTarget, HashMap<T, Alert>>;
 type OpenDiskAlertMap = OpenAlertMap<PathBuf>;
 
 /// Server alert buffer instance
@@ -655,156 +647,6 @@ pub async fn alert_servers(
     update_alerts(&alerts_to_update),
     resolve_alerts(&alerts_to_close),
   );
-}
-
-async fn open_new_alerts(alerts: &[(Alert, SendAlerts)]) {
-  if alerts.is_empty() {
-    return;
-  }
-
-  let db = db_client();
-
-  let open = || async {
-    let ids = db
-      .alerts
-      .insert_many(alerts.iter().map(|(alert, _)| alert))
-      .await?
-      .inserted_ids
-      .into_iter()
-      .filter_map(|(index, id)| {
-        alerts.get(index)?.1.then(|| id.as_object_id())
-      })
-      .flatten()
-      .collect::<Vec<_>>();
-    anyhow::Ok(ids)
-  };
-
-  let ids_to_send = match open().await {
-    Ok(ids) => ids,
-    Err(e) => {
-      error!("failed to open alerts on db | {e:?}");
-      return;
-    }
-  };
-
-  let alerts = match find_collect(
-    &db.alerts,
-    doc! { "_id": { "$in": ids_to_send } },
-    None,
-  )
-  .await
-  {
-    Ok(alerts) => alerts,
-    Err(e) => {
-      error!("failed to pull created alerts from mongo | {e:?}");
-      return;
-    }
-  };
-
-  send_alerts(&alerts).await
-}
-
-async fn update_alerts(alerts: &[(Alert, SendAlerts)]) {
-  if alerts.is_empty() {
-    return;
-  }
-
-  let open = || async {
-    let updates = alerts.iter().map(|(alert, _)| {
-        let update = BulkUpdate {
-          query: doc! { "_id": ObjectId::from_str(&alert.id).context("failed to convert alert id to ObjectId")? },
-          update: doc! { "$set": to_bson(alert).context("failed to convert alert to bson")? }
-        };
-        anyhow::Ok(update)
-      })
-      .filter_map(|update| match update {
-        Ok(update) => Some(update),
-        Err(e) => {
-          warn!("failed to generate bulk update for alert | {e:#}");
-          None
-        }
-      }).collect::<Vec<_>>();
-
-    bulk_update::bulk_update(
-      &db_client().db,
-      Alert::default_collection_name(),
-      &updates,
-      false,
-    )
-    .await
-    .context("failed to bulk update alerts")?;
-
-    anyhow::Ok(())
-  };
-
-  let alerts = alerts
-    .iter()
-    .filter(|(_, send)| *send)
-    .map(|(alert, _)| alert)
-    .cloned()
-    .collect::<Vec<_>>();
-
-  let (res, _) = tokio::join!(open(), send_alerts(&alerts));
-
-  if let Err(e) = res {
-    error!("failed to create alerts on db | {e:#}");
-  }
-}
-
-async fn resolve_alerts(alerts: &[(Alert, SendAlerts)]) {
-  if alerts.is_empty() {
-    return;
-  }
-
-  let close = || async move {
-    let alert_ids = alerts
-      .iter()
-      .map(|(alert, _)| {
-        ObjectId::from_str(&alert.id)
-          .context("failed to convert alert id to ObjectId")
-      })
-      .collect::<anyhow::Result<Vec<_>>>()?;
-
-    db_client()
-      .alerts
-      .update_many(
-        doc! { "_id": { "$in": &alert_ids } },
-        doc! {
-          "$set": {
-            "resolved": true,
-            "resolved_ts": komodo_timestamp()
-          }
-        },
-      )
-      .await
-      .context("failed to resolve alerts on db")
-      .inspect_err(|e| warn!("{e:#}"))
-      .ok();
-
-    let ts = komodo_timestamp();
-
-    let closed = alerts
-      .iter()
-      .filter(|(_, send)| *send)
-      .map(|(alert, _)| {
-        let mut alert = alert.clone();
-
-        alert.resolved = true;
-        alert.resolved_ts = Some(ts);
-        alert.level = SeverityLevel::Ok;
-
-        alert
-      })
-      .collect::<Vec<_>>();
-
-    send_alerts(&closed).await;
-
-    anyhow::Ok(())
-  };
-
-  if let Err(e) = close().await {
-    error!("failed to resolve alerts | {e:#?}");
-  }
 }
 
 async fn get_open_alerts()

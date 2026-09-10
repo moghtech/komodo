@@ -155,8 +155,6 @@ export function updateLogToHtml(log: string) {
   return convert_ansi.toHtml(sanitizeOnlySpan(log));
 }
 
-
-
 export function getUpdateQuery(target: Types.ResourceTarget, buildId?: string) {
   if (buildId) {
     return {
@@ -320,4 +318,19 @@ export function clearLocalDrafts() {
   } catch {
     // storage unavailable
   }
+}
+
+/** Running, or Unhealthy (running, but failing its healthcheck). */
+export function deploymentIsUp(state?: Types.DeploymentState) {
+  return (
+    state === Types.DeploymentState.Running ||
+    state === Types.DeploymentState.Unhealthy
+  );
+}
+
+/** Running, or Unhealthy (containers failing healthchecks, mixed, or missing). */
+export function stackIsUp(state?: Types.StackState) {
+  return (
+    state === Types.StackState.Running || state === Types.StackState.Unhealthy
+  );
 }

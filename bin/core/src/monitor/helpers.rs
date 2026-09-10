@@ -50,8 +50,10 @@ pub async fn insert_server_status(
 pub async fn insert_stacks_status_unknown(stacks: Vec<Stack>) {
   let status_cache = stack_status_cache();
   for stack in stacks {
-    let prev =
-      status_cache.get(&stack.id).await.map(|s| s.curr.state);
+    let prev = status_cache
+      .get(&stack.id)
+      .await
+      .map(|s| s.curr.lifecycle_state);
     status_cache
       .insert(
         stack.id.clone(),
@@ -59,6 +61,7 @@ pub async fn insert_stacks_status_unknown(stacks: Vec<Stack>) {
           curr: CachedStackStatus {
             id: stack.id,
             state: StackState::Unknown,
+            lifecycle_state: StackState::Unknown,
             services: Vec::new(),
           },
           prev,
@@ -74,8 +77,10 @@ pub async fn insert_deployments_status_unknown(
 ) {
   let status_cache = deployment_status_cache();
   for deployment in deployments {
-    let prev =
-      status_cache.get(&deployment.id).await.map(|s| s.curr.state);
+    let prev = status_cache
+      .get(&deployment.id)
+      .await
+      .map(|s| s.curr.lifecycle_state);
     status_cache
       .insert(
         deployment.id.clone(),
@@ -83,6 +88,7 @@ pub async fn insert_deployments_status_unknown(
           curr: CachedDeploymentStatus {
             id: deployment.id,
             state: DeploymentState::Unknown,
+            lifecycle_state: DeploymentState::Unknown,
             container: None,
             service: None,
             image_digests: None,

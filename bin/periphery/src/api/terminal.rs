@@ -519,7 +519,7 @@ async fn setup_execute_command_on_terminal(
     }
     anyhow::Ok(())
   };
-  
+
   tokio::select! {
     res = wait_for_start => res?,
     _ = terminal.cancel.cancelled() => {

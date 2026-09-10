@@ -26,7 +26,10 @@ export default function StackServiceLink({
   const intention: ColorIntention = service?.swarm_service?.State
     ? swarmStateIntention(service?.swarm_service?.State)
     : service?.container?.state
-      ? containerStateIntention(service?.container?.state)
+      ? containerStateIntention(
+          service?.container?.state,
+          service?.container?.health,
+        )
       : isUnknown
         ? "Unknown"
         : "Neutral";

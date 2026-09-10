@@ -148,6 +148,32 @@ pub async fn send_alert(
         "📦 Deployment **{name}** is now **{to}**{target}\nprevious: **{from}**\n{link}"
       )
     }
+    AlertData::ContainerUnhealthy {
+      id,
+      name,
+      server_id: _server_id,
+      server_name,
+      swarm_id: _swarm_id,
+      swarm_name,
+    } => {
+      let link = resource_link(ResourceTargetVariant::Deployment, id);
+      let target = if let Some(swarm) = swarm_name {
+        format!("\nswarm: **{swarm}**")
+      } else if let Some(server) = server_name {
+        format!("\nserver: **{server}**")
+      } else {
+        String::new()
+      };
+      let reason = super::unhealthy_reason(swarm_name);
+      match alert.level {
+        SeverityLevel::Ok => format!(
+          "{level} | Deployment **{name}** is **healthy** again{target}\n{link}"
+        ),
+        _ => format!(
+          "{level} | Deployment **{name}** is **unhealthy** 🤒 ({reason}){target}\n{link}"
+        ),
+      }
+    }
     AlertData::DeploymentImageUpdateAvailable {
       id,
       name,
@@ -212,6 +238,36 @@ pub async fn send_alert(
       format!(
         "🥞 Stack **{name}** is now {to}{target}\nprevious: **{from}**\n{link}"
       )
+    }
+    AlertData::StackUnhealthy {
+      id,
+      name,
+      server_id: _server_id,
+      server_name,
+      swarm_id: _swarm_id,
+      swarm_name,
+      services,
+    } => {
+      let link = resource_link(ResourceTargetVariant::Stack, id);
+      let target = if let Some(swarm) = swarm_name {
+        format!("\nswarm: **{swarm}**")
+      } else if let Some(server) = server_name {
+        format!("\nserver: **{server}**")
+      } else {
+        String::new()
+      };
+      let reason = super::unhealthy_reason(swarm_name);
+      match alert.level {
+        SeverityLevel::Ok => format!(
+          "{level} | Stack **{name}** is **healthy** again{target}\n{link}"
+        ),
+        _ => {
+          let services = services.join(", ");
+          format!(
+            "{level} | Stack **{name}** has **unhealthy** services 🤒 ({reason}){target}\nservices: **{services}**\n{link}"
+          )
+        }
+      }
     }
     AlertData::StackImageUpdateAvailable {
       id,

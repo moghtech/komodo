@@ -864,7 +864,7 @@
           }
         },
         "ignore_services": {
-          "description": "Ignore certain services declared in the compose file when checking\nthe stack status. For example, an init service might be exited, but the\nstack should be healthy. This init service should be in `ignore_services`",
+          "description": "Ignore certain services declared in the compose file when checking\nthe stack status (container state and healthcheck results).\nFor example, an init service might be exited, but the\nstack should be healthy. This init service should be in `ignore_services`",
           "type": [
             "array",
             "null"
@@ -5581,6 +5581,11 @@
           "const": "ContainerStateChange"
         },
         {
+          "description": "A Deployment's container is running, but its Docker healthcheck reports unhealthy.\nOpened once the container has been continuously unhealthy for `unhealthy_alert_dwell`,\nand resolved once the healthcheck passes again.",
+          "type": "string",
+          "const": "ContainerUnhealthy"
+        },
+        {
           "description": "A Deployment has an image update available",
           "type": "string",
           "const": "DeploymentImageUpdateAvailable"
@@ -5594,6 +5599,11 @@
           "description": "A stack's state has changed unexpectedly.",
           "type": "string",
           "const": "StackStateChange"
+        },
+        {
+          "description": "One or more of a Stack's containers are running, but their Docker healthcheck reports unhealthy.\nOpened once a container has been continuously unhealthy for `unhealthy_alert_dwell`,\nand resolved once all healthchecks pass again.",
+          "type": "string",
+          "const": "StackUnhealthy"
         },
         {
           "description": "A Stack has an image update available",

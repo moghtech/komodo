@@ -440,17 +440,13 @@ impl ListResources for StackListItem {
         let state_check = if filters.all {
           true
         } else if filters.down {
-          !matches!(
-            stack.info.state,
-            StackState::Running | StackState::Deploying
-          )
+          !(stack.info.state.is_up()
+            || matches!(stack.info.state, StackState::Deploying))
         } else if filters.in_progress {
           matches!(stack.info.state, StackState::Deploying)
         } else {
-          matches!(
-            stack.info.state,
-            StackState::Running | StackState::Deploying
-          )
+          stack.info.state.is_up()
+            || matches!(stack.info.state, StackState::Deploying)
         };
         state_check
           && matches_wildcards(&names, &[stack.name.as_str()])
@@ -501,17 +497,19 @@ impl ListResources for DeploymentListItem {
         let state_check = if filters.all {
           true
         } else if filters.down {
-          !matches!(
-            deployment.info.state,
-            DeploymentState::Running | DeploymentState::Deploying
-          )
+          !(deployment.info.state.is_up()
+            || matches!(
+              deployment.info.state,
+              DeploymentState::Deploying
+            ))
         } else if filters.in_progress {
           matches!(deployment.info.state, DeploymentState::Deploying)
         } else {
-          matches!(
-            deployment.info.state,
-            DeploymentState::Running | DeploymentState::Deploying
-          )
+          deployment.info.state.is_up()
+            || matches!(
+              deployment.info.state,
+              DeploymentState::Deploying
+            )
         };
         state_check
           && matches_wildcards(&names, &[deployment.name.as_str()])

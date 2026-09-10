@@ -64,6 +64,7 @@ export default function StackServiceSelector({
       ? swarmStateIntention(swarmService.State)
       : containerStateIntention(
           container?.state ?? Types.ContainerStateStatusEnum.Empty,
+          container?.health,
         );
 
   const { search, setSearch, combobox } = useSearchCombobox();

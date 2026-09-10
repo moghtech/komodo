@@ -814,7 +814,9 @@ pub async fn check_stack_for_update_inner(
     });
   };
 
-  let StackState::Running = status.curr.state else {
+  // Uses the lifecycle state (ignoring healthcheck results),
+  // an update may be the fix for an unhealthy container.
+  if status.curr.lifecycle_state != StackState::Running {
     alert_cache
       .retain(|(stack_id, _)| stack_id != &stack.id)
       .await;
@@ -836,7 +838,7 @@ pub async fn check_stack_for_update_inner(
         })
         .collect(),
     });
-  };
+  }
 
   let mut services = Vec::new();
 

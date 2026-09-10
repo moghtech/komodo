@@ -64,6 +64,11 @@ impl Resolve<ReadArgs> for GetContainersSummary {
             ContainerStateStatusEnum::Created
             | ContainerStateStatusEnum::Paused
             | ContainerStateStatusEnum::Exited => res.stopped += 1,
+            ContainerStateStatusEnum::Running
+              if container.is_unhealthy() =>
+            {
+              res.unhealthy += 1
+            }
             ContainerStateStatusEnum::Running => res.running += 1,
             ContainerStateStatusEnum::Empty => res.unknown += 1,
             _ => res.unhealthy += 1,

@@ -192,6 +192,25 @@ pub enum AlertData {
     to: DeploymentState,
   },
 
+  /// A Deployment's container is running, but its Docker healthcheck reports unhealthy.
+  /// In Swarm mode, the service's tasks don't match their desired state.
+  /// Opened once the deployment has been continuously unhealthy for `unhealthy_alert_dwell`,
+  /// and resolved once it is healthy again.
+  ContainerUnhealthy {
+    /// The id of the deployment
+    id: String,
+    /// The name of the deployment
+    name: String,
+    /// The server id of server that the deployment is on
+    server_id: Option<String>,
+    /// The server name
+    server_name: Option<String>,
+    /// The swarm id of swarm that the deployment is on
+    swarm_id: Option<String>,
+    /// The swarm name
+    swarm_name: Option<String>,
+  },
+
   /// A Deployment has an image update available
   DeploymentImageUpdateAvailable {
     /// The id of the deployment
@@ -246,6 +265,27 @@ pub enum AlertData {
     from: StackState,
     /// The current stack state
     to: StackState,
+  },
+
+  /// One or more of a Stack's containers are running, but their Docker healthcheck reports unhealthy.
+  /// In Swarm mode, some services' tasks don't match their desired state.
+  /// Opened once a service has been continuously unhealthy for `unhealthy_alert_dwell`,
+  /// and resolved once all services are healthy again.
+  StackUnhealthy {
+    /// The id of the stack
+    id: String,
+    /// The name of the stack
+    name: String,
+    /// The server id of server that the stack is on
+    server_id: Option<String>,
+    /// The server name
+    server_name: Option<String>,
+    /// The swarm id of swarm that the stack is on
+    swarm_id: Option<String>,
+    /// The swarm name
+    swarm_name: Option<String>,
+    /// The unhealthy services
+    services: Vec<String>,
   },
 
   /// A Stack has an image update available
