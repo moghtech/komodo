@@ -1,4 +1,4 @@
-import { listsEqual } from "@/lib/utils";
+import { listsEqual, multiSelectStyles } from "@/lib/utils";
 import { UsableResource } from "@/resources";
 import { Box, MultiSelect, MultiSelectProps } from "@mantine/core";
 import { Types } from "komodo_client";
@@ -64,6 +64,7 @@ export default function SpecificPermissionSelector({
         data={ALL_PERMISSIONS_BY_TYPE[type]}
         clearable
         maw={500}
+        styles={multiSelectStyles()}
         {...props}
       />
     </Box>

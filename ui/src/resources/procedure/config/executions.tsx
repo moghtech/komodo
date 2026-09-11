@@ -2,7 +2,7 @@ import ContainerSelector from "@/components/docker/container-selector";
 import { MonacoEditor } from "mogh_ui";
 import StackServiceSelector from "@/components/stack-service-selector";
 import { useRead } from "@/lib/hooks";
-import { textToEnv } from "@/lib/utils";
+import { multiSelectStyles, textToEnv } from "@/lib/utils";
 import ResourceSelector from "@/resources/selector";
 import { ICONS } from "@/lib/icons";
 import { EnableSwitch } from "mogh_ui";
@@ -384,7 +384,8 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             value={params.services}
             data={allServices}
             onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
+            styles={multiSelectStyles()}
+            maw={{ base: "100%", xs: 400 }}
             searchable
             clearable
           />
@@ -481,7 +482,8 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             value={params.services}
             data={allServices}
             onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
+            styles={multiSelectStyles()}
+            maw={{ base: "100%", xs: 400 }}
             searchable
             clearable
           />
@@ -540,7 +542,8 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             value={params.services}
             data={allServices}
             onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
+            styles={multiSelectStyles()}
+            maw={{ base: "100%", xs: 400 }}
             searchable
             clearable
           />
@@ -572,7 +575,8 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             value={params.services}
             data={allServices}
             onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
+            styles={multiSelectStyles()}
+            maw={{ base: "100%", xs: 400 }}
             searchable
             clearable
           />
@@ -604,7 +608,8 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             value={params.services}
             data={allServices}
             onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
+            styles={multiSelectStyles()}
+            maw={{ base: "100%", xs: 400 }}
             searchable
             clearable
           />
@@ -636,7 +641,8 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             value={params.services}
             data={allServices}
             onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
+            styles={multiSelectStyles()}
+            maw={{ base: "100%", xs: 400 }}
             searchable
             clearable
           />
@@ -668,7 +674,8 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             value={params.services}
             data={allServices}
             onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
+            styles={multiSelectStyles()}
+            maw={{ base: "100%", xs: 400 }}
             searchable
             clearable
           />
@@ -700,7 +707,8 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             value={params.services}
             data={allServices}
             onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
+            styles={multiSelectStyles()}
+            maw={{ base: "100%", xs: 400 }}
             searchable
             clearable
           />

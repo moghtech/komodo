@@ -4,6 +4,7 @@ import sanitizeHtml from "sanitize-html";
 import ConvertAnsiToHtml from "ansi-to-html";
 import { RowSelectionState } from "@tanstack/react-table";
 import { Crumb } from "mogh_ui";
+import { CSSProperties } from "react";
 
 export const EXECUTION_ACTION_STATE_REQUERY_MS = 500;
 
@@ -333,4 +334,24 @@ export function stackIsUp(state?: Types.StackState) {
   return (
     state === Types.StackState.Running || state === Types.StackState.Unhealthy
   );
+}
+
+/**
+ * Styles for MultiSelect / TagsInput which keep the selected pills on a
+ * single horizontally scrolling row (scrollbar hidden) instead of wrapping
+ * and growing the input, with a fixed width search field. Pair with `maw`
+ * on the component to cap the total width.
+ */
+export function multiSelectStyles(
+  inputWidth = 160,
+): Record<"pillsList" | "pill" | "inputField", CSSProperties> {
+  return {
+    pillsList: {
+      flexWrap: "nowrap",
+      overflowX: "auto",
+      scrollbarWidth: "none",
+    },
+    pill: { flexShrink: 0 },
+    inputField: { width: inputWidth },
+  };
 }

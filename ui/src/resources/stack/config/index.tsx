@@ -5,6 +5,7 @@ import {
   useWebhookIntegrations,
   useWrite,
 } from "@/lib/hooks";
+import { multiSelectStyles } from "@/lib/utils";
 import { ICONS } from "@/lib/icons";
 import {
   Config,
@@ -417,6 +418,8 @@ export default function StackConfig({
                 }
                 disabled={disabled}
                 w="fit-content"
+                maw={{ base: "100%", xs: 400 }}
+                styles={multiSelectStyles()}
                 searchable
                 clearable
               />
@@ -507,6 +510,8 @@ export default function StackConfig({
               onChange={(ignore_services) => set({ ignore_services })}
               disabled={disabled}
               w="fit-content"
+              maw={{ base: "100%", xs: 400 }}
+              styles={multiSelectStyles()}
               searchable
               clearable
             />
@@ -692,6 +697,8 @@ export default function StackConfig({
                 }
                 disabled={disabled}
                 w="fit-content"
+                maw={{ base: "100%", xs: 400 }}
+                styles={multiSelectStyles()}
                 clearable
               />
             </ConfigItem>

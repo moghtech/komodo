@@ -1,5 +1,6 @@
 import LogSection, { LogSectionProps } from "@/components/log-section";
 import { useRead } from "@/lib/hooks";
+import { multiSelectStyles } from "@/lib/utils";
 import { ICONS } from "@/lib/icons";
 import { MultiSelect, Select } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
@@ -45,7 +46,8 @@ export default function StackLog({ id, ...props }: StackLogProps) {
             value={selectedServices}
             data={allServices}
             onChange={setServices}
-            styles={{ inputField: { width: 130 } }}
+            styles={multiSelectStyles()}
+            maw={{ base: "100%", xs: 400 }}
             searchable
             clearable
           />

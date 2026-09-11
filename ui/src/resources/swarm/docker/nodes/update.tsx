@@ -1,4 +1,5 @@
 import { useExecute, useRead } from "@/lib/hooks";
+import { multiSelectStyles } from "@/lib/utils";
 import {
   Button,
   Group,
@@ -138,6 +139,7 @@ export default function UpdateSwarmNodes({
                 placeholder="key=value"
                 value={labelsToAdd}
                 onChange={setLabelsToAdd}
+                styles={multiSelectStyles()}
               />
 
               <TagsInput
@@ -146,6 +148,7 @@ export default function UpdateSwarmNodes({
                 data={currentLabels.map(([key, _]) => key)}
                 value={labelsToRemove}
                 onChange={setLabelsToRemove}
+                styles={multiSelectStyles()}
               />
 
               {currentLabels.length > 0 && (

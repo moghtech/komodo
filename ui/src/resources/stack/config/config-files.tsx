@@ -1,4 +1,5 @@
 import { ICONS } from "@/lib/icons";
+import { multiSelectStyles } from "@/lib/utils";
 import { ConfigItem } from "mogh_ui";
 import {
   ActionIcon,
@@ -101,6 +102,8 @@ export default function StackConfigFiles({
                       });
                     }}
                     disabled={disabled}
+                    maw={{ base: "100%", xs: 400 }}
+                    styles={multiSelectStyles()}
                     searchable
                     clearable
                   />

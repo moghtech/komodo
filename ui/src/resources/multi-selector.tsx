@@ -1,4 +1,5 @@
 import { useDebouncedTermSearch, useRead } from "@/lib/hooks";
+import { multiSelectStyles } from "@/lib/utils";
 import { keepPreviousData } from "@tanstack/react-query";
 import { MultiSelect } from "@mantine/core";
 import { Types } from "komodo_client";
@@ -53,6 +54,8 @@ export default function ResourceMultiSelector({
       value={value}
       onChange={onChange}
       data={data}
+      maw={{ base: "100%", xs: 400 }}
+      styles={multiSelectStyles()}
       searchable
       clearable
       searchValue={search}
