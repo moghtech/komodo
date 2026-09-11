@@ -12,6 +12,7 @@ const sidebars: SidebarsConfig = {
       },
       items: [
         "setup/mongo",
+        "setup/documentdb",
         "setup/ferretdb",
         "setup/advanced",
         "setup/connect-servers",

@@ -27,7 +27,7 @@ fn default_extend_config_arrays() -> bool {
 
 /// Provide database connection information.
 /// Komodo uses the MongoDB api driver for database communication,
-/// and FerretDB to support Postgres and Sqlite storage options.
+/// and DocumentDB or FerretDB to support Postgres-backed storage.
 ///
 /// Must provide ONE of:
 /// 1. `uri`

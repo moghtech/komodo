@@ -26,13 +26,14 @@ use komodo_client::entities::{
   user_group::UserGroup,
   variable::Variable,
 };
-use mongo_indexed::{Document, create_index, create_unique_index};
+use mongo_indexed::{Document, Indexed};
 use mungos::{
   by_id::update_one_by_id,
   init::MongoBuilder,
   mongodb::{
-    Collection, Database,
+    Collection, Database, IndexModel,
     bson::{doc, oid::ObjectId, to_bson},
+    options::IndexOptions,
   },
 };
 
@@ -81,36 +82,86 @@ impl Client {
   }
 
   pub async fn from_database(db: Database) -> anyhow::Result<Client> {
-    let client = Client {
-      users: mongo_indexed::collection(&db, true).await?,
-      user_groups: mongo_indexed::collection(&db, true).await?,
-      permissions: mongo_indexed::collection(&db, true).await?,
-      api_keys: mongo_indexed::collection(&db, true).await?,
-      onboarding_keys: mongo_indexed::collection(&db, true).await?,
-      tags: mongo_indexed::collection(&db, true).await?,
-      variables: mongo_indexed::collection(&db, true).await?,
-      git_accounts: mongo_indexed::collection(&db, true).await?,
-      registry_accounts: registry_accounts_collection(&db).await?,
-      updates: mongo_indexed::collection(&db, true).await?,
-      alerts: mongo_indexed::collection(&db, true).await?,
-      stats: mongo_indexed::collection(&db, true).await?,
-      // RESOURCES
-      swarms: resource_collection(&db, "Swarm").await?,
-      servers: resource_collection(&db, "Server").await?,
-      deployments: resource_collection(&db, "Deployment").await?,
-      builds: resource_collection(&db, "Build").await?,
-      builders: resource_collection(&db, "Builder").await?,
-      repos: resource_collection(&db, "Repo").await?,
-      alerters: resource_collection(&db, "Alerter").await?,
-      procedures: resource_collection(&db, "Procedure").await?,
-      actions: resource_collection(&db, "Action").await?,
-      resource_syncs: resource_collection(&db, "ResourceSync")
-        .await?,
-      stacks: resource_collection(&db, "Stack").await?,
-      //
+    // Initialize all collections concurrently.
+    // Some backends (eg. the DocumentDB gateway) only process
+    // index builds on a periodic background tick, so awaiting
+    // each collection in sequence would make first startup
+    // take minutes instead of seconds.
+    let (
+      users,
+      user_groups,
+      permissions,
+      api_keys,
+      onboarding_keys,
+      tags,
+      variables,
+      git_accounts,
+      registry_accounts,
+      updates,
+      alerts,
+      stats,
+      swarms,
+      servers,
+      deployments,
+      builds,
+      builders,
+      repos,
+      alerters,
+      procedures,
+      actions,
+      resource_syncs,
+      stacks,
+    ) = tokio::try_join!(
+      indexed_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
+      registry_accounts_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
+      resource_collection(&db, "Swarm"),
+      resource_collection(&db, "Server"),
+      resource_collection(&db, "Deployment"),
+      resource_collection(&db, "Build"),
+      resource_collection(&db, "Builder"),
+      resource_collection(&db, "Repo"),
+      resource_collection(&db, "Alerter"),
+      resource_collection(&db, "Procedure"),
+      resource_collection(&db, "Action"),
+      resource_collection(&db, "ResourceSync"),
+      resource_collection(&db, "Stack"),
+    )?;
+    Ok(Client {
+      users,
+      user_groups,
+      permissions,
+      api_keys,
+      onboarding_keys,
+      tags,
+      variables,
+      git_accounts,
+      registry_accounts,
+      updates,
+      alerts,
+      stats,
+      swarms,
+      servers,
+      deployments,
+      builds,
+      builders,
+      repos,
+      alerters,
+      procedures,
+      actions,
+      resource_syncs,
+      stacks,
       db,
-    };
-    Ok(client)
+    })
   }
 
   /// Updates a user's password using a DB call.
@@ -242,23 +293,98 @@ pub async fn init(
   Ok(client.database(db_name))
 }
 
+/// Creates the collection along with all indexes declared
+/// on the type using `#[derive(MongoIndexed)]`.
+async fn indexed_collection<T: Indexed>(
+  db: &Database,
+) -> anyhow::Result<Collection<T>> {
+  indexed_collection_with_name(db, T::default_collection_name()).await
+}
+
+async fn indexed_collection_with_name<T: Indexed>(
+  db: &Database,
+  collection_name: &str,
+) -> anyhow::Result<Collection<T>> {
+  let coll = db.collection::<T>(collection_name);
+  let field_indexes = [
+    (T::indexes(), false, false),
+    (T::unique_indexes(), true, false),
+    (T::sparse_indexes(), false, true),
+    (T::sparse_unique_indexes(), true, true),
+  ]
+  .into_iter()
+  .flat_map(|(fields, unique, sparse)| {
+    fields.iter().map(move |field| {
+      index_model(doc! { *field: 1 }, unique, sparse)
+    })
+  });
+  let doc_indexes = [
+    (T::doc_indexes(), false, false),
+    (T::unique_doc_indexes(), true, false),
+    (T::sparse_doc_indexes(), false, true),
+    (T::sparse_unique_doc_indexes(), true, true),
+  ]
+  .into_iter()
+  .flat_map(|(keys, unique, sparse)| {
+    keys
+      .into_iter()
+      .map(move |keys| index_model(keys, unique, sparse))
+  });
+  create_indexes(&coll, field_indexes.chain(doc_indexes).collect())
+    .await?;
+  Ok(coll)
+}
+
 async fn resource_collection<T: Send + Sync>(
   db: &Database,
   collection_name: &str,
 ) -> anyhow::Result<Collection<T>> {
   let coll = db.collection::<T>(collection_name);
-
-  create_unique_index(&coll, "name").await?;
-
-  create_index(&coll, "tags").await?;
-
-  // The monitor queries Stacks / Deployments / Repos by server
-  // (and swarm) on every tick, index adds efficiency.
-  // Harmless for resource types without these fields.
-  create_index(&coll, "config.server_id").await?;
-  create_index(&coll, "config.swarm_id").await?;
-
+  create_indexes(
+    &coll,
+    vec![
+      index_model(doc! { "name": 1 }, true, false),
+      index_model(doc! { "tags": 1 }, false, false),
+      // The monitor queries Stacks / Deployments / Repos by server
+      // (and swarm) on every tick, index adds efficiency.
+      // Harmless for resource types without these fields.
+      index_model(doc! { "config.server_id": 1 }, false, false),
+      index_model(doc! { "config.swarm_id": 1 }, false, false),
+    ],
+  )
+  .await?;
   Ok(coll)
+}
+
+/// Creates all the indexes in a single `createIndexes` command,
+/// so backends which build indexes on a background tick
+/// (eg. the DocumentDB gateway) only pay for one round trip
+/// per collection rather than one per index.
+async fn create_indexes<T: Send + Sync>(
+  coll: &Collection<T>,
+  indexes: Vec<IndexModel>,
+) -> anyhow::Result<()> {
+  if indexes.is_empty() {
+    return Ok(());
+  }
+  coll.create_indexes(indexes).await.with_context(|| {
+    format!("Failed to create indexes on collection {}", coll.name())
+  })?;
+  Ok(())
+}
+
+/// Options are only set when enabled, so the index specs are
+/// byte-for-byte identical to the ones created by earlier versions
+/// and existing indexes are recognized instead of conflicting.
+fn index_model(
+  keys: Document,
+  unique: bool,
+  sparse: bool,
+) -> IndexModel {
+  let mut options = IndexOptions::default();
+  options.unique = unique.then_some(true);
+  options.sparse = sparse.then_some(true);
+  IndexModel::builder().keys(keys).options(options).build()
 }
 
 const BCRYPT_COST: u32 = 10;
@@ -301,7 +427,5 @@ async fn registry_accounts_collection(
     "ImageRegistryAccount"
   };
 
-  mongo_indexed::collection_with_name(db, name, true)
-    .await
-    .map_err(Into::into)
+  indexed_collection_with_name(db, name).await
 }
