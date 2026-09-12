@@ -629,7 +629,6 @@ fn build_cache_for_stack<'a>(
         // Needs to only check config fields that affect docker compose command
         let changed = diff.server_id.is_some()
           || diff.swarm_id.is_some()
-          || diff.ignore_services.is_some()
           || diff.config_files.is_some()
           || diff.project_name.is_some()
           || diff.run_directory.is_some()

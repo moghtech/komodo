@@ -34,7 +34,8 @@ pub async fn setup_stack_execution(
 pub fn compose_container_match_regex(
   container_name: &str,
 ) -> anyhow::Result<Regex> {
-  let regex = format!("^{container_name}-?[0-9]*$");
+  // Container names can contain regex special characters, like '.'
+  let regex = format!("^{}-?[0-9]*$", regex::escape(container_name));
   Regex::new(&regex).with_context(|| {
     format!("failed to construct valid regex from {regex}")
   })

@@ -24,8 +24,8 @@ use komodo_client::{
     procedure::{Procedure, ProcedureState},
     repo::Repo,
     server::{Server, ServerState},
-    stack::{Stack, StackServiceNames, StackState},
-    swarm::Swarm,
+    stack::{Stack, StackService, StackServiceNames, StackState},
+    swarm::{Swarm, SwarmState},
     sync::ResourceSync,
     tag::Tag,
     update::Update,
@@ -109,10 +109,10 @@ pub async fn get_cached_server_state(id: &String) -> ServerState {
 
 /// The Stack state as computed for the stack list items,
 /// from the in memory action states / status cache.
-pub async fn get_cached_stack_state(id: &String) -> StackState {
+pub async fn get_cached_stack_state(stack: &Stack) -> StackState {
   if action_states()
     .stack
-    .get(id)
+    .get(&stack.id)
     .await
     .map(|s| s.get().map(|s| s.deploying))
     .transpose()
@@ -122,8 +122,15 @@ pub async fn get_cached_stack_state(id: &String) -> StackState {
   {
     return StackState::Deploying;
   }
+  // Nothing updates the status cache without a target,
+  // so the last known state would stick around.
+  if stack.config.swarm_id.is_empty()
+    && stack.config.server_id.is_empty()
+  {
+    return StackState::Down;
+  }
   stack_status_cache()
-    .get(id)
+    .get(&stack.id)
     .await
     .map(|status| status.curr.state)
     .unwrap_or_default()
@@ -182,35 +189,48 @@ pub fn get_stack_state_from_containers(
   services: &[StackServiceNames],
   containers: &[ContainerListItem],
 ) -> StackStates {
-  // first filter the containers to only ones which match the service
-  let services = services
-    .iter()
-    .filter(|service| {
-      !ignore_services.contains(&service.service_name)
-    })
-    .collect::<Vec<_>>();
-  let containers = containers.iter().filter(|container| {
-    services.iter().any(|StackServiceNames { service_name, container_name, .. }| {
-      match compose_container_match_regex(container_name)
-        .with_context(|| format!("failed to construct container name matching regex for service {service_name}")) 
-      {
-        Ok(regex) => regex,
-        Err(e) => {
-          warn!("{e:#}");
-          return false
-        }
-      }.is_match(&container.name)
-    })
-  }).collect::<Vec<_>>();
-  if containers.is_empty() {
+  // Collect the containers matching each service. A service can have
+  // multiple containers (replicas), so they can't just be counted.
+  let mut matched_containers = Vec::<&ContainerListItem>::new();
+  // A service with no containers isn't deployed.
+  let mut any_missing = false;
+  for StackServiceNames {
+    service_name,
+    container_name,
+    ..
+  } in services.iter().filter(|service| {
+    !ignore_services.contains(&service.service_name)
+  }) {
+    let regex = match compose_container_match_regex(container_name)
+      .with_context(|| format!("failed to construct container name matching regex for service {service_name}"))
+    {
+      Ok(regex) => regex,
+      Err(e) => {
+        warn!("{e:#}");
+        any_missing = true;
+        continue;
+      }
+    };
+    let before = matched_containers.len();
+    matched_containers.extend(
+      containers
+        .iter()
+        .filter(|container| regex.is_match(&container.name)),
+    );
+    if matched_containers.len() == before {
+      any_missing = true;
+    }
+  }
+  if matched_containers.is_empty() {
     return StackStates::both(StackState::Down);
   }
-  if services.len() > containers.len() {
+  if any_missing {
+    // Some, but not all, of the services are deployed.
     return StackStates::both(StackState::Unhealthy);
   }
-  let lifecycle_state = stack_lifecycle_state(&containers);
+  let lifecycle_state = stack_lifecycle_state(&matched_containers);
   let state = if lifecycle_state == StackState::Running
-    && containers.iter().any(|container| container.is_unhealthy())
+    && matched_containers.iter().any(|container| container.is_unhealthy())
   {
     StackState::Unhealthy
   } else {
@@ -244,6 +264,68 @@ fn stack_lifecycle_state(
   } else {
     // Mix of states
     StackState::Unhealthy
+  }
+}
+
+/// Pass the Stack services with their matched Swarm services attached.
+/// Services in `ignore_services` are excluded.
+///
+/// Mirrors Periphery's `state_from_services`, which computes the state of every
+/// service in the Stack's Swarm namespace, and so can't account for
+/// `ignore_services` (Core side config).
+pub fn get_stack_state_from_swarm_services(
+  ignore_services: &[String],
+  services: &[StackService],
+) -> StackStates {
+  let mut state = None::<SwarmState>;
+  // A declared service with no Swarm service isn't deployed.
+  let mut any_missing = false;
+  let mut unhealthy = false;
+  for service in services
+    .iter()
+    .filter(|service| !ignore_services.contains(&service.service))
+  {
+    let Some(swarm_service) = &service.swarm_service else {
+      any_missing = true;
+      continue;
+    };
+    if matches!(swarm_service.state, SwarmState::Unhealthy) {
+      unhealthy = true;
+    }
+    match state {
+      None => state = Some(swarm_service.state),
+      // Mix of states
+      Some(state) if state != swarm_service.state => unhealthy = true,
+      _ => {}
+    }
+  }
+  // None of the services are deployed, ie down.
+  let Some(swarm_state) = state else {
+    return StackStates::both(StackState::Down);
+  };
+  if any_missing {
+    // Some, but not all, of the services are deployed.
+    // A redeploy would fix it, so the lifecycle state is Unhealthy too.
+    return StackStates::both(StackState::Unhealthy);
+  }
+  let state = if unhealthy {
+    StackState::Unhealthy
+  } else {
+    match swarm_state {
+      SwarmState::Healthy => StackState::Running,
+      SwarmState::Unhealthy => StackState::Unhealthy,
+      SwarmState::Down => StackState::Down,
+      SwarmState::Unknown => StackState::Unknown,
+    }
+  };
+  StackStates {
+    state,
+    // Unhealthy (tasks not matching desired state) is the Swarm
+    // equivalent of a failing healthcheck, so the lifecycle state is Running.
+    lifecycle_state: match state {
+      StackState::Unhealthy => StackState::Running,
+      state => state,
+    },
   }
 }
 
@@ -647,7 +729,9 @@ pub async fn find_oidc_user(
 
 #[cfg(test)]
 mod tests {
-  use komodo_client::entities::docker::container::HealthStatusEnum;
+  use komodo_client::entities::docker::{
+    container::HealthStatusEnum, service::SwarmServiceListItem,
+  };
 
   use super::*;
 
@@ -861,11 +945,198 @@ mod tests {
     );
   }
 
+  /// The service container counts can't just be compared,
+  /// a scaled service has multiple containers.
+  #[test]
+  fn scaled_service_doesnt_mask_a_missing_service() {
+    let services = [service("web"), service("db")];
+    let containers = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Healthy,
+      ),
+      container(
+        "stack-web-2",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Healthy,
+      ),
+    ];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Unhealthy, StackState::Unhealthy)
+    );
+  }
+
+  #[test]
+  fn all_scaled_service_containers_running_is_running() {
+    let services = [service("web")];
+    let containers = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Healthy,
+      ),
+      container(
+        "stack-web-2",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::Healthy,
+      ),
+    ];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Running, StackState::Running)
+    );
+  }
+
+  /// Container names can contain regex special characters.
+  #[test]
+  fn container_name_special_characters_dont_match_other_containers() {
+    let services = [StackServiceNames {
+      service_name: String::from("web"),
+      container_name: String::from("my.app"),
+      ..Default::default()
+    }];
+    let containers = [container(
+      "myXapp-1",
+      ContainerStateStatusEnum::Running,
+      HealthStatusEnum::Healthy,
+    )];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Down, StackState::Down)
+    );
+  }
+
   #[test]
   fn no_containers_is_down() {
     let services = [service("web")];
     assert_eq!(
       states(&[], &services, &[]),
+      (StackState::Down, StackState::Down)
+    );
+  }
+
+  fn swarm_service(name: &str, state: SwarmState) -> StackService {
+    StackService {
+      service: name.to_string(),
+      swarm_service: Some(SwarmServiceListItem {
+        name: Some(format!("stack_{name}")),
+        state,
+        ..Default::default()
+      }),
+      ..Default::default()
+    }
+  }
+
+  /// A declared service which isn't deployed to the Swarm.
+  fn missing_swarm_service(name: &str) -> StackService {
+    StackService {
+      service: name.to_string(),
+      swarm_service: None,
+      ..Default::default()
+    }
+  }
+
+  fn swarm_states(
+    ignore_services: &[String],
+    services: &[StackService],
+  ) -> (StackState, StackState) {
+    let StackStates {
+      state,
+      lifecycle_state,
+    } =
+      get_stack_state_from_swarm_services(ignore_services, services);
+    (state, lifecycle_state)
+  }
+
+  #[test]
+  fn all_swarm_services_healthy_is_running() {
+    let services = [
+      swarm_service("web", SwarmState::Healthy),
+      swarm_service("db", SwarmState::Healthy),
+    ];
+    assert_eq!(
+      swarm_states(&[], &services),
+      (StackState::Running, StackState::Running)
+    );
+  }
+
+  #[test]
+  fn unhealthy_swarm_service_is_unhealthy_but_lifecycle_running() {
+    let services = [
+      swarm_service("web", SwarmState::Unhealthy),
+      swarm_service("db", SwarmState::Healthy),
+    ];
+    assert_eq!(
+      swarm_states(&[], &services),
+      (StackState::Unhealthy, StackState::Running)
+    );
+  }
+
+  #[test]
+  fn unhealthy_ignored_swarm_service_is_running() {
+    let ignore_services = [String::from("init")];
+    let services = [
+      swarm_service("web", SwarmState::Healthy),
+      swarm_service("init", SwarmState::Unhealthy),
+    ];
+    assert_eq!(
+      swarm_states(&ignore_services, &services),
+      (StackState::Running, StackState::Running)
+    );
+  }
+
+  /// An init service which ran to completion is removed from the Swarm.
+  #[test]
+  fn missing_ignored_swarm_service_is_running() {
+    let ignore_services = [String::from("init")];
+    let services = [
+      swarm_service("web", SwarmState::Healthy),
+      missing_swarm_service("init"),
+    ];
+    assert_eq!(
+      swarm_states(&ignore_services, &services),
+      (StackState::Running, StackState::Running)
+    );
+  }
+
+  /// A redeploy would fix it, so the lifecycle state is Unhealthy too.
+  #[test]
+  fn missing_swarm_service_is_unhealthy() {
+    let services = [
+      swarm_service("web", SwarmState::Healthy),
+      missing_swarm_service("db"),
+    ];
+    assert_eq!(
+      swarm_states(&[], &services),
+      (StackState::Unhealthy, StackState::Unhealthy)
+    );
+  }
+
+  #[test]
+  fn no_swarm_services_is_down() {
+    let services = [missing_swarm_service("web")];
+    assert_eq!(
+      swarm_states(&[], &services),
+      (StackState::Down, StackState::Down)
+    );
+    assert_eq!(
+      swarm_states(&[], &[]),
+      (StackState::Down, StackState::Down)
+    );
+  }
+
+  /// All the non-ignored services are down, so the Stack is down.
+  #[test]
+  fn down_swarm_services_with_ignored_service_is_down() {
+    let ignore_services = [String::from("init")];
+    let services = [
+      swarm_service("web", SwarmState::Down),
+      swarm_service("init", SwarmState::Unhealthy),
+    ];
+    assert_eq!(
+      swarm_states(&ignore_services, &services),
       (StackState::Down, StackState::Down)
     );
   }

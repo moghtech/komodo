@@ -98,7 +98,7 @@ impl super::KomodoResource for Stack {
     stack: Resource<Self::Config, Self::Info>,
   ) -> Self::ListItem {
     let status = stack_status_cache().get(&stack.id).await;
-    let state = get_cached_stack_state(&stack.id).await;
+    let state = get_cached_stack_state(&stack).await;
     let project_name = stack.project_name(false);
     let services = status
       .as_ref()

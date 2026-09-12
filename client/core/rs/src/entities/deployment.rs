@@ -534,7 +534,9 @@ pub enum DeploymentState {
   /// Swarm mode: Some tasks don't match their desired state.
   /// Server mode: Container is running, but its healthcheck reports `unhealthy`.
   Unhealthy,
-  /// The deployment is not deployed (no matching Container / Service)
+  /// The deployment is not deployed.
+  ///  - No matching Container / Service
+  ///  - Or a Swarm service with no tasks (0 replicas).
   NotDeployed,
   /// Server / Swarm not reachable for status
   #[default]

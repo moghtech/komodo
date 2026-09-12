@@ -1500,7 +1500,11 @@ export enum DeploymentState {
 	 * Server mode: Container is running, but its healthcheck reports `unhealthy`.
 	 */
 	Unhealthy = "unhealthy",
-	/** The deployment is not deployed (no matching Container / Service) */
+	/**
+	 * The deployment is not deployed.
+	 * - No matching Container / Service
+	 * - Or a Swarm service with no tasks (0 replicas).
+	 */
 	NotDeployed = "not_deployed",
 	/** Server / Swarm not reachable for status */
 	Unknown = "unknown",

@@ -161,7 +161,7 @@ impl Resolve<ReadArgs> for ListFullStacks {
           async move {
             if states.is_empty()
               || states
-                .contains(&get_cached_stack_state(&stack.id).await)
+                .contains(&get_cached_stack_state(&stack).await)
             {
               Some(stack)
             } else {

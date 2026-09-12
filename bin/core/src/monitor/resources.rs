@@ -14,7 +14,10 @@ use komodo_client::entities::{
 };
 
 use crate::{
-  helpers::query::{StackStates, get_stack_state_from_containers},
+  helpers::query::{
+    StackStates, get_stack_state_from_containers,
+    get_stack_state_from_swarm_services,
+  },
   stack::{
     compose_container_match_regex,
     services::extract_services_from_stack,
@@ -33,23 +36,6 @@ pub async fn update_swarm_stack_cache(
   let stack_status_cache = stack_status_cache();
   for stack in stacks {
     let project_name = stack.project_name(false);
-    let current_state = swarm_stacks
-      .iter()
-      .find(|stack| {
-        stack
-          .name
-          .as_ref()
-          .map(|name| name == &project_name)
-          .unwrap_or_default()
-      })
-      .map(|stack| match stack.state {
-        Some(SwarmState::Healthy) => StackState::Running,
-        Some(SwarmState::Unhealthy) => StackState::Unhealthy,
-        Some(SwarmState::Down) => StackState::Down,
-        Some(SwarmState::Unknown) | None => StackState::Unknown,
-      })
-      .unwrap_or(StackState::Down);
-
     let services = extract_services_from_stack(&stack);
     let service_prefix = format!("{project_name}_");
 
@@ -120,6 +106,46 @@ pub async fn update_swarm_stack_cache(
     services_with_swarm_services
       .sort_by(|a, b| a.service.cmp(&b.service));
 
+    let StackStates {
+      state: current_state,
+      lifecycle_state,
+    } = if stack.config.ignore_services.is_empty() {
+      // Periphery derives this from every service in the Stack's
+      // Swarm namespace, including any not declared in the compose file.
+      let state = swarm_stacks
+        .iter()
+        .find(|stack| {
+          stack
+            .name
+            .as_ref()
+            .map(|name| name == &project_name)
+            .unwrap_or_default()
+        })
+        .map(|stack| match stack.state {
+          Some(SwarmState::Healthy) => StackState::Running,
+          Some(SwarmState::Unhealthy) => StackState::Unhealthy,
+          Some(SwarmState::Down) => StackState::Down,
+          Some(SwarmState::Unknown) | None => StackState::Unknown,
+        })
+        .unwrap_or(StackState::Down);
+      StackStates {
+        state,
+        // Unhealthy (tasks not matching desired state) is the Swarm
+        // equivalent of a failing healthcheck, so the lifecycle state is Running.
+        lifecycle_state: match state {
+          StackState::Unhealthy => StackState::Running,
+          state => state,
+        },
+      }
+    } else {
+      // Periphery can't account for `ignore_services`,
+      // so derive the state from the Stack's own services instead.
+      get_stack_state_from_swarm_services(
+        &stack.config.ignore_services,
+        &services_with_swarm_services,
+      )
+    };
+
     let prev_state = stack_status_cache
       .get(&stack.id)
       .await
@@ -128,12 +154,7 @@ pub async fn update_swarm_stack_cache(
     let status = CachedStackStatus {
       id: stack.id.clone(),
       state: current_state,
-      // Unhealthy (tasks not matching desired state) is the Swarm
-      // equivalent of a failing healthcheck, so the lifecycle state is Running.
-      lifecycle_state: match current_state {
-        StackState::Unhealthy => StackState::Running,
-        state => state,
-      },
+      lifecycle_state,
       services: services_with_swarm_services,
     };
 
