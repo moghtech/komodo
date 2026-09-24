@@ -9,7 +9,10 @@ use komodo_client::entities::{
 };
 use partial_derive2::MaybeNone;
 
-use crate::{api::write::WriteArgs, resource::ResourceMetaUpdate};
+use crate::{
+  api::write::WriteArgs,
+  resource::{ResourceMetaUpdate, secrets},
+};
 
 use super::{
   ResourceSyncTrait, SyncDeltas, SyncUpdates, ToUpdateItem,
@@ -42,7 +45,11 @@ pub async fn get_updates_for_execution<
         match_tags,
       )
     })
-    .map(|r| (r.name.clone(), r))
+    .map(|mut r| {
+      // Diffed against the proposed secrets in plaintext.
+      secrets::open_config::<Resource>(&r.id, &mut r.config);
+      (r.name.clone(), r)
+    })
     .collect::<HashMap<_, _>>();
   let resources = resources
     .into_iter()
@@ -75,7 +82,12 @@ pub async fn get_updates_for_execution<
       Some(original) => {
         // First merge toml resource config (partial) onto default resource config.
         // Makes sure things that aren't defined in toml (come through as None) actually get removed.
-        let config: Resource::Config = resource.config.into();
+        let mut config: Resource::Config = resource.config.into();
+        // Redacted secrets in the toml are unchanged.
+        secrets::restore_redacted_config::<Resource>(
+          &mut config,
+          &original.config,
+        );
         resource.config = config.into();
 
         // Resource::validate_partial_config(&mut resource.config);

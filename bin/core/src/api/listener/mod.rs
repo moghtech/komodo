@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use axum::{Router, http::HeaderMap};
+use database::encryption::FieldId;
 use komodo_client::entities::resource::Resource;
 use mogh_cache::CloneCache;
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
-use crate::resource::KomodoResource;
+use crate::{encryption, resource::KomodoResource};
 
 mod integrations;
 mod resources;
@@ -23,9 +25,25 @@ type ListenerLockCache = CloneCache<String, Arc<Mutex<()>>>;
 
 /// Implemented for all resources which can recieve webhook.
 trait CustomSecret: KomodoResource {
-  fn custom_secret(
+  /// The field the webhook secret is encrypted as.
+  const WEBHOOK_SECRET: FieldId;
+
+  /// The webhook secret as stored (encrypted).
+  fn stored_custom_secret(
     resource: &Resource<Self::Config, Self::Info>,
   ) -> &str;
+
+  /// The decrypted webhook secret.
+  /// Empty if the resource doesn't configure one.
+  fn custom_secret(
+    resource: &Resource<Self::Config, Self::Info>,
+  ) -> anyhow::Result<Zeroizing<String>> {
+    encryption::open(
+      Self::stored_custom_secret(resource),
+      Self::WEBHOOK_SECRET,
+      &resource.id,
+    )
+  }
 }
 
 /// Implemented on the integration struct, eg [integrations::github::Github]

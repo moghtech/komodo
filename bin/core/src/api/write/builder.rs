@@ -17,7 +17,9 @@ impl Resolve<WriteArgs> for CreateBuilder {
     fields(
       operator = user.id,
       builder = self.name,
-      config = serde_json::to_string(&self.config).unwrap(),
+      config = resource::secrets::redacted_partial_json::<Builder>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
@@ -43,12 +45,20 @@ impl Resolve<WriteArgs> for CopyBuilder {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<Builder> {
-    let Builder { config, .. } = get_check_permissions::<Builder>(
+    let mut source = get_check_permissions::<Builder>(
       &self.id,
       user,
       PermissionLevel::Write.into(),
     )
     .await?;
+    // The secrets are copied if the user can write to the source,
+    // otherwise they are redacted (and cleared on create).
+    resource::secrets::open_or_redact_for_user::<Builder>(
+      &mut source,
+      user,
+    )
+    .await?;
+    let Builder { config, .. } = source;
     resource::create::<Builder>(&self.name, config.into(), None, user)
       .await
   }
@@ -78,7 +88,9 @@ impl Resolve<WriteArgs> for UpdateBuilder {
     fields(
       operator = user.id,
       builder = self.id,
-      update = serde_json::to_string(&self.config).unwrap(),
+      update = resource::secrets::redacted_partial_json::<Builder>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(

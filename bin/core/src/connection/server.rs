@@ -43,11 +43,11 @@ use crate::{
   config::core_keys,
   helpers::query::id_or_name_filter,
   monitor::refresh_server_cache,
-  resource::KomodoResource,
+  resource::{self, KomodoResource},
   state::{db_client, periphery_connections},
 };
 
-use super::PeripheryConnectionArgs;
+use super::{PeripheryConnectionArgs, server_passkey};
 
 pub async fn handler(
   Query(PeripheryConnectionQuery {
@@ -109,12 +109,16 @@ async fn existing_server_handler(
   identifiers: HeaderConnectionIdentifiers,
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<Response> {
+  // Decrypted the same as Core -> Periphery connections,
+  // so the args match and the connection isn't replaced.
+  let passkey = server_passkey(&server)?;
   let (connection, mut receiver) = periphery_connections()
     .insert(
       server.id.clone(),
-      PeripheryConnectionArgs::from_server(&server),
+      PeripheryConnectionArgs::from_server(&server, &passkey),
     )
     .await;
+  drop(passkey);
 
   Ok(ws.on_upgrade(|socket| async move {
     let query =
@@ -444,7 +448,16 @@ async fn create_server_maybe_builder(
       .find_one(id_or_name_filter(&copy_server))
       .await
     {
-      Ok(Some(server)) => server.config,
+      Ok(Some(mut server)) => {
+        // Copied decrypted, create encrypts them for the new Server.
+        // One which fails to decrypt is redacted, so not copied.
+        resource::secrets::open_or_redact_config::<Server>(
+          &server.id,
+          &mut server.config,
+          true,
+        );
+        server.config
+      }
       Ok(None) => {
         warn!(
           "Server onboarding: Failed to find Server {}",

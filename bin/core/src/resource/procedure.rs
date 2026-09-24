@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
+use database::encryption::FieldId;
 use database::mungos::{
   find::find_collect,
   mongodb::{Collection, bson::doc, options::FindOneOptions},
@@ -33,6 +34,7 @@ use komodo_client::{
 
 use crate::{
   config::core_config,
+  encryption::PROCEDURE_WEBHOOK_SECRET,
   helpers::query::{get_last_run_at, get_procedure_state},
   schedule::{
     cancel_schedule, get_schedule_item_info, update_schedule,
@@ -54,6 +56,22 @@ impl super::KomodoResource for Procedure {
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::Procedure(id.into())
+  }
+
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(PROCEDURE_WEBHOOK_SECRET, &mut config.webhook_secret)]
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .webhook_secret
+      .iter_mut()
+      .map(|secret| (PROCEDURE_WEBHOOK_SECRET, secret))
+      .collect()
   }
 
   fn coll() -> &'static Collection<Resource<Self::Config, Self::Info>>

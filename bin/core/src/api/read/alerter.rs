@@ -24,14 +24,18 @@ impl Resolve<ReadArgs> for GetAlerter {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Alerter> {
-    Ok(
-      get_check_permissions::<Alerter>(
-        &self.alerter,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut alerter = get_check_permissions::<Alerter>(
+      &self.alerter,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Alerter>(
+      &mut alerter,
+      user,
+    )
+    .await?;
+    Ok(alerter)
   }
 }
 
@@ -86,17 +90,21 @@ impl Resolve<ReadArgs> for ListFullAlerters {
       get_all_tags(None).await?
     };
     let limit = list_limit(self.limit);
-    Ok(
-      resource::list_full_for_user::<Alerter>(
-        self.query,
-        limit as i64,
-        self.page.saturating_mul(limit),
-        user,
-        PermissionLevel::Read.into(),
-        &all_tags,
-      )
-      .await?,
+    let mut resources = resource::list_full_for_user::<Alerter>(
+      self.query,
+      limit as i64,
+      self.page.saturating_mul(limit),
+      user,
+      PermissionLevel::Read.into(),
+      &all_tags,
     )
+    .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Alerter>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 

@@ -31,7 +31,9 @@ impl Resolve<WriteArgs> for CreateServer {
     fields(
       operator = user.id,
       server = self.name,
-      config = serde_json::to_string(&self.config).unwrap()
+      config = resource::secrets::redacted_partial_json::<Server>(
+        &self.config
+      )
     )
   )]
   async fn resolve(
@@ -65,12 +67,20 @@ impl Resolve<WriteArgs> for CopyServer {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<Server> {
-    let Server { config, .. } = get_check_permissions::<Server>(
+    let mut source = get_check_permissions::<Server>(
       &self.id,
       user,
       PermissionLevel::Read.into(),
     )
     .await?;
+    // The secrets are copied if the user can write to the source,
+    // otherwise they are redacted (and cleared on create).
+    resource::secrets::open_or_redact_for_user::<Server>(
+      &mut source,
+      user,
+    )
+    .await?;
+    let Server { config, .. } = source;
 
     resource::create::<Server>(
       &self.name,
@@ -109,7 +119,9 @@ impl Resolve<WriteArgs> for UpdateServer {
     fields(
       operator = user.id,
       server = self.id,
-      update = serde_json::to_string(&self.config).unwrap(),
+      update = resource::secrets::redacted_partial_json::<Server>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(

@@ -25,14 +25,18 @@ impl Resolve<ReadArgs> for GetAction {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Action> {
-    Ok(
-      get_check_permissions::<Action>(
-        &self.action,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut action = get_check_permissions::<Action>(
+      &self.action,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Action>(
+      &mut action,
+      user,
+    )
+    .await?;
+    Ok(action)
   }
 }
 
@@ -100,7 +104,7 @@ impl Resolve<ReadArgs> for ListFullActions {
     };
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
-    Ok(
+    let mut resources =
       resource::list_full_for_user_filtered::<Action, _>(
         self.query,
         limit,
@@ -121,8 +125,13 @@ impl Resolve<ReadArgs> for ListFullActions {
           }
         },
       )
-      .await?,
-    )
+      .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Action>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use database::encryption::FieldId;
 use database::mungos::{
   find::find_collect,
   mongodb::{Collection, bson::doc, options::FindOneOptions},
@@ -24,6 +25,7 @@ use periphery_client::api::git::DeleteRepo;
 
 use crate::{
   config::core_config,
+  encryption::REPO_WEBHOOK_SECRET,
   helpers::{periphery_client, repo_link},
   state::{
     action_states, all_resources_cache, db_client, repo_state_cache,
@@ -47,6 +49,22 @@ impl super::KomodoResource for Repo {
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::Repo(id.into())
+  }
+
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(REPO_WEBHOOK_SECRET, &mut config.webhook_secret)]
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .webhook_secret
+      .iter_mut()
+      .map(|secret| (REPO_WEBHOOK_SECRET, secret))
+      .collect()
   }
 
   fn validated_name(name: &str) -> String {

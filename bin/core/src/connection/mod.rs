@@ -7,7 +7,10 @@ use std::{
 };
 
 use anyhow::anyhow;
-use database::mungos::{by_id::update_one_by_id, mongodb::bson::doc};
+use database::{
+  encryption::REDACTED,
+  mungos::{by_id::update_one_by_id, mongodb::bson::doc},
+};
 use encoding::{
   CastBytes as _, Decode as _, EncodedJsonMessage, EncodedResponse,
   WithChannel,
@@ -36,9 +39,11 @@ use transport::{
   },
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{
   config::{core_keys, periphery_public_keys},
+  encryption::{self, BUILDER_PASSKEY, SERVER_PASSKEY},
   state::db_client,
 };
 
@@ -108,7 +113,7 @@ impl PeripheryConnections {
 }
 
 /// The configurable args of a connection
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct PeripheryConnectionArgs<'a> {
   /// Usually the server id
   pub id: &'a str,
@@ -117,6 +122,18 @@ pub struct PeripheryConnectionArgs<'a> {
   /// V1 legacy support.
   /// Only possible for Core -> Periphery.
   passkey: Option<&'a str>,
+}
+
+/// Never prints the passkey.
+impl std::fmt::Debug for PeripheryConnectionArgs<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("PeripheryConnectionArgs")
+      .field("id", &self.id)
+      .field("address", &self.address)
+      .field("periphery_public_key", &self.periphery_public_key)
+      .field("passkey", &self.passkey.map(|_| REDACTED))
+      .finish()
+  }
 }
 
 impl PublicKeyValidator for PeripheryConnectionArgs<'_> {
@@ -165,18 +182,23 @@ impl PublicKeyValidator for PeripheryConnectionArgs<'_> {
 }
 
 impl<'a> PeripheryConnectionArgs<'a> {
-  pub fn from_server(server: &'a Server) -> Self {
+  /// `passkey`: the decrypted Server passkey, see [server_passkey].
+  /// Every connection for the Server must pass it decrypted,
+  /// as a change in the args replaces the connection.
+  pub fn from_server(server: &'a Server, passkey: &'a str) -> Self {
     Self {
       id: &server.id,
       address: optional_str(&server.config.address),
       periphery_public_key: optional_str(&server.info.public_key),
-      passkey: optional_str(&server.config.passkey),
+      passkey: optional_str(passkey),
     }
   }
 
+  /// `passkey`: the decrypted Builder passkey, see [url_builder_passkey].
   pub fn from_url_builder(
     id: &'a str,
     config: &'a UrlBuilderConfig,
+    passkey: &'a str,
   ) -> Self {
     Self {
       id,
@@ -184,7 +206,7 @@ impl<'a> PeripheryConnectionArgs<'a> {
       periphery_public_key: optional_str(
         &config.periphery_public_key,
       ),
-      passkey: optional_str(&config.passkey),
+      passkey: optional_str(passkey),
     }
   }
 
@@ -210,7 +232,9 @@ impl<'a> PeripheryConnectionArgs<'a> {
       periphery_public_key: self
         .periphery_public_key
         .map(str::to_string),
-      passkey: self.passkey.map(str::to_string),
+      passkey: self
+        .passkey
+        .map(|passkey| Zeroizing::new(passkey.to_string())),
     }
   }
 
@@ -222,7 +246,7 @@ impl<'a> PeripheryConnectionArgs<'a> {
   }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OwnedPeripheryConnectionArgs {
   /// Usually the Server id.
   pub id: String,
@@ -235,7 +259,15 @@ pub struct OwnedPeripheryConnectionArgs {
   pub periphery_public_key: Option<String>,
   /// V1 legacy support.
   /// Only possible for Core -> Periphery connection.
-  pub passkey: Option<String>,
+  /// Decrypted, wiped on drop.
+  pub passkey: Option<Zeroizing<String>>,
+}
+
+/// Never prints the passkey.
+impl std::fmt::Debug for OwnedPeripheryConnectionArgs {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    self.borrow().fmt(f)
+  }
 }
 
 impl OwnedPeripheryConnectionArgs {
@@ -244,9 +276,26 @@ impl OwnedPeripheryConnectionArgs {
       id: &self.id,
       address: self.address.as_deref(),
       periphery_public_key: self.periphery_public_key.as_deref(),
-      passkey: self.passkey.as_deref(),
+      passkey: self.passkey.as_deref().map(String::as_str),
     }
   }
+}
+
+/// The decrypted passkey of a Server read from the database,
+/// for [PeripheryConnectionArgs::from_server].
+pub fn server_passkey(
+  server: &Server,
+) -> anyhow::Result<Zeroizing<String>> {
+  encryption::open(&server.config.passkey, SERVER_PASSKEY, &server.id)
+}
+
+/// The decrypted passkey of a Url Builder read from the database,
+/// for [PeripheryConnectionArgs::from_url_builder].
+pub fn url_builder_passkey(
+  builder_id: &str,
+  config: &UrlBuilderConfig,
+) -> anyhow::Result<Zeroizing<String>> {
+  encryption::open(&config.passkey, BUILDER_PASSKEY, builder_id)
 }
 
 impl From<PeripheryConnectionArgs<'_>>

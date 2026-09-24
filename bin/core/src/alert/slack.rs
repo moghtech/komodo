@@ -644,29 +644,16 @@ pub async fn send_alert(
   if text.is_empty() {
     return Ok(());
   }
-  let VariablesAndSecrets { variables, secrets } =
-    get_variables_and_secrets().await?;
-  let mut url_interpolated = url.to_string();
+  let url = EndpointUrl::interpolate(url).await?;
 
-  let mut interpolator =
-    Interpolator::new(Some(&variables), &secrets);
-
-  interpolator.interpolate_string(&mut url_interpolated)?;
-
-  let slack = ::slack::Client::new(url_interpolated);
+  // The slack client's errors (from its own reqwest version)
+  // include the url, so they are redacted as text.
+  let slack = ::slack::Client::new(url.interpolated.as_str());
   slack
     .send_owned_message_single(&text, None, blocks.as_deref())
     .await
     .map_err(|e| {
-      let replacers = interpolator
-        .secret_replacers
-        .into_iter()
-        .collect::<Vec<_>>();
-      let sanitized_error =
-        svi::replace_in_string(&format!("{e:?}"), &replacers);
-      anyhow::Error::msg(format!(
-        "Error with request to Slack: {sanitized_error}"
-      ))
+      url.sanitize_error("Error with request to Slack", e)
     })?;
   Ok(())
 }

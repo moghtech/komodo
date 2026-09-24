@@ -10,6 +10,8 @@ use komodo_client::entities::{
 };
 use partial_derive2::MaybeNone;
 
+use crate::resource::secrets;
+
 use super::{ResourceSyncTrait, normalize_tag_names};
 
 #[allow(clippy::too_many_arguments)]
@@ -37,7 +39,11 @@ pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
         match_tags,
       )
     })
-    .map(|r| (r.name.clone(), r))
+    .map(|mut r| {
+      // Diffed against the proposed secrets in plaintext.
+      secrets::open_config::<Resource>(&r.id, &mut r.config);
+      (r.name.clone(), r)
+    })
     .collect::<HashMap<_, _>>();
 
   let resources = resources
@@ -64,7 +70,7 @@ pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
           ),
           data: DiffData::Delete {
             current: super::toml::resource_to_toml::<Resource>(
-              current_resource.clone(),
+              redacted::<Resource>(current_resource),
               false,
               vec![],
               id_to_tags,
@@ -82,17 +88,23 @@ pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
       Some(current_resource) => {
         // First merge toml resource config (partial) onto default resource config.
         // Makes sure things that aren't defined in toml (come through as None) actually get removed.
-        let propsed_config: Resource::Config =
+        let mut propsed_config: Resource::Config =
           proposed_resource.config.into();
+        // Redacted secrets in the toml are unchanged.
+        secrets::restore_redacted_config::<Resource>(
+          &mut propsed_config,
+          &current_resource.config,
+        );
         proposed_resource.config = propsed_config.into();
 
         // Resource::validate_partial_config(
         //   &mut proposed_resource.config,
         // );
 
-        let proposed = super::toml::resource_toml_to_toml_string::<
-          Resource,
-        >(proposed_resource.clone())?;
+        let proposed =
+          super::toml::resource_toml_to_toml_string::<Resource>(
+            redacted_toml::<Resource>(&proposed_resource),
+          )?;
 
         let mut diff = Resource::get_diff(
           current_resource.config.clone(),
@@ -124,7 +136,7 @@ pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
           ),
           data: DiffData::Update {
             current: super::toml::resource_to_toml::<Resource>(
-              current_resource.clone(),
+              redacted::<Resource>(current_resource),
               proposed_resource.deploy,
               proposed_resource.after,
               id_to_tags,
@@ -142,7 +154,9 @@ pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
             name: proposed_resource.name.clone(),
             proposed: super::toml::resource_toml_to_toml_string::<
               Resource,
-            >(proposed_resource)?,
+            >(redacted_toml::<Resource>(
+              &proposed_resource,
+            ))?,
           },
         });
       }
@@ -150,4 +164,25 @@ pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
   }
 
   Ok(())
+}
+
+/// The pending view is stored on the sync,
+/// and shows the secrets redacted.
+fn redacted<R: ResourceSyncTrait>(
+  resource: &komodo_client::entities::resource::Resource<
+    R::Config,
+    R::Info,
+  >,
+) -> komodo_client::entities::resource::Resource<R::Config, R::Info> {
+  let mut resource = resource.clone();
+  secrets::redact_config::<R>(&mut resource.config);
+  resource
+}
+
+fn redacted_toml<R: ResourceSyncTrait>(
+  resource: &ResourceToml<R::PartialConfig>,
+) -> ResourceToml<R::PartialConfig> {
+  let mut resource = resource.clone();
+  secrets::redact_partial_config::<R>(&mut resource.config);
+  resource
 }

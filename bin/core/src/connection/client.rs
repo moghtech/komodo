@@ -142,7 +142,11 @@ impl PeripheryConnection {
         .context("Failed to receive Login V1PasskeyFlow message")?;
 
     if v1_passkey_flow {
-      handle_passkey_login(socket, self.args.passkey.as_deref()).await
+      handle_passkey_login(
+        socket,
+        self.args.passkey.as_deref().map(String::as_str),
+      )
+      .await
     } else {
       self
         .handle_login::<_, ClientLoginFlow>(socket, identifiers, true)

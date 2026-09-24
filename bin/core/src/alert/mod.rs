@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, anyhow};
 use database::mungos::{find::find_collect, mongodb::bson::doc};
 use futures_util::future::join_all;
@@ -15,7 +17,11 @@ use crate::helpers::query::get_variables_and_secrets;
 use crate::helpers::{
   maintenance::is_in_maintenance, query::VariablesAndSecrets,
 };
-use crate::{config::core_config, state::db_client};
+use crate::{
+  config::core_config,
+  encryption::{self, ALERTER_ENDPOINT_URL},
+  state::db_client,
+};
 
 mod discord;
 mod ntfy;
@@ -121,7 +127,13 @@ pub async fn send_alert_to_alerter(
     }
   }
 
-  let res = match &alerter.config.endpoint {
+  // The endpoint url is stored encrypted.
+  let mut endpoint = alerter.config.endpoint.clone();
+  open_endpoint_url(&mut endpoint, &alerter.id).with_context(
+    || format!("Failed to send alert to Alerter {}", alerter.name),
+  )?;
+
+  let res = match &endpoint {
     AlerterEndpoint::Custom(CustomAlerterEndpoint { url }) => {
       send_custom_alert(url, alert).await.with_context(|| {
         format!(
@@ -168,34 +180,38 @@ pub async fn send_alert_to_alerter(
   res.map(|_| AlertSendResult::Sent)
 }
 
+/// Decrypts the url of an alerter endpoint read from the database.
+fn open_endpoint_url(
+  endpoint: &mut AlerterEndpoint,
+  alerter_id: &str,
+) -> anyhow::Result<()> {
+  let url = match endpoint {
+    AlerterEndpoint::Custom(CustomAlerterEndpoint { url })
+    | AlerterEndpoint::Slack(SlackAlerterEndpoint { url })
+    | AlerterEndpoint::Discord(DiscordAlerterEndpoint { url })
+    | AlerterEndpoint::Ntfy(NtfyAlerterEndpoint { url, .. })
+    | AlerterEndpoint::Pushover(PushoverAlerterEndpoint { url }) => {
+      url
+    }
+  };
+  *url = encryption::open(url, ALERTER_ENDPOINT_URL, alerter_id)?
+    .to_string();
+  Ok(())
+}
+
 async fn send_custom_alert(
   url: &str,
   alert: &Alert,
 ) -> anyhow::Result<()> {
-  let VariablesAndSecrets { variables, secrets } =
-    get_variables_and_secrets().await?;
-  let mut url_interpolated = url.to_string();
-
-  let mut interpolator =
-    Interpolator::new(Some(&variables), &secrets);
-
-  interpolator.interpolate_string(&mut url_interpolated)?;
+  let url = EndpointUrl::interpolate(url).await?;
 
   let res = reqwest::Client::new()
-    .post(url_interpolated)
+    .post(&url.interpolated)
     .json(alert)
     .send()
     .await
     .map_err(|e| {
-      let replacers = interpolator
-        .secret_replacers
-        .into_iter()
-        .collect::<Vec<_>>();
-      let sanitized_error =
-        svi::replace_in_string(&format!("{e:?}"), &replacers);
-      anyhow::Error::msg(format!(
-        "Error with request: {sanitized_error}"
-      ))
+      url.sanitize_error("Error with request", e.without_url())
     })
     .context("failed at post request to alerter")?;
   let status = res.status();
@@ -203,12 +219,120 @@ async fn send_custom_alert(
     let text = res
       .text()
       .await
+      .map_err(|e| {
+        url.sanitize_error("Error with response", e.without_url())
+      })
       .context("failed to get response text on alerter response")?;
     return Err(anyhow!(
-      "post to alerter failed | {status} | {text}"
+      "post to alerter failed | {status} | {}",
+      url.redact(&text)
     ));
   }
   Ok(())
+}
+
+/// Shown in place of an alerter endpoint url.
+const REDACTED_URL: &str = "<redacted url>";
+
+/// An alerter endpoint url, decrypted and with the variables and
+/// secrets interpolated.
+///
+/// The url is itself a secret (Slack / Discord webhook urls, ntfy
+/// topics, Pushover tokens, custom urls with tokens), and http
+/// client errors include the request url. Errors sending to it are
+/// logged and shown in Update logs, so they must pass through
+/// [EndpointUrl::sanitize_error] / [EndpointUrl::redact] first.
+struct EndpointUrl<'a> {
+  /// As configured (decrypted).
+  raw: &'a str,
+  /// With the variables and secrets interpolated.
+  interpolated: String,
+  /// The interpolated secret values, and their names.
+  secret_replacers: HashSet<(String, String)>,
+}
+
+impl<'a> EndpointUrl<'a> {
+  async fn interpolate(raw: &'a str) -> anyhow::Result<Self> {
+    let VariablesAndSecrets { variables, secrets } =
+      get_variables_and_secrets().await?;
+    Self::interpolate_with(raw, &variables, &secrets)
+  }
+
+  fn interpolate_with(
+    raw: &'a str,
+    variables: &HashMap<String, String>,
+    secrets: &HashMap<String, String>,
+  ) -> anyhow::Result<Self> {
+    let mut interpolated = raw.to_string();
+    let mut interpolator =
+      Interpolator::new(Some(variables), secrets);
+    // The interpolation error includes the url.
+    if let Err(e) = interpolator.interpolate_string(&mut interpolated)
+    {
+      return Err(anyhow!(
+        "Failed to interpolate the endpoint url | {}",
+        redact_urls(&format!("{e:#}"), &[raw])
+      ));
+    }
+    Ok(EndpointUrl {
+      raw,
+      interpolated,
+      secret_replacers: interpolator.secret_replacers,
+    })
+  }
+
+  /// The text with the url and the interpolated secrets replaced.
+  fn redact(&self, text: &str) -> String {
+    let text = redact_urls(text, &[self.raw, &self.interpolated]);
+    svi::replace_in_string(&text, &self.secret_replacers)
+  }
+
+  /// An error sending to the url, redacted, as
+  /// `{context}: {error:?}`.
+  fn sanitize_error(
+    &self,
+    context: &str,
+    e: impl std::fmt::Debug,
+  ) -> anyhow::Error {
+    anyhow::Error::msg(format!(
+      "{context}: {}",
+      self.redact(&format!("{e:?}"))
+    ))
+  }
+}
+
+/// Replaces the urls in the text: as given, as url parsing normalizes
+/// them (as http clients print them), and their path and query, which
+/// may show up on their own (eg. echoed in a response body, or in
+/// the url of a redirect from http to https).
+fn redact_urls(text: &str, urls: &[&str]) -> String {
+  let mut targets = Vec::new();
+  for url in urls {
+    let url = url.trim();
+    if url.is_empty() {
+      continue;
+    }
+    targets.push(url.to_string());
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+      continue;
+    };
+    targets.push(parsed.as_str().to_string());
+    if parsed.path().len() > 1 {
+      targets.push(parsed.path().to_string());
+    }
+    if let Some(query) = parsed.query().filter(|q| !q.is_empty()) {
+      targets.push(query.to_string());
+    }
+  }
+  // Longest first, so a url isn't left partly
+  // replaced by one of its parts.
+  targets.sort_by_key(|target| std::cmp::Reverse(target.len()));
+  targets.dedup();
+  let mut text = text.to_string();
+  for target in targets {
+    text = text.replace(&target, REDACTED_URL);
+  }
+  text
 }
 
 fn fmt_region(region: &Option<String>) -> String {
@@ -628,5 +752,112 @@ fn standard_alert_content(alert: &Alert) -> String {
       )
     }
     AlertData::None {} => Default::default(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const RAW: &str = "https://hooks.example.com/services/T000/B000/XXSECRETXX?token=hunter2";
+
+  fn no_secret(text: &str) {
+    for secret in ["XXSECRETXX", "hunter2", "tok3n"] {
+      assert!(!text.contains(secret), "{secret} in: {text}");
+    }
+  }
+
+  fn endpoint(raw: &str) -> EndpointUrl<'_> {
+    EndpointUrl::interpolate_with(
+      raw,
+      &HashMap::new(),
+      &HashMap::new(),
+    )
+    .unwrap()
+  }
+
+  /// A reqwest error which carries the url, without any network.
+  async fn reqwest_error(url: &str) -> reqwest::Error {
+    let url = url.replacen("https://", "ftp://", 1);
+    reqwest::Client::new().post(url).send().await.unwrap_err()
+  }
+
+  #[tokio::test]
+  async fn send_errors_do_not_include_the_url() {
+    let url = endpoint(RAW);
+
+    // reqwest puts the url in its errors.
+    let e = reqwest_error(&url.interpolated).await;
+    assert!(format!("{e} {e:?}").contains("XXSECRETXX"));
+
+    // Stripped where the reqwest error is at hand.
+    let e = reqwest_error(&url.interpolated).await.without_url();
+    no_secret(&format!("{e} {e:?}"));
+
+    // Redacted as text otherwise (eg. the Slack client).
+    let e =
+      anyhow::Error::from(reqwest_error(&url.interpolated).await)
+        .context("Failed to send message");
+    let e = url.sanitize_error("Error with request to Slack", e);
+    let message = format!("{e:#}");
+    no_secret(&message);
+    assert!(message.contains(REDACTED_URL), "{message}");
+  }
+
+  #[test]
+  fn url_forms_are_redacted() {
+    let url = endpoint(RAW);
+    // Echoed in a response body, or redirected to https.
+    for text in [
+      "Cannot POST /services/T000/B000/XXSECRETXX",
+      "invalid query token=hunter2",
+      "error following redirect for url \
+      (https://other.example.com/services/T000/B000/XXSECRETXX)",
+    ] {
+      no_secret(&url.redact(text));
+    }
+    // As url parsing normalizes it.
+    assert_eq!(
+      redact_urls(
+        "error sending request for url (https://ntfy.example.com/)",
+        &["HTTPS://NTFY.example.com"],
+      ),
+      "error sending request for url (<redacted url>)"
+    );
+    // Other text is left alone.
+    assert_eq!(url.redact("status 404"), "status 404");
+    assert_eq!(redact_urls("text", &["", "  "]), "text");
+  }
+
+  #[test]
+  fn interpolated_secrets_are_redacted() {
+    let secrets = HashMap::from([(
+      String::from("SLACK_TOKEN"),
+      String::from("tok3n"),
+    )]);
+    let raw = "https://hooks.example.com/[[SLACK_TOKEN]]";
+    let url =
+      EndpointUrl::interpolate_with(raw, &HashMap::new(), &secrets)
+        .unwrap();
+    assert_eq!(url.interpolated, "https://hooks.example.com/tok3n");
+    let text = url.redact(&format!(
+      "for url ({}) | echoed: tok3n",
+      url.interpolated
+    ));
+    no_secret(&text);
+    assert!(text.contains("<SLACK_TOKEN>"), "{text}");
+  }
+
+  #[test]
+  fn interpolation_errors_do_not_include_the_url() {
+    let raw = "https://hooks.example.com/XXSECRETXX[[[[oops";
+    let Err(e) = EndpointUrl::interpolate_with(
+      raw,
+      &HashMap::new(),
+      &HashMap::new(),
+    ) else {
+      panic!("interpolation should fail");
+    };
+    no_secret(&format!("{e:#}"));
   }
 }

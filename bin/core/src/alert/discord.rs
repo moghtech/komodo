@@ -375,27 +375,12 @@ pub async fn send_alert(
     return Ok(());
   }
 
-  let VariablesAndSecrets { variables, secrets } =
-    get_variables_and_secrets().await?;
-  let mut url_interpolated = url.to_string();
+  let url = EndpointUrl::interpolate(url).await?;
 
-  let mut interpolator =
-    Interpolator::new(Some(&variables), &secrets);
-
-  interpolator.interpolate_string(&mut url_interpolated)?;
-
-  send_message(&url_interpolated, &content)
+  send_message(&url.interpolated, &content)
     .await
     .map_err(|e| {
-      let replacers = interpolator
-        .secret_replacers
-        .into_iter()
-        .collect::<Vec<_>>();
-      let sanitized_error =
-        svi::replace_in_string(&format!("{e:?}"), &replacers);
-      anyhow::Error::msg(format!(
-        "Error with request to Discord: {sanitized_error}"
-      ))
+      url.sanitize_error("Error with request to Discord", e)
     })
 }
 
@@ -410,6 +395,7 @@ async fn send_message(
     .json(&body)
     .send()
     .await
+    .map_err(reqwest::Error::without_url)
     .context("Failed to send message")?;
 
   let status = response.status();
@@ -417,9 +403,13 @@ async fn send_message(
   if status.is_success() {
     Ok(())
   } else {
-    let text = response.text().await.with_context(|| {
-      format!("Failed to send message to Discord | {status} | failed to get response text")
-    })?;
+    let text = response
+      .text()
+      .await
+      .map_err(reqwest::Error::without_url)
+      .with_context(|| {
+        format!("Failed to send message to Discord | {status} | failed to get response text")
+      })?;
     Err(anyhow::anyhow!(
       "Failed to send message to Discord | {status} | {text}"
     ))

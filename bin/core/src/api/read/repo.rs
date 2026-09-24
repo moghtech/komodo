@@ -24,14 +24,17 @@ impl Resolve<ReadArgs> for GetRepo {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Repo> {
-    Ok(
-      get_check_permissions::<Repo>(
-        &self.repo,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut repo = get_check_permissions::<Repo>(
+      &self.repo,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Repo>(
+      &mut repo, user,
+    )
+    .await?;
+    Ok(repo)
   }
 }
 
@@ -95,7 +98,7 @@ impl Resolve<ReadArgs> for ListFullRepos {
     };
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
-    Ok(
+    let mut resources =
       resource::list_full_for_user_filtered::<Repo, _>(
         self.query,
         limit,
@@ -117,8 +120,13 @@ impl Resolve<ReadArgs> for ListFullRepos {
           }
         },
       )
-      .await?,
-    )
+      .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Repo>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 

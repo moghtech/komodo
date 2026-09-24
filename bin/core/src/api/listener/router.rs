@@ -237,9 +237,23 @@ where
         );
       }
     };
-    if let Err(e) =
-      P::verify_secret(headers, body, R::custom_secret(&resource))
-    {
+    // Empty if the resource doesn't configure a custom secret,
+    // then the Core config 'webhook_secret' is used.
+    let secret = match R::custom_secret(&resource) {
+      Ok(secret) => secret,
+      Err(e) => {
+        error!(
+          resource_id = id,
+          source_ip = ip.to_string(),
+          "Incoming webhook | Failed to decrypt the resource webhook secret | {e:#}"
+        );
+        return Err(
+          anyhow!("Unauthorized")
+            .status_code(StatusCode::UNAUTHORIZED),
+        );
+      }
+    };
+    if let Err(e) = P::verify_secret(headers, body, &secret) {
       warn!(
         resource_id = id,
         source_ip = ip.to_string(),

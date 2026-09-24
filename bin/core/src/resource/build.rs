@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use database::encryption::FieldId;
 use database::mungos::{
   find::find_collect,
   mongodb::{Collection, bson::doc, options::FindOptions},
@@ -30,6 +31,7 @@ use mogh_resolver::Resolve;
 use crate::{
   api::write::WriteArgs,
   config::core_config,
+  encryption::BUILD_WEBHOOK_SECRET,
   helpers::{
     empty_or_only_spaces, query::get_latest_update, repo_link,
     validations::validate_build_secret_name,
@@ -54,6 +56,22 @@ impl super::KomodoResource for Build {
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::Build(id.into())
+  }
+
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(BUILD_WEBHOOK_SECRET, &mut config.webhook_secret)]
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .webhook_secret
+      .iter_mut()
+      .map(|secret| (BUILD_WEBHOOK_SECRET, secret))
+      .collect()
   }
 
   fn validated_name(name: &str) -> String {

@@ -22,7 +22,7 @@ use crate::{
       terminate_ec2_instance_with_retry,
     },
   },
-  connection::PeripheryConnectionArgs,
+  connection::{PeripheryConnectionArgs, url_builder_passkey},
   helpers::update::update_update,
   periphery::PeripheryClient,
   resource,
@@ -59,15 +59,18 @@ pub async fn connect_builder_periphery(
           "Builder has not yet configured an address"
         ));
       }
+      let passkey = url_builder_passkey(&builder.id, &config)?;
       // Builder id no good because it may be active for multiple connections.
       let periphery = PeripheryClient::new(
         PeripheryConnectionArgs::from_url_builder(
           &ObjectId::new().to_hex(),
           &config,
+          &passkey,
         ),
         config.insecure_tls,
       )
       .await?;
+      drop(passkey);
       // Poll for connection to be estalished
       let mut err = None;
       for _ in 0..10 {

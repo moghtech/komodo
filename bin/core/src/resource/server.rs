@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use anyhow::Context;
+use database::encryption::FieldId;
 use database::mungos::mongodb::{
   Collection,
   bson::{doc, oid::ObjectId},
@@ -23,6 +24,7 @@ use periphery_client::api;
 
 use crate::{
   config::core_config,
+  encryption::SERVER_PASSKEY,
   helpers::periphery_client,
   monitor::refresh_server_cache,
   state::{
@@ -45,6 +47,22 @@ impl super::KomodoResource for Server {
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::Server(id.into())
+  }
+
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(SERVER_PASSKEY, &mut config.passkey)]
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .passkey
+      .iter_mut()
+      .map(|passkey| (SERVER_PASSKEY, passkey))
+      .collect()
   }
 
   fn creator_specific_permissions() -> IndexSet<SpecificPermission> {

@@ -1,4 +1,5 @@
 use anyhow::Context;
+use database::encryption::FieldId;
 use database::mongo_indexed::doc;
 use database::mungos::mongodb::Collection;
 use formatting::format_serror;
@@ -19,6 +20,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::WriteArgs,
+  encryption::RESOURCE_SYNC_WEBHOOK_SECRET,
   helpers::repo_link,
   permission::get_check_permissions,
   state::{action_states, all_resources_cache, db_client},
@@ -38,6 +40,22 @@ impl super::KomodoResource for ResourceSync {
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::ResourceSync(id.into())
+  }
+
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(RESOURCE_SYNC_WEBHOOK_SECRET, &mut config.webhook_secret)]
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .webhook_secret
+      .iter_mut()
+      .map(|secret| (RESOURCE_SYNC_WEBHOOK_SECRET, secret))
+      .collect()
   }
 
   fn coll() -> &'static Collection<Resource<Self::Config, Self::Info>>

@@ -23,15 +23,23 @@ use mogh_resolver::Resolve;
 use crate::{
   helpers::query::{
     get_all_tags, get_id_to_tags, get_user_user_group_ids,
+    list_variables,
   },
   permission::get_check_permissions,
-  resource,
+  resource::{
+    self,
+    secrets::{
+      open_or_redact_config, open_or_redact_for_user, redact_config,
+      redact_partial_config, user_can_open_secrets,
+    },
+  },
+  stack::mask::SecretMasker,
   state::db_client,
   sync::{
     replace_ids::ReplaceIds,
     toml::{ToToml, convert_resource},
     user_groups::{convert_user_groups, user_group_to_toml},
-    variables::variable_to_toml,
+    variables::{mask_variable_value, variable_to_toml},
   },
 };
 
@@ -86,40 +94,32 @@ async fn get_all_targets(
   Ok(targets)
 }
 
+/// How the resource config secrets (webhook secrets, alerter
+/// endpoint urls, passkeys), the secrets in Stack file contents,
+/// and secret variables are exported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportSecrets {
+  /// Resource secrets are opened for admins and users with write
+  /// permissions on the resource, and redacted otherwise (the
+  /// secrets in a Stack's file contents masked).
+  /// Secret variables are masked for non admins.
+  ForUser,
+  /// Resource secrets are redacted, the secrets in Stack file
+  /// contents and secret variables masked, eg. for update logs.
+  Redact,
+}
+
 impl Resolve<ReadArgs> for ExportAllResourcesToToml {
   async fn resolve(
     self,
     args: &ReadArgs,
   ) -> mogh_error::Result<ExportAllResourcesToTomlResponse> {
-    let targets = if self.include_resources {
-      get_all_targets(&self.tags, &args.user).await?
-    } else {
-      Vec::new()
-    };
-
-    let user_groups = if self.include_user_groups {
-      if args.user.admin {
-        find_collect(&db_client().user_groups, None, None)
-          .await
-          .context("failed to query db for user groups")?
-          .into_iter()
-          .map(|user_group| user_group.id)
-          .collect()
-      } else {
-        get_user_user_group_ids(&args.user.id).await?
-      }
-    } else {
-      Vec::new()
-    };
-
-    ExportResourcesToToml {
-      targets,
-      user_groups,
-      include_variables: self.include_variables,
-      existing: self.existing,
-    }
-    .resolve(args)
-    .await
+    let resources =
+      export_all_resources(self, &args.user, ExportSecrets::ForUser)
+        .await?;
+    let toml = serialize_resources_toml(resources)
+      .context("failed to serialize resources to toml")?;
+    Ok(ExportAllResourcesToTomlResponse { toml })
   }
 }
 
@@ -128,130 +128,300 @@ impl Resolve<ReadArgs> for ExportResourcesToToml {
     self,
     args: &ReadArgs,
   ) -> mogh_error::Result<ExportResourcesToTomlResponse> {
-    let ExportResourcesToToml {
+    let toml = export_resources_toml_string(
+      self,
+      &args.user,
+      ExportSecrets::ForUser,
+    )
+    .await?;
+    Ok(ExportResourcesToTomlResponse { toml })
+  }
+}
+
+/// [ExportAllResourcesToToml], with the secrets exported as chosen.
+pub async fn export_all_resources(
+  ExportAllResourcesToToml {
+    include_resources,
+    tags,
+    include_variables,
+    include_user_groups,
+    existing,
+  }: ExportAllResourcesToToml,
+  user: &User,
+  secrets: ExportSecrets,
+) -> anyhow::Result<ResourcesToml> {
+  let targets = if include_resources {
+    get_all_targets(&tags, user).await?
+  } else {
+    Vec::new()
+  };
+
+  let user_groups = if include_user_groups {
+    if user.admin {
+      find_collect(&db_client().user_groups, None, None)
+        .await
+        .context("failed to query db for user groups")?
+        .into_iter()
+        .map(|user_group| user_group.id)
+        .collect()
+    } else {
+      get_user_user_group_ids(&user.id).await?
+    }
+  } else {
+    Vec::new()
+  };
+
+  export_resources(
+    ExportResourcesToToml {
       targets,
       user_groups,
       include_variables,
       existing,
-    } = self;
-    let mut res = ResourcesToml::default();
-    let id_to_tags = get_id_to_tags(None).await?;
-    let ReadArgs { user } = args;
-    macro_rules! convert_target {
-      ($id:expr, $Type:ident, $field:ident) => {{
-        let mut resource = get_check_permissions::<$Type>(
-          &$id,
+    },
+    user,
+    secrets,
+  )
+  .await
+}
+
+/// [ExportResourcesToToml] serialized, with the
+/// secrets exported as chosen.
+pub async fn export_resources_toml_string(
+  request: ExportResourcesToToml,
+  user: &User,
+  secrets: ExportSecrets,
+) -> anyhow::Result<String> {
+  let resources = export_resources(request, user, secrets).await?;
+  serialize_resources_toml(resources)
+    .context("failed to serialize resources to toml")
+}
+
+/// [ExportResourcesToToml], with the secrets exported as chosen.
+pub async fn export_resources(
+  ExportResourcesToToml {
+    targets,
+    user_groups,
+    include_variables,
+    existing,
+  }: ExportResourcesToToml,
+  user: &User,
+  secrets: ExportSecrets,
+) -> anyhow::Result<ResourcesToml> {
+  let mut res = ResourcesToml::default();
+  let id_to_tags = get_id_to_tags(None).await?;
+  macro_rules! get_target {
+    ($id:expr, $Type:ident) => {{
+      let mut resource = get_check_permissions::<$Type>(
+        &$id,
+        user,
+        PermissionLevel::Read.into(),
+      )
+      .await?;
+      match secrets {
+        ExportSecrets::ForUser => {
+          open_or_redact_for_user::<$Type>(&mut resource, user)
+            .await?
+        }
+        ExportSecrets::Redact => {
+          redact_config::<$Type>(&mut resource.config)
+        }
+      }
+      resource
+    }};
+  }
+  macro_rules! push_target {
+    ($resource:expr, $Type:ident, $field:ident) => {{
+      let mut resource = $resource;
+      $Type::replace_ids(&mut resource.config);
+      let (deploy, after) = existing
+        .as_ref()
+        .and_then(|e| {
+          e.$field.iter().find(|r| r.name == resource.name)
+        })
+        .map(|r| (r.deploy, r.after.clone()))
+        .unwrap_or_default();
+      res.$field.push(convert_resource::<$Type>(
+        resource,
+        deploy,
+        after,
+        &id_to_tags,
+      ));
+    }};
+  }
+  macro_rules! convert_target {
+    ($id:expr, $Type:ident, $field:ident) => {
+      push_target!(get_target!($id, $Type), $Type, $field)
+    };
+  }
+  // Loaded for the first Stack with file contents to mask.
+  let mut masker = None::<SecretMasker>;
+  for target in targets {
+    match target {
+      ResourceTarget::Server(id) => {
+        convert_target!(id, Server, servers)
+      }
+      ResourceTarget::Swarm(id) => {
+        convert_target!(id, Swarm, swarms)
+      }
+      ResourceTarget::Stack(id) => {
+        let mut stack = get_check_permissions::<Stack>(
+          &id,
           user,
           PermissionLevel::Read.into(),
         )
         .await?;
-        $Type::replace_ids(&mut resource.config);
-        let (deploy, after) = existing
-          .as_ref()
-          .and_then(|e| {
-            e.$field.iter().find(|r| r.name == resource.name)
-          })
-          .map(|r| (r.deploy, r.after.clone()))
-          .unwrap_or_default();
-        res.$field.push(convert_resource::<$Type>(
-          resource,
-          deploy,
-          after,
-          &id_to_tags,
-        ));
-      }};
-    }
-    for target in targets {
-      match target {
-        ResourceTarget::Server(id) => {
-          convert_target!(id, Server, servers)
-        }
-        ResourceTarget::Swarm(id) => {
-          convert_target!(id, Swarm, swarms)
-        }
-        ResourceTarget::Stack(id) => {
-          convert_target!(id, Stack, stacks)
-        }
-        ResourceTarget::Deployment(id) => {
-          convert_target!(id, Deployment, deployments)
-        }
-        ResourceTarget::Build(id) => {
-          convert_target!(id, Build, builds)
-        }
-        ResourceTarget::Repo(id) => convert_target!(id, Repo, repos),
-        ResourceTarget::Procedure(id) => {
-          convert_target!(id, Procedure, procedures)
-        }
-        ResourceTarget::Action(id) => {
-          convert_target!(id, Action, actions)
-        }
-        ResourceTarget::Builder(id) => {
-          convert_target!(id, Builder, builders)
-        }
-        ResourceTarget::Alerter(id) => {
-          convert_target!(id, Alerter, alerters)
-        }
-        ResourceTarget::ResourceSync(id) => {
-          let mut sync = get_check_permissions::<ResourceSync>(
-            &id,
-            user,
-            PermissionLevel::Read.into(),
-          )
-          .await?;
-          if sync.config.file_contents.is_empty()
-            && (sync.config.files_on_host
-              || !sync.config.repo.is_empty()
-              || !sync.config.linked_repo.is_empty())
-          {
-            ResourceSync::replace_ids(&mut sync.config);
-            res.resource_syncs.push(convert_resource::<ResourceSync>(
-              sync,
-              false,
-              vec![],
-              &id_to_tags,
-            ))
+        let open = match secrets {
+          ExportSecrets::ForUser => {
+            user_can_open_secrets::<Stack>(user, &stack.id).await?
+          }
+          ExportSecrets::Redact => false,
+        };
+        open_or_redact_config::<Stack>(
+          &stack.id,
+          &mut stack.config,
+          open,
+        );
+        // The compose file can hold secrets in plaintext.
+        if !open && !stack.config.file_contents.is_empty() {
+          if masker.is_none() {
+            masker = match SecretMasker::load().await {
+              Ok(masker) => Some(masker),
+              // The update logs (eg. of a delete) leave the file
+              // contents out rather than failing the operation.
+              Err(e) if secrets == ExportSecrets::Redact => {
+                warn!(
+                  "Stack {} | Failed to load secrets to mask the file contents, left out of the export | {e:#}",
+                  stack.name
+                );
+                None
+              }
+              Err(e) => {
+                return Err(e.context(
+                  "Failed to load secrets to mask the file contents",
+                ));
+              }
+            };
+          }
+          match &masker {
+            Some(masker) => {
+              stack.config.file_contents =
+                masker.mask(&stack.config.file_contents)
+            }
+            None => stack.config.file_contents.clear(),
           }
         }
-        ResourceTarget::System(_) => continue,
-      };
-    }
-
-    add_user_groups(user_groups, &mut res, args)
-      .await
-      .context("failed to add user groups")?;
-
-    if include_variables {
-      res.variables = find_collect(
-        &db_client().variables,
-        None,
-        FindOptions::builder().sort(doc! { "name": 1 }).build(),
-      )
-      .await
-      .context("failed to get variables from db")?
-      .into_iter()
-      .map(|mut variable| {
-        if !user.admin && variable.is_secret {
-          variable.value = "#".repeat(variable.value.len())
+        push_target!(stack, Stack, stacks)
+      }
+      ResourceTarget::Deployment(id) => {
+        convert_target!(id, Deployment, deployments)
+      }
+      ResourceTarget::Build(id) => {
+        convert_target!(id, Build, builds)
+      }
+      ResourceTarget::Repo(id) => convert_target!(id, Repo, repos),
+      ResourceTarget::Procedure(id) => {
+        convert_target!(id, Procedure, procedures)
+      }
+      ResourceTarget::Action(id) => {
+        convert_target!(id, Action, actions)
+      }
+      ResourceTarget::Builder(id) => {
+        convert_target!(id, Builder, builders)
+      }
+      ResourceTarget::Alerter(id) => {
+        convert_target!(id, Alerter, alerters)
+      }
+      ResourceTarget::ResourceSync(id) => {
+        let mut sync = get_target!(id, ResourceSync);
+        // Only Syncs without file contents (the UI defined ones)
+        // are exported, so there are no contents to mask.
+        if sync.config.file_contents.is_empty()
+          && (sync.config.files_on_host
+            || !sync.config.repo.is_empty()
+            || !sync.config.linked_repo.is_empty())
+        {
+          ResourceSync::replace_ids(&mut sync.config);
+          res.resource_syncs.push(convert_resource::<ResourceSync>(
+            sync,
+            false,
+            vec![],
+            &id_to_tags,
+          ))
         }
-        variable
-      })
-      .collect();
+      }
+      ResourceTarget::System(_) => continue,
+    };
+  }
+
+  add_user_groups(user_groups, &mut res, user)
+    .await
+    .context("failed to add user groups")?;
+
+  if include_variables {
+    let mask = match secrets {
+      ExportSecrets::ForUser => !user.admin,
+      ExportSecrets::Redact => true,
+    };
+    res.variables = list_variables(
+      FindOptions::builder().sort(doc! { "name": 1 }).build(),
+    )
+    .await?
+    .into_iter()
+    .map(|mut variable| {
+      if mask && variable.is_secret {
+        variable.value = mask_variable_value(&variable.value);
+      }
+      variable
+    })
+    .collect();
+  }
+
+  Ok(res)
+}
+
+/// Redacts the resource secrets and masks the secret
+/// variables of exported resources, eg. for a log of
+/// contents exported with [ExportSecrets::ForUser].
+pub fn redact_resources_toml(resources: &mut ResourcesToml) {
+  macro_rules! redact {
+    ($(($Type:ident, $field:ident)),* $(,)?) => {
+      $(
+        for resource in &mut resources.$field {
+          redact_partial_config::<$Type>(&mut resource.config);
+        }
+      )*
+    };
+  }
+  redact!(
+    (Server, servers),
+    (Swarm, swarms),
+    (Stack, stacks),
+    (Deployment, deployments),
+    (Build, builds),
+    (Repo, repos),
+    (Procedure, procedures),
+    (Action, actions),
+    (Alerter, alerters),
+    (Builder, builders),
+    (ResourceSync, resource_syncs),
+  );
+  for variable in &mut resources.variables {
+    if variable.is_secret {
+      variable.value = mask_variable_value(&variable.value);
     }
-
-    let toml = serialize_resources_toml(res)
-      .context("failed to serialize resources to toml")?;
-
-    Ok(ExportResourcesToTomlResponse { toml })
   }
 }
 
 async fn add_user_groups(
   user_groups: Vec<String>,
   res: &mut ResourcesToml,
-  args: &ReadArgs,
+  user: &User,
 ) -> anyhow::Result<()> {
+  if user_groups.is_empty() {
+    return Ok(());
+  }
   let user_groups = ListUserGroups {}
-    .resolve(args)
+    .resolve(&ReadArgs { user: user.clone() })
     .await
     .map_err(|e| e.error)?
     .into_iter()
@@ -265,7 +435,7 @@ async fn add_user_groups(
   Ok(())
 }
 
-fn serialize_resources_toml(
+pub fn serialize_resources_toml(
   resources: ResourcesToml,
 ) -> anyhow::Result<String> {
   let mut toml = String::new();

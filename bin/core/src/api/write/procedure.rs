@@ -17,7 +17,9 @@ impl Resolve<WriteArgs> for CreateProcedure {
     fields(
       operator = user.id,
       procedure = self.name,
-      config = serde_json::to_string(&self.config).unwrap()
+      config = resource::secrets::redacted_partial_json::<Procedure>(
+        &self.config
+      )
     )
   )]
   async fn resolve(
@@ -43,13 +45,20 @@ impl Resolve<WriteArgs> for CopyProcedure {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<CopyProcedureResponse> {
-    let Procedure { config, .. } =
-      get_check_permissions::<Procedure>(
-        &self.id,
-        user,
-        PermissionLevel::Write.into(),
-      )
-      .await?;
+    let mut source = get_check_permissions::<Procedure>(
+      &self.id,
+      user,
+      PermissionLevel::Write.into(),
+    )
+    .await?;
+    // The secrets are copied if the user can write to the source,
+    // otherwise they are redacted (and cleared on create).
+    resource::secrets::open_or_redact_for_user::<Procedure>(
+      &mut source,
+      user,
+    )
+    .await?;
+    let Procedure { config, .. } = source;
     resource::create::<Procedure>(
       &self.name,
       config.into(),
@@ -67,7 +76,9 @@ impl Resolve<WriteArgs> for UpdateProcedure {
     fields(
       operator = user.id,
       procedure = self.id,
-      update = serde_json::to_string(&self.config).unwrap(),
+      update = resource::secrets::redacted_partial_json::<Procedure>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(

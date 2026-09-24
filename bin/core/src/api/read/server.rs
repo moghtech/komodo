@@ -90,14 +90,18 @@ impl Resolve<ReadArgs> for GetServer {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Server> {
-    Ok(
-      get_check_permissions::<Server>(
-        &self.server,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut server = get_check_permissions::<Server>(
+      &self.server,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Server>(
+      &mut server,
+      user,
+    )
+    .await?;
+    Ok(server)
   }
 }
 
@@ -209,7 +213,7 @@ impl Resolve<ReadArgs> for ListFullServers {
     };
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
-    Ok(
+    let mut resources =
       resource::list_full_for_user_filtered::<Server, _>(
         self.query,
         limit,
@@ -231,8 +235,13 @@ impl Resolve<ReadArgs> for ListFullServers {
           }
         },
       )
-      .await?,
-    )
+      .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Server>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 

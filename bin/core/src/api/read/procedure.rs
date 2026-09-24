@@ -24,14 +24,18 @@ impl Resolve<ReadArgs> for GetProcedure {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetProcedureResponse> {
-    Ok(
-      get_check_permissions::<Procedure>(
-        &self.procedure,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut procedure = get_check_permissions::<Procedure>(
+      &self.procedure,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Procedure>(
+      &mut procedure,
+      user,
+    )
+    .await?;
+    Ok(procedure)
   }
 }
 
@@ -99,7 +103,7 @@ impl Resolve<ReadArgs> for ListFullProcedures {
     };
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
-    Ok(
+    let mut resources =
       resource::list_full_for_user_filtered::<Procedure, _>(
         self.query,
         limit,
@@ -121,8 +125,13 @@ impl Resolve<ReadArgs> for ListFullProcedures {
           }
         },
       )
-      .await?,
-    )
+      .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Procedure>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 

@@ -1,10 +1,14 @@
+use database::encryption::FieldId;
 use database::mungos::mongodb::Collection;
 use komodo_client::entities::{
   Operation, ResourceTarget, ResourceTargetVariant,
   action::Action,
   alerter::{
-    Alerter, AlerterConfig, AlerterConfigDiff, AlerterListItem,
-    AlerterListItemInfo, AlerterQuerySpecifics, PartialAlerterConfig,
+    Alerter, AlerterConfig, AlerterConfigDiff, AlerterEndpoint,
+    AlerterListItem, AlerterListItemInfo, AlerterQuerySpecifics,
+    CustomAlerterEndpoint, DiscordAlerterEndpoint,
+    NtfyAlerterEndpoint, PartialAlerterConfig,
+    PushoverAlerterEndpoint, SlackAlerterEndpoint,
   },
   build::Build,
   builder::Builder,
@@ -21,7 +25,7 @@ use komodo_client::entities::{
   user::User,
 };
 
-use crate::state::db_client;
+use crate::{encryption::ALERTER_ENDPOINT_URL, state::db_client};
 
 use super::get_check_permissions;
 
@@ -39,6 +43,22 @@ impl super::KomodoResource for Alerter {
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::Alerter(id.into())
+  }
+
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(ALERTER_ENDPOINT_URL, endpoint_url(&mut config.endpoint))]
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .endpoint
+      .iter_mut()
+      .map(|endpoint| (ALERTER_ENDPOINT_URL, endpoint_url(endpoint)))
+      .collect()
   }
 
   fn coll() -> &'static Collection<Resource<Self::Config, Self::Info>>
@@ -135,6 +155,21 @@ impl super::KomodoResource for Alerter {
     _update: &mut Update,
   ) -> anyhow::Result<()> {
     Ok(())
+  }
+}
+
+/// The endpoint url, which may carry credentials (eg. a Slack /
+/// Discord webhook url, or Pushover tokens), for every endpoint type.
+/// The ntfy email is not a secret.
+fn endpoint_url(endpoint: &mut AlerterEndpoint) -> &mut String {
+  match endpoint {
+    AlerterEndpoint::Custom(CustomAlerterEndpoint { url })
+    | AlerterEndpoint::Slack(SlackAlerterEndpoint { url })
+    | AlerterEndpoint::Discord(DiscordAlerterEndpoint { url })
+    | AlerterEndpoint::Ntfy(NtfyAlerterEndpoint { url, .. })
+    | AlerterEndpoint::Pushover(PushoverAlerterEndpoint { url }) => {
+      url
+    }
   }
 }
 

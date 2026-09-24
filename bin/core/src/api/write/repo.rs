@@ -36,7 +36,9 @@ impl Resolve<WriteArgs> for CreateRepo {
     fields(
       operator = user.id,
       repo = self.name,
-      config = serde_json::to_string(&self.config).unwrap(),
+      config = resource::secrets::redacted_partial_json::<Repo>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
@@ -62,12 +64,20 @@ impl Resolve<WriteArgs> for CopyRepo {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<Repo> {
-    let Repo { config, .. } = get_check_permissions::<Repo>(
+    let mut source = get_check_permissions::<Repo>(
       &self.id,
       user,
       PermissionLevel::Read.into(),
     )
     .await?;
+    // The secrets are copied if the user can write to the source,
+    // otherwise they are redacted (and cleared on create).
+    resource::secrets::open_or_redact_for_user::<Repo>(
+      &mut source,
+      user,
+    )
+    .await?;
+    let Repo { config, .. } = source;
     resource::create::<Repo>(&self.name, config.into(), None, user)
       .await
   }
@@ -97,7 +107,9 @@ impl Resolve<WriteArgs> for UpdateRepo {
     fields(
       operator = user.id,
       repo = self.id,
-      update = serde_json::to_string(&self.config).unwrap()
+      update = resource::secrets::redacted_partial_json::<Repo>(
+        &self.config
+      )
     )
   )]
   async fn resolve(

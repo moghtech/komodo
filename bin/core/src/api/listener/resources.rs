@@ -1,6 +1,7 @@
 use std::{str::FromStr, sync::OnceLock, time::Duration};
 
 use anyhow::{Context, anyhow};
+use database::encryption::FieldId;
 use komodo_client::{
   api::{
     execute::*,
@@ -21,6 +22,11 @@ use crate::{
     execute::{ExecuteArgs, ExecuteRequest},
     write::WriteArgs,
   },
+  encryption::{
+    ACTION_WEBHOOK_SECRET, BUILD_WEBHOOK_SECRET,
+    PROCEDURE_WEBHOOK_SECRET, REPO_WEBHOOK_SECRET,
+    RESOURCE_SYNC_WEBHOOK_SECRET, STACK_WEBHOOK_SECRET,
+  },
   helpers::update::init_execution_update,
   resource,
   state::action_states,
@@ -33,7 +39,8 @@ use super::{ANY_BRANCH, ListenerLockCache};
 // =======
 
 impl super::CustomSecret for Build {
-  fn custom_secret(resource: &Self) -> &str {
+  const WEBHOOK_SECRET: FieldId = BUILD_WEBHOOK_SECRET;
+  fn stored_custom_secret(resource: &Self) -> &str {
     &resource.config.webhook_secret
   }
 }
@@ -138,7 +145,8 @@ async fn poll_build_until_cancelled(
 // ======
 
 impl super::CustomSecret for Repo {
-  fn custom_secret(resource: &Self) -> &str {
+  const WEBHOOK_SECRET: FieldId = REPO_WEBHOOK_SECRET;
+  fn stored_custom_secret(resource: &Self) -> &str {
     &resource.config.webhook_secret
   }
 }
@@ -279,7 +287,8 @@ async fn handle_repo_webhook_inner<
 // =======
 
 impl super::CustomSecret for Stack {
-  fn custom_secret(resource: &Self) -> &str {
+  const WEBHOOK_SECRET: FieldId = STACK_WEBHOOK_SECRET;
+  fn stored_custom_secret(resource: &Self) -> &str {
     &resource.config.webhook_secret
   }
 }
@@ -418,7 +427,8 @@ pub async fn handle_stack_webhook_inner<
 // ======
 
 impl super::CustomSecret for ResourceSync {
-  fn custom_secret(resource: &Self) -> &str {
+  const WEBHOOK_SECRET: FieldId = RESOURCE_SYNC_WEBHOOK_SECRET;
+  fn stored_custom_secret(resource: &Self) -> &str {
     &resource.config.webhook_secret
   }
 }
@@ -533,7 +543,8 @@ async fn handle_sync_webhook_inner<
 // ===========
 
 impl super::CustomSecret for Procedure {
-  fn custom_secret(resource: &Self) -> &str {
+  const WEBHOOK_SECRET: FieldId = PROCEDURE_WEBHOOK_SECRET;
+  fn stored_custom_secret(resource: &Self) -> &str {
     &resource.config.webhook_secret
   }
 }
@@ -590,7 +601,8 @@ pub async fn handle_procedure_webhook<B: super::ExtractBranch>(
 // ========
 
 impl super::CustomSecret for Action {
-  fn custom_secret(resource: &Self) -> &str {
+  const WEBHOOK_SECRET: FieldId = ACTION_WEBHOOK_SECRET;
+  fn stored_custom_secret(resource: &Self) -> &str {
     &resource.config.webhook_secret
   }
 }

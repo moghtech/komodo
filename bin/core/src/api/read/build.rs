@@ -34,14 +34,17 @@ impl Resolve<ReadArgs> for GetBuild {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Build> {
-    Ok(
-      get_check_permissions::<Build>(
-        &self.build,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut build = get_check_permissions::<Build>(
+      &self.build,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Build>(
+      &mut build, user,
+    )
+    .await?;
+    Ok(build)
   }
 }
 
@@ -111,7 +114,7 @@ impl Resolve<ReadArgs> for ListFullBuilds {
     };
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
-    Ok(
+    let mut resources =
       resource::list_full_for_user_filtered::<Build, _>(
         self.query,
         limit,
@@ -133,8 +136,13 @@ impl Resolve<ReadArgs> for ListFullBuilds {
           }
         },
       )
-      .await?,
-    )
+      .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Build>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 

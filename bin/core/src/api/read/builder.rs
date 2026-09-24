@@ -24,14 +24,18 @@ impl Resolve<ReadArgs> for GetBuilder {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Builder> {
-    Ok(
-      get_check_permissions::<Builder>(
-        &self.builder,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut builder = get_check_permissions::<Builder>(
+      &self.builder,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Builder>(
+      &mut builder,
+      user,
+    )
+    .await?;
+    Ok(builder)
   }
 }
 
@@ -91,17 +95,21 @@ impl Resolve<ReadArgs> for ListFullBuilders {
       get_all_tags(None).await?
     };
     let limit = list_limit(self.limit);
-    Ok(
-      resource::list_full_for_user::<Builder>(
-        self.query,
-        limit as i64,
-        self.page.saturating_mul(limit),
-        user,
-        PermissionLevel::Read.into(),
-        &all_tags,
-      )
-      .await?,
+    let mut resources = resource::list_full_for_user::<Builder>(
+      self.query,
+      limit as i64,
+      self.page.saturating_mul(limit),
+      user,
+      PermissionLevel::Read.into(),
+      &all_tags,
     )
+    .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Builder>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 

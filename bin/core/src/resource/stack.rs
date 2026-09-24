@@ -1,4 +1,5 @@
 use anyhow::Context;
+use database::encryption::FieldId;
 use database::mungos::mongodb::{Collection, bson::doc};
 use formatting::format_serror;
 use indexmap::IndexSet;
@@ -30,6 +31,7 @@ use periphery_client::api::{
 use crate::{
   api::write::WriteArgs,
   config::core_config,
+  encryption::STACK_WEBHOOK_SECRET,
   helpers::{
     periphery_client,
     query::{
@@ -61,6 +63,22 @@ impl super::KomodoResource for Stack {
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::Stack(id.into())
+  }
+
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(STACK_WEBHOOK_SECRET, &mut config.webhook_secret)]
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .webhook_secret
+      .iter_mut()
+      .map(|secret| (STACK_WEBHOOK_SECRET, secret))
+      .collect()
   }
 
   fn validated_name(name: &str) -> String {

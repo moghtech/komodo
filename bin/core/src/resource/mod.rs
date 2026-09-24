@@ -7,6 +7,7 @@ use std::{
 use anyhow::{Context, anyhow};
 use database::{
   bson::to_bson,
+  encryption::FieldId,
   mungos::{
     by_id::{delete_one_by_id, update_one_by_id},
     find::find_collect,
@@ -44,7 +45,10 @@ use reqwest::StatusCode;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-  api::{read::ReadArgs, write::WriteArgs},
+  api::{
+    read::toml::{ExportSecrets, export_resources_toml_string},
+    write::WriteArgs,
+  },
   helpers::{
     create_permission, flatten_document,
     query::{get_tag, id_or_name_filter},
@@ -54,6 +58,8 @@ use crate::{
   state::db_client,
   sync::include_resource_by_tags,
 };
+
+pub mod secrets;
 
 mod action;
 mod alerter;
@@ -154,6 +160,23 @@ pub trait KomodoResource {
     _self: &Resource<Self::Config, Self::Info>,
   ) -> Option<ResourceTarget> {
     None
+  }
+
+  /// The secrets of the config which are stored encrypted,
+  /// each with its encrypted field (for the associated data).
+  /// See [secrets].
+  fn config_secrets(
+    _config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    Vec::new()
+  }
+
+  /// The secrets present (`Some`) in a partial config,
+  /// as [KomodoResource::config_secrets].
+  fn partial_config_secrets(
+    _config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    Vec::new()
   }
 
   // =======
@@ -634,10 +657,16 @@ pub async fn create<T: KomodoResource>(
 
   let start_ts = komodo_timestamp();
 
+  // Redacted secrets (eg. from a copied or exported config)
+  // carry no value to create with.
+  secrets::clear_redacted_partial::<T>(&mut config);
+
   T::validate_create_config(&mut config, user).await?;
 
-  let resource = Resource::<T::Config, T::Info> {
-    id: Default::default(),
+  let mut resource = Resource::<T::Config, T::Info> {
+    // Generated up front: the secrets are
+    // encrypted with it as associated data.
+    id: ObjectId::new().to_hex(),
     name,
     description: Default::default(),
     template: Default::default(),
@@ -652,18 +681,14 @@ pub async fn create<T: KomodoResource>(
     updated_at: start_ts,
   };
 
-  let resource_id = T::coll()
-    .insert_one(&resource)
-    .await
-    .with_context(|| {
-      format!("Failed to add {} to db", T::resource_type())
-    })?
-    .inserted_id
-    .as_object_id()
-    .context("Inserted_id is not ObjectId")?
-    .to_string();
+  secrets::seal_config::<T>(&resource.id, &mut resource.config)?;
 
-  let resource = get::<T>(&resource_id).await?;
+  T::coll().insert_one(&resource).await.with_context(|| {
+    format!("Failed to add {} to db", T::resource_type())
+  })?;
+
+  let resource_id = resource.id;
+  let mut resource = get::<T>(&resource_id).await?;
   let target = resource_target::<T>(resource_id);
 
   create_permission(
@@ -685,9 +710,15 @@ pub async fn create<T: KomodoResource>(
       resource.name
     ),
   );
+  let mut logged_config = resource.config.clone();
+  secrets::redact_config::<T>(&mut logged_config);
+  crate::helpers::redact_contents::mask_config_file_contents_for_log(
+    &mut logged_config,
+  )
+  .await;
   update.push_simple_log(
     "Config",
-    serde_json::to_string_pretty(&resource.config)
+    serde_json::to_string_pretty(&logged_config)
       .context("Failed to serialize resource config to JSON")?,
   );
 
@@ -697,6 +728,13 @@ pub async fn create<T: KomodoResource>(
 
   update.finalize();
   add_update(update).await?;
+
+  // The creator has write permissions.
+  secrets::open_or_redact_config::<T>(
+    &resource.id,
+    &mut resource.config,
+    true,
+  );
 
   Ok(resource)
 }
@@ -721,31 +759,43 @@ pub async fn update<T: KomodoResource>(
     return Err(anyhow!("{} busy", T::resource_type()));
   }
 
+  // The current config with its secrets decrypted,
+  // for the diff and to restore redacted secrets from.
+  let mut current = resource.config.clone();
+  secrets::open_config::<T>(&resource.id, &mut current);
+  secrets::restore_redacted_partial::<T>(&mut config, &current);
+
   T::validate_update_config(&resource.id, &mut config, user).await?;
 
   // Gets a diff object.
-  let diff = resource.config.partial_diff(config);
+  let diff = current.partial_diff(config);
 
   if diff.is_none() {
+    let mut resource = resource;
+    secrets::open_or_redact_config::<T>(
+      &resource.id,
+      &mut resource.config,
+      true,
+    );
     return Ok(resource);
   }
 
   // Leave this Result unhandled for now
-  let prev_toml = ExportResourcesToToml {
-    targets: vec![T::resource_target(&resource.id)],
-    ..Default::default()
-  }
-  .resolve(&ReadArgs {
-    user: system_user().to_owned(),
-  })
-  .await
-  .map_err(|e| e.error)
-  .context("Failed to export resource toml before update");
+  let prev_toml = export_resource_toml::<T>(&resource.id)
+    .await
+    .context("Failed to export resource toml before update");
 
   // This minimizes the update against the existing config
-  let config: T::PartialConfig = diff.into();
+  let mut config: T::PartialConfig = diff.into();
+
+  // The redacted tomls don't show secret changes.
+  let secrets_updated =
+    secrets::changed_secrets::<T>(&mut config, &current);
+  drop(current);
 
   let id = resource.id.clone();
+
+  secrets::seal_partial_config::<T>(&id, &mut config)?;
 
   let config_doc = T::update_document(resource, config)
     .context("failed to serialize config to bson document")?;
@@ -756,16 +806,9 @@ pub async fn update<T: KomodoResource>(
     .await
     .context("failed to update resource on database")?;
 
-  let curr_toml = ExportResourcesToToml {
-    targets: vec![T::resource_target(&id)],
-    ..Default::default()
-  }
-  .resolve(&ReadArgs {
-    user: system_user().to_owned(),
-  })
-  .await
-  .map_err(|e| e.error)
-  .context("Failed to export resource toml after update");
+  let curr_toml = export_resource_toml::<T>(&id)
+    .await
+    .context("Failed to export resource toml after update");
 
   let mut update = make_update(
     resource_target::<T>(id),
@@ -774,19 +817,23 @@ pub async fn update<T: KomodoResource>(
   );
 
   match prev_toml {
-    Ok(res) => update.prev_toml = res.toml,
+    Ok(toml) => update.prev_toml = toml,
     Err(e) => update
       // These logs are pushed with success == true, so user still knows the update was succesful.
       .push_simple_log("Failed export", format_serror(&e.into())),
   }
   match curr_toml {
-    Ok(res) => update.current_toml = res.toml,
+    Ok(toml) => update.current_toml = toml,
     Err(e) => update
       // These logs are pushed with success == true, so user still knows the update was succesful.
       .push_simple_log("Failed export", format_serror(&e.into())),
   }
+  if !secrets_updated.is_empty() {
+    update
+      .push_simple_log("Secrets updated", secrets_updated.join(", "));
+  }
 
-  let updated = get::<T>(id_or_name).await?;
+  let mut updated = get::<T>(id_or_name).await?;
 
   T::post_update(&updated, &mut update).await?;
 
@@ -795,7 +842,30 @@ pub async fn update<T: KomodoResource>(
   update.finalize();
   add_update(update).await?;
 
+  // The updater has write permissions.
+  secrets::open_or_redact_config::<T>(
+    &updated.id,
+    &mut updated.config,
+    true,
+  );
+
   Ok(updated)
+}
+
+/// The resource exported to toml with its secrets redacted,
+/// for the update logs.
+async fn export_resource_toml<T: KomodoResource>(
+  id: &str,
+) -> anyhow::Result<String> {
+  export_resources_toml_string(
+    ExportResourcesToToml {
+      targets: vec![T::resource_target(id)],
+      ..Default::default()
+    },
+    system_user(),
+    ExportSecrets::Redact,
+  )
+  .await
 }
 
 fn resource_target<T: KomodoResource>(id: String) -> ResourceTarget {
@@ -1036,14 +1106,15 @@ pub async fn delete<T: KomodoResource>(
   }
 
   let target = resource_target::<T>(resource.id.clone());
-  let toml = ExportResourcesToToml {
-    targets: vec![target.clone()],
-    ..Default::default()
-  }
-  .resolve(&ReadArgs { user: user.clone() })
-  .await
-  .map_err(|e| e.error)?
-  .toml;
+  let toml = export_resources_toml_string(
+    ExportResourcesToToml {
+      targets: vec![target.clone()],
+      ..Default::default()
+    },
+    user,
+    ExportSecrets::Redact,
+  )
+  .await?;
 
   let mut update =
     make_update(target.clone(), T::delete_operation(), user);
@@ -1079,6 +1150,14 @@ pub async fn delete<T: KomodoResource>(
 
   update.finalize();
   add_update(update).await?;
+
+  // The deleter has write permissions.
+  let mut resource = resource;
+  secrets::open_or_redact_config::<T>(
+    &resource.id,
+    &mut resource.config,
+    true,
+  );
 
   Ok(resource)
 }

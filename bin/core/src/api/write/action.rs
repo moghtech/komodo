@@ -17,7 +17,9 @@ impl Resolve<WriteArgs> for CreateAction {
     fields(
       operator = user.id,
       action = self.name,
-      config = serde_json::to_string(&self.config).unwrap(),
+      config = resource::secrets::redacted_partial_json::<Action>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
@@ -43,12 +45,20 @@ impl Resolve<WriteArgs> for CopyAction {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<Action> {
-    let Action { config, .. } = get_check_permissions::<Action>(
+    let mut source = get_check_permissions::<Action>(
       &self.id,
       user,
       PermissionLevel::Write.into(),
     )
     .await?;
+    // The secrets are copied if the user can write to the source,
+    // otherwise they are redacted (and cleared on create).
+    resource::secrets::open_or_redact_for_user::<Action>(
+      &mut source,
+      user,
+    )
+    .await?;
+    let Action { config, .. } = source;
     resource::create::<Action>(&self.name, config.into(), None, user)
       .await
   }
@@ -61,7 +71,9 @@ impl Resolve<WriteArgs> for UpdateAction {
     fields(
       operator = user.id,
       action = self.id,
-      update = serde_json::to_string(&self.config).unwrap(),
+      update = resource::secrets::redacted_partial_json::<Action>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(

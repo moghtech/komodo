@@ -1,4 +1,5 @@
 use anyhow::Context;
+use database::encryption::FieldId;
 use database::mungos::mongodb::{
   Collection,
   bson::{Document, doc, to_document},
@@ -18,7 +19,7 @@ use komodo_client::entities::{
   user::User,
 };
 
-use crate::state::db_client;
+use crate::{encryption::BUILDER_PASSKEY, state::db_client};
 
 impl super::KomodoResource for Builder {
   type Config = BuilderConfig;
@@ -34,6 +35,32 @@ impl super::KomodoResource for Builder {
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::Builder(id.into())
+  }
+
+  /// Only Url builders have a passkey.
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    match config {
+      BuilderConfig::Url(config) => {
+        vec![(BUILDER_PASSKEY, &mut config.passkey)]
+      }
+      BuilderConfig::Server(_) | BuilderConfig::Aws(_) => Vec::new(),
+    }
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    match config {
+      PartialBuilderConfig::Url(config) => config
+        .passkey
+        .iter_mut()
+        .map(|passkey| (BUILDER_PASSKEY, passkey))
+        .collect(),
+      PartialBuilderConfig::Server(_)
+      | PartialBuilderConfig::Aws(_) => Vec::new(),
+    }
   }
 
   fn creator_specific_permissions() -> IndexSet<SpecificPermission> {
