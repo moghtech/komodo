@@ -910,9 +910,9 @@ export type SettingsView =
   | "Providers"
   | "Users"
   | "Login"
-  | "Onboarding";
+  | "Onboard";
 
-const viewAtom = atomWithStorage<SettingsView>("settings-view-v2", "Variables");
+const viewAtom = atomWithStorage<SettingsView>("settings-view-v3", "Variables");
 export function useSettingsView() {
   return useAtom<SettingsView>(viewAtom);
 }
