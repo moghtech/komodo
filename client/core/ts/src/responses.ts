@@ -164,6 +164,7 @@ export type ReadResponses = {
   ListUsers: Types.ListUsersResponse;
   ListApiKeys: Types.ListApiKeysResponse;
   ListApiKeysForServiceUser: Types.ListApiKeysForServiceUserResponse;
+  ListLoginRecords: Types.ListLoginRecordsResponse;
   ListPermissions: Types.ListPermissionsResponse;
   ListUserTargetPermissions: Types.ListUserTargetPermissionsResponse;
 

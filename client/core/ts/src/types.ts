@@ -527,6 +527,12 @@ export enum Operation {
 	CreateDockerRegistryAccount = "CreateDockerRegistryAccount",
 	UpdateDockerRegistryAccount = "UpdateDockerRegistryAccount",
 	DeleteDockerRegistryAccount = "DeleteDockerRegistryAccount",
+	CreateLoginProvider = "CreateLoginProvider",
+	UpdateLoginProvider = "UpdateLoginProvider",
+	DeleteLoginProvider = "DeleteLoginProvider",
+	CreateTrustedIssuer = "CreateTrustedIssuer",
+	UpdateTrustedIssuer = "UpdateTrustedIssuer",
+	DeleteTrustedIssuer = "DeleteTrustedIssuer",
 }
 
 /** Represents the output of some command being run */
@@ -1130,34 +1136,77 @@ export type UserConfig =
 	| { type: "Local", data: {
 	password: string;
 }}
-	/** User that logs in via Google Oauth */
-	| { type: "Google", data: {
-	google_id: string;
-	avatar: string;
-}}
-	/** User that logs in via Github Oauth */
-	| { type: "Github", data: {
-	github_id: string;
-	avatar: string;
-}}
-	/** User that logs in via Oidc provider */
-	| { type: "Oidc", data: {
-	provider: string;
-	user_id: string;
+	/**
+	 * User that signed up through an external login provider.
+	 * The logins themselves are [User::external_logins],
+	 * this marks which provider the user came from.
+	 * Empty `provider_id` if that login is no longer linked.
+	 */
+	| { type: "External", data: {
+	provider_id: string;
 }}
 	/** Non-human managed user, can have it's own permissions / api keys */
 	| { type: "Service", data: {
 	description: string;
+}}
+	/**
+	 * The user of a workload identity rule, which only acts
+	 * through short lived tokens gained by token exchange.
+	 * The rule fully defines its admin status and groups.
+	 */
+	| { type: "Workload", data: {
+	/** The id of the trusted issuer. */
+	issuer_id: string;
+	/** The id of the matched rule of the issuer. */
+	rule_id: string;
+	/** The subject of the last exchanged token. */
+	subject?: string;
 }};
 
 export type LinkedLoginsMap = Record<UserConfig["type"], UserConfig>;
 
+/** A users login through an external login provider. */
+export interface UserExternalLogin {
+	/**
+	 * The id of the login provider.
+	 * The providers configured in the Core config use
+	 * the reserved ids `oidc`, `github`, and `google`.
+	 */
+	provider_id: string;
+	/**
+	 * The id of the user at the provider
+	 * (OIDC subject, Github user id, Google subject).
+	 * Only unique per provider.
+	 */
+	external_id: string;
+	/** The users avatar at the provider. */
+	avatar_url?: string;
+	/**
+	 * The ids of the UserGroups this login added the user to,
+	 * through the providers group mapping. These are removed
+	 * again when the provider stops reporting the group.
+	 */
+	user_groups?: string[];
+	/**
+	 * Whether this login owns the users admin status: its provider
+	 * made the user admin through its admin groups, or reports the
+	 * user as admin while another login owns it. Admin status granted
+	 * inside Komodo is never owned by a login. Owned admin status is
+	 * taken away when the provider reports the user as not admin, the
+	 * login is unlinked, or its provider is deleted, unless another
+	 * login owns it too.
+	 */
+	admin?: boolean;
+	/** Unix timestamp in milliseconds when the login was linked. */
+	linked_at?: I64;
+}
+
 export interface UserTotpConfig {
-	/** TOTP shared secret, encrypted */
+	/** TOTP shared secret, encrypted at rest. */
 	secret: string;
 	/** Unix timestamp in milliseconds when secret confirmed */
 	confirmed_at: I64;
-	/** Hashed recovery codes. */
+	/** Hashed recovery codes, encrypted at rest. */
 	recovery_codes: string[];
 	/**
 	 * The last accepted TOTP time step, to reject reuse
@@ -1169,7 +1218,10 @@ export interface UserTotpConfig {
 export type JsonValue = any;
 
 export interface UserPasskeyConfig {
-	/** Passkey config for 2fa. The exact schema is not public. */
+	/**
+	 * Passkey config for 2fa. The exact schema is not public.
+	 * Stored as an encrypted JSON string.
+	 */
 	passkey?: JsonValue;
 	/** Unix timestamp in milliseconds when key created */
 	created_at: I64;
@@ -1198,9 +1250,16 @@ export interface User {
 	config: UserConfig;
 	/**
 	 * Additional linked login methods.
-	 * May not contain 'Service' type config.
+	 * Only holds a 'Local' login (a password set on
+	 * a user who signed up through a login provider).
 	 */
 	linked_logins?: LinkedLoginsMap;
+	/**
+	 * The users logins through external login providers,
+	 * at most one per provider. This is the source of truth
+	 * for external logins, including the primary one.
+	 */
+	external_logins?: UserExternalLogin[];
 	/** TOTP 2fa credentials */
 	totp?: UserTotpConfig;
 	/** WebAuthn Passkey 2fa credentials */
@@ -9943,6 +10002,79 @@ export interface ListImages {
 }
 
 /**
+ * List login records, most recent first, 100 per page.
+ * Non admins can only list their own logins.
+ * Response: [ListLoginRecordsResponse]
+ */
+export interface ListLoginRecords {
+	/** Filter by user id or username. */
+	user?: string;
+	/** Filter by login provider id. */
+	provider_id?: string;
+	/** Filter by trusted issuer id. */
+	issuer_id?: string;
+	/** The page of records, starting at 0. */
+	page?: number;
+}
+
+/** How a login authenticated the user. */
+export type LoginRecordKind = 
+	/** Username and password. */
+	| { type: "Local", data: {
+}}
+	/**
+	 * Through an external login provider,
+	 * either at its login page or by token exchange.
+	 */
+	| { type: "Provider", data: {
+	provider_id: string;
+	provider_name: string;
+}}
+	/**
+	 * A workloads token exchanged, verified by
+	 * a trusted issuer and matched to one of its rules.
+	 */
+	| { type: "Workload", data: {
+	issuer_id: string;
+	issuer_name: string;
+	rule_id: string;
+	rule_name: string;
+}};
+
+/** The second factor a login was completed with. */
+export enum LoginSecondFactor {
+	Passkey = "Passkey",
+	Totp = "Totp",
+	/** A TOTP recovery code. */
+	TotpRecovery = "TotpRecovery",
+}
+
+/** A record of a user logging in. */
+export interface LoginRecord {
+	/** The Mongo ID of the record. */
+	_id?: MongoId;
+	/** The id of the user who logged in. */
+	user_id: string;
+	/** The username at the time of the login. */
+	username: string;
+	/** The client ip the login came from. */
+	ip: string;
+	/** Unix timestamp in milliseconds of the login. */
+	ts: I64;
+	/** How the user was authenticated. */
+	kind: LoginRecordKind;
+	/** The second factor the login was completed with, if any. */
+	second_factor?: LoginSecondFactor;
+}
+
+/** Response for [ListLoginRecords]. */
+export interface ListLoginRecordsResponse {
+	records: LoginRecord[];
+	/** The next page, if there are more records. */
+	next_page?: number;
+}
+
+/**
  * List the container networks on the server. Response: [ListNetworksResponse].
  * 
  * Pre v2.3.0, called `ListDockerNetworks`
@@ -12338,6 +12470,7 @@ export type ReadRequest =
 	| { type: "ListUsers", params: ListUsers }
 	| { type: "ListApiKeys", params: ListApiKeys }
 	| { type: "ListApiKeysForServiceUser", params: ListApiKeysForServiceUser }
+	| { type: "ListLoginRecords", params: ListLoginRecords }
 	| { type: "ListPermissions", params: ListPermissions }
 	| { type: "ListUserTargetPermissions", params: ListUserTargetPermissions }
 	| { type: "GetUserGroup", params: GetUserGroup }

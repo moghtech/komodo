@@ -201,6 +201,12 @@ export var Operation;
     Operation["CreateDockerRegistryAccount"] = "CreateDockerRegistryAccount";
     Operation["UpdateDockerRegistryAccount"] = "UpdateDockerRegistryAccount";
     Operation["DeleteDockerRegistryAccount"] = "DeleteDockerRegistryAccount";
+    Operation["CreateLoginProvider"] = "CreateLoginProvider";
+    Operation["UpdateLoginProvider"] = "UpdateLoginProvider";
+    Operation["DeleteLoginProvider"] = "DeleteLoginProvider";
+    Operation["CreateTrustedIssuer"] = "CreateTrustedIssuer";
+    Operation["UpdateTrustedIssuer"] = "UpdateTrustedIssuer";
+    Operation["DeleteTrustedIssuer"] = "DeleteTrustedIssuer";
 })(Operation || (Operation = {}));
 /** An update's status */
 export var UpdateStatus;
@@ -903,6 +909,14 @@ export var DeploymentSortBy;
     /** Sort by state. */
     DeploymentSortBy["State"] = "State";
 })(DeploymentSortBy || (DeploymentSortBy = {}));
+/** The second factor a login was completed with. */
+export var LoginSecondFactor;
+(function (LoginSecondFactor) {
+    LoginSecondFactor["Passkey"] = "Passkey";
+    LoginSecondFactor["Totp"] = "Totp";
+    /** A TOTP recovery code. */
+    LoginSecondFactor["TotpRecovery"] = "TotpRecovery";
+})(LoginSecondFactor || (LoginSecondFactor = {}));
 export var ProcedureSortBy;
 (function (ProcedureSortBy) {
     /** Sort by name. Default. */
