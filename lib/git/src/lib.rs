@@ -11,6 +11,7 @@ mod clone;
 mod commit;
 mod init;
 mod installed;
+mod path;
 mod pull;
 mod pull_or_clone;
 
@@ -19,6 +20,7 @@ pub use crate::{
   commit::{commit_all, write_commit_file_or_reset},
   init::init_folder_as_repo,
   installed::check_installed,
+  path::{contained_path, contained_write_path},
   pull::pull,
   pull_or_clone::pull_or_clone,
 };

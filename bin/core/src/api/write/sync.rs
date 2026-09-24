@@ -30,18 +30,26 @@ use komodo_client::{
     user::sync_user,
   },
 };
+use mogh_error::{AddStatusCode as _, StatusCode};
 use mogh_resolver::Resolve;
 use tracing::Instrument;
 
 use crate::{
   alert::send_alerts,
-  api::read::ReadArgs,
+  api::read::toml::{
+    ExportSecrets, export_all_resources, redact_resources_toml,
+    serialize_resources_toml,
+  },
   config::core_config,
   helpers::{
     all_resources::AllResourcesById,
     git_token,
     query::get_id_to_tags,
+    redact_contents::{
+      open_or_mask_sync_for_user, sync_contents_mask,
+    },
     update::{add_update, make_update, update_update},
+    validations::contained_write_path,
   },
   permission::get_check_permissions,
   resource,
@@ -61,7 +69,9 @@ impl Resolve<WriteArgs> for CreateResourceSync {
     fields(
       operator = user.id,
       sync = self.name,
-      config = serde_json::to_string(&self.config).unwrap(),
+      config = resource::secrets::redacted_partial_json::<ResourceSync>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
@@ -92,13 +102,17 @@ impl Resolve<WriteArgs> for CopyResourceSync {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<ResourceSync> {
-    let ResourceSync { config, .. } =
-      get_check_permissions::<ResourceSync>(
-        &self.id,
-        user,
-        PermissionLevel::Write.into(),
-      )
-      .await?;
+    let mut source = get_check_permissions::<ResourceSync>(
+      &self.id,
+      user,
+      PermissionLevel::Write.into(),
+    )
+    .await?;
+    // The secrets and file contents are copied as the user can read
+    // them: with Write (required above) as they are, otherwise the
+    // secrets redacted (cleared on create) and the contents masked.
+    open_or_mask_sync_for_user(&mut source, user).await?;
+    let ResourceSync { config, .. } = source;
     resource::create::<ResourceSync>(
       &self.name,
       config.into(),
@@ -133,7 +147,9 @@ impl Resolve<WriteArgs> for UpdateResourceSync {
     fields(
       operator = user.id,
       sync = self.id,
-      update = serde_json::to_string(&self.config).unwrap(),
+      update = resource::secrets::redacted_partial_json::<ResourceSync>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
@@ -215,7 +231,13 @@ impl Resolve<WriteArgs> for WriteSyncFileContents {
     let mut update =
       make_update(&sync, Operation::WriteSyncContents, &args.user);
 
-    update.push_simple_log("File contents", &self.contents);
+    // Anyone who can read the Sync sees the log, the
+    // secrets are masked as in the Sync file contents.
+    let masked = sync_contents_mask(&self.contents)
+      .await
+      .context("Failed to load secrets to mask the file contents")?
+      .mask(&self.contents);
+    update.push_simple_log("File contents", masked);
 
     if sync.config.files_on_host {
       write_sync_file_contents_on_host(self, args, sync, update).await
@@ -248,7 +270,9 @@ async fn write_sync_file_contents_on_host(
   let resource_path = resource_path
     .parse::<PathBuf>()
     .context("Invalid resource path")?;
-  let full_path = root.join(&resource_path).join(&file_path);
+  let full_path =
+    contained_write_path(&root, resource_path.join(&file_path))
+      .status_code(StatusCode::BAD_REQUEST)?;
 
   if let Err(e) = mogh_secret_file::write_async(&full_path, &contents)
     .await
@@ -330,6 +354,12 @@ async fn write_sync_file_contents_git(
     resource_path.parse::<PathBuf>().with_context(|| {
       format!("Resource path is not a valid path: {resource_path}")
     })?;
+  let file_path = resource_path.join(&file_path);
+
+  // Fail before touching the repo. The write
+  // checks it again after the pull below.
+  contained_write_path(&root, &file_path)
+    .status_code(StatusCode::BAD_REQUEST)?;
 
   // Ensure the folder is initialized as git repo.
   // This allows a new file to be committed on a branch that may not exist.
@@ -381,7 +411,7 @@ async fn write_sync_file_contents_git(
   let commit_res = git::write_commit_file_or_reset(
     &format!("{}: Commit Resource File", args.user.username),
     &root,
-    &resource_path.join(&file_path),
+    &file_path,
     &contents,
     &branch,
   )
@@ -488,19 +518,34 @@ impl Resolve<WriteArgs> for CommitSync {
         .await
         .context("failed to get remote resources")?;
 
-    let res = ExportAllResourcesToToml {
-      include_resources: sync.config.include_resources,
-      tags: sync.config.match_tags.clone(),
-      include_variables: sync.config.include_variables,
-      include_user_groups: sync.config.include_user_groups,
-      existing: resources
-        .inspect_err(|e| warn!("Existing resource TOML is unavailable, resource meta will not be preserved | ERROR: {e:#}"))
-        .ok(),
-    }
-    .resolve(&ReadArgs {
-      user: sync_user().to_owned(),
-    })
+    let mut resources = export_all_resources(
+      ExportAllResourcesToToml {
+        include_resources: sync.config.include_resources,
+        tags: sync.config.match_tags.clone(),
+        include_variables: sync.config.include_variables,
+        include_user_groups: sync.config.include_user_groups,
+        existing: resources
+          .inspect_err(|e| warn!("Existing resource TOML is unavailable, resource meta will not be preserved | ERROR: {e:#}"))
+          .ok(),
+      },
+      sync_user(),
+      ExportSecrets::ForUser,
+    )
     .await?;
+    // The committed contents carry the secrets as the (admin)
+    // sync user sees them, the update log has them redacted.
+    let toml = serialize_resources_toml(resources.clone())
+      .context("failed to serialize resources to toml")?;
+    redact_resources_toml(&mut resources);
+    let redacted_toml = serialize_resources_toml(resources)
+      .context("failed to serialize resources to toml")?;
+    // Also masks the secrets elsewhere in the export (eg. in a Stack's
+    // compose file), as the committed contents are masked for users
+    // without Write on the Sync.
+    let redacted_toml = sync_contents_mask(&toml)
+      .await
+      .context("Failed to load secrets to mask the resources log")?
+      .mask(&redacted_toml);
 
     let mut update = make_update(&sync, Operation::CommitSync, user);
     // Inserted as in progress, every following return
@@ -508,38 +553,42 @@ impl Resolve<WriteArgs> for CommitSync {
     update.in_progress();
     update.id = add_update(update.clone()).await?;
 
-    update.logs.push(Log::simple("Resources", res.toml.clone()));
+    update.logs.push(Log::simple("Resources", redacted_toml));
 
     if sync.config.files_on_host {
       let Some(resource_path) = resource_path else {
         // Resource path checked above for files_on_host mode.
         unreachable!()
       };
-      let file_path = core_config()
+      let root = core_config()
         .sync_directory
-        .join(to_path_compatible_name(&sync.name))
-        .join(&resource_path);
+        .join(to_path_compatible_name(&sync.name));
       let span = info_span!("CommitSyncOnHost");
-      if let Err(e) =
-        mogh_secret_file::write_async(&file_path, &res.toml)
-          .instrument(span)
+      match async {
+        let file_path = contained_write_path(&root, &resource_path)?;
+        mogh_secret_file::write_async(&file_path, &toml)
           .await
           .with_context(|| {
-            format!("Failed to write resource file to {file_path:?}",)
-          })
+            format!("Failed to write resource file to {file_path:?}")
+          })?;
+        anyhow::Ok(file_path)
+      }
+      .instrument(span)
+      .await
       {
-        update.push_error_log(
-          "Write resource file",
-          format_serror(&e.into()),
-        );
-        update.finalize();
-        update_update(update.clone()).await?;
-        return Ok(update);
-      } else {
-        update.push_simple_log(
+        Ok(file_path) => update.push_simple_log(
           "Write contents",
           format!("File contents written to {file_path:?}"),
-        );
+        ),
+        Err(e) => {
+          update.push_error_log(
+            "Write resource file",
+            format_serror(&e.into()),
+          );
+          update.finalize();
+          update_update(update.clone()).await?;
+          return Ok(update);
+        }
       }
     } else if let Some(repo) = &repo {
       let Some(resource_path) = resource_path else {
@@ -548,7 +597,7 @@ impl Resolve<WriteArgs> for CommitSync {
       };
       let args: RepoExecutionArgs = repo.into();
       if let Err(e) =
-        commit_git_sync(args, &resource_path, &res.toml, &mut update)
+        commit_git_sync(args, &resource_path, &toml, &mut update)
           .await
       {
         update.push_error_log(
@@ -566,7 +615,7 @@ impl Resolve<WriteArgs> for CommitSync {
       };
       let args: RepoExecutionArgs = (&sync).into();
       if let Err(e) =
-        commit_git_sync(args, &resource_path, &res.toml, &mut update)
+        commit_git_sync(args, &resource_path, &toml, &mut update)
           .await
       {
         update.push_error_log(
@@ -583,7 +632,7 @@ impl Resolve<WriteArgs> for CommitSync {
     } else if let Err(e) = update_one_by_id(
       &db_client().resource_syncs,
       &sync.id,
-      doc! { "$set": { "config.file_contents": res.toml } },
+      doc! { "$set": { "config.file_contents": toml } },
       None,
     )
     .await
@@ -695,7 +744,9 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
       && sync.config.repo.is_empty()
       && sync.config.linked_repo.is_empty()
     {
-      // Sync not configured, nothing to refresh
+      // Sync not configured, nothing to refresh.
+      // Masked for users without Write, as below.
+      open_or_mask_sync_for_user(&mut sync, user).await?;
       return Ok(sync);
     }
 
@@ -948,6 +999,10 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
       }
     });
 
-    Ok(crate::resource::get::<ResourceSync>(&sync.id).await?)
+    let mut sync =
+      crate::resource::get::<ResourceSync>(&sync.id).await?;
+    // Stored as computed, masked for users without Write.
+    open_or_mask_sync_for_user(&mut sync, user).await?;
+    Ok(sync)
   }
 }

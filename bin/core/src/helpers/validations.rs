@@ -101,3 +101,12 @@ pub fn validate_build_secret_name(name: &str) -> anyhow::Result<()> {
   }
   Ok(())
 }
+
+/// Containment of the user given Stack, Build and Sync file paths
+/// in the directory Core reads / writes them in (a repo clone, or a
+/// Sync's directory on the Core host). These are checked when the
+/// file is accessed, not when the resource config is saved.
+///
+/// Implemented in the `git` crate, which also checks the files it
+/// writes and commits.
+pub use git::{contained_path, contained_write_path};

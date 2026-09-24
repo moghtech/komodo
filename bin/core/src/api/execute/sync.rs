@@ -36,7 +36,7 @@ use crate::{
   api::write::WriteArgs,
   helpers::{
     all_resources::AllResourcesById, query::get_id_to_tags,
-    update::update_update,
+    redact_contents::sync_contents_mask, update::update_update,
   },
   permission::get_check_permissions,
   state::{action_states, db_client},
@@ -130,7 +130,19 @@ impl Resolve<ExecuteArgs> for RunSync {
       );
     }
 
-    let resources = resources?;
+    let resources = match resources {
+      Ok(resources) => resources,
+      // The parse error can quote the (UI defined) file contents,
+      // the secrets are masked as in the contents for the log.
+      Err(e) => {
+        let mask = sync_contents_mask(&sync.config.file_contents)
+          .await
+          .context(
+            "Failed to load secrets to mask the parse error",
+          )?;
+        return Err(anyhow!(mask.mask(&format!("{e:#}"))).into());
+      }
+    };
 
     let id_to_tags = get_id_to_tags(None).await?;
     let all_resources = AllResourcesById::load().await?;

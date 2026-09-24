@@ -1,4 +1,5 @@
 use std::{
+  collections::HashSet,
   fs,
   path::{Path, PathBuf},
 };
@@ -10,6 +11,8 @@ use komodo_client::entities::{
   toml::{ResourceToml, ResourcesToml},
   update::Log,
 };
+
+use crate::helpers::validations::contained_path;
 
 pub fn read_resources(
   root_path: &Path,
@@ -25,10 +28,25 @@ pub fn read_resources(
     let resource_path = resource_path
       .parse::<PathBuf>()
       .context("Invalid resource path")?;
-    let full_path = root_path
-      .join(&resource_path)
-      .components()
-      .collect::<PathBuf>();
+    let full_path = match contained_path(root_path, &resource_path) {
+      Ok(full_path) => full_path,
+      Err(e) => {
+        file_errors.push(SyncFileContents {
+          resource_path: String::new(),
+          path: resource_path.display().to_string(),
+          contents: format_serror(&e.into()),
+        });
+        logs.push(Log::error(
+          "Read remote resources",
+          format!(
+            "{}: Resource path {} is not allowed.",
+            colored("ERROR", Color::Red),
+            bold(resource_path.display())
+          ),
+        ));
+        continue;
+      }
+    };
 
     let mut log = format!(
       "{}: reading resources from {full_path:?}",
@@ -67,6 +85,7 @@ pub fn read_resources(
         &mut log,
         files,
         file_errors,
+        &mut HashSet::new(),
       )
       .with_context(|| {
         format!("Failed to read resources from {full_path:?}")
@@ -121,18 +140,17 @@ fn read_resource_file(
   log: &mut String,
   files: &mut Vec<SyncFileContents>,
 ) -> anyhow::Result<()> {
-  let full_path = if let Some(resource_path) = resource_path {
-    root_path.join(resource_path).join(file_path)
+  let relative_path = if let Some(resource_path) = resource_path {
+    resource_path.join(file_path)
   } else {
-    root_path.join(file_path)
+    file_path.to_path_buf()
   };
-  if !full_path
-    .extension()
-    .map(|ext| ext == "toml")
-    .unwrap_or_default()
-  {
+  if !is_toml(&relative_path) {
     return Ok(());
   }
+  // Also checks the files found walking a directory,
+  // which can be symlinks out of the root.
+  let full_path = contained_path(root_path, &relative_path)?;
   let contents = std::fs::read_to_string(&full_path)
     .context("failed to read file contents")?;
 
@@ -165,6 +183,13 @@ fn read_resource_file(
 }
 
 /// Reads down into directories.
+///
+/// The walk doesn't follow symlinks on its own ('DirEntry::file_type'
+/// doesn't). A symlink is only followed after 'contained_path' resolves
+/// it inside the root, so the walk (and the errors it reports, which
+/// anyone who can read the Sync sees) never reaches outside the root.
+/// Each directory is read once, so a symlink back up the tree can't
+/// walk in circles.
 #[allow(clippy::too_many_arguments)]
 fn read_resources_directory(
   root_path: &Path,
@@ -177,9 +202,17 @@ fn read_resources_directory(
   log: &mut String,
   files: &mut Vec<SyncFileContents>,
   file_errors: &mut Vec<SyncFileContents>,
+  // The resolved directories already read.
+  visited: &mut HashSet<PathBuf>,
 ) -> anyhow::Result<()> {
   let full_resource_path = root_path.join(resource_path);
   let full_path = full_resource_path.join(curr_path);
+  let real_path = full_path.canonicalize().with_context(|| {
+    format!("Failed to resolve directory at {full_path:?}")
+  })?;
+  if !visited.insert(real_path) {
+    return Ok(());
+  }
   let directory = fs::read_dir(&full_path).with_context(|| {
     format!("Failed to read directory contents at {full_path:?}")
   })?;
@@ -187,7 +220,30 @@ fn read_resources_directory(
     let path = entry.path();
     let curr_path =
       path.strip_prefix(&full_resource_path).unwrap_or(&path);
-    if path.is_file() {
+    let Ok(file_type) = entry.file_type() else {
+      continue;
+    };
+    let (is_file, is_dir) = if file_type.is_symlink() {
+      match contained_path(root_path, resource_path.join(curr_path)) {
+        Ok(real) => (real.is_file(), real.is_dir()),
+        Err(e) => {
+          // Only reported where the walk would have read through
+          // the link: a resource file, or a directory. The error
+          // names the link, not where it points.
+          if is_toml(curr_path) || path.is_dir() {
+            file_errors.push(SyncFileContents {
+              resource_path: resource_path.display().to_string(),
+              path: curr_path.display().to_string(),
+              contents: format_serror(&e.into()),
+            });
+          }
+          continue;
+        }
+      }
+    } else {
+      (file_type.is_file(), file_type.is_dir())
+    };
+    if is_file {
       if let Err(e) = read_resource_file(
         root_path,
         Some(resource_path),
@@ -206,7 +262,7 @@ fn read_resources_directory(
           contents: format_serror(&e.into()),
         });
       };
-    } else if path.is_dir()
+    } else if is_dir
       && let Err(e) = read_resources_directory(
         root_path,
         resource_path,
@@ -216,6 +272,7 @@ fn read_resources_directory(
         log,
         files,
         file_errors,
+        visited,
       )
       .with_context(|| {
         format!("failed to read resources from {path:?}")
@@ -236,6 +293,13 @@ fn read_resources_directory(
     }
   }
   Ok(())
+}
+
+fn is_toml(path: &Path) -> bool {
+  path
+    .extension()
+    .map(|ext| ext == "toml")
+    .unwrap_or_default()
 }
 
 pub fn extend_resources(
@@ -278,4 +342,81 @@ fn filter_by_tag<T: Default>(
       match_tags.iter().all(|tag| resource.tags.contains(tag))
     })
     .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+  use std::os::unix::fs::symlink;
+
+  use super::*;
+
+  fn variable(name: &str) -> String {
+    format!("[[variable]]\nname = \"{name}\"\nvalue = \"{name}\"\n")
+  }
+
+  /// ```text
+  /// base/
+  ///   secret
+  ///   elsewhere/leaked.toml
+  ///   repo/                 <- the root
+  ///     resources/          <- the resource path
+  ///       a.toml
+  ///       sub/b.toml
+  ///       inner  -> repo/resources/sub
+  ///       self   -> repo/resources
+  ///       up     -> repo
+  ///       out    -> base/elsewhere
+  ///       out.md -> base/secret
+  /// ```
+  #[test]
+  fn walk_stays_inside_root() {
+    let base = std::env::temp_dir()
+      .join(format!("komodo-sync-walk-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("repo");
+    let resources = root.join("resources");
+    fs::create_dir_all(resources.join("sub")).unwrap();
+    fs::create_dir_all(base.join("elsewhere")).unwrap();
+    fs::write(base.join("secret"), "").unwrap();
+    fs::write(base.join("elsewhere/leaked.toml"), variable("LEAKED"))
+      .unwrap();
+    fs::write(resources.join("a.toml"), variable("A")).unwrap();
+    fs::write(resources.join("sub/b.toml"), variable("B")).unwrap();
+    symlink(resources.join("sub"), resources.join("inner")).unwrap();
+    symlink(&resources, resources.join("self")).unwrap();
+    symlink(&root, resources.join("up")).unwrap();
+    symlink(base.join("elsewhere"), resources.join("out")).unwrap();
+    symlink(base.join("secret"), resources.join("out.md")).unwrap();
+
+    let (mut logs, mut files, mut file_errors) =
+      (Vec::new(), Vec::new(), Vec::new());
+    let resources = read_resources(
+      &root,
+      &[String::from("resources")],
+      &[],
+      &mut logs,
+      &mut files,
+      &mut file_errors,
+    )
+    .unwrap();
+
+    // Each file inside is read once, however many links reach it.
+    let mut names = resources
+      .variables
+      .iter()
+      .map(|v| v.name.as_str())
+      .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["A", "B"]);
+    assert_eq!(files.len(), 2);
+    // The link out of the root is reported by its own path,
+    // without walking it. The non resource file link is ignored.
+    assert_eq!(file_errors.len(), 1, "{file_errors:?}");
+    assert_eq!(file_errors[0].path, "out");
+    let reported = format!("{file_errors:?}{logs:?}");
+    assert!(!reported.contains("leaked"), "{reported}");
+    assert!(!reported.contains("elsewhere"), "{reported}");
+
+    fs::remove_dir_all(&base).unwrap();
+  }
 }

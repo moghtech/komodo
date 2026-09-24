@@ -26,6 +26,7 @@ use komodo_client::{
   },
 };
 use mogh_cache::SetCache;
+use mogh_error::{AddStatusCode as _, StatusCode};
 use mogh_resolver::Resolve;
 use periphery_client::api::compose::{
   GetComposeContentsOnHost, GetComposeContentsOnHostResponse,
@@ -40,10 +41,12 @@ use crate::{
     query::{get_all_tags, get_swarm_or_server},
     stack_git_token, swarm_or_server_request,
     update::{add_update, make_update, poll_update_until_complete},
+    validations::contained_write_path,
   },
   permission::get_check_permissions,
   resource::{self, list_full_for_user_using_pattern},
   stack::{
+    mask::SecretMasker,
     remote::{RemoteComposeContents, get_repo_compose_contents},
     services::{
       extract_services_from_stack, extract_services_into_res,
@@ -62,7 +65,9 @@ impl Resolve<WriteArgs> for CreateStack {
     fields(
       operator = user.id,
       stack = self.name,
-      config = serde_json::to_string(&self.config).unwrap(),
+      config = resource::secrets::redacted_partial_json::<Stack>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
@@ -88,12 +93,31 @@ impl Resolve<WriteArgs> for CopyStack {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<Stack> {
-    let Stack { config, .. } = get_check_permissions::<Stack>(
+    let mut source = get_check_permissions::<Stack>(
       &self.id,
       user,
       PermissionLevel::Read.into(),
     )
     .await?;
+    // The secrets and file contents are copied if the user can write
+    // to the source. Otherwise the secrets are redacted (and cleared on
+    // create), and the secrets in the compose file contents masked.
+    let open = resource::secrets::user_can_open_secrets::<Stack>(
+      user, &source.id,
+    )
+    .await?;
+    resource::secrets::open_or_redact_config::<Stack>(
+      &source.id,
+      &mut source.config,
+      open,
+    );
+    if !open && !source.config.file_contents.is_empty() {
+      source.config.file_contents = SecretMasker::load()
+        .await
+        .context("Failed to load secrets to mask the file contents")?
+        .mask(&source.config.file_contents);
+    }
+    let Stack { config, .. } = source;
 
     resource::create::<Stack>(&self.name, config.into(), None, user)
       .await
@@ -124,7 +148,9 @@ impl Resolve<WriteArgs> for UpdateStack {
     fields(
       operator = user.id,
       stack = self.id,
-      update = serde_json::to_string(&self.config).unwrap(),
+      update = resource::secrets::redacted_partial_json::<Stack>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
@@ -214,7 +240,12 @@ impl Resolve<WriteArgs> for WriteStackFileContents {
     let mut update =
       make_update(&stack, Operation::WriteStackContents, user);
 
-    update.push_simple_log("File contents to write", &contents);
+    // Anyone who can read the Stack sees the Update.
+    let masked = SecretMasker::load()
+      .await
+      .context("Failed to load secrets to mask the file contents")?
+      .mask(&contents);
+    update.push_simple_log("File contents to write", masked);
 
     let id = stack.id.clone();
 
@@ -347,6 +378,11 @@ async fn write_stack_file_contents_git(
     .parse::<PathBuf>()
     .context("Run directory is not a valid path")?
     .join(file_path);
+
+  // Fail before touching the repo. The write
+  // checks it again after the pull below.
+  contained_write_path(&root, &file_path)
+    .status_code(StatusCode::BAD_REQUEST)?;
 
   // Ensure the folder is initialized as git repo.
   // This allows a new file to be committed on a branch that may not exist.

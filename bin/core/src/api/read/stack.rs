@@ -42,14 +42,19 @@ impl Resolve<ReadArgs> for GetStack {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Stack> {
-    Ok(
-      get_check_permissions::<Stack>(
-        &self.stack,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut stack = get_check_permissions::<Stack>(
+      &self.stack,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Stack>(
+      &mut stack, user,
+    )
+    .await?;
+    // The file contents can hold secrets, masked without Write.
+    crate::stack::mask::mask_stack_for_user(&mut stack, user).await?;
+    Ok(stack)
   }
 }
 
@@ -148,7 +153,7 @@ impl Resolve<ReadArgs> for ListFullStacks {
     };
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
-    Ok(
+    let mut resources =
       resource::list_full_for_user_filtered::<Stack, _>(
         self.query,
         limit,
@@ -170,8 +175,20 @@ impl Resolve<ReadArgs> for ListFullStacks {
           }
         },
       )
-      .await?,
+      .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Stack>(
+      &mut resources,
+      user,
+    );
+    // File contents as they are for admins, masked for everyone else
+    // (the config file contents only without Write on the Stack).
+    crate::stack::mask::mask_stack_list_for_user(
+      &mut resources,
+      user,
     )
+    .await?;
+    Ok(resources)
   }
 }
 

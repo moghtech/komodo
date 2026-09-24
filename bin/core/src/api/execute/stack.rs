@@ -45,6 +45,7 @@ use crate::{
     execute::{
       execute_compose, execute_compose_with_stack_and_server,
     },
+    mask::{SecretMasker, mask_stack_logs},
     setup_stack_execution,
   },
   state::{action_states, db_client},
@@ -192,29 +193,34 @@ impl Resolve<ExecuteArgs> for DeployStack {
     )?;
 
     // interpolate variables / secrets, returning the sanitizing replacers to send to
-    // periphery so it may sanitize the final command for safe logging (avoids exposing secret values)
-    let secret_replacers = if !stack.config.skip_secret_interp {
-      let VariablesAndSecrets { variables, secrets } =
-        get_variables_and_secrets().await?;
+    // periphery so it may sanitize the final command for safe logging (avoids exposing secret values).
+    // The masker for the logs periphery returns reuses the secrets loaded to interpolate.
+    let (secret_replacers, masker) =
+      if !stack.config.skip_secret_interp {
+        let VariablesAndSecrets { variables, secrets } =
+          get_variables_and_secrets().await?;
 
-      let mut interpolator =
-        Interpolator::new(Some(&variables), &secrets);
+        let mut interpolator =
+          Interpolator::new(Some(&variables), &secrets);
 
-      interpolator.interpolate_stack(&mut stack)?;
-      if let Some(repo) = repo.as_mut()
-        && !repo.config.skip_secret_interp
-      {
-        interpolator.interpolate_repo(repo)?;
-      }
-      interpolator.push_logs(&mut update.logs);
+        interpolator.interpolate_stack(&mut stack)?;
+        if let Some(repo) = repo.as_mut()
+          && !repo.config.skip_secret_interp
+        {
+          interpolator.interpolate_repo(repo)?;
+        }
+        interpolator.push_logs(&mut update.logs);
 
-      interpolator.secret_replacers
-    } else {
-      Default::default()
-    };
+        (
+          interpolator.secret_replacers,
+          Ok(SecretMasker::new(&secrets)),
+        )
+      } else {
+        (Default::default(), SecretMasker::load().await)
+      };
 
     let DeployStackResponse {
-      logs,
+      mut logs,
       deployed,
       services,
       file_contents,
@@ -253,8 +259,14 @@ impl Resolve<ExecuteArgs> for DeployStack {
       }
     };
 
+    // The 'Compose Config' log is the whole resolved compose config,
+    // which (like the compose output) can hold any secret in plaintext.
+    mask_stack_logs(&masker, &mut logs);
     update.logs.extend(logs);
 
+    // The file contents and the resolved compose config can hold
+    // secrets in plaintext. They are stored as read, and masked for
+    // users without Write on the Stack when it is read (stack::mask).
     let update_info = async {
       let latest_services = if services.is_empty() {
         // maybe better to do something else here for services.
@@ -1031,8 +1043,10 @@ pub async fn pull_stack_inner(
       || format!("Failed to get registry token in call to db. Stopping run. | {} | {}", stack.config.registry_provider, stack.config.registry_account),
     )?;
 
-  // interpolate variables / secrets
-  let secret_replacers = if !stack.config.skip_secret_interp {
+  // interpolate variables / secrets.
+  // The masker for the logs periphery returns reuses the secrets loaded to interpolate.
+  let (secret_replacers, masker) = if !stack.config.skip_secret_interp
+  {
     let VariablesAndSecrets { variables, secrets } =
       get_variables_and_secrets().await?;
 
@@ -1048,12 +1062,15 @@ pub async fn pull_stack_inner(
     if let Some(update) = update {
       interpolator.push_logs(&mut update.logs);
     }
-    interpolator.secret_replacers
+    (
+      interpolator.secret_replacers,
+      Ok(SecretMasker::new(&secrets)),
+    )
   } else {
-    Default::default()
+    (Default::default(), SecretMasker::load().await)
   };
 
-  let res = periphery_client(server)
+  let mut res = periphery_client(server)
     .await?
     .request(ComposePull {
       stack,
@@ -1064,6 +1081,10 @@ pub async fn pull_stack_inner(
       replacers: secret_replacers.into_iter().collect(),
     })
     .await?;
+
+  // Compose pull output (and a compose error quoting the files)
+  // can hold secrets in plaintext.
+  mask_stack_logs(&masker, &mut res.logs);
 
   // Ensure cached stack state up to date by updating server cache
   refresh_server_cache(server, true).await;
@@ -1519,25 +1540,30 @@ impl Resolve<ExecuteArgs> for RunStackService {
       || format!("Failed to get registry token in call to db. Stopping run. | {} | {}", stack.config.registry_provider, stack.config.registry_account),
     )?;
 
-    let secret_replacers = if !stack.config.skip_secret_interp {
-      let VariablesAndSecrets { variables, secrets } =
-        get_variables_and_secrets().await?;
+    // The masker for the logs periphery returns reuses the secrets loaded to interpolate.
+    let (secret_replacers, masker) =
+      if !stack.config.skip_secret_interp {
+        let VariablesAndSecrets { variables, secrets } =
+          get_variables_and_secrets().await?;
 
-      let mut interpolator =
-        Interpolator::new(Some(&variables), &secrets);
+        let mut interpolator =
+          Interpolator::new(Some(&variables), &secrets);
 
-      interpolator.interpolate_stack(&mut stack)?;
-      if let Some(repo) = repo.as_mut()
-        && !repo.config.skip_secret_interp
-      {
-        interpolator.interpolate_repo(repo)?;
-      }
-      interpolator.push_logs(&mut update.logs);
+        interpolator.interpolate_stack(&mut stack)?;
+        if let Some(repo) = repo.as_mut()
+          && !repo.config.skip_secret_interp
+        {
+          interpolator.interpolate_repo(repo)?;
+        }
+        interpolator.push_logs(&mut update.logs);
 
-      interpolator.secret_replacers
-    } else {
-      Default::default()
-    };
+        (
+          interpolator.secret_replacers,
+          Ok(SecretMasker::new(&secrets)),
+        )
+      } else {
+        (Default::default(), SecretMasker::load().await)
+      };
 
     let log = periphery_client(&server)
       .await?
@@ -1561,7 +1587,11 @@ impl Resolve<ExecuteArgs> for RunStackService {
       })
       .await?;
 
-    update.logs.push(log);
+    // The run output (and the compose pull / errors before it)
+    // can hold secrets in plaintext.
+    let mut logs = vec![log];
+    mask_stack_logs(&masker, &mut logs);
+    update.logs.extend(logs);
     update.finalize();
 
     // Drop action guard before updating

@@ -1,6 +1,6 @@
-use std::{fs, path::PathBuf};
+use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use formatting::format_serror;
 use komodo_client::entities::{
   FileContents, RepoExecutionArgs,
@@ -8,8 +8,12 @@ use komodo_client::entities::{
   stack::{Stack, StackRemoteFileContents},
   update::Log,
 };
+use tokio::fs;
 
-use crate::{config::core_config, helpers::git_token};
+use crate::{
+  config::core_config,
+  helpers::{git_token, validations::contained_path},
+};
 
 #[derive(Default)]
 pub struct RemoteComposeContents {
@@ -46,24 +50,45 @@ pub async fn get_repo_compose_contents(
     });
   }
 
-  let run_directory = repo_path.join(&stack.config.run_directory);
-  // This will remove any intermediate '/./' which can be a problem for some OS.
-  let run_directory = run_directory.components().collect::<PathBuf>();
-
   let mut successful = Vec::new();
   let mut errored = Vec::new();
 
   for file in stack.all_file_dependencies() {
-    let file_path = run_directory.join(&file.path);
-    if !file_path.exists()
-      && let Some(missing_files) = &mut missing_files
-    {
-      missing_files.push(file.path.clone());
-    }
+    let file_path = match contained_path(
+      &repo_path,
+      Path::new(&stack.config.run_directory).join(&file.path),
+    ) {
+      Ok(file_path) => file_path,
+      Err(e) => {
+        errored.push(FileContents {
+          path: file.path,
+          contents: format_serror(&e.into()),
+        });
+        continue;
+      }
+    };
     // If file does not exist, will show up in err case so the log is handled
-    match fs::read_to_string(&file_path).with_context(|| {
-      format!("Failed to read file contents from {file_path:?}")
-    }) {
+    let contents = match fs::metadata(&file_path).await {
+      // Only regular files are read. 'contained_path' resolved
+      // any symlink, so this is the file it points to.
+      Ok(metadata) if metadata.is_file() => {
+        fs::read_to_string(&file_path).await.with_context(|| {
+          format!("Failed to read file contents from {file_path:?}")
+        })
+      }
+      Ok(_) => Err(anyhow!("{file_path:?} is not a file")),
+      Err(e) => {
+        if e.kind() == std::io::ErrorKind::NotFound
+          && let Some(missing_files) = &mut missing_files
+        {
+          missing_files.push(file.path.clone());
+        }
+        Err(anyhow::Error::from(e).context(format!(
+          "Failed to read file contents from {file_path:?}"
+        )))
+      }
+    };
+    match contents {
       Ok(contents) => successful.push(StackRemoteFileContents {
         path: file.path,
         contents,

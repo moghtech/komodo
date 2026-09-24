@@ -12,12 +12,17 @@ use komodo_client::entities::{
   RepoExecutionResponse, all_logs_success, update::Log,
 };
 
-use crate::{check_installed, get_commit_hash_log};
+use crate::{
+  check_installed, contained_write_path, get_commit_hash_log,
+};
 
 /// Write file, add, commit, push. If any of it fails, the repo is
 /// reset back to the latest commit, discarding the local changes,
 /// so changes which never reached the remote don't mask
 /// the remote contents.
+///
+/// The file path is user input, it must stay inside the repo,
+/// outside of '.git' (see [contained_write_path]).
 /// Repo must be cloned.
 pub async fn write_commit_file_or_reset(
   commit_msg: &str,
@@ -27,13 +32,31 @@ pub async fn write_commit_file_or_reset(
   contents: &str,
   branch: &str,
 ) -> RepoExecutionResponse {
+  let (full_file_path, relative_file_path) =
+    match repo_file_path(repo_dir, relative_file_path) {
+      Ok(paths) => paths,
+      // Nothing was written, so there is nothing to reset.
+      Err(e) => {
+        return RepoExecutionResponse {
+          path: repo_dir.to_path_buf(),
+          logs: vec![Log::error(
+            "Write file",
+            format_serror(&e.into()),
+          )],
+          commit_hash: None,
+          commit_message: None,
+        };
+      }
+    };
+
   // The commit to reset back to if the write / commit / push fails.
   let reset_to = latest_commit_hash(repo_dir).await;
 
   let mut res = match write_commit_file(
     commit_msg,
     repo_dir,
-    relative_file_path,
+    &full_file_path,
+    &relative_file_path,
     contents,
     branch,
   )
@@ -52,11 +75,42 @@ pub async fn write_commit_file_or_reset(
     &mut res,
     repo_dir,
     reset_to.as_deref(),
-    relative_file_path,
+    &relative_file_path,
   )
   .await;
 
   res
+}
+
+/// Resolves the user given `relative_file_path` inside the repo
+/// for writing. Symlinks are followed, so the returned relative path
+/// is the file which is actually written, and what is committed.
+///
+/// Returns (full path, path relative to the repo root).
+fn repo_file_path(
+  repo_dir: &Path,
+  relative_file_path: &Path,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+  let repo_dir = repo_dir.canonicalize().with_context(|| {
+    format!("Failed to resolve repo directory {repo_dir:?}")
+  })?;
+  let full_file_path =
+    contained_write_path(&repo_dir, relative_file_path)?;
+  let relative_file_path = full_file_path
+    .strip_prefix(&repo_dir)
+    .with_context(|| {
+      format!("Path {relative_file_path:?} is outside of the repo")
+    })?
+    .to_path_buf();
+  Ok((full_file_path, relative_file_path))
+}
+
+/// Quotes `arg` as a single argument for [run_komodo_standard_command],
+/// which splits the command shell style. File paths and commit
+/// messages are user input, and may contain spaces or quotes,
+/// which would otherwise split them into extra arguments to git.
+fn quote(arg: &str) -> String {
+  format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
 async fn latest_commit_hash(repo_dir: &Path) -> Option<String> {
@@ -117,7 +171,7 @@ async fn reset_on_failure(
   res.logs.push(
     run_komodo_standard_command(
       "Clean local changes",
-      format!("git clean -f -- {}", file.display()),
+      format!("git clean -f -- {}", quote(&file.to_string_lossy())),
       CommandOptions::default().path(repo_dir),
     )
     .await,
@@ -125,10 +179,11 @@ async fn reset_on_failure(
 }
 
 /// Write file, add, commit, push.
-/// Repo must be cloned.
+/// Repo must be cloned, and the paths resolved with [repo_file_path].
 async fn write_commit_file(
   commit_msg: &str,
   repo_dir: &Path,
+  full_file_path: &Path,
   // relative to repo root
   relative_file_path: &Path,
   contents: &str,
@@ -141,14 +196,8 @@ async fn write_commit_file(
     commit_message: None,
   };
 
-  // Clean up the path by stripping any redundant `/./`
-  let full_file_path = repo_dir
-    .join(relative_file_path)
-    .components()
-    .collect::<PathBuf>();
-
   // Writes atomically, and creates any missing parent directories.
-  mogh_secret_file::write_async(&full_file_path, contents)
+  mogh_secret_file::write_async(full_file_path, contents)
     .await
     .with_context(|| {
       format!("Failed to write contents to {full_file_path:?}")
@@ -190,7 +239,7 @@ async fn commit_file_inner(
 
   let add_log = run_komodo_standard_command(
     "Add Files",
-    format!("git add {}", file.display()),
+    format!("git add -- {}", quote(&file.to_string_lossy())),
     CommandOptions::default().path(repo_dir),
   )
   .await;
@@ -202,7 +251,8 @@ async fn commit_file_inner(
   let commit_log = run_komodo_standard_command(
     "Commit",
     format!(
-      r#"git commit -m "[Komodo] {commit_msg}: update {file:?}""#,
+      "git commit -m {}",
+      quote(&format!("[Komodo] {commit_msg}: update {file:?}"))
     ),
     CommandOptions::default().path(repo_dir),
   )
@@ -365,7 +415,10 @@ pub async fn commit_all(
 
   let commit_log = run_komodo_standard_command(
     "Commit",
-    format!(r#"git commit -m "[Komodo] {message}""#),
+    format!(
+      "git commit -m {}",
+      quote(&format!("[Komodo] {message}"))
+    ),
     CommandOptions::default().path(repo_dir),
   )
   .await;
@@ -592,5 +645,70 @@ mod tests {
       "the new file should be cleaned up"
     );
     assert_eq!(res.commit_hash, None);
+  }
+
+  /// A file path with spaces, quotes or leading dashes is passed
+  /// to git as the one path, not split into extra arguments.
+  #[tokio::test]
+  async fn path_is_passed_as_one_argument() {
+    let (origin, local, _other) = setup("quoted-path");
+
+    let path = "--pathspec-from-file=it's a \"quoted\".toml";
+    let res = write_commit_file_or_reset(
+      "Test",
+      &local,
+      Path::new(path),
+      "quoted contents\n",
+      "main",
+    )
+    .await;
+
+    assert!(
+      all_logs_success(&res.logs),
+      "commit should succeed | {:#?}",
+      res.logs
+    );
+    assert_eq!(
+      run_git(&origin, "ls-tree -z --name-only main"),
+      format!("{path}\0file.toml\0")
+    );
+    assert_eq!(contents(&local.join(path)), "quoted contents\n");
+  }
+
+  /// A path outside the repo, or inside '.git', is rejected before
+  /// anything is written, and the repo is left untouched.
+  #[tokio::test]
+  async fn path_outside_repo_is_rejected() {
+    let (_origin, local, _other) = setup("outside-path");
+
+    let before = run_git(&local, "rev-parse HEAD");
+    let outside = local.parent().unwrap().join("outside.toml");
+    std::os::unix::fs::symlink(
+      local.parent().unwrap(),
+      local.join("up"),
+    )
+    .expect("Failed to create symlink");
+
+    for path in [
+      Path::new("../outside.toml"),
+      &outside,
+      Path::new("up/outside.toml"),
+      Path::new(".git/hooks/pre-commit"),
+    ] {
+      let res = write_commit_file_or_reset(
+        "Test",
+        &local,
+        path,
+        "contents\n",
+        "main",
+      )
+      .await;
+      assert!(!all_logs_success(&res.logs), "{path:?} should fail");
+      assert_eq!(res.logs.len(), 1, "{path:?} | {:#?}", res.logs);
+    }
+
+    assert!(!outside.exists());
+    assert!(!local.join(".git/hooks/pre-commit").exists());
+    assert_eq!(run_git(&local, "rev-parse HEAD"), before);
   }
 }

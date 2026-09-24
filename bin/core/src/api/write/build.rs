@@ -14,6 +14,7 @@ use komodo_client::{
     update::Update,
   },
 };
+use mogh_error::{AddStatusCode as _, StatusCode};
 use mogh_resolver::Resolve;
 use periphery_client::api::build::{
   GetDockerfileContentsOnHost, WriteDockerfileContentsToHost,
@@ -26,6 +27,7 @@ use crate::{
   helpers::{
     git_token,
     update::{add_update, make_update},
+    validations::{contained_path, contained_write_path},
   },
   periphery::PeripheryClient,
   permission::get_check_permissions,
@@ -41,7 +43,9 @@ impl Resolve<WriteArgs> for CreateBuild {
     fields(
       operator = user.id,
       build = self.name,
-      config = serde_json::to_string(&self.config).unwrap(),
+      config = resource::secrets::redacted_partial_json::<Build>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
@@ -67,12 +71,20 @@ impl Resolve<WriteArgs> for CopyBuild {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<Build> {
-    let Build { mut config, .. } = get_check_permissions::<Build>(
+    let mut source = get_check_permissions::<Build>(
       &self.id,
       user,
       PermissionLevel::Read.into(),
     )
     .await?;
+    // The secrets are copied if the user can write to the source,
+    // otherwise they are redacted (and cleared on create).
+    resource::secrets::open_or_redact_for_user::<Build>(
+      &mut source,
+      user,
+    )
+    .await?;
+    let Build { mut config, .. } = source;
     // reset version to 0.0.0
     config.version = Default::default();
     resource::create::<Build>(&self.name, config.into(), None, user)
@@ -104,7 +116,9 @@ impl Resolve<WriteArgs> for UpdateBuild {
     fields(
       operator = user.id,
       build = self.id,
-      update = serde_json::to_string(&self.config).unwrap(),
+      update = resource::secrets::redacted_partial_json::<Build>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
@@ -248,6 +262,12 @@ async fn write_dockerfile_contents_git(
     .dockerfile_path
     .parse::<PathBuf>()
     .context("Invalid dockerfile path")?;
+  let file_path = build_path.join(&dockerfile_path);
+
+  // Fail before touching the repo. The write
+  // checks it again after the pull below.
+  contained_write_path(&root, &file_path)
+    .status_code(StatusCode::BAD_REQUEST)?;
 
   let access_token = if let Some(account) = &repo_args.account {
     git_token(&repo_args.provider, account, |https| repo_args.https = https)
@@ -311,7 +331,7 @@ async fn write_dockerfile_contents_git(
   let commit_res = git::write_commit_file_or_reset(
     &format!("{}: Commit Dockerfile", args.user.username),
     &root,
-    &build_path.join(&dockerfile_path),
+    &file_path,
     &contents,
     &branch,
   )
@@ -518,14 +538,26 @@ async fn get_git_remote(
   let relative_path = PathBuf::from(&build.config.build_path)
     .join(&build.config.dockerfile_path);
 
-  let full_path = repo_path.join(&relative_path);
-  let (contents, error) =
-    match fs::read_to_string(&full_path).await.with_context(|| {
+  let (contents, error) = match async {
+    let full_path = contained_path(&repo_path, &relative_path)?;
+    // Only regular files are read. 'contained_path' resolved
+    // any symlink, so this is the file it points to.
+    let metadata =
+      fs::metadata(&full_path).await.with_context(|| {
+        format!("Failed to read dockerfile contents at {full_path:?}")
+      })?;
+    if !metadata.is_file() {
+      return Err(anyhow!("{full_path:?} is not a file"));
+    }
+    fs::read_to_string(&full_path).await.with_context(|| {
       format!("Failed to read dockerfile contents at {full_path:?}")
-    }) {
-      Ok(contents) => (Some(contents), None),
-      Err(e) => (None, Some(format_serror(&e.into()))),
-    };
+    })
+  }
+  .await
+  {
+    Ok(contents) => (Some(contents), None),
+    Err(e) => (None, Some(format_serror(&e.into()))),
+  };
   Ok(Some(RemoteDockerfileContents {
     path: Some(relative_path.display().to_string()),
     contents,

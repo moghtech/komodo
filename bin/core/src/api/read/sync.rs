@@ -12,8 +12,15 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  helpers::query::get_all_tags, permission::get_check_permissions,
-  resource, state::action_states,
+  helpers::{
+    query::get_all_tags,
+    redact_contents::{
+      mask_sync_list_for_user, open_or_mask_sync_for_user,
+    },
+  },
+  permission::get_check_permissions,
+  resource,
+  state::action_states,
 };
 
 use super::{ReadArgs, list_limit};
@@ -23,14 +30,15 @@ impl Resolve<ReadArgs> for GetResourceSync {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ResourceSync> {
-    Ok(
-      get_check_permissions::<ResourceSync>(
-        &self.sync,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut sync = get_check_permissions::<ResourceSync>(
+      &self.sync,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    // The file contents can hold secrets, masked without Write.
+    open_or_mask_sync_for_user(&mut sync, user).await?;
+    Ok(sync)
   }
 }
 
@@ -107,17 +115,23 @@ impl Resolve<ReadArgs> for ListFullResourceSyncs {
       get_all_tags(None).await?
     };
     let limit = list_limit(self.limit);
-    Ok(
-      resource::list_full_for_user::<ResourceSync>(
-        self.query,
-        limit as i64,
-        self.page.saturating_mul(limit),
-        user,
-        PermissionLevel::Read.into(),
-        &all_tags,
-      )
-      .await?,
+    let mut resources = resource::list_full_for_user::<ResourceSync>(
+      self.query,
+      limit as i64,
+      self.page.saturating_mul(limit),
+      user,
+      PermissionLevel::Read.into(),
+      &all_tags,
     )
+    .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<ResourceSync>(
+      &mut resources,
+      user,
+    );
+    // File contents masked without Write on the Sync.
+    mask_sync_list_for_user(&mut resources, user).await?;
+    Ok(resources)
   }
 }
 
