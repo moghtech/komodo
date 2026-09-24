@@ -1,0 +1,94 @@
+//! The fields encrypted at rest. Each names the associated data
+//! its values are bound to, so a sealed value copied into another
+//! field or document fails to open instead of leaking there.
+
+use std::fmt;
+
+/// An encrypted field: the entity (collection) and the dotted
+/// path of the field within its documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldId {
+  pub entity: &'static str,
+  pub path: &'static str,
+}
+
+impl FieldId {
+  const fn new(entity: &'static str, path: &'static str) -> FieldId {
+    FieldId { entity, path }
+  }
+
+  /// The associated data a value of this field in the document
+  /// identified by `doc_key` is sealed with:
+  /// `komodo:<entity>.<path>:<doc key>`. The document key must be
+  /// stable over the document's life (an id, or a name which can't
+  /// change), or the value must be resealed when it does.
+  pub fn aad(&self, doc_key: &str) -> String {
+    format!("komodo:{}.{}:{}", self.entity, self.path, doc_key)
+  }
+}
+
+/// `<entity>.<path>`
+impl fmt::Display for FieldId {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{}.{}", self.entity, self.path)
+  }
+}
+
+pub const VARIABLE_VALUE: FieldId = FieldId::new("Variable", "value");
+
+pub const GIT_ACCOUNT_TOKEN: FieldId =
+  FieldId::new("GitProviderAccount", "token");
+pub const REGISTRY_ACCOUNT_TOKEN: FieldId =
+  FieldId::new("ImageRegistryAccount", "token");
+
+pub const USER_TOTP_SECRET: FieldId =
+  FieldId::new("User", "totp.secret");
+pub const USER_TOTP_RECOVERY_CODES: FieldId =
+  FieldId::new("User", "totp.recovery_codes");
+pub const USER_PASSKEY: FieldId =
+  FieldId::new("User", "passkey.passkey");
+
+pub const LOGIN_PROVIDER_CLIENT_SECRET: FieldId =
+  FieldId::new("LoginProvider", "config.params.client_secret");
+
+pub const BUILD_WEBHOOK_SECRET: FieldId =
+  FieldId::new("Build", "config.webhook_secret");
+pub const REPO_WEBHOOK_SECRET: FieldId =
+  FieldId::new("Repo", "config.webhook_secret");
+pub const STACK_WEBHOOK_SECRET: FieldId =
+  FieldId::new("Stack", "config.webhook_secret");
+pub const RESOURCE_SYNC_WEBHOOK_SECRET: FieldId =
+  FieldId::new("ResourceSync", "config.webhook_secret");
+pub const ACTION_WEBHOOK_SECRET: FieldId =
+  FieldId::new("Action", "config.webhook_secret");
+pub const PROCEDURE_WEBHOOK_SECRET: FieldId =
+  FieldId::new("Procedure", "config.webhook_secret");
+
+pub const ALERTER_ENDPOINT_URL: FieldId =
+  FieldId::new("Alerter", "config.endpoint.params.url");
+
+pub const SERVER_PASSKEY: FieldId =
+  FieldId::new("Server", "config.passkey");
+pub const BUILDER_PASSKEY: FieldId =
+  FieldId::new("Builder", "config.params.passkey");
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn aad_and_display() {
+    assert_eq!(
+      USER_TOTP_SECRET.aad("65f0c0ffee"),
+      "komodo:User.totp.secret:65f0c0ffee"
+    );
+    assert_eq!(
+      VARIABLE_VALUE.aad("MY_VAR"),
+      "komodo:Variable.value:MY_VAR"
+    );
+    assert_eq!(
+      BUILDER_PASSKEY.to_string(),
+      "Builder.config.params.passkey"
+    );
+  }
+}

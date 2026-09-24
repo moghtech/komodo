@@ -1,0 +1,22 @@
+//! At-rest encryption of the secrets Core stores in the database.
+//!
+//! Secrets are envelope encrypted under the one configured
+//! `encryption_key`, and the stored form names that key by id
+//! (`enc:v1:<key id>:<envelope>`). So a rotation (the previous
+//! key configured as `last_encryption_key`) can tell which values
+//! still need rewrapping, and a value under a key which is not
+//! configured is reported by id rather than failing as garbage.
+//!
+//! - `format`: the stored form, key ids, seal / open / rewrap
+//!   ([EncryptionKeys]).
+//! - [fields]: the encrypted fields and their associated data.
+//! - `sweep`: census and migration of the stored values
+//!   ([census], [sweep()]).
+
+pub mod fields;
+mod format;
+mod sweep;
+
+pub use fields::FieldId;
+pub use format::*;
+pub use sweep::*;

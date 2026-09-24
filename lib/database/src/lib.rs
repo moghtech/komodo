@@ -10,6 +10,8 @@ use komodo_client::entities::{
   builder::Builder,
   config::DatabaseConfig,
   deployment::Deployment,
+  login_provider::LoginProvider,
+  login_record::LoginRecord,
   onboarding_key::OnboardingKey,
   permission::Permission,
   procedure::Procedure,
@@ -21,8 +23,9 @@ use komodo_client::entities::{
   swarm::Swarm,
   sync::ResourceSync,
   tag::Tag,
+  trusted_issuer::TrustedIssuerRecord,
   update::Update,
-  user::{User, UserConfig},
+  user::{User, UserConfig, UserConfigVariant},
   user_group::UserGroup,
   variable::Variable,
 };
@@ -41,6 +44,7 @@ pub use mongo_indexed;
 pub use mungos;
 pub use mungos::mongodb::bson;
 
+pub mod encryption;
 pub mod utils;
 
 #[derive(Debug)]
@@ -57,6 +61,9 @@ pub struct Client {
   pub updates: Collection<Update>,
   pub alerts: Collection<Alert>,
   pub stats: Collection<SystemStatsRecord>,
+  pub login_providers: Collection<LoginProvider>,
+  pub trusted_issuers: Collection<TrustedIssuerRecord>,
+  pub login_records: Collection<LoginRecord>,
   // RESOURCES
   pub swarms: Collection<Swarm>,
   pub servers: Collection<Server>,
@@ -100,6 +107,9 @@ impl Client {
       updates,
       alerts,
       stats,
+      login_providers,
+      trusted_issuers,
+      login_records,
       swarms,
       servers,
       deployments,
@@ -121,6 +131,9 @@ impl Client {
       indexed_collection(&db),
       indexed_collection(&db),
       registry_accounts_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
+      indexed_collection(&db),
       indexed_collection(&db),
       indexed_collection(&db),
       indexed_collection(&db),
@@ -149,6 +162,9 @@ impl Client {
       updates,
       alerts,
       stats,
+      login_providers,
+      trusted_issuers,
+      login_records,
       swarms,
       servers,
       deployments,
@@ -184,21 +200,87 @@ impl Client {
     user: &User,
     hashed_password: String,
   ) -> anyhow::Result<()> {
-    let update = match user.config {
-      UserConfig::Service { .. } => {
+    self
+      .set_hashed_password_for(
+        &user.id,
+        UserConfigVariant::from(&user.config).as_ref(),
+        hashed_password,
+      )
+      .await
+  }
+
+  /// Updates the password of the user with the username.
+  /// Reads the user untyped, so it works on
+  /// databases Core hasn't migrated yet.
+  pub async fn set_user_password_by_username(
+    &self,
+    username: &str,
+    password: &str,
+  ) -> anyhow::Result<()> {
+    if password.is_empty() {
+      return Err(anyhow!("Password cannot be empty."));
+    }
+    let (id, config_type) = self.find_user_raw(username).await?;
+    let hashed_password =
+      hash_password(password).context("Failed to hash password")?;
+    self
+      .set_hashed_password_for(&id, &config_type, hashed_password)
+      .await
+  }
+
+  /// The id and `config.type` of the user with the username,
+  /// read untyped so it works on databases Core hasn't migrated yet.
+  pub async fn find_user_raw(
+    &self,
+    username: &str,
+  ) -> anyhow::Result<(String, String)> {
+    let user = self
+      .users
+      .clone_with_type::<Document>()
+      .find_one(doc! { "username": username })
+      .projection(doc! { "_id": 1, "config.type": 1 })
+      .await
+      .context("Failed to query database for user")?
+      .context("No user found with given username")?;
+    let id = user
+      .get_object_id("_id")
+      .context("User id is not ObjectId")?
+      .to_hex();
+    let config_type = user
+      .get_document("config")
+      .ok()
+      .and_then(|config| config.get_str("type").ok())
+      .unwrap_or_default()
+      .to_string();
+    Ok((id, config_type))
+  }
+
+  async fn set_hashed_password_for(
+    &self,
+    user_id: &str,
+    config_type: &str,
+    hashed_password: String,
+  ) -> anyhow::Result<()> {
+    let update = match config_type {
+      "Service" => {
         return Err(anyhow!(
           "Service Users cannot add additional login methods"
         ));
       }
+      "Workload" => {
+        return Err(anyhow!(
+          "Workload Users cannot add additional login methods"
+        ));
+      }
       // Update a primary 'Local' user's password directly.
-      UserConfig::Local { .. } => {
+      "Local" => {
         doc! {
           "$set": {
             "config.data.password": hashed_password
           }
         }
       }
-      // Update User with Local password as an entry in 'additional_logins'
+      // Update User with Local password as an entry in 'linked_logins'
       _ => {
         let bson = to_bson(&UserConfig::Local {
           password: hashed_password,
@@ -212,7 +294,7 @@ impl Client {
       }
     };
 
-    update_one_by_id(&self.users, &user.id, update, None)
+    update_one_by_id(&self.users, user_id, update, None)
       .await
       .context("Failed to update user password on database.")?;
 

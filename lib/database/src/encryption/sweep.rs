@@ -1,0 +1,1081 @@
+//! Brings the stored values of the encrypted fields to their
+//! desired state under the configured keys: plaintext secrets
+//! sealed, values under the last key rewrapped, values under the
+//! current key verified, non secret values opened back to
+//! plaintext. Works on raw documents, so it runs before (and
+//! regardless of) the typed entities.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context as _, anyhow};
+use futures_util::TryStreamExt as _;
+use mungos::mongodb::Collection;
+use tracing::{error, info, warn};
+
+use crate::{
+  Client,
+  bson::{self, Bson, Document, doc},
+};
+
+use super::{
+  fields::{self, FieldId},
+  format::{Classified, EncryptionKeys, KeyId, classify},
+};
+
+/// How a field's value is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+  /// A string.
+  Str,
+  /// An array of strings, each sealed on its own.
+  StrArray,
+  /// A string, or (written before encryption) a JSON value
+  /// stored as embedded BSON, which is sealed as its JSON text.
+  JsonOrStr,
+}
+
+/// Where the document key in a field's associated data
+/// ([FieldId::aad]) comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocKey {
+  /// `_id`, as hex.
+  ObjectId,
+  /// A string field of the document, eg. a unique name.
+  Field(&'static str),
+}
+
+/// Whether a value should be stored sealed or as plaintext.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Desired {
+  Sealed,
+  Plain,
+}
+
+/// An encrypted field, and how to find and read its values.
+#[derive(Clone, Copy, Debug)]
+pub struct SealedField {
+  pub field: FieldId,
+  pub collection: fn(&Client) -> Collection<Document>,
+  pub filter: fn() -> Document,
+  pub shape: Shape,
+  pub doc_key: DocKey,
+  /// Whether a document's value should be sealed, from the
+  /// document projected with `extra_projection`.
+  pub desired: fn(&Document) -> Desired,
+  /// Fields besides `_id`, the value and the doc key which
+  /// `desired` reads.
+  pub extra_projection: &'static [&'static str],
+}
+
+/// The fields Core encrypts (users, variables, accounts, login
+/// providers). The collection handles keep their physical
+/// names (eg. the legacy registry account collection).
+pub fn registry() -> Vec<SealedField> {
+  vec![
+    SealedField {
+      field: fields::VARIABLE_VALUE,
+      collection: |client| client.variables.clone_with_type(),
+      filter: Document::new,
+      shape: Shape::Str,
+      doc_key: DocKey::Field("name"),
+      desired: |doc| {
+        if doc.get_bool("is_secret").unwrap_or_default() {
+          Desired::Sealed
+        } else {
+          Desired::Plain
+        }
+      },
+      extra_projection: &["name", "is_secret"],
+    },
+    sealed(fields::GIT_ACCOUNT_TOKEN, |client| {
+      client.git_accounts.clone_with_type()
+    }),
+    sealed(fields::REGISTRY_ACCOUNT_TOKEN, |client| {
+      client.registry_accounts.clone_with_type()
+    }),
+    sealed(fields::USER_TOTP_SECRET, users),
+    SealedField {
+      shape: Shape::StrArray,
+      ..sealed(fields::USER_TOTP_RECOVERY_CODES, users)
+    },
+    SealedField {
+      shape: Shape::JsonOrStr,
+      ..sealed(fields::USER_PASSKEY, users)
+    },
+    SealedField {
+      doc_key: DocKey::Field("provider_id"),
+      ..sealed(fields::LOGIN_PROVIDER_CLIENT_SECRET, |client| {
+        client.db.collection("LoginProvider")
+      })
+    },
+  ]
+}
+
+/// The resource config secrets (webhook secrets, alerter
+/// endpoint urls, server / builder passkeys), kept apart from
+/// [registry] so Core can enable them separately.
+pub fn resource_registry() -> Vec<SealedField> {
+  vec![
+    sealed(fields::BUILD_WEBHOOK_SECRET, |client| {
+      client.builds.clone_with_type()
+    }),
+    sealed(fields::REPO_WEBHOOK_SECRET, |client| {
+      client.repos.clone_with_type()
+    }),
+    sealed(fields::STACK_WEBHOOK_SECRET, |client| {
+      client.stacks.clone_with_type()
+    }),
+    sealed(fields::RESOURCE_SYNC_WEBHOOK_SECRET, |client| {
+      client.resource_syncs.clone_with_type()
+    }),
+    sealed(fields::ACTION_WEBHOOK_SECRET, |client| {
+      client.actions.clone_with_type()
+    }),
+    sealed(fields::PROCEDURE_WEBHOOK_SECRET, |client| {
+      client.procedures.clone_with_type()
+    }),
+    sealed(fields::ALERTER_ENDPOINT_URL, |client| {
+      client.alerters.clone_with_type()
+    }),
+    sealed(fields::SERVER_PASSKEY, |client| {
+      client.servers.clone_with_type()
+    }),
+    SealedField {
+      // Only Url builders have a passkey.
+      filter: || doc! { "config.type": "Url" },
+      ..sealed(fields::BUILDER_PASSKEY, |client| {
+        client.builders.clone_with_type()
+      })
+    },
+  ]
+}
+
+/// [registry] and [resource_registry].
+pub fn full_registry() -> Vec<SealedField> {
+  let mut fields = registry();
+  fields.extend(resource_registry());
+  fields
+}
+
+/// An always sealed string field, keyed by `_id`,
+/// over the whole collection.
+fn sealed(
+  field: FieldId,
+  collection: fn(&Client) -> Collection<Document>,
+) -> SealedField {
+  SealedField {
+    field,
+    collection,
+    filter: Document::new,
+    shape: Shape::Str,
+    doc_key: DocKey::ObjectId,
+    desired: |_| Desired::Sealed,
+    extra_projection: &[],
+  }
+}
+
+fn users(client: &Client) -> Collection<Document> {
+  client.users.clone_with_type()
+}
+
+impl SealedField {
+  /// The projected documents matching the filter. Collected up
+  /// front (they are small) rather than streamed, so the writes
+  /// don't move documents under an open cursor.
+  async fn load(
+    &self,
+    client: &Client,
+  ) -> anyhow::Result<Vec<Document>> {
+    let mut projection = doc! { "_id": 1, self.field.path: 1 };
+    if let DocKey::Field(key) = self.doc_key {
+      projection.insert(key, 1);
+    }
+    for extra in self.extra_projection {
+      projection.insert(*extra, 1);
+    }
+    (self.collection)(client)
+      .find((self.filter)())
+      .projection(projection)
+      .await
+      .with_context(|| format!("Failed to query {}", self.field))?
+      .try_collect()
+      .await
+      .with_context(|| format!("Failed to read {}", self.field))
+  }
+
+  /// The document key for the associated data. `_id` is taken as
+  /// Core's entities read it: an ObjectId as hex, a string as is.
+  fn doc_key(&self, doc: &Document) -> anyhow::Result<String> {
+    match self.doc_key {
+      DocKey::ObjectId => match doc.get("_id") {
+        Some(Bson::ObjectId(id)) => Ok(id.to_hex()),
+        Some(Bson::String(id)) => Ok(id.clone()),
+        _ => Err(anyhow!("Document has no usable _id")),
+      },
+      DocKey::Field(key) => doc
+        .get_str(key)
+        .map(str::to_string)
+        .with_context(|| format!("Document has no string '{key}'")),
+    }
+  }
+
+  /// The document key, or `_id` when there is none, for reports.
+  fn label(&self, doc: &Document) -> String {
+    self.doc_key(doc).unwrap_or_else(|_| match doc.get("_id") {
+      Some(id) => format!("_id {id}"),
+      None => String::from("unknown document"),
+    })
+  }
+
+  /// Compare-and-swap filter: the document as read. Besides the
+  /// value, the doc key and the fields `desired` reads, so a
+  /// concurrent rename or secret toggle is a conflict too.
+  fn cas_filter(
+    &self,
+    id: &Bson,
+    doc: &Document,
+    old: &Bson,
+  ) -> Document {
+    let mut filter = doc! { "_id": id.clone() };
+    let keys = match self.doc_key {
+      DocKey::Field(key) => Some(key),
+      DocKey::ObjectId => None,
+    };
+    for key in keys
+      .into_iter()
+      .chain(self.extra_projection.iter().copied())
+    {
+      // `null` matches missing too.
+      let value = get_path(doc, key).cloned().unwrap_or(Bson::Null);
+      filter.insert(key, value);
+    }
+    filter.insert(self.field.path, old.clone());
+    filter
+  }
+}
+
+/// A (possibly dotted) path in a document, eg. `totp.secret`.
+pub fn get_path<'a>(
+  doc: &'a Document,
+  path: &str,
+) -> Option<&'a Bson> {
+  let mut parts = path.split('.');
+  let mut value = doc.get(parts.next()?)?;
+  for part in parts {
+    value = value.as_document()?.get(part)?;
+  }
+  Some(value)
+}
+
+/// The JSON text of a value stored as embedded BSON, as the typed
+/// entities would read it (through a `serde_json::Value`).
+pub fn bson_to_json_string(value: &Bson) -> anyhow::Result<String> {
+  let value = bson::from_bson::<serde_json::Value>(value.clone())
+    .context("Failed to read value as JSON")?;
+  serde_json::to_string(&value).context("Failed to serialize JSON")
+}
+
+/// The stored values of one field, by state.
+#[derive(Debug, Clone)]
+pub struct FieldCensus {
+  pub field: FieldId,
+  /// Values without the sealed prefix (including non secret
+  /// values of fields which are only sealed when secret).
+  pub plaintext: u64,
+  pub by_kid: BTreeMap<KeyId, u64>,
+  /// Doc keys of documents with a malformed sealed value.
+  pub malformed: Vec<String>,
+}
+
+/// The stored values of the encrypted fields, by state. Taken
+/// without keys, so Core can check every key id in use is
+/// configured before opening anything.
+#[derive(Debug, Clone, Default)]
+pub struct Census {
+  pub by_field: Vec<FieldCensus>,
+}
+
+impl Census {
+  /// Every key id with values sealed under it.
+  pub fn sealed_kids(&self) -> BTreeSet<KeyId> {
+    self
+      .by_field
+      .iter()
+      .flat_map(|field| field.by_kid.keys().copied())
+      .collect()
+  }
+
+  /// The number of values sealed under `kid`.
+  pub fn count_for(&self, kid: KeyId) -> u64 {
+    self
+      .by_field
+      .iter()
+      .filter_map(|field| field.by_kid.get(&kid))
+      .sum()
+  }
+
+  /// The values sealed under `kid` by field, eg.
+  /// `Variable.value: 3, User.totp.secret: 7`.
+  pub fn describe(&self, kid: KeyId) -> String {
+    self
+      .by_field
+      .iter()
+      .filter_map(|field| {
+        let count = field.by_kid.get(&kid)?;
+        Some(format!("{}: {count}", field.field))
+      })
+      .collect::<Vec<_>>()
+      .join(", ")
+  }
+
+  /// The number of sealed values, under any key.
+  pub fn total_sealed(&self) -> u64 {
+    self
+      .by_field
+      .iter()
+      .flat_map(|field| field.by_kid.values())
+      .sum()
+  }
+}
+
+/// Count the stored values of `fields` by state. Needs no keys.
+pub async fn census(
+  client: &Client,
+  fields: &[SealedField],
+) -> anyhow::Result<Census> {
+  let mut census = Census::default();
+  for field in fields {
+    let mut counts = FieldCensus {
+      field: field.field,
+      plaintext: 0,
+      by_kid: BTreeMap::new(),
+      malformed: Vec::new(),
+    };
+    for doc in field.load(client).await? {
+      let Some(value) = get_path(&doc, field.field.path) else {
+        continue;
+      };
+      let mut malformed = false;
+      for class in classify_bson(value, field.shape) {
+        match class {
+          Classified::Empty => {}
+          Classified::Plain => counts.plaintext += 1,
+          Classified::Sealed(kid) => {
+            *counts.by_kid.entry(kid).or_default() += 1
+          }
+          Classified::Malformed => malformed = true,
+        }
+      }
+      if malformed {
+        counts.malformed.push(field.label(&doc));
+      }
+    }
+    census.by_field.push(counts);
+  }
+  Ok(census)
+}
+
+/// Each value in a stored field, classified. An unexpected type
+/// is malformed; a JSON value stored as BSON is plaintext.
+fn classify_bson(value: &Bson, shape: Shape) -> Vec<Classified> {
+  match (shape, value) {
+    (_, Bson::Null) => Vec::new(),
+    (Shape::Str | Shape::JsonOrStr, Bson::String(value)) => {
+      vec![classify(value)]
+    }
+    (Shape::JsonOrStr, _) => vec![Classified::Plain],
+    (Shape::StrArray, Bson::Array(values)) => values
+      .iter()
+      .map(|value| match value {
+        Bson::String(value) => classify(value),
+        _ => Classified::Malformed,
+      })
+      .collect(),
+    _ => vec![Classified::Malformed],
+  }
+}
+
+/// What [sweep] does with a stored value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueAction {
+  /// Empty, or plaintext which should stay plaintext.
+  Skip,
+  /// Plaintext which should be sealed.
+  Seal,
+  /// Sealed under the last key: rewrap under the current key.
+  Rewrap,
+  /// Sealed under a configured key, but should be plaintext.
+  OpenToPlain,
+  /// Sealed under the current key: check it opens.
+  Verify,
+  /// Sealed under a key which is not configured.
+  Unknown(KeyId),
+  /// Carries the sealed prefix but doesn't parse: left untouched.
+  Malformed,
+}
+
+/// Decide what to do with a stored value, given its desired
+/// state and the configured keys.
+pub fn plan_value(
+  stored: &str,
+  desired: Desired,
+  keys: &EncryptionKeys,
+) -> ValueAction {
+  match classify(stored) {
+    Classified::Empty => ValueAction::Skip,
+    Classified::Plain => match desired {
+      Desired::Sealed => ValueAction::Seal,
+      Desired::Plain => ValueAction::Skip,
+    },
+    Classified::Sealed(kid) => {
+      let current = kid == keys.current_id();
+      let last = Some(kid) == keys.last_id();
+      match (desired, current, last) {
+        (_, false, false) => ValueAction::Unknown(kid),
+        (Desired::Plain, _, _) => ValueAction::OpenToPlain,
+        (Desired::Sealed, true, _) => ValueAction::Verify,
+        (Desired::Sealed, false, true) => ValueAction::Rewrap,
+      }
+    }
+    Classified::Malformed => ValueAction::Malformed,
+  }
+}
+
+/// What [sweep] did to one field. Counts are of values (array
+/// elements count on their own); failures list doc keys.
+#[derive(Debug, Clone)]
+pub struct FieldSweep {
+  pub field: FieldId,
+  /// Plaintext values sealed.
+  pub encrypted: u64,
+  /// Values rewrapped from the last key to the current one.
+  pub rotated: u64,
+  /// Sealed values of non secret documents opened to plaintext.
+  pub decrypted: u64,
+  /// Values under the current key which opened.
+  pub verified: u64,
+  /// Documents changed between read and write, left for the
+  /// next sweep.
+  pub conflicts: u64,
+  /// Documents with a value which failed to open under the key its
+  /// id names (wrong associated data, or tampered). Left as is.
+  pub auth_failures: Vec<String>,
+  /// Documents with a malformed value. Left as is.
+  pub malformed: Vec<String>,
+}
+
+impl FieldSweep {
+  fn new(field: FieldId) -> FieldSweep {
+    FieldSweep {
+      field,
+      encrypted: 0,
+      rotated: 0,
+      decrypted: 0,
+      verified: 0,
+      conflicts: 0,
+      auth_failures: Vec::new(),
+      malformed: Vec::new(),
+    }
+  }
+}
+
+/// What [sweep] did, by field.
+#[derive(Debug, Clone, Default)]
+pub struct SweepReport {
+  pub by_field: Vec<FieldSweep>,
+}
+
+impl SweepReport {
+  pub fn encrypted_total(&self) -> u64 {
+    self.by_field.iter().map(|f| f.encrypted).sum()
+  }
+
+  pub fn rotated_total(&self) -> u64 {
+    self.by_field.iter().map(|f| f.rotated).sum()
+  }
+
+  pub fn decrypted_total(&self) -> u64 {
+    self.by_field.iter().map(|f| f.decrypted).sum()
+  }
+
+  pub fn verified_total(&self) -> u64 {
+    self.by_field.iter().map(|f| f.verified).sum()
+  }
+
+  pub fn conflicts_total(&self) -> u64 {
+    self.by_field.iter().map(|f| f.conflicts).sum()
+  }
+
+  pub fn auth_failures_total(&self) -> usize {
+    self.by_field.iter().map(|f| f.auth_failures.len()).sum()
+  }
+
+  pub fn malformed_total(&self) -> usize {
+    self.by_field.iter().map(|f| f.malformed.len()).sum()
+  }
+
+  /// Log the non zero counts per field, and each failure
+  /// with its field and doc key.
+  pub fn log_summary(&self) {
+    for field in &self.by_field {
+      let counts = [
+        ("encrypted", field.encrypted),
+        ("rotated", field.rotated),
+        ("decrypted", field.decrypted),
+        ("verified", field.verified),
+      ]
+      .into_iter()
+      .filter(|(_, count)| *count > 0)
+      .map(|(name, count)| format!("{name} {count}"))
+      .collect::<Vec<_>>();
+      if !counts.is_empty() {
+        info!(
+          "Encryption sweep | {} | {}",
+          field.field,
+          counts.join(", ")
+        );
+      }
+      if field.conflicts > 0 {
+        warn!(
+          "Encryption sweep | {} | {} documents changed during the sweep, skipped until the next one",
+          field.field, field.conflicts
+        );
+      }
+      for key in &field.auth_failures {
+        error!(
+          "Encryption sweep | {} | {key} | value failed to decrypt under the configured keys (wrong associated data or tampered), left as is",
+          field.field
+        );
+      }
+      for key in &field.malformed {
+        error!(
+          "Encryption sweep | {} | {key} | value is malformed, left as is",
+          field.field
+        );
+      }
+    }
+  }
+}
+
+/// Bring the stored values of `fields` to their desired state
+/// under `keys` (see [plan_value]). Each changed document is
+/// written with a compare-and-swap on the values read, so a
+/// concurrent write wins and is counted as a conflict. Values
+/// which fail to open, or are malformed, are reported and left
+/// as they are.
+///
+/// Errors on a value sealed under a key which is not configured:
+/// check [census] against the keys first.
+pub async fn sweep(
+  client: &Client,
+  fields: &[SealedField],
+  keys: &EncryptionKeys,
+) -> anyhow::Result<SweepReport> {
+  let mut report = SweepReport::default();
+  for field in fields {
+    report
+      .by_field
+      .push(sweep_field(client, field, keys).await?);
+  }
+  Ok(report)
+}
+
+async fn sweep_field(
+  client: &Client,
+  field: &SealedField,
+  keys: &EncryptionKeys,
+) -> anyhow::Result<FieldSweep> {
+  let collection = (field.collection)(client);
+  let mut report = FieldSweep::new(field.field);
+  for doc in field.load(client).await? {
+    let (Some(id), Some(old)) =
+      (doc.get("_id"), get_path(&doc, field.field.path))
+    else {
+      continue;
+    };
+    if matches!(old, Bson::Null) {
+      continue;
+    }
+    let label = field.label(&doc);
+    let Ok(doc_key) = field.doc_key(&doc) else {
+      report.malformed.push(label);
+      continue;
+    };
+    let mut value = Value {
+      aad: field.field.aad(&doc_key),
+      desired: (field.desired)(&doc),
+      keys,
+      field: field.field,
+      label: &label,
+      report: &mut report,
+      tally: Tally::default(),
+    };
+    let Some(new) = value.process_bson(old, field.shape)? else {
+      continue;
+    };
+    let tally = value.tally;
+    let result = collection
+      .update_one(
+        field.cas_filter(id, &doc, old),
+        doc! { "$set": { field.field.path: new } },
+      )
+      .await
+      .with_context(|| {
+        format!("Failed to update {} of {label}", field.field)
+      })?;
+    if result.matched_count == 0 {
+      report.conflicts += 1;
+    } else {
+      report.encrypted += tally.encrypted;
+      report.rotated += tally.rotated;
+      report.decrypted += tally.decrypted;
+    }
+  }
+  Ok(report)
+}
+
+/// Changes to one document's values, counted once written.
+#[derive(Default, Clone, Copy)]
+struct Tally {
+  encrypted: u64,
+  rotated: u64,
+  decrypted: u64,
+}
+
+/// One document's value being swept.
+struct Value<'a> {
+  aad: String,
+  desired: Desired,
+  keys: &'a EncryptionKeys,
+  field: FieldId,
+  label: &'a str,
+  report: &'a mut FieldSweep,
+  tally: Tally,
+}
+
+impl Value<'_> {
+  /// The new stored value, if it changes.
+  fn process_bson(
+    &mut self,
+    old: &Bson,
+    shape: Shape,
+  ) -> anyhow::Result<Option<Bson>> {
+    match (shape, old) {
+      (Shape::Str | Shape::JsonOrStr, Bson::String(stored)) => {
+        Ok(self.process(stored)?.map(Bson::String))
+      }
+      // Written before encryption: a JSON value as BSON.
+      (Shape::JsonOrStr, _) => {
+        if self.desired == Desired::Plain {
+          return Ok(None);
+        }
+        let Ok(json) = bson_to_json_string(old) else {
+          self.malformed();
+          return Ok(None);
+        };
+        let sealed = self.keys.seal(&json, &self.aad)?;
+        self.tally.encrypted += 1;
+        Ok(Some(Bson::String(sealed)))
+      }
+      (Shape::StrArray, Bson::Array(items)) => {
+        let mut changed = false;
+        let mut new = Vec::with_capacity(items.len());
+        for item in items {
+          let Bson::String(stored) = item else {
+            self.malformed();
+            new.push(item.clone());
+            continue;
+          };
+          match self.process(stored)? {
+            Some(value) => {
+              changed = true;
+              new.push(Bson::String(value));
+            }
+            None => new.push(item.clone()),
+          }
+        }
+        Ok(changed.then_some(Bson::Array(new)))
+      }
+      _ => {
+        self.malformed();
+        Ok(None)
+      }
+    }
+  }
+
+  /// The new stored string, if it changes.
+  fn process(
+    &mut self,
+    stored: &str,
+  ) -> anyhow::Result<Option<String>> {
+    let keys = self.keys;
+    match plan_value(stored, self.desired, keys) {
+      ValueAction::Skip => Ok(None),
+      ValueAction::Seal => {
+        let sealed = keys.seal(stored, &self.aad)?;
+        self.tally.encrypted += 1;
+        Ok(Some(sealed))
+      }
+      ValueAction::Rewrap => match keys.rewrap(stored, &self.aad) {
+        Ok(rewrapped) => {
+          self.tally.rotated += 1;
+          Ok(Some(rewrapped))
+        }
+        Err(_) => {
+          self.auth_failure();
+          Ok(None)
+        }
+      },
+      ValueAction::OpenToPlain => {
+        match keys.open(stored, &self.aad) {
+          Ok(plain) => {
+            self.tally.decrypted += 1;
+            Ok(Some(plain.to_string()))
+          }
+          Err(_) => {
+            self.auth_failure();
+            Ok(None)
+          }
+        }
+      }
+      ValueAction::Verify => {
+        match keys.verify(stored, &self.aad) {
+          Ok(()) => self.report.verified += 1,
+          Err(_) => self.auth_failure(),
+        }
+        Ok(None)
+      }
+      ValueAction::Unknown(kid) => Err(anyhow!(
+        "{} of {} is encrypted with unknown key id {kid}; configure it as encryption_key or last_encryption_key",
+        self.field,
+        self.label
+      )),
+      ValueAction::Malformed => {
+        self.malformed();
+        Ok(None)
+      }
+    }
+  }
+
+  /// Recorded once per document, however many values fail.
+  fn auth_failure(&mut self) {
+    push_once(&mut self.report.auth_failures, self.label);
+  }
+
+  fn malformed(&mut self) {
+    push_once(&mut self.report.malformed, self.label);
+  }
+}
+
+/// Documents are swept one at a time, so a repeat is the last.
+fn push_once(labels: &mut Vec<String>, label: &str) {
+  if labels.last().map(String::as_str) != Some(label) {
+    labels.push(label.to_string());
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use mogh_encryption::Key;
+
+  use super::*;
+
+  fn keys(current: u8, last: Option<u8>) -> EncryptionKeys {
+    let key = |byte| Key::from_bytes(&mut [byte; 32]);
+    EncryptionKeys::new(key(current), last.map(key))
+  }
+
+  #[test]
+  fn plan_value_covers_every_branch() {
+    let old = keys(1, None).seal("secret", "aad").unwrap();
+    let unknown = keys(3, None).seal("secret", "aad").unwrap();
+    let keys = keys(2, Some(1));
+    let current = keys.seal("secret", "aad").unwrap();
+    let malformed = "enc:v1:nope";
+    use Desired::{Plain, Sealed};
+    use ValueAction::*;
+    let unknown_kid = match classify(&unknown) {
+      Classified::Sealed(kid) => kid,
+      other => panic!("{other:?}"),
+    };
+    let table = [
+      ("", Sealed, Skip),
+      ("", Plain, Skip),
+      ("plaintext", Sealed, Seal),
+      ("plaintext", Plain, Skip),
+      (current.as_str(), Sealed, Verify),
+      (current.as_str(), Plain, OpenToPlain),
+      (old.as_str(), Sealed, Rewrap),
+      (old.as_str(), Plain, OpenToPlain),
+      (unknown.as_str(), Sealed, Unknown(unknown_kid)),
+      (unknown.as_str(), Plain, Unknown(unknown_kid)),
+      (malformed, Sealed, Malformed),
+      (malformed, Plain, Malformed),
+    ];
+    for (stored, desired, expected) in table {
+      assert_eq!(
+        plan_value(stored, desired, &keys),
+        expected,
+        "{stored:?} {desired:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn json_or_str_legacy_value_to_json_string() {
+    let value = Bson::Document(doc! {
+      "cred": {
+        "cred_id": "abc-123",
+        "counter": 5_i64,
+        "flags": [true, false],
+      },
+      "user_verified": true,
+      "nothing": Bson::Null,
+    });
+    let json = bson_to_json_string(&value).unwrap();
+    assert!(json.starts_with('{'));
+    assert_eq!(
+      serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+      serde_json::json!({
+        "cred": {
+          "cred_id": "abc-123",
+          "counter": 5,
+          "flags": [true, false],
+        },
+        "user_verified": true,
+        "nothing": null,
+      })
+    );
+  }
+
+  #[test]
+  fn get_path_walks_nested_documents() {
+    let doc = doc! {
+      "totp": { "secret": "s", "recovery_codes": ["a"] },
+      "config": { "params": { "passkey": "p" } },
+      "flat": "f",
+    };
+    assert_eq!(get_path(&doc, "flat"), Some(&Bson::from("f")));
+    assert_eq!(get_path(&doc, "totp.secret"), Some(&Bson::from("s")));
+    assert_eq!(
+      get_path(&doc, "config.params.passkey"),
+      Some(&Bson::from("p"))
+    );
+    assert_eq!(get_path(&doc, "totp.missing"), None);
+    assert_eq!(get_path(&doc, "flat.deeper"), None);
+    assert_eq!(get_path(&doc, "missing"), None);
+  }
+
+  #[test]
+  fn classify_bson_by_shape() {
+    let sealed = keys(1, None).seal("secret", "aad").unwrap();
+    let kid = keys(1, None).current_id();
+    assert_eq!(
+      classify_bson(&Bson::Null, Shape::Str),
+      Vec::<Classified>::new()
+    );
+    assert_eq!(
+      classify_bson(&Bson::from(sealed.as_str()), Shape::Str),
+      vec![Classified::Sealed(kid)]
+    );
+    assert_eq!(
+      classify_bson(&Bson::Int32(1), Shape::Str),
+      vec![Classified::Malformed]
+    );
+    assert_eq!(
+      classify_bson(
+        &Bson::Array(vec![
+          Bson::from("plain"),
+          Bson::from(sealed.as_str()),
+          Bson::Int32(1),
+        ]),
+        Shape::StrArray
+      ),
+      vec![
+        Classified::Plain,
+        Classified::Sealed(kid),
+        Classified::Malformed
+      ]
+    );
+    assert_eq!(
+      classify_bson(
+        &Bson::Document(doc! { "a": 1 }),
+        Shape::JsonOrStr
+      ),
+      vec![Classified::Plain]
+    );
+  }
+
+  /// A sweep over one document, without the database.
+  fn process(
+    old: &Bson,
+    shape: Shape,
+    desired: Desired,
+    keys: &EncryptionKeys,
+  ) -> (Option<Bson>, Tally, FieldSweep) {
+    let mut report = FieldSweep::new(fields::USER_TOTP_SECRET);
+    let mut value = Value {
+      aad: fields::USER_TOTP_SECRET.aad("id"),
+      desired,
+      keys,
+      field: fields::USER_TOTP_SECRET,
+      label: "id",
+      report: &mut report,
+      tally: Tally::default(),
+    };
+    let new = value.process_bson(old, shape).unwrap();
+    let tally = value.tally;
+    (new, tally, report)
+  }
+
+  #[test]
+  fn process_values() {
+    let aad = fields::USER_TOTP_SECRET.aad("id");
+    let old_keys = keys(1, None);
+    let keys = keys(2, Some(1));
+    let old = old_keys.seal("code-1", &aad).unwrap();
+    let current = keys.seal("code-2", &aad).unwrap();
+
+    // Array: plaintext sealed, last rewrapped, current kept.
+    let array = Bson::Array(vec![
+      Bson::from("code-0"),
+      Bson::from(old.as_str()),
+      Bson::from(current.as_str()),
+      Bson::from(""),
+    ]);
+    let (new, tally, report) =
+      process(&array, Shape::StrArray, Desired::Sealed, &keys);
+    let Some(Bson::Array(new)) = new else {
+      panic!("{new:?}")
+    };
+    let opened = new
+      .iter()
+      .map(|v| {
+        keys.open(v.as_str().unwrap(), &aad).unwrap().to_string()
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(opened, ["code-0", "code-1", "code-2", ""]);
+    assert_eq!(new[2], Bson::from(current.as_str()));
+    assert_eq!((tally.encrypted, tally.rotated), (1, 1));
+    assert_eq!(report.verified, 1);
+
+    // Nothing to change: no new value.
+    let (new, _, report) = process(
+      &Bson::from(current.as_str()),
+      Shape::Str,
+      Desired::Sealed,
+      &keys,
+    );
+    assert_eq!((new, report.verified), (None, 1));
+
+    // Wrong aad: auth failure, recorded once, untouched.
+    let other = keys.seal("x", "komodo:elsewhere").unwrap();
+    let both = Bson::Array(vec![
+      Bson::from(other.as_str()),
+      Bson::from(other.as_str()),
+    ]);
+    let (new, _, report) =
+      process(&both, Shape::StrArray, Desired::Sealed, &keys);
+    assert_eq!(new, None);
+    assert_eq!(report.auth_failures, ["id"]);
+
+    // Legacy JSON document: sealed as its JSON text.
+    let legacy = Bson::Document(doc! { "cred": { "id": "abc" } });
+    let (new, tally, _) =
+      process(&legacy, Shape::JsonOrStr, Desired::Sealed, &keys);
+    let Some(Bson::String(sealed)) = new else {
+      panic!("{new:?}")
+    };
+    assert_eq!(
+      keys.open(&sealed, &aad).unwrap().as_str(),
+      r#"{"cred":{"id":"abc"}}"#
+    );
+    assert_eq!(tally.encrypted, 1);
+
+    // Open to plain.
+    let (new, tally, _) = process(
+      &Bson::from(old.as_str()),
+      Shape::Str,
+      Desired::Plain,
+      &keys,
+    );
+    assert_eq!(new, Some(Bson::from("code-1")));
+    assert_eq!(tally.decrypted, 1);
+
+    // Wrong type: malformed.
+    let (new, _, report) =
+      process(&Bson::Int32(1), Shape::Str, Desired::Sealed, &keys);
+    assert_eq!(new, None);
+    assert_eq!(report.malformed, ["id"]);
+
+    // Unknown key: error.
+    let mut report = FieldSweep::new(fields::USER_TOTP_SECRET);
+    let unknown = keys_of(3).seal("x", &aad).unwrap();
+    let mut value = Value {
+      aad: aad.clone(),
+      desired: Desired::Sealed,
+      keys: &keys,
+      field: fields::USER_TOTP_SECRET,
+      label: "id",
+      report: &mut report,
+      tally: Tally::default(),
+    };
+    let err = value
+      .process_bson(&Bson::from(unknown.as_str()), Shape::Str)
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains(&keys_of(3).current_id().to_string()));
+  }
+
+  fn keys_of(byte: u8) -> EncryptionKeys {
+    keys(byte, None)
+  }
+
+  #[test]
+  fn registries_are_distinct_and_complete() {
+    let full = full_registry();
+    assert_eq!(
+      full.len(),
+      registry().len() + resource_registry().len()
+    );
+    for (i, a) in full.iter().enumerate() {
+      for b in &full[i + 1..] {
+        assert_ne!(a.field, b.field);
+      }
+    }
+    let builder = resource_registry()
+      .into_iter()
+      .find(|f| f.field == fields::BUILDER_PASSKEY)
+      .unwrap();
+    assert_eq!((builder.filter)(), doc! { "config.type": "Url" });
+    let variable = registry()
+      .into_iter()
+      .find(|f| f.field == fields::VARIABLE_VALUE)
+      .unwrap();
+    assert_eq!(
+      (variable.desired)(&doc! { "is_secret": true }),
+      Desired::Sealed
+    );
+    assert_eq!((variable.desired)(&doc! {}), Desired::Plain);
+  }
+
+  #[test]
+  fn cas_filter_pins_what_was_read() {
+    let variable = registry()
+      .into_iter()
+      .find(|f| f.field == fields::VARIABLE_VALUE)
+      .unwrap();
+    let doc = doc! { "_id": "abc", "name": "VAR", "value": "v" };
+    let filter =
+      variable.cas_filter(&Bson::from("abc"), &doc, &Bson::from("v"));
+    assert_eq!(
+      filter,
+      doc! {
+        "_id": "abc",
+        "name": "VAR",
+        "is_secret": Bson::Null,
+        "value": "v",
+      }
+    );
+  }
+}
