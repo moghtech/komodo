@@ -3,7 +3,7 @@
 #[macro_use]
 extern crate tracing;
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use mogh_server::axum_server::Handle;
 use tracing::Instrument;
 
@@ -15,6 +15,7 @@ mod auth;
 mod cloud;
 mod config;
 mod connection;
+mod encryption;
 mod helpers;
 mod monitor;
 mod network;
@@ -80,6 +81,14 @@ async fn app() -> anyhow::Result<()> {
     let _ = &auth::JWT_PROVIDER;
     // Init db_client check to crash on db init failure
     state::init_db_client().await;
+    // Must run before anything reads users.
+    startup::migrate_v2_user_logins().await.context(
+      "[FATAL] Failed to migrate user logins to external logins",
+    )?;
+    // Must run before anything reads or writes encrypted values.
+    encryption::init()
+      .await
+      .context("[FATAL] Failed to initialize database encryption")?;
     // Run after db connection.
     startup::on_startup().await;
 

@@ -1,4 +1,4 @@
-use std::str::FromStr;
+use std::{net::IpAddr, str::FromStr};
 
 use anyhow::Context;
 use database::mungos::{
@@ -48,6 +48,10 @@ use crate::{
   network, resource,
   state::db_client,
 };
+
+mod external_logins;
+
+pub use external_logins::migrate_v2_user_logins;
 
 /// Runs the Actions with `run_at_startup: true`
 pub async fn run_startup_actions() {
@@ -131,6 +135,7 @@ pub async fn on_startup() {
     action_api_key_cleanup(),
     ensure_first_server_and_builder(),
     ensure_init_user_and_resources(),
+    crate::auth::startup_checks(),
   );
 }
 
@@ -337,6 +342,7 @@ async fn ensure_init_user_and_resources() {
     info!("Creating init admin user...");
     if let Err(e) = sign_up_local_user(
       &KomodoAuthImpl,
+      IpAddr::from([127, 0, 0, 1]),
       username.to_string(),
       &config.init_admin_password,
     )
