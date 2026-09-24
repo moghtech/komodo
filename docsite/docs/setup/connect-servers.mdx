@@ -165,6 +165,11 @@ The onboarding key is no longer needed after the initial connection, and the Per
 
 Keys can also be specified inline in config instead of as file paths.
 
+:::note
+The Core `keys` volume also holds `/config/keys/encryption.key`, which encrypts the secrets Core stores on the database.
+Unlike the key pairs, it can't be regenerated without losing those secrets. See [Encryption](./encryption.md).
+:::
+
 ### Automatic key rotation
 
 Komodo supports automatic rotation of the Periphery key pairs.

@@ -55,9 +55,14 @@ in `core.config.toml`, `komodo.cli.toml`, or in the Core container environment.
 | Stats.gz
 ```
 
-:::warning
-Currently no built-in encryption is supported,
-so you may want to encrypt the files before backing up remotely if your backup solution doesn't support that natively.
+:::warning Back up the encryption key
+The secrets Komodo stores on the database (secret Variables, provider tokens, 2FA credentials, ...)
+are [encrypted](./encryption.md) with the Core encryption key, so the backups hold them as ciphertext.
+Copies of secrets in other places, such as in [deployed Stack files](./encryption.md#deployed-stack-files), are not encrypted.
+**A backup is only fully usable with the same key.** Back up `/config/keys/encryption.key` separately from the database backups.
+
+The rest of the database, such as resource configuration, is not encrypted.
+You may want to encrypt the files before backing up remotely if your backup solution doesn't support that natively.
 :::
 
 ## Remote Backups
@@ -110,6 +115,11 @@ The restore process can be run multiple times with same backup files, and won't 
 HOWEVER it will not "clear" the target database beforehand. If the restore database is already populated,
 those old documents will also remain. You may want to drop / delete the target database
 before restoring to it in this case.
+:::
+
+:::info
+Core must be started with the [encryption key](./encryption.md) the backup's secrets were encrypted with,
+as `encryption_key` or `last_encryption_key`. Otherwise it refuses to start, listing the key ids the database needs.
 :::
 
 ## Consistency

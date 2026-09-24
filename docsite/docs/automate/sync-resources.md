@@ -4,6 +4,9 @@ Komodo is able to create, update, delete, and deploy resources declared in TOML 
 and apply updates based on the diffs. Similar to Stacks, the files can be configured in UI, in a local file, or in files pushed to a remote git repo.
 The Komodo Core backend will poll the files for any updates, and alert about pending changes when diffs are detected.
 
+For files on the Core host, the resource paths are relative to the sync's directory, `<sync_directory>/<sync name>` (default `/syncs/<sync name>`),
+and for a git repo, to the repo root. Core rejects paths which lead outside of it (absolute paths, `..`, symlinks pointing outside) or into `.git`.
+
 You can spread out your resource declarations across any number of files
 and use any nesting of folders to organize resources inside a root folder.
 Additionally, you can create multiple `ResourceSyncs` and configure `Match Tags` to filter down which resources are synced,
@@ -17,6 +20,41 @@ automatically execute syncs upon pushes to the configured branch.
 
 If the Sync is pointing to just a single file, you can enable "Managed Mode" to allow Core to write the updates you made in UI _back to the file_.
 This works no matter where the files are located, and will create a commit to your git repository for repo based files.
+
+## Secrets in sync files
+
+Komodo [encrypts](../setup/encryption.md) the secrets it stores on the database, but sync files are plain TOML.
+**Commit to Syncs writes these values in plaintext**, and so does `Export to Toml` for admins and users with Write access on the resource
+(the values of secret Variables only for admins):
+
+- Custom webhook secrets of Builds, Repos, Stacks, Syncs, Actions and Procedures.
+- Alerter endpoint urls.
+- Server and Builder passkeys.
+- The values of secret [Variables](../configuration/variables.md), when the sync sets `include_variables`.
+
+They end up in the sync file, and so in the git repo (and its history) of a repo based sync.
+For a sync with its files in the UI, the committed file is stored on the database unencrypted.
+
+Admins and users with Write on the sync see the file contents as they are. For everyone else, the UI and API show the secrets
+as `##############` in the sync's file contents, pending changes and errors. The update logs which show the file contents
+(writing a file, Commit Sync, creating a sync) are masked for everyone.
+The masked values are the secrets the file declares (secret Variable values and resource secrets), and the secrets Core knows
+(secret Variables, Core config secrets and the current resource secrets) wherever they appear, such as in a Stack's compose file.
+Masking is best effort: a secret which Core doesn't know, in a file which fails to parse, is shown as it is.
+
+Either treat the sync repo as secret, or keep these values out of synced resources:
+
+- Use the Core `webhook_secret` instead of custom webhook secrets on synced resources.
+- Manage secret Variables in the UI, and leave `include_variables` off.
+- Leave Alerters and Servers / Builders with passkeys out of the sync, eg. with `Match Tags`.
+- Reference secrets in the compose files and environments of Stacks with `[[SECRET_VARIABLE]]` [interpolation](../configuration/variables.md),
+  instead of writing the values.
+
+A resource secret or secret Variable value set to `"##############"` in a sync file keeps its current value,
+so these survive contents copied from a masked view. A new resource is created without the secret, and a new Variable is **not created**
+from the placeholder: the pending view says so, and running the sync logs an error. Set the value to create it.
+Masked values elsewhere, such as in a Stack's compose file, are synced as they are.
+A Commit to Syncs replaces the placeholders with the plaintext values again.
 
 ## Example Declarations
 

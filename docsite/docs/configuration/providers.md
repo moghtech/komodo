@@ -14,6 +14,8 @@ The easiest way to set up providers is through the Komodo UI. Navigate to **Sett
 - **View** accounts that were added via the UI as well as those loaded from config files.
 - **Edit or delete** database-managed accounts.
 
+The tokens of accounts added in the UI are stored [encrypted](../setup/encryption.md) on the database.
+
 ## Configuring via Config Files
 
 As an alternative to the UI, providers can be defined in config files:

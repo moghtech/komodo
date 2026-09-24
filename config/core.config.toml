@@ -62,6 +62,32 @@ trusted_proxies = []
 ## Default: file:/config/keys/core.key
 private_key = "file:/config/keys/core.key"
 
+## The key used to encrypt the secrets Komodo stores on the database:
+## secret Variables, git provider / image registry account tokens,
+## 2FA credentials, login provider client secrets, webhook secrets,
+## alerter endpoints, and Server / Builder passkeys.
+## A 32 byte key, base64 encoded. Generate one with
+## `km encryption-key generate` or `openssl rand -base64 32`.
+## If using `file:/path/to/file` and the file doesn't exist yet,
+## Core will generate and write a new key to the path.
+## This is refused if the database already holds values encrypted with another key.
+##
+## WARNING. The encrypted values can't be recovered without this key.
+## Back it up separately from the database backups.
+## Docs: https://komo.do/docs/setup/encryption
+##
+## Env: KOMODO_ENCRYPTION_KEY or KOMODO_ENCRYPTION_KEY_FILE
+## Default: file:/config/keys/encryption.key
+encryption_key = "file:/config/keys/encryption.key"
+
+## Only used to rotate the encryption key. Set the previous key here,
+## and the new key as `encryption_key`. On startup, all values still
+## encrypted with this key are re-encrypted with `encryption_key`,
+## after which this can be removed.
+## Env: KOMODO_LAST_ENCRYPTION_KEY or KOMODO_LAST_ENCRYPTION_KEY_FILE
+## Default: None
+# last_encryption_key = "file:/config/keys/encryption.old.key"
+
 ## Default accepted public key to allow Periphery to connect.
 ## If not provided, Periphery -> Core connected Servers must
 ## configure accepted public keys individually.
@@ -238,12 +264,31 @@ jwt_secret = ""
 ## All jwts are invalidated on application restart unless `jwt_secret` is set.
 ## Env: KOMODO_JWT_TTL
 ## Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html
-## Default: 1-day. 
+## Default: 1-day.
 jwt_ttl = "1-day"
+
+## Requests which change how a user can log in (password, username, 2FA,
+## linked logins, api keys) or how anyone can (login providers, trusted issuers)
+## need a login at most this many seconds old. Older sessions have to log in again,
+## so a leaked session token is not enough to take over an account.
+## 0 disables the check. API keys, having no login, can never make
+## changes to their own user's logins, whatever this is set to.
+## Env: KOMODO_REAUTHENTICATION_WINDOW_SECONDS
+## Default: 900 (15 minutes)
+reauthentication_window_seconds = 900
+
+## Every login is recorded (user, ip, login method), viewable in Settings / Login.
+## The number of days to keep login records around, or 0 to disable pruning.
+## Env: KOMODO_KEEP_LOGIN_RECORDS_FOR_DAYS
+## Default: 90
+keep_login_records_for_days = 90
 
 #############
 # OIDC Auth #
 #############
+
+## The redirect uri to register at the provider is `<HOST>/auth/oidc/callback`.
+## Super admins can add more OIDC / Github / Google login providers in Settings / Login.
 
 ## Enable logins with configured OIDC provider.
 ## Env: KOMODO_OIDC_ENABLED
@@ -306,9 +351,75 @@ oidc_additional_audiences = []
 ## Default: false
 oidc_auto_redirect = false
 
+## Additional scopes to request from the provider, on top of `openid`, `profile` and `email`.
+## The `groups` scope is requested automatically when the groups claim is `groups`
+## and the provider advertises the scope. Add it here for providers which need it
+## but don't advertise it, along with any other scope the groups claim needs, eg `roles`.
+## Env: KOMODO_OIDC_ADDITIONAL_SCOPES
+## Default: empty
+oidc_additional_scopes = []
+
+## The claim holding the groups the user belongs to, eg `groups`.
+## Nested claims are reached with a dotted path, eg `realm_access.roles`.
+##
+## When set, the reported groups are mapped onto the Komodo UserGroups with the
+## exact same name on every OIDC login. Users are added to the existing groups (they are
+## never created), and removed from groups a previous login added which the provider
+## no longer reports. Memberships added inside Komodo are never removed.
+##
+## Empty disables group mapping, unless `oidc_allowed_groups` or `oidc_admin_groups`
+## are set, in which case the claim defaults to `groups`.
+## Env: KOMODO_OIDC_GROUPS_CLAIM
+## Default: empty
+oidc_groups_claim = ""
+
+## Only allow OIDC login, signup and linking for users in at least one of these groups
+## (or in `oidc_admin_groups`). Users the provider sends no groups for are rejected.
+## Env: KOMODO_OIDC_ALLOWED_GROUPS (comma separated)
+## Default: empty (all users allowed)
+oidc_allowed_groups = []
+
+## Users in at least one of these groups are made admin on OIDC login / signup
+## (new admins are created enabled). Admin status granted this way is removed again
+## on an OIDC login where the provider sends the users groups and they are in none of
+## them, unless another of the users login providers also granted it. Admin status
+## granted inside Komodo is never removed, and super admins are never demoted.
+## If the provider sends no groups (some leave out the claim for users without any),
+## the admin status is left as it is. `oidc_allowed_groups` rejects those logins.
+## Env: KOMODO_OIDC_ADMIN_GROUPS (comma separated)
+## Default: empty (admin is only managed inside Komodo)
+oidc_admin_groups = []
+
+## Let ID tokens issued by the OIDC provider be exchanged for a Komodo token
+## at `POST <HOST>/auth/token` (RFC 8693 Token Exchange), without the browser,
+## eg. for scripts / CLIs acting as a user. The user must have logged in with
+## the provider before, and must not require 2FA for external logins.
+##
+## WARNING. Whoever holds a valid token of a user can log in as them.
+## Only enable this where it is needed.
+##
+## Env: KOMODO_OIDC_TOKEN_EXCHANGE_ENABLED
+## Default: false
+oidc_token_exchange.enabled = false
+
+## Audiences (`aud`) accepted on exchanged tokens in addition to `oidc_client_id`:
+## the client ids of the other apps (eg. a CLI) registered at the same provider.
+## Env: KOMODO_OIDC_TOKEN_EXCHANGE_AUDIENCES (comma separated)
+## Default: empty
+oidc_token_exchange.audiences = []
+
+## Only accept tokens issued at most this many seconds ago.
+## 0 accepts tokens until they expire, which can be hours.
+## Env: KOMODO_OIDC_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS
+## Default: 0
+oidc_token_exchange.max_token_age_secs = 0
+
 #########
 # OAUTH #
 #########
+
+## The redirect uris to register at the provider are
+## `<HOST>/auth/google/callback` and `<HOST>/auth/github/callback`.
 
 ## Google
 
@@ -324,6 +435,12 @@ google_oauth.id = ""
 ## Required if google_oauth is enabled.
 google_oauth.secret = ""
 
+## Token exchange for Google ID tokens, see `oidc_token_exchange` above.
+## (Github issues no signed tokens to exchange.)
+## Env: KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_ENABLED, _AUDIENCES, _MAX_TOKEN_AGE_SECS
+## Default: disabled
+google_oauth_token_exchange.enabled = false
+
 ## Github
 
 ## Env: KOMODO_GITHUB_OAUTH_ENABLED
@@ -338,6 +455,57 @@ github_oauth.id = ""
 ## Required if github_oauth is enabled.
 github_oauth.secret = ""
 
+#####################
+# WORKLOAD IDENTITY #
+#####################
+
+## Token issuers trusted for workload identity. Machines (CI jobs like Github Actions,
+## Kubernetes service accounts, ...) exchange the token their platform issues them
+## for a short lived Komodo token at `POST <HOST>/auth/token` (RFC 8693 Token Exchange),
+## so they don't need a long lived api key. Docs: https://komo.do/docs/setup/workload-identity
+##
+## The first enabled rule whose `claims` all match the token decides (`*` matches any run
+## of characters). Each rule acts as its own Komodo user, `workload-<rule name>`, created
+## on first use. Its admin status and UserGroups (by name) are fully defined by the rule,
+## and applied again on every exchange. Disable the user to stop the rule's workloads.
+##
+## - Every issuer and rule needs an `id` (a-z A-Z 0-9 - _), unique within its issuer
+##   for rules. The rule id identifies its user: changing it starts a new user.
+## - Use an audience specific to this Komodo, eg. its url. A platform's default audience
+##   is shared with every other service trusting the platform.
+## - Prefer claims which can't be renamed or reused, eg. Github's `repository_id`
+##   over `repository`, and keep wildcards narrow.
+## - `keys`: `{ source = "Discovery", params = {} }` (default), `{ source = "JwksUri", params = "https://..." }`,
+##   or `{ source = "Static", params = "<jwks json>" }` for issuers Core can't reach.
+##
+## Config file only (no environment variables). On startup, users of rules removed from
+## the config are deleted, and the remaining rules are applied to their users.
+## More issuers can be managed by super admins in Settings / Login.
+##
+## NOTE. In TOML every key after a `[[table]]` header belongs to that table,
+## so uncommented blocks must be moved to the END of the file (after any other keys).
+##
+## Default: none
+# [[trusted_issuer]]
+# id = "github-actions"
+# name = "Github Actions"
+# enabled = true
+# issuer = "https://token.actions.githubusercontent.com"
+# audiences = ["https://komodo.example.com"]
+# max_token_age_secs = 300
+#
+# [[trusted_issuer.rules]]
+# id = "deploy"
+# name = "deploy"
+# enabled = true
+# claims = [
+#   { claim = "repository_id", pattern = "123456789" },
+#   { claim = "ref", pattern = "refs/heads/main" },
+# ]
+# groups = ["deployers"]
+# admin = false
+# token_ttl_secs = 900
+
 ######################
 # AUTH RATE LIMITING #
 ######################
@@ -347,7 +515,9 @@ github_oauth.secret = ""
 ## value when the peer is one of `trusted_proxies` (see that option above).
 ## If clients try too many calls which fail to authenticate,
 ## they will be temporarily blocked from making further attempts,
-## mitigating brute force attacks. 
+## mitigating brute force attacks.
+## Failed token exchanges (`/auth/token`) count too. Hosted CI runners
+## share ips, so keep the limit generous if workloads come from them.
 
 ## Disable the auth rate limiting.
 ## Env: KOMODO_AUTH_RATE_LIMIT_DISABLED

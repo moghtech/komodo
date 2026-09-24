@@ -9,7 +9,7 @@ Komodo can deploy Docker Compose projects through the `Stack` resource.
 name = "my-stack"
 [stack.config]
 server = "server-prod"
-run_directory = "/opt/stacks/my-stack"
+run_directory = "my-stack" # Relative to the repo root
 file_paths = ["compose.yaml"]
 git_account = "my-user"
 repo = "myorg/stacks"
@@ -50,6 +50,9 @@ Stacks support three ways to provide compose files:
 1. **Write in the UI** — Komodo writes the files to the host at deploy time.
 2. **Files on the host** — Point to existing files on the server.
 3. **Git repo** — Komodo clones the repo onto the host to deploy. Changes are tracked in git and you can use [webhooks](../automate/webhooks.md) to auto-redeploy on push.
+   The `run_directory` is relative to the repo root, and the `file_paths` to the `run_directory`. When Core reads the files itself, to show them and to detect changes,
+   it rejects paths which lead out of the repo (absolute paths, `..`, symlinks pointing outside) or into `.git`.
+   Periphery, which deploys the Stack, doesn't restrict the paths, see [Limitations](../setup/encryption.md#limitations).
 
 ## Importing Existing Projects
 

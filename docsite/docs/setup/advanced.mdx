@@ -34,6 +34,14 @@ Komodo also supports self hosted OAuth2 providers like [Authentik](https://docs.
 	- `<KOMODO_HOST>/auth/github/callback` for GitHub.
 	- `<KOMODO_HOST>/auth/google/callback` for Google.
 	- `<KOMODO_HOST>/auth/oidc/callback` for OIDC.
+	- `<KOMODO_HOST>/auth/external/<slug>/callback` for [providers added in the UI](#more-login-providers) (shown in the UI).
+
+The providers configured in the Core config file / environment show as read only in `Settings / Login`.
+
+:::info Upgrading to v2.4
+Everyone has to log in again once after upgrading to v2.4. Existing OIDC / GitHub / Google users are migrated automatically,
+and the redirect uris don't change. See the [v2.4.0 upgrade notes](../releases/v2.4.0.md).
+:::
 
 ### Authentik
 
@@ -50,6 +58,117 @@ Check out the [Authentik integration docs](https://integrations.goauthentik.io/i
   - `KOMODO_OIDC_PROVIDER=https://<your Keycloak url>/realms/master` or replace `master` with another realm if you don't want to use the default one
   - `KOMODO_OIDC_CLIENT_ID=...` what you specified as `Client ID`
   - `KOMODO_OIDC_CLIENT_SECRET=...` that you copied from Keycloak
+- To [map groups](#oidc-group-mapping), either use realm roles: turn on `Add to ID token` for the `realm roles` mapper
+  (`Client scopes` > `roles` > `Mappers` > `realm roles`), and use `KOMODO_OIDC_GROUPS_CLAIM=realm_access.roles`.
+  By default Keycloak puts the realm roles only in the access token, which Komodo doesn't read (only the ID token and user info).
+  Or add a `Group Membership` mapper to the client's dedicated scope (token claim name `groups`, `Full group path` off)
+  and use `KOMODO_OIDC_GROUPS_CLAIM=groups`.
+
+### More login providers
+
+Super admins can add any number of OIDC, GitHub and Google login providers in `Settings / Login`,
+next to the ones configured in the Core config.
+
+- Each provider has a **slug** for its urls, defaulting to its name (`Company SSO` becomes `company-sso`).
+  The redirect uri to register at the provider is `<KOMODO_HOST>/auth/external/<slug>/callback`, which the UI shows.
+- The client secret is stored [encrypted](./encryption.md), and never returned by the API.
+- They support the same options as the config providers, including [group mapping](#oidc-group-mapping) and [token exchange](#token-exchange),
+  and can disable new user registration individually.
+- Deleting a provider removes every user's link to it, along with the UserGroups and admin status it granted.
+  Users whose only login was that provider can no longer log in.
+
+Users can link any of the enabled providers to their account on their profile page.
+
+### OIDC group mapping
+
+The OIDC provider can manage users' Komodo [UserGroups](../configuration/permissioning.md) and admin status on every login.
+
+```toml
+oidc_groups_claim = "groups"          # Dotted path for nested claims, eg. "realm_access.roles"
+oidc_additional_scopes = []           # Scopes the claim needs, eg. ["groups"] or ["roles"]
+oidc_allowed_groups = ["komodo"]      # Only these (and oidc_admin_groups) may log in
+oidc_admin_groups = ["komodo-admins"] # These are Komodo admins
+```
+
+- The group mapping is on whenever a groups claim is in effect: `oidc_groups_claim`, or `groups` when that is empty but
+  `oidc_allowed_groups` or `oidc_admin_groups` are set. Users are then added to the **existing** UserGroups with the **exact same name**
+  as the groups the provider reports, on every OIDC login. UserGroups are never created, and `everyone` groups are ignored.
+- Users are removed from the groups a previous login added which the provider no longer reports.
+  **Memberships added inside Komodo are never removed**, even if the provider reports the group and drops it later.
+  If the provider sends no group information at all, the memberships are left as they are.
+- `oidc_allowed_groups` rejects login, sign up and linking for users outside the listed groups (and `oidc_admin_groups`),
+  including users the provider sends no groups for.
+- `oidc_admin_groups` manages the admin status like the group mapping manages memberships: users in one of the groups are made admin (and new users are created enabled),
+  and lose that admin status again on an OIDC login where the provider sends their groups and they are in none of the admin groups.
+  **Admin status granted inside Komodo is never removed**, even if the provider reports the user as admin and stops later.
+  Neither is admin status another of the user's login providers also granted, and super admins are never demoted.
+- Promoting or demoting a user inside Komodo takes their admin status over from the provider: it is no longer the provider's to remove.
+  Demoting a user who is still in one of the `oidc_admin_groups` only lasts until their next OIDC login, which makes them admin again.
+  To revoke it for good, remove them from the admin groups at the provider.
+- If the provider sends no group information, the admin status is left as it is. Some providers leave out the groups claim
+  for users without any groups, so a user removed from all groups at the provider would keep admin. Set `oidc_allowed_groups`,
+  which rejects logins without group information, or make sure the provider always sends the claim.
+- Setting `oidc_allowed_groups` or `oidc_admin_groups` without `oidc_groups_claim` reads the `groups` claim,
+  **and turns on the UserGroup mapping as well**: users are also added to every existing UserGroup with the same name as one of their groups at the provider.
+  They can't be used without the mapping, so first rename any UserGroup which shares a name with a provider group but shouldn't get its members.
+- The `groups` scope is requested automatically only when the claim in effect is exactly `groups` and the provider advertises the scope
+  (`scopes_supported` in its discovery document). Add any other scope the claim needs, eg. `roles`, to `oidc_additional_scopes`,
+  as well as `groups` for providers which only send the claim when the scope is requested but don't advertise it.
+- Unlinking the OIDC login (or deleting the provider) removes the groups and admin status it granted.
+
+Groups are mapped at login, so changes at the provider apply on the user's next OIDC login.
+
+:::warning
+Avoid managing the members of mapped UserGroups with a [ResourceSync](../automate/sync-resources.md) as well.
+The sync sets the members it declares, and the next logins change them back to what the provider reports.
+:::
+
+### Token exchange
+
+Scripts and CLIs acting for a user can exchange the user's OIDC (or Google) **ID token** for a Komodo token,
+without going through the browser. Enable it with:
+
+```toml
+oidc_token_exchange.enabled = true
+oidc_token_exchange.audiences = ["komodo-cli"] # Other client ids at the provider whose tokens are accepted
+oidc_token_exchange.max_token_age_secs = 300   # 0 accepts tokens until they expire
+```
+
+Then exchange the ID token ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)):
+
+```bash
+curl -X POST https://komodo.example.com/auth/token \
+  --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+  --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token" \
+  --data-urlencode "subject_token=$ID_TOKEN"
+```
+
+The `access_token` in the response is a Komodo token, used as the `Authorization: Bearer <access_token>` header on the Komodo API.
+
+- It is disabled by default, per provider. `google_oauth_token_exchange` covers Google, and providers added in the UI
+  have the same settings. GitHub issues no signed tokens to exchange.
+- The user must have logged in with the provider before, the exchange never signs anyone up.
+  Users with 2FA are refused, unless they skip 2FA for external logins.
+- Groups are mapped like on a login, but only from the ID token itself (there is no user info lookup),
+  so the provider must put the groups claim in the ID token. Otherwise the exchange leaves the user's groups and admin status as they are, and `oidc_allowed_groups` refuses it.
+- The exchange is recorded as a login.
+- Whoever holds a valid ID token of a user can log in as them, so only enable it where it is needed, and keep `audiences` narrow.
+
+### Workload identity
+
+CI jobs (like GitHub Actions) and other automation can exchange the token their platform issues them
+for a short lived Komodo token, instead of holding an api key. See [Workload Identity](./workload-identity.md).
+
+## Reauthentication and Login Records
+
+Requests which change how a user can log in (password, username, 2FA, linked logins, api keys),
+or how anyone can (login providers, trusted issuers), require a **recent login**.
+Sessions older than `reauthentication_window_seconds` (default `900`, 15 minutes) are asked to log in again,
+so a leaked session token is not enough to take over an account. `0` disables the check.
+Api keys have no login, so they can never make these changes to their own user's account, whatever the window.
+
+Every login is recorded with the user, IP, login method and second factor, including token exchanges and workload logins.
+Admins can view them in `Settings / Login` and on user pages. Records older than `keep_login_records_for_days` (default `90`) are pruned.
 
 ## Limit Periphery IPs
 

@@ -22,6 +22,7 @@ SOME_ENV_VAR = value_1
 
 - **In the UI**, you can go to `Settings` page, `Variables` tab. Here, you can create some Variables to store in the Komodo database.
   - There is a "secret" option you can check, this will **prevent the value from exposure in any updates / logs**, as well as prevent access to the value to any **non-admin** Komodo users.
+    Secret values are also stored [encrypted](/docs/setup/encryption) on the database.
   - Variables can also be managed in ResourceSyncs (see [example](/docs/automate/sync-resources#deployments)) but should only be done for non-secret variables, to avoid committing sensitive data. You should manage secrets using one of the following options.
 
 - **Mount a config file to Core**: [Advanced Configuration](/docs/setup/advanced#mount-a-config-file)

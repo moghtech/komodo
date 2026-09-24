@@ -11,6 +11,9 @@ There is also an `Everyone` mode for User Groups, if this is enabled then **all 
 
 For permissioning at scale, users can define [**User Groups in Resource Syncs**](/docs/automate/sync-resources#user-group).
 
+User Group membership can also be managed by an OIDC provider with [**group mapping**](/docs/setup/advanced#oidc-group-mapping),
+and [**workload users**](/docs/setup/workload-identity#workload-users) are members of the User Groups their rule names.
+
 ## Permission Levels
 
 There are 4 permission levels a user / group can be given on a Resource:
@@ -81,7 +84,7 @@ permissions = [
 
 ## Administration
 
-Users can be given Admin privileges by a `Super Admin` (only the first user is given this status, set with `super_admin: true` on a User document in database). Super admins will see the "Make Admin" button when on a User page `/users/${user_id}`.
+Users can be given Admin privileges by a `Super Admin` (only the first user is given this status, set with `super_admin: true` on a User document in database, or with [`km set user <username> super-admin true`](../ecosystem/cli.mdx), which also makes the user an Admin). Super admins will see the "Make Admin" button when on a User page `/users/${user_id}`.
 
 These users have unrestricted access to all Komodo Resources. Additionally, these users can update other (non-admin) user's permissions on resources.
 

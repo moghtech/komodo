@@ -49,7 +49,7 @@ image_registry = [
 | `build_path` | Build context directory, relative to the repo root (or absolute path when `files_on_host`). | `.` |
 | `dockerfile_path` | Dockerfile path, relative to the build directory. | `Dockerfile` |
 | `image_registry` | Registry to push images to (domain + account + optional organization). | `[]` |
-| `build_args` | Build arguments in `KEY=value` format. Visible in `docker history`. | `""` |
+| `build_args` | Build arguments in `KEY=value` format. Visible in `docker history`. Komodo also passes `VERSION` (eg. `1.2.3`), `IMAGE_NAME` (the `image_name`, or the Build name) and, when `image_tag` is set, `IMAGE_TAG`, unless they are set here. | `""` |
 | `secret_args` | Build secrets in `KEY=value` format. Access via `RUN --mount=type=secret,id=KEY`. Not visible in image history. | `""` |
 | `skip_secret_interp` | Skip secret interpolation in build_args. | `false` |
 | `extra_args` | Additional flags passed to `docker build`. | `[]` |
