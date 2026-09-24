@@ -24,7 +24,8 @@ import {
 import ApiKeysSection from "@/components/api-keys/section";
 import UserHeader from "@/components/user/header";
 import { ICONS } from "@/lib/icons";
-import { Types } from "komodo_client";
+import { userPasswordSet } from "@/lib/utils";
+import LoginRecordsTable from "@/components/login-records/table";
 
 export default function Profile() {
   const options = useLoginOptions().data;
@@ -69,121 +70,115 @@ export default function Profile() {
       {user && (
         <EntityPage>
           <UserHeader user={user} />
-          <Section
-            title="Login"
-            titleFz="h3"
-            icon={<ICONS.Key size="1.2rem" />}
-            withBorder
-          >
-            <Stack gap="0">
-              <Group>
-                <Text ff="monospace">Username:</Text>
+          {user.config.type === "Workload" ? (
+            <Section
+              title="Login"
+              titleFz="h3"
+              icon={<ICONS.Key size="1.2rem" />}
+              withBorder
+            >
+              <Text c="dimmed">
+                This is the user of a workload identity rule. Workloads whose
+                token matches the rule act as this user through short lived
+                tokens, it has no login of its own.
+              </Text>
+            </Section>
+          ) : (
+            <>
+              <Section
+                title="Login"
+                titleFz="h3"
+                icon={<ICONS.Key size="1.2rem" />}
+                withBorder
+              >
+                <Stack gap="0">
+                  <Group>
+                    <Text ff="monospace">Username:</Text>
 
-                <TextInput
-                  placeholder="Update username"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  w={250}
-                />
+                    <TextInput
+                      placeholder="Update username"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      w={250}
+                    />
 
-                <ActionIcon
-                  onClick={() => username && updateUsername({ username })}
-                  disabled={!username || username === user.username}
-                >
-                  <Save size="1rem" />
-                </ActionIcon>
-              </Group>
+                    <ActionIcon
+                      onClick={() => username && updateUsername({ username })}
+                      disabled={!username || username === user.username}
+                    >
+                      <Save size="1rem" />
+                    </ActionIcon>
+                  </Group>
 
-              {options?.local && (
-                <Group mt="sm">
-                  <Text ff="monospace">Password:</Text>
+                  {options?.local && (
+                    <Group mt="sm">
+                      <Text ff="monospace">Password:</Text>
 
-                  <PasswordInput
-                    placeholder="Update password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    w={250}
+                      <PasswordInput
+                        placeholder="Update password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        w={250}
+                      />
+
+                      <ActionIcon
+                        onClick={() => updatePassword({ password })}
+                        disabled={!password}
+                      >
+                        <Save size="1rem" />
+                      </ActionIcon>
+                    </Group>
+                  )}
+                </Stack>
+              </Section>
+
+              <LinkedLogins
+                refetchUser={refetchUser}
+                passwordSet={userPasswordSet(user)}
+                linkedLogins={user.external_logins}
+              />
+
+              <Section
+                title="2FA"
+                titleFz="h3"
+                icon={<ICONS.Key size="1.2rem" />}
+                withBorder
+              >
+                <Group>
+                  <EnrollPasskey
+                    userInvalidate={userInvalidate}
+                    passkeyEnrolled={!!user.passkey?.created_at}
+                    totpEnrolled={!!user.totp?.confirmed_at}
                   />
-
-                  <ActionIcon
-                    onClick={() => updatePassword({ password })}
-                    disabled={!password}
-                  >
-                    <Save size="1rem" />
-                  </ActionIcon>
+                  <EnrollTotp
+                    userInvalidate={userInvalidate}
+                    passkeyEnrolled={!!user.passkey?.created_at}
+                    totpEnrolled={!!user.totp?.confirmed_at}
+                  />
+                  {(!!user.totp?.confirmed_at ||
+                    !!user.passkey?.created_at) && (
+                    <EnableSwitch
+                      label="Skip 2FA for external logins"
+                      checked={user.external_skip_2fa}
+                      onCheckedChange={(external_skip_2fa) =>
+                        updateExternalSkip2fa({ external_skip_2fa })
+                      }
+                      redDisabled={false}
+                    />
+                  )}
                 </Group>
-              )}
-            </Stack>
-          </Section>
+              </Section>
 
-          <LinkedLogins
-            refetchUser={refetchUser}
-            passwordSet={
-              !!(
-                user.linked_logins?.Local as Extract<
-                  Types.UserConfig,
-                  { type: "Local" }
-                >
-              )?.data?.password
-            }
-            oidcLinkedId={
-              (
-                user.linked_logins?.Oidc as Extract<
-                  Types.UserConfig,
-                  { type: "Oidc" }
-                >
-              )?.data?.user_id
-            }
-            githubLinkedId={
-              (
-                user.linked_logins?.Github as Extract<
-                  Types.UserConfig,
-                  { type: "Github" }
-                >
-              )?.data?.github_id
-            }
-            googleLinkedId={
-              (
-                user.linked_logins?.Google as Extract<
-                  Types.UserConfig,
-                  { type: "Google" }
-                >
-              )?.data?.google_id
-            }
-            extraProviderFilter={(provider) => user.config.type !== provider}
-          />
+              <ApiKeysSection />
+            </>
+          )}
 
-          <Section
-            title="2FA"
+          <LoginRecordsTable
+            title="Recent Logins"
             titleFz="h3"
-            icon={<ICONS.Key size="1.2rem" />}
+            user={user._id?.$oid}
             withBorder
-          >
-            <Group>
-              <EnrollPasskey
-                userInvalidate={userInvalidate}
-                passkeyEnrolled={!!user.passkey?.created_at}
-                totpEnrolled={!!user.totp?.confirmed_at}
-              />
-              <EnrollTotp
-                userInvalidate={userInvalidate}
-                passkeyEnrolled={!!user.passkey?.created_at}
-                totpEnrolled={!!user.totp?.confirmed_at}
-              />
-              {(!!user.totp?.confirmed_at || !!user.passkey?.created_at) && (
-                <EnableSwitch
-                  label="Skip 2FA for external logins"
-                  checked={user.external_skip_2fa}
-                  onCheckedChange={(external_skip_2fa) =>
-                    updateExternalSkip2fa({ external_skip_2fa })
-                  }
-                  redDisabled={false}
-                />
-              )}
-            </Group>
-          </Section>
-
-          <ApiKeysSection />
+          />
         </EntityPage>
       )}
     </PageGuard>

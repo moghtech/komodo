@@ -909,6 +909,7 @@ export type SettingsView =
   | "Alerters"
   | "Providers"
   | "Users"
+  | "Login"
   | "Onboarding";
 
 const viewAtom = atomWithStorage<SettingsView>("settings-view-v2", "Variables");

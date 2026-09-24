@@ -24,7 +24,9 @@ export default function UserGroupAddUser({
   const users = useRead("ListUsers", {}).data?.filter(
     (user) =>
       // Only show users not already in group
-      !group?.users?.includes(user._id?.$oid!),
+      !group?.users?.includes(user._id?.$oid!) &&
+      // The groups of workload users are defined by their rule
+      user.config.type !== "Workload",
   );
 
   const inv = useInvalidate();

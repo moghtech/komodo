@@ -1,4 +1,4 @@
-import { clearLocalDrafts } from "@/lib/utils";
+import { clearLocalDrafts, userAvatar } from "@/lib/utils";
 import {
   ActionIcon,
   Box,
@@ -36,7 +36,7 @@ export default function UserDropdown() {
     }
   };
   const user = useUser().data;
-  const avatar = (user?.config.data as { avatar?: string }).avatar;
+  const avatar = userAvatar(user);
   const accounts = MoghAuth.LOGIN_TOKENS!.accounts();
   const nav = useNavigate();
   return (

@@ -25,6 +25,8 @@ const Resource = lazy(() => import("@/pages/resource"));
 const Profile = lazy(() => import("@/pages/profile"));
 const User = lazy(() => import("@/pages/user"));
 const UserGroup = lazy(() => import("@/pages/user-group"));
+const LoginProvider = lazy(() => import("@/pages/login-provider"));
+const TrustedIssuer = lazy(() => import("@/pages/trusted-issuer"));
 const Schedules = lazy(() => import("@/pages/schedules"));
 const Stats = lazy(() => import("@/pages/stats"));
 const Terminals = lazy(() => import("@/pages/terminals"));
@@ -67,6 +69,14 @@ export const Router = () => {
             <Route path="schedules" element={<Schedules />} />
             <Route path="profile" element={<Profile />} />
             <Route path="settings" element={<Settings />} />
+            <Route
+              path="settings/login-providers/:id"
+              element={<LoginProvider />}
+            />
+            <Route
+              path="settings/trusted-issuers/:id"
+              element={<TrustedIssuer />}
+            />
             <Route path="user-groups/:id" element={<UserGroup />} />
             <Route path="users/:id" element={<User />} />
             <Route path="updates">

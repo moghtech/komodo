@@ -7,15 +7,17 @@ import {
   PageBreadcrumbs,
   Section,
 } from "mogh_ui";
-import { Group, Stack } from "@mantine/core";
+import { Alert, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { UserCheck, UserMinus } from "lucide-react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import UserMemberGroups from "./member-groups";
 import SpecificPermissionsSection from "@/components/permissions/specific-section";
 import ApiKeysSection from "@/components/api-keys/section";
 import BasePermissionsSection from "@/components/permissions/base-section";
 import UserHeader from "@/components/user/header";
+import LoginRecordsTable from "@/components/login-records/table";
+import { ICONS } from "@/lib/icons";
 
 export default function User() {
   const adminUser = useUser().data;
@@ -23,6 +25,10 @@ export default function User() {
   const userId = useParams().id as string;
   const { data: users, isPending } = useRead("ListUsers", {});
   const user = users?.find((user) => user._id?.$oid === userId);
+  // The admin status and groups of a workload user are
+  // defined by its trusted issuer rule, Core refuses changes.
+  const workload =
+    user?.config.type === "Workload" ? user.config.data : undefined;
   const { mutate: updateBase } = useWrite("UpdateUserBasePermissions", {
     onSuccess: () => {
       inv(["FindUser"]);
@@ -64,6 +70,31 @@ export default function User() {
       >
         <UserHeader user={user} />
         <Stack mt="lg" gap="xl">
+          {workload && (
+            <Alert icon={<ICONS.Workload size="1rem" />} color="grape">
+              <Stack gap="xs">
+                <Text>
+                  This is the user of a workload identity rule. Workloads whose
+                  token matches the rule act as this user through short lived
+                  tokens, it has no login of its own. Its admin status and
+                  groups are defined by the rule.
+                </Text>
+                {adminUser?.super_admin ? (
+                  <Link
+                    to={`/settings/trusted-issuers/${workload.issuer_id}`}
+                    className="hover-underline"
+                  >
+                    <b>Manage the trusted issuer</b>
+                  </Link>
+                ) : (
+                  <Text c="dimmed">
+                    Only super admins can manage trusted issuers.
+                  </Text>
+                )}
+              </Stack>
+            </Alert>
+          )}
+
           {user?._id?.$oid !== adminUser?._id?.$oid &&
             (!user?.admin || (!user.super_admin && adminUser?.super_admin)) && (
               <Section title="User Permissions" titleFz="h3" withBorder>
@@ -84,24 +115,27 @@ export default function User() {
                   >
                     {user?.enabled ? "Disable User" : "Enable User"}
                   </ConfirmButton>
-                  <ConfirmButton
-                    icon={
-                      user?.admin ? (
-                        <UserMinus className="w-4 h-4" />
-                      ) : (
-                        <UserCheck className="w-4 h-4" />
-                      )
-                    }
-                    variant={user?.admin ? "filled" : "default"}
-                    color={user?.admin ? "red" : undefined}
-                    onClick={() =>
-                      updateAdmin({ user_id: userId, admin: !user?.admin })
-                    }
-                  >
-                    {user?.admin ? "Take Admin" : "Make Admin"}
-                  </ConfirmButton>
+                  {!workload && (
+                    <ConfirmButton
+                      icon={
+                        user?.admin ? (
+                          <UserMinus className="w-4 h-4" />
+                        ) : (
+                          <UserCheck className="w-4 h-4" />
+                        )
+                      }
+                      variant={user?.admin ? "filled" : "default"}
+                      color={user?.admin ? "red" : undefined}
+                      onClick={() =>
+                        updateAdmin({ user_id: userId, admin: !user?.admin })
+                      }
+                    >
+                      {user?.admin ? "Take Admin" : "Make Admin"}
+                    </ConfirmButton>
+                  )}
 
                   {!user?.admin &&
+                    !workload &&
                     (["Server", "Build"] as Array<"Server" | "Build">).map(
                       (item) => {
                         const key =
@@ -128,13 +162,15 @@ export default function User() {
               </Section>
             )}
 
-          {user?.enabled && !user.admin && <UserMemberGroups userId={userId} />}
+          {user?.enabled && !user.admin && (
+            <UserMemberGroups userId={userId} readOnly={!!workload} />
+          )}
 
           {user?.config.type === "Service" && (
             <ApiKeysSection userId={userId} mt="md" />
           )}
 
-          {user?.enabled && !user.admin && (
+          {user?.enabled && !user.admin && !workload && (
             <>
               <BasePermissionsSection
                 userTarget={{ type: "User", id: userId }}
@@ -145,6 +181,15 @@ export default function User() {
                 mt="md"
               />
             </>
+          )}
+
+          {adminUser?.admin && (
+            <LoginRecordsTable
+              title="Recent Logins"
+              titleFz="h3"
+              user={userId}
+              withBorder
+            />
           )}
         </Stack>
       </EntityPage>
