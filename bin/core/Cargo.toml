@@ -18,7 +18,7 @@ komodo_client = { workspace = true, features = ["core"] }
 periphery_client.workspace = true
 mogh_validations.workspace = true
 interpolate.workspace = true
-mogh_secret_file.workspace = true
+mogh_secret_file = { workspace = true, features = ["write"] }
 formatting.workspace = true
 mogh_rate_limit.workspace = true
 transport.workspace = true
@@ -34,6 +34,7 @@ git.workspace = true
 mogh_error = { workspace = true, features = ["axum"] }
 mogh_auth_client = { workspace = true, features = ["utoipa"] }
 mogh_auth_server.workspace = true
+mogh_encryption.workspace = true
 async_timing_util.workspace = true
 partial_derive2.workspace = true
 mogh_resolver.workspace = true
@@ -78,6 +79,7 @@ regex.workspace = true
 axum.workspace = true
 toml.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 envy.workspace = true
 hmac.workspace = true
 sha2.workspace = true

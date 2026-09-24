@@ -12,6 +12,7 @@ komodo_client = { workspace = true, features = ["mongo"] }
 # mogh
 mongo_indexed.workspace = true
 mungos.workspace = true
+mogh_encryption.workspace = true
 # external
 async-compression.workspace = true
 futures-util.workspace = true
@@ -22,3 +23,7 @@ anyhow.workspace = true
 bcrypt.workspace = true
 chrono.workspace = true
 tokio.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zeroize.workspace = true

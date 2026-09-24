@@ -30,28 +30,29 @@ git = { path = "lib/git" }
 
 # MOGH
 slack = { version = "2.0.0", package = "slack_client_rs", default-features = false, features = ["rustls"] }
-mogh_error = { version = "1.0.5", default-features = false }
+mogh_error = { version = "1.0.6", default-features = false }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
-mogh_auth_client = "2.1.0"
-mogh_auth_server = "2.2.0"
+mogh_auth_client = "4.2.1"
+mogh_auth_server = "4.2.4"
 mogh_secret_file = "1.1.0"
-mogh_validations = "1.0.2"
-mogh_rate_limit = "2.0.0"
+mogh_validations = "1.0.3"
+mogh_rate_limit = "2.1.0"
 partial_derive2 = "0.5.0"
 mongo_indexed = "2.1.0"
 mogh_resolver = "1.0.1"
-mogh_config = "2.0.2"
-mogh_logger = "1.3.5"
-mogh_server = "1.7.0"
+mogh_config = "2.0.3"
+mogh_logger = "1.4.2"
+mogh_server = "1.7.1"
 toml_pretty = "2.0.0"
 mogh_cache = "1.1.3"
 mogh_pki = "1.2.0"
+mogh_encryption = "2.1.0"
 mungos = "3.7.0"
 svi = "1.2.0"
 
 # ASYNC
-reqwest = { version = "0.13.4", default-features = false, features = ["json", "stream", "form", "query", "rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "form", "query", "rustls"] }
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-util = { version = "0.7.19", features = ["io", "codec"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
@@ -65,8 +66,8 @@ axum = { version = "0.8.9", features = ["ws", "json", "macros"] }
 axum-extra = { version = "0.12.6", features = ["typed-header"] }
 
 # OPENAPI
-utoipa-scalar = { version = "0.3.0", features = ["axum"] }
-utoipa = "5.5.0"
+utoipa-scalar = { version = "0.4.0", features = ["axum"] }
+utoipa = "6.0.0"
 
 # SER/DE
 ipnetwork = { version = "0.21.1", features = ["serde"] }
@@ -74,7 +75,7 @@ indexmap = { version = "2.14.2", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 strum = { version = "0.28.0", features = ["derive"] }
 bson = { version = "2.15.0" } # must keep in sync with mongodb version
-toml = "1.1.5"
+toml = "1.1.6"
 serde_yaml_ng = "0.10.0"
 serde_json = "1.0.151"
 serde_qs = "1.1.3"
@@ -82,7 +83,7 @@ url = "2.5.8"
 
 # ERROR
 anyhow = "1.0.104"
-thiserror = "2.0.20"
+thiserror = "2.0.21"
 
 # SYSTEM
 libc = "0.2.189"
@@ -91,24 +92,25 @@ libc = "0.2.189"
 tracing = "0.1.44"
 
 # CONFIG
-clap = { version = "4.6.6", features = ["derive"] }
+clap = { version = "4.6.7", features = ["derive"] }
 dotenvy = "0.15.7"
 envy = "0.4.2"
 
 # CRYPTO / AUTH
 uuid = { version = "1.26.0", features = ["v4", "fast-rng", "serde"] }
-rustls = { version = "0.23.44", features = ["aws-lc-rs"] }
+rustls = { version = "0.23.45", features = ["aws-lc-rs"] }
 data-encoding = "2.11.1"
 urlencoding = "2.1.3"
 bcrypt = "0.19.3"
 hmac = "0.13.0"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
-rand = "0.10.2"
+rand = "0.10.3"
 hex = "0.4.3"
+zeroize = "1.9.0"
 
 # SYSTEM
-hickory-resolver = "0.26.2"
+hickory-resolver = "0.26.3"
 portable-pty = "0.9.0"
 shell-escape = "0.1.5"
 crossterm = "0.29.0"
@@ -118,7 +120,7 @@ shlex = "2.0.1"
 
 # CLOUD
 aws-config = "1.12.0"
-aws-sdk-ec2 = "1.256.0"
+aws-sdk-ec2 = "1.263.0"
 aws-credential-types = "1.3.0"
 
 ## CRON
@@ -128,7 +130,7 @@ chrono = "0.4.45"
 croner = "4.0.0"
 
 # MISC
-async-compression = { version = "0.4.45", features = ["tokio", "gzip"] }
+async-compression = { version = "0.4.48", features = ["tokio", "gzip"] }
 schemars = { version = "1.2.2", features = ["indexmap2"] }
 derive_builder = "0.20.2"
 comfy-table = "8.0.0"
