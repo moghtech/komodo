@@ -26,7 +26,7 @@ impl KomodoClient {
   {
     self
       .post(
-        "/auth",
+        "/auth/login",
         json!({
           "type": T::req_type(),
           "params": request
@@ -45,7 +45,7 @@ impl KomodoClient {
     T::Response: DeserializeOwned,
   {
     self.post(
-      "/auth",
+      "/auth/login",
       json!({
         "type": T::req_type(),
         "params": request
@@ -64,7 +64,7 @@ impl KomodoClient {
   {
     self
       .post(
-        "/auth",
+        "/auth/manage",
         json!({
           "type": T::req_type(),
           "params": request
@@ -83,7 +83,7 @@ impl KomodoClient {
     T::Response: DeserializeOwned,
   {
     self.post(
-      "/auth",
+      "/auth/manage",
       json!({
         "type": T::req_type(),
         "params": request

@@ -41,6 +41,10 @@ pub mod deployment;
 pub mod docker;
 /// Subtypes of [LogConfig][logger::LogConfig].
 pub mod logger;
+/// Subtypes of [LoginProvider][login_provider::LoginProvider].
+pub mod login_provider;
+/// Subtypes of [LoginRecord][login_record::LoginRecord].
+pub mod login_record;
 /// Subtypes of [CreationKey][creation_key::CreationKey]
 pub mod onboarding_key;
 /// Subtypes of [Permission][permission::Permission].
@@ -73,6 +77,8 @@ pub mod tag;
 pub mod terminal;
 /// Subtypes of [ResourcesToml][toml::ResourcesToml].
 pub mod toml;
+/// Subtypes of [TrustedIssuerRecord][trusted_issuer::TrustedIssuerRecord].
+pub mod trusted_issuer;
 /// Subtypes of [Update][update::Update].
 pub mod update;
 /// Subtypes of [User][user::User].
@@ -1426,6 +1432,16 @@ pub enum Operation {
   CreateDockerRegistryAccount,
   UpdateDockerRegistryAccount,
   DeleteDockerRegistryAccount,
+
+  // Login Provider
+  CreateLoginProvider,
+  UpdateLoginProvider,
+  DeleteLoginProvider,
+
+  // Trusted Issuer
+  CreateTrustedIssuer,
+  UpdateTrustedIssuer,
+  DeleteTrustedIssuer,
 }
 
 #[typeshare]

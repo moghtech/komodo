@@ -11,7 +11,9 @@
 
 use std::{collections::HashMap, path::PathBuf};
 
-use mogh_auth_client::config::NamedOauthConfig;
+use mogh_auth_client::config::{
+  NamedOauthConfig, TokenExchangeConfig, TrustedIssuer,
+};
 use serde::Deserialize;
 
 use crate::{
@@ -81,6 +83,14 @@ pub struct Env {
   pub komodo_private_key: Option<String>,
   /// Override `private_key` with file
   pub komodo_private_key_file: Option<PathBuf>,
+  /// Override `encryption_key`
+  pub komodo_encryption_key: Option<String>,
+  /// Override `encryption_key` with file
+  pub komodo_encryption_key_file: Option<PathBuf>,
+  /// Override `last_encryption_key`
+  pub komodo_last_encryption_key: Option<String>,
+  /// Override `last_encryption_key` with file
+  pub komodo_last_encryption_key_file: Option<PathBuf>,
   /// Override `periphery_public_keys`
   #[serde(alias = "komodo_periphery_public_key")]
   pub komodo_periphery_public_keys: Option<Vec<String>>,
@@ -102,6 +112,10 @@ pub struct Env {
   pub komodo_jwt_secret_file: Option<PathBuf>,
   /// Override `jwt_ttl`
   pub komodo_jwt_ttl: Option<Timelength>,
+  /// Override `reauthentication_window_seconds`
+  pub komodo_reauthentication_window_seconds: Option<u64>,
+  /// Override `keep_login_records_for_days`
+  pub komodo_keep_login_records_for_days: Option<u64>,
 
   /// Override `resource_poll_interval`
   pub komodo_resource_poll_interval: Option<Timelength>,
@@ -182,6 +196,20 @@ pub struct Env {
   pub komodo_oidc_additional_audiences_file: Option<PathBuf>,
   /// Override `oidc_auto_redirect`
   pub komodo_oidc_auto_redirect: Option<bool>,
+  /// Override `oidc_additional_scopes`
+  pub komodo_oidc_additional_scopes: Option<Vec<String>>,
+  /// Override `oidc_groups_claim`
+  pub komodo_oidc_groups_claim: Option<String>,
+  /// Override `oidc_allowed_groups`
+  pub komodo_oidc_allowed_groups: Option<Vec<String>>,
+  /// Override `oidc_admin_groups`
+  pub komodo_oidc_admin_groups: Option<Vec<String>>,
+  /// Override `oidc_token_exchange.enabled`
+  pub komodo_oidc_token_exchange_enabled: Option<bool>,
+  /// Override `oidc_token_exchange.audiences`
+  pub komodo_oidc_token_exchange_audiences: Option<Vec<String>>,
+  /// Override `oidc_token_exchange.max_token_age_secs`
+  pub komodo_oidc_token_exchange_max_token_age_secs: Option<u64>,
 
   /// Override `google_oauth.enabled`
   pub komodo_google_oauth_enabled: Option<bool>,
@@ -193,6 +221,14 @@ pub struct Env {
   pub komodo_google_oauth_secret: Option<String>,
   /// Override `google_oauth.secret` from file
   pub komodo_google_oauth_secret_file: Option<PathBuf>,
+  /// Override `google_oauth_token_exchange.enabled`
+  pub komodo_google_oauth_token_exchange_enabled: Option<bool>,
+  /// Override `google_oauth_token_exchange.audiences`
+  pub komodo_google_oauth_token_exchange_audiences:
+    Option<Vec<String>>,
+  /// Override `google_oauth_token_exchange.max_token_age_secs`
+  pub komodo_google_oauth_token_exchange_max_token_age_secs:
+    Option<u64>,
 
   /// Override `github_oauth.enabled`
   pub komodo_github_oauth_enabled: Option<bool>,
@@ -395,6 +431,35 @@ pub struct CoreConfig {
   #[serde(default = "default_private_key")]
   pub private_key: String,
 
+  /// The key used to encrypt secrets stored on the database:
+  /// secret Variables, git provider / image registry tokens,
+  /// 2fa credentials, login provider client secrets,
+  /// webhook secrets, alerter endpoints, and passkeys.
+  ///
+  /// A 32 byte key, base64 encoded. Generate one with
+  /// `km encryption-key generate`, or `openssl rand -base64 32`.
+  /// To load from file, use `encryption_key = "file:/path/to/encryption.key"`.
+  ///
+  /// If a file is specified and does not exist, will generate one at the path
+  /// and use it going forward. This is refused if the database already
+  /// holds values encrypted with another key.
+  ///
+  /// ⚠️ Without this key, the encrypted values can't be recovered.
+  /// Back it up separately from the database backups.
+  ///
+  /// Default: file:/config/keys/encryption.key
+  #[serde(default = "default_encryption_key")]
+  pub encryption_key: String,
+
+  /// To rotate the encryption key, set the previous key here
+  /// and the new key as `encryption_key`. On startup, all values
+  /// still encrypted with this key are re-encrypted with `encryption_key`.
+  /// After that, it is no longer used and can be removed.
+  ///
+  /// Supports `file:/path/to/encryption.old.key`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_encryption_key: Option<String>,
+
   /// Default accepted public keys to allow Periphery to connect.
   /// Core gains knowledge of the Periphery public key through the noise handshake.
   /// If not provided, Periphery -> Core connected Servers must
@@ -544,6 +609,20 @@ pub struct CoreConfig {
   #[serde(default = "default_jwt_ttl")]
   pub jwt_ttl: Timelength,
 
+  /// Requests which change how a user can log in (password, username,
+  /// 2fa, linked logins, api keys, login providers, trusted issuers)
+  /// require a login at most this many seconds ago.
+  /// Older sessions are asked to log in again.
+  /// `0` disables the check.
+  /// Default: 900 (15 minutes)
+  #[serde(default = "default_reauthentication_window_seconds")]
+  pub reauthentication_window_seconds: u64,
+
+  /// Number of days to keep login records, or 0 to disable pruning.
+  /// Default: 90
+  #[serde(default = "default_keep_login_records_for_days")]
+  pub keep_login_records_for_days: u64,
+
   // ========
   // = OIDC =
   // ========
@@ -595,6 +674,42 @@ pub struct CoreConfig {
   #[serde(default)]
   pub oidc_auto_redirect: bool,
 
+  /// Additional scopes to request, eg `groups` for providers
+  /// which only send the groups claim when asked for it.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub oidc_additional_scopes: Vec<String>,
+
+  /// The claim holding the users groups, eg `groups`.
+  /// Supports dotted paths for nested claims, eg `realm_access.roles`.
+  /// When set, the users groups are mapped onto the
+  /// UserGroups with the same name on every login.
+  /// If `oidc_allowed_groups` or `oidc_admin_groups` are set
+  /// without this, defaults to `groups`.
+  #[serde(default)]
+  pub oidc_groups_claim: String,
+
+  /// Only users in one of these groups can log in.
+  /// Empty allows all users.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub oidc_allowed_groups: Vec<String>,
+
+  /// Users in one of these groups are made admin on login.
+  /// Admin status granted this way is removed again on a login
+  /// where the provider sends the users groups and they are in
+  /// none of them, unless another of the users login providers
+  /// also granted it. Admin status granted inside Komodo, and
+  /// super admins, are never removed. Without group information
+  /// (some providers leave out the claim for users without any
+  /// groups) the admin status is left as it is.
+  /// `oidc_allowed_groups` rejects such logins.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub oidc_admin_groups: Vec<String>,
+
+  /// Accept the OIDC providers id tokens at the token exchange
+  /// (`POST /auth/token`, RFC 8693) to get a Komodo token.
+  #[serde(default)]
+  pub oidc_token_exchange: TokenExchangeConfig,
+
   // =========
   // = Oauth =
   // =========
@@ -602,9 +717,31 @@ pub struct CoreConfig {
   #[serde(default)]
   pub google_oauth: NamedOauthConfig,
 
+  /// Accept Google id tokens at the token exchange
+  /// (`POST /auth/token`, RFC 8693) to get a Komodo token.
+  #[serde(default)]
+  pub google_oauth_token_exchange: TokenExchangeConfig,
+
   /// Configure github oauth
   #[serde(default)]
   pub github_oauth: NamedOauthConfig,
+
+  // =====================
+  // = Workload Identity =
+  // =====================
+  /// Token issuers trusted for workload identity, eg. Github Actions.
+  /// Workloads exchange the tokens their platform issues them
+  /// (`POST /auth/token`, RFC 8693) for a short lived Komodo token,
+  /// acting as the user of the matched rule.
+  ///
+  /// These are read-only in the UI. More can be managed
+  /// by super admins in the Login settings.
+  #[serde(
+    default,
+    alias = "trusted_issuer",
+    skip_serializing_if = "Vec::is_empty"
+  )]
+  pub trusted_issuers: Vec<TrustedIssuer>,
 
   // =================
   // = Rate Limiting =
@@ -876,6 +1013,18 @@ fn default_private_key() -> String {
   String::from("file:/config/keys/core.key")
 }
 
+fn default_encryption_key() -> String {
+  String::from("file:/config/keys/encryption.key")
+}
+
+fn default_reauthentication_window_seconds() -> u64 {
+  15 * 60
+}
+
+fn default_keep_login_records_for_days() -> u64 {
+  90
+}
+
 fn default_reporting_private_key() -> String {
   String::from("file:/config/keys/reporting.key")
 }
@@ -970,6 +1119,8 @@ impl Default for CoreConfig {
       trusted_proxies: Default::default(),
       internet_interface: Default::default(),
       private_key: default_private_key(),
+      encryption_key: default_encryption_key(),
+      last_encryption_key: Default::default(),
       periphery_public_keys: Default::default(),
       passkey: Default::default(),
       timezone: Default::default(),
@@ -995,6 +1146,10 @@ impl Default for CoreConfig {
       disable_non_admin_create: Default::default(),
       jwt_secret: Default::default(),
       jwt_ttl: default_jwt_ttl(),
+      reauthentication_window_seconds:
+        default_reauthentication_window_seconds(),
+      keep_login_records_for_days:
+        default_keep_login_records_for_days(),
       oidc_enabled: Default::default(),
       oidc_provider: Default::default(),
       oidc_redirect_host: Default::default(),
@@ -1003,8 +1158,15 @@ impl Default for CoreConfig {
       oidc_use_full_email: Default::default(),
       oidc_additional_audiences: Default::default(),
       oidc_auto_redirect: Default::default(),
+      oidc_additional_scopes: Default::default(),
+      oidc_groups_claim: Default::default(),
+      oidc_allowed_groups: Default::default(),
+      oidc_admin_groups: Default::default(),
+      oidc_token_exchange: Default::default(),
       google_oauth: Default::default(),
+      google_oauth_token_exchange: Default::default(),
       github_oauth: Default::default(),
+      trusted_issuers: Default::default(),
       auth_rate_limit_disabled: Default::default(),
       auth_rate_limit_max_attempts:
         default_auth_rate_limit_max_attempts(),
@@ -1060,6 +1222,20 @@ impl CoreConfig {
       } else {
         empty_or_redacted(&self.private_key)
       },
+      encryption_key: if self.encryption_key.starts_with("file:") {
+        self.encryption_key.clone()
+      } else {
+        empty_or_redacted(&self.encryption_key)
+      },
+      last_encryption_key: self.last_encryption_key.as_ref().map(
+        |key| {
+          if key.starts_with("file:") {
+            key.clone()
+          } else {
+            empty_or_redacted(key)
+          }
+        },
+      ),
       periphery_public_keys: config.periphery_public_keys,
       passkey: config.passkey.as_deref().map(empty_or_redacted),
       timezone: config.timezone,
@@ -1068,6 +1244,9 @@ impl CoreConfig {
       first_server_name: config.first_server_name,
       jwt_secret: empty_or_redacted(&config.jwt_secret),
       jwt_ttl: config.jwt_ttl,
+      reauthentication_window_seconds: config
+        .reauthentication_window_seconds,
+      keep_login_records_for_days: config.keep_login_records_for_days,
       internet_interface: config.internet_interface,
       resource_poll_interval: config.resource_poll_interval,
       monitoring_interval: config.monitoring_interval,
@@ -1114,6 +1293,13 @@ impl CoreConfig {
         .map(|aud| empty_or_redacted(aud))
         .collect(),
       oidc_auto_redirect: config.oidc_auto_redirect,
+      oidc_additional_scopes: config.oidc_additional_scopes,
+      oidc_groups_claim: config.oidc_groups_claim,
+      oidc_allowed_groups: config.oidc_allowed_groups,
+      oidc_admin_groups: config.oidc_admin_groups,
+      oidc_token_exchange: config.oidc_token_exchange,
+      google_oauth_token_exchange: config.google_oauth_token_exchange,
+      trusted_issuers: config.trusted_issuers,
       google_oauth: NamedOauthConfig {
         enabled: config.google_oauth.enabled,
         client_id: empty_or_redacted(&config.google_oauth.client_id),

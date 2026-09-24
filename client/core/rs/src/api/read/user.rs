@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use strum::Display;
 use typeshare::typeshare;
 
-use crate::entities::{api_key::ApiKey, user::User};
+use crate::entities::{
+  api_key::ApiKey, login_record::LoginRecord, user::User,
+};
 
 use super::KomodoReadRequest;
 
@@ -67,6 +69,54 @@ pub struct ListApiKeysForServiceUser {
 
 #[typeshare]
 pub type ListApiKeysForServiceUserResponse = Vec<ApiKey>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/ListLoginRecords",
+  description = "List login records, most recent first. Non admins only get their own.",
+  request_body(content = ListLoginRecords),
+  responses(
+    (status = 200, description = "The page of login records", body = ListLoginRecordsResponse),
+  ),
+)]
+pub fn list_login_records() {}
+
+/// List login records, most recent first, 100 per page.
+/// Non admins can only list their own logins.
+/// Response: [ListLoginRecordsResponse]
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(KomodoReadRequest)]
+#[response(ListLoginRecordsResponse)]
+#[error(mogh_error::Error)]
+pub struct ListLoginRecords {
+  /// Filter by user id or username.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub user: Option<String>,
+  /// Filter by login provider id.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub provider_id: Option<String>,
+  /// Filter by trusted issuer id.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub issuer_id: Option<String>,
+  /// The page of records, starting at 0.
+  #[serde(default)]
+  pub page: u32,
+}
+
+/// Response for [ListLoginRecords].
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ListLoginRecordsResponse {
+  pub records: Vec<LoginRecord>,
+  /// The next page, if there are more records.
+  pub next_page: Option<u32>,
+}
 
 //
 
