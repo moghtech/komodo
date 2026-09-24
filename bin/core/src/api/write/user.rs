@@ -24,6 +24,7 @@ use reqwest::StatusCode;
 use crate::{
   helpers::{
     query::get_user,
+    user::delete_users_with_cleanup,
     validations::{validate_password, validate_username},
   },
   state::db_client,
@@ -240,38 +241,7 @@ impl Resolve<WriteArgs> for DeleteUser {
       );
     }
 
-    db.users
-      .delete_one(query)
-      .await
-      .context("Failed to delete user from database")?;
-
-    // Also remove user id from all user groups
-    if let Err(e) = db
-      .user_groups
-      .update_many(doc! {}, doc! { "$pull": { "users": &user.id } })
-      .await
-    {
-      warn!("Failed to remove deleted user from user groups | {e:?}");
-    };
-
-    // Clean up the user's permissions
-    if let Err(e) = db
-      .permissions
-      .delete_many(doc! {
-        "user_target.type": "User",
-        "user_target.id": &user.id,
-      })
-      .await
-    {
-      warn!("Failed to clean up deleted user's permissions | {e:?}");
-    };
-
-    // Clean up the user's api keys
-    if let Err(e) =
-      db.api_keys.delete_many(doc! { "user_id": &user.id }).await
-    {
-      warn!("Failed to clean up deleted user's api keys | {e:?}");
-    };
+    delete_users_with_cleanup(std::slice::from_ref(&user.id)).await?;
 
     user.sanitize();
 

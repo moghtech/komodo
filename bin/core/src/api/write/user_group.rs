@@ -1,4 +1,7 @@
-use std::{collections::HashMap, str::FromStr};
+use std::{
+  collections::{HashMap, HashSet},
+  str::FromStr,
+};
 
 use anyhow::{Context, anyhow};
 use database::mungos::{
@@ -177,6 +180,15 @@ impl Resolve<WriteArgs> for AddUserToUserGroup {
       .context("failed to query mongo for users")?
       .context("no matching user found")?;
 
+    if user.is_workload() {
+      return Err(
+        anyhow!(
+          "The groups of a Workload user are defined by its trusted issuer rule."
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+
     let filter = match ObjectId::from_str(&self.user_group) {
       Ok(id) => doc! { "_id": id },
       Err(_) => doc! { "name": &self.user_group },
@@ -232,6 +244,15 @@ impl Resolve<WriteArgs> for RemoveUserFromUserGroup {
       .context("failed to query mongo for users")?
       .context("no matching user found")?;
 
+    if user.is_workload() {
+      return Err(
+        anyhow!(
+          "The groups of a Workload user are defined by its trusted issuer rule."
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+
     let filter = match ObjectId::from_str(&self.user_group) {
       Ok(id) => doc! { "_id": id },
       Err(_) => doc! { "name": &self.user_group },
@@ -278,25 +299,48 @@ impl Resolve<WriteArgs> for SetUsersInUserGroup {
 
     let all_users = find_collect(&db.users, None, None)
       .await
-      .context("failed to query db for users")?
+      .context("failed to query db for users")?;
+    let workload_users = all_users
+      .iter()
+      .filter(|u| u.is_workload())
+      .map(|u| u.id.clone())
+      .collect::<HashSet<_>>();
+    let all_users = all_users
       .into_iter()
       .map(|u| (u.username, u.id))
       .collect::<HashMap<_, _>>();
 
-    // Make sure all users are user ids
-    let users = self
+    let filter = match ObjectId::from_str(&self.user_group) {
+      Ok(id) => doc! { "_id": id },
+      Err(_) => doc! { "name": &self.user_group },
+    };
+
+    // Make sure all users are user ids.
+    // Workload users memberships are defined by their
+    // trusted issuer rule: keep the existing ones,
+    // and ignore any passed.
+    let mut users = self
       .users
       .into_iter()
       .filter_map(|user| match ObjectId::from_str(&user) {
         Ok(_) => Some(user),
         Err(_) => all_users.get(&user).cloned(),
       })
+      .filter(|user| !workload_users.contains(user))
       .collect::<Vec<_>>();
-
-    let filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
+    if let Some(existing) = db
+      .user_groups
+      .find_one(filter.clone())
+      .await
+      .context("failed to query db for UserGroups")?
+    {
+      users.extend(
+        existing
+          .users
+          .into_iter()
+          .filter(|user| workload_users.contains(user)),
+      );
+    }
     db.user_groups
       .update_one(filter.clone(), doc! { "$set": { "users": users } })
       .await

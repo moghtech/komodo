@@ -14,8 +14,12 @@ pub fn spawn_prune_loop() {
   tokio::spawn(async move {
     loop {
       wait_until_timelength(Timelength::OneDay, 5000).await;
-      let (images_res, stats_res, alerts_res) =
-        tokio::join!(prune_images(), prune_stats(), prune_alerts());
+      let (images_res, stats_res, alerts_res, logins_res) = tokio::join!(
+        prune_images(),
+        prune_stats(),
+        prune_alerts(),
+        prune_login_records()
+      );
       if let Err(e) = images_res {
         error!("error in pruning images | {e:#}");
       }
@@ -24,6 +28,9 @@ pub fn spawn_prune_loop() {
       }
       if let Err(e) = alerts_res {
         error!("error in pruning alerts | {e:#}");
+      }
+      if let Err(e) = logins_res {
+        error!("error in pruning login records | {e:#}");
       }
     }
   });
@@ -100,6 +107,24 @@ async fn prune_alerts() -> anyhow::Result<()> {
     .await?;
   if res.deleted_count > 0 {
     info!("deleted {} alerts from db", res.deleted_count);
+  }
+  Ok(())
+}
+
+async fn prune_login_records() -> anyhow::Result<()> {
+  let days = core_config().keep_login_records_for_days;
+  if days == 0 {
+    return Ok(());
+  }
+  let delete_before_ts =
+    (unix_timestamp_ms() - days as u128 * ONE_DAY_MS) as i64;
+  let res = db_client()
+    .login_records
+    .delete_many(doc! { "ts": { "$lt": delete_before_ts } })
+    .await
+    .context("failed to delete old login records from db")?;
+  if res.deleted_count > 0 {
+    info!("deleted {} login records from db", res.deleted_count);
   }
   Ok(())
 }

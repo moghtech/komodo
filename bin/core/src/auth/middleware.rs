@@ -3,13 +3,12 @@ use std::net::IpAddr;
 use anyhow::anyhow;
 use komodo_client::entities::user::User;
 use mogh_auth_server::{
-  AuthImpl, RequestAuthentication,
-  middleware::check_user_cidr_whitelist,
+  RequestAuthentication, middleware::check_user_cidr_whitelist,
 };
 use mogh_error::{AddStatusCode, AddStatusCodeError, StatusCode};
 
 use crate::{
-  auth::{AuthUser, KomodoAuthImpl},
+  auth::{CidrUser, resolve_user_id},
   helpers::query::get_user,
 };
 
@@ -27,9 +26,7 @@ pub async fn authenticate_user(
   ip: IpAddr,
   require_user_enabled: bool,
 ) -> mogh_error::Result<User> {
-  let user_id = KomodoAuthImpl
-    .get_user_id_from_request_authentication(auth, ip)
-    .await?;
+  let user_id = resolve_user_id(auth, ip).await?;
   let user = get_user(&user_id)
     .await
     .status_code(StatusCode::UNAUTHORIZED)?;
@@ -39,7 +36,7 @@ pub async fn authenticate_user(
         .status_code(StatusCode::UNAUTHORIZED),
     );
   }
-  let user = AuthUser(user);
+  let user = CidrUser(user);
   check_user_cidr_whitelist(&user, ip)?;
   Ok(user.0)
 }

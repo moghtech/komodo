@@ -68,7 +68,7 @@ mod swarm;
 mod sync;
 mod tag;
 mod terminal;
-mod toml;
+pub mod toml;
 mod update;
 mod user;
 mod user_group;
@@ -269,6 +269,7 @@ enum ReadRequest {
   ListUsers(ListUsers),
   ListApiKeys(ListApiKeys),
   ListApiKeysForServiceUser(ListApiKeysForServiceUser),
+  ListLoginRecords(ListLoginRecords),
   ListPermissions(ListPermissions),
   ListUserTargetPermissions(ListUserTargetPermissions),
 

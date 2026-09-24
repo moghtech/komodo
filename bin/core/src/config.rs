@@ -9,7 +9,9 @@ use komodo_client::entities::{
   },
   logger::LogConfig,
 };
-use mogh_auth_client::config::NamedOauthConfig;
+use mogh_auth_client::config::{
+  NamedOauthConfig, TokenExchangeConfig,
+};
 use mogh_config::ConfigLoader;
 use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
 use mogh_secret_file::{
@@ -175,6 +177,19 @@ pub fn core_config() -> &'static CoreConfig {
         env.komodo_private_key,
       )
       .unwrap_or(config.private_key),
+      // Not read here: the key file may not exist yet
+      // (it is generated), and a stale last key path must
+      // not stop Core from starting.
+      encryption_key: env
+        .komodo_encryption_key_file
+        .map(|path| format!("file:{}", path.display()))
+        .or(env.komodo_encryption_key)
+        .unwrap_or(config.encryption_key),
+      last_encryption_key: env
+        .komodo_last_encryption_key_file
+        .map(|path| format!("file:{}", path.display()))
+        .or(env.komodo_last_encryption_key)
+        .or(config.last_encryption_key),
       passkey: maybe_read_item_from_file(
         env.komodo_passkey_file,
         env.komodo_passkey,
@@ -256,6 +271,43 @@ pub fn core_config() -> &'static CoreConfig {
       oidc_auto_redirect: env
         .komodo_oidc_auto_redirect
         .unwrap_or(config.oidc_auto_redirect),
+      oidc_additional_scopes: env
+        .komodo_oidc_additional_scopes
+        .unwrap_or(config.oidc_additional_scopes),
+      oidc_groups_claim: env
+        .komodo_oidc_groups_claim
+        .unwrap_or(config.oidc_groups_claim),
+      oidc_allowed_groups: env
+        .komodo_oidc_allowed_groups
+        .unwrap_or(config.oidc_allowed_groups),
+      oidc_admin_groups: env
+        .komodo_oidc_admin_groups
+        .unwrap_or(config.oidc_admin_groups),
+      oidc_token_exchange: TokenExchangeConfig {
+        enabled: env
+          .komodo_oidc_token_exchange_enabled
+          .unwrap_or(config.oidc_token_exchange.enabled),
+        audiences: env
+          .komodo_oidc_token_exchange_audiences
+          .unwrap_or(config.oidc_token_exchange.audiences),
+        max_token_age_secs: env
+          .komodo_oidc_token_exchange_max_token_age_secs
+          .unwrap_or(config.oidc_token_exchange.max_token_age_secs),
+      },
+      google_oauth_token_exchange: TokenExchangeConfig {
+        enabled: env
+          .komodo_google_oauth_token_exchange_enabled
+          .unwrap_or(config.google_oauth_token_exchange.enabled),
+        audiences: env
+          .komodo_google_oauth_token_exchange_audiences
+          .unwrap_or(config.google_oauth_token_exchange.audiences),
+        max_token_age_secs: env
+          .komodo_google_oauth_token_exchange_max_token_age_secs
+          .unwrap_or(
+            config.google_oauth_token_exchange.max_token_age_secs,
+          ),
+      },
+      trusted_issuers: config.trusted_issuers,
       google_oauth: NamedOauthConfig {
         enabled: env
           .komodo_google_oauth_enabled
@@ -318,6 +370,12 @@ pub fn core_config() -> &'static CoreConfig {
         .komodo_first_server_name
         .or(config.first_server_name),
       jwt_ttl: env.komodo_jwt_ttl.unwrap_or(config.jwt_ttl),
+      reauthentication_window_seconds: env
+        .komodo_reauthentication_window_seconds
+        .unwrap_or(config.reauthentication_window_seconds),
+      keep_login_records_for_days: env
+        .komodo_keep_login_records_for_days
+        .unwrap_or(config.keep_login_records_for_days),
       auth_rate_limit_disabled: env
         .komodo_auth_rate_limit_disabled
         .unwrap_or(config.auth_rate_limit_disabled),

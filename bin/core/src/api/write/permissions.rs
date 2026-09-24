@@ -11,16 +11,32 @@ use database::mungos::{
 use komodo_client::{
   api::write::*,
   entities::{
-    ResourceTarget, ResourceTargetVariant,
+    ResourceTarget, ResourceTargetVariant, komodo_timestamp,
     permission::{UserTarget, UserTargetVariant},
   },
 };
+use mogh_error::{
+  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
+};
 use mogh_resolver::Resolve;
 
-use crate::{helpers::query::get_user, state::db_client};
+use crate::{
+  helpers::{query::get_user, user::lock_user},
+  state::db_client,
+};
 
 use super::WriteArgs;
 
+/// A change made inside Komodo makes the users admin status
+/// Komodo's: the update also clears the admin ownership of every
+/// external login ([UserExternalLogin::admin]), so a login
+/// provider (OIDC admin groups) never takes away a Komodo grant,
+/// even one repeating an earlier provider grant.
+///
+/// Demoting a user the provider still reports as admin only lasts
+/// until their next login there, which grants (and owns) it again.
+///
+/// [UserExternalLogin::admin]: komodo_client::entities::user::UserExternalLogin::admin
 impl Resolve<WriteArgs> for UpdateUserAdmin {
   #[instrument(
     "UpdateUserAdmin",
@@ -40,7 +56,15 @@ impl Resolve<WriteArgs> for UpdateUserAdmin {
         anyhow!("Only super admins can call this method.").into(),
       );
     }
-    let user = find_one_by_id(&db_client().users, &self.user_id)
+    // Serializes with the login syncs, which read-modify-write
+    // the external logins and the admin flag. They lock on the
+    // stored (lowercase hex) id, which also parses from uppercase.
+    let user_id = ObjectId::from_str(&self.user_id)
+      .context("Invalid user id")
+      .status_code(StatusCode::BAD_REQUEST)?
+      .to_hex();
+    let _lock = lock_user(&user_id).await;
+    let user = find_one_by_id(&db_client().users, &user_id)
       .await
       .context("failed to query mongo for user")?
       .context("did not find user with given id")?;
@@ -55,13 +79,37 @@ impl Resolve<WriteArgs> for UpdateUserAdmin {
       return Err(anyhow!("Cannot update other super admins").into());
     }
 
+    if user.is_workload() {
+      return Err(
+        anyhow!(
+          "The access of a Workload user is defined by its trusted issuer rule."
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+
+    // No login owns the admin status any more. The whole list
+    // is written, positional array updates aren't available
+    // on every supported backend.
+    let mut logins = user.external_logins;
+    for login in &mut logins {
+      login.admin = false;
+    }
+    let logins = to_bson(&logins)
+      .context("Failed to serialize user external logins")?;
+
     update_one_by_id(
       &db_client().users,
-      &self.user_id,
-      doc! { "$set": { "admin": self.admin } },
+      &user_id,
+      doc! { "$set": {
+        "admin": self.admin,
+        "external_logins": logins,
+        "updated_at": komodo_timestamp(),
+      } },
       None,
     )
-    .await?;
+    .await
+    .context("Failed to update user admin status on database")?;
 
     Ok(UpdateUserAdminResponse {})
   }
@@ -110,6 +158,16 @@ impl Resolve<WriteArgs> for UpdateUserBasePermissions {
       return Err(anyhow!(
         "Only super admins can use this method to update other admins permissions"
       ).into());
+    }
+    if user.is_workload()
+      && (create_servers.is_some() || create_builds.is_some())
+    {
+      return Err(
+        anyhow!(
+          "The access of a Workload user is defined by its trusted issuer rule."
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
     }
     let mut update_doc = Document::new();
     if let Some(enabled) = enabled {
@@ -162,6 +220,14 @@ impl Resolve<WriteArgs> for UpdatePermissionOnResourceType {
     // Some extra checks if user target is an actual User
     if let UserTarget::User(user_id) = &user_target {
       let user = get_user(user_id).await?;
+      if user.is_workload() {
+        return Err(
+          anyhow!(
+            "The access of a Workload user is defined by its trusted issuer rule."
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
       if user.admin {
         return Err(
           anyhow!(
@@ -240,6 +306,14 @@ impl Resolve<WriteArgs> for UpdatePermissionOnTarget {
     // Some extra checks relevant if user target is an actual User
     if let UserTarget::User(user_id) = &user_target {
       let user = get_user(user_id).await?;
+      if user.is_workload() {
+        return Err(
+          anyhow!(
+            "The access of a Workload user is defined by its trusted issuer rule."
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
       if !user.enabled {
         return Err(anyhow!("user not enabled").into());
       }

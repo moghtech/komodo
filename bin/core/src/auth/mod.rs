@@ -6,32 +6,32 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow};
-use async_timing_util::{
-  Timelength, get_timelength_in_ms, unix_timestamp_ms,
-};
+use async_timing_util::{Timelength, get_timelength_in_ms};
 use database::{
-  bson::{Document, doc, oid::ObjectId, to_bson},
+  bson::{doc, oid::ObjectId},
   mungos::by_id::update_one_by_id,
 };
 use komodo_client::entities::{
-  komodo_timestamp, optional_str,
-  user::{NewUserParams, User, UserConfig, UserConfigVariant},
+  komodo_timestamp,
+  user::{NewUserParams, User, UserConfig},
 };
 use mogh_auth_client::{
-  api::login::LoginProvider,
-  config::{NamedOauthConfig, OidcConfig},
+  config::{ExternalLoginProvider, TrustedIssuer},
   passkey::Passkey,
 };
 use mogh_auth_server::{
-  AuthImpl,
+  AuthImpl, Login, RequestAuthentication,
   api_key::{AuthApiKey, BoxAuthApiKey},
-  middleware::verify_api_key_secret,
+  middleware::{
+    check_api_key_cidr_whitelist, get_jwt_user_id,
+    verify_api_key_secret,
+  },
   provider::{
-    jwt::JwtProvider, oidc::SubjectIdentifier,
-    passkey::PasskeyProvider,
+    external::ExternalLoginInfo, jwt::JwtProvider,
+    passkey::PasskeyProvider, workload::WorkloadIdentity,
   },
   rand::random_string,
-  user::{AuthUserImpl, BoxAuthUser},
+  user::BoxAuthUser,
 };
 use mogh_error::{AddStatusCode, AddStatusCodeError, StatusCode};
 use mogh_pki::RotatableKeyPair;
@@ -39,10 +39,11 @@ use mogh_rate_limit::RateLimiter;
 
 use crate::{
   config::{core_config, core_keys},
+  encryption::{
+    self, USER_PASSKEY, USER_TOTP_RECOVERY_CODES, USER_TOTP_SECRET,
+  },
   helpers::{
-    query::{
-      find_github_user, find_google_user, find_oidc_user, get_user,
-    },
+    query::get_user,
     validations::{
       validate_api_key_name, validate_password, validate_username,
     },
@@ -51,8 +52,17 @@ use crate::{
 };
 
 mod api_key;
+mod external;
+mod load_cache;
+mod login_provider;
+mod trusted_issuer;
+mod user;
+mod workload;
 
+pub mod audit;
 pub mod middleware;
+
+pub use user::{AuthUser, CidrUser};
 
 pub static JWT_PROVIDER: LazyLock<JwtProvider> =
   LazyLock::new(|| {
@@ -98,52 +108,100 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
     )
   });
 
-pub struct AuthUser(User);
-
-impl AuthUserImpl for AuthUser {
-  fn id(&self) -> &str {
-    &self.0.id
-  }
-
-  fn username(&self) -> &str {
-    &self.0.username
-  }
-
-  fn hashed_password(&self) -> Option<&str> {
-    if let UserConfig::Local { password } = &self.0.config {
-      optional_str(password)
-    } else if let Some(UserConfig::Local { password }) =
-      self.0.linked_logins.get(UserConfigVariant::Local)
-    {
-      optional_str(password)
-    } else {
-      None
+/// Authenticates the request credentials to a user id,
+/// without loading the user.
+///
+/// - Jwt: validated (signature, expiry, iss / aud).
+/// - Api key: expiry checked, secret bcrypt verified,
+///   and the api key cidr whitelist enforced against `ip`.
+/// - Public key: not supported for Komodo users.
+pub async fn resolve_user_id(
+  auth: RequestAuthentication,
+  ip: IpAddr,
+) -> mogh_error::Result<String> {
+  match auth {
+    RequestAuthentication::Jwt(jwt) => {
+      get_jwt_user_id(&KomodoAuthImpl, &jwt)
     }
+    RequestAuthentication::ApiKey { key, secret } => {
+      let api_key = KomodoAuthImpl.get_api_key(key, secret).await?;
+      check_api_key_cidr_whitelist(api_key.as_ref(), ip)?;
+      Ok(api_key.user_id().to_string())
+    }
+    RequestAuthentication::PublicKey(_) => Err(
+      api_key_v2_unsupported().status_code(StatusCode::UNAUTHORIZED),
+    ),
   }
+}
 
-  fn passkey(&self) -> Option<Passkey> {
-    let passkey = self.0.passkey.passkey.as_ref()?;
-    serde_json::from_str(&serde_json::to_string(passkey).ok()?)
-      .inspect_err(|e| {
-        warn!(
-          "User {} ({}) | Invalid passkey on database | {e:?}",
-          self.username(),
-          self.id(),
-        )
-      })
-      .ok()
-  }
+/// Loads the user with decrypted 2fa credentials for the auth server.
+async fn load_auth_user(
+  user: User,
+) -> mogh_error::Result<BoxAuthUser> {
+  let user_id = user.id.clone();
+  let user = AuthUser::load(user)
+    .inspect_err(|e| {
+      error!("Failed to load credentials of user {user_id} | {e:#}")
+    })
+    .context(
+      "Failed to load the users credentials. \
+      An admin can reset the users 2fa if this persists.",
+    )
+    .status_code(StatusCode::INTERNAL_SERVER_ERROR)?;
+  Ok(Box::new(user) as BoxAuthUser)
+}
 
-  fn totp_secret(&self) -> Option<&str> {
-    optional_str(&self.0.totp.secret)
-  }
+/// Runs the startup maintenance of the auth state:
+/// the workload users of the trusted issuers, and the links
+/// to login providers which no longer exist. Failures are logged.
+pub async fn startup_checks() {
+  trusted_issuer::sync_static_workload_users().await;
+  prune_orphan_links().await;
+}
 
-  fn hashed_totp_recovery_codes(&self) -> &[String] {
-    &self.0.totp.recovery_codes
-  }
-
-  fn external_skip_2fa(&self) -> bool {
-    self.0.external_skip_2fa
+/// Removes users links to stored login providers which no longer
+/// exist (eg. deleted directly on the database). The links to the
+/// providers of the Core config (reserved ids) are always kept,
+/// they are only missing while the provider is disabled.
+async fn prune_orphan_links() {
+  let stored = match login_provider::list_providers().await {
+    Ok(stored) => stored,
+    Err(e) => {
+      warn!(
+        "Failed to list login providers to prune user links | {:#}",
+        e.error
+      );
+      return;
+    }
+  };
+  let provider_ids = match db_client()
+    .users
+    .distinct("external_logins.provider_id", doc! {})
+    .await
+  {
+    Ok(ids) => ids,
+    Err(e) => {
+      warn!("Failed to query user login providers | {e:#}");
+      return;
+    }
+  };
+  for provider_id in provider_ids {
+    let Some(provider_id) = provider_id.as_str() else {
+      continue;
+    };
+    if login_provider::is_reserved_id(provider_id)
+      || stored.iter().any(|provider| provider.id == provider_id)
+    {
+      continue;
+    }
+    match login_provider::remove_provider_links(provider_id).await {
+      Ok(count) => info!(
+        "Removed {count} user link(s) to deleted login provider {provider_id}"
+      ),
+      Err(e) => warn!(
+        "Failed to remove user links to deleted login provider {provider_id} | {e:#}"
+      ),
+    }
   }
 }
 
@@ -168,23 +226,36 @@ impl AuthImpl for KomodoAuthImpl {
     &POST_LINK_REDIRECT
   }
 
+  fn external_login_error_redirect(&self) -> Option<&str> {
+    // 'disableAutoLogin' stops an auto redirect
+    // to the provider from looping on the error.
+    static LOGIN_ERROR_REDIRECT: LazyLock<String> =
+      LazyLock::new(|| {
+        format!("{}/login?disableAutoLogin=true", core_config().host)
+      });
+    Some(&LOGIN_ERROR_REDIRECT)
+  }
+
+  fn reauthentication_window_secs(&self) -> u64 {
+    core_config().reauthentication_window_seconds
+  }
+
   fn get_user(
     &self,
     user_id: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthUser>>
   {
     Box::pin(async move {
-      Ok(Box::new(AuthUser(
-        get_user(&user_id)
-          .await
-          .status_code(StatusCode::NOT_FOUND)?,
-      )) as BoxAuthUser)
+      let user = get_user(&user_id)
+        .await
+        .status_code(StatusCode::NOT_FOUND)?;
+      load_auth_user(user).await
     })
   }
 
   fn handle_request_authentication(
     &self,
-    auth: mogh_auth_server::RequestAuthentication,
+    auth: RequestAuthentication,
     ip: IpAddr,
     require_user_enabled: bool,
     mut req: axum::extract::Request,
@@ -203,11 +274,42 @@ impl AuthImpl for KomodoAuthImpl {
     })
   }
 
+  /// Used by the auth management api. Disabled users are refused,
+  /// and the user is recorded for the audit of the request.
+  fn get_user_id_from_request_authentication(
+    &self,
+    auth: RequestAuthentication,
+    ip: IpAddr,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
+    Box::pin(async move {
+      let user_id = resolve_user_id(auth, ip).await?;
+      let user = get_user(&user_id)
+        .await
+        .status_code(StatusCode::UNAUTHORIZED)?;
+      if !user.enabled {
+        return Err(
+          anyhow!("Invalid user credentials")
+            .status_code(StatusCode::UNAUTHORIZED),
+        );
+      }
+      audit::set_actor(&user_id);
+      Ok(user_id)
+    })
+  }
+
   fn no_users_exist(
     &self,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<bool>> {
     Box::pin(async {
-      Ok(db_client().users.find_one(Document::new()).await?.is_none())
+      // Workload users don't count, a token exchange
+      // must never take the first users super admin.
+      Ok(
+        db_client()
+          .users
+          .find_one(doc! { "config.type": { "$ne": "Workload" } })
+          .await?
+          .is_none(),
+      )
     })
   }
 
@@ -226,11 +328,20 @@ impl AuthImpl for KomodoAuthImpl {
       .unwrap_or(config.disable_user_registration)
   }
 
-  fn oidc_registration_disabled(&self) -> bool {
+  fn external_registration_disabled(
+    &self,
+    provider: &ExternalLoginProvider,
+  ) -> bool {
     let config = core_config();
-    config
-      .disable_oidc_user_registration
-      .unwrap_or(config.disable_user_registration)
+    provider.registration_disabled
+      || if provider.id == "oidc" && provider.slug.is_empty() {
+        // The OIDC provider of the Core config.
+        config
+          .disable_oidc_user_registration
+          .unwrap_or(config.disable_user_registration)
+      } else {
+        config.disable_user_registration
+      }
   }
 
   fn validate_username(
@@ -264,6 +375,16 @@ impl AuthImpl for KomodoAuthImpl {
     &GENERAL_RATE_LIMITER
   }
 
+  fn record_login(
+    &self,
+    login: Login,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      audit::record_login(login).await;
+      Ok(())
+    })
+  }
+
   // ==============
   // = LOCAL AUTH =
   // ==============
@@ -291,7 +412,7 @@ impl AuthImpl for KomodoAuthImpl {
         config: UserConfig::Local {
           password: hashed_password,
         },
-        updated_at: unix_timestamp_ms() as i64,
+        updated_at: komodo_timestamp(),
       });
       let user_id = db_client()
         .users
@@ -313,12 +434,14 @@ impl AuthImpl for KomodoAuthImpl {
     mogh_error::Result<Option<BoxAuthUser>>,
   > {
     Box::pin(async move {
-      let user = db_client()
+      let Some(user) = db_client()
         .users
         .find_one(doc! { "username": &username })
         .await?
-        .map(|user| Box::new(AuthUser(user)) as BoxAuthUser);
-      Ok(user)
+      else {
+        return Ok(None);
+      };
+      load_auth_user(user).await.map(Some)
     })
   }
 
@@ -359,316 +482,158 @@ impl AuthImpl for KomodoAuthImpl {
     })
   }
 
-  // =============
-  // = OIDC AUTH =
-  // =============
-
-  fn oidc_config(&self) -> Option<&OidcConfig> {
-    static OIDC_CONFIG: LazyLock<OidcConfig> = LazyLock::new(|| {
-      let config = core_config();
-      OidcConfig {
-        enabled: config.oidc_enabled,
-        provider: config.oidc_provider.clone(),
-        redirect_host: config.oidc_redirect_host.clone(),
-        client_id: config.oidc_client_id.clone(),
-        client_secret: config.oidc_client_secret.clone(),
-        use_full_email: config.oidc_use_full_email,
-        additional_audiences: config
-          .oidc_additional_audiences
-          .clone(),
-        auto_redirect: config.oidc_auto_redirect,
-      }
-    });
-    Some(&OIDC_CONFIG)
-  }
-
-  fn find_user_with_oidc_subject(
-    &self,
-    subject: SubjectIdentifier,
-  ) -> mogh_auth_server::DynFuture<
-    mogh_error::Result<Option<BoxAuthUser>>,
-  > {
-    Box::pin(async move {
-      let user = find_oidc_user(&subject)
-        .await
-        .status_code(StatusCode::NOT_FOUND)?
-        .map(|user| Box::new(AuthUser(user)) as BoxAuthUser);
-      Ok(user)
-    })
-  }
-
-  fn sign_up_oidc_user(
-    &self,
-    username: String,
-    subject: SubjectIdentifier,
-    no_users_exist: bool,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
-    Box::pin(async move {
-      let user = User::new(NewUserParams {
-        username,
-        enabled: no_users_exist || core_config().enable_new_users,
-        admin: no_users_exist,
-        super_admin: no_users_exist,
-        config: UserConfig::Oidc {
-          provider: core_config().oidc_provider.clone(),
-          user_id: subject.to_string(),
-        },
-        updated_at: komodo_timestamp(),
-      });
-
-      let user_id = db_client()
-        .users
-        .insert_one(user)
-        .await
-        .context("failed to create user on database")?
-        .inserted_id
-        .as_object_id()
-        .context("inserted_id is not ObjectId")?
-        .to_string();
-
-      Ok(user_id)
-    })
-  }
-
-  fn link_oidc_login(
+  fn unlink_local_login(
     &self,
     user_id: String,
-    subject: SubjectIdentifier,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async move {
-      let user = get_user(&user_id).await?;
-
-      if let UserConfig::Oidc { .. } = &user.config {
-        return Err(anyhow!(
-          "User is primary Oidc user, cannot link another Oidc login."
-        ).status_code(StatusCode::UNAUTHORIZED));
-      }
-
-      let oidc_provider = &core_config().oidc_provider;
-      let oidc_user_id = subject.as_str();
-
-      let update = doc! {
-        "$set": {
-          "linked_logins.Oidc.type": "Oidc",
-          "linked_logins.Oidc.data.provider": oidc_provider,
-          "linked_logins.Oidc.data.user_id": oidc_user_id,
-        }
-      };
-
-      update_one_by_id(&db_client().users, &user_id, update, None)
-        .await
-        .context(
-          "Failed to link OIDC login to existing user on database",
-        )?;
-
-      Ok(())
-    })
+    Box::pin(external::unlink_local_login(user_id))
   }
 
-  // ===============
-  // = GITHUB AUTH =
-  // ===============
+  // ==================
+  // = EXTERNAL LOGIN =
+  // ==================
 
-  fn github_config(&self) -> Option<&NamedOauthConfig> {
-    Some(&core_config().github_oauth)
+  fn static_external_providers(&self) -> Vec<ExternalLoginProvider> {
+    login_provider::static_providers()
   }
 
-  fn find_user_with_github_id(
+  fn list_external_providers(
     &self,
-    github_id: String,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<Vec<ExternalLoginProvider>>,
+  > {
+    Box::pin(login_provider::list_providers())
+  }
+
+  fn get_external_provider(
+    &self,
+    id: String,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<Option<ExternalLoginProvider>>,
+  > {
+    Box::pin(login_provider::get_provider(id))
+  }
+
+  fn create_external_provider(
+    &self,
+    provider: ExternalLoginProvider,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(login_provider::create_provider(provider))
+  }
+
+  fn update_external_provider(
+    &self,
+    provider: ExternalLoginProvider,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(login_provider::update_provider(provider))
+  }
+
+  fn delete_external_provider(
+    &self,
+    id: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(login_provider::delete_provider(id))
+  }
+
+  fn find_user_with_external_login(
+    &self,
+    provider_id: String,
+    external_id: String,
   ) -> mogh_auth_server::DynFuture<
     mogh_error::Result<Option<BoxAuthUser>>,
   > {
     Box::pin(async move {
-      Ok(
-        find_github_user(&github_id)
-          .await?
-          .map(|user| Box::new(AuthUser(user)) as BoxAuthUser),
+      let Some(user) = external::find_user_with_external_login(
+        &provider_id,
+        &external_id,
       )
+      .await?
+      else {
+        return Ok(None);
+      };
+      load_auth_user(user).await.map(Some)
     })
   }
 
-  fn sign_up_github_user(
+  fn sign_up_external_user(
     &self,
     username: String,
-    github_id: String,
-    avatar_url: String,
+    info: ExternalLoginInfo,
     no_users_exist: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
-    Box::pin(async move {
-      let user = User::new(NewUserParams {
-        username,
-        enabled: no_users_exist || core_config().enable_new_users,
-        admin: no_users_exist,
-        super_admin: no_users_exist,
-        config: UserConfig::Github {
-          github_id,
-          avatar: avatar_url,
-        },
-        updated_at: komodo_timestamp(),
-      });
-
-      let user_id = db_client()
-        .users
-        .insert_one(user)
-        .await
-        .context("Failed to create user on mongo")?
-        .inserted_id
-        .as_object_id()
-        .context("inserted_id is not ObjectId")?
-        .to_string();
-
-      Ok(user_id)
-    })
+    Box::pin(external::sign_up_external_user(
+      username,
+      info,
+      no_users_exist,
+    ))
   }
 
-  fn link_github_login(
+  fn sync_external_user(
     &self,
     user_id: String,
-    github_id: String,
-    avatar_url: String,
+    info: ExternalLoginInfo,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async move {
-      let user = get_user(&user_id).await?;
-
-      if let UserConfig::Github { .. } = &user.config {
-        return Err(anyhow!(
-          "User is primary Github user, cannot link another Github login."
-        ).status_code(StatusCode::UNAUTHORIZED));
-      }
-
-      let update = doc! {
-        "$set": {
-          "linked_logins.Github.type": "Github",
-          "linked_logins.Github.data.github_id": &github_id,
-          "linked_logins.Github.data.avatar": &avatar_url,
-        }
-      };
-
-      update_one_by_id(&db_client().users, &user_id, update, None)
-        .await
-        .context(
-          "Failed to link Github login to existing user on database",
-        )?;
-
-      Ok(())
-    })
+    Box::pin(external::sync_external_user(user_id, info))
   }
 
-  // ===============
-  // = GOOGLE AUTH =
-  // ===============
-
-  fn google_config(&self) -> Option<&NamedOauthConfig> {
-    Some(&core_config().google_oauth)
-  }
-
-  fn find_user_with_google_id(
+  fn link_external_login(
     &self,
-    google_id: String,
+    user_id: String,
+    info: ExternalLoginInfo,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(external::link_external_login(user_id, info))
+  }
+
+  fn unlink_external_login(
+    &self,
+    user_id: String,
+    provider_id: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(external::unlink_external_login(user_id, provider_id))
+  }
+
+  // =====================
+  // = WORKLOAD IDENTITY =
+  // =====================
+
+  fn static_trusted_issuers(&self) -> Vec<TrustedIssuer> {
+    trusted_issuer::static_issuers()
+  }
+
+  fn list_trusted_issuers(
+    &self,
   ) -> mogh_auth_server::DynFuture<
-    mogh_error::Result<Option<BoxAuthUser>>,
+    mogh_error::Result<Vec<TrustedIssuer>>,
   > {
-    Box::pin(async move {
-      Ok(
-        find_google_user(&google_id)
-          .await?
-          .map(|user| Box::new(AuthUser(user)) as BoxAuthUser),
-      )
-    })
+    Box::pin(trusted_issuer::list_issuers())
   }
 
-  fn sign_up_google_user(
+  fn create_trusted_issuer(
     &self,
-    username: String,
-    google_id: String,
-    avatar_url: String,
-    no_users_exist: bool,
+    issuer: TrustedIssuer,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(trusted_issuer::create_issuer(issuer))
+  }
+
+  fn update_trusted_issuer(
+    &self,
+    issuer: TrustedIssuer,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(trusted_issuer::update_issuer(issuer))
+  }
+
+  fn delete_trusted_issuer(
+    &self,
+    id: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(trusted_issuer::delete_issuer(id))
+  }
+
+  fn get_or_create_workload_user(
+    &self,
+    identity: WorkloadIdentity,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
-    Box::pin(async move {
-      let user = User::new(NewUserParams {
-        username,
-        enabled: no_users_exist || core_config().enable_new_users,
-        admin: no_users_exist,
-        super_admin: no_users_exist,
-        config: UserConfig::Google {
-          google_id,
-          avatar: avatar_url,
-        },
-        updated_at: komodo_timestamp(),
-      });
-
-      let user_id = db_client()
-        .users
-        .insert_one(user)
-        .await
-        .context("Failed to create user on mongo")?
-        .inserted_id
-        .as_object_id()
-        .context("inserted_id is not ObjectId")?
-        .to_string();
-
-      Ok(user_id)
-    })
-  }
-
-  fn link_google_login(
-    &self,
-    user_id: String,
-    google_id: String,
-    avatar_url: String,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async move {
-      let user = get_user(&user_id).await?;
-
-      if let UserConfig::Google { .. } = &user.config {
-        return Err(anyhow!(
-          "User is primary Google user, cannot link another Google login."
-        ).status_code(StatusCode::UNAUTHORIZED));
-      }
-
-      let update = doc! {
-        "$set": {
-          "linked_logins.Google.type": "Google",
-          "linked_logins.Google.data.google_id": &google_id,
-          "linked_logins.Google.data.avatar": &avatar_url,
-        }
-      };
-
-      update_one_by_id(&db_client().users, &user_id, update, None)
-        .await
-        .context(
-          "Failed to link Google login to existing user on database",
-        )?;
-
-      Ok(())
-    })
-  }
-
-  // ==========
-  // = UNLINK =
-  // ==========
-
-  fn unlink_login(
-    &self,
-    user_id: String,
-    provider: LoginProvider,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async move {
-      let field = format!("linked_logins.{provider}");
-
-      let update = doc! {
-        "$unset": {
-          field: ""
-        }
-      };
-
-      update_one_by_id(&db_client().users, &user_id, update, None)
-        .await
-        .context("Failed to unlink third partly login on database")?;
-
-      Ok(())
-    })
+    Box::pin(workload::get_or_create_workload_user(identity))
   }
 
   // ===============
@@ -682,8 +647,10 @@ impl AuthImpl for KomodoAuthImpl {
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
       let update = if let Some(passkey) = passkey {
-        let passkey = to_bson(&passkey)
-          .context("Failed to serialize passkey to BSON")?;
+        let passkey = serde_json::to_string(&passkey)
+          .context("Failed to serialize passkey")?;
+        let passkey =
+          encryption::seal(&passkey, USER_PASSKEY, &user_id)?;
         doc! {
           "$set": {
             "passkey.passkey": passkey,
@@ -720,6 +687,14 @@ impl AuthImpl for KomodoAuthImpl {
     hashed_recovery_codes: Vec<String>,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
+      let totp_secret =
+        encryption::seal(&totp_secret, USER_TOTP_SECRET, &user_id)?;
+      let recovery_codes = hashed_recovery_codes
+        .iter()
+        .map(|code| {
+          encryption::seal(code, USER_TOTP_RECOVERY_CODES, &user_id)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
       update_one_by_id(
         &db_client().users,
         &user_id,
@@ -727,7 +702,7 @@ impl AuthImpl for KomodoAuthImpl {
           "$set": {
             "totp.secret": totp_secret,
             "totp.confirmed_at": komodo_timestamp(),
-            "totp.recovery_codes": hashed_recovery_codes,
+            "totp.recovery_codes": recovery_codes,
           }
         },
         None,
@@ -799,20 +774,38 @@ impl AuthImpl for KomodoAuthImpl {
     hashed_code: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
-      update_one_by_id(
-        &db_client().users,
-        &user_id,
-        doc! {
-          "$pull": {
-            "totp.recovery_codes": hashed_code,
-          }
-        },
-        None,
-      )
-      .await
-      .context(
-        "Failed to remove used totp recovery code on database",
-      )?;
+      // The codes are stored encrypted (with random nonces),
+      // so find the stored value of the used code first.
+      let id = ObjectId::from_str(&user_id)
+        .context("User id is not valid ObjectId")?;
+      let user = get_user(&user_id).await?;
+      let stored = user
+        .totp
+        .recovery_codes
+        .iter()
+        .find(|stored| {
+          encryption::open(stored, USER_TOTP_RECOVERY_CODES, &user_id)
+            .is_ok_and(|code| code.as_str() == hashed_code)
+        })
+        .context("Invalid recovery code")
+        .status_code(StatusCode::UNAUTHORIZED)?;
+      // Only the request which removes the code may use it.
+      let res = db_client()
+        .users
+        .update_one(
+          doc! { "_id": id, "totp.recovery_codes": stored },
+          doc! { "$pull": { "totp.recovery_codes": stored } },
+        )
+        .await
+        .context(
+          "Failed to remove used totp recovery code on database",
+        )?;
+      if res.modified_count != 1 {
+        return Err(
+          anyhow!("Recovery code already used")
+            .status_code(StatusCode::UNAUTHORIZED),
+        );
+      }
       Ok(())
     })
   }

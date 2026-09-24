@@ -9,7 +9,8 @@ use komodo_client::{
     FindUser, FindUserResponse, GetUsername, GetUsernameResponse,
     ListApiKeys, ListApiKeysForServiceUser,
     ListApiKeysForServiceUserResponse, ListApiKeysResponse,
-    ListUsers, ListUsersResponse,
+    ListLoginRecords, ListLoginRecordsResponse, ListUsers,
+    ListUsersResponse,
   },
   entities::user::{UserConfig, admin_service_user},
 };
@@ -36,15 +37,9 @@ impl Resolve<ReadArgs> for GetUsername {
       .context("failed at mongo query for user")?
       .context("no user found with id")?;
 
-    let avatar = match user.config {
-      UserConfig::Github { avatar, .. } => Some(avatar),
-      UserConfig::Google { avatar, .. } => Some(avatar),
-      _ => None,
-    };
-
     Ok(GetUsernameResponse {
+      avatar: user.avatar().map(str::to_string),
       username: user.username,
-      avatar,
     })
   }
 }
@@ -117,6 +112,51 @@ impl Resolve<ReadArgs> for ListApiKeys {
     })
     .collect();
     Ok(api_keys)
+  }
+}
+
+const LOGIN_RECORDS_PAGE_SIZE: i64 = 100;
+
+impl Resolve<ReadArgs> for ListLoginRecords {
+  async fn resolve(
+    self,
+    ReadArgs { user }: &ReadArgs,
+  ) -> mogh_error::Result<ListLoginRecordsResponse> {
+    let mut filter = doc! {};
+    if user.admin {
+      if let Some(target) = &self.user {
+        filter.insert("user_id", get_user(target).await?.id);
+      }
+    } else {
+      // Non admins only see their own logins.
+      filter.insert("user_id", &user.id);
+    }
+    if let Some(provider_id) = &self.provider_id {
+      filter.insert("kind.data.provider_id", provider_id);
+    }
+    if let Some(issuer_id) = &self.issuer_id {
+      filter.insert("kind.data.issuer_id", issuer_id);
+    }
+    let mut records = find_collect(
+      &db_client().login_records,
+      filter,
+      FindOptions::builder()
+        .sort(doc! { "ts": -1 })
+        .skip(self.page as u64 * LOGIN_RECORDS_PAGE_SIZE as u64)
+        // One more, to know whether there is a next page.
+        .limit(LOGIN_RECORDS_PAGE_SIZE + 1)
+        .build(),
+    )
+    .await
+    .context("Failed to query database for login records")?;
+    let next_page = if records.len() as i64 > LOGIN_RECORDS_PAGE_SIZE
+    {
+      records.truncate(LOGIN_RECORDS_PAGE_SIZE as usize);
+      Some(self.page + 1)
+    } else {
+      None
+    };
+    Ok(ListLoginRecordsResponse { records, next_page })
   }
 }
 

@@ -1,0 +1,133 @@
+use anyhow::Context as _;
+use komodo_client::entities::{JsonValue, user::User};
+use mogh_auth_client::passkey::Passkey;
+use mogh_auth_server::user::AuthUserImpl;
+use zeroize::Zeroizing;
+
+use crate::encryption::{
+  self, USER_PASSKEY, USER_TOTP_RECOVERY_CODES, USER_TOTP_SECRET,
+};
+
+/// The [User] as the auth server sees it, with its
+/// 2fa credentials decrypted.
+pub struct AuthUser {
+  user: User,
+  totp_secret: Option<Zeroizing<String>>,
+  totp_recovery_codes: Vec<String>,
+  passkey: Option<Passkey>,
+}
+
+impl AuthUser {
+  /// Decrypts the users 2fa credentials.
+  ///
+  /// This fails closed: the auth server treats a user without
+  /// passkey and TOTP secret as not enrolled in 2fa, so credentials
+  /// which can't be decrypted or parsed must refuse the login,
+  /// never skip the second factor. An admin can clear the 2fa of
+  /// a user locked out this way with `km update user <user> clear-2fa`.
+  pub fn load(user: User) -> anyhow::Result<AuthUser> {
+    let totp_secret = if user.totp.secret.is_empty() {
+      None
+    } else {
+      Some(
+        encryption::open(
+          &user.totp.secret,
+          USER_TOTP_SECRET,
+          &user.id,
+        )
+        .context("Failed to decrypt the users TOTP secret")?,
+      )
+    };
+    let totp_recovery_codes = user
+      .totp
+      .recovery_codes
+      .iter()
+      .map(|code| {
+        encryption::open(code, USER_TOTP_RECOVERY_CODES, &user.id)
+          .map(|code| code.to_string())
+      })
+      .collect::<anyhow::Result<Vec<_>>>()
+      .context("Failed to decrypt the users TOTP recovery codes")?;
+    let passkey = match &user.passkey.passkey {
+      None | Some(JsonValue::Null) => None,
+      Some(JsonValue::String(sealed)) if sealed.is_empty() => None,
+      Some(JsonValue::String(sealed)) => {
+        let passkey =
+          encryption::open(sealed, USER_PASSKEY, &user.id)
+            .context("Failed to decrypt the users passkey")?;
+        Some(
+          serde_json::from_str(&passkey)
+            .context("Invalid passkey on database")?,
+        )
+      }
+      // Stored before passkeys were encrypted,
+      // until the startup sweep encrypts it.
+      Some(passkey) => Some(
+        serde_json::from_value(passkey.clone())
+          .context("Invalid passkey on database")?,
+      ),
+    };
+    Ok(AuthUser {
+      user,
+      totp_secret,
+      totp_recovery_codes,
+      passkey,
+    })
+  }
+}
+
+impl AuthUserImpl for AuthUser {
+  fn id(&self) -> &str {
+    &self.user.id
+  }
+
+  fn username(&self) -> &str {
+    &self.user.username
+  }
+
+  fn hashed_password(&self) -> Option<&str> {
+    self.user.hashed_password()
+  }
+
+  fn passkey(&self) -> Option<Passkey> {
+    self.passkey.clone()
+  }
+
+  fn totp_secret(&self) -> Option<&str> {
+    self.totp_secret.as_deref().map(String::as_str)
+  }
+
+  fn hashed_totp_recovery_codes(&self) -> &[String] {
+    &self.totp_recovery_codes
+  }
+
+  fn external_skip_2fa(&self) -> bool {
+    self.user.external_skip_2fa
+  }
+
+  /// Managing login providers and trusted issuers is equivalent
+  /// to full control of Komodo (a provider can sign up admins),
+  /// so it is left to super admins.
+  fn is_admin(&self) -> bool {
+    self.user.enabled && self.user.super_admin
+  }
+
+  fn is_workload(&self) -> bool {
+    self.user.is_workload()
+  }
+}
+
+/// Only for the user CIDR whitelist check in the request
+/// middleware, which needs none of the credentials.
+/// Never hand this to the auth server: it reports no 2fa.
+pub struct CidrUser(pub User);
+
+impl AuthUserImpl for CidrUser {
+  fn id(&self) -> &str {
+    &self.0.id
+  }
+
+  fn username(&self) -> &str {
+    &self.0.username
+  }
+}

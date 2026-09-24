@@ -7,7 +7,11 @@ use mogh_server::{
   ui::serve_static_ui,
 };
 
-use crate::{auth::KomodoAuthImpl, config::core_config, ts_client};
+use crate::{
+  auth::{self, KomodoAuthImpl},
+  config::core_config,
+  ts_client,
+};
 
 pub mod execute;
 pub mod read;
@@ -28,7 +32,11 @@ pub fn app() -> Router {
   Router::new()
     .merge(openapi::serve_docs())
     .route("/version", get(|| async { env!("CARGO_PKG_VERSION") }))
-    .nest("/auth", mogh_auth_server::api::router::<KomodoAuthImpl>())
+    .nest(
+      "/auth",
+      mogh_auth_server::api::router::<KomodoAuthImpl>()
+        .layer(axum::middleware::from_fn(auth::audit::layer)),
+    )
     .nest("/user", user_router())
     .nest("/read", read::router())
     .nest("/write", write::router())

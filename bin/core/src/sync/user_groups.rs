@@ -264,10 +264,13 @@ pub async fn get_updates_for_execution(
     return Ok((to_create, to_update, to_delete));
   }
 
+  // Workload users memberships are defined by their trusted
+  // issuer rule, they are left out of syncs (and kept by SetUsersInUserGroup).
   let id_to_user = find_collect(&db_client().users, None, None)
     .await
     .context("failed to query db for Users")?
     .into_iter()
+    .filter(|user| !user.is_workload())
     .map(|user| (user.id.clone(), user))
     .collect::<HashMap<_, _>>();
 
@@ -1030,9 +1033,12 @@ pub async fn convert_user_groups(
 ) -> anyhow::Result<()> {
   let db = db_client();
 
+  // Workload users memberships are defined by their
+  // trusted issuer rule, they are left out of syncs.
   let usernames = find_collect(&db.users, None, None)
     .await?
     .into_iter()
+    .filter(|user| !user.is_workload())
     .map(|user| (user.id, user.username))
     .collect::<HashMap<_, _>>();
 
