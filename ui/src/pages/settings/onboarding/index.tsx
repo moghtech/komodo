@@ -19,7 +19,7 @@ import { Section } from "mogh_ui";
 import NewOnboardingKey from "./new";
 
 export default function SettingsOnboardingKeys() {
-  useSetTitle("Onboarding");
+  useSetTitle("Onboard");
   const { data } = useRead("ListOnboardingKeys", {});
   const keys = data ?? [];
   const invalidate = useInvalidate();

@@ -184,6 +184,15 @@ export function useOmniSearch(opened: boolean) {
               nav("/settings");
             },
           },
+          user?.admin && {
+            id: "Onboard",
+            label: "Onboard",
+            leftSection: <ICONS.OnboardingKey size="1.3rem" />,
+            onClick: () => {
+              setSettingsView("Onboard");
+              nav("/settings");
+            },
+          },
         ].filter((item) => {
           if (!item) return;
           const label = item.label.toLowerCase();

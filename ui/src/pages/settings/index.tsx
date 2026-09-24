@@ -64,7 +64,7 @@ export default function Settings() {
       hidden: !loginAccess,
     },
     {
-      value: "Onboarding",
+      value: "Onboard",
       content: <SettingsOnboardingKeys />,
       icon: ICONS.OnboardingKey,
       hidden: !admin,
