@@ -1,12 +1,9 @@
-use anyhow::Context;
 use database::mongo_indexed::doc;
-use database::mungos::{
-  find::find_collect, mongodb::options::FindOptions,
-};
+use database::mungos::mongodb::options::FindOptions;
 use komodo_client::api::read::*;
 use mogh_resolver::Resolve;
 
-use crate::{helpers::query::get_variable, state::db_client};
+use crate::helpers::query::{get_variable, list_variables};
 
 use super::ReadArgs;
 
@@ -29,13 +26,10 @@ impl Resolve<ReadArgs> for ListVariables {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListVariablesResponse> {
-    let variables = find_collect(
-      &db_client().variables,
-      None,
+    let variables = list_variables(
       FindOptions::builder().sort(doc! { "name": 1 }).build(),
     )
-    .await
-    .context("failed to query db for variables")?;
+    .await?;
     if user.admin {
       return Ok(variables);
     }

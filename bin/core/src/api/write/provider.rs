@@ -1,7 +1,7 @@
 use anyhow::{Context, anyhow};
 use database::mungos::{
   by_id::{delete_one_by_id, find_one_by_id, update_one_by_id},
-  mongodb::bson::{doc, to_document},
+  mongodb::bson::{doc, oid::ObjectId, to_document},
 };
 use komodo_client::{
   api::write::*,
@@ -15,7 +15,11 @@ use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
-  helpers::update::{add_update, make_update},
+  encryption::{self, GIT_ACCOUNT_TOKEN, REGISTRY_ACCOUNT_TOKEN},
+  helpers::{
+    open_git_account, open_registry_account,
+    update::{add_update, make_update},
+  },
   state::db_client,
 };
 
@@ -65,15 +69,20 @@ impl Resolve<WriteArgs> for CreateGitProviderAccount {
       user,
     );
 
-    account.id = db_client()
+    // The id is generated up front, the token
+    // is encrypted with it as associated data.
+    account.id = ObjectId::new().to_hex();
+    let token = std::mem::take(&mut account.token);
+    account.token =
+      encryption::seal(&token, GIT_ACCOUNT_TOKEN, &account.id)?;
+
+    db_client()
       .git_accounts
       .insert_one(&account)
       .await
-      .context("Failed to create git provider account on db")?
-      .inserted_id
-      .as_object_id()
-      .context("Inserted id is not ObjectId")?
-      .to_string();
+      .context("Failed to create git provider account on db")?;
+
+    account.token = token;
 
     update.push_simple_log(
       "Create git provider account",
@@ -146,6 +155,9 @@ impl Resolve<WriteArgs> for UpdateGitProviderAccount {
       user,
     );
 
+    if let Some(token) = &mut self.account.token {
+      *token = encryption::seal(token, GIT_ACCOUNT_TOKEN, &self.id)?;
+    }
     let account = to_document(&self.account).context(
       "Failed to serialize partial git provider account to bson",
     )?;
@@ -159,9 +171,10 @@ impl Resolve<WriteArgs> for UpdateGitProviderAccount {
     .await
     .context("Failed to update git provider account on db")?;
 
-    let Some(account) = find_one_by_id(&db.git_accounts, &self.id)
-      .await
-      .context("Failed to query db for git accounts")?
+    let Some(mut account) =
+      find_one_by_id(&db.git_accounts, &self.id)
+        .await
+        .context("Failed to query db for git accounts")?
     else {
       return Err(anyhow!("No account found with given id").into());
     };
@@ -183,6 +196,7 @@ impl Resolve<WriteArgs> for UpdateGitProviderAccount {
       })
       .ok();
 
+    open_git_account(&mut account)?;
     Ok(account)
   }
 }
@@ -214,9 +228,10 @@ impl Resolve<WriteArgs> for DeleteGitProviderAccount {
     );
 
     let db = db_client();
-    let Some(account) = find_one_by_id(&db.git_accounts, &self.id)
-      .await
-      .context("Failed to query db for git accounts")?
+    let Some(mut account) =
+      find_one_by_id(&db.git_accounts, &self.id)
+        .await
+        .context("Failed to query db for git accounts")?
     else {
       return Err(
         anyhow!("No account found with given id")
@@ -244,6 +259,7 @@ impl Resolve<WriteArgs> for DeleteGitProviderAccount {
       })
       .ok();
 
+    open_git_account(&mut account)?;
     Ok(account)
   }
 }
@@ -293,17 +309,22 @@ impl Resolve<WriteArgs> for CreateImageRegistryAccount {
       user,
     );
 
-    account.id = db_client()
+    // The id is generated up front, the token
+    // is encrypted with it as associated data.
+    account.id = ObjectId::new().to_hex();
+    let token = std::mem::take(&mut account.token);
+    account.token =
+      encryption::seal(&token, REGISTRY_ACCOUNT_TOKEN, &account.id)?;
+
+    db_client()
       .registry_accounts
       .insert_one(&account)
       .await
       .context(
         "Failed to create docker registry account account on db",
-      )?
-      .inserted_id
-      .as_object_id()
-      .context("Inserted id is not ObjectId")?
-      .to_string();
+      )?;
+
+    account.token = token;
 
     update.push_simple_log(
       "Create docker registry account",
@@ -378,6 +399,10 @@ impl Resolve<WriteArgs> for UpdateImageRegistryAccount {
       user,
     );
 
+    if let Some(token) = &mut self.account.token {
+      *token =
+        encryption::seal(token, REGISTRY_ACCOUNT_TOKEN, &self.id)?;
+    }
     let account = to_document(&self.account).context(
       "Failed to serialize partial docker registry account account to bson",
     )?;
@@ -394,7 +419,7 @@ impl Resolve<WriteArgs> for UpdateImageRegistryAccount {
       "Failed to update docker registry account account on db",
     )?;
 
-    let Some(account) =
+    let Some(mut account) =
       find_one_by_id(&db.registry_accounts, &self.id)
         .await
         .context("Failed to query db for registry accounts")?
@@ -419,6 +444,7 @@ impl Resolve<WriteArgs> for UpdateImageRegistryAccount {
       })
       .ok();
 
+    open_registry_account(&mut account)?;
     Ok(account)
   }
 }
@@ -450,7 +476,7 @@ impl Resolve<WriteArgs> for DeleteImageRegistryAccount {
     );
 
     let db = db_client();
-    let Some(account) =
+    let Some(mut account) =
       find_one_by_id(&db.registry_accounts, &self.id)
         .await
         .context("Failed to query db for git accounts")?
@@ -481,6 +507,7 @@ impl Resolve<WriteArgs> for DeleteImageRegistryAccount {
       })
       .ok();
 
+    open_registry_account(&mut account)?;
     Ok(account)
   }
 }

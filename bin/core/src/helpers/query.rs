@@ -5,7 +5,7 @@ use database::mungos::{
   find::find_collect,
   mongodb::{
     bson::{Document, doc, oid::ObjectId},
-    options::FindOneOptions,
+    options::{FindOneOptions, FindOptions},
   },
 };
 use komodo_client::{
@@ -34,10 +34,10 @@ use komodo_client::{
     variable::Variable,
   },
 };
-use mogh_auth_server::provider::oidc::SubjectIdentifier;
 
 use crate::{
   config::core_config,
+  encryption::{self, VARIABLE_VALUE},
   helpers::swarm::swarm_request,
   permission::get_user_permission_on_resource,
   resource::{self, KomodoResource},
@@ -230,7 +230,9 @@ pub fn get_stack_state_from_containers(
   }
   let lifecycle_state = stack_lifecycle_state(&matched_containers);
   let state = if lifecycle_state == StackState::Running
-    && matched_containers.iter().any(|container| container.is_unhealthy())
+    && matched_containers
+      .iter()
+      .any(|container| container.is_unhealthy())
   {
     StackState::Unhealthy
   } else {
@@ -490,7 +492,10 @@ pub fn id_or_username_filter(id_or_username: &str) -> Document {
   }
 }
 
-pub async fn get_variable(name: &str) -> anyhow::Result<Variable> {
+/// The variable as stored, with a secret value encrypted.
+pub async fn get_stored_variable(
+  name: &str,
+) -> anyhow::Result<Variable> {
   db_client()
     .variables
     .find_one(doc! { "name": &name })
@@ -499,6 +504,56 @@ pub async fn get_variable(name: &str) -> anyhow::Result<Variable> {
     .with_context(|| {
       format!("no variable found with given name: {name}")
     })
+}
+
+/// The variable with its value decrypted.
+pub async fn get_variable(name: &str) -> anyhow::Result<Variable> {
+  let mut variable = get_stored_variable(name).await?;
+  open_variable(&mut variable)?;
+  Ok(variable)
+}
+
+/// All variables with their values decrypted.
+pub async fn list_variables(
+  options: impl Into<Option<FindOptions>>,
+) -> anyhow::Result<Vec<Variable>> {
+  let mut variables =
+    find_collect(&db_client().variables, None, options)
+      .await
+      .context("Failed to query database for variables")?;
+  for variable in &mut variables {
+    open_variable(variable)?;
+  }
+  Ok(variables)
+}
+
+/// Decrypts the value of a variable read from the database.
+pub fn open_variable(variable: &mut Variable) -> anyhow::Result<()> {
+  match encryption::open(
+    &variable.value,
+    VARIABLE_VALUE,
+    &variable.name,
+  ) {
+    Ok(value) => variable.value = value.to_string(),
+    Err(e) if variable.is_secret => return Err(e),
+    // A non secret value which only looks encrypted.
+    Err(_) => {}
+  }
+  Ok(())
+}
+
+/// The value of the variable as stored:
+/// encrypted if the variable is secret.
+pub fn stored_variable_value(
+  name: &str,
+  value: &str,
+  is_secret: bool,
+) -> anyhow::Result<String> {
+  if is_secret {
+    encryption::seal(value, VARIABLE_VALUE, name)
+  } else {
+    Ok(value.to_string())
+  }
 }
 
 pub async fn get_latest_update(
@@ -529,9 +584,7 @@ pub struct VariablesAndSecrets {
 
 pub async fn get_variables_and_secrets()
 -> anyhow::Result<VariablesAndSecrets> {
-  let variables = find_collect(&db_client().variables, None, None)
-    .await
-    .context("failed to get all variables from db")?;
+  let variables = list_variables(None).await?;
   let mut secrets = core_config().secrets.clone();
 
   // extend secrets with secret variables
@@ -663,68 +716,6 @@ pub fn find_swarm_or_server(
       format!("Could not find server matching id {server_id}")
     })?;
   Ok(SwarmOrServer::Server(server))
-}
-
-pub async fn find_github_user(
-  github_id: &str,
-) -> anyhow::Result<Option<User>> {
-  db_client()
-    .users
-    .find_one(doc! {
-      // Find either primary or linked Github user
-      "$or": [
-        // User is primary Github user
-        { "config.data.github_id": &github_id },
-        // User has linked this Github login
-        { "linked_logins.Github.data.github_id": &github_id }
-      ]
-    })
-    .await
-    .context("Failed at find user query from database")
-}
-
-pub async fn find_google_user(
-  google_id: &str,
-) -> anyhow::Result<Option<User>> {
-  db_client()
-    .users
-    .find_one(doc! {
-      // Find either primary or linked Google user
-      "$or": [
-        // User is primary Google user
-        { "config.data.google_id": &google_id },
-        // User has linked this Google login
-        { "linked_logins.Google.data.google_id": &google_id }
-      ]
-    })
-    .await
-    .context("Failed at find user query from database")
-}
-
-pub async fn find_oidc_user(
-  subject: &SubjectIdentifier,
-) -> anyhow::Result<Option<User>> {
-  let oidc_provider = &core_config().oidc_provider;
-  let oidc_user_id = subject.as_str();
-  db_client()
-    .users
-    .find_one(doc! {
-      // Find either primary or linked Oidc user
-      "$or": [
-        // User is primary Oidc user
-        {
-          "config.data.provider": oidc_provider,
-          "config.data.user_id": oidc_user_id
-        },
-        // User has linked this Oidc login
-        {
-          "linked_logins.Oidc.data.provider": oidc_provider,
-          "linked_logins.Oidc.data.user_id": oidc_user_id
-        }
-      ]
-    })
-    .await
-    .context("Failed at find user query from database")
 }
 
 #[cfg(test)]

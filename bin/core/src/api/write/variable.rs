@@ -11,7 +11,10 @@ use reqwest::StatusCode;
 
 use crate::{
   helpers::{
-    query::get_variable,
+    query::{
+      get_stored_variable, get_variable, open_variable,
+      stored_variable_value,
+    },
     update::{add_update, make_update},
     validations::{validate_variable_name, validate_variable_value},
   },
@@ -54,9 +57,9 @@ impl Resolve<WriteArgs> for CreateVariable {
     validate_variable_value(&value)
       .status_code(StatusCode::BAD_REQUEST)?;
 
-    let variable = Variable {
+    let mut variable = Variable {
+      value: stored_variable_value(&name, &value, is_secret)?,
       name,
-      value,
       description,
       is_secret,
     };
@@ -73,6 +76,7 @@ impl Resolve<WriteArgs> for CreateVariable {
       user,
     );
 
+    variable.value = log_value(&value, is_secret);
     update
       .push_simple_log("Create Variable", format!("{variable:#?}"));
 
@@ -117,14 +121,24 @@ impl Resolve<WriteArgs> for UpdateVariableValue {
       return Ok(variable);
     }
 
-    db_client()
+    let stored_value =
+      stored_variable_value(&name, &value, variable.is_secret)?;
+    // Guarded on 'is_secret', so a concurrent change of it
+    // can't leave the value stored in the wrong form.
+    let res = db_client()
       .variables
       .update_one(
-        doc! { "name": &name },
-        doc! { "$set": { "value": &value } },
+        doc! { "name": &name, "is_secret": variable.is_secret },
+        doc! { "$set": { "value": stored_value } },
       )
       .await
       .context("Failed to update variable value on db")?;
+    if res.matched_count == 0 {
+      return Err(
+        anyhow!("Variable changed concurrently, try again")
+          .status_code(StatusCode::CONFLICT),
+      );
+    }
 
     let mut update = make_update(
       ResourceTarget::system(),
@@ -133,14 +147,10 @@ impl Resolve<WriteArgs> for UpdateVariableValue {
     );
 
     // Mask secret values in the update log
-    let (from, to) = if variable.is_secret {
-      (
-        variable.value.replace(|_| true, "#"),
-        value.replace(|_| true, "#"),
-      )
-    } else {
-      (variable.value.clone(), value)
-    };
+    let (from, to) = (
+      log_value(&variable.value, variable.is_secret),
+      log_value(&value, variable.is_secret),
+    );
     let log = format!(
       "{}: '{name}'\n{}: {}\n{}:   {}",
       muted("variable"),
@@ -214,14 +224,39 @@ impl Resolve<WriteArgs> for UpdateVariableIsSecret {
       );
     }
 
-    db_client()
+    let stored = get_stored_variable(&self.name).await?;
+    if stored.is_secret == self.is_secret {
+      let mut variable = stored;
+      open_variable(&mut variable)?;
+      return Ok(variable);
+    }
+
+    // The value is encrypted if and only if the variable is secret.
+    let mut variable = stored.clone();
+    open_variable(&mut variable)?;
+    let value = stored_variable_value(
+      &self.name,
+      &variable.value,
+      self.is_secret,
+    )?;
+    let res = db_client()
       .variables
       .update_one(
-        doc! { "name": &self.name },
-        doc! { "$set": { "is_secret": self.is_secret } },
+        doc! {
+          "name": &self.name,
+          "is_secret": stored.is_secret,
+          "value": &stored.value,
+        },
+        doc! { "$set": { "is_secret": self.is_secret, "value": value } },
       )
       .await
       .context("Failed to update Variable 'is_secret' on db")?;
+    if res.matched_count == 0 {
+      return Err(
+        anyhow!("Variable changed concurrently, try again")
+          .status_code(StatusCode::CONFLICT),
+      );
+    }
 
     Ok(get_variable(&self.name).await?)
   }
@@ -261,12 +296,22 @@ impl Resolve<WriteArgs> for DeleteVariable {
       user,
     );
 
-    update
-      .push_simple_log("Delete Variable", format!("{variable:#?}"));
+    let mut logged = variable.clone();
+    logged.value = log_value(&logged.value, logged.is_secret);
+    update.push_simple_log("Delete Variable", format!("{logged:#?}"));
     update.finalize();
 
     add_update(update).await?;
 
     Ok(variable)
+  }
+}
+
+/// Secret values are masked in update logs.
+fn log_value(value: &str, is_secret: bool) -> String {
+  if is_secret {
+    "#".repeat(value.chars().count())
+  } else {
+    value.to_string()
   }
 }

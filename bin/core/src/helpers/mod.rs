@@ -11,6 +11,7 @@ use komodo_client::entities::{
   permission::{
     Permission, PermissionLevel, SpecificPermission, UserTarget,
   },
+  provider::{GitProviderAccount, ImageRegistryAccount},
   repo::Repo,
   server::Server,
   stack::Stack,
@@ -22,8 +23,11 @@ use serde::de::DeserializeOwned;
 
 use crate::helpers::swarm::swarm_request;
 use crate::{
-  config::core_config, connection::PeripheryConnectionArgs,
-  periphery::PeripheryClient, state::db_client,
+  config::core_config,
+  connection::{PeripheryConnectionArgs, server_passkey},
+  encryption::{self, GIT_ACCOUNT_TOKEN, REGISTRY_ACCOUNT_TOKEN},
+  periphery::PeripheryClient,
+  state::db_client,
 };
 
 pub mod action_state;
@@ -36,9 +40,11 @@ pub mod matcher;
 pub mod procedure;
 pub mod prune;
 pub mod query;
+pub mod redact_contents;
 pub mod swarm;
 pub mod terminal;
 pub mod update;
+pub mod user;
 pub mod validations;
 
 pub fn empty_or_only_spaces(word: &str) -> bool {
@@ -51,6 +57,29 @@ pub fn empty_or_only_spaces(word: &str) -> bool {
     }
   }
   true
+}
+
+/// Decrypts the token of a git provider account read from the database.
+pub fn open_git_account(
+  account: &mut GitProviderAccount,
+) -> anyhow::Result<()> {
+  account.token =
+    encryption::open(&account.token, GIT_ACCOUNT_TOKEN, &account.id)?
+      .to_string();
+  Ok(())
+}
+
+/// Decrypts the token of an image registry account read from the database.
+pub fn open_registry_account(
+  account: &mut ImageRegistryAccount,
+) -> anyhow::Result<()> {
+  account.token = encryption::open(
+    &account.token,
+    REGISTRY_ACCOUNT_TOKEN,
+    &account.id,
+  )?
+  .to_string();
+  Ok(())
 }
 
 /// First checks db for token, then checks core config.
@@ -69,8 +98,9 @@ pub async fn git_token(
     .find_one(doc! { "domain": provider_domain, "username": account_username })
     .await
     .context("failed to query db for git provider accounts")?;
-  if let Some(provider) = db_provider {
+  if let Some(mut provider) = db_provider {
     on_https_found(provider.https);
+    open_git_account(&mut provider)?;
     return Ok(Some(provider.token));
   }
   Ok(
@@ -164,7 +194,8 @@ pub async fn registry_token(
     .find_one(doc! { "domain": provider_domain, "username": account_username })
     .await
     .context("failed to query db for docker registry accounts")?;
-  if let Some(provider) = provider {
+  if let Some(mut provider) = provider {
+    open_registry_account(&mut provider)?;
     return Ok(Some(provider.token));
   }
   Ok(
@@ -190,8 +221,9 @@ pub async fn periphery_client(
   if !server.config.enabled {
     return Err(anyhow!("server not enabled"));
   }
+  let passkey = server_passkey(server)?;
   PeripheryClient::new(
-    PeripheryConnectionArgs::from_server(server),
+    PeripheryConnectionArgs::from_server(server, &passkey),
     server.config.insecure_tls,
   )
   .await
