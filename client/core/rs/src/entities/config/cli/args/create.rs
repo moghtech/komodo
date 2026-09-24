@@ -13,9 +13,10 @@ pub enum CreateCommand {
 pub struct CreateApiKey {
   /// Pass optional name for the api key
   pub name: Option<String>,
-  /// The user username to create the API key for.
-  /// If `--use-api`, this is optional, and will create an api key for a service user.
-  /// If NOT `--use-api` (default), this field is REQUIRED.
+  /// The username of the user to create the API key for. REQUIRED.
+  /// With `--use-api`, this must name a service user: Komodo refuses
+  /// api keys (the km credentials) creating api keys for their own user.
+  /// Without `--use-api` (default), this can be any user except Workload users.
   #[arg(long = "for", short = 'f')]
   pub for_user: Option<String>,
   /// Pass api key expiry in number of days. Default: Unlimited.

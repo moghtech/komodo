@@ -77,6 +77,9 @@ async fn app() -> anyhow::Result<()> {
     args::Command::Database { command } => {
       command::database::handle(command).await
     }
+    args::Command::EncryptionKey { command } => {
+      command::encryption_key::handle(command)
+    }
   }
 }
 

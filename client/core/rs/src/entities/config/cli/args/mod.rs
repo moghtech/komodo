@@ -116,6 +116,32 @@ pub enum Command {
     #[command(subcommand)]
     command: database::DatabaseCommand,
   },
+
+  /// Database encryption key utilities. (alias: `ek`)
+  #[clap(alias = "ek")]
+  EncryptionKey {
+    #[command(subcommand)]
+    command: EncryptionKeyCommand,
+  },
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum EncryptionKeyCommand {
+  /// Generate a new database encryption key. (alias: `gen`)
+  #[clap(alias = "gen")]
+  Generate {
+    /// Write the key to this file (with 0600 permissions)
+    /// instead of printing it.
+    #[arg(long, short = 'o')]
+    out: Option<PathBuf>,
+  },
+  /// Print the id of an encryption key, as used in Core logs
+  /// and errors to tell keys apart.
+  /// Pass the key itself, or `file:/path/to/key`.
+  Id {
+    /// The key, or `file:/path/to/key`.
+    key: String,
+  },
 }
 
 #[derive(Debug, Clone, clap::Parser)]

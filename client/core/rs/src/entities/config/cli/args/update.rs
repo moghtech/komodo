@@ -74,7 +74,8 @@ pub enum UpdateUserCommand {
     #[arg(long, short = 'y', default_value_t = false)]
     yes: bool,
   },
-  /// Un/assign super admin to user. (aliases: `supa`, `sa`)
+  /// Un/assign super admin to user. Assigning also makes the
+  /// user admin, unassigning leaves admin as is. (aliases: `supa`, `sa`)
   #[clap(alias = "supa", alias = "sa")]
   SuperAdmin {
     #[clap(default_value_t = super::CliEnabled::Yes)]

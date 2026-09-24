@@ -1,5 +1,4 @@
-use anyhow::Context as _;
-use database::bson::doc;
+use anyhow::{Context as _, anyhow};
 use komodo_client::{
   api::read::FindUser,
   entities::{
@@ -28,35 +27,28 @@ pub async fn create(
 
   if *use_api {
     // USE API
+    // km authenticates with an api key, and api keys are refused every
+    // account request, including creating an api key for their own user.
+    let username = for_user.as_deref().context(
+      "`--use-api` needs `--for <service user>`: km authenticates with an api key, \
+      and Komodo refuses api keys creating api keys for their own user. \
+      Pass `--for` with the username of a service user (requires an admin api key), \
+      or leave out `--use-api` to create the key for any user through the database connection.",
+    )?;
     let client = crate::command::komodo_client().await?;
-
-    let keys = if let Some(username) = for_user {
-      // For service user
-      let user = client
-        .read(FindUser {
-          user: username.to_string(),
-        })
-        .await?;
-      client
-        .write(
-          komodo_client::api::write::CreateApiKeyForServiceUser {
-            user_id: user.id,
-            name: name.clone().unwrap_or_default(),
-            expires,
-            cidr_whitelist: Default::default(),
-          },
-        )
-        .await?
-    } else {
-      // For self
-      client
-        .auth_manage(komodo_client::api::auth::manage::CreateApiKey {
-          name: name.clone().unwrap_or_default(),
-          expires: expires as u64,
-          cidr_whitelist: Default::default(),
-        })
-        .await?
-    };
+    let user = client
+      .read(FindUser {
+        user: username.to_string(),
+      })
+      .await?;
+    let keys = client
+      .write(komodo_client::api::write::CreateApiKeyForServiceUser {
+        user_id: user.id,
+        name: name.clone().unwrap_or_default(),
+        expires,
+        cidr_whitelist: Default::default(),
+      })
+      .await?;
 
     println!(
       "{}",
@@ -67,12 +59,16 @@ pub async fn create(
     // USE DATABASE
     let db = database::Client::new(&cli_config().database).await?;
 
-    let user = db
-      .users
-      .find_one(doc! { "username": for_user })
-      .await
-      .context("Failed to query database for user")?
-      .context("No user found with given username")?;
+    let for_user = for_user.as_deref().context(
+      "Pass `--for <username>` with the user to create the api key for \
+      (the positional argument is the api key's name)",
+    )?;
+    let (user_id, config_type) = db.find_user_raw(for_user).await?;
+    if config_type == "Workload" {
+      return Err(anyhow!(
+        "Workload users only act through token exchange, they can't have api keys"
+      ));
+    }
 
     let key = format!("K_{}_K", random_string(40));
     let secret = format!("S_{}_S", random_string(40));
@@ -82,7 +78,7 @@ pub async fn create(
     db.api_keys
       .insert_one(&ApiKey {
         name: name.clone().unwrap_or_default(),
-        user_id: user.id,
+        user_id,
         key: key.clone(),
         secret: hashed_secret.clone(),
         created_at: komodo_timestamp(),

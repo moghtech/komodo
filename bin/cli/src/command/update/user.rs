@@ -1,4 +1,4 @@
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use colored::Colorize;
 use database::mungos::mongodb::bson::doc;
 use komodo_client::entities::{
@@ -56,14 +56,7 @@ async fn update_password(
 
   let db = database::Client::new(&cli_config().database).await?;
 
-  let user = db
-    .users
-    .find_one(doc! { "username": username })
-    .await
-    .context("Failed to query database for user")?
-    .context("No user found with given username")?;
-
-  db.set_user_password(&user, password).await?;
+  db.set_user_password_by_username(username, password).await?;
 
   info!("Password updated ✅");
 
@@ -77,9 +70,17 @@ async fn update_super_admin(
 ) -> anyhow::Result<()> {
   let config = cli_config();
 
+  let super_admin: bool = super_admin.into();
+
   println!("\n{}: Update Super Admin\n", "Mode".dimmed());
   println!(" - {}: {username}", "Username".dimmed());
-  println!(" - {}: {super_admin}\n", "Super Admin".dimmed());
+  println!(" - {}: {super_admin}", "Super Admin".dimmed());
+  if super_admin {
+    // Super admins are admins too. Disabling
+    // super admin leaves the admin status as is.
+    println!(" - {}: true", "Admin".dimmed());
+  }
+  println!();
 
   if let Some(uri) = optional_string(&config.database.uri) {
     println!("{}: {}", " - Source URI".dimmed(), sanitize_uri(&uri));
@@ -103,19 +104,18 @@ async fn update_super_admin(
   let db = database::Client::new(&config.database).await?;
 
   // Make sure the user exists first before saying it is successful.
-  let user = db
-    .users
-    .find_one(doc! { "username": username })
-    .await
-    .context("Failed to query database for user")?
-    .context("No user found with given username")?;
+  let (_, config_type) = db.find_user_raw(username).await?;
+  if config_type == "Workload" {
+    return Err(anyhow!("Workload users can't be super admins"));
+  }
 
-  let super_admin: bool = super_admin.into();
+  let set = if super_admin {
+    doc! { "super_admin": true, "admin": true }
+  } else {
+    doc! { "super_admin": false }
+  };
   db.users
-    .update_one(
-      doc! { "username": user.username },
-      doc! { "$set": { "super_admin": super_admin } },
-    )
+    .update_one(doc! { "username": username }, doc! { "$set": set })
     .await
     .context("Failed to update user super admin on db")?;
 
