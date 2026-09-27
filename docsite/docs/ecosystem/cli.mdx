@@ -28,6 +28,11 @@ This way, it inherits the Core database config in order to easily perform backup
   - `km attach my-container -s my-server`
   - `km encryption-key generate --out encryption.key` ([Encryption](../setup/encryption.md))
   - `km encryption-key id file:/config/keys/encryption.key`
+  - `km x rotate-encryption-key` ([Rotate while Core runs](../setup/encryption.md#rotate-while-core-runs))
+  - `km key gen` generates a Core / Periphery private key and shows its public key.
+  - `km key compute file:/config/keys/core.key` shows the public key of a private key file.
+    Without an argument (or with `-`) it reads the private key from stdin, eg. `km key compute < core.key`,
+    so the key doesn't show in the process list or shell history. `periphery key compute` works the same.
 
 ### Terminals
 

@@ -209,6 +209,7 @@ pub enum Execution {
   #[clap(alias = "rotate-keys")]
   RotateAllServerKeys(RotateAllServerKeys),
   RotateCoreKeys(RotateCoreKeys),
+  RotateEncryptionKey(RotateEncryptionKey),
 
   // SLEEP
   Sleep(Sleep),

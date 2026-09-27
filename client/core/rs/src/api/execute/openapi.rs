@@ -95,6 +95,7 @@ use crate::api::execute;
     execute::global_auto_update,
     execute::rotate_all_server_keys,
     execute::rotate_core_keys,
+    execute::rotate_encryption_key,
   ),
 )]
 pub struct KomodoExecuteApi;

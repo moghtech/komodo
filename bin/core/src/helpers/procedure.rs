@@ -452,6 +452,9 @@ async fn execute_execution(
     Execution::RotateCoreKeys(req) => {
       resolve_execute!(RotateCoreKeys, req)
     }
+    Execution::RotateEncryptionKey(req) => {
+      resolve_execute!(RotateEncryptionKey, req)
+    }
   };
 
   if update.success {
@@ -684,6 +687,7 @@ pub fn replace_procedure_stage_ids_with_names(
               | Execution::GlobalAutoUpdate(_)
               | Execution::RotateAllServerKeys(_)
               | Execution::RotateCoreKeys(_)
+              | Execution::RotateEncryptionKey(_)
               | Execution::Sleep(_) => {}
             }
           };

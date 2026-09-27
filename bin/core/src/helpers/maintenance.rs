@@ -1,4 +1,4 @@
-use std::str::FromStr;
+use std::{str::FromStr, sync::OnceLock};
 
 use anyhow::Context;
 use chrono::{Datelike, Local};
@@ -7,6 +7,15 @@ use komodo_client::entities::{
 };
 
 use crate::config::core_config;
+
+/// Serializes the key rotations of Core and the Servers
+/// (RotateCoreKeys, RotateAllServerKeys, RotateServerKeys).
+/// Overlapping rotations can store a Server public key which
+/// isn't the one its Periphery ends up with, disconnecting it.
+pub fn key_rotation_lock() -> &'static tokio::sync::Mutex<()> {
+  static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+  LOCK.get_or_init(Default::default)
+}
 
 /// Check if a timestamp is currently in a maintenance window, given a list of windows.
 pub fn is_in_maintenance(

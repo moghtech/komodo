@@ -147,6 +147,7 @@ pub async fn handle(
       GlobalAutoUpdate,
       RotateAllServerKeys,
       RotateCoreKeys,
+      RotateEncryptionKey,
     ],
     batch: [
       BatchRunAction,

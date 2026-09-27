@@ -1,6 +1,6 @@
 //! Brings the stored values of the encrypted fields to their
 //! desired state under the configured keys: plaintext secrets
-//! sealed, values under the last key rewrapped, values under the
+//! sealed, values under a previous key rewrapped, values under the
 //! current key verified, non secret values opened back to
 //! plaintext. Works on raw documents, so it runs before (and
 //! regardless of) the typed entities.
@@ -402,7 +402,7 @@ pub enum ValueAction {
   Skip,
   /// Plaintext which should be sealed.
   Seal,
-  /// Sealed under the last key: rewrap under the current key.
+  /// Sealed under a previous key: rewrap under the current key.
   Rewrap,
   /// Sealed under a configured key, but should be plaintext.
   OpenToPlain,
@@ -428,13 +428,15 @@ pub fn plan_value(
       Desired::Plain => ValueAction::Skip,
     },
     Classified::Sealed(kid) => {
-      let current = kid == keys.current_id();
-      let last = Some(kid) == keys.last_id();
-      match (desired, current, last) {
-        (_, false, false) => ValueAction::Unknown(kid),
-        (Desired::Plain, _, _) => ValueAction::OpenToPlain,
-        (Desired::Sealed, true, _) => ValueAction::Verify,
-        (Desired::Sealed, false, true) => ValueAction::Rewrap,
+      if !keys.knows(kid) {
+        return ValueAction::Unknown(kid);
+      }
+      match desired {
+        Desired::Plain => ValueAction::OpenToPlain,
+        Desired::Sealed if kid == keys.current_id() => {
+          ValueAction::Verify
+        }
+        Desired::Sealed => ValueAction::Rewrap,
       }
     }
     Classified::Malformed => ValueAction::Malformed,
@@ -448,7 +450,7 @@ pub struct FieldSweep {
   pub field: FieldId,
   /// Plaintext values sealed.
   pub encrypted: u64,
-  /// Values rewrapped from the last key to the current one.
+  /// Values rewrapped from a previous key to the current one.
   pub rotated: u64,
   /// Sealed values of non secret documents opened to plaintext.
   pub decrypted: u64,
@@ -780,16 +782,19 @@ mod tests {
 
   use super::*;
 
-  fn keys(current: u8, last: Option<u8>) -> EncryptionKeys {
+  fn keys(current: u8, previous: &[u8]) -> EncryptionKeys {
     let key = |byte| Key::from_bytes(&mut [byte; 32]);
-    EncryptionKeys::new(key(current), last.map(key))
+    EncryptionKeys::new(
+      key(current),
+      previous.iter().copied().map(key).collect(),
+    )
   }
 
   #[test]
   fn plan_value_covers_every_branch() {
-    let old = keys(1, None).seal("secret", "aad").unwrap();
-    let unknown = keys(3, None).seal("secret", "aad").unwrap();
-    let keys = keys(2, Some(1));
+    let old = keys(1, &[]).seal("secret", "aad").unwrap();
+    let unknown = keys(3, &[]).seal("secret", "aad").unwrap();
+    let keys = keys(2, &[1]);
     let current = keys.seal("secret", "aad").unwrap();
     let malformed = "enc:v1:nope";
     use Desired::{Plain, Sealed};
@@ -819,6 +824,32 @@ mod tests {
         "{stored:?} {desired:?}"
       );
     }
+  }
+
+  #[test]
+  fn plan_value_with_several_previous_keys() {
+    let under = |byte| keys(byte, &[]).seal("secret", "aad").unwrap();
+    let keys = keys(4, &[1, 2, 3]);
+    use Desired::{Plain, Sealed};
+    use ValueAction::*;
+    for byte in [1, 2, 3] {
+      assert_eq!(plan_value(&under(byte), Sealed, &keys), Rewrap);
+      assert_eq!(plan_value(&under(byte), Plain, &keys), OpenToPlain);
+    }
+    assert_eq!(plan_value(&under(4), Sealed, &keys), Verify);
+    assert_eq!(plan_value(&under(4), Plain, &keys), OpenToPlain);
+    let unknown = under(5);
+    let Classified::Sealed(unknown_kid) = classify(&unknown) else {
+      panic!("not sealed")
+    };
+    assert_eq!(
+      plan_value(&unknown, Sealed, &keys),
+      Unknown(unknown_kid)
+    );
+    assert_eq!(
+      plan_value(&unknown, Plain, &keys),
+      Unknown(unknown_kid)
+    );
   }
 
   #[test]
@@ -868,8 +899,8 @@ mod tests {
 
   #[test]
   fn classify_bson_by_shape() {
-    let sealed = keys(1, None).seal("secret", "aad").unwrap();
-    let kid = keys(1, None).current_id();
+    let sealed = keys(1, &[]).seal("secret", "aad").unwrap();
+    let kid = keys(1, &[]).current_id();
     assert_eq!(
       classify_bson(&Bson::Null, Shape::Str),
       Vec::<Classified>::new()
@@ -931,12 +962,12 @@ mod tests {
   #[test]
   fn process_values() {
     let aad = fields::USER_TOTP_SECRET.aad("id");
-    let old_keys = keys(1, None);
-    let keys = keys(2, Some(1));
+    let old_keys = keys(1, &[]);
+    let keys = keys(2, &[1]);
     let old = old_keys.seal("code-1", &aad).unwrap();
     let current = keys.seal("code-2", &aad).unwrap();
 
-    // Array: plaintext sealed, last rewrapped, current kept.
+    // Array: plaintext sealed, previous rewrapped, current kept.
     let array = Bson::Array(vec![
       Bson::from("code-0"),
       Bson::from(old.as_str()),
@@ -1028,7 +1059,7 @@ mod tests {
   }
 
   fn keys_of(byte: u8) -> EncryptionKeys {
-    keys(byte, None)
+    keys(byte, &[])
   }
 
   #[test]

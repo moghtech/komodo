@@ -35,7 +35,10 @@ use komodo_client::{
 use crate::{
   config::core_config,
   encryption::PROCEDURE_WEBHOOK_SECRET,
-  helpers::query::{get_last_run_at, get_procedure_state},
+  helpers::{
+    query::{get_last_run_at, get_procedure_state},
+    status::forbidden,
+  },
   schedule::{
     cancel_schedule, get_schedule_item_info, update_schedule,
   },
@@ -222,7 +225,7 @@ async fn validate_config(
             $(
               Execution::$BatchVariant(_params) => {
                 if !user.admin {
-                  return Err(anyhow!(
+                  return Err(forbidden(
                     "Non admin user cannot configure Batch executions"
                   ));
                 }
@@ -231,7 +234,7 @@ async fn validate_config(
             $(
               Execution::$AdminVariant(_params) => {
                 if !user.admin {
-                  return Err(anyhow!($msg));
+                  return Err(forbidden($msg));
                 }
               }
             )*
@@ -379,6 +382,7 @@ async fn validate_config(
           (GlobalAutoUpdate, "Non admin user cannot trigger global auto update"),
           (RotateAllServerKeys, "Non admin user cannot trigger rotate all server keys"),
           (RotateCoreKeys, "Non admin user cannot trigger rotate core keys"),
+          (RotateEncryptionKey, "Non admin user cannot trigger rotate encryption key"),
         ],
       );
     }

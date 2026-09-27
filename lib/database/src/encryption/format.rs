@@ -1,4 +1,4 @@
-use std::{fmt, str::FromStr};
+use std::{fmt, str::FromStr, sync::Arc};
 
 use anyhow::{Context as _, anyhow};
 use hmac::{Hmac, KeyInit as _, Mac as _};
@@ -6,7 +6,6 @@ use mogh_encryption::{
   BASE64URL, Cipher, EnvelopeEncryptedData, Key, aead,
 };
 use sha2::Sha256;
-use tracing::warn;
 use zeroize::Zeroizing;
 
 /// Marks a stored value as sealed by [EncryptionKeys::seal].
@@ -113,66 +112,95 @@ pub fn encode_key(key: &Key) -> Zeroizing<String> {
   key.to_base64url()
 }
 
-/// A key with its [KeyId], computed once.
-#[derive(Debug)]
+/// A key with its [KeyId], computed once. Cloning shares the key
+/// (keys are not `Clone`, so the process holds one buffer to wipe
+/// per key).
+#[derive(Debug, Clone)]
 pub struct NamedKey {
   pub id: KeyId,
-  key: Key,
+  key: Arc<Key>,
 }
 
 impl NamedKey {
   pub fn new(key: Key) -> NamedKey {
     NamedKey {
       id: key_id(&key),
-      key,
+      key: Arc::new(key),
     }
   }
 }
 
-/// The configured keys: `current` seals, `current` and `last`
-/// open. `last` is the key being rotated away from, kept only
-/// until every value is rewrapped under `current`.
+/// The configured keys: `current` seals, `current` and every key
+/// in `previous` open. The previous keys are the keys being
+/// rotated away from (`last_encryption_key`, and the key a runtime
+/// rotation kept at `<key file>.old`): values under them are
+/// rewrapped under `current`, and they are kept until none remain.
 #[derive(Debug)]
 pub struct EncryptionKeys {
   current: NamedKey,
-  last: Option<NamedKey>,
+  /// Distinct ids, none of them the current id.
+  previous: Vec<NamedKey>,
 }
 
 impl EncryptionKeys {
-  /// A `last` identical to `current` is dropped (with a warning):
-  /// there is nothing to rotate from.
-  pub fn new(current: Key, last: Option<Key>) -> EncryptionKeys {
+  /// Previous keys identical to `current`, or to an earlier
+  /// previous key, are dropped: there is nothing to rotate from.
+  pub fn new(current: Key, previous: Vec<Key>) -> EncryptionKeys {
     let current = NamedKey::new(current);
-    let last = last.map(NamedKey::new).filter(|last| {
-      let distinct = last.id != current.id;
-      if !distinct {
-        warn!(
-          "last_encryption_key is the same key as encryption_key (id {}), ignoring it",
-          current.id
-        );
+    let mut kept = Vec::<NamedKey>::with_capacity(previous.len());
+    for key in previous {
+      let key = NamedKey::new(key);
+      if key.id != current.id && kept.iter().all(|k| k.id != key.id) {
+        kept.push(key);
       }
-      distinct
-    });
-    EncryptionKeys { current, last }
+    }
+    EncryptionKeys {
+      current,
+      previous: kept,
+    }
+  }
+
+  /// The key set after a rotation to `new`: `new` seals, and the
+  /// current key becomes the first previous key, so every value
+  /// which opened before still opens.
+  pub fn rotated_to(&self, new: Key) -> EncryptionKeys {
+    let current = NamedKey::new(new);
+    let previous = std::iter::once(&self.current)
+      .chain(&self.previous)
+      .filter(|key| key.id != current.id)
+      .cloned()
+      .collect();
+    EncryptionKeys { current, previous }
   }
 
   pub fn current_id(&self) -> KeyId {
     self.current.id
   }
 
-  pub fn last_id(&self) -> Option<KeyId> {
-    self.last.as_ref().map(|last| last.id)
+  /// The ids of the previous keys, in the order given.
+  pub fn previous_ids(&self) -> Vec<KeyId> {
+    self.previous.iter().map(|key| key.id).collect()
+  }
+
+  /// Whether `kid` is the current key or a previous one, ie.
+  /// whether values under it can be opened.
+  pub fn knows(&self, kid: KeyId) -> bool {
+    self.key(kid).is_some()
   }
 
   fn key(&self, id: KeyId) -> Option<&Key> {
     if id == self.current.id {
-      return Some(&self.current.key);
+      return Some(&*self.current.key);
     }
+    self.previous_key(id)
+  }
+
+  fn previous_key(&self, id: KeyId) -> Option<&Key> {
     self
-      .last
-      .as_ref()
-      .filter(|last| last.id == id)
-      .map(|last| &last.key)
+      .previous
+      .iter()
+      .find(|key| key.id == id)
+      .map(|key| &*key.key)
   }
 
   /// Envelope encrypt `plaintext` under the current key, bound to
@@ -210,7 +238,7 @@ impl EncryptionKeys {
   /// The plaintext of a stored value. Values without
   /// [SEALED_PREFIX] pass through as they are (written before
   /// encryption, or not secret). Sealed values open under the
-  /// current or last key, whichever their id names.
+  /// current or a previous key, whichever their id names.
   pub fn open(
     &self,
     stored: &str,
@@ -225,7 +253,7 @@ impl EncryptionKeys {
     }
   }
 
-  /// Move a value sealed under the last key to the current key.
+  /// Move a value sealed under a previous key to the current key.
   /// Only the data key layer is re-encrypted: the data layer is
   /// kept byte for byte. It is still authenticated (then
   /// discarded), so a value which could not be opened is never
@@ -242,12 +270,9 @@ impl EncryptionKeys {
     if kid == self.current.id {
       return Ok(stored.to_string());
     }
-    let last = self
-      .last
-      .as_ref()
-      .filter(|last| last.id == kid)
-      .ok_or_else(|| unknown_key(kid))?;
-    let data_key = aead::decrypt(&envelope.key, &last.key, &aad)
+    let previous =
+      self.previous_key(kid).ok_or_else(|| unknown_key(kid))?;
+    let data_key = aead::decrypt(&envelope.key, previous, &aad)
       .with_context(|| auth_failed(kid))?;
     let data_key = Key::from_slice(&data_key).with_context(|| {
       format!("{} | data key is not 32 bytes", auth_failed(kid))
@@ -379,8 +404,11 @@ mod tests {
     Key::from_bytes(&mut [byte; 32])
   }
 
-  fn keys(current: u8, last: Option<u8>) -> EncryptionKeys {
-    EncryptionKeys::new(key(current), last.map(key))
+  fn keys(current: u8, previous: &[u8]) -> EncryptionKeys {
+    EncryptionKeys::new(
+      key(current),
+      previous.iter().copied().map(key).collect(),
+    )
   }
 
   /// Splits `enc:v1:<kid>:<knonce>:<kdata>:<nonce>:<data>`.
@@ -463,7 +491,7 @@ mod tests {
 
   #[test]
   fn seal_open_round_trip() {
-    let keys = keys(1, None);
+    let keys = keys(1, &[]);
     let sealed = keys.seal("hunter2", "aad").unwrap();
     assert!(sealed.starts_with(&format!(
       "{SEALED_PREFIX}{}:",
@@ -481,7 +509,7 @@ mod tests {
 
   #[test]
   fn empty_and_plaintext_pass_through() {
-    let keys = keys(1, None);
+    let keys = keys(1, &[]);
     assert_eq!(keys.seal("", "aad").unwrap(), "");
     assert_eq!(keys.open("", "aad").unwrap().as_str(), "");
     assert_eq!(
@@ -494,14 +522,14 @@ mod tests {
 
   #[test]
   fn wrong_aad_or_key_fails() {
-    let sealed = keys(1, None).seal("secret", "komodo:a:1").unwrap();
-    assert!(keys(1, None).open(&sealed, "komodo:a:2").is_err());
-    assert!(keys(1, None).verify(&sealed, "komodo:a:2").is_err());
+    let sealed = keys(1, &[]).seal("secret", "komodo:a:1").unwrap();
+    assert!(keys(1, &[]).open(&sealed, "komodo:a:2").is_err());
+    assert!(keys(1, &[]).verify(&sealed, "komodo:a:2").is_err());
     // A different key with the sealing key's id can't be built,
     // so swap the id in: authentication must still fail.
-    let other = keys(2, None);
+    let other = keys(2, &[]);
     let forged = sealed.replacen(
-      &keys(1, None).current_id().to_string(),
+      &keys(1, &[]).current_id().to_string(),
       &other.current_id().to_string(),
       1,
     );
@@ -510,29 +538,79 @@ mod tests {
   }
 
   #[test]
-  fn last_key_opens_its_values() {
-    let old = keys(1, None).seal("secret", "aad").unwrap();
-    let rotated = keys(2, Some(1));
-    assert_eq!(rotated.last_id(), Some(key_id(&key(1))));
+  fn previous_key_opens_its_values() {
+    let old = keys(1, &[]).seal("secret", "aad").unwrap();
+    let rotated = keys(2, &[1]);
+    assert_eq!(rotated.previous_ids(), [key_id(&key(1))]);
+    assert!(rotated.knows(key_id(&key(1))));
+    assert!(rotated.knows(key_id(&key(2))));
+    assert!(!rotated.knows(key_id(&key(3))));
     assert_eq!(rotated.open(&old, "aad").unwrap().as_str(), "secret");
     rotated.verify(&old, "aad").unwrap();
-    // Without the last key, the kid is unknown.
-    let err =
-      keys(2, None).open(&old, "aad").unwrap_err().to_string();
+    // Without the previous key, the kid is unknown.
+    let err = keys(2, &[]).open(&old, "aad").unwrap_err().to_string();
     let kid = key_id(&key(1)).to_string();
     assert!(err.contains(&kid), "{err}");
     assert!(err.contains("unknown key id"), "{err}");
   }
 
   #[test]
-  fn last_equal_to_current_is_dropped() {
-    let keys = keys(1, Some(1));
-    assert_eq!(keys.last_id(), None);
+  fn previous_keys_are_distinct_and_never_current() {
+    let keys = keys(1, &[1, 2, 3, 2, 1, 3]);
+    assert_eq!(keys.current_id(), key_id(&key(1)));
+    assert_eq!(
+      keys.previous_ids(),
+      [key_id(&key(2)), key_id(&key(3))]
+    );
+    assert!(
+      EncryptionKeys::new(key(1), vec![key(1)])
+        .previous_ids()
+        .is_empty()
+    );
+  }
+
+  #[test]
+  fn several_previous_keys_open_and_rewrap() {
+    let under_1 = keys(1, &[]).seal("one", "aad").unwrap();
+    let under_2 = keys(2, &[]).seal("two", "aad").unwrap();
+    let under_3 = keys(3, &[]).seal("three", "aad").unwrap();
+    let rotated = keys(4, &[1, 2, 3]);
+    let current = rotated.seal("four", "aad").unwrap();
+    for (stored, plain) in [
+      (&under_1, "one"),
+      (&under_2, "two"),
+      (&under_3, "three"),
+      (&current, "four"),
+    ] {
+      assert_eq!(
+        rotated.open(stored, "aad").unwrap().as_str(),
+        plain
+      );
+      rotated.verify(stored, "aad").unwrap();
+      // Every previous key rewraps to the current one, which
+      // opens it alone.
+      let rewrapped = rotated.rewrap(stored, "aad").unwrap();
+      assert_eq!(
+        classify(&rewrapped),
+        Classified::Sealed(rotated.current_id())
+      );
+      assert_eq!(
+        keys(4, &[]).open(&rewrapped, "aad").unwrap().as_str(),
+        plain
+      );
+    }
+    // A key which is not among them is still unknown.
+    let under_5 = keys(5, &[]).seal("five", "aad").unwrap();
+    let err = rotated.open(&under_5, "aad").unwrap_err().to_string();
+    assert!(err.contains("unknown key id"), "{err}");
+    assert!(rotated.rewrap(&under_5, "aad").is_err());
+    // A previous key can't open another previous key's values.
+    assert!(keys(1, &[2]).open(&under_3, "aad").is_err());
   }
 
   #[test]
   fn sealing_a_sealed_value_is_refused() {
-    let keys = keys(1, None);
+    let keys = keys(1, &[]);
     let sealed = keys.seal("secret", "aad").unwrap();
     let err = keys.seal(&sealed, "aad").unwrap_err().to_string();
     assert!(err.contains("already encrypted"), "{err}");
@@ -541,7 +619,7 @@ mod tests {
 
   #[test]
   fn classify_values() {
-    let keys = keys(1, None);
+    let keys = keys(1, &[]);
     let sealed = keys.seal("secret", "aad").unwrap();
     assert_eq!(classify(""), Classified::Empty);
     assert_eq!(classify("plain"), Classified::Plain);
@@ -577,9 +655,9 @@ mod tests {
   }
 
   #[test]
-  fn rewrap_moves_last_to_current_keeping_the_data_layer() {
-    let old = keys(1, None).seal("secret", "aad").unwrap();
-    let rotated = keys(2, Some(1));
+  fn rewrap_moves_previous_to_current_keeping_the_data_layer() {
+    let old = keys(1, &[]).seal("secret", "aad").unwrap();
+    let rotated = keys(2, &[1]);
     let new = rotated.rewrap(&old, "aad").unwrap();
     assert_eq!(
       classify(&new),
@@ -588,7 +666,7 @@ mod tests {
     assert_eq!(rotated.open(&new, "aad").unwrap().as_str(), "secret");
     // Opens under the new key alone.
     assert_eq!(
-      keys(2, None).open(&new, "aad").unwrap().as_str(),
+      keys(2, &[]).open(&new, "aad").unwrap().as_str(),
       "secret"
     );
     // Data layer (nonce, data) byte identical; key layer rewrapped.
@@ -600,7 +678,7 @@ mod tests {
     // Wrong aad: fails, nothing relabelled.
     assert!(rotated.rewrap(&old, "other").is_err());
     // Unknown kid, plaintext and empty: errors.
-    let err = keys(3, None).rewrap(&old, "aad").unwrap_err();
+    let err = keys(3, &[]).rewrap(&old, "aad").unwrap_err();
     assert!(err.to_string().contains("unknown key id"));
     assert!(rotated.rewrap("plain", "aad").is_err());
     assert!(rotated.rewrap("", "aad").is_err());
@@ -608,8 +686,8 @@ mod tests {
 
   #[test]
   fn rewrap_authenticates_the_data_layer() {
-    let old = keys(1, None).seal("secret", "aad").unwrap();
-    let other = keys(1, None).seal("other!", "aad").unwrap();
+    let old = keys(1, &[]).seal("secret", "aad").unwrap();
+    let other = keys(1, &[]).seal("other!", "aad").unwrap();
     // Key layer of `old` with the data layer of `other`.
     let (old_parts, other_parts) = (parts(&old), parts(&other));
     let spliced = format!(
@@ -620,6 +698,6 @@ mod tests {
       other_parts[3],
       other_parts[4]
     );
-    assert!(keys(2, Some(1)).rewrap(&spliced, "aad").is_err());
+    assert!(keys(2, &[1]).rewrap(&spliced, "aad").is_err());
   }
 }

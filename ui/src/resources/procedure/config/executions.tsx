@@ -1470,6 +1470,10 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       </Group>
     ),
   },
+  RotateEncryptionKey: {
+    params: {},
+    Component: () => <></>,
+  },
 
   SendAlert: {
     params: { message: "" },

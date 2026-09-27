@@ -455,4 +455,5 @@ export type ExecuteResponses = {
   GlobalAutoUpdate: Types.Update;
   RotateAllServerKeys: Types.Update;
   RotateCoreKeys: Types.Update;
+  RotateEncryptionKey: Types.Update;
 };

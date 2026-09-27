@@ -3,9 +3,10 @@
 //! Secrets are envelope encrypted under the one configured
 //! `encryption_key`, and the stored form names that key by id
 //! (`enc:v1:<key id>:<envelope>`). So a rotation (the previous
-//! key configured as `last_encryption_key`) can tell which values
-//! still need rewrapping, and a value under a key which is not
-//! configured is reported by id rather than failing as garbage.
+//! keys: `last_encryption_key`, or the key a runtime rotation kept
+//! beside the key file) can tell which values still need
+//! rewrapping, and a value under a key which is not configured is
+//! reported by id rather than failing as garbage.
 //!
 //! - `format`: the stored form, key ids, seal / open / rewrap
 //!   ([EncryptionKeys]).

@@ -11,11 +11,11 @@ use futures_util::{StreamExt, stream::FuturesOrdered};
 use komodo_client::{
   api::execute::{
     BackupCoreDatabase, ClearRepoCache, GlobalAutoUpdate,
-    RotateAllServerKeys, RotateCoreKeys,
+    RotateAllServerKeys, RotateCoreKeys, RotateEncryptionKey,
   },
   entities::{
     SwarmOrServer, deployment::DeploymentState, server::ServerState,
-    stack::StackState, swarm::SwarmState,
+    stack::StackState, swarm::SwarmState, update::Update,
   },
 };
 use mogh_error::AddStatusCodeError;
@@ -32,9 +32,10 @@ use crate::{
     },
   },
   config::{core_config, core_keys},
+  encryption::{self, KeptAt, RemainingValues, RotationReport},
   helpers::{
-    periphery_client, query::find_swarm_or_server,
-    update::update_update,
+    maintenance::key_rotation_lock, periphery_client,
+    query::find_swarm_or_server, update::update_update,
   },
   resource::rotate_server_keys,
   state::{
@@ -411,12 +412,6 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
 
 //
 
-/// Makes sure the method can only be called once at a time
-fn global_rotate_lock() -> &'static Mutex<()> {
-  static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-  LOCK.get_or_init(Default::default)
-}
-
 impl Resolve<ExecuteArgs> for RotateAllServerKeys {
   #[instrument(
     "RotateAllServerKeys",
@@ -442,7 +437,7 @@ impl Resolve<ExecuteArgs> for RotateAllServerKeys {
       );
     }
 
-    let _lock = global_rotate_lock()
+    let _lock = key_rotation_lock()
       .try_lock()
       .context("Key rotation already in progress...")?;
 
@@ -561,7 +556,7 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
       );
     }
 
-    let _lock = global_rotate_lock()
+    let _lock = key_rotation_lock()
       .try_lock()
       .context("Key rotation already in progress...")?;
 
@@ -690,5 +685,209 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
     update_update(update.clone()).await?;
 
     Ok(update)
+  }
+}
+
+//
+
+impl Resolve<ExecuteArgs> for RotateEncryptionKey {
+  #[instrument(
+    "RotateEncryptionKey",
+    skip_all,
+    fields(
+      task_id = task_id.to_string(),
+      operator = user.id,
+      update_id = update.id,
+    )
+  )]
+  async fn resolve(
+    self,
+    ExecuteArgs {
+      user,
+      update,
+      task_id,
+    }: &ExecuteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    if !user.admin {
+      return Err(
+        anyhow!("This method is admin only.")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    }
+
+    let mut update = update.clone();
+
+    update_update(update.clone()).await?;
+
+    // Guarded by its own lock inside.
+    match encryption::rotate_file_key().await {
+      Ok(report) => push_rotation_logs(&mut update, &report),
+      Err(e) => update.push_error_log(
+        "Rotate Encryption Key",
+        format_serror(&e.into()),
+      ),
+    }
+
+    update.finalize();
+    update_update(update.clone()).await?;
+
+    Ok(update)
+  }
+}
+
+/// The rotation's outcome, by key id. Never any key material.
+fn push_rotation_logs(update: &mut Update, report: &RotationReport) {
+  let RotationReport {
+    from,
+    to,
+    key_file,
+    old_key_file,
+    replaced_old,
+    prepared,
+    rotated,
+    passes,
+    remaining,
+    conflicts,
+    auth_failures,
+    malformed,
+    sweep_error,
+  } = report;
+
+  let mut log = format!(
+    "Rotated the database encryption key: {} -> {}",
+    bold(from.to_string()),
+    bold(to.to_string())
+  );
+  let prepared_counts = [
+    ("encrypted", prepared.encrypted_total()),
+    ("rotated from previous keys", prepared.rotated_total()),
+    ("decrypted (not secret)", prepared.decrypted_total()),
+  ]
+  .into_iter()
+  .filter(|(_, count)| *count > 0)
+  .map(|(name, count)| format!("{count} {name}"))
+  .collect::<Vec<_>>();
+  if !prepared_counts.is_empty() {
+    let _ = write!(
+      &mut log,
+      "\nBefore rotating, brought values under the current key: {}",
+      prepared_counts.join(", ")
+    );
+  }
+  if report.rotated_total() == 0 {
+    log.push_str("\nNo encrypted values to re-encrypt.");
+  } else {
+    log.push_str("\nRe-encrypted under the new key:");
+    for (field, count) in
+      rotated.iter().filter(|(_, count)| *count > 0)
+    {
+      let _ = write!(&mut log, "\n  {field}: {count}");
+    }
+  }
+  let _ = write!(
+    &mut log,
+    "\nSweeps: {passes}, documents changed concurrently: {conflicts} (skipped by their sweep, covered by the final count)"
+  );
+  if *auth_failures > 0 || *malformed > 0 {
+    let _ = write!(
+      &mut log,
+      "\n{auth_failures} documents hold values which failed to decrypt, \
+      {malformed} hold malformed values. They are left as they are, see the \
+      Core logs for which."
+    );
+  }
+  update.push_simple_log("Rotate Encryption Key", log);
+
+  let mut keys = format!(
+    "Back up the new key file {} now: the encrypted values can't be recovered without it.\
+    \nThe previous key (id {from}) is kept at {}. Database backups taken before \
+    this rotation need it to be restored: back it up with them. Only delete it \
+    once those backups are no longer needed, and a Core restart has logged that \
+    no values remain encrypted with it.",
+    bold(key_file.display()),
+    bold(old_key_file.display()),
+  );
+  if let Some(replaced) = replaced_old {
+    let _ = write!(
+      &mut keys,
+      "\nThe key previously kept at {} (id {replaced}) was replaced. \
+      Database backups taken before the previous rotation need it: \
+      make sure a copy is kept with them.",
+      old_key_file.display()
+    );
+  }
+  keys.push_str(
+    "\nIf other Core replicas share this key file, restart them now: \
+    they keep using the previous key until restarted, and can't \
+    decrypt values under the new one.",
+  );
+  update.push_simple_log("Back Up Keys", keys);
+
+  if let Some(error) = sweep_error {
+    update.push_error_log(
+      "Re-encrypt Failed",
+      format!(
+        "The new key is in use, but re-encrypting the stored values failed: {error}\
+        \nValues still under the previous key are re-encrypted on the next \
+        startup. Keep {} until then.",
+        old_key_file.display()
+      ),
+    );
+  }
+  let mut stored = Vec::new();
+  let mut missing = Vec::new();
+  for RemainingValues {
+    kid,
+    count,
+    by_field,
+    kept_at,
+  } in remaining
+  {
+    match kept_at {
+      KeptAt::OldKeyFile => stored.push(format!(
+        "{count} values are still encrypted with the previous key \
+        (id {kid}): {by_field}. Keep {} until the next startup has \
+        re-encrypted them.",
+        old_key_file.display()
+      )),
+      KeptAt::LastEncryptionKey => stored.push(format!(
+        "{count} values are still encrypted with 'last_encryption_key' \
+        (id {kid}): {by_field}. Keep it configured until the next startup \
+        has re-encrypted them."
+      )),
+      KeptAt::Nowhere => missing.push(format!(
+        "{count} values are encrypted with key id {kid}: {by_field}.{}",
+        if Some(kid) == replaced_old.as_ref() {
+          format!(
+            " This is the key {} held before this rotation.",
+            old_key_file.display()
+          )
+        } else {
+          String::new()
+        }
+      )),
+    }
+  }
+  if !stored.is_empty() {
+    update.push_error_log(
+      "Values Remaining",
+      format!(
+        "{}\nThey are re-encrypted on the next startup.",
+        stored.join("\n")
+      ),
+    );
+  }
+  if !missing.is_empty() {
+    update.push_error_log(
+      "Previous Key Missing",
+      format!(
+        "{}\nNeither the key files nor 'last_encryption_key' hold these keys \
+        any more (Core still has them in memory until it restarts), so Core \
+        refuses to start while values need them. Restore each key from your \
+        key backups and configure it as 'last_encryption_key' before \
+        restarting Core: the next startup then re-encrypts the values.",
+        missing.join("\n")
+      ),
+    );
   }
 }

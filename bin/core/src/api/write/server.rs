@@ -15,6 +15,7 @@ use periphery_client::api;
 
 use crate::{
   helpers::{
+    maintenance::key_rotation_lock,
     periphery_client,
     update::{add_update, make_update, update_update},
   },
@@ -259,6 +260,12 @@ impl Resolve<WriteArgs> for RotateServerKeys {
       PermissionLevel::Write.into(),
     )
     .await?;
+
+    // Held until the new public key is stored, so overlapping
+    // rotations can't store a key the Periphery no longer holds.
+    let _lock = key_rotation_lock()
+      .try_lock()
+      .context("Key rotation already in progress...")?;
 
     let periphery = periphery_client(&server).await?;
 

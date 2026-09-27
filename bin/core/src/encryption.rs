@@ -1,5 +1,5 @@
 //! At-rest encryption of the secrets Komodo stores on the database,
-//! under the single configured `encryption_key`.
+//! under the configured `encryption_key`.
 //!
 //! Values are encrypted where they are written, and stay encrypted
 //! in memory until code which needs the plaintext opens them.
@@ -8,33 +8,72 @@
 //!
 //! - Plaintext values (stored before encryption, or written
 //!   directly to the database) are encrypted.
-//! - Values under `last_encryption_key` are rotated to `encryption_key`.
+//! - Values under a previous key (`last_encryption_key`, or the
+//!   key a rotation kept at `<key file>.old`) are rotated to
+//!   `encryption_key`.
 //! - Values under any other key stop Core from starting,
 //!   rather than leaving secrets it can't read.
+//!
+//! The key can be rotated two ways:
+//!
+//! - Through the config, for any key: set `last_encryption_key`
+//!   to the current key and `encryption_key` to the new one, and
+//!   restart Core.
+//! - At runtime, when `encryption_key` is a key file
+//!   (`file:<path>`, the default): [rotate_file_key], the
+//!   `RotateEncryptionKey` execution. See [KeyFiles] for the files
+//!   involved, and how an interrupted rotation is completed.
 
-use std::{collections::BTreeSet, path::Path, sync::OnceLock};
+use std::{
+  collections::BTreeSet,
+  ffi::OsString,
+  fs::{File, OpenOptions, TryLockError},
+  path::{Path, PathBuf},
+  sync::{Arc, OnceLock},
+  time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, anyhow};
+use arc_swap::ArcSwap;
 use database::encryption::{
-  Census, EncryptionKeys, FieldId, KeyId, SealedField, census,
-  decode_key, encode_key, full_registry, key_id, sweep,
+  Census, EncryptionKeys, FieldId, KeyId, SealedField, SweepReport,
+  census, decode_key, encode_key, full_registry, key_id, sweep,
 };
 use mogh_encryption::Key;
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub use database::encryption::fields::*;
 
 use crate::{config::core_config, state::db_client};
 
-static KEYS: OnceLock<EncryptionKeys> = OnceLock::new();
+mod identity;
 
-pub fn keys() -> &'static EncryptionKeys {
-  KEYS.get().unwrap_or_else(|| {
-    error!(
-      "FATAL: Encryption keys accessed before initialization | Ensure encryption::init() has been called before using encryption"
-    );
-    std::process::exit(1)
-  })
+/// Swapped as a whole by a rotation. Readers take one snapshot per
+/// operation ([keys]), so a value is always sealed and opened
+/// with one consistent key set.
+static KEYS: OnceLock<ArcSwap<EncryptionKeys>> = OnceLock::new();
+
+/// A snapshot of the current key set.
+pub fn keys() -> Arc<EncryptionKeys> {
+  KEYS
+    .get()
+    .unwrap_or_else(|| {
+      error!(
+        "FATAL: Encryption keys accessed before initialization | Ensure encryption::init() has been called before using encryption"
+      );
+      std::process::exit(1)
+    })
+    .load_full()
+}
+
+/// Makes `keys` the key set used from now on.
+fn install_keys(keys: EncryptionKeys) -> Arc<EncryptionKeys> {
+  let keys = Arc::new(keys);
+  KEYS
+    .get_or_init(|| ArcSwap::new(keys.clone()))
+    .store(keys.clone());
+  keys
 }
 
 /// Initializes the keys with a fixed test key, for unit
@@ -42,7 +81,10 @@ pub fn keys() -> &'static EncryptionKeys {
 #[cfg(test)]
 pub fn init_test_keys() {
   KEYS.get_or_init(|| {
-    EncryptionKeys::new(Key::from_bytes(&mut [7u8; 32]), None)
+    ArcSwap::from_pointee(EncryptionKeys::new(
+      Key::from_bytes(&mut [7u8; 32]),
+      Vec::new(),
+    ))
   });
 }
 
@@ -86,71 +128,154 @@ fn fields() -> Vec<SealedField> {
 pub async fn init() -> anyhow::Result<()> {
   let db = db_client();
   let fields = fields();
-  let census = census(db, &fields)
+  let found = census(db, &fields)
     .await
     .context("Failed to scan the database for encrypted values")?;
-  let sealed = census.sealed_kids();
+  let sealed = found.sealed_kids();
 
   let config = core_config();
-  let last = config
-    .last_encryption_key
-    .as_deref()
-    .filter(|spec| !spec.trim().is_empty())
-    .and_then(|spec| match load_key(spec) {
-      Ok(key) => Some(key),
-      Err(e) => {
-        warn!("Ignoring 'last_encryption_key' | {e:#}");
-        None
-      }
-    });
+  let last = configured_last_key().and_then(|key| match key {
+    Ok(key) => Some(key),
+    Err(e) => {
+      warn!("Ignoring 'last_encryption_key' | {e:#}");
+      None
+    }
+  });
   let last_id = last.as_ref().map(key_id);
-  let current =
-    load_current_key(&config.encryption_key, &census, last_id)?;
-  let current_id = key_id(&current);
 
+  let files = KeyFiles::from_spec(&config.encryption_key);
+  let mut old = None;
+  if let Some(files) = &files {
+    // Before the key is loaded: this changes which key is current.
+    if let Some(committed) =
+      complete_interrupted_rotation(files, |kid| {
+        found.count_for(kid) > 0
+      })
+      .await?
+    {
+      let mut replaced = String::new();
+      if let Some(id) = committed.replaced_old {
+        replaced = format!(
+          " {:?} held key id {id}, which was replaced: database backups \
+          taken before the previous rotation need it, make sure a copy is kept with them.",
+          files.old
+        );
+      }
+      warn!(
+        "Completed an interrupted rotation of the encryption key: {} -> {}. \
+        Back up the new key file {:?}.{replaced}",
+        committed
+          .from
+          .map(|id| id.to_string())
+          .unwrap_or_else(|| String::from("(no key file)")),
+        committed.to,
+        files.current,
+      );
+    }
+    old = files.load_old();
+  }
+  let old_id = old.as_ref().map(key_id);
+
+  let previous = last.into_iter().chain(old).collect::<Vec<_>>();
+  let previous_ids = previous.iter().map(key_id).collect::<Vec<_>>();
+  let current =
+    load_current_key(&config.encryption_key, &found, &previous_ids)?;
+  let current_id = key_id(&current);
+  if last_id == Some(current_id) {
+    warn!(
+      "'last_encryption_key' is the same key as 'encryption_key' (id {current_id}), ignoring it"
+    );
+  }
+
+  let keys = EncryptionKeys::new(current, previous);
   let unknown = sealed
     .iter()
-    .filter(|kid| **kid != current_id && Some(**kid) != last_id)
+    .filter(|kid| !keys.knows(**kid))
+    .map(|kid| format!("{kid} ({})", found.describe(*kid)))
     .collect::<Vec<_>>();
   if !unknown.is_empty() {
-    let unknown = unknown
-      .into_iter()
-      .map(|kid| format!("{kid} ({})", census.describe(*kid)))
-      .collect::<Vec<_>>()
-      .join(", ");
+    let previous = match keys.previous_ids().as_slice() {
+      [] => String::from("none"),
+      ids => ids
+        .iter()
+        .map(KeyId::to_string)
+        .collect::<Vec<_>>()
+        .join(", "),
+    };
     return Err(anyhow!(
-      "The database holds values encrypted with unknown key id(s): {unknown}. \
-      The configured 'encryption_key' has id {current_id}, 'last_encryption_key' {}. \
+      "The database holds values encrypted with unknown key id(s): {}. \
+      The configured 'encryption_key' has id {current_id}, the previous keys \
+      ('last_encryption_key', and the key file's '.old' key): {previous}. \
       Configure the matching key as 'encryption_key' or 'last_encryption_key'. \
       Use 'km encryption-key id <key>' to see the id of a key.",
-      last_id
-        .map(|id| format!("has id {id}"))
-        .unwrap_or_else(|| String::from("is not set"))
+      unknown.join(", ")
     ));
   }
 
   info!("Encryption key id: {current_id}");
-  let keys = EncryptionKeys::new(current, last);
-  let keys = KEYS.get_or_init(|| keys);
+  let keys = install_keys(keys);
 
-  let report = sweep(db, &fields, keys).await.context(
+  let report = sweep(db, &fields, &keys).await.context(
     "Failed to bring encrypted values under the encryption key",
   )?;
   report.log_summary();
 
-  if let Some(last_id) = keys.last_id() {
-    if report.conflicts_total() > 0 {
-      warn!(
-        "Some values changed during the rotation, keep 'last_encryption_key' configured to retry on the next startup."
-      );
-    } else {
-      info!(
-        "No values remain encrypted with 'last_encryption_key' (id {last_id}), it can be removed from the config."
-      );
-    }
+  let last_id = last_id.filter(|id| *id != current_id);
+  let old = old_id
+    .filter(|id| *id != current_id)
+    .zip(files.as_ref().map(|files| files.old.as_path()));
+  if last_id.is_some() || old.is_some() {
+    let after = census(db, &fields).await.context(
+      "Failed to scan the database for encrypted values after the sweep",
+    )?;
+    log_previous_keys(&after, last_id, old);
   }
 
   Ok(())
+}
+
+/// Whether values remain under the previous keys, and so whether
+/// they can be removed.
+fn log_previous_keys(
+  census: &Census,
+  last: Option<KeyId>,
+  old: Option<(KeyId, &Path)>,
+) {
+  if let Some(last) = last {
+    match census.count_for(last) {
+      0 => info!(
+        "No values remain encrypted with 'last_encryption_key' (id {last}), it can be removed from the config."
+      ),
+      count => warn!(
+        "{count} values remain encrypted with 'last_encryption_key' (id {last}): {}. \
+        Keep it configured, they are rotated on the next startup.",
+        census.describe(last)
+      ),
+    }
+  }
+  if let Some((old, path)) = old {
+    match census.count_for(old) {
+      0 => info!(
+        "No values remain encrypted with the previous encryption key (id {old}) \
+        kept at {path:?}. It is only needed to restore database backups taken \
+        before the rotation: delete it once those are no longer needed."
+      ),
+      count => warn!(
+        "{count} values remain encrypted with the previous encryption key (id {old}) \
+        kept at {path:?}: {}. Keep it, they are rotated on the next startup.",
+        census.describe(old)
+      ),
+    }
+  }
+}
+
+/// The configured `last_encryption_key`, if one is set.
+fn configured_last_key() -> Option<anyhow::Result<Key>> {
+  core_config()
+    .last_encryption_key
+    .as_deref()
+    .filter(|spec| !spec.trim().is_empty())
+    .map(load_key)
 }
 
 /// A key given as `file:/path/to/key`, or the key itself.
@@ -170,6 +295,57 @@ fn read_key_file(path: &Path) -> anyhow::Result<Key> {
     .with_context(|| format!("Invalid key in key file {path:?}"))
 }
 
+/// Writes the key to a new file at `path` (0600, through a temp file
+/// and rename, so the file is never seen partially written), and
+/// syncs the directory so the rename is durable. An error can be
+/// returned after the file is in place (the directory sync failed).
+///
+/// Only for paths without a file: an existing file may be written in
+/// place by `mogh_secret_file` (eg. one with other hard links), which
+/// isn't atomic. Use [replace_key_file] for those.
+fn write_key_file(path: &Path, key: &Key) -> anyhow::Result<()> {
+  mogh_secret_file::write(path, encode_key(key).as_bytes())
+    .with_context(|| format!("Failed to write key file {path:?}"))
+}
+
+/// Replaces the key file at `path` with a new file holding `key`,
+/// as [write_key_file] writes it. The existing file is removed
+/// first, so the key is never written in place: a crash midway
+/// leaves the file with the old key, no file, or the new key, but
+/// never a torn one. Other hard links of the file (eg. a backup made
+/// with `ln`) keep the key they held.
+///
+/// Only for files whose key is kept elsewhere while this runs (as
+/// [KeyFiles] does with `.old`).
+fn replace_key_file(path: &Path, key: &Key) -> anyhow::Result<()> {
+  match std::fs::remove_file(path) {
+    Ok(()) => {}
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => {
+      return Err(e).with_context(|| {
+        format!("Failed to remove key file {path:?} to replace it")
+      });
+    }
+  }
+  write_key_file(path, key)
+}
+
+/// Best effort: a rename is only durable once its directory is
+/// synced. Without it, a power loss may undo the rename, which
+/// the key file protocol tolerates (see [KeyFiles]).
+fn sync_parent_dir(path: &Path) {
+  if let Ok(dir) = File::open(parent_dir(path)) {
+    let _ = dir.sync_all();
+  }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+  match path.parent() {
+    Some(dir) if !dir.as_os_str().is_empty() => dir,
+    _ => Path::new("."),
+  }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum CurrentKeyPlan {
   Load,
@@ -178,17 +354,17 @@ enum CurrentKeyPlan {
 }
 
 /// A missing key file is only generated when nothing on the
-/// database needs a key other than the last one. Otherwise the key
-/// was lost (or the path is wrong), and a new one would leave those
-/// values unreadable for good.
+/// database needs a key other than a previous one. Otherwise the
+/// key was lost (or the path is wrong), and a new one would leave
+/// those values unreadable for good.
 fn plan_current_key(
   file_exists: bool,
   sealed: &BTreeSet<KeyId>,
-  last: Option<KeyId>,
+  previous: &[KeyId],
 ) -> CurrentKeyPlan {
   if file_exists {
     CurrentKeyPlan::Load
-  } else if sealed.iter().all(|kid| Some(*kid) == last) {
+  } else if sealed.iter().all(|kid| previous.contains(kid)) {
     CurrentKeyPlan::Generate
   } else {
     CurrentKeyPlan::Refuse
@@ -198,7 +374,7 @@ fn plan_current_key(
 fn load_current_key(
   spec: &str,
   census: &Census,
-  last: Option<KeyId>,
+  previous: &[KeyId],
 ) -> anyhow::Result<Key> {
   let spec = spec.trim();
   if spec.is_empty() {
@@ -207,17 +383,20 @@ fn load_current_key(
   let Some(path) = spec.strip_prefix("file:") else {
     return decode_key(spec).context("Invalid 'encryption_key'");
   };
-  let path = Path::new(path.trim());
+  let path = path.trim();
+  if path.is_empty() {
+    return Err(anyhow!(
+      "'encryption_key' file path must not be empty"
+    ));
+  }
+  let path = Path::new(path);
   let sealed = census.sealed_kids();
-  match plan_current_key(path.exists(), &sealed, last) {
+  match plan_current_key(path.exists(), &sealed, previous) {
     CurrentKeyPlan::Load => read_key_file(path),
     CurrentKeyPlan::Generate => {
       let key = Key::try_generate()
         .context("Failed to generate encryption key")?;
-      mogh_secret_file::write(path, encode_key(&key).as_bytes())
-        .with_context(|| {
-          format!("Failed to write encryption key to {path:?}")
-        })?;
+      write_key_file(path, &key)?;
       warn!(
         "Generated a new encryption key at {path:?} (id {}). \
         Back it up separately from the database backups: \
@@ -242,6 +421,1038 @@ fn load_current_key(
   }
 }
 
+// =================
+// = KEY FILE ROTATION
+// =================
+
+/// The files of a key file `encryption_key` (`file:<path>`):
+///
+/// - `<path>`: the current key.
+/// - `<path>.next`: the key a rotation moves to. Written before
+///   anything is encrypted with it, and renamed onto `<path>` to
+///   commit the rotation.
+/// - `<path>.old`: the key the last rotation moved away from.
+///   Kept after the rotation, so values not rotated yet, and
+///   database backups taken before the rotation, stay readable.
+///   Replaced by the next rotation: removed, then written as a new
+///   file ([replace_key_file]), never written in place.
+/// - `<path>.lock`: empty. Locked (`flock`) while a process
+///   changes the files: a Core rotating the key (steps 1 - 3
+///   below), or completing an interrupted rotation on startup.
+///   So Core processes sharing the key files (replicas, or a new
+///   container starting while the old one rotates) never
+///   interleave the steps of two rotations.
+///
+/// `.next` and `.old` are given the owner, group, mode and access
+/// control (ACL / security label) of the key file ([identity]), so
+/// a rotation doesn't change who can read the key. A rotation which
+/// can't give them (eg. Core isn't root, and the key file belongs
+/// to another user) is abandoned before the key file changes.
+///
+/// A rotation from K1 (with K0 kept at `.old` by an earlier
+/// rotation) to K2 goes, with what a crash after each step leaves
+/// and what the next startup does:
+///
+/// 0. Prepare: sweep the database under the current keys, and
+///    check nothing remains under a previous key, so K0 is not
+///    needed. Disk: `<path>`=K1, `.old`=K0. Values under K1.
+///    Startup: as usual. Then, under the lock: check `<path>`
+///    still holds K1, there is no `.next`, and `<path>` can be
+///    replaced (it is not a mount point of its own).
+/// 1. Write `.next`=K2. Disk: `<path>`=K1, `.old`=K0, `.next`=K2.
+///    Values under K1. Startup completes the rotation
+///    ([KeyFiles::complete_interrupted_rotation]): writes K1 to
+///    `.old`, renames `.next` onto `<path>`, then sweeps K1 -> K2.
+/// 2. Replace `.old` with K1 (removed first, a crash in between
+///    leaves no `.old`: startup as for 1). Disk: `<path>`=K1,
+///    `.old`=K1, `.next`=K2. Values under K1. Startup: as for 1,
+///    `.old` already holds K1.
+/// 3. Rename `.next` onto `<path>` (atomic). Disk: `<path>`=K2,
+///    `.old`=K1. Values under K1. Startup: K2 current, K1 previous
+///    (from `.old`), sweeps K1 -> K2. A power loss undoing the
+///    rename leaves the state of 2.
+/// 4. Swap the in memory keys to K2 (K1 and the other previous
+///    keys still open). From here values are sealed under K2 too:
+///    K2 is at `<path>` (or, if a power loss undid the rename, at
+///    `.next`, which startup commits), K1 at `.old`.
+/// 5. Sweep K1 -> K2, and repeat while values sealed from a key
+///    snapshot taken before the swap remain under K1. Startup after
+///    a crash: as for 3.
+///
+/// Every step which can fail (1 - 3) comes before anything is
+/// sealed under K2, so K2 can always be dropped, while K1 must stay
+/// on disk until the sweep. A step can report an error and have
+/// happened anyway (a rename retried over NFS, a directory sync
+/// failing after the rename), so on failure `.next` is removed and
+/// the key file read back ([KeyFiles::settle_failed_rotation]):
+/// holding K2, the rotation committed and goes ahead (K1 kept at
+/// `.old`). Holding K1, it is abandoned: `.old` is put back as it
+/// was (K0, or no file), and the in memory keys are unchanged. If
+/// `.next` can't be removed, `.old` keeps K1 and the next startup
+/// completes the rotation instead, which is safe as well. Holding
+/// anything else (or unreadable), or K1 while the written `.next`
+/// was gone already (renamed after all, with the key file read
+/// back from a stale cache, eg. NFS or FUSE), nothing is undone:
+/// `.old` keeps K1, and Core keeps using it.
+#[derive(Debug, Clone)]
+struct KeyFiles {
+  current: PathBuf,
+  next: PathBuf,
+  old: PathBuf,
+  lock: PathBuf,
+}
+
+/// A rotation completed on startup.
+#[derive(Debug, PartialEq, Eq)]
+struct CommittedRotation {
+  /// The key which was at `<path>`, now at `<path>.old`.
+  from: Option<KeyId>,
+  /// The key which was at `<path>.next`, now at `<path>`.
+  to: KeyId,
+  /// The key `<path>.old` held before, which completing the
+  /// rotation replaced (only when nothing on the database needed
+  /// it). Database backups from before the previous rotation
+  /// need it.
+  replaced_old: Option<KeyId>,
+}
+
+/// How long startup waits for another Core process to finish
+/// the file steps of a rotation (milliseconds, normally).
+const STARTUP_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// [KeyFiles::complete_interrupted_rotation] under the key files
+/// lock. A `.next` may be the rotation another Core process
+/// (sharing the key files) is running right now: wait for it to
+/// finish rather than committing it from under it.
+async fn complete_interrupted_rotation(
+  files: &KeyFiles,
+  needed: impl Fn(KeyId) -> bool,
+) -> anyhow::Result<Option<CommittedRotation>> {
+  if !files.next.exists() {
+    return Ok(None);
+  }
+  let start = Instant::now();
+  let _lock = loop {
+    if let Some(lock) = files.try_lock()? {
+      break lock;
+    }
+    if start.elapsed() >= STARTUP_LOCK_WAIT {
+      return Err(files.locked_error());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  };
+  files.complete_interrupted_rotation(needed)
+}
+
+impl KeyFiles {
+  /// None when the spec is not a key file.
+  fn from_spec(spec: &str) -> Option<KeyFiles> {
+    let path = spec.trim().strip_prefix("file:")?.trim();
+    (!path.is_empty()).then(|| KeyFiles::new(PathBuf::from(path)))
+  }
+
+  fn new(current: PathBuf) -> KeyFiles {
+    KeyFiles {
+      next: with_suffix(&current, ".next"),
+      old: with_suffix(&current, ".old"),
+      lock: with_suffix(&current, ".lock"),
+      current,
+    }
+  }
+
+  /// The key kept at `.old`, if there is a usable one. One which
+  /// can't be read is ignored with a warning: if values need it,
+  /// they are reported as under an unknown key.
+  fn load_old(&self) -> Option<Key> {
+    if !self.old.exists() {
+      return None;
+    }
+    match read_key_file(&self.old) {
+      Ok(key) => Some(key),
+      Err(e) => {
+        warn!("Ignoring the previous encryption key | {e:#}");
+        None
+      }
+    }
+  }
+
+  /// The key at `.old`, if any. Errors when it exists but can't
+  /// be read, rather than replacing a key which may be the only
+  /// copy.
+  fn read_old(&self) -> anyhow::Result<Option<Key>> {
+    if !self.old.exists() {
+      return Ok(None);
+    }
+    read_key_file(&self.old).map(Some).with_context(|| {
+      format!(
+        "The previous encryption key file {:?} can't be read. \
+        Fix it, or move it elsewhere if it is no longer needed",
+        self.old
+      )
+    })
+  }
+
+  /// The id of the key at `.old`, if any. See [KeyFiles::read_old].
+  fn old_id(&self) -> anyhow::Result<Option<KeyId>> {
+    Ok(self.read_old()?.as_ref().map(key_id))
+  }
+
+  /// Keeps `key` at `.old`, unless it holds it already. Returns
+  /// the key `.old` held before, if this replaced one.
+  fn keep_as_old(&self, key: &Key) -> anyhow::Result<Option<Key>> {
+    let old = self.read_old()?;
+    if old.as_ref().map(key_id) == Some(key_id(key)) {
+      return Ok(None);
+    }
+    replace_key_file(&self.old, key)?;
+    self.keep_identity_or_warn(&self.old);
+    Ok(old)
+  }
+
+  /// Gives `path` (`.next` or `.old`, just written) the owner, group,
+  /// mode and access control of the key file, see [identity]. Nothing
+  /// to keep while there is no key file.
+  fn keep_identity(&self, path: &Path) -> anyhow::Result<()> {
+    let e = match identity::copy(&self.current, path) {
+      Ok(()) => return Ok(()),
+      Err(e)
+        if e.kind() == std::io::ErrorKind::NotFound
+          && !self.current.exists() =>
+      {
+        return Ok(());
+      }
+      Err(e) => e,
+    };
+    let hint = if identity::not_permitted(&e) {
+      ". Core isn't allowed to give them to a new file (eg. it doesn't run \
+      as root, and the key file belongs to another user): make the key file \
+      Core's own, or rotate the key through the config"
+    } else {
+      ""
+    };
+    Err(e).with_context(|| {
+      format!(
+        "Failed to give {path:?} the owner, group, mode and access control \
+        (ACL / security label) of the key file {:?}{hint}",
+        self.current
+      )
+    })
+  }
+
+  /// [KeyFiles::keep_identity] where keeping the key on disk comes
+  /// first (completing a rotation, or putting `.old` back): a
+  /// failure is logged, the file stays readable by Core's user.
+  fn keep_identity_or_warn(&self, path: &Path) {
+    if let Err(e) = self.keep_identity(path) {
+      warn!(
+        "{e:#}. Check who can read {path:?}, it may not be the same \
+        users as for the key file"
+      );
+    }
+  }
+
+  /// The key files lock (see [KeyFiles]), held until the returned
+  /// file is dropped. None when another process holds it.
+  fn try_lock(&self) -> anyhow::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = OpenOptions::new()
+      .read(true)
+      .write(true)
+      .create(true)
+      .truncate(false)
+      .mode(0o600)
+      .open(&self.lock)
+      .with_context(|| {
+        format!(
+          "Failed to open the key files lock {:?}. \
+          The key file's directory must be writable",
+          self.lock
+        )
+      })?;
+    match file.try_lock() {
+      Ok(()) => Ok(Some(file)),
+      Err(TryLockError::WouldBlock) => Ok(None),
+      Err(TryLockError::Error(e)) => Err(e)
+        .with_context(|| format!("Failed to lock {:?}", self.lock)),
+    }
+  }
+
+  fn locked_error(&self) -> anyhow::Error {
+    anyhow!(
+      "The key files are locked ({:?}) by another Core process, which is \
+      rotating the encryption key or completing a rotation on startup. \
+      Retry once it is done.",
+      self.lock
+    )
+  }
+
+  /// The rename committing a rotation fails when the key file is
+  /// a mount point of its own (a single file bind mount, or a
+  /// compose secret). Checked before changing anything, so such a
+  /// rotation is refused rather than failing at the commit.
+  ///
+  /// A symlinked key file is refused too: the rename would replace
+  /// the link, leaving the file it points to (which other paths or
+  /// backups may use) with the previous key.
+  fn check_replaceable(&self) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = std::fs::symlink_metadata(&self.current)
+      .with_context(|| {
+        format!("Failed to read {:?}", self.current)
+      })?;
+    if file.file_type().is_symlink() {
+      let real = std::fs::canonicalize(&self.current)
+        .map(|path| format!(" ('file:{}')", path.display()))
+        .unwrap_or_default();
+      return Err(anyhow!(
+        "The key file {:?} is a symlink. A rotation would replace the link, \
+        not the file it points to, so it is refused. Set 'encryption_key' \
+        to the real path{real}, restart Core, then rotate. A key file managed \
+        outside Core (eg. a Kubernetes Secret) is rotated through the config instead.",
+        self.current
+      ));
+    }
+    let dir = parent_dir(&self.current);
+    let dir_meta = std::fs::metadata(dir)
+      .with_context(|| format!("Failed to read {dir:?}"))?;
+    if file.dev() != dir_meta.dev() {
+      return Err(anyhow!(
+        "The key file {:?} is mounted on its own (eg. a single file bind mount, \
+        or a compose secret), so it can't be replaced. Mount its directory \
+        instead, or rotate the key through the config.",
+        self.current
+      ));
+    }
+    Ok(())
+  }
+
+  /// Renames `.next` onto the key file: the commit point of a
+  /// rotation.
+  fn commit(&self) -> anyhow::Result<()> {
+    std::fs::rename(&self.next, &self.current).with_context(
+      || {
+        format!(
+          "Failed to rename {:?} to {:?}. The key file must be replaceable: \
+          mount its directory rather than the file itself",
+          self.next, self.current
+        )
+      },
+    )?;
+    sync_parent_dir(&self.current);
+    Ok(())
+  }
+
+  /// Completes a rotation interrupted after `.next` was written,
+  /// but before it was renamed onto the key file. It may already be
+  /// in use, so the rotation is completed rather than undone: the
+  /// key at `<path>` is kept at `.old` (first, so it is never
+  /// lost), then `.next` is renamed onto `<path>`.
+  ///
+  /// `needed` tells whether the database holds values under a key
+  /// id. The key at `.old` is only replaced when none need it.
+  ///
+  /// Called under the key files lock on startup (see
+  /// [complete_interrupted_rotation]).
+  fn complete_interrupted_rotation(
+    &self,
+    needed: impl Fn(KeyId) -> bool,
+  ) -> anyhow::Result<Option<CommittedRotation>> {
+    if !self.next.exists() {
+      return Ok(None);
+    }
+    let next = read_key_file(&self.next).with_context(|| {
+      format!(
+        "An encryption key rotation was interrupted, and the new key at {:?} \
+        can't be read. Restore it, or if nothing is encrypted with it yet \
+        (Core never used it), remove it to cancel the rotation",
+        self.next
+      )
+    })?;
+    let to = key_id(&next);
+    let mut replaced_old = None;
+    let from = if self.current.exists() {
+      let current =
+        read_key_file(&self.current).context(
+          "An encryption key rotation was interrupted, and the key file \
+          can't be read to keep it as the previous key",
+        )?;
+      let from = key_id(&current);
+      if from != to {
+        if let Some(old) = self.old_id()?
+          && old != from
+          && old != to
+          && needed(old)
+        {
+          return Err(anyhow!(
+            "An encryption key rotation was interrupted. Completing it keeps \
+            the key at {:?} (id {from}) at {:?}, but that file holds key id \
+            {old}, which values on the database still need. Move {:?} \
+            elsewhere and configure it as 'last_encryption_key', then restart.",
+            self.current,
+            self.old,
+            self.old,
+          ));
+        }
+        // A replaced key which is being committed is not lost.
+        replaced_old = self
+          .keep_as_old(&current)?
+          .map(|old| key_id(&old))
+          .filter(|old| *old != to);
+      }
+      Some(from)
+    } else {
+      None
+    };
+    // Unless the interrupted rotation got to it already.
+    self.keep_identity_or_warn(&self.next);
+    self.commit()?;
+    Ok(Some(CommittedRotation {
+      from,
+      to,
+      replaced_old,
+    }))
+  }
+
+  /// Removes `.next` after a failed rotation, which never used it.
+  /// Whether this removed it: `false` when it was gone already.
+  fn abandon(&self) -> anyhow::Result<bool> {
+    match std::fs::remove_file(&self.next) {
+      Ok(()) => {
+        sync_parent_dir(&self.next);
+        Ok(true)
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+      Err(e) => Err(e)
+        .with_context(|| format!("Failed to remove {:?}", self.next)),
+    }
+  }
+
+  /// Steps 1 - 3 of a rotation from the key `from` (see
+  /// [KeyFiles]), under the key files lock: the key file must
+  /// still hold `from`, and no other rotation be in progress.
+  /// Returns the id of the key `.old` held before, if the rotation
+  /// replaced it.
+  fn rotate_from(
+    &self,
+    from: KeyId,
+    new: &Key,
+  ) -> anyhow::Result<Option<KeyId>> {
+    let Some(_lock) = self.try_lock()? else {
+      return Err(self.locked_error());
+    };
+    if self.next.exists() {
+      return Err(anyhow!(
+        "{:?} exists, from an interrupted rotation. Restart Core to complete it.",
+        self.next
+      ));
+    }
+    let current = read_key_file(&self.current)?;
+    let on_disk = key_id(&current);
+    if on_disk != from {
+      return Err(anyhow!(
+        "The key file {:?} holds key id {on_disk}, but Core is using key id {from}. \
+        It was changed since Core started (or rotated by another Core replica). \
+        Restart Core before rotating.",
+        self.current
+      ));
+    }
+    self.rotate(&current, new)
+  }
+
+  /// Steps 1 - 3 of a rotation (see [KeyFiles]): write `new` to
+  /// `.next`, keep `current` at `.old`, and rename `.next` onto the
+  /// key file. Returns the id of the key `.old` held before, if it
+  /// was replaced.
+  fn rotate(
+    &self,
+    current: &Key,
+    new: &Key,
+  ) -> anyhow::Result<Option<KeyId>> {
+    self.rotate_with(current, new, KeyFiles::commit)
+  }
+
+  /// [KeyFiles::rotate], committing with `commit`.
+  ///
+  /// Nothing is sealed under `new` yet, so a failed step abandons
+  /// the rotation. But a step can report an error and have happened
+  /// anyway (a rename retried over NFS, or on some FUSE file
+  /// systems, a directory sync failing after the rename), so the
+  /// files are read back before anything is undone, see
+  /// [KeyFiles::settle_failed_rotation].
+  fn rotate_with(
+    &self,
+    current: &Key,
+    new: &Key,
+    commit: impl FnOnce(&KeyFiles) -> anyhow::Result<()>,
+  ) -> anyhow::Result<Option<KeyId>> {
+    self
+      .check_replaceable()
+      .context("Rotation abandoned, nothing changed")?;
+    // What `.old` holds, put back should the rotation not commit.
+    // One which can't be read stops the rotation untouched, rather
+    // than replacing a key which may be the only copy.
+    let old = self
+      .read_old()
+      .context("Rotation abandoned, nothing changed")?;
+    let keeps_current =
+      old.as_ref().map(key_id) == Some(key_id(current));
+    // `.next` doesn't exist (checked under the lock), so it is
+    // written as a new file.
+    let wrote_next = write_key_file(&self.next, new);
+    let next_written = wrote_next.is_ok();
+    let res = wrote_next.and_then(|()| {
+      // Before the rename makes it the key file. One which can't be
+      // given the key file's owner / access control is abandoned.
+      self.keep_identity(&self.next)?;
+      if !keeps_current {
+        replace_key_file(&self.old, current)?;
+        self.keep_identity(&self.old)?;
+      }
+      commit(self)
+    });
+    if let Err(e) = res {
+      self.settle_failed_rotation(
+        e,
+        current,
+        new,
+        old.as_ref(),
+        next_written,
+      )?;
+    }
+    let replaced =
+      old.as_ref().map(key_id).filter(|_| !keeps_current);
+    // Committed. Before anything is sealed under the new key, the
+    // key file must read back as it.
+    let written =
+      read_key_file(&self.current).map(|key| key_id(&key));
+    if written.as_ref().ok() != Some(&key_id(new)) {
+      let found = match written {
+        Ok(id) => format!("holds key id {id}"),
+        Err(e) => format!("can't be read back ({e:#})"),
+      };
+      let replaced = replaced
+        .map(|id| self.replaced_old_note(id))
+        .unwrap_or_default();
+      return Err(anyhow!(
+        "After the rotation, the key file {:?} {found}. Core keeps using the \
+        current key, which is kept at {:?}: check the key files before restarting Core.{replaced}",
+        self.current,
+        self.old,
+      ));
+    }
+    Ok(replaced)
+  }
+
+  /// After a step of [KeyFiles::rotate_with] failed with `e`, reads
+  /// back where the files are rather than assuming the step changed
+  /// nothing. `current` is the key values are under until the in
+  /// memory swap, so it never leaves the disk. `new` is not in use
+  /// yet, so it can always be dropped. `old` is what `.old` held
+  /// before the rotation, `next_written` whether writing `.next`
+  /// succeeded.
+  ///
+  /// `.next` is removed first: once it is gone, no rename still in
+  /// flight can replace the key file after it was read. Then, by
+  /// what the key file holds:
+  ///
+  /// - `new`: the commit happened after all. `Ok`, the rotation
+  ///   goes ahead (swap and sweep), `current` kept at `.old`.
+  /// - `current`: abandoned. `.old` is put back as it was (`old`,
+  ///   or no file). Unless `.next` could not be removed: the next
+  ///   startup may still complete the rotation, so `.old` keeps
+  ///   `current`.
+  /// - `current`, but the written `.next` was gone before this
+  ///   removed it: nothing but the rename removes it under the
+  ///   lock, so it may have been renamed onto the key file after
+  ///   all, with the key file read back from a stale cache (eg.
+  ///   NFS, or FUSE after a failed rename). Not known to be
+  ///   abandoned, so as for anything else:
+  /// - Anything else: `.old` keeps `current`, nothing else is
+  ///   touched.
+  fn settle_failed_rotation(
+    &self,
+    e: anyhow::Error,
+    current: &Key,
+    new: &Key,
+    old: Option<&Key>,
+    next_written: bool,
+  ) -> anyhow::Result<()> {
+    let current_id = key_id(current);
+    let removed = self.abandon();
+    let vanished = next_written && matches!(removed, Ok(false));
+    match read_key_file(&self.current).map(|key| key_id(&key)) {
+      Ok(id) if id == key_id(new) => {
+        if let Err(keep) = self.keep_current_at_old(current) {
+          error!(
+            "The key file holds the new key, but the key rotated from \
+            (id {current_id}) could not be kept at {:?} ({keep:#}). Don't \
+            restart Core before the sweep after the rotation completes.",
+            self.old
+          );
+        }
+        warn!(
+          "Committed the encryption key rotation, though it reported \
+          an error | {e:#}"
+        );
+        Ok(())
+      }
+      Ok(id) if id == current_id && !vanished => {
+        let abandoned = match removed {
+          Ok(_) => self.restore_old(old),
+          Err(remove) => {
+            let (kept, replaced) =
+              self.keep_current_at_old_for_error(current, old);
+            format!(
+              ". The unused new key could not be removed ({remove:#}): \
+              remove {:?} to cancel the rotation, or Core completes it on \
+              the next startup. Core keeps using the current key (id \
+              {current_id}) meanwhile, {kept}.{replaced}",
+              self.next
+            )
+          }
+        };
+        Err(e.context(format!(
+          "Rotation abandoned, the key file is unchanged{abandoned}"
+        )))
+      }
+      found => {
+        let found = match found {
+          Ok(id) if vanished => format!(
+            "holds key id {id}, but {:?} was gone before the rotation \
+            removed it, so it may have been renamed onto the key file \
+            all the same",
+            self.next
+          ),
+          Ok(id) => format!("holds key id {id}"),
+          Err(e) => format!("can't be read ({e:#})"),
+        };
+        let (kept, replaced) =
+          self.keep_current_at_old_for_error(current, old);
+        Err(e.context(format!(
+          "Rotation failed, and the key file {:?} {found}. Core keeps \
+          using key id {current_id}, {kept}. Check the key files before \
+          restarting Core.{replaced}",
+          self.current
+        )))
+      }
+    }
+  }
+
+  /// Makes sure `.old` holds `current`.
+  fn keep_current_at_old(&self, current: &Key) -> anyhow::Result<()> {
+    if self.old_id().ok().flatten() == Some(key_id(current)) {
+      return Ok(());
+    }
+    replace_key_file(&self.old, current)?;
+    self.keep_identity_or_warn(&self.old);
+    Ok(())
+  }
+
+  /// [KeyFiles::keep_current_at_old] after a rotation which failed,
+  /// and is not known to be abandoned. Returns what it did, for the
+  /// error: where `current` is (`which ...`), and a note when `.old`
+  /// no longer holds `old`, the key it held before the rotation.
+  fn keep_current_at_old_for_error(
+    &self,
+    current: &Key,
+    old: Option<&Key>,
+  ) -> (String, String) {
+    let kept = match self.keep_current_at_old(current) {
+      Ok(()) => format!("which {:?} holds", self.old),
+      Err(keep) => format!(
+        "which could not be kept at {:?} ({keep:#}): keep a copy of it",
+        self.old
+      ),
+    };
+    let replaced = old
+      .map(key_id)
+      .filter(|id| {
+        *id != key_id(current)
+          && self.old_id().ok().flatten() != Some(*id)
+      })
+      .map(|id| self.replaced_old_note(id))
+      .unwrap_or_default();
+    (kept, replaced)
+  }
+
+  /// For an error: `.old` no longer holds the key `id`, which it
+  /// held before the rotation.
+  fn replaced_old_note(&self, id: KeyId) -> String {
+    format!(
+      " The key {:?} held before (id {id}) was replaced: restore it \
+      from your key backups if database backups taken before the \
+      previous rotation need it.",
+      self.old
+    )
+  }
+
+  /// Puts `.old` back as it was before an abandoned rotation: `old`,
+  /// or no file. Only called once the key file is known to hold the
+  /// current key, so no key in use is lost. Returns what it did, for
+  /// the error.
+  fn restore_old(&self, old: Option<&Key>) -> String {
+    let Some(old) = old else {
+      return match std::fs::remove_file(&self.old) {
+        Ok(()) => {
+          sync_parent_dir(&self.old);
+          String::new()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+          String::new()
+        }
+        Err(e) => format!(
+          ". {:?} could not be removed ({e:#}): it holds the current key",
+          self.old
+        ),
+      };
+    };
+    let id = key_id(old);
+    if self.old_id().ok().flatten() == Some(id) {
+      return String::new();
+    }
+    match replace_key_file(&self.old, old) {
+      Ok(()) => {
+        self.keep_identity_or_warn(&self.old);
+        format!(
+          ", and {:?} holds its previous key (id {id}) again",
+          self.old
+        )
+      }
+      Err(restore) => format!(
+        ". {:?} held key id {id}, which was replaced, and restoring it \
+        failed ({restore:#}). Database backups taken before the previous \
+        rotation need that key: restore {:?} from your key backups if you \
+        keep such database backups",
+        self.old, self.old
+      ),
+    }
+  }
+}
+
+/// `<path><suffix>`
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+  let mut path = OsString::from(path.as_os_str());
+  path.push(suffix);
+  PathBuf::from(path)
+}
+
+/// What a runtime rotation of the key file did. Holds no key
+/// material.
+#[derive(Debug)]
+pub struct RotationReport {
+  /// The key rotated from, now kept at `old_key_file`.
+  pub from: KeyId,
+  /// The new key, at `key_file`.
+  pub to: KeyId,
+  pub key_file: PathBuf,
+  pub old_key_file: PathBuf,
+  /// The key `old_key_file` held before, replaced by this
+  /// rotation. Database backups from before the previous rotation
+  /// need it.
+  pub replaced_old: Option<KeyId>,
+  /// The sweep bringing the database under the current key before
+  /// rotating (plaintext encrypted, previous keys rotated).
+  pub prepared: SweepReport,
+  /// Values rewrapped under `to`, by field.
+  pub rotated: Vec<(FieldId, u64)>,
+  /// The sweeps run after the rotation.
+  pub passes: usize,
+  /// Values still under a key other than `to` after the last
+  /// sweep (from writes racing the rotation, or which failed to
+  /// decrypt), by key.
+  pub remaining: Vec<RemainingValues>,
+  /// Documents changed during the sweeps, over all passes.
+  pub conflicts: u64,
+  /// Documents with a value which failed to decrypt, in the last
+  /// sweep.
+  pub auth_failures: usize,
+  /// Documents with a malformed value, in the last sweep.
+  pub malformed: usize,
+  /// The error which stopped the sweeps, if any. The rotation is
+  /// committed regardless: values left under `from` are rotated
+  /// on the next startup.
+  pub sweep_error: Option<String>,
+}
+
+impl RotationReport {
+  pub fn rotated_total(&self) -> u64 {
+    self.rotated.iter().map(|(_, count)| count).sum()
+  }
+}
+
+/// Values left under a key other than the new one after a
+/// rotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemainingValues {
+  pub kid: KeyId,
+  pub count: u64,
+  /// By field, eg. `Variable.value: 1`.
+  pub by_field: String,
+  pub kept_at: KeptAt,
+}
+
+/// Where the next startup finds the key of [RemainingValues].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptAt {
+  /// `<key file>.old`: the key rotated from. The next startup
+  /// rotates the values.
+  OldKeyFile,
+  /// The configured `last_encryption_key`. The next startup
+  /// rotates the values.
+  LastEncryptionKey,
+  /// Nowhere on disk or in the config: an earlier previous key,
+  /// only still in memory (eg. the key this rotation replaced at
+  /// `.old`). Core refuses to start while values need it.
+  Nowhere,
+}
+
+/// The values of `census` under a key other than `to`, by key.
+fn remaining_values(
+  census: &Census,
+  to: KeyId,
+  from: KeyId,
+  last: Option<KeyId>,
+) -> Vec<RemainingValues> {
+  census
+    .sealed_kids()
+    .into_iter()
+    .filter(|kid| *kid != to)
+    .map(|kid| RemainingValues {
+      kid,
+      count: census.count_for(kid),
+      by_field: census.describe(kid),
+      kept_at: if kid == from {
+        KeptAt::OldKeyFile
+      } else if Some(kid) == last {
+        KeptAt::LastEncryptionKey
+      } else {
+        KeptAt::Nowhere
+      },
+    })
+    .collect()
+}
+
+/// How many times the sweep runs after a rotation while values
+/// remain under a previous key.
+const ROTATION_PASSES: usize = 3;
+
+/// Once a sweep leaves no values under a previous key, how long
+/// to wait before checking again. Requests which sealed (or read)
+/// values with the keys from before the swap may still be writing
+/// them.
+const ROTATION_SETTLE: Duration = Duration::from_secs(5);
+
+/// One rotation at a time, in this process. Other processes
+/// sharing the key files are kept out by the key files lock (see
+/// [KeyFiles]).
+fn rotation_lock() -> &'static Mutex<()> {
+  static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+  LOCK.get_or_init(Default::default)
+}
+
+/// Rotates the encryption key at runtime, when `encryption_key` is
+/// a key file (`file:<path>`, the default): generates a new key,
+/// keeps the current one at `<path>.old`, and rewraps every value
+/// under the new key. See [KeyFiles] for the steps, and how a
+/// crash at each is recovered.
+///
+/// Other Core replicas sharing the key file keep the previous key
+/// in memory, and must be restarted after the rotation.
+pub async fn rotate_file_key() -> anyhow::Result<RotationReport> {
+  let _lock = rotation_lock().try_lock().map_err(|_| {
+    anyhow!("An encryption key rotation is already in progress")
+  })?;
+
+  let Some(files) =
+    KeyFiles::from_spec(&core_config().encryption_key)
+  else {
+    return Err(anyhow!(
+      "Rotating the encryption key at runtime requires 'encryption_key' \
+      to be a key file (eg. the default 'file:/config/keys/encryption.key'). A key given directly \
+      is rotated through the config: set 'last_encryption_key' to the \
+      current key and 'encryption_key' to the new one, then restart Core."
+    ));
+  };
+
+  // Refused before the sweep as well, rather than after it.
+  files
+    .check_replaceable()
+    .context("Rotation abandoned, nothing changed")?;
+
+  let db = db_client();
+  let fields = fields();
+
+  // 0. Bring the database fully under the current key, so no
+  //    previous key is needed after the rotation replaces `.old`.
+  let before = keys();
+  let from = before.current_id();
+  let census_before = census(db, &fields)
+    .await
+    .context("Failed to scan the database for encrypted values")?;
+  let unknown = census_before
+    .sealed_kids()
+    .into_iter()
+    .filter(|kid| !before.knows(*kid))
+    .map(|kid| format!("{kid} ({})", census_before.describe(kid)))
+    .collect::<Vec<_>>();
+  if !unknown.is_empty() {
+    return Err(anyhow!(
+      "The database holds values encrypted with unknown key id(s): {}. \
+      Configure the matching key as 'last_encryption_key' and restart Core \
+      before rotating.",
+      unknown.join(", ")
+    ));
+  }
+  let prepared = sweep(db, &fields, &before).await.context(
+    "Failed to bring encrypted values under the current key",
+  )?;
+  prepared.log_summary();
+  let census_before = census(db, &fields)
+    .await
+    .context("Failed to scan the database for encrypted values")?;
+  let pending = before
+    .previous_ids()
+    .into_iter()
+    .filter(|kid| census_before.count_for(*kid) > 0)
+    .map(|kid| format!("{kid} ({})", census_before.describe(kid)))
+    .collect::<Vec<_>>();
+  if !pending.is_empty() {
+    let mut retry = Vec::new();
+    if prepared.conflicts_total() > 0 {
+      retry.push(format!(
+        "{} documents changed during the sweep: retry the rotation.",
+        prepared.conflicts_total()
+      ));
+    }
+    if prepared.auth_failures_total() > 0 {
+      retry.push(format!(
+        "{} documents hold values which failed to decrypt (see the Core \
+        logs for which): set those values again, or remove them, then retry.",
+        prepared.auth_failures_total()
+      ));
+    }
+    if retry.is_empty() {
+      retry.push(String::from("Retry the rotation."));
+    }
+    return Err(anyhow!(
+      "Values are still encrypted with previous key id(s): {}. \
+      A rotation now would replace the key kept at {:?}, which may be \
+      the only copy. {}",
+      pending.join(", "),
+      files.old,
+      retry.join(" "),
+    ));
+  }
+
+  // 1 - 3. The files, under the key files lock, after checking
+  //        they still match the keys in use. Nothing is sealed
+  //        under the new key yet, so a failure here abandons the
+  //        rotation.
+  let new = Key::try_generate()
+    .context("Failed to generate the new encryption key")?;
+  let to = key_id(&new);
+  let replaced_old = files.rotate_from(from, &new)?;
+
+  // 4. Seal under the new key from now on. The previous keys all
+  //    still open, including ones no longer stored (the key this
+  //    rotation replaced at `.old`), so the sweeps below can still
+  //    rotate late writes under them.
+  let rotated_keys = install_keys(before.rotated_to(new));
+  drop(before);
+  info!(
+    "Rotated the encryption key: {from} -> {to}. The previous key is kept at {:?}.",
+    files.old
+  );
+
+  // The keys the next startup loads besides `to`: `from` at
+  // `.old`, and the configured `last_encryption_key`.
+  let last_id = configured_last_key()
+    .and_then(Result::ok)
+    .map(|key| key_id(&key));
+
+  // 5. Rewrap. Writes which sealed under a key snapshot taken
+  //    before the swap (or wrote back values read before a sweep)
+  //    can land after the sweep passed their document: sweep again
+  //    while any remain.
+  let mut report = RotationReport {
+    from,
+    to,
+    key_file: files.current.clone(),
+    old_key_file: files.old.clone(),
+    replaced_old,
+    prepared,
+    rotated: fields.iter().map(|field| (field.field, 0)).collect(),
+    passes: 0,
+    // Until a sweep says otherwise.
+    remaining: remaining_values(&census_before, to, from, last_id),
+    conflicts: 0,
+    auth_failures: 0,
+    malformed: 0,
+    sweep_error: None,
+  };
+  let res = async {
+    loop {
+      report.passes += 1;
+      let pass = sweep(db, &fields, &rotated_keys).await.context(
+        "Failed to rewrap values under the new encryption key",
+      )?;
+      pass.log_summary();
+      for (total, field) in
+        report.rotated.iter_mut().zip(&pass.by_field)
+      {
+        total.1 += field.rotated;
+      }
+      report.conflicts += pass.conflicts_total();
+      report.auth_failures = pass.auth_failures_total();
+      report.malformed = pass.malformed_total();
+      let mut after = census(db, &fields)
+        .await
+        .context("Failed to scan the database after the rotation")?;
+      if remaining_values(&after, to, from, last_id).is_empty() {
+        // Writes from before the swap may still land: check
+        // again once they had the time to.
+        tokio::time::sleep(ROTATION_SETTLE).await;
+        after = census(db, &fields).await.context(
+          "Failed to scan the database after the rotation",
+        )?;
+      }
+      report.remaining = remaining_values(&after, to, from, last_id);
+      if report.remaining.is_empty()
+        || report.passes >= ROTATION_PASSES
+      {
+        return anyhow::Ok(());
+      }
+    }
+  }
+  .await;
+  if let Err(e) = res {
+    warn!("Encryption key rotation | {e:#}");
+    report.sweep_error = Some(format!("{e:#}"));
+  }
+  for RemainingValues {
+    kid,
+    count,
+    by_field,
+    kept_at,
+  } in &report.remaining
+  {
+    match kept_at {
+      KeptAt::OldKeyFile | KeptAt::LastEncryptionKey => warn!(
+        "{count} values remain encrypted with the previous key (id {kid}): \
+        {by_field}. They are rotated on the next startup."
+      ),
+      KeptAt::Nowhere => error!(
+        "{count} values are encrypted with key id {kid}: {by_field}. \
+        Neither the key files nor 'last_encryption_key' hold that key any more, \
+        so Core refuses to start while they remain. Restore the key from your \
+        key backups and configure it as 'last_encryption_key' before restarting Core."
+      ),
+    }
+  }
+
+  Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -250,35 +1461,970 @@ mod tests {
     key_id(key)
   }
 
+  fn key(byte: u8) -> Key {
+    Key::from_bytes(&mut [byte; 32])
+  }
+
   #[test]
   fn current_key_is_only_generated_when_nothing_needs_another() {
     let a = Key::generate();
     let b = Key::generate();
+    let c = Key::generate();
     let none = BTreeSet::new();
     let under_a = BTreeSet::from([kid(&a)]);
+    let under_a_b = BTreeSet::from([kid(&a), kid(&b)]);
 
     assert_eq!(
-      plan_current_key(true, &under_a, None),
+      plan_current_key(true, &under_a, &[]),
       CurrentKeyPlan::Load
     );
     // Fresh install.
     assert_eq!(
-      plan_current_key(false, &none, None),
+      plan_current_key(false, &none, &[]),
       CurrentKeyPlan::Generate
     );
     // Rotation: the old key file was moved to 'last_encryption_key'.
     assert_eq!(
-      plan_current_key(false, &under_a, Some(kid(&a))),
+      plan_current_key(false, &under_a, &[kid(&a)]),
+      CurrentKeyPlan::Generate
+    );
+    // Several previous keys: every sealed kid is one of them.
+    assert_eq!(
+      plan_current_key(false, &under_a_b, &[kid(&b), kid(&a)]),
       CurrentKeyPlan::Generate
     );
     // Lost key file.
     assert_eq!(
-      plan_current_key(false, &under_a, None),
+      plan_current_key(false, &under_a, &[]),
       CurrentKeyPlan::Refuse
     );
     assert_eq!(
-      plan_current_key(false, &under_a, Some(kid(&b))),
+      plan_current_key(false, &under_a, &[kid(&b)]),
       CurrentKeyPlan::Refuse
     );
+    // One sealed kid is not a previous key.
+    assert_eq!(
+      plan_current_key(false, &under_a_b, &[kid(&a), kid(&c)]),
+      CurrentKeyPlan::Refuse
+    );
+  }
+
+  /// A scratch directory with the key file `encryption.key`.
+  struct Scratch {
+    dir: PathBuf,
+    files: KeyFiles,
+  }
+
+  impl Scratch {
+    fn new() -> Scratch {
+      let dir = std::env::temp_dir().join(format!(
+        "komodo-encryption-test-{}",
+        uuid::Uuid::new_v4()
+      ));
+      std::fs::create_dir_all(&dir).unwrap();
+      let files = KeyFiles::new(dir.join("encryption.key"));
+      Scratch { dir, files }
+    }
+
+    fn write(&self, path: &Path, byte: u8) {
+      write_key_file(path, &key(byte)).unwrap();
+    }
+
+    /// The key id at `path`, if the file exists.
+    fn id(&self, path: &Path) -> Option<KeyId> {
+      path.exists().then(|| kid(&read_key_file(path).unwrap()))
+    }
+
+    /// The key files, excluding temp files.
+    fn names(&self) -> BTreeSet<String> {
+      std::fs::read_dir(&self.dir)
+        .unwrap()
+        .map(|entry| {
+          entry.unwrap().file_name().to_string_lossy().to_string()
+        })
+        .filter(|name| !name.starts_with('.'))
+        .collect()
+    }
+  }
+
+  impl Drop for Scratch {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.dir);
+    }
+  }
+
+  #[test]
+  fn key_files_from_spec() {
+    let files =
+      KeyFiles::from_spec(" file: /config/keys/encryption.key ")
+        .unwrap();
+    assert_eq!(
+      files.current,
+      Path::new("/config/keys/encryption.key")
+    );
+    assert_eq!(
+      files.next,
+      Path::new("/config/keys/encryption.key.next")
+    );
+    assert_eq!(
+      files.old,
+      Path::new("/config/keys/encryption.key.old")
+    );
+    assert!(KeyFiles::from_spec("file:").is_none());
+    assert!(KeyFiles::from_spec("file:  ").is_none());
+    let literal = encode_key(&key(1));
+    assert!(KeyFiles::from_spec(&literal).is_none());
+  }
+
+  #[test]
+  fn key_files_are_written_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    files.rotate_from(kid(&key(1)), &key(2)).unwrap();
+    for path in [&files.current, &files.old, &files.lock] {
+      let mode =
+        std::fs::metadata(path).unwrap().permissions().mode();
+      assert_eq!(mode & 0o777, 0o600, "{path:?}");
+    }
+  }
+
+  /// A rotation keeps who can read the key: the new key file and
+  /// `.old` get the key file's mode, and its ACL where the file
+  /// system has them (the owner and group: see [identity]'s tests).
+  #[test]
+  fn rotation_keeps_the_key_files_access() {
+    use identity::tests::{mode, set_mode};
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    set_mode(&files.current, 0o640);
+    #[cfg(target_os = "linux")]
+    let acl = {
+      use identity::tests::linux::*;
+      let acl = reader_acl(&files.current);
+      set_xattr(&files.current, ACL_ACCESS, &acl).then_some(acl)
+    };
+    let check = |files: &KeyFiles| {
+      for path in [&files.current, &files.old] {
+        assert_eq!(mode(path), 0o640, "{path:?}");
+        #[cfg(target_os = "linux")]
+        if let Some(acl) = &acl {
+          use identity::tests::linux::*;
+          assert_eq!(
+            get_xattr(path, ACL_ACCESS).as_ref(),
+            Some(acl),
+            "{path:?}"
+          );
+        }
+      }
+    };
+    files.rotate_from(kid(&key(1)), &key(2)).unwrap();
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+    check(files);
+    // The next rotation replaces `.old` the same way.
+    files.rotate_from(kid(&key(2)), &key(3)).unwrap();
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(2))));
+    check(files);
+    // The lock file holds nothing.
+    assert_eq!(mode(&files.lock), 0o600);
+  }
+
+  /// A rotation which can't give the new key file the key file's
+  /// owner / access control is abandoned before anything changes,
+  /// like `mogh_secret_file` refuses to replace such a file.
+  #[test]
+  fn rotation_is_abandoned_when_access_cant_be_kept() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    identity::tests::NOT_PERMITTED.set(true);
+    let res = files.rotate_from(kid(&key(1)), &key(2));
+    identity::tests::NOT_PERMITTED.set(false);
+    let e = format!("{:#}", res.unwrap_err());
+    assert!(e.contains("Rotation abandoned"), "{e}");
+    assert!(e.contains("make the key file Core's own"), "{e}");
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(1))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(0))));
+    assert!(!files.next.exists());
+    // Nothing is left in the way of a later rotation.
+    files.rotate_from(kid(&key(1)), &key(2)).unwrap();
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+  }
+
+  /// Completing an interrupted rotation on startup gives the new key
+  /// file and `.old` the key file's access, and completes it even
+  /// when that fails: the key in use must not be lost.
+  #[test]
+  fn completed_rotation_keeps_the_key_files_access() {
+    use identity::tests::{mode, set_mode};
+    for not_permitted in [false, true] {
+      let scratch = Scratch::new();
+      let files = &scratch.files;
+      scratch.write(&files.current, 1);
+      set_mode(&files.current, 0o640);
+      // Crashed before `.next` got the key file's access.
+      scratch.write(&files.next, 2);
+      identity::tests::NOT_PERMITTED.set(not_permitted);
+      let committed = files.complete_interrupted_rotation(|_| true);
+      identity::tests::NOT_PERMITTED.set(false);
+      assert!(committed.unwrap().is_some());
+      assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+      assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+      let expected = if not_permitted { 0o600 } else { 0o640 };
+      assert_eq!(mode(&files.current), expected);
+      assert_eq!(mode(&files.old), expected);
+    }
+  }
+
+  /// Core runs as pid 1 in its container, so a crash midway through
+  /// a key file write left a temp file whose name (by pid and a
+  /// counter, before `mogh_secret_file` 1.2) the next boot picked
+  /// again, failing every later write. Temp names are random now:
+  /// leftovers don't block writes, and are left alone.
+  #[test]
+  fn leftover_temp_files_do_not_block_key_writes() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    let pid = std::process::id();
+    let leftovers = (0..16)
+      .map(|count| {
+        let path = scratch
+          .dir
+          .join(format!(".encryption.key.{pid}.{count}.tmp"));
+        std::fs::write(&path, "partial").unwrap();
+        path
+      })
+      .collect::<Vec<_>>();
+    scratch.write(&files.current, 1);
+    files.rotate_from(kid(&key(1)), &key(2)).unwrap();
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+    for path in leftovers {
+      assert_eq!(std::fs::read_to_string(path).unwrap(), "partial");
+    }
+  }
+
+  #[test]
+  fn nothing_to_complete_without_next() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    assert_eq!(
+      files.complete_interrupted_rotation(|_| true).unwrap(),
+      None
+    );
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    assert_eq!(
+      files.complete_interrupted_rotation(|_| true).unwrap(),
+      None
+    );
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(1))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(0))));
+  }
+
+  /// A rotation from K1 (K0 kept at `.old` by an earlier one) to
+  /// K2, crashing after each of its file steps: after the restart,
+  /// every key values may be under is available, and the right one
+  /// is current.
+  #[test]
+  fn rotation_interrupted_at_each_step_recovers_on_startup() {
+    let (k0, k1, k2) = (kid(&key(0)), kid(&key(1)), kid(&key(2)));
+    let steps: [fn(&KeyFiles); 3] = [
+      // 1. Write the new key to `.next`.
+      |files| write_key_file(&files.next, &key(2)).unwrap(),
+      // 2. Keep the current key at `.old`.
+      |files| {
+        files.keep_as_old(&key(1)).unwrap();
+      },
+      // 3. Commit.
+      |files| files.commit().unwrap(),
+    ];
+    for crash_after in 0..=steps.len() {
+      let scratch = Scratch::new();
+      let files = &scratch.files;
+      scratch.write(&files.current, 1);
+      scratch.write(&files.old, 0);
+      for step in &steps[..crash_after] {
+        step(files);
+      }
+
+      // Restart. Nothing on the database needs K0 (checked before
+      // the rotation).
+      let needed = |id: KeyId| id != k0;
+      let committed =
+        files.complete_interrupted_rotation(needed).unwrap();
+      let current = scratch.id(&files.current);
+      let old = files.load_old().map(|key| kid(&key));
+      assert!(!files.next.exists(), "step {crash_after}");
+      match crash_after {
+        // Nothing written: K1 stays current.
+        0 => {
+          assert_eq!(committed, None);
+          assert_eq!(current, Some(k1));
+          assert_eq!(old, Some(k0));
+        }
+        // `.next` written: the rotation completes.
+        1 | 2 => {
+          assert_eq!(
+            committed,
+            Some(CommittedRotation {
+              from: Some(k1),
+              to: k2,
+              // Step 2 already replaced K0.
+              replaced_old: (crash_after == 1).then_some(k0),
+            })
+          );
+          assert_eq!(current, Some(k2));
+          assert_eq!(old, Some(k1));
+        }
+        // Committed: K2 current, K1 kept.
+        _ => {
+          assert_eq!(committed, None);
+          assert_eq!(current, Some(k2));
+          assert_eq!(old, Some(k1));
+        }
+      }
+      // K1 always stays available: values are under it until the
+      // sweep after the swap.
+      assert!(
+        current == Some(k1) || old == Some(k1),
+        "step {crash_after}"
+      );
+      assert_eq!(
+        scratch.names(),
+        BTreeSet::from([
+          String::from("encryption.key"),
+          String::from("encryption.key.old")
+        ]),
+        "step {crash_after}"
+      );
+
+      // A second restart changes nothing.
+      assert_eq!(
+        files.complete_interrupted_rotation(needed).unwrap(),
+        None
+      );
+      assert_eq!(scratch.id(&files.current), current);
+    }
+  }
+
+  /// The rename is only durable once the directory is synced: a
+  /// power loss after the swap may bring back `.next` next to the
+  /// old key file, while values are already under the new key.
+  /// Startup must commit it, not drop it.
+  #[test]
+  fn undone_rename_is_committed_on_startup() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 1);
+    scratch.write(&files.next, 2);
+    let committed =
+      files.complete_interrupted_rotation(|_| true).unwrap();
+    assert_eq!(
+      committed,
+      Some(CommittedRotation {
+        from: Some(kid(&key(1))),
+        to: kid(&key(2)),
+        replaced_old: None,
+      })
+    );
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+  }
+
+  #[test]
+  fn next_without_key_file_becomes_current() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.next, 2);
+    let committed =
+      files.complete_interrupted_rotation(|_| true).unwrap();
+    assert_eq!(
+      committed,
+      Some(CommittedRotation {
+        from: None,
+        to: kid(&key(2)),
+        replaced_old: None,
+      })
+    );
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+    assert!(!files.old.exists());
+  }
+
+  #[test]
+  fn next_equal_to_current_is_committed_without_touching_old() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    scratch.write(&files.next, 1);
+    files.complete_interrupted_rotation(|_| true).unwrap();
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(1))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(0))));
+    assert!(!files.next.exists());
+  }
+
+  /// A key at `.old` which values still need is never replaced.
+  #[test]
+  fn needed_old_key_is_not_replaced_on_startup() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    scratch.write(&files.next, 2);
+    let k0 = kid(&key(0));
+    let err = files
+      .complete_interrupted_rotation(|id| id == k0)
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains(&k0.to_string()), "{err}");
+    assert!(err.contains("last_encryption_key"), "{err}");
+    // Untouched.
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(1))));
+    assert_eq!(scratch.id(&files.old), Some(k0));
+    assert_eq!(scratch.id(&files.next), Some(kid(&key(2))));
+
+    // A needed `.old` holding the key being committed is not lost
+    // by replacing it: that key becomes the key file.
+    let k2 = kid(&key(2));
+    scratch.write(&files.old, 2);
+    let committed =
+      files.complete_interrupted_rotation(|id| id == k2).unwrap();
+    assert_eq!(committed.unwrap().replaced_old, None);
+    assert_eq!(scratch.id(&files.current), Some(k2));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+  }
+
+  #[test]
+  fn unreadable_next_or_old_stops_startup_untouched() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    std::fs::write(&files.next, "not a key").unwrap();
+    let err = format!(
+      "{:#}",
+      files.complete_interrupted_rotation(|_| false).unwrap_err()
+    );
+    assert!(err.contains("interrupted"), "{err}");
+    assert!(!err.contains("not a key"), "{err}");
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(1))));
+
+    scratch.write(&files.next, 2);
+    std::fs::write(&files.old, "garbage").unwrap();
+    assert!(files.complete_interrupted_rotation(|_| false).is_err());
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(1))));
+    assert_eq!(scratch.id(&files.next), Some(kid(&key(2))));
+    // The unusable `.old` is ignored when loading keys.
+    assert!(files.load_old().is_none());
+  }
+
+  #[test]
+  fn rotate_writes_the_files_in_order() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    assert_eq!(
+      files.rotate(&key(1), &key(2)).unwrap(),
+      Some(kid(&key(0)))
+    );
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+    assert!(!files.next.exists());
+    // Nothing else left behind (temp files included).
+    let all = std::fs::read_dir(&scratch.dir).unwrap().count();
+    assert_eq!(all, 2);
+  }
+
+  /// A failing file step (here `.old` is a directory, so it can't
+  /// be read or replaced) abandons the rotation: `.next` is
+  /// removed, the key file is untouched.
+  #[test]
+  fn failed_rotation_is_abandoned() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    std::fs::create_dir_all(files.old.join("blocker")).unwrap();
+    let err =
+      format!("{:#}", files.rotate(&key(1), &key(2)).unwrap_err());
+    assert!(err.contains("abandoned"), "{err}");
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(1))));
+    assert!(!files.next.exists());
+  }
+
+  /// A commit failing before the rename (`.old` held K0): `.next` is
+  /// removed, `.old` holds K0 again, the key file K1.
+  #[test]
+  fn failed_commit_restores_old() {
+    let (k0, k1) = (kid(&key(0)), kid(&key(1)));
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    let err = format!(
+      "{:#}",
+      files
+        .rotate_with(&key(1), &key(2), |_| Err(anyhow!("injected")))
+        .unwrap_err()
+    );
+    assert!(err.contains("abandoned"), "{err}");
+    assert!(err.contains(&k0.to_string()), "{err}");
+    assert!(err.contains("again"), "{err}");
+    assert_eq!(scratch.id(&files.current), Some(k1));
+    assert_eq!(scratch.id(&files.old), Some(k0));
+    assert!(!files.next.exists());
+  }
+
+  /// `.old` is replaced by a new file, never written in place (as
+  /// `mogh_secret_file` does for a file with other hard links): a
+  /// backup of it made with `ln` keeps K0.
+  #[test]
+  fn rotation_keeps_hard_linked_backup_of_old() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    // Where `mogh_secret_file` trusts hard links (a directory only
+    // its owner can write to), it would write through them.
+    std::fs::set_permissions(
+      &scratch.dir,
+      std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    let backup = scratch.dir.join("backup.key");
+    std::fs::hard_link(&files.old, &backup).unwrap();
+    assert_eq!(
+      files.rotate(&key(1), &key(2)).unwrap(),
+      Some(kid(&key(0)))
+    );
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+    assert_eq!(scratch.id(&backup), Some(kid(&key(0))));
+  }
+
+  /// Without a `.old` before the rotation, a failed commit leaves none.
+  #[test]
+  fn failed_commit_without_old_leaves_none() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    let err = format!(
+      "{:#}",
+      files
+        .rotate_with(&key(1), &key(2), |_| Err(anyhow!("injected")))
+        .unwrap_err()
+    );
+    assert!(err.contains("abandoned"), "{err}");
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(1))));
+    assert!(!files.old.exists());
+    assert!(!files.next.exists());
+    assert_eq!(
+      scratch.names(),
+      BTreeSet::from([String::from("encryption.key")])
+    );
+  }
+
+  /// The rename reports an error but happened (a retried NFS rename):
+  /// the rotation goes ahead with K1 kept at `.old`, rather than K0
+  /// put back while values are under K1 (the bug: K1 in no file).
+  #[test]
+  fn commit_reported_failed_but_done_goes_ahead() {
+    let (k0, k1, k2) = (kid(&key(0)), kid(&key(1)), kid(&key(2)));
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    let replaced = files
+      .rotate_with(&key(1), &key(2), |files| {
+        files.commit()?;
+        Err(anyhow!("injected: the rename reported an error"))
+      })
+      .unwrap();
+    assert_eq!(replaced, Some(k0));
+    assert_eq!(scratch.id(&files.current), Some(k2));
+    assert_eq!(scratch.id(&files.old), Some(k1));
+    assert!(!files.next.exists());
+  }
+
+  /// The same, with no `.old` before: K1 stays at `.old`.
+  #[test]
+  fn commit_reported_failed_but_done_without_old() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    let replaced = files
+      .rotate_with(&key(1), &key(2), |files| {
+        files.commit()?;
+        Err(anyhow!("injected"))
+      })
+      .unwrap();
+    assert_eq!(replaced, None);
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+  }
+
+  /// A copying rename (some FUSE) which reported an error, leaving
+  /// `.next` behind: dropped (it equals the key file), rotation goes
+  /// ahead.
+  #[test]
+  fn copying_commit_reported_failed_goes_ahead() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    files
+      .rotate_with(&key(1), &key(2), |files| {
+        std::fs::copy(&files.next, &files.current)?;
+        Err(anyhow!("injected"))
+      })
+      .unwrap();
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+    assert!(!files.next.exists());
+  }
+
+  /// `.next` can't be removed after a failed commit: the next startup
+  /// may complete the rotation, so `.old` keeps K1 (K0 not restored).
+  #[test]
+  fn failed_commit_keeps_current_at_old_while_next_remains() {
+    let k1 = kid(&key(1));
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    let err = format!(
+      "{:#}",
+      files
+        .rotate_with(&key(1), &key(2), |files| {
+          std::fs::remove_file(&files.next)?;
+          std::fs::create_dir_all(files.next.join("blocker"))?;
+          Err(anyhow!("injected"))
+        })
+        .unwrap_err()
+    );
+    assert!(err.contains("could not be removed"), "{err}");
+    assert_eq!(scratch.id(&files.current), Some(k1));
+    assert_eq!(scratch.id(&files.old), Some(k1));
+  }
+
+  /// The key file can't be read after a failed commit: nothing is
+  /// undone, `.old` keeps K1.
+  #[test]
+  fn unknown_key_file_after_failed_commit_keeps_current_at_old() {
+    let k1 = kid(&key(1));
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    let err = format!(
+      "{:#}",
+      files
+        .rotate_with(&key(1), &key(2), |files| {
+          std::fs::remove_file(&files.current)?;
+          std::fs::create_dir_all(files.current.join("blocker"))?;
+          Err(anyhow!("injected"))
+        })
+        .unwrap_err()
+    );
+    assert!(err.contains("Check the key files"), "{err}");
+    assert!(err.contains("holds"), "{err}");
+    assert_eq!(scratch.id(&files.old), Some(k1));
+    assert!(!files.next.exists());
+  }
+
+  /// Then restart: whatever each failure left, K1 (values' key) is on
+  /// disk, and startup succeeds without losing it.
+  #[test]
+  fn every_failure_keeps_current_on_disk_through_restart() {
+    type Commit = fn(&KeyFiles) -> anyhow::Result<()>;
+    let commits: [Commit; 4] = [
+      |_| Err(anyhow!("before")),
+      |files| {
+        files.commit()?;
+        Err(anyhow!("after"))
+      },
+      |files| {
+        std::fs::copy(&files.next, &files.current)?;
+        Err(anyhow!("copy"))
+      },
+      |files| {
+        std::fs::remove_file(&files.next)?;
+        std::fs::create_dir_all(files.next.join("blocker"))?;
+        Err(anyhow!("stuck next"))
+      },
+    ];
+    let k1 = kid(&key(1));
+    for (i, commit) in commits.into_iter().enumerate() {
+      for old in [None, Some(0u8), Some(1u8)] {
+        let scratch = Scratch::new();
+        let files = &scratch.files;
+        scratch.write(&files.current, 1);
+        if let Some(old) = old {
+          scratch.write(&files.old, old);
+        }
+        let res = files.rotate_with(&key(1), &key(2), commit);
+        let current = scratch.id(&files.current);
+        let on_old = files.load_old().map(|k| kid(&k));
+        // Committed iff Ok: memory swaps to K2 only then.
+        match &res {
+          Ok(_) => {
+            assert_eq!(current, Some(kid(&key(2))), "{i} {old:?}")
+          }
+          Err(_) => assert_eq!(current, Some(k1), "{i} {old:?}"),
+        }
+        assert!(
+          current == Some(k1) || on_old == Some(k1),
+          "{i} {old:?}: K1 in no file"
+        );
+      }
+    }
+  }
+
+  /// Writing `.old` reported an error but replaced it (a directory sync
+  /// failing after the rename): K0 is put back, not silently lost.
+  #[test]
+  fn old_write_reported_failed_but_done_is_restored() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.next, 2);
+    scratch.write(&files.old, 1);
+    let err = format!(
+      "{:#}",
+      files
+        .settle_failed_rotation(
+          anyhow!("injected"),
+          &key(1),
+          &key(2),
+          Some(&key(0)),
+          true,
+        )
+        .unwrap_err()
+    );
+    assert!(err.contains("again"), "{err}");
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(1))));
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(0))));
+    assert!(!files.next.exists());
+  }
+
+  /// The rename reports an error but happened, and the key file
+  /// still reads back as K1 (a stale view, eg. FUSE keeping the old
+  /// entry after a failed rename, or NFS caching). `.next` is gone
+  /// though the rotation didn't remove it, so K0 is not put back:
+  /// `.old` keeps K1, which is on disk once the view catches up.
+  #[test]
+  fn commit_done_unseen_keeps_current_at_old() {
+    let (k0, k1, k2) = (kid(&key(0)), kid(&key(1)), kid(&key(2)));
+    for old in [None, Some(0u8)] {
+      let scratch = Scratch::new();
+      let files = &scratch.files;
+      scratch.write(&files.current, 1);
+      if let Some(old) = old {
+        scratch.write(&files.old, old);
+      }
+      // Where the renamed file is, while the key file's entry
+      // still shows K1.
+      let renamed = scratch.dir.join("renamed");
+      let err = format!(
+        "{:#}",
+        files
+          .rotate_with(&key(1), &key(2), |files| {
+            std::fs::rename(&files.next, &renamed)?;
+            Err(anyhow!("injected"))
+          })
+          .unwrap_err()
+      );
+      assert!(err.contains("Check the key files"), "{err}");
+      assert!(err.contains("may have been renamed"), "{err}");
+      assert_eq!(
+        err.contains(&format!("(id {k0}) was replaced")),
+        old.is_some(),
+        "{err}"
+      );
+      assert_eq!(scratch.id(&files.old), Some(k1), "{old:?}");
+      // The view catches up: K2 current, K1 still at `.old`.
+      std::fs::rename(&renamed, &files.current).unwrap();
+      assert_eq!(scratch.id(&files.current), Some(k2), "{old:?}");
+      assert_eq!(scratch.id(&files.old), Some(k1), "{old:?}");
+    }
+  }
+
+  /// Writing `.next` reported an error (after the file was in place),
+  /// and `.next` can't be removed: `.old` keeps K1 as the error says,
+  /// and the error names K0 as replaced.
+  #[test]
+  fn unremovable_next_after_failed_write_keeps_current_at_old() {
+    let (k0, k1) = (kid(&key(0)), kid(&key(1)));
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    std::fs::create_dir_all(files.next.join("blocker")).unwrap();
+    let err = format!(
+      "{:#}",
+      files
+        .settle_failed_rotation(
+          anyhow!("injected"),
+          &key(1),
+          &key(2),
+          Some(&key(0)),
+          false,
+        )
+        .unwrap_err()
+    );
+    assert!(err.contains("could not be removed"), "{err}");
+    assert!(err.contains(&format!("(id {k1})")), "{err}");
+    assert!(
+      err.contains(&format!("(id {k0}) was replaced")),
+      "{err}"
+    );
+    assert_eq!(scratch.id(&files.current), Some(k1));
+    assert_eq!(scratch.id(&files.old), Some(k1));
+  }
+
+  /// Two Core processes sharing the key files, both on K1, rotate
+  /// one after the other: the second is refused, as the key file
+  /// no longer holds the key it uses, rather than replacing the
+  /// first one's new key (which values may already be under).
+  #[test]
+  fn rotation_is_refused_when_the_key_file_changed() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    let k1 = kid(&key(1));
+    files.rotate_from(k1, &key(2)).unwrap();
+    let err = files.rotate_from(k1, &key(3)).unwrap_err().to_string();
+    assert!(err.contains(&kid(&key(2)).to_string()), "{err}");
+    assert!(err.contains("Restart Core"), "{err}");
+    assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+    assert_eq!(scratch.id(&files.old), Some(k1));
+    assert!(!files.next.exists());
+  }
+
+  /// A symlinked key file is refused untouched: the rotation would
+  /// replace the link, leaving its target with the previous key.
+  #[test]
+  fn rotation_is_refused_for_a_symlinked_key_file() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    let target = scratch.dir.join("real.key");
+    scratch.write(&target, 1);
+    std::os::unix::fs::symlink(&target, &files.current).unwrap();
+    let k1 = kid(&key(1));
+    let err =
+      format!("{:#}", files.rotate_from(k1, &key(2)).unwrap_err());
+    assert!(err.contains("is a symlink"), "{err}");
+    let real = std::fs::canonicalize(&target).unwrap();
+    assert!(
+      err.contains(&format!("'file:{}'", real.display())),
+      "{err}"
+    );
+    assert!(
+      std::fs::symlink_metadata(&files.current)
+        .unwrap()
+        .file_type()
+        .is_symlink()
+    );
+    assert_eq!(scratch.id(&target), Some(k1));
+    assert!(!files.next.exists());
+    assert!(!files.old.exists());
+  }
+
+  /// While another process holds the key files lock, a rotation is
+  /// refused untouched. So is one with a leftover `.next`.
+  #[test]
+  fn rotation_is_refused_while_locked_or_interrupted() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.current, 1);
+    scratch.write(&files.old, 0);
+    let k1 = kid(&key(1));
+    {
+      // A separate open file: conflicts like another process.
+      let _held = files.try_lock().unwrap().unwrap();
+      assert!(files.try_lock().unwrap().is_none());
+      let err =
+        files.rotate_from(k1, &key(2)).unwrap_err().to_string();
+      assert!(err.contains("locked"), "{err}");
+      assert_eq!(scratch.id(&files.current), Some(k1));
+      assert_eq!(scratch.id(&files.old), Some(kid(&key(0))));
+      assert!(!files.next.exists());
+    }
+    scratch.write(&files.next, 2);
+    let err = files.rotate_from(k1, &key(3)).unwrap_err().to_string();
+    assert!(err.contains("interrupted"), "{err}");
+    assert_eq!(scratch.id(&files.current), Some(k1));
+    assert_eq!(scratch.id(&files.next), Some(kid(&key(2))));
+    // Released: the next rotation can lock.
+    assert!(files.try_lock().unwrap().is_some());
+  }
+
+  #[test]
+  fn remaining_values_by_where_their_key_is_kept() {
+    use database::encryption::FieldCensus;
+    let (k0, k1, k2, k3) =
+      (kid(&key(0)), kid(&key(1)), kid(&key(2)), kid(&key(3)));
+    let census = Census {
+      by_field: vec![FieldCensus {
+        field: VARIABLE_VALUE,
+        plaintext: 4,
+        by_kid: [(k0, 1), (k1, 2), (k2, 5), (k3, 3)].into(),
+        malformed: Vec::new(),
+      }],
+    };
+    // Rotated K1 -> K2, K3 configured as 'last_encryption_key',
+    // K0 only in memory.
+    let remaining = remaining_values(&census, k2, k1, Some(k3));
+    let kept = remaining
+      .iter()
+      .map(|r| (r.kid, (r.count, r.kept_at)))
+      .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+      kept,
+      [
+        (k0, (1, KeptAt::Nowhere)),
+        (k1, (2, KeptAt::OldKeyFile)),
+        (k3, (3, KeptAt::LastEncryptionKey)),
+      ]
+      .into()
+    );
+    assert!(
+      remaining
+        .iter()
+        .all(|r| r.by_field.starts_with("Variable.value: "))
+    );
+    let only_new = Census {
+      by_field: vec![FieldCensus {
+        field: VARIABLE_VALUE,
+        plaintext: 0,
+        by_kid: [(k2, 5)].into(),
+        malformed: Vec::new(),
+      }],
+    };
+    assert!(remaining_values(&only_new, k2, k1, None).is_empty());
+  }
+
+  #[test]
+  fn rotated_keys_open_everything_known_before() {
+    let aad = "komodo:Variable.value:A";
+    let under_0 = EncryptionKeys::new(key(0), Vec::new())
+      .seal("zero", aad)
+      .unwrap();
+    let before = EncryptionKeys::new(key(1), vec![key(0)]);
+    let under_1 = before.seal("one", aad).unwrap();
+    let after = before.rotated_to(key(2));
+    assert_eq!(after.current_id(), kid(&key(2)));
+    assert_eq!(after.previous_ids(), [kid(&key(1)), kid(&key(0))]);
+    assert_eq!(after.open(&under_0, aad).unwrap().as_str(), "zero");
+    assert_eq!(after.open(&under_1, aad).unwrap().as_str(), "one");
+    let under_2 = after.seal("two", aad).unwrap();
+    assert!(before.open(&under_2, aad).is_err());
+    assert_eq!(after.open(&under_2, aad).unwrap().as_str(), "two");
   }
 }

@@ -94,7 +94,7 @@ openssl rand -base64 32
 
 and pass it with `KOMODO_ENCRYPTION_KEY`, or as a file (eg. a docker compose secret) with `KOMODO_ENCRYPTION_KEY_FILE`.
 `KOMODO_ENCRYPTION_KEY_FILE=/path` is the same as `KOMODO_ENCRYPTION_KEY=file:/path`: Core reads the file on startup,
-and only generates a missing file when nothing on the database is encrypted yet (or, when [rotating](#rotating-the-key), only with the last key).
+and only generates a missing file when nothing on the database is encrypted yet (or, when [rotating](#rotating-the-key), only with the previous keys).
 
 :::warning
 Set a raw key (`KOMODO_ENCRYPTION_KEY` / `KOMODO_LAST_ENCRYPTION_KEY`) only in the Core service's `environment:`, or pass it as a
@@ -110,6 +110,7 @@ The id is derived from the key without revealing it. Use `km encryption-key id <
 **Without the key, the encrypted values can't be recovered.** Back it up separately from your
 [database backups](./backup.md), for example in a password manager.
 Database backups (including `km database backup`) hold the encrypted values as ciphertext, and are only fully usable with the same key.
+Back up the key again after each [rotation](#rotating-the-key).
 
 ```bash
 ## Copy the key out of the Core container
@@ -190,6 +191,9 @@ To move the key of an existing install:
 Should Core start with the new setting before the key is copied, it refuses to start rather than generating a new key,
 as the database already holds values encrypted with the old one.
 
+If a [rotation](#rotate-while-core-runs) left a previous key at `/config/keys/encryption.key.old`, move it to `/config/secrets/encryption.key.old`
+the same way (steps 2 and 4), so it doesn't stay in the shared volume. Core then loads it from there as the previous key.
+
 ### Docker compose secret
 
 Pass the key as a [compose secret](https://docs.docker.com/compose/how-tos/use-secrets/), which is only mounted into Core.
@@ -254,12 +258,120 @@ Some secrets stay readable outside of Core by design. Keep them in mind when giv
 
 Before touching any encrypted value, Core checks that it has the keys the database needs.
 
-- If the database holds values encrypted with a key which is neither `encryption_key` nor `last_encryption_key`,
-  **Core refuses to start**. The error lists the key ids the database needs, so you can find the matching key.
-- If `encryption_key` points to a file which doesn't exist, but the database already holds encrypted values,
+- If a `<key file>.next` exists, a [rotation while Core runs](#rotate-while-core-runs) was interrupted. Core completes it before loading the keys:
+  it keeps the key file's key at `<key file>.old` and renames `.next` onto the key file. If another Core process sharing the key files is rotating
+  the key right now, Core waits for it to finish instead. Core refuses to start if one of these files can't be read,
+  or if `<key file>.old` holds a key that values on the database still need. In that case, move that file elsewhere and configure it as `last_encryption_key`.
+  If completing the rotation replaced the key kept at `<key file>.old`, the startup warning names it, so you can make sure a copy is kept with older database backups.
+- If the database holds values encrypted with a key which is not `encryption_key`, `last_encryption_key`,
+  or the previous key kept at `<key file>.old` by a rotation, **Core refuses to start**.
+  The error lists the key ids the database needs, so you can find the matching key.
+- If `encryption_key` points to a file which doesn't exist, but the database already holds values encrypted with a key other than these previous keys,
   **Core refuses to generate a new key**, which couldn't decrypt them. Restore the key file, or configure the matching key.
 
 ## Rotating the key
+
+There are two ways to rotate the key:
+
+- **[While Core runs](#rotate-while-core-runs)**, with the `RotateEncryptionKey` execution.
+  This works when the key is a file (`file:/path`, the default `/config/keys/encryption.key`) in a directory Core can write to.
+- **[Through the config](#rotate-through-the-config)**, for any key: set the old key as `last_encryption_key`, the new one as `encryption_key`, and restart Core.
+  Use this for keys passed directly (`KOMODO_ENCRYPTION_KEY`) and for [compose secrets](#docker-compose-secret).
+
+### Rotate while Core runs
+
+Run the `RotateEncryptionKey` execution. It is **admin only**. There are a few ways to run it:
+
+- **From a [Procedure](../automate/procedures.md#procedures)**: add a `Rotate Encryption Key` execution to a stage (it has no parameters), and run the Procedure:
+  ```toml
+  [[procedure]]
+  name = "Rotate Encryption Key"
+
+  [[procedure.config.stage]]
+  name = "Rotate"
+  enabled = true
+  executions = [
+    { execution.type = "RotateEncryptionKey", execution.params = {}, enabled = true }
+  ]
+  ```
+- **With the [CLI](../ecosystem/cli.mdx)**: `km x rotate-encryption-key`.
+- **With the [API](../ecosystem/api.md)**: `komodo.execute("RotateEncryptionKey", {})`.
+
+With the default `encryption_key = "file:/config/keys/encryption.key"`, the rotation:
+
+1. Brings every value under the current key first, as the startup sweep does. If a value would still need a previous key after this,
+   for example because it failed to decrypt, the rotation is refused, since step 3 may replace the only copy of that key.
+2. Locks `encryption.key.lock`, so no other Core process sharing the key files changes them at the same time, and checks that `encryption.key`
+   still holds the key Core is using and can be replaced. Then generates a new key, and writes it to `encryption.key.next`.
+3. Keeps the current key at `encryption.key.old`, replacing the key an earlier rotation kept there.
+4. Renames `encryption.key.next` onto `encryption.key`. From here Core encrypts with the new key, and still decrypts values under the old one.
+5. Re-encrypts every value under the new key. Values written during the rotation are handled too: Core re-encrypts again while any remain,
+   and once none do, waits a few seconds and checks again for writes that were still in progress.
+
+The rotation Update shows the old and new key ids, and how many values were re-encrypted in each field. It never contains the keys.
+If any values are left under the old key (or under `last_encryption_key`), the Update shows them as `Values Remaining`, and Core re-encrypts them on the next startup.
+Keep `encryption.key.old` (or `last_encryption_key`) until then.
+If values are left under an earlier key that is no longer stored anywhere, such as the key this rotation replaced at `encryption.key.old`,
+the Update shows them as `Previous Key Missing`. Core still decrypts them until it restarts, but then **refuses to start** while they remain:
+restore that key from your key backups and configure it as `last_encryption_key` before restarting Core.
+
+If writing or renaming the key files fails (steps 2 to 4), Core removes `encryption.key.next` and reads the key file back
+before undoing anything, since a step can report an error and still have happened (eg. a rename retried over NFS,
+or a directory sync failing after the rename):
+
+- **The key file holds the current key**: the rotation is cancelled, and Core keeps using the current key.
+  `encryption.key.old` gets back the key it held if step 3 replaced it (or is removed again, if there was none).
+  If the key it held can't be put back, the error names the key id, so you can restore it from your key backups.
+- **The key file holds the new key**: the rename happened after all. The rotation goes on (the current key is kept at `encryption.key.old`),
+  and a warning logs the error.
+- **Anything else** (the key file can't be read, or holds another key), or the key file holds the current key but `encryption.key.next`
+  was already gone (the rename may have happened without the key file showing it yet, eg. on a network file system which caches it):
+  nothing is undone. Core keeps using the current key, which it keeps at `encryption.key.old`,
+  and the error asks you to check the key files before restarting Core.
+
+In every case the key the values are encrypted with stays on disk. If `encryption.key.next` can't be removed, `encryption.key.old`
+keeps the current key, and the next startup completes the rotation.
+If Core stops partway through, the next startup completes the rotation. It makes a leftover `encryption.key.next` the key file,
+keeping the current key at `encryption.key.old`, and re-encrypts the values still under the old key.
+
+Core replaces `encryption.key.old` by removing it and writing a new file, never by writing into the existing file.
+So a hard link to it (eg. a backup made with `ln`) keeps the key it held.
+
+The rotation keeps who can read the key: the new `encryption.key` and `encryption.key.old` get the owner, group and mode
+of `encryption.key`, and on Linux also its ACL (`setfacl`) and SELinux / Smack label. So a group or ACL giving a backup job
+read access to the key file keeps working. Giving a file to another user needs root: if Core can't give them
+(eg. Core doesn't run as root and the key file belongs to another user), the rotation is refused before the key file changes.
+When completing an interrupted rotation on startup, Core logs a warning instead, as it has to complete it.
+
+After the rotation:
+
+- **Back up the new key file.** The encrypted values can't be recovered without it.
+- The **previous key stays at `encryption.key.old`**. Database backups taken before the rotation need it to be restored,
+  so keep a copy with those backups. On startup, Core loads it as a previous key, and logs whether any values still need it.
+  Only delete it once those backups are no longer needed, and a Core restart has logged `No values remain encrypted with the previous encryption key`.
+  **The next rotation replaces it**, so copy it off before rotating again. The rotation Update says when it replaced a key.
+- **Restart the other Core replicas** that share the key file, right away and before any further rotation. They keep the old key in memory until they restart,
+  so they can't decrypt values under the new key, and keep encrypting with the old one.
+
+The rotation is refused, and the key stays the same, when:
+
+- `encryption_key` is a key given directly, not a `file:` path (or `KOMODO_ENCRYPTION_KEY_FILE`). Rotate [through the config](#rotate-through-the-config) instead.
+- The database holds values under a key Core doesn't know, or values still need a previous key after step 1. The error names the key ids and fields.
+- Another rotation is already running, in this Core or in another Core process sharing the key files.
+- `encryption.key.next` is left from an interrupted rotation. Restart Core to complete it.
+- The key file no longer holds the key Core is using, for example because another replica rotated it. Restart Core first.
+- The key file is mounted on its own, see below.
+- The key file is a symlink. Replacing the link would leave the file it points to with the previous key: set `encryption_key` to the real path (the error names it) and restart Core first.
+  A key file managed outside Core, such as a Kubernetes Secret (mounted as symlinks), is rotated [through the config](#rotate-through-the-config) instead.
+- Core can't give the new key file the owner, group, mode or ACL / label of the key file, see above.
+
+Core writes `.next`, `.old` and `.lock` next to the key file, and renames `.next` onto it, so the key file's **directory** must be writable
+and on persistent storage, like the `keys` volume of the bundled compose files or a [Core only volume](#core-only-volume).
+`encryption.key.lock` is an empty file that Core locks while it changes the key files. Leave it in place.
+A key file mounted on its own, such as a [compose secret](#docker-compose-secret) or a single file bind mount, can't be replaced this way:
+the rotation is refused before any file is changed, and Core keeps using the current key.
+
+### Rotate through the config
 
 Set the old key as `last_encryption_key` and the new key as `encryption_key`.
 On the next startup, Core re-encrypts every value still under the old key.
@@ -293,5 +405,5 @@ Redeploy, and remove the last key afterwards.
 
 :::info
 Keep old keys for as long as you keep database backups made with them.
-Restoring such a backup requires the old key as `encryption_key` or `last_encryption_key`.
+Restoring such a backup requires the old key as `encryption_key` or `last_encryption_key`, or at `<key file>.old`.
 :::

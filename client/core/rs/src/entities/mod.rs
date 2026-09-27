@@ -1417,6 +1417,7 @@ pub enum Operation {
   GlobalAutoUpdate,
   RotateAllServerKeys,
   RotateCoreKeys,
+  RotateEncryptionKey,
 
   // Variable
   CreateVariable,
