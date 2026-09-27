@@ -160,6 +160,12 @@ impl Resolve<WriteArgs> for RenameRepo {
 
     let name = to_path_compatible_name(&self.name);
 
+    // Resolved before the name is written, so a missing
+    // or unreachable Server leaves the Repo unchanged.
+    let server =
+      resource::get_stored::<Server>(&repo.config.server_id).await?;
+    let periphery = periphery_client(&server).await?;
+
     let mut update = make_update(&repo, Operation::RenameRepo, user);
 
     update_one_by_id(
@@ -173,11 +179,7 @@ impl Resolve<WriteArgs> for RenameRepo {
     .await
     .context("Failed to update Repo name on db")?;
 
-    let server =
-      resource::get::<Server>(&repo.config.server_id).await?;
-
-    let log = match periphery_client(&server)
-      .await?
+    let log = match periphery
       .request(api::git::RenameRepo {
         curr_name: to_path_compatible_name(&repo.name),
         new_name: name.clone(),

@@ -22,10 +22,11 @@ use komodo_client::{
   entities::{
     ResourceTarget,
     builder::{PartialBuilderConfig, PartialServerBuilderConfig},
-    deployment::DeploymentInfo,
+    deployment::{Deployment, DeploymentInfo},
     komodo_timestamp,
     procedure::{EnabledExecution, ProcedureConfig, ProcedureStage},
     server::{PartialServerConfig, Server, ServerInfo},
+    stack::Stack,
     swarm::Swarm,
     sync::ResourceSync,
     tag::TagColor,
@@ -49,6 +50,7 @@ use crate::{
   state::db_client,
 };
 
+mod dangling_references;
 mod external_logins;
 
 pub use external_logins::migrate_v2_user_logins;
@@ -126,6 +128,7 @@ pub async fn on_startup() {
   tokio::join!(
     clean_up_server_templates(),
     v2_init_missing_resource_info(),
+    dangling_references::clean_up_dangling_references(),
   );
 
   // Standard startup tasks
@@ -207,6 +210,19 @@ async fn open_alert_cleanup() {
       }
       ResourceTarget::Swarm(id) => {
         resource::get::<Swarm>(&id)
+          .await
+          .is_err()
+          .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
+      }
+      // Their unhealthy alerts stay open while still unhealthy.
+      ResourceTarget::Stack(id) => {
+        resource::get::<Stack>(&id)
+          .await
+          .is_err()
+          .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
+      }
+      ResourceTarget::Deployment(id) => {
+        resource::get::<Deployment>(&id)
           .await
           .is_err()
           .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()

@@ -316,9 +316,14 @@ impl Resolve<WriteArgs> for RenameDeployment {
       deployment.config.custom_name.trim().is_empty();
     let deployed = state != DeploymentState::NotDeployed;
 
+    // A configured Swarm takes precedence over the Server.
+    // Docker refuses renaming a container to its current name
+    // (eg. 'web_app' renamed to 'web app', which becomes 'web_app').
     let rename_container = follows_name
       && deployed
-      && !deployment.config.server_id.is_empty();
+      && deployment.config.swarm_id.is_empty()
+      && !deployment.config.server_id.is_empty()
+      && name != deployment.deployed_name();
 
     if rename_container && state == DeploymentState::Unknown {
       return Err(
@@ -328,6 +333,17 @@ impl Resolve<WriteArgs> for RenameDeployment {
         .into(),
       );
     }
+
+    // Resolved before the name is written, so a missing
+    // or unreachable Server leaves the Deployment unchanged.
+    let periphery = if rename_container {
+      let server =
+        resource::get_stored::<Server>(&deployment.config.server_id)
+          .await?;
+      Some(periphery_client(&server).await?)
+    } else {
+      None
+    };
 
     // Includes the Unknown state, in case a service
     // is still running under the current name.
@@ -367,17 +383,66 @@ impl Resolve<WriteArgs> for RenameDeployment {
       );
     }
 
-    if rename_container {
-      let server =
-        resource::get::<Server>(&deployment.config.server_id).await?;
-      let log = periphery_client(&server)
-        .await?
+    if let Some(periphery) = periphery {
+      let res = periphery
         .request(api::container::RenameContainer {
           curr_name: deployment.deployed_name().to_string(),
           new_name: name.clone(),
         })
         .await
-        .context("Failed to rename container on server")?;
+        .context("Failed to rename container on server")
+        .and_then(|log| {
+          if log.success {
+            Ok(log)
+          } else {
+            Err(anyhow!(
+              "Failed to rename container on server | {}",
+              log.stderr.trim()
+            ))
+          }
+        });
+      let log = match res {
+        Ok(log) => log,
+        Err(e) => {
+          // The container keeps its current name, so the name
+          // written above is rolled back to stay matched to it.
+          if let Err(rollback_e) = update_one_by_id(
+            &db_client().deployments,
+            &deployment.id,
+            database::mungos::update::Update::Set(doc! {
+              "name": &deployment.name,
+              "updated_at": deployment.updated_at,
+              "info.deployed_name": &deployment.info.deployed_name,
+            }),
+            None,
+          )
+          .await
+          {
+            error!(
+              "Failed to roll back Deployment {} name after failed container rename | {rollback_e:#}",
+              deployment.id
+            );
+            // Eg. the previous name was taken in the meantime.
+            // Still track the container under its current name.
+            if let Err(pin_e) = update_one_by_id(
+              &db_client().deployments,
+              &deployment.id,
+              database::mungos::update::Update::Set(doc! {
+                "info.deployed_name": deployment.deployed_name(),
+              }),
+              None,
+            )
+            .await
+            {
+              error!(
+                "Failed to pin Deployment {} container name after failed rollback | {pin_e:#}",
+                deployment.id
+              );
+            }
+          }
+          return Err(e.into());
+        }
+      };
       update.logs.push(log);
     }
 

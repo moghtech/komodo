@@ -511,8 +511,9 @@ async fn handle_custom_name_update(
       return Ok(());
     }
     let server =
-      super::get::<Server>(&deployment.config.server_id).await?;
-    periphery_client(&server)
+      super::get_stored::<Server>(&deployment.config.server_id)
+        .await?;
+    let log = periphery_client(&server)
       .await?
       .request(RenameContainer {
         curr_name: deployment.deployed_name().to_string(),
@@ -520,6 +521,13 @@ async fn handle_custom_name_update(
       })
       .await
       .context("Failed to rename container to the new custom name")?;
+    // Eg. the name is already taken on the host.
+    if !log.success {
+      return Err(anyhow!(
+        "Failed to rename container to the new custom name | {}",
+        log.stderr.trim()
+      ));
+    }
     // Keep the tracked deployed name matched to the renamed container.
     update_one_by_id(
       &db_client().deployments,

@@ -232,11 +232,35 @@ impl super::KomodoResource for Server {
 
     db.builders
       .update_many(
-        doc! { "config.params.server_id": &id },
-        doc! { "$set": { "config.params.server_id": "" } },
+        doc! {
+          "config.type": "Server",
+          "config.params.server_ids": &id
+        },
+        doc! { "$pull": { "config.params.server_ids": &id } },
       )
       .await
       .context("failed to detach server from builders")?;
+
+    // Server Builders not updated since before 2.3.0 still
+    // store the single 'server_id', read in as 'server_ids'.
+    db.builders
+      .update_many(
+        doc! {
+          "config.type": "Server",
+          "config.params.server_id": &id
+        },
+        doc! { "$set": { "config.params.server_id": "" } },
+      )
+      .await
+      .context("failed to detach server from legacy builders")?;
+
+    db.swarms
+      .update_many(
+        doc! { "config.server_ids": &id },
+        doc! { "$pull": { "config.server_ids": &id } },
+      )
+      .await
+      .context("failed to detach server from swarms")?;
 
     db.deployments
       .update_many(

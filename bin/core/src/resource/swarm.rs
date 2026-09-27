@@ -131,12 +131,32 @@ impl super::KomodoResource for Swarm {
     swarm: &Self,
     _update: &mut Update,
   ) -> anyhow::Result<()> {
+    let db = db_client();
+
+    let id = &swarm.id;
+
+    // Clear server_id too: the swarm overrode it, and falling back
+    // to the server would switch the resource out of Swarm mode.
+    let detach = doc! { "$set": {
+      "config.swarm_id": "",
+      "config.server_id": ""
+    } };
+
+    db.deployments
+      .update_many(doc! { "config.swarm_id": &id }, detach.clone())
+      .await
+      .context("failed to detach swarm from deployments")?;
+
+    db.stacks
+      .update_many(doc! { "config.swarm_id": &id }, detach)
+      .await
+      .context("failed to detach swarm from stacks")?;
+
     // Resolve any open alerts on the swarm, they will
     // never be resolved by the monitor once it is deleted.
-    db_client()
-      .alerts
+    db.alerts
       .update_many(
-        doc! { "target.type": "Swarm", "target.id": &swarm.id },
+        doc! { "target.type": "Swarm", "target.id": &id },
         doc! { "$set": {
           "resolved": true,
           "resolved_ts": komodo_timestamp()

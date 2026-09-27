@@ -10,7 +10,8 @@ use komodo_client::{
   entities::{
     action::Action, alerter::Alerter, build::Build, builder::Builder,
     deployment::Deployment, procedure::Procedure, repo::Repo,
-    server::Server, stack::Stack, sync::ResourceSync, tag::Tag,
+    server::Server, stack::Stack, swarm::Swarm, sync::ResourceSync,
+    tag::Tag,
   },
 };
 use mogh_error::AddStatusCodeError;
@@ -90,21 +91,24 @@ impl Resolve<WriteArgs> for RenameTag {
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<Tag> {
     if ObjectId::from_str(&self.name).is_ok() {
-      return Err(anyhow!("tag name cannot be ObjectId").into());
+      return Err(
+        anyhow!("Tag name cannot be ObjectId")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
     }
 
-    get_tag_check_owner(&self.id, user).await?;
+    let tag = get_tag_check_owner(&self.id, user).await?;
 
     update_one_by_id(
       &db_client().tags,
-      &self.id,
+      &tag.id,
       doc! { "$set": { "name": self.name } },
       None,
     )
     .await
     .context("failed to rename tag on db")?;
 
-    Ok(get_tag(&self.id).await?)
+    Ok(get_tag(&tag.id).await?)
   }
 }
 
@@ -152,20 +156,22 @@ impl Resolve<WriteArgs> for DeleteTag {
   ) -> mogh_error::Result<Tag> {
     let tag = get_tag_check_owner(&self.id, user).await?;
 
+    // By the found tag's id: the request may name it instead.
     tokio::try_join!(
-      resource::remove_tag_from_all::<Server>(&self.id),
-      resource::remove_tag_from_all::<Stack>(&self.id),
-      resource::remove_tag_from_all::<Deployment>(&self.id),
-      resource::remove_tag_from_all::<Build>(&self.id),
-      resource::remove_tag_from_all::<Repo>(&self.id),
-      resource::remove_tag_from_all::<Procedure>(&self.id),
-      resource::remove_tag_from_all::<Action>(&self.id),
-      resource::remove_tag_from_all::<ResourceSync>(&self.id),
-      resource::remove_tag_from_all::<Builder>(&self.id),
-      resource::remove_tag_from_all::<Alerter>(&self.id),
+      resource::remove_tag_from_all::<Swarm>(&tag.id),
+      resource::remove_tag_from_all::<Server>(&tag.id),
+      resource::remove_tag_from_all::<Stack>(&tag.id),
+      resource::remove_tag_from_all::<Deployment>(&tag.id),
+      resource::remove_tag_from_all::<Build>(&tag.id),
+      resource::remove_tag_from_all::<Repo>(&tag.id),
+      resource::remove_tag_from_all::<Procedure>(&tag.id),
+      resource::remove_tag_from_all::<Action>(&tag.id),
+      resource::remove_tag_from_all::<ResourceSync>(&tag.id),
+      resource::remove_tag_from_all::<Builder>(&tag.id),
+      resource::remove_tag_from_all::<Alerter>(&tag.id),
     )?;
 
-    delete_one_by_id(&db_client().tags, &self.id, None).await?;
+    delete_one_by_id(&db_client().tags, &tag.id, None).await?;
 
     Ok(tag)
   }
