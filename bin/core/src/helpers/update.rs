@@ -13,6 +13,7 @@ use komodo_client::entities::{
   build::Build,
   deployment::Deployment,
   komodo_timestamp,
+  permission::PermissionLevel,
   procedure::Procedure,
   repo::Repo,
   server::Server,
@@ -24,7 +25,8 @@ use komodo_client::entities::{
 };
 
 use crate::{
-  api::execute::ExecuteRequest, resource, state::db_client,
+  api::execute::ExecuteRequest, helpers::status::forbidden,
+  permission::get_check_permissions, state::db_client,
 };
 
 use super::channel::update_channel;
@@ -124,25 +126,49 @@ pub async fn init_execution_update(
   request: &ExecuteRequest,
   user: &User,
 ) -> anyhow::Result<Update> {
+  let target = check_execution_target(request, user).await?;
+  create_execution_update(request, target, user).await
+}
+
+/// The [Operation] and [ResourceTarget] of an execution, `None` for
+/// the batch executions (they have no Update of their own).
+///
+/// Checks the user may run it: `Execute` on the target resource
+/// (and `Terminal` for RunStackService), or admin for the
+/// maintenance executions. The execution checks this itself too,
+/// but only after its Update is created, and the caller of
+/// `/execute` only ever sees that Update. Checking first answers
+/// the caller with `403` and leaves no failed Update behind.
+pub async fn check_execution_target(
+  request: &ExecuteRequest,
+  user: &User,
+) -> anyhow::Result<Option<(Operation, ResourceTarget)>> {
   macro_rules! init_execution_match {
     (
       resource: [$(($Variant:ident, $ResType:ident, $field:ident)),* $(,)?],
       batch: [$($BatchVariant:ident),* $(,)?],
       stack_service: [$(($StackVariant:ident, $ServiceOp:ident)),* $(,)?],
       system: [$($SysVariant:ident),* $(,)?],
+      admin: [$($AdminVariant:ident),* $(,)?],
     ) => {
       match &request {
         $(
           ExecuteRequest::$Variant(data) => (
             Operation::$Variant,
             ResourceTarget::$ResType(
-              resource::get::<$ResType>(&data.$field).await?.id,
+              get_check_permissions::<$ResType>(
+                &data.$field,
+                user,
+                PermissionLevel::Execute.into(),
+              )
+              .await?
+              .id,
             ),
           ),
         )*
         $(
           ExecuteRequest::$BatchVariant(_data) => {
-            return Ok(Default::default());
+            return Ok(None);
           }
         )*
         $(
@@ -153,7 +179,13 @@ pub async fn init_execution_update(
               Operation::$StackVariant
             },
             ResourceTarget::Stack(
-              resource::get::<Stack>(&data.stack).await?.id,
+              get_check_permissions::<Stack>(
+                &data.stack,
+                user,
+                PermissionLevel::Execute.into(),
+              )
+              .await?
+              .id,
             ),
           ),
         )*
@@ -161,12 +193,40 @@ pub async fn init_execution_update(
         ExecuteRequest::DeployStackIfChanged(data) => (
           Operation::DeployStack,
           ResourceTarget::Stack(
-            resource::get::<Stack>(&data.stack).await?.id,
+            get_check_permissions::<Stack>(
+              &data.stack,
+              user,
+              PermissionLevel::Execute.into(),
+            )
+            .await?
+            .id,
+          ),
+        ),
+        // RunStackService runs a command in the container,
+        // it needs Terminal too.
+        ExecuteRequest::RunStackService(data) => (
+          Operation::RunStackService,
+          ResourceTarget::Stack(
+            get_check_permissions::<Stack>(
+              &data.stack,
+              user,
+              PermissionLevel::Execute.terminal(),
+            )
+            .await?
+            .id,
           ),
         ),
         $(
           ExecuteRequest::$SysVariant(_data) => {
             (Operation::$SysVariant, ResourceTarget::system())
+          }
+        )*
+        $(
+          ExecuteRequest::$AdminVariant(_data) => {
+            if !user.admin {
+              return Err(forbidden("This method is admin only."));
+            }
+            (Operation::$AdminVariant, ResourceTarget::system())
           }
         )*
       }
@@ -233,8 +293,6 @@ pub async fn init_execution_update(
       (CancelAction, Action, action),
       // Resource Sync
       (RunSync, ResourceSync, sync),
-      // Stack (simple)
-      (RunStackService, Stack, stack),
       // Alerter
       (TestAlerter, Alerter, alerter),
     ],
@@ -262,15 +320,32 @@ pub async fn init_execution_update(
       (StopStack, StopStackService),
       (DestroyStack, DestroyStackService),
     ],
-    system: [
-      SendAlert,
+    // Checks its alerters itself, it may run with none.
+    system: [SendAlert],
+    admin: [
       ClearRepoCache,
       BackupCoreDatabase,
       GlobalAutoUpdate,
       RotateAllServerKeys,
       RotateCoreKeys,
+      RotateEncryptionKey,
     ],
   );
+
+  Ok(Some((operation, target)))
+}
+
+/// Creates the in progress Update of an execution checked with
+/// [check_execution_target]. A default (empty) Update for the batch
+/// executions.
+pub async fn create_execution_update(
+  request: &ExecuteRequest,
+  target: Option<(Operation, ResourceTarget)>,
+  user: &User,
+) -> anyhow::Result<Update> {
+  let Some((operation, target)) = target else {
+    return Ok(Default::default());
+  };
 
   let mut update = make_update(target, operation, user);
   update.in_progress();

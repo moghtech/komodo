@@ -1,9 +1,7 @@
 use std::pin::Pin;
 
-use anyhow::Context;
-use axum::{
-  Extension, Router, extract::Path, middleware, routing::post,
-};
+use anyhow::{Context, anyhow};
+use axum::{Extension, Router, extract::Path, routing::post};
 use axum_extra::{TypedHeader, headers::ContentType};
 use database::mungos::by_id::find_one_by_id;
 use formatting::format_serror;
@@ -18,9 +16,9 @@ use komodo_client::{
     user::User,
   },
 };
-use mogh_auth_server::middleware::authenticate_request;
 use mogh_error::Json;
 use mogh_error::JsonString;
+use mogh_error::{AddStatusCodeError, StatusCode};
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,10 +27,13 @@ use typeshare::typeshare;
 use uuid::Uuid;
 
 use crate::{
-  auth::KomodoAuthImpl,
+  auth::authenticated,
   helpers::{
     query::get_all_tags,
-    update::{init_execution_update, update_update},
+    status::marked_status,
+    update::{
+      check_execution_target, create_execution_update, update_update,
+    },
   },
   resource::{KomodoResource, list_full_for_user_using_pattern},
   state::db_client,
@@ -64,7 +65,10 @@ pub struct ExecuteArgs {
 #[derive(
   Serialize, Deserialize, Debug, Clone, Resolve, EnumDiscriminants,
 )]
-#[strum_discriminants(name(ExecuteRequestMethod), derive(Display))]
+#[strum_discriminants(
+  name(ExecuteRequestMethod),
+  derive(Display, Deserialize)
+)]
 #[args(ExecuteArgs)]
 #[response(JsonString)]
 #[error(mogh_error::Error)]
@@ -170,15 +174,15 @@ pub enum ExecuteRequest {
   GlobalAutoUpdate(GlobalAutoUpdate),
   RotateAllServerKeys(RotateAllServerKeys),
   RotateCoreKeys(RotateCoreKeys),
+  RotateEncryptionKey(RotateEncryptionKey),
 }
 
 pub fn router() -> Router {
-  Router::new()
-    .route("/", post(handler))
-    .route("/{variant}", post(variant_handler))
-    .layer(middleware::from_fn(
-      authenticate_request::<KomodoAuthImpl, true>,
-    ))
+  authenticated::<true>(
+    Router::new()
+      .route("/", post(handler))
+      .route("/{variant}", post(variant_handler)),
+  )
 }
 
 async fn variant_handler(
@@ -189,7 +193,20 @@ async fn variant_handler(
   let req: ExecuteRequest = serde_json::from_value(json!({
     "type": variant,
     "params": params,
-  }))?;
+  }))
+  .map_err(|e| {
+    // No such method: 404. Else its params don't parse: 400.
+    if serde_json::from_value::<ExecuteRequestMethod>(json!(variant))
+      .is_err()
+    {
+      anyhow!("Unknown execute method '{variant}'")
+        .status_code(StatusCode::NOT_FOUND)
+    } else {
+      anyhow::Error::new(e)
+        .context("Invalid request")
+        .status_code(StatusCode::BAD_REQUEST)
+    }
+  })?;
   handler(user, Json(req)).await
 }
 
@@ -197,7 +214,10 @@ async fn handler(
   Extension(user): Extension<User>,
   Json(request): Json<ExecuteRequest>,
 ) -> mogh_error::Result<(TypedHeader<ContentType>, String)> {
-  let res = match inner_handler(request, user).await? {
+  let res = match inner_handler(request, user)
+    .await
+    .map_err(|e| marked_status(e.into()))?
+  {
     ExecutionResult::Single(update) => serde_json::to_string(&update)
       .context("Failed to serialize Update")?,
     ExecutionResult::Batch(res) => res,
@@ -226,12 +246,18 @@ pub fn inner_handler(
   Box::pin(async move {
     let task_id = Uuid::new_v4();
 
+    // Refuse the user before looking into, or recording, anything.
+    let target = check_execution_target(&request, &user).await?;
+
     // Need to validate no cancel is active before any update is created.
     // This ensures no double update created if Cancel is called more than once for the same request.
     build::validate_cancel_build(&request).await?;
     repo::validate_cancel_repo_build(&request).await?;
+    // An update_id to cancel must exist: 404, not a failed Update.
+    action::validate_cancel_action(&request).await?;
 
-    let update = init_execution_update(&request, &user).await?;
+    let update =
+      create_execution_update(&request, target, &user).await?;
 
     // This will be the case for the Batch exections,
     // they don't have their own updates.
@@ -408,4 +434,33 @@ async fn batch_execute<E: BatchExecute>(
     }
   });
   Ok(join_all(futures).await)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  async fn variant_status(
+    variant: &str,
+    params: serde_json::Value,
+  ) -> StatusCode {
+    variant_handler(
+      Extension(User::default()),
+      Path(Variant {
+        variant: variant.to_string(),
+      }),
+      Json(params),
+    )
+    .await
+    .unwrap_err()
+    .status
+  }
+
+  #[tokio::test]
+  async fn unknown_methods_are_404_invalid_params_400() {
+    let status = variant_status("RunNothing", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let status = variant_status("RunAction", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+  }
 }

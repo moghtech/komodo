@@ -1498,7 +1498,7 @@ impl Resolve<ExecuteArgs> for RunStackService {
     let (mut stack, swarm_or_server) = setup_stack_execution(
       &self.stack,
       user,
-      PermissionLevel::Execute.into(),
+      PermissionLevel::Execute.terminal(),
     )
     .await?;
 

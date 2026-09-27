@@ -49,6 +49,7 @@ use crate::{
   config::core_config,
   helpers::{
     query::{VariablesAndSecrets, get_variables_and_secrets},
+    status::{NotFoundContext as _, request_object_id},
     update::update_update,
   },
   permission::get_check_permissions,
@@ -545,6 +546,27 @@ fn strip_wrapping_quotes(value: &str) -> &str {
   }
 }
 
+/// Checks the Update a CancelAction names exists before any Update
+/// is created: an `update_id` which is no ObjectId is `400`, one
+/// matching no Update `404`. The rest is left to the execution,
+/// which checks this again (it may run without `/execute`, eg. in
+/// a Procedure).
+pub async fn validate_cancel_action(
+  request: &ExecuteRequest,
+) -> anyhow::Result<()> {
+  if let ExecuteRequest::CancelAction(req) = request
+    && let Some(update_id) = &req.update_id
+    && !update_id.is_empty()
+  {
+    request_object_id(update_id)?;
+    find_one_by_id(&db_client().updates, update_id)
+      .await
+      .context("Failed to query to db")?
+      .not_found_context("No update found with given id")?;
+  }
+  Ok(())
+}
+
 impl Resolve<ExecuteArgs> for CancelAction {
   #[instrument(
     "CancelAction",
@@ -576,17 +598,17 @@ impl Resolve<ExecuteArgs> for CancelAction {
     {
       // Ensure the update belongs to the permission-checked Action
       // before cancelling it.
-      let target = find_one_by_id(&db_client().updates, &update_id)
+      let run = find_one_by_id(&db_client().updates, &update_id)
         .await?
-        .context("No update found with given id")?
-        .target;
-      if target != ResourceTarget::Action(action.id.clone()) {
+        .context("No update found with given id")?;
+      if run.target != ResourceTarget::Action(action.id.clone()) {
         return Err(
           anyhow!("Update does not belong to the given Action")
             .into(),
         );
       }
-      update_id
+      // The cancel cache is keyed by the stored (lowercase hex) id.
+      run.id
     } else {
       db_client()
         .updates

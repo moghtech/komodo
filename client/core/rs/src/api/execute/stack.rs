@@ -508,7 +508,7 @@ pub struct DestroyStack {
 #[utoipa::path(
   post,
   path = "/RunStackService",
-  description = "Runs a one-time command against a service using docker compose run.",
+  description = "Runs a one-time command against a service using docker compose run. Requires Execute on the Stack and Terminal permission.",
   request_body(content = RunStackService),
   responses(
     (status = 200, description = "The update", body = Update),
@@ -516,7 +516,9 @@ pub struct DestroyStack {
 )]
 pub fn run_stack_service() {}
 
-/// Runs a one-time command against a service using `docker compose run`. Response: [Update]
+/// Runs a one-time command against a service using `docker compose run`.
+/// Requires Execute on the Stack and Terminal permission.
+/// Response: [Update]
 #[typeshare]
 #[derive(
   Debug, Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,
