@@ -65,18 +65,47 @@ token_ttl_secs = 900
 
 Each rule acts as **its own Komodo user**, named `workload-<rule name>`, created on the rule's first use.
 
-- The user's **admin status and UserGroup memberships are fully defined by the rule**, and applied again on every exchange.
+- The user's **admin status and UserGroup memberships are fully defined by the rule**, and applied again on every exchange,
+  whenever the issuer is saved, and on Core startup.
   They can't be edited in Komodo, and ResourceSyncs leave them alone. Grant the workload access to resources through
   the [permissions](../configuration/permissioning.md) of its UserGroups. UserGroups are never created, only existing ones are used.
 - An `admin = true` rule makes the user an admin (never a super admin). Note an admin can create service users and api keys
   which outlive the rule, so only use it where the workload needs admin access anyway.
 - The user holds no credentials of its own (no password, 2FA, api keys, or linked logins), and doesn't count as the first user of a fresh Komodo.
-- **Disable the user** to stop the rule's workloads immediately, including tokens already issued.
+- **Disable the rule (or its issuer)** to stop the rule's workloads immediately: its user is disabled, and the tokens already issued
+  to it are refused on their next request. Terminals it has open are disconnected within 30 seconds, while commands already
+  running aren't stopped. Enabling the rule again brings back the same user.
+  The user itself can't be enabled or disabled directly, whether it is enabled follows the rule.
 - Every exchange is recorded as a login in `Settings / Login`.
 
-Changes to issuers configured in `Settings / Login` apply immediately: removing a rule (or issuer) deletes its users,
-and disabling a rule (or issuer) leaves its users without any groups or admin.
-Changes to issuers in the config file apply the same way on the next Core startup.
+Changes to issuers configured in `Settings / Login` apply immediately, also to the tokens already issued:
+
+- Removing a rule, or deleting the issuer, deletes the rule's user.
+- Disabling a rule (or the issuer) disables its user, and takes away its groups and admin status until it is enabled again.
+- Changing a rule's `groups` or `admin` applies to its user right away.
+- Narrowing a rule's `claims` only stops new exchanges: Komodo tokens carry no claims, so the tokens issued before
+  to workloads the rule no longer matches keep working until they expire. To cut them off, disable or remove the rule
+  (a new rule has a new user).
+
+Changes to issuers in the config file apply the same way on the next Core startup, which also deletes the users
+of issuers removed from the config file.
+
+The tokens of a workload user are also checked against its rule on every request: they are refused (`401`) once the rule
+or its issuer is removed or disabled, or no longer makes an admin user an admin, even before the user itself is updated
+(eg. when that failed, or the change was made on another Core replica, which this Core sees within 30 seconds).
+
+If updating the users of an issuer fails (eg. the database is unreachable on startup, or while the issuer is saved),
+Core keeps running, but refuses the tokens and token exchanges of that issuer's workload users with `503`
+(`temporarily_unavailable` for exchanges) until a retry in the background updates them. It retries after 2 seconds,
+then less often, up to every 30 seconds, and logs when the users are accepted again. If the issuers can't even be listed
+on startup, every workload user is refused until they can. The same applies while an issuer is being saved,
+until its users are updated, so an update whose request is cut short is completed by the retry.
+
+- These `503`s don't count against the [auth rate limit](advanced.mdx#auth-rate-limiting) of the client's ip,
+  except for token exchanges, whose failures always count.
+- The `503` refusal only applies on the Core replica where updating the users failed. Other replicas still refuse the tokens
+  of removed or disabled rules, and admin users of rules which no longer make them admins (within 30 seconds, see above),
+  but go on accepting the others with the UserGroups they had until that Core's retry (or the rule's next token exchange) updates them.
 
 ## GitHub Actions
 
