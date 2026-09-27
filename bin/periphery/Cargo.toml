@@ -61,4 +61,6 @@ tokio.workspace = true
 axum.workspace = true
 clap.workspace = true
 envy.workspace = true
+sha2.workspace = true
 uuid.workspace = true
+hex.workspace = true
