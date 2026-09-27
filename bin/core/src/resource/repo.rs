@@ -200,7 +200,8 @@ impl super::KomodoResource for Repo {
       return Ok(());
     }
 
-    let server = super::get::<Server>(&repo.config.server_id).await?;
+    let server =
+      super::get_stored::<Server>(&repo.config.server_id).await?;
     let periphery = periphery_client(&server).await?;
 
     match periphery

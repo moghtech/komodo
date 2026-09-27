@@ -69,7 +69,8 @@ impl Resolve<ReadArgs> for ListTerminals {
           .await?
           .config
           .server_id;
-          let server = resource::get::<Server>(&server).await?;
+          let server =
+            resource::get_stored::<Server>(&server).await?;
           list_terminals_on_server(&server, Some(target)).await?
         }
         TerminalTarget::Deployment { deployment } => {
@@ -81,7 +82,8 @@ impl Resolve<ReadArgs> for ListTerminals {
           .await?
           .config
           .server_id;
-          let server = resource::get::<Server>(&server).await?;
+          let server =
+            resource::get_stored::<Server>(&server).await?;
           list_terminals_on_server(&server, Some(target)).await?
         }
       },
@@ -185,7 +187,8 @@ async fn list_all_terminals_for_user(
         .any(|(server, _)| server.id == stack.config.server_id)
     {
       let server =
-        resource::get::<Server>(&stack.config.server_id).await?;
+        resource::get_stored::<Server>(&stack.config.server_id)
+          .await?;
       servers.push((server, false));
     }
   }
@@ -196,7 +199,8 @@ async fn list_all_terminals_for_user(
         .any(|(server, _)| server.id == deployment.config.server_id)
     {
       let server =
-        resource::get::<Server>(&deployment.config.server_id).await?;
+        resource::get_stored::<Server>(&deployment.config.server_id)
+          .await?;
       servers.push((server, false));
     }
   }

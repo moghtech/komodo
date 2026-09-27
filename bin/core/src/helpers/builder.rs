@@ -98,7 +98,8 @@ pub async fn connect_builder_periphery(
       // Short path for single configured builder
       if config.server_ids.len() == 1 {
         let server =
-          resource::get::<Server>(&config.server_ids[0]).await?;
+          resource::get_stored::<Server>(&config.server_ids[0])
+            .await?;
         let periphery = periphery_client(&server).await?;
         return Ok((periphery, BuildCleanupData::Server(None)));
       }
@@ -133,7 +134,8 @@ pub async fn connect_builder_periphery(
         .to_string();
 
       let res = async {
-        let server = resource::get::<Server>(&selected).await?;
+        let server =
+          resource::get_stored::<Server>(&selected).await?;
         periphery_client(&server).await
       }
       .await;

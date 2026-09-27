@@ -25,7 +25,7 @@ where
       continue;
     };
     let Ok(periphery) =
-      (match resource::get::<Server>(server_id).await {
+      (match resource::get_stored::<Server>(server_id).await {
         Ok(server) => periphery_client(&server).await,
         Err(e) => {
           err = Some(e);

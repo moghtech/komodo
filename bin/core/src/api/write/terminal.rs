@@ -206,7 +206,8 @@ impl Resolve<WriteArgs> for DeleteTerminal {
         .await?;
         // Must fix any incoming stack name to id
         *stack_id = stack.id;
-        resource::get::<Server>(&stack.config.server_id).await?
+        resource::get_stored::<Server>(&stack.config.server_id)
+          .await?
       }
       TerminalTarget::Deployment {
         deployment: deployment_id,
@@ -219,7 +220,8 @@ impl Resolve<WriteArgs> for DeleteTerminal {
         .await?;
         // Must fix any incoming deployment name to id
         *deployment_id = deployment.id;
-        resource::get::<Server>(&deployment.config.server_id).await?
+        resource::get_stored::<Server>(&deployment.config.server_id)
+          .await?
       }
     };
 

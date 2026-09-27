@@ -52,6 +52,7 @@ use crate::{
   helpers::{
     create_permission, flatten_document,
     query::{get_tag, id_or_name_filter},
+    status::{NotFoundContext as _, unmark_not_found},
     update::{add_update, make_update},
   },
   permission::{get_check_permissions, list_resources_for_user},
@@ -274,12 +275,21 @@ pub async fn get<T: KomodoResource>(
     .find_one(id_or_name_filter(id_or_name))
     .await
     .context("Failed to query db for resource")?
-    .with_context(|| {
+    .with_not_found_context(|| {
       format!(
         "Did not find any {} matching {id_or_name}",
         T::resource_type()
       )
     })
+}
+
+/// [get] for an id stored on another resource, eg. a Stack's
+/// `linked_repo`, rather than one the request names: a missing one
+/// is no `404` ([unmark_not_found]).
+pub async fn get_stored<T: KomodoResource>(
+  id: &str,
+) -> anyhow::Result<Resource<T::Config, T::Info>> {
+  get::<T>(id).await.map_err(unmark_not_found)
 }
 
 // ======
@@ -1196,7 +1206,7 @@ pub fn validate_resource_query_tags<T: Default + std::fmt::Debug>(
         .iter()
         .find(|t| t.name == *tag || t.id == *tag)
         .map(|tag| tag.id.clone())
-        .with_context(|| {
+        .with_not_found_context(|| {
           format!("No tag found matching name or id: {tag}")
         })
     })

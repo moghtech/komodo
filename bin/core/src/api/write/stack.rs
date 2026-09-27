@@ -356,7 +356,7 @@ async fn write_stack_file_contents_git(
   mut update: Update,
 ) -> mogh_error::Result<Update> {
   let mut repo = if !stack.config.linked_repo.is_empty() {
-    crate::resource::get::<Repo>(&stack.config.linked_repo)
+    crate::resource::get_stored::<Repo>(&stack.config.linked_repo)
       .await?
       .into()
   } else {
@@ -482,7 +482,7 @@ impl Resolve<WriteArgs> for RefreshStackCache {
     let repo = if !stack.config.files_on_host
       && !stack.config.linked_repo.is_empty()
     {
-      crate::resource::get::<Repo>(&stack.config.linked_repo)
+      crate::resource::get_stored::<Repo>(&stack.config.linked_repo)
         .await?
         .into()
     } else {

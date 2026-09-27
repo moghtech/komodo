@@ -400,7 +400,8 @@ impl Resolve<ReadArgs> for GetDeploymentStats {
       );
     }
     let server =
-      resource::get::<Server>(&deployment.config.server_id).await?;
+      resource::get_stored::<Server>(&deployment.config.server_id)
+        .await?;
     let res = periphery_client(&server)
       .await?
       .request(api::container::GetContainerStats {

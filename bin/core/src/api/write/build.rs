@@ -244,7 +244,8 @@ async fn write_dockerfile_contents_git(
     .files_on_host
     && !build.config.linked_repo.is_empty()
   {
-    (&crate::resource::get::<Repo>(&build.config.linked_repo).await?)
+    (&crate::resource::get_stored::<Repo>(&build.config.linked_repo)
+      .await?)
       .into()
   } else {
     (&build).into()
@@ -372,7 +373,7 @@ impl Resolve<WriteArgs> for RefreshBuildCache {
     let repo = if !build.config.files_on_host
       && !build.config.linked_repo.is_empty()
     {
-      crate::resource::get::<Repo>(&build.config.linked_repo)
+      crate::resource::get_stored::<Repo>(&build.config.linked_repo)
         .await?
         .into()
     } else {
@@ -463,9 +464,10 @@ async fn get_on_host_periphery(
     return Err(anyhow!("No builder associated with build"));
   }
 
-  let builder = resource::get::<Builder>(&build.config.builder_id)
-    .await
-    .context("Failed to get builder")?;
+  let builder =
+    resource::get_stored::<Builder>(&build.config.builder_id)
+      .await
+      .context("Failed to get builder")?;
 
   if let BuilderConfig::Aws(_) = builder.config {
     return Err(anyhow!(

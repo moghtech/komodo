@@ -209,7 +209,7 @@ impl Resolve<WriteArgs> for WriteSyncFileContents {
     let repo = if !sync.config.files_on_host
       && !sync.config.linked_repo.is_empty()
     {
-      crate::resource::get::<Repo>(&sync.config.linked_repo)
+      crate::resource::get_stored::<Repo>(&sync.config.linked_repo)
         .await?
         .into()
     } else {
@@ -464,7 +464,7 @@ impl Resolve<WriteArgs> for CommitSync {
     let repo = if !sync.config.files_on_host
       && !sync.config.linked_repo.is_empty()
     {
-      crate::resource::get::<Repo>(&sync.config.linked_repo)
+      crate::resource::get_stored::<Repo>(&sync.config.linked_repo)
         .await?
         .into()
     } else {
@@ -731,7 +731,7 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
     let repo = if !sync.config.files_on_host
       && !sync.config.linked_repo.is_empty()
     {
-      crate::resource::get::<Repo>(&sync.config.linked_repo)
+      crate::resource::get_stored::<Repo>(&sync.config.linked_repo)
         .await?
         .into()
     } else {
