@@ -3,7 +3,6 @@ import { SettingsView, useSettingsView, useUser } from "@/lib/hooks";
 import { Stack } from "@mantine/core";
 import SettingsCoreInfo from "./core-info";
 import { MobileFriendlyTabs, Tab } from "mogh_ui";
-import ExportToml from "@/components/export-toml";
 import SettingsVariables from "./variables";
 import SettingsTags from "./tags";
 import SettingsProviders from "./providers";
@@ -85,7 +84,6 @@ export default function Settings() {
       <MobileFriendlyTabs
         value={currentView}
         onValueChange={setView as any}
-        actions={currentView === "Variables" && <ExportToml includeVariables />}
         tabsProps={{ color: "green" }}
         tabs={tabs}
       />

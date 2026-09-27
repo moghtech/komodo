@@ -16,6 +16,7 @@ import DeleteVariable from "./delete";
 import { SharedTextUpdate, useSharedTextUpdateData } from "mogh_ui";
 import { CopyText } from "mogh_ui";
 import { SearchInput } from "mogh_ui";
+import ExportToml from "@/components/export-toml";
 
 export default function SettingsVariables() {
   const user = useUser().data;
@@ -56,9 +57,12 @@ export default function SettingsVariables() {
   return (
     <>
       <Stack>
-        <Group justify="space-between">
+        <Group>
           <NewVariable />
-          <SearchInput value={search} onSearch={setSearch} />
+          <Group>
+            <SearchInput value={search} onSearch={setSearch} />
+            <ExportToml includeVariables />
+          </Group>
         </Group>
 
         <DataTable
