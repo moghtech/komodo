@@ -13,7 +13,7 @@ use database::{
 };
 use komodo_client::entities::{
   komodo_timestamp,
-  user::{NewUserParams, User, UserConfig},
+  user::{NewUserParams, User, UserConfig, admin_service_user},
 };
 use mogh_auth_client::{
   config::{ExternalLoginProvider, TrustedIssuer},
@@ -24,32 +24,35 @@ use mogh_auth_server::{
   api_key::{AuthApiKey, BoxAuthApiKey},
   middleware::{
     check_api_key_cidr_whitelist, get_jwt_user_id,
-    verify_api_key_secret,
+    verify_api_key_secret_async,
   },
   provider::{
-    external::ExternalLoginInfo, jwt::JwtProvider,
-    passkey::PasskeyProvider, workload::WorkloadIdentity,
+    external::ExternalLoginInfo,
+    jwt::JwtProvider,
+    passkey::PasskeyProvider,
+    workload::{WorkloadAccess, WorkloadIdentity},
   },
   rand::random_string,
   user::BoxAuthUser,
 };
 use mogh_error::{AddStatusCode, AddStatusCodeError, StatusCode};
-use mogh_pki::RotatableKeyPair;
 use mogh_rate_limit::RateLimiter;
 
 use crate::{
-  config::{core_config, core_keys},
+  config::core_config,
   encryption::{
     self, USER_PASSKEY, USER_TOTP_RECOVERY_CODES, USER_TOTP_SECRET,
   },
   helpers::{
-    query::get_user,
+    query::{find_user, get_user},
     validations::{
       validate_api_key_name, validate_password, validate_username,
     },
   },
   state::db_client,
 };
+
+use self::workload_access::OutOfSync;
 
 mod api_key;
 mod external;
@@ -60,14 +63,31 @@ mod user;
 mod workload;
 
 pub mod audit;
+pub mod login_start;
 pub mod middleware;
+pub mod workload_access;
 
 pub use user::{AuthUser, CidrUser};
+
+/// The example `jwt_secret` of the bundled `compose.env`.
+const EXAMPLE_JWT_SECRET: &str = "a_random_jwt_secret";
 
 pub static JWT_PROVIDER: LazyLock<JwtProvider> =
   LazyLock::new(|| {
     let config = core_config();
+    // Anyone who knows the secret can issue tokens for any user.
+    // A short one is warned about by the jwt provider itself.
     let secret = if config.jwt_secret.is_empty() {
+      random_string(40)
+    } else if config.jwt_secret == EXAMPLE_JWT_SECRET {
+      error!(
+        "'jwt_secret' (KOMODO_JWT_SECRET) is the example value \
+        from compose.env, which anyone can issue tokens with. It \
+        is not used: Core uses a random secret instead, so logins \
+        don't survive a restart (or work across replicas). Set it \
+        to a random secret of at least 32 bytes, eg. \
+        'openssl rand -hex 32'."
+      );
       random_string(40)
     } else {
       config.jwt_secret.clone()
@@ -111,17 +131,27 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
 /// Authenticates the request credentials to a user id,
 /// without loading the user.
 ///
-/// - Jwt: validated (signature, expiry, iss / aud).
+/// - Jwt: validated (signature, expiry, iss / aud), and its subject
+///   must be the id of a user on the database.
 /// - Api key: expiry checked, secret bcrypt verified,
 ///   and the api key cidr whitelist enforced against `ip`.
-/// - Public key: not supported for Komodo users.
+/// - Public key (a request signed with a signing key): not supported
+///   for Komodo users. Without [AuthImpl::server_private_key], the
+///   auth server already refuses signed requests before this.
 pub async fn resolve_user_id(
   auth: RequestAuthentication,
   ip: IpAddr,
 ) -> mogh_error::Result<String> {
   match auth {
     RequestAuthentication::Jwt(jwt) => {
-      get_jwt_user_id(&KomodoAuthImpl, &jwt)
+      let user_id = get_jwt_user_id(&KomodoAuthImpl, &jwt)?;
+      if !is_jwt_user_id(&user_id) {
+        return Err(
+          anyhow!("Invalid user credentials")
+            .status_code(StatusCode::UNAUTHORIZED),
+        );
+      }
+      Ok(user_id)
     }
     RequestAuthentication::ApiKey { key, secret } => {
       let api_key = KomodoAuthImpl.get_api_key(key, secret).await?;
@@ -129,9 +159,65 @@ pub async fn resolve_user_id(
       Ok(api_key.user_id().to_string())
     }
     RequestAuthentication::PublicKey(_) => Err(
-      api_key_v2_unsupported().status_code(StatusCode::UNAUTHORIZED),
+      signing_keys_unsupported()
+        .status_code(StatusCode::UNAUTHORIZED),
     ),
   }
+}
+
+/// Whether a jwt subject is one Core issues jwts for: the id of a
+/// user on the database. So a token signed with a leaked or guessed
+/// secret can't name a built in admin user (eg. `System`), or a user
+/// by username.
+fn is_jwt_user_id(sub: &str) -> bool {
+  ObjectId::from_str(sub).is_ok() && admin_service_user(sub).is_none()
+}
+
+/// Authenticates the requests of `router` with the auth server's
+/// `authenticate_request` ([KomodoAuthImpl::handle_request_authentication]),
+/// then answers the ones of workload users whose trusted issuer is out
+/// of sync ([workload_access::answer_out_of_sync]). Every router of
+/// authenticated requests goes through this.
+pub fn authenticated<const REQUIRE_USER_ENABLED: bool>(
+  router: axum::Router,
+) -> axum::Router {
+  router
+    .layer(axum::middleware::from_fn(
+      workload_access::answer_out_of_sync,
+    ))
+    .layer(axum::middleware::from_fn(
+      mogh_auth_server::middleware::authenticate_request::<
+        KomodoAuthImpl,
+        REQUIRE_USER_ENABLED,
+      >,
+    ))
+}
+
+/// A server error (eg. the database unreachable) while authenticating
+/// a request, whose caller isn't known yet: logged, and answered
+/// with a bare 500, without the details (which can name internal
+/// hosts).
+pub fn authentication_failed(e: anyhow::Error) -> mogh_error::Error {
+  error!("Failed to authenticate request | {e:#}");
+  anyhow!("Failed to authenticate request").into()
+}
+
+/// Loads the user a credential (or a login in progress) names.
+/// A user deleted since no longer authenticates (401). Failing to
+/// query it is [authentication_failed], not a refused credential.
+///
+/// A workload user must also still be granted access by its trusted
+/// issuer rule, see [workload_access::check_workload_user].
+pub async fn get_credential_user(
+  user_id: &str,
+) -> mogh_error::Result<User> {
+  let user = find_user(user_id)
+    .await
+    .map_err(authentication_failed)?
+    .context("Invalid user credentials")
+    .status_code(StatusCode::UNAUTHORIZED)?;
+  workload_access::check_workload_user(&user).await?;
+  Ok(user)
 }
 
 /// Loads the user with decrypted 2fa credentials for the auth server.
@@ -153,9 +239,11 @@ async fn load_auth_user(
 
 /// Runs the startup maintenance of the auth state:
 /// the workload users of the trusted issuers, and the links
-/// to login providers which no longer exist. Failures are logged.
+/// to login providers which no longer exist. Failures are logged,
+/// and the workload users which failed to sync are refused until
+/// a background retry syncs them ([workload_access::sync_on_startup]).
 pub async fn startup_checks() {
-  trusted_issuer::sync_static_workload_users().await;
+  workload_access::sync_on_startup().await;
   prune_orphan_links().await;
 }
 
@@ -236,6 +324,12 @@ impl AuthImpl for KomodoAuthImpl {
     Some(&LOGIN_ERROR_REDIRECT)
   }
 
+  /// Measured from the login behind a session jwt: its `iat` for a
+  /// password / 2fa / external login, and for a jwt from token
+  /// exchange (`/auth/token`, `ExchangeExternalForJwt`) the provider's
+  /// `auth_time` (else the provider token's `iat`), so exchanging an
+  /// old provider token again is not a fresh login. Api keys never
+  /// pass it for the account requests.
   fn reauthentication_window_secs(&self) -> u64 {
     core_config().reauthentication_window_seconds
   }
@@ -246,9 +340,7 @@ impl AuthImpl for KomodoAuthImpl {
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthUser>>
   {
     Box::pin(async move {
-      let user = get_user(&user_id)
-        .await
-        .status_code(StatusCode::NOT_FOUND)?;
+      let user = get_credential_user(&user_id).await?;
       load_auth_user(user).await
     })
   }
@@ -263,19 +355,37 @@ impl AuthImpl for KomodoAuthImpl {
     mogh_error::Result<axum::extract::Request>,
   > {
     Box::pin(async move {
-      let mut user =
-        middleware::authenticate_user(auth, ip, require_user_enabled)
-          .await?;
-      // Sanitize the user for safety before
-      // attaching to the request handlers.
-      user.sanitize();
-      req.extensions_mut().insert(user);
+      match middleware::authenticate_user(
+        auth,
+        ip,
+        require_user_enabled,
+      )
+      .await
+      {
+        Ok(mut user) => {
+          // Sanitize the user for safety before
+          // attaching to the request handlers.
+          user.sanitize();
+          req.extensions_mut().insert(user);
+        }
+        // Not a refused credential, so not counted against the auth
+        // rate limit: answered `503` by the next middleware
+        // ([authenticated]). Without the user extension, the
+        // handlers can't run even without it.
+        Err(e) if OutOfSync::is(&e) => {
+          req.extensions_mut().insert(OutOfSync);
+        }
+        Err(e) => return Err(e),
+      }
       Ok(req)
     })
   }
 
-  /// Used by the auth management api. Disabled users are refused,
-  /// and the user is recorded for the audit of the request.
+  /// Used by the auth management api, which loads the user after
+  /// this ([AuthImpl::get_user], 401 for a deleted user) and refuses
+  /// disabled users itself ([AuthUser]'s `is_enabled`: 403 for
+  /// everything but `GetUserId`). The user is recorded for the
+  /// audit of the request.
   fn get_user_id_from_request_authentication(
     &self,
     auth: RequestAuthentication,
@@ -283,15 +393,6 @@ impl AuthImpl for KomodoAuthImpl {
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
       let user_id = resolve_user_id(auth, ip).await?;
-      let user = get_user(&user_id)
-        .await
-        .status_code(StatusCode::UNAUTHORIZED)?;
-      if !user.enabled {
-        return Err(
-          anyhow!("Invalid user credentials")
-            .status_code(StatusCode::UNAUTHORIZED),
-        );
-      }
       audit::set_actor(&user_id);
       Ok(user_id)
     })
@@ -622,6 +723,25 @@ impl AuthImpl for KomodoAuthImpl {
     Box::pin(trusted_issuer::update_issuer(issuer))
   }
 
+  /// Called by the auth server after [Self::update_trusted_issuer],
+  /// holding the issuer's lock: the users of removed rules are
+  /// deleted, the others get their rule's groups, admin status and
+  /// `enabled`. See [workload::sync_workload_users]. On failure the
+  /// issuer's users are refused until a background retry syncs them
+  /// ([workload_access]).
+  fn sync_workload_users(
+    &self,
+    issuer_id: String,
+    rules: Vec<WorkloadAccess>,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let res =
+        workload::sync_workload_users(&issuer_id, &rules).await;
+      workload_access::record_sync(&issuer_id, res.is_ok());
+      res.map_err(Into::into)
+    })
+  }
+
   fn delete_trusted_issuer(
     &self,
     id: String,
@@ -778,35 +898,49 @@ impl AuthImpl for KomodoAuthImpl {
       // so find the stored value of the used code first.
       let id = ObjectId::from_str(&user_id)
         .context("User id is not valid ObjectId")?;
-      let user = get_user(&user_id).await?;
-      let stored = user
-        .totp
-        .recovery_codes
-        .iter()
-        .find(|stored| {
-          encryption::open(stored, USER_TOTP_RECOVERY_CODES, &user_id)
+      // A key rotation re-encrypts the stored codes, changing
+      // their stored values under the pull: find the code again.
+      for attempt in 0..3 {
+        let user = get_user(&user_id).await?;
+        let Some(stored) =
+          user.totp.recovery_codes.iter().find(|stored| {
+            encryption::open(
+              stored,
+              USER_TOTP_RECOVERY_CODES,
+              &user_id,
+            )
             .is_ok_and(|code| code.as_str() == hashed_code)
-        })
-        .context("Invalid recovery code")
-        .status_code(StatusCode::UNAUTHORIZED)?;
-      // Only the request which removes the code may use it.
-      let res = db_client()
-        .users
-        .update_one(
-          doc! { "_id": id, "totp.recovery_codes": stored },
-          doc! { "$pull": { "totp.recovery_codes": stored } },
-        )
-        .await
-        .context(
-          "Failed to remove used totp recovery code on database",
-        )?;
-      if res.modified_count != 1 {
-        return Err(
-          anyhow!("Recovery code already used")
-            .status_code(StatusCode::UNAUTHORIZED),
-        );
+          })
+        else {
+          // Gone since the first attempt: another request used it.
+          let error = if attempt == 0 {
+            "Invalid recovery code"
+          } else {
+            "Recovery code already used"
+          };
+          return Err(
+            anyhow!(error).status_code(StatusCode::UNAUTHORIZED),
+          );
+        };
+        // Only the request which removes the code may use it.
+        let res = db_client()
+          .users
+          .update_one(
+            doc! { "_id": id, "totp.recovery_codes": stored },
+            doc! { "$pull": { "totp.recovery_codes": stored } },
+          )
+          .await
+          .context(
+            "Failed to remove used totp recovery code on database",
+          )?;
+        if res.modified_count == 1 {
+          return Ok(());
+        }
       }
-      Ok(())
+      Err(
+        anyhow!("Recovery code already used")
+          .status_code(StatusCode::UNAUTHORIZED),
+      )
     })
   }
 
@@ -854,23 +988,21 @@ impl AuthImpl for KomodoAuthImpl {
   {
     Box::pin(async move {
       let api_key = api_key::find_api_key(&key)
-        .await?
+        .await
+        .map_err(authentication_failed)?
         // Treat expired keys the same as missing keys.
         .filter(|api_key| !api_key::api_key_expired(api_key));
       // Runs a dummy hash when the key is missing, so response
       // timing does not reveal whether the key exists.
-      // bcrypt is CPU heavy, keep it off the async runtime.
+      // bcrypt is CPU heavy, this runs it off the async runtime.
       let hashed_secret =
         api_key.as_ref().map(|api_key| api_key.secret.clone());
-      tokio::task::spawn_blocking(move || {
-        verify_api_key_secret(
-          &KomodoAuthImpl,
-          &secret,
-          hashed_secret.as_deref(),
-        )
-      })
-      .await
-      .context("Failed to run api secret verification")??;
+      verify_api_key_secret_async(
+        &KomodoAuthImpl,
+        secret,
+        hashed_secret,
+      )
+      .await?;
       let api_key = api_key.context("Invalid client credentials")?;
       Ok(
         AuthApiKey {
@@ -918,15 +1050,18 @@ impl AuthImpl for KomodoAuthImpl {
     })
   }
 
-  fn server_private_key(&self) -> Option<&RotatableKeyPair> {
-    Some(core_keys())
-  }
+  // ================
+  // = SIGNING KEYS =
+  // ================
+  // Komodo has no signing keys: users authenticate with api keys.
+  // `server_private_key` is left `None` (the default), so the auth
+  // server refuses requests signed with a signing key up front
+  // (401 "Signing keys are not enabled"), without reading their
+  // body or running a key exchange. The overrides below make the
+  // management requests fail with a clear 4xx rather than the
+  // crate's "Must implement" 500s.
 
-  // Api key v2 (public key handshake) is not supported by Komodo.
-  // Override the defaults so requests get a clear 4xx
-  // rather than the crate's "Must implement" 500s.
-
-  fn create_api_key_v2(
+  fn create_signing_key(
     &self,
     _user_id: String,
     _body: mogh_auth_client::api::manage::CreateApiKey,
@@ -934,36 +1069,75 @@ impl AuthImpl for KomodoAuthImpl {
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async {
       Err(
-        api_key_v2_unsupported().status_code(StatusCode::BAD_REQUEST),
+        signing_keys_unsupported()
+          .status_code(StatusCode::BAD_REQUEST),
       )
     })
   }
 
-  fn get_api_key_v2(
+  fn get_signing_key(
     &self,
     _public_key: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthApiKey>>
   {
     Box::pin(async {
       Err(
-        api_key_v2_unsupported()
+        signing_keys_unsupported()
           .status_code(StatusCode::UNAUTHORIZED),
       )
     })
   }
 
-  fn delete_api_key_v2(
+  /// `DeleteSigningKey`: there are none to delete. The default
+  /// would answer with [Self::get_signing_key]'s 401, which reads
+  /// as an invalid session to clients.
+  fn get_signing_key_owner_id(
+    &self,
+    _public_key: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
+    Box::pin(async {
+      Err(
+        anyhow!("No signing key found")
+          .status_code(StatusCode::NOT_FOUND),
+      )
+    })
+  }
+
+  fn delete_signing_key(
     &self,
     _public_key: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async {
       Err(
-        api_key_v2_unsupported().status_code(StatusCode::BAD_REQUEST),
+        signing_keys_unsupported()
+          .status_code(StatusCode::BAD_REQUEST),
       )
     })
   }
 }
 
-fn api_key_v2_unsupported() -> anyhow::Error {
-  anyhow!("Api key v2 (public key) authentication is not supported")
+fn signing_keys_unsupported() -> anyhow::Error {
+  anyhow!(
+    "Signing keys are not supported by Komodo, use an api key instead"
+  )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn jwt_subject_must_be_a_database_user_id() {
+    assert!(is_jwt_user_id(&ObjectId::new().to_hex()));
+    for sub in [
+      "System",
+      "000000000000000000000000",
+      "000000000000000000000002",
+      "Action",
+      "admin",
+      "",
+    ] {
+      assert!(!is_jwt_user_id(sub), "{sub}");
+    }
+  }
 }

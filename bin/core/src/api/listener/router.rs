@@ -280,7 +280,11 @@ where
 
     mogh_error::Result::Ok(resource)
   }
-  .with_failure_rate_limit_using_ip(&GENERAL_RATE_LIMITER, &ip)
+  // Strict: webhook secrets are chosen by users and may be weak,
+  // so a burst of concurrent guesses must not go past the limit.
+  // Valid webhooks arriving together only wait for the ones in
+  // flight (milliseconds), they are not refused.
+  .with_strict_failure_rate_limit_using_ip(&GENERAL_RATE_LIMITER, &ip)
   .await
   .inspect_err(|e| {
     warn!(

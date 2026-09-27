@@ -30,7 +30,7 @@ use mogh_error::{
 use crate::{
   config::core_config,
   helpers::{
-    query::get_user,
+    query::find_user,
     user::{
       add_user_to_groups, group_ids_by_name, lock_user,
       remove_user_from_groups, user_group_ids,
@@ -53,6 +53,17 @@ fn external_login_filter(
       }
     }
   }
+}
+
+/// The user a login flow (or link) names. Failing to query it is
+/// a server error (`500`): logged, and shown without details on the
+/// login page the unauthenticated login callback redirects to. Only
+/// a missing user is `404`.
+async fn get_flow_user(user_id: &str) -> mogh_error::Result<User> {
+  find_user(user_id)
+    .await?
+    .with_context(|| format!("No user found matching '{user_id}'"))
+    .status_code(StatusCode::NOT_FOUND)
 }
 
 pub async fn find_user_with_external_login(
@@ -185,10 +196,17 @@ pub async fn link_external_login(
   info: ExternalLoginInfo,
 ) -> mogh_error::Result<()> {
   let _lock = lock_user(&user_id).await;
-  let user = get_user(&user_id)
-    .await
-    .status_code(StatusCode::NOT_FOUND)?;
+  let user = get_flow_user(&user_id).await?;
 
+  // The auth server refuses disabled users when the link starts and
+  // before the callback links it. Checked again on the user read
+  // right before the link is written.
+  if !user.enabled {
+    return Err(
+      anyhow!("User is not enabled")
+        .status_code(StatusCode::FORBIDDEN),
+    );
+  }
   if matches!(
     user.config,
     UserConfig::Service { .. } | UserConfig::Workload { .. }
@@ -271,8 +289,7 @@ pub async fn remove_link(
   provider_id: &str,
   require_remaining_login: bool,
 ) -> mogh_error::Result<()> {
-  let user =
-    get_user(user_id).await.status_code(StatusCode::NOT_FOUND)?;
+  let user = get_flow_user(user_id).await?;
   let Some(link) = user.external_login(provider_id).cloned() else {
     return if require_remaining_login {
       Err(
@@ -367,9 +384,7 @@ pub async fn unlink_local_login(
   user_id: String,
 ) -> mogh_error::Result<()> {
   let _lock = lock_user(&user_id).await;
-  let user = get_user(&user_id)
-    .await
-    .status_code(StatusCode::NOT_FOUND)?;
+  let user = get_flow_user(&user_id).await?;
   let update = match &user.config {
     UserConfig::Service { .. } | UserConfig::Workload { .. } => {
       return Err(
@@ -431,9 +446,7 @@ pub async fn sync_external_user(
     return Ok(());
   }
   let _lock = lock_user(&user_id).await;
-  let user = get_user(&user_id)
-    .await
-    .status_code(StatusCode::NOT_FOUND)?;
+  let user = get_flow_user(&user_id).await?;
   let Some(index) = user
     .external_logins
     .iter()

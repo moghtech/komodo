@@ -105,6 +105,13 @@ impl AuthUserImpl for AuthUser {
     self.user.external_skip_2fa
   }
 
+  /// The auth server refuses disabled users its whole management
+  /// api (403), except `GetUserId`. Logging in is still allowed,
+  /// so a user waiting to be enabled sees that in the UI.
+  fn is_enabled(&self) -> bool {
+    self.user.enabled
+  }
+
   /// Managing login providers and trusted issuers is equivalent
   /// to full control of Komodo (a provider can sign up admins),
   /// so it is left to super admins.

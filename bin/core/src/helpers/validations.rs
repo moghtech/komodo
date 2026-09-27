@@ -26,18 +26,45 @@ pub fn validate_username(username: &str) -> anyhow::Result<()> {
     .context("Failed to validate username")
 }
 
-/// Maximum length for passwords
-pub const MAX_PASSWORD_LENGTH: usize = 1000;
+/// Maximum length for passwords, in bytes of their UTF-8 encoding.
+///
+/// Passwords are hashed with bcrypt, which only uses the first 72
+/// bytes: a longer password would log in with anything sharing its
+/// first 72 bytes, so it is refused instead. Passwords stored before
+/// this limit still log in.
+pub const MAX_PASSWORD_BYTES: usize =
+  mogh_auth_server::validations::MAX_PASSWORD_BYTES;
 
 /// Validate passwords
 ///
-/// - Between [CoreConfig::min_password_length][komodo_client::entities::config::core::CoreConfig::min_password_length] and [MAX_PASSWORD_LENGTH] characters
+/// - At least [CoreConfig::min_password_length][komodo_client::entities::config::core::CoreConfig::min_password_length] characters
+/// - At most [MAX_PASSWORD_BYTES] bytes (UTF-8), bcrypt ignores the rest
 pub fn validate_password(password: &str) -> anyhow::Result<()> {
+  validate_password_with_min_length(
+    password,
+    core_config().min_password_length as usize,
+  )
+}
+
+fn validate_password_with_min_length(
+  password: &str,
+  min_length: usize,
+) -> anyhow::Result<()> {
   StringValidator::default()
-    .min_length(core_config().min_password_length as usize)
-    .max_length(MAX_PASSWORD_LENGTH)
+    .min_length(min_length)
+    .max_length(MAX_PASSWORD_BYTES)
     .validate(password)
-    .context("Failed to validate password")
+    .context("Failed to validate password")?;
+  if password.len() > MAX_PASSWORD_BYTES {
+    return Err(
+      anyhow!(
+        "Input too long. Must be at most {MAX_PASSWORD_BYTES} bytes, \
+        characters outside of ASCII take 2 to 4 bytes each."
+      )
+      .context("Failed to validate password"),
+    );
+  }
+  Ok(())
 }
 
 /// Maximum length for API key names
@@ -110,3 +137,40 @@ pub fn validate_build_secret_name(name: &str) -> anyhow::Result<()> {
 /// Implemented in the `git` crate, which also checks the files it
 /// writes and commits.
 pub use git::{contained_path, contained_write_path};
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn passwords_are_capped_at_bcrypts_72_bytes() {
+    let longest = "a".repeat(MAX_PASSWORD_BYTES);
+    validate_password_with_min_length(&longest, 1).unwrap();
+    assert!(
+      validate_password_with_min_length(&format!("{longest}b"), 1)
+        .is_err()
+    );
+    // Counted in bytes: 24 CJK characters are 72 bytes, 25 too many.
+    validate_password_with_min_length(&"密".repeat(24), 1).unwrap();
+    let err = validate_password_with_min_length(&"密".repeat(25), 1)
+      .unwrap_err();
+    assert!(
+      format!("{err:#}").contains("at most 72 bytes"),
+      "{err:#}"
+    );
+    // A multibyte character straddling the limit.
+    assert!(
+      validate_password_with_min_length(
+        &format!("{}é", "a".repeat(71)),
+        1
+      )
+      .is_err()
+    );
+  }
+
+  #[test]
+  fn passwords_respect_the_min_length() {
+    assert!(validate_password_with_min_length("short", 8).is_err());
+    validate_password_with_min_length("long enough", 8).unwrap();
+  }
+}
