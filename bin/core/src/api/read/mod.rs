@@ -1,9 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, anyhow};
-use axum::{
-  Extension, Router, extract::Path, middleware, routing::post,
-};
+use axum::{Extension, Router, extract::Path, routing::post};
 use database::mungos::{
   find::find_collect,
   mongodb::{bson::doc, options::FindOptions},
@@ -27,7 +25,6 @@ use komodo_client::{
     user::User,
   },
 };
-use mogh_auth_server::middleware::authenticate_request;
 use mogh_error::Response;
 use mogh_error::{AddStatusCodeError, Json};
 use mogh_resolver::Resolve;
@@ -39,9 +36,9 @@ use typeshare::typeshare;
 use uuid::Uuid;
 
 use crate::{
-  auth::KomodoAuthImpl,
+  auth::authenticated,
   config::{core_config, core_keys},
-  helpers::periphery_client,
+  helpers::{periphery_client, status::marked_status},
   permission::get_check_permissions,
   resource::{self, KomodoResource},
   state::db_client,
@@ -88,7 +85,10 @@ fn list_limit(limit: Option<u64>) -> u64 {
 #[derive(
   Serialize, Deserialize, Debug, Clone, Resolve, EnumDiscriminants,
 )]
-#[strum_discriminants(name(ReadRequestMethod), derive(Display))]
+#[strum_discriminants(
+  name(ReadRequestMethod),
+  derive(Display, Deserialize)
+)]
 #[args(ReadArgs)]
 #[response(Response)]
 #[error(mogh_error::Error)]
@@ -99,6 +99,9 @@ enum ReadRequest {
   ListSecrets(ListSecrets),
   ListGitProvidersFromConfig(ListGitProvidersFromConfig),
   #[serde(alias = "ListDockerRegistriesFromConfig")]
+  #[strum_discriminants(serde(
+    alias = "ListDockerRegistriesFromConfig"
+  ))]
   ListImageRegistriesFromConfig(ListImageRegistriesFromConfig),
   ListActiveResources(ListActiveResources),
 
@@ -139,30 +142,41 @@ enum ReadRequest {
 
   // ==== CONTAINER ====
   #[serde(alias = "GetDockerContainersSummary")]
+  #[strum_discriminants(serde(alias = "GetDockerContainersSummary"))]
   GetContainersSummary(GetContainersSummary),
   #[serde(alias = "ListAllDockerContainers")]
+  #[strum_discriminants(serde(alias = "ListAllDockerContainers"))]
   ListAllContainers(ListAllContainers),
   #[serde(alias = "ListDockerContainers")]
+  #[strum_discriminants(serde(alias = "ListDockerContainers"))]
   ListContainers(ListContainers),
   #[serde(alias = "InspectDockerContainer")]
+  #[strum_discriminants(serde(alias = "InspectDockerContainer"))]
   InspectContainer(InspectContainer),
   GetResourceMatchingContainer(GetResourceMatchingContainer),
   GetContainerLog(GetContainerLog),
   SearchContainerLog(SearchContainerLog),
   ListComposeProjects(ListComposeProjects),
   #[serde(alias = "ListDockerNetworks")]
+  #[strum_discriminants(serde(alias = "ListDockerNetworks"))]
   ListNetworks(ListNetworks),
   #[serde(alias = "InspectDockerNetwork")]
+  #[strum_discriminants(serde(alias = "InspectDockerNetwork"))]
   InspectNetwork(InspectNetwork),
   #[serde(alias = "ListDockerImages")]
+  #[strum_discriminants(serde(alias = "ListDockerImages"))]
   ListImages(ListImages),
   #[serde(alias = "InspectDockerImage")]
+  #[strum_discriminants(serde(alias = "InspectDockerImage"))]
   InspectImage(InspectImage),
   #[serde(alias = "ListDockerImageHistory")]
+  #[strum_discriminants(serde(alias = "ListDockerImageHistory"))]
   ListImageHistory(ListImageHistory),
   #[serde(alias = "ListDockerVolumes")]
+  #[strum_discriminants(serde(alias = "ListDockerVolumes"))]
   ListVolumes(ListVolumes),
   #[serde(alias = "InspectDockerVolume")]
+  #[strum_discriminants(serde(alias = "InspectDockerVolume"))]
   InspectVolume(InspectVolume),
 
   // ==== SERVER STATS ====
@@ -293,8 +307,10 @@ enum ReadRequest {
   GetGitProviderAccount(GetGitProviderAccount),
   ListGitProviderAccounts(ListGitProviderAccounts),
   #[serde(alias = "GetDockerRegistryAccount")]
+  #[strum_discriminants(serde(alias = "GetDockerRegistryAccount"))]
   GetImageRegistryAccount(GetImageRegistryAccount),
   #[serde(alias = "ListDockerRegistryAccounts")]
+  #[strum_discriminants(serde(alias = "ListDockerRegistryAccounts"))]
   ListImageRegistryAccounts(ListImageRegistryAccounts),
 
   // ==== ONBOARDING KEY ====
@@ -302,12 +318,11 @@ enum ReadRequest {
 }
 
 pub fn router() -> Router {
-  Router::new()
-    .route("/", post(handler))
-    .route("/{variant}", post(variant_handler))
-    .layer(middleware::from_fn(
-      authenticate_request::<KomodoAuthImpl, true>,
-    ))
+  authenticated::<true>(
+    Router::new()
+      .route("/", post(handler))
+      .route("/{variant}", post(variant_handler)),
+  )
 }
 
 async fn variant_handler(
@@ -318,7 +333,21 @@ async fn variant_handler(
   let req: ReadRequest = serde_json::from_value(json!({
     "type": variant,
     "params": params,
-  }))?;
+  }))
+  .map_err(|e| {
+    // No such method (nor alias of one, the discriminants mirror
+    // the serde aliases): 404. Else its params don't parse: 400.
+    if serde_json::from_value::<ReadRequestMethod>(json!(variant))
+      .is_err()
+    {
+      anyhow!("Unknown read method '{variant}'")
+        .status_code(StatusCode::NOT_FOUND)
+    } else {
+      anyhow::Error::new(e)
+        .context("Invalid request")
+        .status_code(StatusCode::BAD_REQUEST)
+    }
+  })?;
   handler(user, Json(req)).await
 }
 
@@ -353,7 +382,7 @@ async fn handler(
     );
   }
 
-  res.map(|res| res.0)
+  res.map(|res| res.0).map_err(marked_status)
 }
 
 impl Resolve<ReadArgs> for GetVersion {
@@ -448,7 +477,7 @@ impl Resolve<ReadArgs> for ListSecrets {
         }
       };
       if let Some(id) = server_id {
-        let server = resource::get::<Server>(&id).await?;
+        let server = resource::get_stored::<Server>(&id).await?;
         let more = periphery_client(&server)
           .await?
           .request(periphery_client::api::ListSecrets {})
@@ -747,14 +776,14 @@ async fn list_active_items<T: KomodoResource>(
 }
 
 /// `GlobalAutoUpdate` targets `System`, which only admins
-/// (or all users in transparent mode) can see updates for.
+/// can see updates for, also in transparent mode.
 /// Matches the visibility rules of `ListUpdates`.
 ///
 /// Best effort, same as [list_active_items].
 async fn list_active_global_auto_updates(
   user: &User,
 ) -> Vec<UpdateListItem> {
-  if !user.admin && !core_config().transparent_mode {
+  if !user.admin {
     return Vec::new();
   }
   async {
@@ -784,7 +813,7 @@ async fn merge_git_providers_for_server(
   providers: &mut Vec<GitProvider>,
   server_id: &str,
 ) -> mogh_error::Result<()> {
-  let server = resource::get::<Server>(server_id).await?;
+  let server = resource::get_stored::<Server>(server_id).await?;
   let more = periphery_client(&server)
     .await?
     .request(periphery_client::api::ListGitProviders {})
@@ -823,7 +852,7 @@ async fn merge_image_registries_for_server(
   registries: &mut Vec<ImageRegistry>,
   server_id: &str,
 ) -> mogh_error::Result<()> {
-  let server = resource::get::<Server>(server_id).await?;
+  let server = resource::get_stored::<Server>(server_id).await?;
   let more = periphery_client(&server)
     .await?
     .request(periphery_client::api::ListImageRegistries {})
@@ -855,5 +884,38 @@ fn merge_image_registries(
     } else {
       registries.push(incoming_registry);
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  async fn variant_status(
+    variant: &str,
+    params: serde_json::Value,
+  ) -> StatusCode {
+    variant_handler(
+      Extension(User::default()),
+      Path(Variant {
+        variant: variant.to_string(),
+      }),
+      Json(params),
+    )
+    .await
+    .unwrap_err()
+    .status
+  }
+
+  #[tokio::test]
+  async fn unknown_methods_are_404_invalid_params_400() {
+    let status = variant_status("GetNothing", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let status = variant_status("GetUpdate", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Aliases are methods too.
+    let status =
+      variant_status("ListDockerContainers", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
   }
 }

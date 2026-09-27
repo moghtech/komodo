@@ -1,7 +1,5 @@
-use std::str::FromStr;
-
 use anyhow::{Context, anyhow};
-use database::mungos::mongodb::bson::{doc, oid::ObjectId};
+use database::mungos::mongodb::bson::doc;
 use komodo_client::{
   api::write::CloseAlert,
   entities::{NoData, komodo_timestamp},
@@ -10,7 +8,11 @@ use mogh_error::AddStatusCodeError;
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
-use crate::{api::write::WriteArgs, state::db_client};
+use crate::{
+  api::write::WriteArgs,
+  helpers::status::{not_found, request_object_id},
+  state::db_client,
+};
 
 impl Resolve<WriteArgs> for CloseAlert {
   #[instrument(
@@ -31,10 +33,10 @@ impl Resolve<WriteArgs> for CloseAlert {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
-    db_client()
+    let res = db_client()
       .alerts
       .update_one(
-        doc! { "_id": ObjectId::from_str(&self.id)? },
+        doc! { "_id": request_object_id(&self.id)? },
         doc! { "$set": {
           "resolved": true,
           "resolved_ts": komodo_timestamp()
@@ -42,6 +44,9 @@ impl Resolve<WriteArgs> for CloseAlert {
       )
       .await
       .context("Failed to close Alert on database")?;
+    if res.matched_count == 0 {
+      return Err(not_found("No Alert found with given id").into());
+    }
     Ok(NoData {})
   }
 }

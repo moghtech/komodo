@@ -321,8 +321,7 @@ impl Resolve<ReadArgs> for GetSystemInformation {
       user,
       PermissionLevel::Read.into(),
     )
-    .await
-    .status_code(StatusCode::BAD_REQUEST)?;
+    .await?;
     server_status_cache()
       .get(&server.id)
       .await

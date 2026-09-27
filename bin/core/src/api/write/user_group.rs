@@ -17,7 +17,10 @@ use mogh_error::AddStatusCodeError;
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
-use crate::state::db_client;
+use crate::{
+  helpers::status::{NotFoundContext as _, request_object_id},
+  state::db_client,
+};
 
 use super::WriteArgs;
 
@@ -86,6 +89,7 @@ impl Resolve<WriteArgs> for RenameUserGroup {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
+    request_object_id(&self.id)?;
     let db = db_client();
     update_one_by_id(
       &db.user_groups,
@@ -98,7 +102,7 @@ impl Resolve<WriteArgs> for RenameUserGroup {
     let res = find_one_by_id(&db.user_groups, &self.id)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
+      .not_found_context("no user group with given id")?;
     Ok(res)
   }
 }
@@ -123,12 +127,14 @@ impl Resolve<WriteArgs> for DeleteUserGroup {
       );
     }
 
+    request_object_id(&self.id)?;
+
     let db = db_client();
 
     let ug = find_one_by_id(&db.user_groups, &self.id)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no UserGroup found with given id")?;
+      .not_found_context("no UserGroup found with given id")?;
 
     delete_one_by_id(&db.user_groups, &self.id, None)
       .await
@@ -137,7 +143,7 @@ impl Resolve<WriteArgs> for DeleteUserGroup {
     db.permissions
       .delete_many(doc! {
         "user_target.type": "UserGroup",
-        "user_target.id": self.id,
+        "user_target.id": &ug.id,
       })
       .await
       .context("failed to clean up UserGroups permissions. User Group has been deleted")?;
@@ -178,7 +184,7 @@ impl Resolve<WriteArgs> for AddUserToUserGroup {
       .find_one(filter)
       .await
       .context("failed to query mongo for users")?
-      .context("no matching user found")?;
+      .not_found_context("no matching user found")?;
 
     if user.is_workload() {
       return Err(
@@ -205,7 +211,7 @@ impl Resolve<WriteArgs> for AddUserToUserGroup {
       .find_one(filter)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
+      .not_found_context("no user group with given id")?;
     Ok(res)
   }
 }
@@ -242,7 +248,7 @@ impl Resolve<WriteArgs> for RemoveUserFromUserGroup {
       .find_one(filter)
       .await
       .context("failed to query mongo for users")?
-      .context("no matching user found")?;
+      .not_found_context("no matching user found")?;
 
     if user.is_workload() {
       return Err(
@@ -269,7 +275,7 @@ impl Resolve<WriteArgs> for RemoveUserFromUserGroup {
       .find_one(filter)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
+      .not_found_context("no user group with given id")?;
     Ok(res)
   }
 }
@@ -350,7 +356,7 @@ impl Resolve<WriteArgs> for SetUsersInUserGroup {
       .find_one(filter)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
+      .not_found_context("no user group with given id")?;
     Ok(res)
   }
 }
@@ -394,7 +400,7 @@ impl Resolve<WriteArgs> for SetEveryoneUserGroup {
       .find_one(filter)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
+      .not_found_context("no user group with given id")?;
     Ok(res)
   }
 }

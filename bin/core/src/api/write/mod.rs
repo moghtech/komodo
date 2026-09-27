@@ -1,11 +1,9 @@
-use anyhow::Context;
-use axum::{
-  Extension, Router, extract::Path, middleware, routing::post,
-};
+use anyhow::{Context, anyhow};
+use axum::{Extension, Router, extract::Path, routing::post};
 use komodo_client::{api::write::*, entities::user::User};
-use mogh_auth_server::middleware::authenticate_request;
 use mogh_error::Json;
 use mogh_error::Response;
+use mogh_error::{AddStatusCodeError, StatusCode};
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,7 +12,7 @@ use strum::EnumDiscriminants;
 use typeshare::typeshare;
 use uuid::Uuid;
 
-use crate::auth::KomodoAuthImpl;
+use crate::{auth::authenticated, helpers::status::marked_status};
 
 use super::Variant;
 
@@ -54,7 +52,10 @@ pub struct WriteArgs {
 #[derive(
   Serialize, Deserialize, Debug, Clone, Resolve, EnumDiscriminants,
 )]
-#[strum_discriminants(name(WriteRequestMethod), derive(Display))]
+#[strum_discriminants(
+  name(WriteRequestMethod),
+  derive(Display, Deserialize)
+)]
 #[args(WriteArgs)]
 #[response(Response)]
 #[error(mogh_error::Error)]
@@ -212,10 +213,19 @@ pub enum WriteRequest {
   UpdateGitProviderAccount(UpdateGitProviderAccount),
   DeleteGitProviderAccount(DeleteGitProviderAccount),
   #[serde(alias = "CreateDockerRegistryAccount")]
+  #[strum_discriminants(serde(
+    alias = "CreateDockerRegistryAccount"
+  ))]
   CreateImageRegistryAccount(CreateImageRegistryAccount),
   #[serde(alias = "UpdateDockerRegistryAccount")]
+  #[strum_discriminants(serde(
+    alias = "UpdateDockerRegistryAccount"
+  ))]
   UpdateImageRegistryAccount(UpdateImageRegistryAccount),
   #[serde(alias = "DeleteDockerRegistryAccount")]
+  #[strum_discriminants(serde(
+    alias = "DeleteDockerRegistryAccount"
+  ))]
   DeleteImageRegistryAccount(DeleteImageRegistryAccount),
 
   // ==== ALERT ====
@@ -223,12 +233,11 @@ pub enum WriteRequest {
 }
 
 pub fn router() -> Router {
-  Router::new()
-    .route("/", post(handler))
-    .route("/{variant}", post(variant_handler))
-    .layer(middleware::from_fn(
-      authenticate_request::<KomodoAuthImpl, true>,
-    ))
+  authenticated::<true>(
+    Router::new()
+      .route("/", post(handler))
+      .route("/{variant}", post(variant_handler)),
+  )
 }
 
 async fn variant_handler(
@@ -239,7 +248,21 @@ async fn variant_handler(
   let req: WriteRequest = serde_json::from_value(json!({
     "type": variant,
     "params": params,
-  }))?;
+  }))
+  .map_err(|e| {
+    // No such method (nor alias of one, the discriminants mirror
+    // the serde aliases): 404. Else its params don't parse: 400.
+    if serde_json::from_value::<WriteRequestMethod>(json!(variant))
+      .is_err()
+    {
+      anyhow!("Unknown write method '{variant}'")
+        .status_code(StatusCode::NOT_FOUND)
+    } else {
+      anyhow::Error::new(e)
+        .context("Invalid request")
+        .status_code(StatusCode::BAD_REQUEST)
+    }
+  })?;
   handler(user, Json(req)).await
 }
 
@@ -291,5 +314,38 @@ async fn task(
     );
   }
 
-  res.map(|res| res.0)
+  res.map(|res| res.0).map_err(marked_status)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  async fn variant_status(
+    variant: &str,
+    params: serde_json::Value,
+  ) -> StatusCode {
+    variant_handler(
+      Extension(User::default()),
+      Path(Variant {
+        variant: variant.to_string(),
+      }),
+      Json(params),
+    )
+    .await
+    .unwrap_err()
+    .status
+  }
+
+  #[tokio::test]
+  async fn unknown_methods_are_404_invalid_params_400() {
+    let status = variant_status("CreateNothing", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let status = variant_status("CreateTag", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Aliases are methods too.
+    let status =
+      variant_status("DeleteDockerRegistryAccount", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+  }
 }

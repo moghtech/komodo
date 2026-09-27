@@ -5,10 +5,14 @@ use database::mungos::{
   mongodb::options::FindOptions,
 };
 use komodo_client::api::read::*;
+use mogh_error::{AddStatusCodeError as _, StatusCode};
 use mogh_resolver::Resolve;
 
 use crate::{
-  helpers::{open_git_account, open_registry_account},
+  helpers::{
+    open_git_account, open_registry_account,
+    status::{NotFoundContext as _, request_object_id},
+  },
   state::db_client,
 };
 
@@ -21,13 +25,15 @@ impl Resolve<ReadArgs> for GetGitProviderAccount {
   ) -> mogh_error::Result<GetGitProviderAccountResponse> {
     if !user.admin {
       return Err(
-        anyhow!("Only admins can read git provider accounts").into(),
+        anyhow!("Only admins can read git provider accounts")
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
+    request_object_id(&self.id)?;
     let mut res = find_one_by_id(&db_client().git_accounts, &self.id)
       .await
       .context("failed to query db for git provider accounts")?
-      .context(
+      .not_found_context(
         "did not find git provider account with the given id",
       )?;
     open_git_account(&mut res)?;
@@ -42,7 +48,8 @@ impl Resolve<ReadArgs> for ListGitProviderAccounts {
   ) -> mogh_error::Result<ListGitProviderAccountsResponse> {
     if !user.admin {
       return Err(
-        anyhow!("Only admins can read git provider accounts").into(),
+        anyhow!("Only admins can read git provider accounts")
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
     let mut filter = Document::new();
@@ -76,14 +83,15 @@ impl Resolve<ReadArgs> for GetImageRegistryAccount {
     if !user.admin {
       return Err(
         anyhow!("Only admins can read docker registry accounts")
-          .into(),
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
+    request_object_id(&self.id)?;
     let mut res =
       find_one_by_id(&db_client().registry_accounts, &self.id)
         .await
         .context("failed to query db for docker registry accounts")?
-        .context(
+        .not_found_context(
           "did not find docker registry account with the given id",
         )?;
     open_registry_account(&mut res)?;
@@ -99,7 +107,7 @@ impl Resolve<ReadArgs> for ListImageRegistryAccounts {
     if !user.admin {
       return Err(
         anyhow!("Only admins can read docker registry accounts")
-          .into(),
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
     let mut filter = Document::new();

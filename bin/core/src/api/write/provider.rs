@@ -18,6 +18,7 @@ use crate::{
   encryption::{self, GIT_ACCOUNT_TOKEN, REGISTRY_ACCOUNT_TOKEN},
   helpers::{
     open_git_account, open_registry_account,
+    status::{not_found, request_object_id},
     update::{add_update, make_update},
   },
   state::db_client,
@@ -128,6 +129,9 @@ impl Resolve<WriteArgs> for UpdateGitProviderAccount {
       );
     }
 
+    // The token is sealed for the stored (lowercase hex) id.
+    self.id = request_object_id(&self.id)?.to_hex();
+
     if let Some(domain) = &self.account.domain
       && domain.is_empty()
     {
@@ -176,7 +180,7 @@ impl Resolve<WriteArgs> for UpdateGitProviderAccount {
         .await
         .context("Failed to query db for git accounts")?
     else {
-      return Err(anyhow!("No account found with given id").into());
+      return Err(not_found("No account found with given id").into());
     };
 
     update.push_simple_log(
@@ -221,6 +225,8 @@ impl Resolve<WriteArgs> for DeleteGitProviderAccount {
       );
     }
 
+    request_object_id(&self.id)?;
+
     let mut update = make_update(
       ResourceTarget::system(),
       Operation::UpdateGitProviderAccount,
@@ -235,7 +241,7 @@ impl Resolve<WriteArgs> for DeleteGitProviderAccount {
     else {
       return Err(
         anyhow!("No account found with given id")
-          .status_code(StatusCode::BAD_REQUEST),
+          .status_code(StatusCode::NOT_FOUND),
       );
     };
     delete_one_by_id(&db.git_accounts, &self.id, None)
@@ -369,6 +375,9 @@ impl Resolve<WriteArgs> for UpdateImageRegistryAccount {
       );
     }
 
+    // The token is sealed for the stored (lowercase hex) id.
+    self.id = request_object_id(&self.id)?.to_hex();
+
     if let Some(domain) = &self.account.domain
       && domain.is_empty()
     {
@@ -424,7 +433,7 @@ impl Resolve<WriteArgs> for UpdateImageRegistryAccount {
         .await
         .context("Failed to query db for registry accounts")?
     else {
-      return Err(anyhow!("No account found with given id").into());
+      return Err(not_found("No account found with given id").into());
     };
 
     update.push_simple_log(
@@ -469,6 +478,8 @@ impl Resolve<WriteArgs> for DeleteImageRegistryAccount {
       );
     }
 
+    request_object_id(&self.id)?;
+
     let mut update = make_update(
       ResourceTarget::system(),
       Operation::UpdateDockerRegistryAccount,
@@ -483,7 +494,7 @@ impl Resolve<WriteArgs> for DeleteImageRegistryAccount {
     else {
       return Err(
         anyhow!("No account found with given id")
-          .status_code(StatusCode::BAD_REQUEST),
+          .status_code(StatusCode::NOT_FOUND),
       );
     };
     delete_one_by_id(&db.registry_accounts, &self.id, None)

@@ -15,13 +15,15 @@ use komodo_client::{
     permission::{UserTarget, UserTargetVariant},
   },
 };
-use mogh_error::{
-  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
-};
+use mogh_error::{AddStatusCodeError as _, StatusCode};
 use mogh_resolver::Resolve;
 
 use crate::{
-  helpers::{query::get_user, user::lock_user},
+  helpers::{
+    query::get_user,
+    status::{NotFoundContext as _, request_object_id},
+    user::lock_user,
+  },
   state::db_client,
 };
 
@@ -53,30 +55,32 @@ impl Resolve<WriteArgs> for UpdateUserAdmin {
   ) -> mogh_error::Result<UpdateUserAdminResponse> {
     if !super_admin.super_admin {
       return Err(
-        anyhow!("Only super admins can call this method.").into(),
+        anyhow!("Only super admins can call this method.")
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
     // Serializes with the login syncs, which read-modify-write
     // the external logins and the admin flag. They lock on the
     // stored (lowercase hex) id, which also parses from uppercase.
-    let user_id = ObjectId::from_str(&self.user_id)
-      .context("Invalid user id")
-      .status_code(StatusCode::BAD_REQUEST)?
-      .to_hex();
+    let user_id = request_object_id(&self.user_id)?.to_hex();
     let _lock = lock_user(&user_id).await;
     let user = find_one_by_id(&db_client().users, &user_id)
       .await
       .context("failed to query mongo for user")?
-      .context("did not find user with given id")?;
+      .not_found_context("did not find user with given id")?;
 
     if !user.enabled {
       return Err(
-        anyhow!("User is disabled. Enable user first.").into(),
+        anyhow!("User is disabled. Enable user first.")
+          .status_code(StatusCode::BAD_REQUEST),
       );
     }
 
     if user.super_admin {
-      return Err(anyhow!("Cannot update other super admins").into());
+      return Err(
+        anyhow!("Cannot update other super admins")
+          .status_code(StatusCode::FORBIDDEN),
+      );
     }
 
     if user.is_workload() {
@@ -132,7 +136,10 @@ impl Resolve<WriteArgs> for UpdateUserBasePermissions {
     WriteArgs { user: admin }: &WriteArgs,
   ) -> mogh_error::Result<UpdateUserBasePermissionsResponse> {
     if !admin.admin {
-      return Err(anyhow!("this method is admin only").into());
+      return Err(
+        anyhow!("This method is admin only")
+          .status_code(StatusCode::FORBIDDEN),
+      );
     }
 
     let UpdateUserBasePermissions {
@@ -142,29 +149,38 @@ impl Resolve<WriteArgs> for UpdateUserBasePermissions {
       create_builds,
     } = self;
 
+    request_object_id(&user_id)?;
     let user = find_one_by_id(&db_client().users, &user_id)
       .await
       .context("failed to query mongo for user")?
-      .context("did not find user with given id")?;
+      .not_found_context("did not find user with given id")?;
     if user.super_admin {
       return Err(
         anyhow!(
           "Cannot use this method to update super admins permissions"
         )
-        .into(),
+        .status_code(StatusCode::FORBIDDEN),
       );
     }
     if user.admin && !admin.super_admin {
-      return Err(anyhow!(
-        "Only super admins can use this method to update other admins permissions"
-      ).into());
+      return Err(
+        anyhow!(
+          "Only super admins can use this method to update other admins permissions"
+        )
+        .status_code(StatusCode::FORBIDDEN),
+      );
     }
+    // Syncing the rule sets `enabled` again (whenever its issuer is
+    // saved, and on startup), so a switch here wouldn't last.
     if user.is_workload()
-      && (create_servers.is_some() || create_builds.is_some())
+      && (enabled.is_some()
+        || create_servers.is_some()
+        || create_builds.is_some())
     {
       return Err(
         anyhow!(
-          "The access of a Workload user is defined by its trusted issuer rule."
+          "The access of a Workload user, including whether it is enabled, \
+          is defined by its trusted issuer rule. Disable the rule (or its issuer) instead."
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
@@ -208,7 +224,10 @@ impl Resolve<WriteArgs> for UpdatePermissionOnResourceType {
     WriteArgs { user: admin }: &WriteArgs,
   ) -> mogh_error::Result<UpdatePermissionOnResourceTypeResponse> {
     if !admin.admin {
-      return Err(anyhow!("this method is admin only").into());
+      return Err(
+        anyhow!("This method is admin only")
+          .status_code(StatusCode::FORBIDDEN),
+      );
     }
 
     let Self {
@@ -231,13 +250,16 @@ impl Resolve<WriteArgs> for UpdatePermissionOnResourceType {
       if user.admin {
         return Err(
           anyhow!(
-          "cannot use this method to update other admins permissions"
-        )
-          .into(),
+            "cannot use this method to update other admins permissions"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
         );
       }
       if !user.enabled {
-        return Err(anyhow!("user not enabled").into());
+        return Err(
+          anyhow!("user not enabled")
+            .status_code(StatusCode::BAD_REQUEST),
+        );
       }
     }
 
@@ -294,7 +316,10 @@ impl Resolve<WriteArgs> for UpdatePermissionOnTarget {
     WriteArgs { user: admin }: &WriteArgs,
   ) -> mogh_error::Result<UpdatePermissionOnTargetResponse> {
     if !admin.admin {
-      return Err(anyhow!("this method is admin only").into());
+      return Err(
+        anyhow!("This method is admin only")
+          .status_code(StatusCode::FORBIDDEN),
+      );
     }
 
     let UpdatePermissionOnTarget {
@@ -315,14 +340,17 @@ impl Resolve<WriteArgs> for UpdatePermissionOnTarget {
         );
       }
       if !user.enabled {
-        return Err(anyhow!("user not enabled").into());
+        return Err(
+          anyhow!("user not enabled")
+            .status_code(StatusCode::BAD_REQUEST),
+        );
       }
       if user.admin {
         return Err(
           anyhow!(
-          "cannot use this method to update other admins permissions"
-        )
-          .into(),
+            "cannot use this method to update other admins permissions"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
         );
       }
     }
@@ -381,7 +409,7 @@ async fn extract_user_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for users")?
-        .context("No matching user found")?
+        .not_found_context("No matching user found")?
         .id;
       Ok((UserTargetVariant::User, id))
     }
@@ -395,7 +423,7 @@ async fn extract_user_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for user_groups")?
-        .context("No matching user_group found")?
+        .not_found_context("No matching user_group found")?
         .id;
       Ok((UserTargetVariant::UserGroup, id))
     }
@@ -421,7 +449,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for swarms")?
-        .context("No matching swarm found")?
+        .not_found_context("No matching swarm found")?
         .id;
       Ok((ResourceTargetVariant::Swarm, id))
     }
@@ -435,7 +463,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for servers")?
-        .context("No matching server found")?
+        .not_found_context("No matching server found")?
         .id;
       Ok((ResourceTargetVariant::Server, id))
     }
@@ -449,7 +477,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for stacks")?
-        .context("No matching stack found")?
+        .not_found_context("No matching stack found")?
         .id;
       Ok((ResourceTargetVariant::Stack, id))
     }
@@ -463,7 +491,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for deployments")?
-        .context("No matching deployment found")?
+        .not_found_context("No matching deployment found")?
         .id;
       Ok((ResourceTargetVariant::Deployment, id))
     }
@@ -477,7 +505,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for builds")?
-        .context("No matching build found")?
+        .not_found_context("No matching build found")?
         .id;
       Ok((ResourceTargetVariant::Build, id))
     }
@@ -491,7 +519,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for repos")?
-        .context("No matching repo found")?
+        .not_found_context("No matching repo found")?
         .id;
       Ok((ResourceTargetVariant::Repo, id))
     }
@@ -505,7 +533,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for procedures")?
-        .context("No matching procedure found")?
+        .not_found_context("No matching procedure found")?
         .id;
       Ok((ResourceTargetVariant::Procedure, id))
     }
@@ -519,7 +547,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for actions")?
-        .context("No matching action found")?
+        .not_found_context("No matching action found")?
         .id;
       Ok((ResourceTargetVariant::Action, id))
     }
@@ -533,7 +561,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for resource syncs")?
-        .context("No matching resource sync found")?
+        .not_found_context("No matching resource sync found")?
         .id;
       Ok((ResourceTargetVariant::ResourceSync, id))
     }
@@ -547,7 +575,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for builders")?
-        .context("No matching builder found")?
+        .not_found_context("No matching builder found")?
         .id;
       Ok((ResourceTargetVariant::Builder, id))
     }
@@ -561,7 +589,7 @@ async fn extract_resource_target_with_validation(
         .find_one(filter)
         .await
         .context("Failed to query db for alerters")?
-        .context("No matching alerter found")?
+        .not_found_context("No matching alerter found")?
         .id;
       Ok((ResourceTargetVariant::Alerter, id))
     }

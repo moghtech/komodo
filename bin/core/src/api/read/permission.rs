@@ -8,6 +8,7 @@ use komodo_client::{
   },
   entities::permission::PermissionLevel,
 };
+use mogh_error::{AddStatusCodeError as _, StatusCode};
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -53,7 +54,10 @@ impl Resolve<ReadArgs> for ListUserTargetPermissions {
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListUserTargetPermissionsResponse> {
     if !user.admin {
-      return Err(anyhow!("this method is admin only").into());
+      return Err(
+        anyhow!("This method is admin only")
+          .status_code(StatusCode::FORBIDDEN),
+      );
     }
     let (variant, id) = self.user_target.extract_variant_id();
     let res = find_collect(

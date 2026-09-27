@@ -27,6 +27,7 @@ use crate::{
   helpers::{
     periphery_client,
     query::{get_all_tags, get_cached_stack_state},
+    status::NotFoundContext as _,
     swarm::swarm_request,
   },
   permission::get_check_permissions,
@@ -433,22 +434,10 @@ impl Resolve<ReadArgs> for InspectStackContainer {
       );
     };
 
-    let services = &stack_status_cache()
-      .get(&stack.id)
-      .await
-      .unwrap_or_default()
-      .curr
-      .services;
-
-    let Some(name) = services
-      .iter()
-      .find(|s| s.service == service)
-      .and_then(|s| s.container.as_ref().map(|c| c.name.clone()))
-    else {
-      return Err(anyhow!(
-        "No service found matching '{service}'. Was the stack last deployed manually?"
-      ).into());
-    };
+    let name = cached_service_name(&stack.id, &service, |s| {
+      s.container.as_ref().map(|c| c.name.clone())
+    })
+    .await?;
 
     let res = periphery_client(&server)
       .await?
@@ -458,6 +447,33 @@ impl Resolve<ReadArgs> for InspectStackContainer {
 
     Ok(res)
   }
+}
+
+/// The `name` of the Stack service's container / swarm service,
+/// from Core's cached Stack status. Only a service the cached status
+/// doesn't have is not found (`404`), not one with nothing running,
+/// or a Stack with no cached status yet.
+async fn cached_service_name(
+  stack_id: &String,
+  service: &str,
+  name: impl FnOnce(&StackService) -> Option<String>,
+) -> anyhow::Result<String> {
+  let message = || {
+    format!(
+      "No service found matching '{service}'. Was the stack last deployed manually?"
+    )
+  };
+  let status = stack_status_cache()
+    .get(stack_id)
+    .await
+    .with_context(message)?;
+  let found = status
+    .curr
+    .services
+    .iter()
+    .find(|s| s.service == service)
+    .with_not_found_context(message)?;
+  name(found).with_context(message)
 }
 
 impl Resolve<ReadArgs> for InspectStackSwarmService {
@@ -482,24 +498,10 @@ impl Resolve<ReadArgs> for InspectStackSwarmService {
       );
     };
 
-    let services = &stack_status_cache()
-      .get(&stack.id)
-      .await
-      .unwrap_or_default()
-      .curr
-      .services;
-
-    let Some(service) = services
-      .iter()
-      .find(|s| s.service == service)
-      .and_then(|s| {
-        s.swarm_service.as_ref().and_then(|c| c.name.clone())
-      })
-    else {
-      return Err(anyhow!(
-        "No service found matching '{service}'. Was the stack last deployed manually?"
-      ).into());
-    };
+    let service = cached_service_name(&stack.id, &service, |s| {
+      s.swarm_service.as_ref().and_then(|c| c.name.clone())
+    })
+    .await?;
 
     swarm_request(
       &swarm.config.server_ids,

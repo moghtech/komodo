@@ -14,9 +14,16 @@ use komodo_client::{
   },
   entities::user::{UserConfig, admin_service_user},
 };
+use mogh_error::{AddStatusCodeError as _, StatusCode};
 use mogh_resolver::Resolve;
 
-use crate::{helpers::query::get_user, state::db_client};
+use crate::{
+  helpers::{
+    query::get_user,
+    status::{NotFoundContext as _, request_object_id},
+  },
+  state::db_client,
+};
 
 use super::ReadArgs;
 
@@ -32,10 +39,11 @@ impl Resolve<ReadArgs> for GetUsername {
       });
     }
 
+    request_object_id(&self.user_id)?;
     let user = find_one_by_id(&db_client().users, &self.user_id)
       .await
       .context("failed at mongo query for user")?
-      .context("no user found with id")?;
+      .not_found_context("no user found with id")?;
 
     Ok(GetUsernameResponse {
       avatar: user.avatar().map(str::to_string),
@@ -50,7 +58,10 @@ impl Resolve<ReadArgs> for FindUser {
     ReadArgs { user: admin }: &ReadArgs,
   ) -> mogh_error::Result<FindUserResponse> {
     if !admin.admin {
-      return Err(anyhow!("This method is admin only.").into());
+      return Err(
+        anyhow!("This method is admin only.")
+          .status_code(StatusCode::FORBIDDEN),
+      );
     }
     let mut user = get_user(&self.user).await?;
     // Never return credential material (password hash,
@@ -67,7 +78,8 @@ impl Resolve<ReadArgs> for ListUsers {
   ) -> mogh_error::Result<ListUsersResponse> {
     if !user.admin {
       return Err(
-        anyhow!("this route is only accessable by admins").into(),
+        anyhow!("This method is admin only.")
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
     let filter = match self.service_users {
@@ -166,7 +178,10 @@ impl Resolve<ReadArgs> for ListApiKeysForServiceUser {
     ReadArgs { user: admin }: &ReadArgs,
   ) -> mogh_error::Result<ListApiKeysForServiceUserResponse> {
     if !admin.admin {
-      return Err(anyhow!("This method is admin only.").into());
+      return Err(
+        anyhow!("This method is admin only.")
+          .status_code(StatusCode::FORBIDDEN),
+      );
     }
 
     let user = get_user(&self.user).await?;

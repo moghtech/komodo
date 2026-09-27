@@ -14,7 +14,11 @@ use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
-  auth::KomodoAuthImpl, helpers::validations::validate_username,
+  auth::KomodoAuthImpl,
+  helpers::{
+    status::{NotFoundContext as _, request_object_id},
+    validations::validate_username,
+  },
   state::db_client,
 };
 
@@ -99,7 +103,7 @@ impl Resolve<WriteArgs> for UpdateServiceUserDescription {
       .find_one(doc! { "username": &self.username })
       .await
       .context("Failed to query db for user")?
-      .context("No user with given username")?;
+      .not_found_context("No user with given username")?;
 
     let UserConfig::Service { .. } = &service_user.config else {
       return Err(
@@ -150,11 +154,12 @@ impl Resolve<WriteArgs> for CreateApiKeyForServiceUser {
       );
     }
 
+    request_object_id(&self.user_id)?;
     let service_user =
       find_one_by_id(&db_client().users, &self.user_id)
         .await
         .context("Failed to query db for user")?
-        .context("No user found with id")?;
+        .not_found_context("No user found with id")?;
 
     let UserConfig::Service { .. } = &service_user.config else {
       return Err(
@@ -203,7 +208,7 @@ impl Resolve<WriteArgs> for DeleteApiKeyForServiceUser {
       .find_one(doc! { "key": &self.key })
       .await
       .context("failed to query db for api key")?
-      .context("did not find matching api key")?;
+      .not_found_context("did not find matching api key")?;
 
     let service_user =
       find_one_by_id(&db_client().users, &api_key.user_id)

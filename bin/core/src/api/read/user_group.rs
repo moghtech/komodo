@@ -11,7 +11,9 @@ use database::mungos::{
 use komodo_client::api::read::*;
 use mogh_resolver::Resolve;
 
-use crate::state::db_client;
+use crate::{
+  helpers::status::NotFoundContext as _, state::db_client,
+};
 
 use super::ReadArgs;
 
@@ -34,7 +36,9 @@ impl Resolve<ReadArgs> for GetUserGroup {
       .find_one(filter)
       .await
       .context("failed to query db for user groups")?
-      .context("no UserGroup found with given name or id")?;
+      .not_found_context(
+        "no UserGroup found with given name or id",
+      )?;
     Ok(res)
   }
 }

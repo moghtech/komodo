@@ -24,6 +24,7 @@ use reqwest::StatusCode;
 use crate::{
   helpers::{
     query::get_user,
+    status::not_found,
     user::delete_users_with_cleanup,
     validations::{validate_password, validate_username},
   },
@@ -154,7 +155,13 @@ impl Resolve<WriteArgs> for CreateLocalUser {
     }
 
     let ts = unix_timestamp_ms() as i64;
-    let hashed_password = hash_password(self.password)?;
+    // bcrypt takes tens of milliseconds of CPU,
+    // keep it off the async workers.
+    let password = self.password;
+    let hashed_password =
+      tokio::task::spawn_blocking(move || hash_password(password))
+        .await
+        .context("Failed to hash password")??;
 
     let mut user = User::new(NewUserParams {
       username: self.username,
@@ -206,7 +213,10 @@ impl Resolve<WriteArgs> for DeleteUser {
     }
 
     if admin.username == self.user || admin.id == self.user {
-      return Err(anyhow!("User cannot delete themselves.").into());
+      return Err(
+        anyhow!("User cannot delete themselves.")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
     }
 
     let query = if let Ok(id) = ObjectId::from_str(&self.user) {
@@ -224,20 +234,21 @@ impl Resolve<WriteArgs> for DeleteUser {
       .context("Failed to query database for users.")?
     else {
       return Err(
-        anyhow!("No user found with given id / username").into(),
+        not_found("No user found with given id / username").into(),
       );
     };
 
     if user.super_admin {
       return Err(
-        anyhow!("Cannot delete a super admin user.").into(),
+        anyhow!("Cannot delete a super admin user.")
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
 
     if user.admin && !admin.super_admin {
       return Err(
         anyhow!("Only a Super Admin can delete an admin user.")
-          .into(),
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
 
