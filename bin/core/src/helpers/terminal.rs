@@ -13,8 +13,13 @@ use komodo_client::{
 use periphery_client::api;
 
 use crate::{
-  helpers::periphery_client, periphery::PeripheryClient,
-  permission::get_check_permissions, resource,
+  helpers::{
+    periphery_client,
+    status::{NotFoundContext as _, bad_request},
+  },
+  periphery::PeripheryClient,
+  permission::get_check_permissions,
+  resource,
   state::stack_status_cache,
 };
 
@@ -27,7 +32,9 @@ pub async fn setup_target_for_user(
   match target {
     TerminalTarget::Server { server } => {
       setup_server_target_for_user(
-        server.context("Missing 'target.params.server'")?,
+        server.ok_or_else(|| {
+          bad_request("Missing 'target.params.server'")
+        })?,
         terminal,
         init,
         user,
@@ -43,7 +50,9 @@ pub async fn setup_target_for_user(
     TerminalTarget::Stack { stack, service } => {
       setup_stack_service_target_for_user(
         stack,
-        service.context("Missing 'target.params.service'")?,
+        service.ok_or_else(|| {
+          bad_request("Missing 'target.params.service'")
+        })?,
         terminal,
         init,
         user,
@@ -214,6 +223,34 @@ async fn setup_deployment_target_for_user(
   Ok((target, terminal, periphery))
 }
 
+/// Checks the user still has terminal permission on a target
+/// resolved by [setup_target_for_user], for a terminal kept open.
+pub async fn check_target_permission(
+  target: &TerminalTarget,
+  user: &User,
+) -> anyhow::Result<()> {
+  let required = PermissionLevel::Read.terminal();
+  match target {
+    TerminalTarget::Server {
+      server: Some(server),
+    }
+    | TerminalTarget::Container { server, .. } => {
+      get_check_permissions::<Server>(server, user, required).await?;
+    }
+    TerminalTarget::Server { server: None } => {
+      return Err(anyhow!("Missing 'target.params.server'"));
+    }
+    TerminalTarget::Stack { stack, .. } => {
+      get_check_permissions::<Stack>(stack, user, required).await?;
+    }
+    TerminalTarget::Deployment { deployment } => {
+      get_check_permissions::<Deployment>(deployment, user, required)
+        .await?;
+    }
+  }
+  Ok(())
+}
+
 fn default_container_terminal_name(
   terminal: Option<String>,
   container: &str,
@@ -282,7 +319,7 @@ pub async fn get_stack_service_periphery_container(
   .await?;
 
   let server =
-    resource::get::<Server>(&stack.config.server_id).await?;
+    resource::get_stored::<Server>(&stack.config.server_id).await?;
 
   let Some(status) = stack_status_cache().get(&stack.id).await else {
     return Err(anyhow!("Could not get Stack status"));
@@ -293,7 +330,7 @@ pub async fn get_stack_service_periphery_container(
     .services
     .iter()
     .find(|s| s.service.as_str() == service)
-    .with_context(|| {
+    .with_not_found_context(|| {
       format!("Did not find Stack service matching {service}")
     })?
     .container
@@ -328,7 +365,8 @@ pub async fn get_deployment_periphery_container(
   .await?;
 
   let server =
-    resource::get::<Server>(&deployment.config.server_id).await?;
+    resource::get_stored::<Server>(&deployment.config.server_id)
+      .await?;
 
   let periphery = periphery_client(&server).await?;
 

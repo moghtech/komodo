@@ -103,6 +103,8 @@ pub struct UpdateUserBasePermissions {
   /// The target user.
   pub user_id: String,
   /// If specified, will update users enabled state.
+  /// Refused for Workload users: their trusted issuer rule
+  /// (and its issuer) define whether they are enabled.
   pub enabled: Option<bool>,
   /// If specified, will update user's ability to create servers.
   pub create_servers: Option<bool>,

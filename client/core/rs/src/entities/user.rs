@@ -40,6 +40,8 @@ pub struct User {
   pub username: String,
 
   /// Whether user is enabled / able to access the api.
+  /// A Workload user is enabled while its trusted issuer
+  /// rule and the issuer are.
   #[cfg_attr(feature = "mongo", index)]
   #[serde(default)]
   pub enabled: bool,

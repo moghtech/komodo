@@ -14,7 +14,11 @@ use reqwest::StatusCode;
 use mogh_auth_server::RequestAuthentication;
 
 use crate::{
-  auth::{GENERAL_RATE_LIMITER, middleware::authenticate_user},
+  auth::{
+    GENERAL_RATE_LIMITER,
+    middleware::authenticate_user,
+    workload_access::{OutOfSync, check_workload_user},
+  },
   helpers::query::get_user,
 };
 
@@ -67,14 +71,36 @@ async fn user_ws_login(
         RequestAuthentication::ApiKey { key, secret }
       }
     };
-    authenticate_user(auth, ip, true).await
+    match authenticate_user(auth, ip, true).await {
+      // Not a refused credential, answered without counting it
+      // against the auth rate limit (see [OutOfSync::is]).
+      Err(e) if OutOfSync::is(&e) => Ok(Err(e)),
+      res => res.map(Ok),
+    }
   }
+  // Best effort, like the auth server counts request authentication:
+  // jwts and api key secrets can't be guessed, and a UI opens
+  // several sockets at once.
   .with_failure_rate_limit_using_ip(&GENERAL_RATE_LIMITER, &ip)
-  .await;
+  .await
+  .and_then(|res| res);
   match res {
     Ok(user) => {
       let _ = socket.send(ws::Message::text("LOGGED_IN")).await;
       Some((socket, user))
+    }
+    // Not logged in yet: like the other unauthenticated routes,
+    // server errors carry no details (logged instead).
+    Err(e) if e.status.is_server_error() => {
+      warn!("Websocket login failed | {} | {:#}", e.status, e.error);
+      let _ = socket
+        .send(ws::Message::text(format!(
+          "[{}]: {}",
+          e.status,
+          e.status.canonical_reason().unwrap_or("Server Error")
+        )))
+        .await;
+      None
     }
     Err(e) => {
       let _ = socket
@@ -93,5 +119,7 @@ async fn check_user_valid(user_id: &str) -> anyhow::Result<User> {
   if !user.enabled {
     return Err(anyhow!("User not enabled"));
   }
+  // A workload user whose rule no longer grants it access.
+  check_workload_user(&user).await.map_err(|e| e.error)?;
   Ok(user)
 }

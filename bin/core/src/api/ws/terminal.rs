@@ -8,7 +8,8 @@ use bytes::Bytes;
 use colored::Colorize;
 use futures_util::{SinkExt, StreamExt as _};
 use komodo_client::{
-  api::terminal::ConnectTerminalQuery, entities::user::User,
+  api::terminal::ConnectTerminalQuery,
+  entities::{terminal::TerminalTarget, user::User},
 };
 use mogh_auth_server::request_ip::RequestIp;
 use periphery_client::api::terminal::DisconnectTerminal;
@@ -16,7 +17,9 @@ use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-  helpers::terminal::setup_target_for_user,
+  helpers::terminal::{
+    check_target_permission, setup_target_for_user,
+  },
   periphery::{PeripheryClient, terminal::ConnectTerminalResponse},
   state::periphery_connections,
 };
@@ -34,7 +37,7 @@ pub async fn handler(
       return;
     };
 
-    let (periphery, response) =
+    let (periphery, target, response) =
       match setup_forwarding(query, &user).await {
         Ok(response) => response,
         Err(e) => {
@@ -46,7 +49,14 @@ pub async fn handler(
         }
       };
 
-    forward_ws_channel(periphery, client_socket, response).await
+    forward_ws_channel(
+      periphery,
+      client_socket,
+      response,
+      &user.id,
+      &target,
+    )
+    .await
   })
 }
 
@@ -57,11 +67,30 @@ async fn setup_forwarding(
     init,
   }: ConnectTerminalQuery,
   user: &User,
-) -> anyhow::Result<(PeripheryClient, ConnectTerminalResponse)> {
+) -> anyhow::Result<(
+  PeripheryClient,
+  TerminalTarget,
+  ConnectTerminalResponse,
+)> {
   let (target, terminal, periphery) =
     setup_target_for_user(target, terminal, init, user).await?;
-  let response = periphery.connect_terminal(terminal, target).await?;
-  Ok((periphery, response))
+  let response =
+    periphery.connect_terminal(terminal, target.clone()).await?;
+  Ok((periphery, target, response))
+}
+
+/// The socket outlives the login which opened it, and every
+/// keystroke acts on the target. Checked again on every keep-alive
+/// ping (like the update socket checks the user before every
+/// update): a user deleted or disabled (eg. the workload user of a
+/// disabled trusted issuer rule), or no longer permitted to use the
+/// target's terminals, is disconnected.
+async fn check_terminal_access(
+  user_id: &str,
+  target: &TerminalTarget,
+) -> anyhow::Result<()> {
+  let user = super::check_user_valid(user_id).await?;
+  check_target_permission(target, &user).await
 }
 
 async fn forward_ws_channel(
@@ -72,6 +101,8 @@ async fn forward_ws_channel(
     sender: periphery_sender,
     receiver: mut periphery_receiver,
   }: ConnectTerminalResponse,
+  user_id: &str,
+  target: &TerminalTarget,
 ) {
   let (mut client_send, mut client_receive) = client_socket.split();
   let cancel = CancellationToken::new();
@@ -122,13 +153,26 @@ async fn forward_ws_channel(
     loop {
       // Already adheres to cancellation token
       let recv = tokio::select! {
-        // Websocket keep-alive ping
+        // Websocket keep-alive ping, and access check
         _ = keep_alive.tick() => {
           if client_send
             .send(ws::Message::Ping(Bytes::new()))
             .await
             .is_err()
           {
+            break;
+          }
+          if let Err(e) = check_terminal_access(user_id, target).await {
+            warn!(
+              "Disconnecting terminal of user {user_id}: access check failed | {e:#}"
+            );
+            // No details: the user may no longer be allowed any.
+            let _ = client_send
+              .send(ws::Message::text(format!(
+                "\r\n\n{}: Terminal access was revoked, or could not be checked",
+                "ERROR".red().bold()
+              )))
+              .await;
             break;
           }
           continue;

@@ -25,8 +25,8 @@ export default function User() {
   const userId = useParams().id as string;
   const { data: users, isPending } = useRead("ListUsers", {});
   const user = users?.find((user) => user._id?.$oid === userId);
-  // The admin status and groups of a workload user are
-  // defined by its trusted issuer rule, Core refuses changes.
+  // The admin status, groups and whether a workload user is enabled
+  // are defined by its trusted issuer rule, Core refuses changes.
   const workload =
     user?.config.type === "Workload" ? user.config.data : undefined;
   const { mutate: updateBase } = useWrite("UpdateUserBasePermissions", {
@@ -76,8 +76,9 @@ export default function User() {
                 <Text>
                   This is the user of a workload identity rule. Workloads whose
                   token matches the rule act as this user through short lived
-                  tokens, it has no login of its own. Its admin status and
-                  groups are defined by the rule.
+                  tokens, it has no login of its own. Its admin status, groups
+                  and whether it is enabled are defined by the rule: disable the
+                  rule (or its issuer) to disable the user.
                 </Text>
                 {adminUser?.super_admin ? (
                   <Link
@@ -95,7 +96,8 @@ export default function User() {
             </Alert>
           )}
 
-          {user?._id?.$oid !== adminUser?._id?.$oid &&
+          {!workload &&
+            user?._id?.$oid !== adminUser?._id?.$oid &&
             (!user?.admin || (!user.super_admin && adminUser?.super_admin)) && (
               <Section title="User Permissions" titleFz="h3" withBorder>
                 <Group>
@@ -115,27 +117,24 @@ export default function User() {
                   >
                     {user?.enabled ? "Disable User" : "Enable User"}
                   </ConfirmButton>
-                  {!workload && (
-                    <ConfirmButton
-                      icon={
-                        user?.admin ? (
-                          <UserMinus className="w-4 h-4" />
-                        ) : (
-                          <UserCheck className="w-4 h-4" />
-                        )
-                      }
-                      variant={user?.admin ? "filled" : "default"}
-                      color={user?.admin ? "red" : undefined}
-                      onClick={() =>
-                        updateAdmin({ user_id: userId, admin: !user?.admin })
-                      }
-                    >
-                      {user?.admin ? "Take Admin" : "Make Admin"}
-                    </ConfirmButton>
-                  )}
+                  <ConfirmButton
+                    icon={
+                      user?.admin ? (
+                        <UserMinus className="w-4 h-4" />
+                      ) : (
+                        <UserCheck className="w-4 h-4" />
+                      )
+                    }
+                    variant={user?.admin ? "filled" : "default"}
+                    color={user?.admin ? "red" : undefined}
+                    onClick={() =>
+                      updateAdmin({ user_id: userId, admin: !user?.admin })
+                    }
+                  >
+                    {user?.admin ? "Take Admin" : "Make Admin"}
+                  </ConfirmButton>
 
                   {!user?.admin &&
-                    !workload &&
                     (["Server", "Build"] as Array<"Server" | "Build">).map(
                       (item) => {
                         const key =

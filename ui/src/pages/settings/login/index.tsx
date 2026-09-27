@@ -42,7 +42,7 @@ function IssuersTable() {
     <TrustedIssuersTable
       link={(id) => `/settings/trusted-issuers/${id}`}
       groupOptions={groups?.map((group) => group.name) ?? []}
-      description="CI jobs and other workloads exchange the token their platform issues them for a short lived Komodo token at POST /auth/token, instead of holding an API key. The first enabled rule whose claims all match decides, and each rule acts as its own user, with the rule's admin status and user groups."
+      description="CI jobs and other workloads exchange the token their platform issues them for a short lived Komodo token at POST /auth/token, instead of holding an API key. The first enabled rule whose claims all match decides, and each rule acts as its own user, with the rule's admin status and user groups. Disabling a rule (or its issuer) disables its user, which refuses the tokens it was already issued."
       titleFz="h2"
     />
   );
