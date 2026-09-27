@@ -60,6 +60,14 @@ async fn app() -> anyhow::Result<()> {
       ));
     }
 
+    // The session store would hold a single session,
+    // so logins in progress would push each other out.
+    if config.max_sessions < 1 {
+      return Err(anyhow::Error::msg(
+        "[FATAL] Invalid 'max_sessions' config: must be at least 1",
+      ));
+    }
+
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", core_keys().load().public);
 
@@ -73,11 +81,23 @@ async fn app() -> anyhow::Result<()> {
       _ => {}
     }
 
+    // The session cookie ('Secure' for an https host), passkeys and
+    // oauth redirects all go by 'host'.
+    if matches!(
+      config.host.as_str(),
+      "https://komodo.example.com" | "https://example.komodo.com"
+    ) {
+      warn!(
+        "'host' (KOMODO_HOST) is set to the example placeholder value. Set it to the url users open Komodo at, scheme included (eg. 'http://192.168.1.10:9120'), or logins with 2fa, passkeys or external providers fail."
+      );
+    }
+
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()
       .map_err(|e| anyhow!("[FATAL] Failed to install default crypto provider | {e:?}"))?;
 
-    // Init jwt provider to crash on failure
+    // Init jwt provider to crash on failure, and to log about
+    // an example or short 'jwt_secret' on startup.
     let _ = &auth::JWT_PROVIDER;
     // Init db_client check to crash on db init failure
     state::init_db_client().await;
@@ -129,8 +149,22 @@ async fn main() -> anyhow::Result<()> {
   let mut term_signal = tokio::signal::unix::signal(
     tokio::signal::unix::SignalKind::terminate(),
   )?;
-  tokio::select! {
-    res = tokio::spawn(app()) => res?,
+  let res = tokio::select! {
+    res = tokio::spawn(app()) => res.map_err(Into::into).and_then(|res| res),
     _ = term_signal.recv() => Ok(()),
+  };
+  flush_traces().await;
+  res
+}
+
+/// Exports the spans still queued for the OTLP endpoint before the
+/// process exits ([mogh_logger::shutdown], a no-op without one):
+/// the exporter sends in batches, and whatever is queued at exit is
+/// lost otherwise. It blocks, so it runs off the async runtime.
+async fn flush_traces() {
+  match tokio::task::spawn_blocking(mogh_logger::shutdown).await {
+    Ok(Ok(())) => {}
+    Ok(Err(e)) => warn!("Failed to flush traces | {e:#}"),
+    Err(e) => warn!("Failed to flush traces | {e:?}"),
   }
 }

@@ -92,15 +92,30 @@ async fn main() -> anyhow::Result<()> {
     res = tokio::spawn(app()) => match res {
       Ok(Err(e)) => {
         eprintln!("{}: {e}", "ERROR".red());
+        flush_traces().await;
         std::process::exit(1)
       }
       Err(e) => {
         eprintln!("{}: {e}", "ERROR".red());
+        flush_traces().await;
         std::process::exit(1)
       },
       Ok(_) => {}
     },
     _ = term_signal.recv() => {},
   }
+  flush_traces().await;
   Ok(())
+}
+
+/// Exports the spans still queued for the OTLP endpoint before the
+/// process exits ([mogh_logger::shutdown], a no-op without one):
+/// the exporter sends in batches, and whatever is queued at exit is
+/// lost otherwise. It blocks, so it runs off the async runtime.
+async fn flush_traces() {
+  match tokio::task::spawn_blocking(mogh_logger::shutdown).await {
+    Ok(Ok(())) => {}
+    Ok(Err(e)) => warn!("Failed to flush traces | {e:#}"),
+    Err(e) => warn!("Failed to flush traces | {e:?}"),
+  }
 }

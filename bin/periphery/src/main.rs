@@ -103,7 +103,8 @@ async fn app() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-  // Handle `periphery key gen` and `periphery key compute <private-key>`
+  // Handle `periphery key gen` and `periphery key compute [file:<path> | -]`
+  // (compute reads the private key from stdin by default).
   if let Some(Command::Key { command }) = &periphery_args().command {
     return mogh_pki::cli::handle(command, mogh_pki::PkiKind::Mutual)
       .await;
@@ -112,12 +113,26 @@ async fn main() -> anyhow::Result<()> {
   let mut term_signal = tokio::signal::unix::signal(
     tokio::signal::unix::SignalKind::terminate(),
   )?;
-  tokio::select! {
-    res = tokio::spawn(app()) => return res?,
+  let res = tokio::select! {
+    res = tokio::spawn(app()) => res.map_err(Into::into).and_then(|res| res),
     _ = term_signal.recv() => {
       info!("Exiting all active Terminals for shutdown");
       terminal::delete_all_terminals().await;
       Ok(())
     },
+  };
+  flush_traces().await;
+  res
+}
+
+/// Exports the spans still queued for the OTLP endpoint before the
+/// process exits ([mogh_logger::shutdown], a no-op without one):
+/// the exporter sends in batches, and whatever is queued at exit is
+/// lost otherwise. It blocks, so it runs off the async runtime.
+async fn flush_traces() {
+  match tokio::task::spawn_blocking(mogh_logger::shutdown).await {
+    Ok(Ok(())) => {}
+    Ok(Err(e)) => warn!("Failed to flush traces | {e:#}"),
+    Err(e) => warn!("Failed to flush traces | {e:?}"),
   }
 }

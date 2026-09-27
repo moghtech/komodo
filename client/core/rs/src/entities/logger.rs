@@ -29,7 +29,10 @@ pub struct LogConfig {
   #[serde(default = "default_timestamps")]
   pub timestamps: bool,
 
-  /// Enable opentelemetry exporting
+  /// Enable opentelemetry exporting to this OTLP/HTTP (protobuf)
+  /// traces url, eg. `http://localhost:4318/v1/traces`. A url without
+  /// a path gets the standard `/v1/traces` appended. gRPC (port 4317)
+  /// is not supported. Empty disables exporting.
   #[serde(default)]
   pub otlp_endpoint: String,
 
@@ -192,6 +195,10 @@ impl mogh_logger::LogConfig for &LogConfig {
   }
   fn opentelemetry_service_name(&self) -> String {
     self.opentelemetry_service_name.clone()
+  }
+  /// The Komodo release (the client is versioned with it).
+  fn opentelemetry_service_version(&self) -> Option<String> {
+    Some(env!("CARGO_PKG_VERSION").into())
   }
   fn otlp_endpoint(&self) -> &str {
     &self.otlp_endpoint
