@@ -141,7 +141,7 @@ export default function Profile() {
               <Section
                 title="2FA"
                 titleFz="h3"
-                icon={<ICONS.Key size="1.2rem" />}
+                icon={<ICONS.Lock size="1.2rem" />}
                 withBorder
               >
                 <Group>
