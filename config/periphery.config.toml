@@ -205,6 +205,16 @@ ssl_enabled = true
 ## Default: ${root_directory}/ssl/cert.pem
 # ssl_cert_file = "/etc/komodo/ssl/cert.pem"
 
+## How long a client has to send the headers of a request, in seconds,
+## from connecting (after the TLS handshake) or, on a kept alive HTTP/1
+## connection, from the previous response. Clients which don't are
+## disconnected (slowloris), and idle keep-alive connections are closed
+## after this long. The Core websocket, once connected, is not affected.
+## 0 waits without a limit.
+## Env: PERIPHERY_HTTP_HEADER_READ_TIMEOUT_SECONDS
+## Default: 30
+http_header_read_timeout_seconds = 30
+
 ###########
 # LOGGING #
 ###########
@@ -222,7 +232,9 @@ logging.level = "info"
 logging.stdio = "standard"
 
 ## Specify a opentelemetry otlp endpoint to send traces to.
-## Example: http://localhost:4317.
+## This is OTLP over HTTP (protobuf), gRPC (port 4317) is not supported.
+## A url without a path gets the standard `/v1/traces` appended.
+## Example: http://localhost:4318/v1/traces
 ## Env: PERIPHERY_LOGGING_OTLP_ENDPOINT
 ## Optional, no default
 logging.otlp_endpoint = ""

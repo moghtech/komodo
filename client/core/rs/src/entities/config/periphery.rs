@@ -221,6 +221,8 @@ pub struct Env {
 
   /// Override `ssl_enabled`
   pub periphery_ssl_enabled: Option<bool>,
+  /// Override `http_header_read_timeout_seconds`
+  pub periphery_http_header_read_timeout_seconds: Option<u64>,
   /// Override `ssl_key_file`
   pub periphery_ssl_key_file: Option<String>,
   /// Override `ssl_cert_file`
@@ -328,6 +330,16 @@ pub struct PeripheryConfig {
   /// Default: `${root_directory}/ssl/cert.pem`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub ssl_cert_file: Option<String>,
+
+  /// How long a client (Core connecting to Periphery) has to send
+  /// the headers of a request, in seconds, counted from the
+  /// connection being accepted (after the TLS handshake) or, on a
+  /// kept alive HTTP/1 connection, from the previous response.
+  /// Clients which don't are disconnected (slowloris). Doesn't affect
+  /// established websockets. `0` waits without a limit.
+  /// Default: 30
+  #[serde(default = "default_http_header_read_timeout_seconds")]
+  pub http_header_read_timeout_seconds: u64,
 
   // ==================
   // = OTHER SETTINGS =
@@ -477,6 +489,10 @@ fn default_ssl_enabled() -> bool {
   true
 }
 
+fn default_http_header_read_timeout_seconds() -> u64 {
+  30
+}
+
 impl Default for PeripheryConfig {
   fn default() -> Self {
     Self {
@@ -513,6 +529,8 @@ impl Default for PeripheryConfig {
       ssl_enabled: default_ssl_enabled(),
       ssl_key_file: None,
       ssl_cert_file: None,
+      http_header_read_timeout_seconds:
+        default_http_header_read_timeout_seconds(),
     }
   }
 }
@@ -600,6 +618,8 @@ impl PeripheryConfig {
       ssl_enabled: self.ssl_enabled,
       ssl_key_file: self.ssl_key_file.clone(),
       ssl_cert_file: self.ssl_cert_file.clone(),
+      http_header_read_timeout_seconds: self
+        .http_header_read_timeout_seconds,
     }
   }
 
@@ -697,5 +717,57 @@ impl mogh_server::ServerConfig for &PeripheryConfig {
         .into_string()
         .expect("Invalid ssl cert file path.")
     })
+  }
+  /// `0` waits without a limit.
+  fn header_read_timeout(&self) -> Option<std::time::Duration> {
+    (self.http_header_read_timeout_seconds > 0).then(|| {
+      std::time::Duration::from_secs(
+        self.http_header_read_timeout_seconds,
+      )
+    })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use mogh_server::ServerConfig as _;
+
+  use super::*;
+
+  #[test]
+  fn header_read_timeout_defaults_to_30_seconds() {
+    let config: PeripheryConfig =
+      serde_json::from_value(serde_json::json!({})).unwrap();
+    for config in [&config, &PeripheryConfig::default()] {
+      assert_eq!(config.http_header_read_timeout_seconds, 30);
+      assert_eq!(
+        config.header_read_timeout(),
+        Some(std::time::Duration::from_secs(30))
+      );
+    }
+  }
+
+  #[test]
+  fn header_read_timeout_is_passed_to_the_server() {
+    let config: PeripheryConfig =
+      serde_json::from_value(serde_json::json!({
+        "http_header_read_timeout_seconds": 0,
+      }))
+      .unwrap();
+    // 0 waits without a limit.
+    assert_eq!((&config).header_read_timeout(), None);
+    assert_eq!(
+      config.sanitized().http_header_read_timeout_seconds,
+      0
+    );
+    let env: Env = envy::from_iter([(
+      String::from("PERIPHERY_HTTP_HEADER_READ_TIMEOUT_SECONDS"),
+      String::from("90"),
+    )])
+    .unwrap();
+    assert_eq!(
+      env.periphery_http_header_read_timeout_seconds,
+      Some(90)
+    );
   }
 }

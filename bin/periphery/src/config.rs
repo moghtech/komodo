@@ -175,6 +175,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       ssl_enabled: env
         .periphery_ssl_enabled
         .unwrap_or(config.ssl_enabled),
+      http_header_read_timeout_seconds: env
+        .periphery_http_header_read_timeout_seconds
+        .unwrap_or(config.http_header_read_timeout_seconds),
       ssl_key_file: env
         .periphery_ssl_key_file
         .or(config.ssl_key_file),

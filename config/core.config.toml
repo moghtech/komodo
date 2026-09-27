@@ -27,6 +27,9 @@ title = "Komodo"
 
 ## This should be the url used to access Komodo in browser, potentially behind DNS.
 ## Eg https://komodo.example.com or http://12.34.56.78:9120. This should match the address configured in your Oauth app.
+## The scheme must match too: with an https host, the login session cookie is 'Secure',
+## which browsers drop over plain http, so logins with 2FA, passkeys or external
+## providers fail when users open Komodo at an http url.
 ## Env: KOMODO_HOST
 ## Required, no default.
 host = "https://komodo.example.com"
@@ -45,8 +48,13 @@ bind_ip = "[::]"
 ## Which connecting peers are trusted to set the real client ip through
 ## the `X-Forwarded-For` / `X-Real-IP` headers, ie the reverse proxies in front of Core.
 ## The client ip is used for auth rate limiting and api key / user CIDR whitelists.
+## Every trusted proxy must append to (or overwrite) X-Forwarded-For, not only set
+## X-Real-IP (only read without X-Forwarded-For): otherwise clients can choose their ip.
 ##  - Empty (default): trust loopback and private ranges (RFC 1918 / ULA),
 ##    which covers a reverse proxy on the same host, container, or private network.
+##    It also trusts other peers on those ranges, like the docker userland proxy
+##    (published ports), rootless networking or VPN peers: use ["none"] without a
+##    proxy, or list the proxy ips, if those can reach Core directly.
 ##  - ["all"]: trust the headers from any peer. Only safe when Core is unreachable except through the proxy.
 ##  - ["none"]: never trust the headers, always use the socket peer ip.
 ##  - Otherwise a list of CIDR ranges / ips, where the keyword "private" expands to the private ranges.
@@ -72,6 +80,10 @@ private_key = "file:/config/keys/core.key"
 ## Core will generate and write a new key to the path.
 ## This is refused if the database already holds values encrypted with another key.
 ##
+## With `file:/path/to/file`, admins can rotate the key while Core runs
+## with the `RotateEncryptionKey` execution. The previous key is kept
+## at `/path/to/file.old`. The file's directory must be writable.
+##
 ## WARNING. The encrypted values can't be recovered without this key.
 ## Back it up separately from the database backups.
 ## Docs: https://komo.do/docs/setup/encryption
@@ -80,7 +92,8 @@ private_key = "file:/config/keys/core.key"
 ## Default: file:/config/keys/encryption.key
 encryption_key = "file:/config/keys/encryption.key"
 
-## Only used to rotate the encryption key. Set the previous key here,
+## Only used to rotate the encryption key through the config
+## (for any key, eg. one given directly). Set the previous key here,
 ## and the new key as `encryption_key`. On startup, all values still
 ## encrypted with this key are re-encrypted with `encryption_key`,
 ## after which this can be removed.
@@ -233,6 +246,8 @@ disable_user_registration = false
 enable_new_users = false
 
 ## Allows all users to have Read level access to all resources.
+## The Updates and Alerts of 'System' (eg. maintenance, variable
+## and user admin changes) stay admin only.
 ## Env: KOMODO_TRANSPARENT_MODE
 ## Default: false
 transparent_mode = false
@@ -256,6 +271,8 @@ lock_login_credentials_for = []
 ## Optionally provide a specific jwt secret.
 ## Passing nothing or an empty string will cause one to be generated on every startup.
 ## This means users will have to log in again if Komodo restarts.
+## Use a random secret of at least 32 bytes, eg. `openssl rand -hex 32`:
+## anyone who knows it can issue tokens for any user.
 ## Env: KOMODO_JWT_SECRET or KOMODO_JWT_SECRET_FILE
 ## Default: empty string, meaning a random secret will be generated at startup.
 jwt_secret = ""
@@ -273,6 +290,10 @@ jwt_ttl = "1-day"
 ## so a leaked session token is not enough to take over an account.
 ## 0 disables the check. API keys, having no login, can never make
 ## changes to their own user's logins, whatever this is set to.
+## A token from token exchange (`/auth/token`, `ExchangeExternalForJwt`) counts
+## from when the provider authenticated the user (its `auth_time`, else its `iat`),
+## not from the exchange. Providers with single sign-on can issue fresh tokens for
+## an old login: have them authenticate again (eg. OIDC `prompt=login` / `max_age=0`).
 ## Env: KOMODO_REAUTHENTICATION_WINDOW_SECONDS
 ## Default: 900 (15 minutes)
 reauthentication_window_seconds = 900
@@ -467,7 +488,8 @@ github_oauth.secret = ""
 ## The first enabled rule whose `claims` all match the token decides (`*` matches any run
 ## of characters). Each rule acts as its own Komodo user, `workload-<rule name>`, created
 ## on first use. Its admin status and UserGroups (by name) are fully defined by the rule,
-## and applied again on every exchange. Disable the user to stop the rule's workloads.
+## and applied again on every exchange and on startup. Disable the rule (or issuer) to stop
+## the rule's workloads: its user is disabled, which also refuses the tokens already issued.
 ##
 ## - Every issuer and rule needs an `id` (a-z A-Z 0-9 - _), unique within its issuer
 ##   for rules. The rule id identifies its user: changing it starts a new user.
@@ -478,8 +500,8 @@ github_oauth.secret = ""
 ## - `keys`: `{ source = "Discovery", params = {} }` (default), `{ source = "JwksUri", params = "https://..." }`,
 ##   or `{ source = "Static", params = "<jwks json>" }` for issuers Core can't reach.
 ##
-## Config file only (no environment variables). On startup, users of rules removed from
-## the config are deleted, and the remaining rules are applied to their users.
+## Config file only (no environment variables). On startup, users of rules (or issuers)
+## removed from the config are deleted, and the remaining rules are applied to their users.
 ## More issuers can be managed by super admins in Settings / Login.
 ##
 ## NOTE. In TOML every key after a `[[table]]` header belongs to that table,
@@ -513,11 +535,16 @@ github_oauth.secret = ""
 ## By default, all authenticated requests have a global failure rate limiter
 ## by client IP address: the socket peer, or the X-Forwarded-For / X-Real-IP
 ## value when the peer is one of `trusted_proxies` (see that option above).
+## IPv6 clients are counted per /64.
 ## If clients try too many calls which fail to authenticate,
 ## they will be temporarily blocked from making further attempts,
 ## mitigating brute force attacks.
+## Passwords, 2FA codes, passkeys and webhook secrets are limited strictly:
+## a burst of concurrent attempts can't go past the limit either.
 ## Failed token exchanges (`/auth/token`) count too. Hosted CI runners
 ## share ips, so keep the limit generous if workloads come from them.
+## Separately, after 10 wrong TOTP / recovery codes within 15 minutes,
+## the account's 2FA login is refused (429) for the rest of that time.
 
 ## Disable the auth rate limiting.
 ## Env: KOMODO_AUTH_RATE_LIMIT_DISABLED
@@ -533,6 +560,27 @@ auth_rate_limit_max_attempts = 5
 ## Env: KOMODO_AUTH_RATE_LIMIT_WINDOW_SECONDS
 ## Default: 15
 auth_rate_limit_window_seconds = 15
+
+## How many external logins (OIDC / GitHub / Google, and linking them)
+## one client IP (IPv6: one /64) can start at once. The allowance refills
+## evenly over 'auth_login_start_window_seconds' (by default one more
+## every 2 seconds). The /64s of an IPv6 /48 also share 16 times this.
+## Starting a login needs no credentials but holds a login session
+## (see 'max_sessions'), so this keeps a flood of login starts from
+## pushing out the logins of other users.
+## Refused starts get 429, browsers are sent back to the login page.
+## Logged in users beginning a link or a passkey / TOTP enrollment
+## (which also hold a login session) are limited per user instead:
+## 10 at once, refilling over the same window.
+## 0 disables both limits, as does 'auth_rate_limit_disabled'.
+## Env: KOMODO_AUTH_LOGIN_START_LIMIT
+## Default: 30
+auth_login_start_limit = 30
+
+## The window 'auth_login_start_limit' refills over, in seconds.
+## Env: KOMODO_AUTH_LOGIN_START_WINDOW_SECONDS
+## Default: 60
+auth_login_start_window_seconds = 60
 
 ############################
 # CORS / SESSION / HEADERS #
@@ -553,9 +601,32 @@ cors_allow_credentials = false
 
 ## Enabling this sets 'SameSite=None', which allows externally
 ## hosted UIs to use the login flows.
+## Browsers only accept this cookie with 'Secure', so it needs an https `host`
+## (or localhost). Another port of the same host (eg. the UI dev server) is the
+## same site, and doesn't need it. The session cookie is host-only either way.
 ## Env: KOMODO_SESSION_ALLOW_CROSS_SITE
 ## Default: false
 session_allow_cross_site = false
+
+## The most login sessions Core holds in memory. The login steps which take
+## more than one request (2FA, passkeys, OIDC / GitHub / Google) keep their
+## state in a session for a few minutes. When full, the sessions closest to
+## expiry are dropped, and their logins have to start over.
+## Keep it well above the number of logins in progress at once. At least 1.
+## Env: KOMODO_MAX_SESSIONS
+## Default: 10000
+max_sessions = 10000
+
+## How long a client has to send the headers of a request, in seconds,
+## from connecting (after the TLS handshake) or, on a kept alive HTTP/1
+## connection, from the previous response. Clients which don't are
+## disconnected (slowloris), and idle keep-alive connections are closed
+## after this long. Websockets, once connected, are not affected.
+## Set it above your reverse proxy's upstream keep-alive timeout
+## (eg. Caddy 120, Traefik 90) to avoid rare 502s, or 0 to wait without a limit.
+## Env: KOMODO_HTTP_HEADER_READ_TIMEOUT_SECONDS
+## Default: 30
+http_header_read_timeout_seconds = 30
 
 ## `X-Content-Type-Options` header value.
 ## Set as empty string to omit the header.
@@ -708,7 +779,9 @@ logging.level = "info"
 logging.stdio = "standard"
 
 ## Optionally specify a opentelemetry otlp endpoint to send traces to.
-## Example: http://localhost:4317
+## This is OTLP over HTTP (protobuf), gRPC (port 4317) is not supported.
+## A url without a path gets the standard `/v1/traces` appended.
+## Example: http://localhost:4318/v1/traces
 ## Env: KOMODO_LOGGING_OTLP_ENDPOINT
 logging.otlp_endpoint = ""
 

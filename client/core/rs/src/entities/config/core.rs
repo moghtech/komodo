@@ -247,6 +247,10 @@ pub struct Env {
   pub komodo_auth_rate_limit_max_attempts: Option<u16>,
   /// Override `auth_rate_limit_window_seconds`
   pub komodo_auth_rate_limit_window_seconds: Option<u64>,
+  /// Override `auth_login_start_limit`
+  pub komodo_auth_login_start_limit: Option<u32>,
+  /// Override `auth_login_start_window_seconds`
+  pub komodo_auth_login_start_window_seconds: Option<u64>,
 
   /// Override `cors_allowed_origins`
   pub komodo_cors_allowed_origins: Option<Vec<String>>,
@@ -254,6 +258,10 @@ pub struct Env {
   pub komodo_cors_allow_credentials: Option<bool>,
   /// Override `session_allow_cross_site`
   pub komodo_session_allow_cross_site: Option<bool>,
+  /// Override `max_sessions`
+  pub komodo_max_sessions: Option<usize>,
+  /// Override `http_header_read_timeout_seconds`
+  pub komodo_http_header_read_timeout_seconds: Option<u64>,
 
   /// Override `x_content_type_options`
   pub komodo_x_content_type_options: Option<String>,
@@ -380,9 +388,15 @@ pub struct CoreConfig {
   #[serde(default = "default_title")]
   pub title: String,
 
-  /// The host to use with oauth redirect url, whatever host
-  /// the user hits to access Komodo. eg `https://komodo.domain.com`.
-  /// Only used if oauth used without user specifying redirect url themselves.
+  /// The url users open Komodo at, scheme included,
+  /// eg `https://komodo.domain.com` or `http://192.168.1.10:9120`.
+  ///
+  /// Used for the oauth / OIDC redirect urls, the passkey relying
+  /// party, and the login session cookie: with an `https://` host
+  /// the cookie is `Secure` (and named `__Host-id`), which browsers
+  /// only keep over https. So when users open Komodo over plain
+  /// http, this must be the `http://` url, or the login steps using
+  /// the session (2fa, passkeys, OIDC / GitHub / Google) fail.
   #[serde(default = "default_host")]
   pub host: String,
 
@@ -401,9 +415,20 @@ pub struct CoreConfig {
   /// the reverse proxies in front of Core. The client ip is used
   /// for auth rate limiting and api key / user CIDR whitelists.
   ///
+  /// Every trusted proxy must append to (or overwrite)
+  /// `X-Forwarded-For`, not only set `X-Real-IP`: the header is
+  /// walked from the right, skipping trusted proxies, and the first
+  /// untrusted ip is the client. `X-Real-IP` is only read without
+  /// `X-Forwarded-For`, so behind a proxy which only sets it, a
+  /// client sending `X-Forwarded-For` would choose its ip.
+  ///
   /// - Empty (default): trust loopback and private ranges
   ///   (RFC 1918 / ULA), which covers a reverse proxy on the same
-  ///   host, container, or private network.
+  ///   host, container, or private network. Note this also trusts
+  ///   other peers on those ranges, like the docker userland proxy
+  ///   (published ports), rootless networking, or VPN peers. Use
+  ///   `["none"]` without a proxy, or list the proxy ips, if those
+  ///   can reach Core directly.
   /// - `["all"]`: trust the headers from any peer. Only safe when
   ///   Core is unreachable except through the proxy.
   /// - `["none"]`: never trust the headers, always use the socket peer ip.
@@ -559,6 +584,7 @@ pub struct CoreConfig {
   pub init_admin_password: String,
 
   /// Enable transparent mode, which gives all (enabled) users read access to all resources.
+  /// The Updates and Alerts of `System` (eg. maintenance, variable and user admin changes) stay admin only.
   #[serde(default)]
   pub transparent_mode: bool,
 
@@ -600,6 +626,8 @@ pub struct CoreConfig {
 
   /// Optionally provide a specific jwt secret.
   /// Passing nothing or an empty string will cause one to be generated.
+  /// Use a random secret of at least 32 bytes (eg. `openssl rand -hex 32`),
+  /// anyone who knows it can issue tokens for any user.
   /// Default: "" (empty string)
   #[serde(default)]
   pub jwt_secret: String,
@@ -613,7 +641,15 @@ pub struct CoreConfig {
   /// 2fa, linked logins, api keys, login providers, trusted issuers)
   /// require a login at most this many seconds ago.
   /// Older sessions are asked to log in again.
-  /// `0` disables the check.
+  ///
+  /// For a token from token exchange (`/auth/token`,
+  /// `ExchangeExternalForJwt`), the login is when the provider
+  /// authenticated the user (the provider token's `auth_time`, else
+  /// its `iat`), not the exchange. Providers with single sign-on can
+  /// issue fresh tokens for an old login: have them authenticate the
+  /// user again (eg. OIDC `prompt=login` or `max_age=0`).
+  ///
+  /// `0` disables the check. Api keys never pass it.
   /// Default: 900 (15 minutes)
   #[serde(default = "default_reauthentication_window_seconds")]
   pub reauthentication_window_seconds: u64,
@@ -750,12 +786,41 @@ pub struct CoreConfig {
   #[serde(default)]
   pub auth_rate_limit_disabled: bool,
 
-  /// Set the max allowed attempts per IP
+  /// Set the max allowed failed attempts per client ip (IPv6 clients
+  /// per /64) within the window. Password, 2fa and webhook secret
+  /// attempts are counted strictly: a burst of concurrent attempts
+  /// can't go past the limit either.
+  /// Default: 5
   #[serde(default = "default_auth_rate_limit_max_attempts")]
   pub auth_rate_limit_max_attempts: u16,
 
+  /// The window failed attempts are counted in.
+  /// Default: 15
   #[serde(default = "default_auth_rate_limit_window_seconds")]
   pub auth_rate_limit_window_seconds: u64,
+
+  /// How many external logins (OIDC / GitHub / Google, and links of
+  /// them) each client ip (IPv6 clients per /64) can start at once.
+  /// The allowance refills evenly over `auth_login_start_window_seconds`.
+  /// Starting a login needs no credentials, and holds a login session
+  /// until the provider's callback, so this keeps a flood of login
+  /// starts from pushing the logins of other users out of the
+  /// session store (see `max_sessions`).
+  ///
+  /// The requests of logged in users which create a login session
+  /// (beginning a link, or a passkey / TOTP enrollment) are limited
+  /// per user instead, 10 at once, refilling over the same window.
+  ///
+  /// `0` disables both limits, as does `auth_rate_limit_disabled`.
+  /// Default: 30
+  #[serde(default = "default_auth_login_start_limit")]
+  pub auth_login_start_limit: u32,
+
+  /// The window `auth_login_start_limit` refills over, in seconds.
+  /// `0` disables the limit.
+  /// Default: 60
+  #[serde(default = "default_auth_login_start_window_seconds")]
+  pub auth_login_start_window_seconds: u64,
 
   // =======
   // = CORS =
@@ -775,8 +840,34 @@ pub struct CoreConfig {
   /// Use SameSite=None (actually allows samesite) instead of SameSite=Lax.
   /// The third option, SameSite=Strict, won't work with external login,
   /// as the session cookie will be lost on redirect with auth provider.
+  ///
+  /// Browsers only accept SameSite=None cookies with `Secure`, so this
+  /// only works when `host` is https, or localhost / a loopback ip.
+  /// Not needed for different ports of the same host (eg. the UI dev
+  /// server on `localhost:5173`), which are the same site.
   #[serde(default)]
   pub session_allow_cross_site: bool,
+
+  /// The most login sessions Core holds in memory. The login steps
+  /// which take more than one request (2FA, passkeys, external
+  /// logins) keep their state in a session for a few minutes. When
+  /// full, the sessions closest to expiry are dropped, and their
+  /// logins have to start over. Keep it well above the number of
+  /// logins in progress at once. Must be at least 1.
+  /// Default: 10000
+  #[serde(default = "default_max_sessions")]
+  pub max_sessions: usize,
+
+  /// How long a client has to send the headers of a request, in
+  /// seconds, counted from the connection being accepted (after the
+  /// TLS handshake) or, on a kept alive HTTP/1 connection, from the
+  /// previous response. Clients which don't are disconnected, so
+  /// connections can't be held open by sending nothing, or headers
+  /// slowly (slowloris), and idle keep-alive connections are closed
+  /// after this long. `0` waits without a limit.
+  /// Default: 30
+  #[serde(default = "default_http_header_read_timeout_seconds")]
+  pub http_header_read_timeout_seconds: u64,
 
   // ====================
   // = Security Headers =
@@ -986,9 +1077,11 @@ pub struct CoreConfig {
   #[serde(default = "default_ui_path")]
   pub ui_path: String,
 
-  /// Force the `index.html` to served with
-  /// 'Cache-Content: no-cache' header instead
-  /// of using content hash as ETag.
+  /// The `index.html` is always served with
+  /// `Cache-Control: no-cache`, so browsers revalidate it, with its
+  /// content hash (computed on startup) as ETag. This serves it
+  /// without the ETag, eg. when `index.html` changes without a
+  /// Core restart.
   #[serde(default)]
   pub ui_index_force_no_cache: bool,
 }
@@ -1055,6 +1148,22 @@ fn default_auth_rate_limit_max_attempts() -> u16 {
 
 fn default_auth_rate_limit_window_seconds() -> u64 {
   15
+}
+
+fn default_auth_login_start_limit() -> u32 {
+  30
+}
+
+fn default_auth_login_start_window_seconds() -> u64 {
+  60
+}
+
+fn default_max_sessions() -> usize {
+  mogh_server::session::DEFAULT_MAX_SESSIONS
+}
+
+fn default_http_header_read_timeout_seconds() -> u64 {
+  30
 }
 
 fn default_x_content_type_options() -> String {
@@ -1172,9 +1281,15 @@ impl Default for CoreConfig {
         default_auth_rate_limit_max_attempts(),
       auth_rate_limit_window_seconds:
         default_auth_rate_limit_window_seconds(),
+      auth_login_start_limit: default_auth_login_start_limit(),
+      auth_login_start_window_seconds:
+        default_auth_login_start_window_seconds(),
       cors_allowed_origins: Default::default(),
       cors_allow_credentials: Default::default(),
       session_allow_cross_site: Default::default(),
+      max_sessions: default_max_sessions(),
+      http_header_read_timeout_seconds:
+        default_http_header_read_timeout_seconds(),
       x_content_type_options: default_x_content_type_options(),
       x_frame_options: default_x_frame_options(),
       x_xss_protection: default_x_xss_protection(),
@@ -1319,9 +1434,15 @@ impl CoreConfig {
         .auth_rate_limit_max_attempts,
       auth_rate_limit_window_seconds: config
         .auth_rate_limit_window_seconds,
+      auth_login_start_limit: config.auth_login_start_limit,
+      auth_login_start_window_seconds: config
+        .auth_login_start_window_seconds,
       cors_allowed_origins: config.cors_allowed_origins,
       cors_allow_credentials: config.cors_allow_credentials,
       session_allow_cross_site: config.session_allow_cross_site,
+      max_sessions: config.max_sessions,
+      http_header_read_timeout_seconds: config
+        .http_header_read_timeout_seconds,
       x_content_type_options: config.x_content_type_options,
       x_frame_options: config.x_frame_options,
       x_xss_protection: config.x_xss_protection,
@@ -1436,6 +1557,17 @@ impl mogh_server::ServerConfig for &CoreConfig {
   fn content_security_policy(&self) -> &str {
     &self.content_security_policy
   }
+  fn header_read_timeout(&self) -> Option<std::time::Duration> {
+    header_read_timeout(self.http_header_read_timeout_seconds)
+  }
+}
+
+/// `http_header_read_timeout_seconds` as the server takes it:
+/// `0` waits without a limit.
+pub fn header_read_timeout(
+  seconds: u64,
+) -> Option<std::time::Duration> {
+  (seconds > 0).then(|| std::time::Duration::from_secs(seconds))
 }
 
 impl mogh_server::cors::CorsConfig for &CoreConfig {
@@ -1459,5 +1591,82 @@ impl mogh_server::session::SessionConfig for &CoreConfig {
   }
   fn allow_cross_site(&self) -> bool {
     self.session_allow_cross_site
+  }
+  fn max_sessions(&self) -> usize {
+    self.max_sessions
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use mogh_server::{ServerConfig as _, session::SessionConfig as _};
+
+  use super::*;
+
+  #[test]
+  fn server_limits_default_when_not_configured() {
+    let config: CoreConfig =
+      serde_json::from_value(serde_json::json!({})).unwrap();
+    for config in [&config, &CoreConfig::default()] {
+      assert_eq!(config.http_header_read_timeout_seconds, 30);
+      assert_eq!(
+        config.header_read_timeout(),
+        Some(std::time::Duration::from_secs(30))
+      );
+      assert_eq!(
+        mogh_server::session::SessionConfig::max_sessions(&config),
+        mogh_server::session::DEFAULT_MAX_SESSIONS
+      );
+      assert_eq!(config.auth_login_start_limit, 30);
+      assert_eq!(config.auth_login_start_window_seconds, 60);
+    }
+  }
+
+  #[test]
+  fn server_limits_are_passed_to_the_server() {
+    let config: CoreConfig =
+      serde_json::from_value(serde_json::json!({
+        "http_header_read_timeout_seconds": 5,
+        "max_sessions": 500,
+        "auth_login_start_limit": 0,
+      }))
+      .unwrap();
+    let config = &config;
+    assert_eq!(
+      config.header_read_timeout(),
+      Some(std::time::Duration::from_secs(5))
+    );
+    assert_eq!(config.max_sessions(), 500);
+    assert_eq!(config.auth_login_start_limit, 0);
+    // Kept in the logged config.
+    let sanitized = config.sanitized();
+    assert_eq!(sanitized.http_header_read_timeout_seconds, 5);
+    assert_eq!(sanitized.max_sessions, 500);
+    // 0 disables the timeout.
+    assert_eq!(header_read_timeout(0), None);
+  }
+
+  #[test]
+  fn server_limits_are_read_from_the_environment() {
+    let env: Env = envy::from_iter([
+      (
+        String::from("KOMODO_HTTP_HEADER_READ_TIMEOUT_SECONDS"),
+        String::from("0"),
+      ),
+      (String::from("KOMODO_MAX_SESSIONS"), String::from("2000")),
+      (
+        String::from("KOMODO_AUTH_LOGIN_START_LIMIT"),
+        String::from("10"),
+      ),
+      (
+        String::from("KOMODO_AUTH_LOGIN_START_WINDOW_SECONDS"),
+        String::from("30"),
+      ),
+    ])
+    .unwrap();
+    assert_eq!(env.komodo_http_header_read_timeout_seconds, Some(0));
+    assert_eq!(env.komodo_max_sessions, Some(2000));
+    assert_eq!(env.komodo_auth_login_start_limit, Some(10));
+    assert_eq!(env.komodo_auth_login_start_window_seconds, Some(30));
   }
 }

@@ -38,6 +38,11 @@ Komodo also supports self hosted OAuth2 providers like [Authentik](https://docs.
 
 The providers configured in the Core config file / environment show as read only in `Settings / Login`.
 
+- `KOMODO_HOST` must be the url users open Komodo at, scheme included (see [Login sessions](#login-sessions)).
+- GitHub logins use PKCE. A login or link which was started expires after 10 minutes.
+- A server error during an external login shows `Login failed, see the server logs` on the login page, the details are only logged.
+- Users signed up by a provider get a username made of `[A-Za-z0-9._@-]`, other characters of the name the provider reports become `-`.
+
 :::info Upgrading to v2.4
 Everyone has to log in again once after upgrading to v2.4. Existing OIDC / GitHub / Google users are migrated automatically,
 and the redirect uris don't change. See the [v2.4.0 upgrade notes](../releases/v2.4.0.md).
@@ -167,6 +172,16 @@ Sessions older than `reauthentication_window_seconds` (default `900`, 15 minutes
 so a leaked session token is not enough to take over an account. `0` disables the check.
 Api keys have no login, so they can never make these changes to their own user's account, whatever the window.
 
+A token from [token exchange](#token-exchange) (`/auth/token`, or `ExchangeExternalForJwt` without 2FA) counts as a login
+**when the provider authenticated the user**: the provider token's `auth_time`, else its `iat`, not the time of the exchange.
+Exchanging an old ID token again doesn't make a recent login. Identity providers with single sign-on can issue fresh tokens
+for an old login, so to make these changes with an exchanged token, have the provider authenticate the user again
+(eg. OIDC `prompt=login` or `max_age=0` on the authorization request).
+
+Disabled users can still log in (and see that they are waiting to be enabled), but the auth management API
+refuses them with `403`, except `GetUserId`: they can't create api keys or change how they log in,
+and disabled super admins can't manage login providers or trusted issuers.
+
 Every login is recorded with the user, IP, login method and second factor, including token exchanges and workload logins.
 Admins can view them in `Settings / Login` and on user pages. Records older than `keep_login_records_for_days` (default `90`) are pruned.
 
@@ -207,6 +222,101 @@ If your reverse proxy connects to Core from a public ip, list it (or `"all"` if 
 ## Env: KOMODO_TRUSTED_PROXIES="private,203.0.113.10"
 trusted_proxies = ["private", "203.0.113.10"]
 ```
+
+- Every trusted proxy must **append to (or overwrite) `X-Forwarded-For`**, not only set `X-Real-IP`.
+  Caddy and Traefik do by default, for nginx use `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
+  Core walks `X-Forwarded-For` from the right, skipping trusted proxies, and takes the first untrusted ip as the client.
+  `X-Real-IP` is only read when there is no `X-Forwarded-For`, and is walked the same way. Behind a proxy which only
+  sets `X-Real-IP`, a client sending its own `X-Forwarded-For` would choose its ip.
+- The default trusts **every** loopback and private peer, which is only safe when each of them is a proxy setting `X-Forwarded-For`.
+  Public clients can also arrive from a private address through Docker's userland `docker-proxy` (published ports),
+  rootless Docker / Podman port forwarding, Docker Desktop, or a Kubernetes Service with `externalTrafficPolicy: Cluster`,
+  and other hosts on the private network or VPN may reach Core directly. In those setups use `["none"]` when nothing
+  is in front of Core, or list the exact proxy ip(s), otherwise clients can choose the ip they are rate limited
+  and whitelisted as.
+
+## Auth Rate Limiting
+
+Failed authentication is rate limited by client ip (see [Trusted Proxies](#trusted-proxies)):
+more than `auth_rate_limit_max_attempts` failures (default `5`) within `auth_rate_limit_window_seconds` (default `15`)
+get `429 Too Many Requests` until the failures leave the window.
+
+- IPv6 clients are counted per `/64`, as a single client usually controls a whole `/64`.
+- Passwords, 2FA codes, passkeys and webhook secrets are limited **strictly**: attempts in flight count against the limit,
+  so a burst of concurrent attempts can't go past it. Other credentials (session tokens, api keys) can't be guessed,
+  and are counted once they fail.
+- On top of that, after 10 wrong TOTP or recovery codes for an account within 15 minutes, its 2FA login is refused
+  with `429` for the rest of that time, whatever ip the codes come from. The user or an admin can then change the password
+  (or unlink the external login) the first factor came from.
+- Core tracks at most 100,000 clients at a time.
+
+### Login starts
+
+Starting an external login (OIDC / GitHub / Google) needs no credentials,
+but holds a [login session](#login-sessions) until the provider's callback. So each client ip (IPv6 clients per `/64`)
+can start `auth_login_start_limit` (default `30`) of them at once, and then one more as the allowance refills
+over `auth_login_start_window_seconds` (default `60`, so one more every 2 seconds). The `/64`s of an IPv6 `/48`
+also share 16 times that allowance, as one client can hold a whole `/48` or `/56`. This keeps a flood of login starts
+from pushing the logins of other users out of the session store.
+
+- A refused start gets `429 Too Many Requests` with `Retry-After`. Browsers are sent back to the login page
+  (or the profile, for a link) with the error instead, like for other failed external logins.
+- Starting a link from the profile counts too.
+- The requests of logged in users which create a login session, to begin a link or a passkey / TOTP enrollment,
+  are limited per user instead: 10 at once, refilling over `auth_login_start_window_seconds` (one more every 6 seconds by default).
+  A refused one gets `429 Too Many Requests` with `Retry-After`.
+- A browser request to start a login which isn't a navigation to it (eg. another site loading it as an image or in a frame)
+  is refused with `403` before it counts, so other sites can't use up the allowance of their visitors' ip.
+  Browsers only tell this over https (and `localhost`).
+- `auth_login_start_limit = 0` (or `auth_rate_limit_disabled = true`) disables both.
+- Clients behind one ip (NAT, or a proxy which isn't a [trusted proxy](#trusted-proxies)) share the allowance.
+
+## Login Sessions
+
+The login steps which take more than one request (2FA and passkeys after the password, and the OIDC / GitHub / Google redirects)
+keep their state in a short lived (3 minute) session, identified by a cookie. How the cookie is set depends on `KOMODO_HOST`:
+
+- **`https://` host**: the cookie is `Secure` and named `__Host-id`. Browsers only keep it over https,
+  so this works behind a TLS terminating reverse proxy, but **not when users open Komodo over plain http**.
+- **`http://` host**: the cookie is named `id` and not `Secure`, so plain http works.
+
+So set `KOMODO_HOST` to the url users actually open, scheme included, eg. `http://192.168.1.10:9120` for a LAN install without TLS.
+Otherwise password logins without 2FA still work, but the other login steps fail. The cookie is host-only (it has no `Domain`),
+and uses `SameSite=Lax`.
+
+- `session_allow_cross_site = true` sets `SameSite=None`, which browsers only accept with `Secure`,
+  so it needs an `https://` host (or `localhost`). It is only needed for a UI served from another site:
+  another port on the same host (eg. the UI dev server on `localhost:5173`) is the same site.
+- Core holds at most `max_sessions` (default `10000`) sessions in memory. When full, the ones closest to expiry are dropped,
+  and their logins have to start over. Keep it well above the number of logins in progress at once.
+  External login starts are [limited per client](#login-starts), so with the defaults, one IPv4 address or IPv6 `/48`
+  can hold at most about 2,000 sessions at a time. Many addresses together can still fill it.
+- A session is kept alive by the login steps it has in progress, not by requests which have nothing to continue on it.
+- The second factor (2FA code or passkey) has to be completed within 10 minutes of the password or provider login,
+  and a login finished at the provider has to be picked up by the UI within 2 minutes. Its token counts as a login from the
+  provider's callback for [reauthentication](#reauthentication-and-login-records).
+- Beginning to link an external login from the profile gives the browser a new session cookie.
+  Disabled users can't begin or complete a link.
+- Requests to the login providers time out after 30 seconds (10 seconds to connect).
+
+## Slow and Idle Connections
+
+Core and Periphery disconnect clients which don't send the headers of a request within `http_header_read_timeout_seconds`
+(default `30`) of connecting (after the TLS handshake), so connections can't be held open by sending nothing,
+or headers slowly (slowloris). Idle HTTP/1 keep-alive connections are closed after the same time, and HTTP/2 connections
+get keep-alive pings every 20 seconds. Websockets, once connected, are not affected.
+
+A reverse proxy which keeps idle upstream connections for longer (eg. Caddy 2 minutes, Traefik 90 seconds) may rarely send
+a request on a connection just as Core closes it, which can fail that request (eg. with a `502`). To avoid that, set it above
+the proxy's idle timeout, or lower the proxy's:
+
+```toml
+## Env: KOMODO_HTTP_HEADER_READ_TIMEOUT_SECONDS=150
+http_header_read_timeout_seconds = 150
+```
+
+`0` waits without a limit. Periphery takes `PERIPHERY_HTTP_HEADER_READ_TIMEOUT_SECONDS` / `http_header_read_timeout_seconds`
+the same way, for its inbound server.
 
 ## Container Healthchecks
 

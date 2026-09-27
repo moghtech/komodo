@@ -385,6 +385,12 @@ pub fn core_config() -> &'static CoreConfig {
       auth_rate_limit_window_seconds: env
         .komodo_auth_rate_limit_window_seconds
         .unwrap_or(config.auth_rate_limit_window_seconds),
+      auth_login_start_limit: env
+        .komodo_auth_login_start_limit
+        .unwrap_or(config.auth_login_start_limit),
+      auth_login_start_window_seconds: env
+        .komodo_auth_login_start_window_seconds
+        .unwrap_or(config.auth_login_start_window_seconds),
       cors_allowed_origins: env
         .komodo_cors_allowed_origins
         .unwrap_or(config.cors_allowed_origins),
@@ -394,6 +400,12 @@ pub fn core_config() -> &'static CoreConfig {
       session_allow_cross_site: env
         .komodo_session_allow_cross_site
         .unwrap_or(config.session_allow_cross_site),
+      max_sessions: env
+        .komodo_max_sessions
+        .unwrap_or(config.max_sessions),
+      http_header_read_timeout_seconds: env
+        .komodo_http_header_read_timeout_seconds
+        .unwrap_or(config.http_header_read_timeout_seconds),
       x_content_type_options: env
         .komodo_x_content_type_options
         .unwrap_or(config.x_content_type_options),
