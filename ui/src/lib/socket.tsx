@@ -4,10 +4,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Types } from "komodo_client";
 import {
   useInvalidate,
+  useIsAuthenticated,
   komodo_client,
   useRead,
   useUser,
-  useUserInvalidate,
+  useUserRecheck,
 } from "@/lib/hooks";
 import { ResourceComponents, UsableResource } from "@/resources";
 import { notifications } from "@mantine/notifications";
@@ -82,14 +83,29 @@ export function useWebsocketMessages(
 }
 
 export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
-  const user = useUser().data;
+  // Only connect while the token is good and the user enabled: Core
+  // refuses the socket's login otherwise, and each refusal (one per
+  // reconnect, every 5s) counts against its per IP auth rate limit,
+  // which logging in shares. The user Core loaded stays cached after
+  // it refuses the token (`useIsAuthenticated`), and a disabled user
+  // is polled for (`useUser`) until enabled again.
+  const authenticated = useIsAuthenticated();
+  const { data: cachedUser, failureCount } = useUser();
+  const user = authenticated && cachedUser?.enabled ? cachedUser : undefined;
+  // While `GetUser` is retrying (Core not answering, or failing to
+  // authenticate, eg. its database unreachable), no new socket is
+  // opened: its login would fail and count against the auth rate
+  // limit too. The socket in place is kept, and one is opened again
+  // once Core answers.
+  const userFailing = failureCount > 0;
   const qc = useQueryClient();
   const invalidate = useInvalidate();
-  const userInvalidate = useUserInvalidate();
+  const userRecheck = useUserRecheck();
   const [ws, setWs] = useAtom(wsAtom);
   const countRef = useRef<number>(ws.count);
   const reconnect = useWebsocketReconnect();
-  const disable_reconnect = useRead("GetCoreInfo", {}).data
+  // Core refuses a disabled user's reads too.
+  const disable_reconnect = useRead("GetCoreInfo", {}, { enabled: !!user }).data
     ?.disable_websocket_reconnect;
 
   // The resume listeners below outlive a render, so they have to reach
@@ -119,7 +135,24 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
       setWs((ws) => ({ ...ws, ws: undefined, connected: false }));
       return;
     }
-    if (user && disable_reconnect !== undefined && ws.ws === undefined) {
+    if (
+      user &&
+      !userFailing &&
+      !disable_reconnect &&
+      ws.ws?.readyState === WebSocket.CLOSED
+    ) {
+      // The socket closed, and its reconnect below was cancelled by
+      // this effect running again (eg. `GetUser` started failing
+      // meanwhile, and no socket was opened until it answered).
+      reconnect();
+      return;
+    }
+    if (
+      user &&
+      !userFailing &&
+      disable_reconnect !== undefined &&
+      ws.ws === undefined
+    ) {
       // make a copy of the count to not change.
       const count = ws.count;
       let timeout = -1;
@@ -138,8 +171,11 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
         on_update: on_update_fn,
         on_invalid_user: (msg) => {
           console.warn(count, "| Update websocket user invalid", msg);
-          // Requery the user so the UI can show the disabled / login state.
-          userInvalidate();
+          // Requery the user so the UI can show the disabled / login
+          // state. Also for a login which failed otherwise (eg. `[500
+          // ...]`), which `GetUser` then retries: without restarting a
+          // retry in progress, which would lose its backoff.
+          userRecheck();
         },
         on_close: () => {
           console.info(count, "| Update websocket connection closed");
@@ -157,7 +193,7 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
       setWs((ws) => ({ ...ws, ws: socket }));
       return () => clearTimeout(timeout);
     }
-  }, [user, disable_reconnect, ws.ws, ws.count]);
+  }, [user, userFailing, disable_reconnect, ws.ws, ws.count]);
 
   /**
    * A socket which survived a browser sleep can sit in

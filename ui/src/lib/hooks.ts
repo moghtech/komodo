@@ -3,6 +3,7 @@ import { KomodoClient, MoghAuth, Types } from "komodo_client";
 import {
   type ExecuteResponses,
   type ReadResponses,
+  type RequestError,
   type WriteResponses,
 } from "komodo_client";
 import {
@@ -22,6 +23,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
 import { atom, useAtom } from "jotai";
@@ -39,11 +41,81 @@ import { notifications } from "@mantine/notifications";
 import { useDebounce } from "mogh_ui";
 import { DockerResourceType } from "@/components/docker";
 
-export function komodo_client() {
+/** A client sending `jwt`, by default this tab's current token. */
+export function komodo_client(jwt = MoghAuth.LOGIN_TOKENS!.jwt()) {
   return KomodoClient(KOMODO_BASE_URL, {
     type: "jwt",
-    params: { jwt: MoghAuth.LOGIN_TOKENS!.jwt() },
+    params: { jwt },
   });
+}
+
+// ============== LOGIN TOKENS ==============
+
+/**
+ * This tab's login token, `""` when signed out. Re-renders on every
+ * change of the login tokens, in this tab or in another one: the
+ * tokens are shared by the tabs, and signing a user out in one tab
+ * signs out every tab showing that user.
+ */
+export function useJwt() {
+  const tokens = MoghAuth.LOGIN_TOKENS!;
+  return useSyncExternalStore(tokens.subscribe, tokens.jwt);
+}
+
+/**
+ * The signed in users, this tab's current one first. Re-renders on
+ * sign ins / outs, in this tab or in another one.
+ */
+export function useAccounts() {
+  const tokens = MoghAuth.LOGIN_TOKENS!;
+  // `accounts()` gives a new array per call, which can't be a
+  // `useSyncExternalStore` snapshot: its content can.
+  const snapshot = useSyncExternalStore(tokens.subscribe, () =>
+    JSON.stringify(tokens.accounts()),
+  );
+  return useMemo(
+    () => JSON.parse(snapshot) as MoghAuth.LoginToken[],
+    [snapshot],
+  );
+}
+
+/** The user id of this tab's login token, if signed in. */
+function useCurrentUserId() {
+  const jwt = useJwt();
+  return useMemo(() => {
+    if (!jwt) return undefined;
+    try {
+      return MoghAuth.extractUserIdFromJwt(jwt);
+    } catch {
+      return undefined;
+    }
+  }, [jwt]);
+}
+
+/**
+ * Drops the cached queries (and the variables of past writes) when
+ * this tab's user changes: signed out, here or in another tab, or
+ * signed in as another user. They hold the previous user's data,
+ * which must not outlive the session nor show for the next user
+ * until the refetch. Resetting `GetUser` also closes the update
+ * websocket (see `WebsocketProvider`).
+ *
+ * Call it once, at the top of the app (inside the query client provider).
+ */
+export function useResetOnUserChange() {
+  const qc = useQueryClient();
+  const userId = useCurrentUserId();
+  const previous = useRef(userId);
+  useEffect(() => {
+    if (previous.current === userId) return;
+    const signedIn = previous.current !== undefined;
+    previous.current = userId;
+    // Nothing is cached for a user while signed out.
+    if (!signedIn) return;
+    qc.getMutationCache().clear();
+    // Refetches what is still mounted, with the new token.
+    qc.resetQueries();
+  }, [qc, userId]);
 }
 
 // ============== RESOLVER ==============
@@ -51,38 +123,194 @@ export function komodo_client() {
 const USER_QUERY_KEY = ["GetUser"];
 
 /**
- * A token Core has already rejected. Core counts every request which
- * fails auth against a per IP rate limit (5 attempts / 15 seconds by
- * default), so once a token comes back 401 the app has to stop sending
- * it, otherwise a user can end up rate limited out of the login.
- * Logging in clears this by storing a different token.
+ * A token Core has already refused (401 / 403). Core counts every
+ * request which fails auth against a per IP rate limit (5 attempts /
+ * 15 seconds by default), which logging in shares, so once a token is
+ * refused the app has to stop sending it, otherwise a user can end up
+ * rate limited out of the login. mogh_ui does the same for its auth
+ * queries. Logging in clears this by storing a different token.
  */
 let rejectedJwt: string | undefined = undefined;
+
+/** Whether there is a token, and Core hasn't refused it yet. */
+export function sendableJwt(jwt: string | undefined): jwt is string {
+  return !!jwt && jwt !== rejectedJwt;
+}
+
+/**
+ * Whether a failed request (a [RequestError]) is Core refusing the
+ * token (401 / 403, with Core's own error body): expired, invalidated,
+ * or its user deleted. Only then does the user have to log in again.
+ * Any other failure (Core restarting behind a proxy: 502 / 503 / 504,
+ * a proxy's error page, also a 401 / 403 of an auth gateway in front
+ * of Core, the network, the auth rate limit: 429) says nothing about
+ * the token.
+ */
+export function isRefusedToken(e: unknown): boolean {
+  if (e === NOT_SENT) return true;
+  const { status, core } = (e ?? {}) as Partial<RequestError>;
+  return (status === 401 || status === 403) && core === true;
+}
+
+/** Rejects `GetUser` without sending anything: no token to send. */
+const NOT_SENT: RequestError = {
+  status: 401,
+  result: { error: "No token to send", trace: [] },
+};
+
+// ============== DOUBTED TOKENS ==============
+
+/**
+ * A token a read, write or execute came back `401` for ([sendWithToken]):
+ * Core refuses it, or only its user is disabled (Core refuses the other
+ * requests of a disabled user, not `GetUser`). Until `GetUser` tells
+ * which ([useUser] refetches it), the other queries hold off
+ * ([useIsAuthenticated]): each would count against Core's per IP auth
+ * rate limit, and `GetUser` getting its `429` would put off the logout.
+ * Cleared once `GetUser` loads the user, enabled, with the token.
+ */
+const doubts = {
+  jwt: undefined as string | undefined,
+  listeners: new Set<() => void>(),
+};
+
+function setDoubtedJwt(jwt: string | undefined) {
+  if (doubts.jwt === jwt) return;
+  doubts.jwt = jwt;
+  doubts.listeners.forEach((listener) => listener());
+}
+
+function subscribeDoubts(listener: () => void) {
+  doubts.listeners.add(listener);
+  return () => {
+    doubts.listeners.delete(listener);
+  };
+}
+
+const getDoubtedJwt = () => doubts.jwt;
+
+/** Also re-renders on a change of this tab's token. */
+function subscribeDoubtsAndTokens(listener: () => void) {
+  const unsubscribeDoubts = subscribeDoubts(listener);
+  const unsubscribeTokens = MoghAuth.LOGIN_TOKENS!.subscribe(listener);
+  return () => {
+    unsubscribeDoubts();
+    unsubscribeTokens();
+  };
+}
+
+/** Whether this tab's token is doubted. Reads it only while one is. */
+const isTokenDoubted = () =>
+  doubts.jwt !== undefined && doubts.jwt === MoghAuth.LOGIN_TOKENS!.jwt();
+
+function useTokenDoubted() {
+  return useSyncExternalStore(subscribeDoubtsAndTokens, isTokenDoubted);
+}
+
+/**
+ * Sends a request with this tab's token, and doubts the token when
+ * Core answers `401` (see [doubts]).
+ */
+function sendWithToken<T>(
+  send: (client: ReturnType<typeof komodo_client>) => Promise<T>,
+): Promise<T> {
+  const jwt = MoghAuth.LOGIN_TOKENS!.jwt();
+  return send(komodo_client(jwt)).catch((e) => {
+    const { status, core } = (e ?? {}) as Partial<RequestError>;
+    if (status === 401 && core === true && sendableJwt(jwt)) {
+      setDoubtedJwt(jwt);
+    }
+    throw e;
+  });
+}
+
+/** The longest wait between two tries of `GetUser`, in ms. */
+const MAX_USER_RETRY_DELAY_MS = 15_000;
+
+/**
+ * The wait before trying `GetUser` again after a failure other than a
+ * refused token: 2s doubling up to 15s (15s for a 429), with
+ * jitter so tabs don't retry in step. A lookup Core fails (eg. its
+ * database unreachable) counts against its per IP auth rate limit (5
+ * failures / 15s by default), which a tab stays below.
+ */
+function userRetryDelay(failures: number, e: unknown) {
+  const delay =
+    (e as { status?: unknown } | null | undefined)?.status === 429
+      ? MAX_USER_RETRY_DELAY_MS
+      : Math.min(2_000 * 2 ** failures, MAX_USER_RETRY_DELAY_MS);
+  return delay * (0.8 + Math.random() * 0.4);
+}
+
+/**
+ * The options of every `GetUser` observer. A refetch (eg. by
+ * [useUserInvalidate]) runs with the options of whichever observer set
+ * them last, so they all latch a refused token and retry alike:
+ * - A token Core refuses isn't sent again ([sendableJwt]), nor retried.
+ * - Anything else is retried until Core answers, the app waits for it
+ *   (`RequireAuth`) rather than sending the user to log in.
+ *
+ * The retries pause while the tab is hidden or offline, and resume
+ * when it comes back.
+ */
+const USER_QUERY = {
+  queryKey: USER_QUERY_KEY,
+  queryFn: (): Promise<Types.User> => {
+    // The token actually sent, which is the one to latch. Read on
+    // every try: a retry may run after a sign out (eg. in another tab).
+    const jwt = MoghAuth.LOGIN_TOKENS!.jwt();
+    if (!sendableJwt(jwt)) return Promise.reject(NOT_SENT);
+    return komodo_client(jwt)
+      .getUser()
+      .then((user) => {
+        // A disabled user stays doubted: Core refuses its other requests.
+        if (user.enabled && getDoubtedJwt() === jwt) setDoubtedJwt(undefined);
+        return user;
+      })
+      .catch((e) => {
+        // Latch before the error reaches the observer, so the
+        // re-render it triggers already sees the query disabled.
+        if (isRefusedToken(e)) rejectedJwt = jwt;
+        throw e;
+      });
+  },
+  retry: (_failures: number, e: unknown) => !isRefusedToken(e),
+  retryDelay: userRetryDelay,
+};
 
 /**
  * The app's only authenticated request while the stored token is
  * unproven. Every other authenticated query waits on it through
  * [useIsAuthenticated], so a token Core rejects (after an upgrade which
  * invalidates old JWTs, say) costs exactly one rejected request.
+ *
+ * Only a refused token ([isRefusedToken]) ends it in an error. Other
+ * failures are retried with backoff until Core answers: while they
+ * last, `failureCount` / `failureReason` tell about them, and a user
+ * already loaded stays in `data`.
  */
 export function useUser() {
-  const jwt = MoghAuth.LOGIN_TOKENS!.jwt();
+  // Reactive: a sign in / out in another tab re-renders.
+  const jwt = useJwt();
+  const doubted = useTokenDoubted();
+  const qc = useQueryClient();
+
+  // Another request was refused the token: ask Core about it now,
+  // rather than at the next poll. A try in progress is kept (with
+  // its backoff), not restarted.
+  useEffect(() => {
+    if (doubted && sendableJwt(jwt)) {
+      qc.refetchQueries(
+        { queryKey: USER_QUERY_KEY },
+        { cancelRefetch: false },
+      );
+    }
+  }, [qc, doubted, jwt]);
 
   return useQuery({
-    queryKey: USER_QUERY_KEY,
-    queryFn: () =>
-      komodo_client()
-        .getUser()
-        .catch((e) => {
-          // Latch before the error reaches the observer, so the
-          // re-render it triggers already sees the query disabled.
-          if ((e as { status?: number } | undefined)?.status === 401) {
-            rejectedJwt = jwt;
-          }
-          throw e;
-        }),
+    ...USER_QUERY,
     refetchInterval: 30_000,
-    enabled: !!jwt && jwt !== rejectedJwt,
+    enabled: sendableJwt(jwt),
   });
 }
 
@@ -90,21 +318,40 @@ export function useUser() {
  * Whether Core has confirmed the stored token, via the single request
  * [useUser] makes at the app root. Doesn't make a request of it's own
  * (`enabled: false`).
+ *
+ * False again as soon as Core refuses the token, though the user it
+ * loaded before stays cached: the queries waiting on this stop sending
+ * the refused token (each one would count against the auth rate limit).
+ * A sign out, also in another tab, drops the cached user
+ * ([useResetOnUserChange]).
  */
 export function useIsAuthenticated() {
-  return (
-    useQuery({
-      queryKey: USER_QUERY_KEY,
-      queryFn: () => komodo_client().getUser(),
-      enabled: false,
-    }).data !== undefined
-  );
+  const { data, error } = useQuery({ ...USER_QUERY, enabled: false });
+  // Also held off while another request was refused the token,
+  // until `GetUser` confirms it ([doubts]).
+  const doubted = useTokenDoubted();
+  return data !== undefined && !isRefusedToken(error) && !doubted;
 }
 
 export function useUserInvalidate() {
   const qc = useQueryClient();
   return () => {
     qc.invalidateQueries({ queryKey: USER_QUERY_KEY });
+  };
+}
+
+/**
+ * Asks Core for the user again, like [useUserInvalidate], but leaves
+ * a try already in progress (eg. retrying while Core doesn't answer)
+ * to go on with its backoff, rather than restarting it.
+ */
+export function useUserRecheck() {
+  const qc = useQueryClient();
+  return () => {
+    qc.invalidateQueries(
+      { queryKey: USER_QUERY_KEY },
+      { cancelRefetch: false },
+    );
   };
 }
 
@@ -126,7 +373,7 @@ export function useRead<
   return useQuery({
     ...config,
     queryKey: [type, params],
-    queryFn: () => komodo_client().read<T, R>(type, params),
+    queryFn: () => sendWithToken((client) => client.read<T, R>(type, params)),
     // Always apply the auth guard, even if config passes `enabled`.
     enabled: authenticated && config?.enabled !== false,
   });
@@ -222,6 +469,37 @@ function resyncAfterWrite(
   invalidateResourceReads(qc, resource);
 }
 
+/**
+ * Logs a failed request, and shows Core's error. The client rejects
+ * with a [RequestError], whose `error` is a string and `trace` a list
+ * of strings, also for a body which isn't Core's (eg. a proxy's).
+ */
+function showRequestError(
+  kind: "Write" | "Execute",
+  type: string,
+  e: RequestError | undefined,
+) {
+  console.log(`${kind} error:`, e);
+  const msg = e?.result?.error || "Unknown error. See console.";
+  // Skip the causes the message already shows.
+  const detail = e?.result?.trace
+    ?.filter((cause) => cause && !msg.includes(cause))
+    .map(capitalize)
+    .join(" | ");
+  let msg_log = capitalize(msg) + " | ";
+  if (detail) {
+    msg_log += detail + " | ";
+  }
+  notifications.show({
+    title: `${kind} request ${type} failed`,
+    message: `${msg_log}See console for details`,
+    color: "red",
+  });
+}
+
+const capitalize = (text: string) =>
+  text.charAt(0).toUpperCase() + text.slice(1);
+
 export function useWrite<
   T extends Types.WriteRequest["type"],
   R extends Extract<Types.WriteRequest, { type: T }>,
@@ -235,26 +513,14 @@ export function useWrite<
   return useMutation({
     ...config,
     mutationKey: [type],
-    mutationFn: (params: P) => komodo_client().write<T, R>(type, params),
+    mutationFn: (params: P) =>
+      sendWithToken((client) => client.write<T, R>(type, params)),
     onSuccess: (data, variables, ...args) => {
       resyncAfterWrite(qc, type, data, variables);
       (config?.onSuccess as any)?.(data, variables, ...args);
     },
-    onError: (e: { result: { error?: string; trace?: string[] } }, ...args) => {
-      console.log("Write error:", e);
-      const msg = e.result.error ?? "Unknown error. See console.";
-      const detail = e.result?.trace
-        ?.map((msg) => msg[0].toUpperCase() + msg.slice(1))
-        .join(" | ");
-      let msg_log = msg ? msg[0].toUpperCase() + msg.slice(1) + " | " : "";
-      if (detail) {
-        msg_log += detail + " | ";
-      }
-      notifications.show({
-        title: `Write request ${type} failed`,
-        message: `${msg_log}See console for details`,
-        color: "red",
-      });
+    onError: (e: RequestError, ...args) => {
+      showRequestError("Write", type, e);
       config?.onError && config.onError(e, ...args);
     },
   });
@@ -272,22 +538,10 @@ export function useExecute<
   return useMutation({
     ...config,
     mutationKey: [type],
-    mutationFn: (params: P) => komodo_client().execute<T, R>(type, params),
-    onError: (e: { result: { error?: string; trace?: string[] } }, ...args) => {
-      console.log("Execute error:", e);
-      const msg = e.result.error ?? "Unknown error. See console.";
-      const detail = e.result?.trace
-        ?.map((msg) => msg[0].toUpperCase() + msg.slice(1))
-        .join(" | ");
-      let msg_log = msg ? msg[0].toUpperCase() + msg.slice(1) + " | " : "";
-      if (detail) {
-        msg_log += detail + " | ";
-      }
-      notifications.show({
-        title: `Execute request ${type} failed`,
-        message: `${msg_log}See console for details`,
-        color: "red",
-      });
+    mutationFn: (params: P) =>
+      sendWithToken((client) => client.execute<T, R>(type, params)),
+    onError: (e: RequestError, ...args) => {
+      showRequestError("Execute", type, e);
       config?.onError && config.onError(e, ...args);
     },
   });
@@ -415,13 +669,13 @@ function batchedListItemFetch(
       (resolve, reject) => {
         setTimeout(() => {
           listItemBatches.delete(bucket);
-          komodo_client()
-            .read(`List${type}s`, {
+          sendWithToken((client) =>
+            client.read(`List${type}s`, {
               query: { names: [...names] },
               // limit: 0 so large batches aren't truncated to the default page size
               limit: 0,
-            })
-            .then(resolve, reject);
+            }),
+          ).then(resolve, reject);
         }, LIST_ITEM_BATCH_MS);
       },
     ).then((resources) => {

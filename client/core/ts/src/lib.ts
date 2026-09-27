@@ -4,7 +4,13 @@ import {
   ReadResponses,
   WriteResponses,
 } from "./responses.js";
-import { terminal_methods, TerminalCallbacks } from "./terminal.js";
+import {
+  requestFailed,
+  responseJson,
+  terminal_methods,
+  TerminalCallbacks,
+  RequestError,
+} from "./terminal.js";
 import {
   BatchExecutionResponse,
   ConnectTerminalQuery,
@@ -27,6 +33,7 @@ export type {
   ReadResponses,
   WriteResponses,
   TerminalCallbacks,
+  RequestError,
 };
 
 export type InitOptions =
@@ -59,61 +66,38 @@ export function KomodoClient(url: string, options: InitOptions) {
 
   const auth = MoghAuthClient(url + "/auth", state.jwt);
 
-  const request = <Params = undefined, Res = unknown>(
+  /** Rejects with a [RequestError]. */
+  const request = async <Params = undefined, Res = unknown>(
     path: "/user" | "/read" | "/execute" | "/write",
     type: string,
     params: Params,
     method = "POST",
-  ): Promise<Res> =>
-    new Promise(async (res, rej) => {
-      try {
-        let response = await fetch(`${url}${path}${type ? "/" + type : ""}`, {
-          method,
-          body: JSON.stringify(params),
-          headers: {
-            ...(state.jwt
+  ): Promise<Res> => {
+    let response: Response;
+    try {
+      response = await fetch(`${url}${path}${type ? "/" + type : ""}`, {
+        method,
+        body: JSON.stringify(params),
+        headers: {
+          ...(state.jwt
+            ? {
+                authorization: state.jwt,
+              }
+            : state.key && state.secret
               ? {
-                  authorization: state.jwt,
+                  "x-api-key": state.key,
+                  "x-api-secret": state.secret,
                 }
-              : state.key && state.secret
-                ? {
-                    "x-api-key": state.key,
-                    "x-api-secret": state.secret,
-                  }
-                : {}),
-            "content-type": "application/json",
-          },
-          credentials: "include",
-        });
-        if (response.status === 200) {
-          const body: Res = await response.json();
-          res(body);
-        } else {
-          try {
-            const result = await response.json();
-            rej({ status: response.status, result });
-          } catch (error) {
-            rej({
-              status: response.status,
-              result: {
-                error: "Failed to get response body",
-                trace: [JSON.stringify(error)],
-              },
-              error,
-            });
-          }
-        }
-      } catch (error) {
-        rej({
-          status: 1,
-          result: {
-            error: "Request failed with error",
-            trace: [JSON.stringify(error)],
-          },
-          error,
-        });
-      }
-    });
+              : {}),
+          "content-type": "application/json",
+        },
+        credentials: "include",
+      });
+    } catch (error) {
+      throw requestFailed(error);
+    }
+    return await responseJson<Res>(response);
+  };
 
   const getUser = async () =>
     await request<undefined, User>("/user", "", undefined, "GET");

@@ -18,15 +18,13 @@ import {
   Settings,
   User,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { MoghAuth } from "komodo_client";
-import { useRead, useUser } from "@/lib/hooks";
+import { useAccounts, useRead, useUser } from "@/lib/hooks";
 import { hexColorByIntention } from "mogh_ui";
 
 export default function UserDropdown() {
-  const [_, setRerender] = useState(false);
-  const rerender = () => setRerender((r) => !r);
   const [viewLogout, setViewLogout] = useState(false);
   const [open, _setOpen] = useState(false);
   const setOpen = (open: boolean) => {
@@ -37,7 +35,8 @@ export default function UserDropdown() {
   };
   const user = useUser().data;
   const avatar = userAvatar(user);
-  const accounts = MoghAuth.LOGIN_TOKENS!.accounts();
+  // Kept up to date with sign ins / outs in any tab.
+  const accounts = useAccounts();
   const nav = useNavigate();
   return (
     <Menu offset={13} opened={open} onChange={setOpen}>
@@ -89,7 +88,6 @@ export default function UserDropdown() {
               login={login}
               current_id={user?._id?.$oid}
               setOpen={setOpen}
-              rerender={rerender}
               viewLogout={viewLogout}
             />
           ))}
@@ -104,7 +102,7 @@ export default function UserDropdown() {
               onClick={() => {
                 setOpen(false);
                 nav(
-                  `/login?${new URLSearchParams({ backto: `${location.pathname}${location.search}`, disableAutoLogin: "true" })}`,
+                  `/login?${new URLSearchParams({ backto: `${location.pathname}${location.search}${location.hash}`, disableAutoLogin: "true" })}`,
                 );
               }}
             >
@@ -152,22 +150,18 @@ function Account({
   login,
   current_id: currentId,
   setOpen,
-  rerender,
   viewLogout,
 }: {
-  login: MoghAuth.Types.JwtResponse;
+  login: MoghAuth.LoginToken;
   current_id?: string;
   setOpen: (open: boolean) => void;
-  rerender: () => void;
   viewLogout: boolean;
 }) {
-  const userId = useMemo(
-    () => MoghAuth.extractUserIdFromJwt(login.jwt),
-    [login.jwt],
-  );
+  // The store keeps the user id next to each token.
+  const userId = login.user_id;
   const { data: user } = useRead(
     "GetUsername",
-    { user_id: userId! },
+    { user_id: userId },
     { enabled: !!userId },
   );
   if (!userId || !user) return;
@@ -214,12 +208,12 @@ function Account({
         <ActionIcon
           color="red"
           onClick={() => {
+            // Signs the user out in every tab. Another account
+            // leaves the list on its own (`useAccounts`).
             MoghAuth.LOGIN_TOKENS!.remove(userId);
             if (selected) {
               clearLocalDrafts();
               location.reload();
-            } else {
-              rerender();
             }
           }}
         >
