@@ -19,9 +19,9 @@ cmd = "cargo run -p komodo_periphery --release -- -c .dev/periphery.config.toml 
 alias = "ni"
 description = "downloads latest javacript dependencies for client and ui"
 cmd = """
-cd client/core/ts && npm install && \
-cd ../../../docsite && npm install && \
-cd ../ui && npm install
+cd client/core/ts && npm install --prefer-online && \
+cd ../../../docsite && npm install --prefer-online && \
+cd ../ui && npm install --prefer-online
 """
 
 [gen-resource-schema]

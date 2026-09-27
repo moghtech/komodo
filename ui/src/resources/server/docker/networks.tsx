@@ -57,7 +57,7 @@ export default function ServerNetworks({
           selectKey: ({ name }) => `${id} ${name}`,
           state: selectionState,
           // System networks (and unnamed ones) cannot be deleted.
-          disableRow: (row) =>
+          canSelectRow: (row) =>
             !!row.original.name &&
             !["none", "host", "bridge"].includes(row.original.name),
         }}

@@ -30,25 +30,25 @@ git = { path = "lib/git" }
 
 # MOGH
 slack = { version = "2.0.0", package = "slack_client_rs", default-features = false, features = ["rustls"] }
-mogh_error = { version = "1.0.6", default-features = false }
+mogh_error = { version = "1.1.0", default-features = false }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
-mogh_auth_client = "4.2.1"
-mogh_auth_server = "4.2.4"
-mogh_secret_file = "1.1.0"
+mogh_auth_client = "6.0.0"
+mogh_auth_server = "6.0.0"
+mogh_secret_file = "1.3.0"
 mogh_validations = "1.0.3"
-mogh_rate_limit = "2.1.0"
+mogh_rate_limit = "2.2.1"
 partial_derive2 = "0.5.0"
-mongo_indexed = "2.1.0"
+mongo_indexed = "2.2.0"
 mogh_resolver = "1.0.1"
 mogh_config = "2.0.3"
-mogh_logger = "1.4.2"
-mogh_server = "1.7.1"
+mogh_logger = "1.5.0"
+mogh_server = "2.1.0"
 toml_pretty = "2.0.0"
-mogh_cache = "1.1.3"
-mogh_pki = "1.2.0"
+mogh_cache = "1.2.0"
+mogh_pki = "2.0.2"
 mogh_encryption = "2.1.0"
-mungos = "3.7.0"
+mungos = "3.9.1"
 svi = "1.2.0"
 
 # ASYNC
@@ -120,7 +120,7 @@ shlex = "2.0.1"
 
 # CLOUD
 aws-config = "1.12.0"
-aws-sdk-ec2 = "1.263.0"
+aws-sdk-ec2 = "1.264.0"
 aws-credential-types = "1.3.0"
 
 ## CRON
@@ -133,7 +133,7 @@ croner = "4.0.0"
 async-compression = { version = "0.4.48", features = ["tokio", "gzip"] }
 schemars = { version = "1.2.2", features = ["indexmap2"] }
 derive_builder = "0.20.2"
-comfy-table = "8.0.0"
+comfy-table = "8.0.1"
 typeshare = "1.0.5"
 wildcard = "0.3.0"
 colored = "3.1.1"

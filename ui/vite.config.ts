@@ -23,6 +23,12 @@ export default defineConfig({
         replacement: "monaco-editor/$1",
       },
     ],
+    // One copy of each package shared with mogh_ui and komodo_client,
+    // also while they are linked (npm link / file:), whose own
+    // node_modules would otherwise be used for their imports. This
+    // matters most for mogh_auth_client: its `LOGIN_TOKENS` store keeps
+    // this tab's current user in memory, so the app, komodo_client and
+    // mogh_ui have to share the one instance.
     dedupe: [
       "@mantine/core",
       "@mantine/form",
@@ -35,19 +41,23 @@ export default defineConfig({
       "mogh_auth_client",
       "monaco-editor",
       "monaco-yaml",
+      "prettier",
       "react",
       "react-dom",
       "react-router-dom",
     ],
   },
   optimizeDeps: {
+    // mogh_ui ships ESM source for a bundler (`.module.scss`, Monaco's
+    // `?worker` imports, extensionless relative imports), which the dep
+    // optimizer can't prebundle: Vite serves it as source.
     exclude: ["mogh_ui"],
     // path-browserify is a CJS dep of monaco-yaml's yaml.worker. Vite's dep
     // scanner doesn't traverse `?worker` graphs, so without this it gets
     // served raw ("module is not defined" inside the worker). Force it
     // through prebundling to get CJS -> ESM interop.
     // @mantine/form and @tanstack/react-table are runtime-imported only via
-    // the excluded (linked) mogh_ui — app src imports of react-table are
+    // the excluded mogh_ui — app src imports of react-table are
     // type-only, which the scanner erases — so they get served raw and their
     // nested CJS deps (fast-deep-equal, use-sync-external-store) break with
     // "does not provide an export named ...". Prebundling the packages

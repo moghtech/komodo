@@ -10,13 +10,13 @@
     "build-client": "cd ../client/core/ts && npm install && npm run build"
   },
   "dependencies": {
-    "@mantine/core": "^9.6.2",
-    "@mantine/form": "^9.6.2",
-    "@mantine/hooks": "^9.6.2",
-    "@mantine/notifications": "^9.6.2",
-    "@mantine/spotlight": "^9.6.2",
+    "@mantine/core": "^9.6.3",
+    "@mantine/form": "^9.6.3",
+    "@mantine/hooks": "^9.6.3",
+    "@mantine/notifications": "^9.6.3",
+    "@mantine/spotlight": "^9.6.3",
     "@monaco-editor/react": "^4.7.0",
-    "@tanstack/react-query": "^5.103.2",
+    "@tanstack/react-query": "^5.104.0",
     "@tanstack/react-table": "^9.2.4",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
@@ -25,10 +25,10 @@
     "jotai-family": "^1.1.0",
     "jotai-location": "^0.6.2",
     "komodo_client": "file:../client/core/ts",
-    "lucide-react": "^1.47.0",
-    "mogh_auth_client": "^4.2.0",
-    "mogh_ui": "^2.1.2",
-    "monaco-editor": "^0.56.0",
+    "lucide-react": "^1.48.0",
+    "mogh_auth_client": "^6.0.0",
+    "mogh_ui": "^3.0.5",
+    "monaco-editor": "^0.57.0",
     "monaco-yaml": "^5.5.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
@@ -40,19 +40,19 @@
     "shell-quote": "^1.10.0"
   },
   "devDependencies": {
-    "@types/node": "^26.5.1",
+    "@types/node": "^26.6.3",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@types/sanitize-html": "^2.16.1",
     "@types/shell-quote": "^1.7.5",
     "@vitejs/plugin-react": "^6.1.1",
-    "dotenv": "^17.4.2",
+    "dotenv": "^18.0.4",
     "postcss": "^8.5.28",
     "postcss-preset-mantine": "^1.18.0",
     "postcss-simple-vars": "^7.0.1",
-    "sass-embedded": "^1.104.0",
+    "sass-embedded": "^1.105.0",
     "typescript": "^7.0.2",
-    "vite": "^8.2.2"
+    "vite": "^8.3.1"
   },
   "engines": {
     "node": ">=26"
