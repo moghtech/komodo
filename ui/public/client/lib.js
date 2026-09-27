@@ -1,5 +1,5 @@
 import { MoghAuthClient } from "npm:mogh_auth_client";
-import { terminal_methods } from "./terminal.js";
+import { requestFailed, responseJson, terminal_methods, } from "./terminal.js";
 import { UpdateStatus, } from "./types.js";
 export * as MoghAuth from "npm:mogh_auth_client";
 export * as Types from "./types.js";
@@ -20,9 +20,11 @@ export function KomodoClient(url, options) {
         secret: options.type === "api-key" ? options.params.secret : undefined,
     };
     const auth = MoghAuthClient(url + "/auth", state.jwt);
-    const request = (path, type, params, method = "POST") => new Promise(async (res, rej) => {
+    /** Rejects with a [RequestError]. */
+    const request = async (path, type, params, method = "POST") => {
+        let response;
         try {
-            let response = await fetch(`${url}${path}${type ? "/" + type : ""}`, {
+            response = await fetch(`${url}${path}${type ? "/" + type : ""}`, {
                 method,
                 body: JSON.stringify(params),
                 headers: {
@@ -40,38 +42,12 @@ export function KomodoClient(url, options) {
                 },
                 credentials: "include",
             });
-            if (response.status === 200) {
-                const body = await response.json();
-                res(body);
-            }
-            else {
-                try {
-                    const result = await response.json();
-                    rej({ status: response.status, result });
-                }
-                catch (error) {
-                    rej({
-                        status: response.status,
-                        result: {
-                            error: "Failed to get response body",
-                            trace: [JSON.stringify(error)],
-                        },
-                        error,
-                    });
-                }
-            }
         }
         catch (error) {
-            rej({
-                status: 1,
-                result: {
-                    error: "Request failed with error",
-                    trace: [JSON.stringify(error)],
-                },
-                error,
-            });
+            throw requestFailed(error);
         }
-    });
+        return await responseJson(response);
+    };
     const getUser = async () => await request("/user", "", undefined, "GET");
     const read = async (type, params) => await request("/read", type, params);
     const write = async (type, params) => await request("/write", type, params);

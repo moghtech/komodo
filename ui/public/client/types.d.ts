@@ -520,6 +520,7 @@ export declare enum Operation {
     GlobalAutoUpdate = "GlobalAutoUpdate",
     RotateAllServerKeys = "RotateAllServerKeys",
     RotateCoreKeys = "RotateCoreKeys",
+    RotateEncryptionKey = "RotateEncryptionKey",
     CreateVariable = "CreateVariable",
     UpdateVariableValue = "UpdateVariableValue",
     DeleteVariable = "DeleteVariable",
@@ -1145,6 +1146,9 @@ export type Execution =
     type: "RotateCoreKeys";
     params: RotateCoreKeys;
 } | {
+    type: "RotateEncryptionKey";
+    params: RotateEncryptionKey;
+} | {
     type: "Sleep";
     params: Sleep;
 };
@@ -1392,7 +1396,11 @@ export interface User {
     _id?: MongoId;
     /** The globally unique username for the user. */
     username: string;
-    /** Whether user is enabled / able to access the api. */
+    /**
+     * Whether user is enabled / able to access the api.
+     * A Workload user is enabled while its trusted issuer
+     * rule and the issuer are.
+     */
     enabled?: boolean;
     /** Can give / take other users admin priviledges. */
     super_admin?: boolean;
@@ -8809,7 +8817,7 @@ export interface ListActions {
  * - Repos: `Cloning`, `Pulling`, `Building`
  * - Procedures: `Running`
  * - Actions: `Running`
- * - In progress `GlobalAutoUpdate` updates (admins, or all users in transparent mode)
+ * - In progress `GlobalAutoUpdate` updates (admins only)
  */
 export interface ListActiveResources {
 }
@@ -8864,7 +8872,7 @@ export interface ListActiveResourcesResponse {
     actions: ActionListItem[];
     /**
      * `GlobalAutoUpdate` updates which are `InProgress`.
-     * Only populated for admins (or in transparent mode).
+     * Only populated for admins.
      */
     global_auto_updates: UpdateListItem[];
 }
@@ -8935,6 +8943,10 @@ export interface ListAlerts {
      * }
      * ```
      * This will filter to only include open alerts that have CRITICAL level on those two servers.
+     *
+     * For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
+     * `$regex`, `$elemMatch`): operators evaluating expressions
+     * (`$expr`, `$where`, `$function`...) are refused with `400`.
      */
     query?: MongoDocument;
     /**
@@ -10026,6 +10038,12 @@ export interface ListSystemProcesses {
  * Response: [ListTagsResponse].
  */
 export interface ListTags {
+    /**
+     * An optional mongo query to filter the tags.
+     * For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
+     * `$regex`, `$elemMatch`): operators evaluating expressions
+     * (`$expr`, `$where`, `$function`...) are refused with `400`.
+     */
     query?: MongoDocument;
 }
 export declare enum TerminalSortBy {
@@ -10083,7 +10101,12 @@ export interface ListTerminals {
  * More recent updates will be returned first.
  */
 export interface ListUpdates {
-    /** An optional mongo query to filter the updates. */
+    /**
+     * An optional mongo query to filter the updates.
+     * For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
+     * `$regex`, `$elemMatch`): operators evaluating expressions
+     * (`$expr`, `$where`, `$function`...) are refused with `400`.
+     */
     query?: MongoDocument;
     /**
      * Page of updates. Default is 0, which is the most recent data.
@@ -10634,6 +10657,26 @@ export interface RotateCoreKeys {
     force?: boolean;
 }
 /**
+ * **Admin only.** Rotates the database encryption key
+ * when `encryption_key` is a `file:` path (the default).
+ * Response: [Update].
+ *
+ * Generates a new key, writes it to the key file, keeps the
+ * previous key at `<key file>.old`, and re-encrypts every
+ * stored secret under the new key. Back up the new key file
+ * afterwards. The previous key at `<key file>.old` is needed to
+ * restore database backups taken before the rotation.
+ *
+ * A key given directly in the config is rotated through the
+ * config instead: set `last_encryption_key` to the current key and
+ * `encryption_key` to the new one, then restart Core.
+ *
+ * Other Core replicas sharing the key file must be restarted
+ * after the rotation.
+ */
+export interface RotateEncryptionKey {
+}
+/**
  * Rotates the private / public keys for the server.
  * Response: [Update]
  */
@@ -10723,7 +10766,11 @@ export interface RunProcedure {
     /** Id or name */
     procedure: string;
 }
-/** Runs a one-time command against a service using `docker compose run`. Response: [Update] */
+/**
+ * Runs a one-time command against a service using `docker compose run`.
+ * Requires Execute on the Stack and Terminal permission.
+ * Response: [Update]
+ */
 export interface RunStackService {
     /** Id or name */
     stack: string;
@@ -11478,7 +11525,11 @@ export interface UpdateUserAdmin {
 export interface UpdateUserBasePermissions {
     /** The target user. */
     user_id: string;
-    /** If specified, will update users enabled state. */
+    /**
+     * If specified, will update users enabled state.
+     * Refused for Workload users: their trusted issuer rule
+     * (and its issuer) define whether they are enabled.
+     */
     enabled?: boolean;
     /** If specified, will update user's ability to create servers. */
     create_servers?: boolean;
@@ -11805,6 +11856,9 @@ export type ExecuteRequest = {
 } | {
     type: "RotateCoreKeys";
     params: RotateCoreKeys;
+} | {
+    type: "RotateEncryptionKey";
+    params: RotateEncryptionKey;
 };
 /**
  * One representative IANA zone for each distinct base UTC offset in the tz database.

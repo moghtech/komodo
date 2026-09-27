@@ -1,9 +1,9 @@
 import { ExecuteResponses, ReadResponses, WriteResponses } from "./responses.js";
-import { TerminalCallbacks } from "./terminal.js";
+import { TerminalCallbacks, RequestError } from "./terminal.js";
 import { ConnectTerminalQuery, ExecuteRequest, ExecuteTerminalBody, ReadRequest, Update, UpdateListItem, User, WriteRequest } from "./types.js";
 export * as MoghAuth from "npm:mogh_auth_client";
 export * as Types from "./types.js";
-export type { ExecuteResponses, ReadResponses, WriteResponses, TerminalCallbacks, };
+export type { ExecuteResponses, ReadResponses, WriteResponses, TerminalCallbacks, RequestError, };
 export type InitOptions = {
     type: "jwt";
     params: {

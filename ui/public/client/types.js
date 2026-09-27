@@ -192,6 +192,7 @@ export var Operation;
     Operation["GlobalAutoUpdate"] = "GlobalAutoUpdate";
     Operation["RotateAllServerKeys"] = "RotateAllServerKeys";
     Operation["RotateCoreKeys"] = "RotateCoreKeys";
+    Operation["RotateEncryptionKey"] = "RotateEncryptionKey";
     Operation["CreateVariable"] = "CreateVariable";
     Operation["UpdateVariableValue"] = "UpdateVariableValue";
     Operation["DeleteVariable"] = "DeleteVariable";
