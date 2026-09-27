@@ -13,7 +13,7 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  config::core_config,
+  helpers::status::{NotFoundContext as _, request_object_id},
   permission::{
     check_user_target_access, user_resource_target_query,
   },
@@ -63,11 +63,14 @@ impl Resolve<ReadArgs> for GetAlert {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetAlertResponse> {
+    request_object_id(&self.id)?;
     let alert = find_one_by_id(&db_client().alerts, &self.id)
       .await
       .context("failed to query db for alert")?
-      .context("no alert found with given id")?;
-    if user.admin || core_config().transparent_mode {
+      .not_found_context("no alert found with given id")?;
+    // Transparent mode is applied by the target check,
+    // which keeps System targets admin only.
+    if user.admin {
       return Ok(alert);
     }
     check_user_target_access(

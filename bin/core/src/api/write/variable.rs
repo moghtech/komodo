@@ -13,7 +13,7 @@ use crate::{
   helpers::{
     query::{
       get_stored_variable, get_variable, open_variable,
-      stored_variable_value,
+      open_variable_or_redact, stored_variable_value,
     },
     update::{add_update, make_update},
     validations::{validate_variable_name, validate_variable_value},
@@ -227,13 +227,15 @@ impl Resolve<WriteArgs> for UpdateVariableIsSecret {
     let stored = get_stored_variable(&self.name).await?;
     if stored.is_secret == self.is_secret {
       let mut variable = stored;
-      open_variable(&mut variable)?;
+      open_variable_or_redact(&mut variable);
       return Ok(variable);
     }
 
     // The value is encrypted if and only if the variable is secret.
     let mut variable = stored.clone();
-    open_variable(&mut variable)?;
+    open_variable(&mut variable).context(
+      "The current value can't be decrypted. Set a new value first.",
+    )?;
     let value = stored_variable_value(
       &self.name,
       &variable.value,

@@ -63,6 +63,9 @@ pub fn list_updates() {}
 #[error(mogh_error::Error)]
 pub struct ListUpdates {
   /// An optional mongo query to filter the updates.
+  /// For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
+  /// `$regex`, `$elemMatch`): operators evaluating expressions
+  /// (`$expr`, `$where`, `$function`...) are refused with `400`.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<serde_json::Value>))]
   pub query: Option<MongoDocument>,
   /// Page of updates. Default is 0, which is the most recent data.

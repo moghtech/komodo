@@ -9,7 +9,10 @@ use komodo_client::{
 };
 use mogh_resolver::Resolve;
 
-use crate::{helpers::query::get_tag, state::db_client};
+use crate::{
+  helpers::query::{check_user_query, get_tag},
+  state::db_client,
+};
 
 use super::ReadArgs;
 
@@ -22,8 +25,13 @@ impl Resolve<ReadArgs> for GetTag {
 impl Resolve<ReadArgs> for ListTags {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Vec<Tag>> {
+    if !user.admin
+      && let Some(query) = &self.query
+    {
+      check_user_query(query)?;
+    }
     let res = find_collect(
       &db_client().tags,
       self.query,

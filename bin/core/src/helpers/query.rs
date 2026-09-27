@@ -4,7 +4,7 @@ use anyhow::{Context, anyhow};
 use database::mungos::{
   find::find_collect,
   mongodb::{
-    bson::{Document, doc, oid::ObjectId},
+    bson::{Bson, Document, doc, oid::ObjectId},
     options::{FindOneOptions, FindOptions},
   },
 };
@@ -38,7 +38,12 @@ use komodo_client::{
 use crate::{
   config::core_config,
   encryption::{self, VARIABLE_VALUE},
-  helpers::swarm::swarm_request,
+  helpers::{
+    status::{
+      NotFoundContext as _, bad_request, forbidden, unmark_not_found,
+    },
+    swarm::swarm_request,
+  },
   permission::get_user_permission_on_resource,
   resource::{self, KomodoResource},
   stack::compose_container_match_regex,
@@ -49,17 +54,84 @@ use crate::{
   },
 };
 
+/// The query operators a non admin's raw query (the `query` of
+/// ListUpdates, ListAlerts and ListTags) may use: matching on values.
+/// The others evaluate expressions (`$expr`, `$where`, `$function`,
+/// ...), which MongoDB may run on documents the permission filter
+/// excludes before it excludes them: one which fails to evaluate
+/// aborts the query with an error carrying its contents.
+const USER_QUERY_OPERATORS: &[&str] = &[
+  "$and",
+  "$or",
+  "$nor",
+  "$not",
+  "$eq",
+  "$ne",
+  "$gt",
+  "$gte",
+  "$lt",
+  "$lte",
+  "$in",
+  "$nin",
+  "$exists",
+  "$regex",
+  "$options",
+  "$elemMatch",
+  "$all",
+  "$size",
+  "$type",
+];
+
+/// Refuses (`400`) a raw query from a non admin using an operator
+/// outside [USER_QUERY_OPERATORS], or JavaScript.
+pub fn check_user_query(query: &Document) -> anyhow::Result<()> {
+  for (key, value) in query {
+    // The driver can't send these (BSON keys end at NUL).
+    if key.contains('\0') {
+      return Err(bad_request("Query keys can't contain NUL"));
+    }
+    if key.starts_with('$')
+      && !USER_QUERY_OPERATORS.contains(&key.as_str())
+    {
+      return Err(bad_request(format!(
+        "Query operator '{key}' is not supported"
+      )));
+    }
+    check_user_query_value(value)?;
+  }
+  Ok(())
+}
+
+fn check_user_query_value(value: &Bson) -> anyhow::Result<()> {
+  match value {
+    Bson::Document(query) => check_user_query(query),
+    Bson::Array(values) => {
+      values.iter().try_for_each(check_user_query_value)
+    }
+    Bson::JavaScriptCode(_) | Bson::JavaScriptCodeWithScope(_) => {
+      Err(bad_request("JavaScript is not supported in queries"))
+    }
+    _ => Ok(()),
+  }
+}
+
 // user: Id or username
 pub async fn get_user(user: &str) -> anyhow::Result<User> {
+  find_user(user).await?.with_not_found_context(|| {
+    format!("No user found matching '{user}'")
+  })
+}
+
+/// [get_user], `None` when there is no such user.
+pub async fn find_user(user: &str) -> anyhow::Result<Option<User>> {
   if let Some(user) = admin_service_user(user) {
-    return Ok(user);
+    return Ok(Some(user));
   }
   db_client()
     .users
     .find_one(id_or_username_filter(user))
     .await
-    .context("Failed to query mongo for user")?
-    .with_context(|| format!("No user found matching '{user}'"))
+    .context("Failed to query mongo for user")
 }
 
 pub async fn get_swarm_reachability(
@@ -358,7 +430,9 @@ pub async fn get_tag(id_or_name: &str) -> anyhow::Result<Tag> {
     .find_one(query)
     .await
     .context("failed to query mongo for tag")?
-    .with_context(|| format!("no tag found matching {id_or_name}"))
+    .with_not_found_context(|| {
+      format!("no tag found matching {id_or_name}")
+    })
 }
 
 pub async fn get_tag_check_owner(
@@ -369,7 +443,7 @@ pub async fn get_tag_check_owner(
   if user.admin || tag.owner == user.id {
     return Ok(tag);
   }
-  Err(anyhow!("user must be tag owner or admin"))
+  Err(forbidden("User must be tag owner or admin"))
 }
 
 pub async fn get_all_tags(
@@ -501,19 +575,23 @@ pub async fn get_stored_variable(
     .find_one(doc! { "name": &name })
     .await
     .context("failed at call to db")?
-    .with_context(|| {
+    .with_not_found_context(|| {
       format!("no variable found with given name: {name}")
     })
 }
 
-/// The variable with its value decrypted.
+/// The variable with its value decrypted. A secret value which
+/// can't be decrypted is shown as the redacted placeholder
+/// (see [open_variable_or_redact]).
 pub async fn get_variable(name: &str) -> anyhow::Result<Variable> {
   let mut variable = get_stored_variable(name).await?;
-  open_variable(&mut variable)?;
+  open_variable_or_redact(&mut variable);
   Ok(variable)
 }
 
-/// All variables with their values decrypted.
+/// All variables with their values decrypted. Secret values which
+/// can't be decrypted are shown as the redacted placeholder
+/// (see [open_variable_or_redact]).
 pub async fn list_variables(
   options: impl Into<Option<FindOptions>>,
 ) -> anyhow::Result<Vec<Variable>> {
@@ -522,9 +600,29 @@ pub async fn list_variables(
       .await
       .context("Failed to query database for variables")?;
   for variable in &mut variables {
-    open_variable(variable)?;
+    open_variable_or_redact(variable);
   }
   Ok(variables)
+}
+
+/// Decrypts the value of a variable read from the database.
+/// A secret value which can't be decrypted (corrupt, or edited
+/// directly on the database) is logged and replaced by the
+/// redacted placeholder, rather than failing every read of the
+/// variables with it. It can then be fixed by setting a new value.
+/// Returns whether the value was decrypted.
+pub fn open_variable_or_redact(variable: &mut Variable) -> bool {
+  match open_variable(variable) {
+    Ok(()) => true,
+    Err(e) => {
+      error!(
+        "Secret Variable '{}' can't be decrypted, set a new value for it | {e:#}",
+        variable.name
+      );
+      variable.value = database::encryption::REDACTED.to_string();
+      false
+    }
+  }
 }
 
 /// Decrypts the value of a variable read from the database.
@@ -584,7 +682,16 @@ pub struct VariablesAndSecrets {
 
 pub async fn get_variables_and_secrets()
 -> anyhow::Result<VariablesAndSecrets> {
-  let variables = list_variables(None).await?;
+  // A secret which can't be decrypted is left out, so it is never
+  // interpolated as the placeholder. Its '[[NAME]]' stays unresolved.
+  let variables = find_collect(&db_client().variables, None, None)
+    .await
+    .context("Failed to query database for variables")?
+    .into_iter()
+    .filter_map(|mut variable| {
+      open_variable_or_redact(&mut variable).then_some(variable)
+    })
+    .collect::<Vec<_>>();
   let mut secrets = core_config().secrets.clone();
 
   // extend secrets with secret variables
@@ -659,12 +766,13 @@ pub async fn get_procedure_state(id: &String) -> ProcedureState {
 
 /// Get's a resource's assigned swarm or server, with swarm taking precedence.
 /// Makes sure the target is reachable before passing along for commands.
+/// The ids are stored on the resource, so a missing one is no `404`.
 pub async fn get_swarm_or_server(
   swarm_id: &str,
   server_id: &str,
 ) -> anyhow::Result<SwarmOrServer> {
   if !swarm_id.is_empty() {
-    let swarm = resource::get::<Swarm>(swarm_id).await?;
+    let swarm = resource::get_stored::<Swarm>(swarm_id).await?;
 
     // Errors if not reachable, and returns the error
     get_swarm_reachability(&swarm).await?;
@@ -676,7 +784,9 @@ pub async fn get_swarm_or_server(
     return Ok(SwarmOrServer::None);
   }
 
-  let (server, state) = get_server_with_state(server_id).await?;
+  let (server, state) = get_server_with_state(server_id)
+    .await
+    .map_err(unmark_not_found)?;
 
   if state != ServerState::Ok {
     return Err(anyhow!(
@@ -725,6 +835,51 @@ mod tests {
   };
 
   use super::*;
+
+  #[test]
+  fn user_queries_only_match_values() {
+    // What the UI sends.
+    check_user_query(&doc! {
+      "$or": [
+        { "target.type": "Stack", "target.id": "a" },
+        {
+          "target.type": "Build",
+          "operation": { "$in": ["RunBuild", "CancelBuild"] },
+        },
+      ]
+    })
+    .unwrap();
+    check_user_query(&doc! {
+      "logs": { "$elemMatch": { "stage": { "$regex": "^dep", "$options": "i" } } },
+      "end_ts": { "$exists": true, "$gte": 1 },
+    })
+    .unwrap();
+    for query in [
+      doc! { "$expr": { "$eq": ["$target.type", "System"] } },
+      doc! { "$or": [{ "_id": null }, { "$where": "sleep(1)" }] },
+      doc! { "target": { "$not": { "$expr": true } } },
+      doc! { "$and": [{ "logs": [{ "$function": {} }] }] },
+      doc! { "$jsonSchema": {} },
+      doc! { "$comment": "x" },
+    ] {
+      let e = check_user_query(&query).unwrap_err();
+      assert!(
+        e.downcast_ref::<crate::helpers::status::BadRequest>()
+          .is_some(),
+        "{query}"
+      );
+    }
+    let e = check_user_query(&doc! {
+      "operator": Bson::JavaScriptCode(String::from("1")),
+    })
+    .unwrap_err();
+    assert_eq!(
+      e.to_string(),
+      "JavaScript is not supported in queries"
+    );
+    let e = check_user_query(&doc! { "a\0b": 1 }).unwrap_err();
+    assert_eq!(e.to_string(), "Query keys can't contain NUL");
+  }
 
   fn service(name: &str) -> StackServiceNames {
     StackServiceNames {

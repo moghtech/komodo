@@ -17,9 +17,10 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  config::core_config,
+  helpers::status::{NotFoundContext as _, request_object_id},
   permission::{
-    check_user_target_access, user_resource_target_query,
+    check_user_target_access, is_own_send_alert,
+    user_resource_target_query,
   },
   state::db_client,
 };
@@ -110,11 +111,21 @@ impl Resolve<ReadArgs> for GetUpdate {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Update> {
+    request_object_id(&self.id)?;
     let update = find_one_by_id(&db_client().updates, &self.id)
       .await
       .context("failed to query to db")?
-      .context("no update exists with given id")?;
-    if user.admin || core_config().transparent_mode {
+      .not_found_context("no update exists with given id")?;
+    // Transparent mode is applied by the target check,
+    // which keeps System targets admin only.
+    if user.admin
+      || is_own_send_alert(
+        &update.target,
+        update.operation,
+        &update.operator,
+        user,
+      )
+    {
       return Ok(update);
     }
     check_user_target_access(

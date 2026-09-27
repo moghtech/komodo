@@ -1,6 +1,6 @@
 use std::{collections::HashMap, future::Future};
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use database::{
   bson::Document, mongo_indexed::doc, mungos::find::find_collect,
 };
@@ -9,7 +9,7 @@ use indexmap::IndexSet;
 use komodo_client::{
   api::read::GetPermission,
   entities::{
-    ResourceTarget,
+    Operation, ResourceTarget,
     action::Action,
     alerter::Alerter,
     build::Build,
@@ -34,7 +34,12 @@ use mogh_resolver::Resolve;
 use crate::{
   api::read::ReadArgs,
   config::core_config,
-  helpers::query::{get_user_user_groups, user_target_query},
+  helpers::{
+    query::{
+      check_user_query, get_user_user_groups, user_target_query,
+    },
+    status::{NotFound, forbidden},
+  },
   resource::{KomodoResource, get, list_all_resources},
   state::db_client,
 };
@@ -68,19 +73,26 @@ pub async fn get_check_permissions<T: KomodoResource>(
   if user_permissions.fulfills(&required_permissions) {
     Ok(resource)
   } else {
-    Err(anyhow!(
+    Err(forbidden(format!(
       "User does not have required permissions on this {}. Must have at least {} permissions{}",
       T::resource_type(),
       required_permissions.level,
-      if required_permissions.specific.is_empty() {
-        String::new()
-      } else {
-        format!(
-          ", as well as these specific permissions: [{}]",
-          required_permissions.specifics_for_log()
-        )
-      }
-    ))
+      required_specifics_for_log(&required_permissions)
+    )))
+  }
+}
+
+/// Ends the `403` message listing what's required.
+fn required_specifics_for_log(
+  required: &PermissionLevelAndSpecifics,
+) -> String {
+  if required.specific.is_empty() {
+    String::new()
+  } else {
+    format!(
+      ", as well as these specific permissions: [{}]",
+      required.specifics_for_log()
+    )
   }
 }
 
@@ -101,14 +113,7 @@ pub fn get_user_permission_on_resource<'a, T: KomodoResource>(
       // Ensure target is actually assigned
       && !additional_target.is_empty()
     {
-      GetPermission {
-        target: additional_target,
-      }
-      .resolve(&ReadArgs { user: user.clone() })
-      .await
-      .map_err(|e| e.error)
-      .context("failed to get user permission on additional target")?
-      .specific
+      inherited_specific(user, additional_target).await?
     } else {
       IndexSet::new()
     };
@@ -176,6 +181,31 @@ pub fn get_user_permission_on_resource<'a, T: KomodoResource>(
     });
     Ok(permission)
   })
+}
+
+/// The user's specific permissions on the target a resource inherits
+/// them from (see [KomodoResource::inherit_specific_permissions_from]).
+/// A target which is gone (eg. a deleted Swarm still attached to a
+/// Stack) passes on none.
+async fn inherited_specific(
+  user: &User,
+  target: ResourceTarget,
+) -> anyhow::Result<IndexSet<SpecificPermission>> {
+  match (GetPermission { target })
+    .resolve(&ReadArgs { user: user.clone() })
+    .await
+  {
+    Ok(permission) => Ok(permission.specific),
+    Err(e) if e.error.downcast_ref::<NotFound>().is_some() => {
+      debug!("Inheriting no permissions | {:#}", e.error);
+      Ok(IndexSet::new())
+    }
+    Err(e) => {
+      Err(e.error.context(
+        "failed to get user permission on additional target",
+      ))
+    }
+  }
 }
 
 /// Precomputed user permissions for listing resources of a type.
@@ -320,18 +350,9 @@ impl ListPermits {
     {
       Some(specific) => specific,
       None => {
-        let specific = GetPermission {
-          target: additional_target.clone(),
-        }
-        .resolve(&ReadArgs {
-          user: fine.user.clone(),
-        })
-        .await
-        .map_err(|e| e.error)
-        .context(
-          "failed to get user permission on additional target",
-        )?
-        .specific;
+        let specific =
+          inherited_specific(&fine.user, additional_target.clone())
+            .await?;
         fine
           .additional_specific_cache
           .insert(additional_target, specific.clone());
@@ -451,13 +472,59 @@ pub async fn list_resource_ids_for_user<T: KomodoResource>(
   Ok(Some(ids))
 }
 
-/// Usable for Update and Alert queries.
+/// Whether the Update is of a `SendAlert` the user ran. It is the
+/// only execution on `System` open to non admins, who can follow its
+/// Update (eg. `km execute send-alert` polls it). The other Updates
+/// of `System` stay admin only.
+pub fn is_own_send_alert(
+  target: &ResourceTarget,
+  operation: Operation,
+  operator: &str,
+  user: &User,
+) -> bool {
+  matches!(target, ResourceTarget::System(_))
+    && operation == Operation::SendAlert
+    && operator == user.id
+}
+
+/// Matches the Updates [is_own_send_alert] allows. Never matches
+/// an Alert (they have no operation).
+fn own_send_alert_query(user: &User) -> Document {
+  doc! {
+    "target.type": "System",
+    "operation": Operation::SendAlert.to_string(),
+    "operator": &user.id,
+  }
+}
+
+/// Usable for Update and Alert queries. A target which was deleted
+/// matches only by a permission on every resource of its type, as
+/// with [check_user_target_access]. System targets (maintenance,
+/// variables, providers, users...) only match for admins, also in
+/// transparent mode, which covers the resources, except the user's
+/// own `SendAlert` Updates ([is_own_send_alert]). A non admin's
+/// `incoming_query` may only match on values ([check_user_query]).
 pub async fn user_resource_target_query(
   user: &User,
   incoming_query: Option<Document>,
 ) -> anyhow::Result<Option<Document>> {
-  if user.admin || core_config().transparent_mode {
-    Ok(incoming_query)
+  if user.admin {
+    return Ok(incoming_query);
+  }
+  if let Some(query) = &incoming_query {
+    check_user_query(query)?;
+  }
+  if core_config().transparent_mode {
+    let visible = doc! {
+      "$or": [
+        { "target.type": { "$ne": "System" } },
+        own_send_alert_query(user),
+      ]
+    };
+    Ok(Some(match incoming_query {
+      Some(query) => doc! { "$and": [visible, query] },
+      None => visible,
+    }))
   } else {
     let swarm_query = list_resource_ids_for_user::<Swarm>(
       None,
@@ -645,6 +712,7 @@ pub async fn user_resource_target_query(
               builder_query,
               alerter_query,
               resource_sync_query,
+              own_send_alert_query(user),
             ]
           },
           query
@@ -664,6 +732,7 @@ pub async fn user_resource_target_query(
           builder_query,
           alerter_query,
           resource_sync_query,
+          own_send_alert_query(user),
         ]
       }
     };
@@ -672,81 +741,89 @@ pub async fn user_resource_target_query(
   }
 }
 
+/// Check the user's access to the target stored on an Update or
+/// Alert, agreeing with what the Update and Alert lists show
+/// ([user_resource_target_query]), including for a target which was
+/// deleted since ([check_target]).
 pub async fn check_user_target_access(
   target: &ResourceTarget,
   user: &User,
-  required_permissions: PermissionLevelAndSpecifics,
+  required: PermissionLevelAndSpecifics,
 ) -> anyhow::Result<()> {
   match target {
-    ResourceTarget::System(_) => {
-      return Err(anyhow!(
-        "user must be admin to view system updates"
-      ));
-    }
+    ResourceTarget::System(_) => Err(forbidden(
+      "User must be admin to view System updates and alerts",
+    )),
     ResourceTarget::Swarm(id) => {
-      get_check_permissions::<Swarm>(id, user, required_permissions)
-        .await?;
+      check_target::<Swarm>(id, user, required).await
     }
     ResourceTarget::Server(id) => {
-      get_check_permissions::<Server>(id, user, required_permissions)
-        .await?;
+      check_target::<Server>(id, user, required).await
     }
     ResourceTarget::Stack(id) => {
-      get_check_permissions::<Stack>(id, user, required_permissions)
-        .await?;
+      check_target::<Stack>(id, user, required).await
     }
     ResourceTarget::Deployment(id) => {
-      get_check_permissions::<Deployment>(
-        id,
-        user,
-        required_permissions,
-      )
-      .await?;
+      check_target::<Deployment>(id, user, required).await
     }
     ResourceTarget::Build(id) => {
-      get_check_permissions::<Build>(id, user, required_permissions)
-        .await?;
+      check_target::<Build>(id, user, required).await
     }
     ResourceTarget::Repo(id) => {
-      get_check_permissions::<Repo>(id, user, required_permissions)
-        .await?;
+      check_target::<Repo>(id, user, required).await
     }
     ResourceTarget::Procedure(id) => {
-      get_check_permissions::<Procedure>(
-        id,
-        user,
-        required_permissions,
-      )
-      .await?;
+      check_target::<Procedure>(id, user, required).await
     }
     ResourceTarget::Action(id) => {
-      get_check_permissions::<Action>(id, user, required_permissions)
-        .await?;
+      check_target::<Action>(id, user, required).await
     }
     ResourceTarget::ResourceSync(id) => {
-      get_check_permissions::<ResourceSync>(
-        id,
-        user,
-        required_permissions,
-      )
-      .await?;
+      check_target::<ResourceSync>(id, user, required).await
     }
     ResourceTarget::Builder(id) => {
-      get_check_permissions::<Builder>(
-        id,
-        user,
-        required_permissions,
-      )
-      .await?;
+      check_target::<Builder>(id, user, required).await
     }
     ResourceTarget::Alerter(id) => {
-      get_check_permissions::<Alerter>(
-        id,
-        user,
-        required_permissions,
-      )
-      .await?;
+      check_target::<Alerter>(id, user, required).await
     }
   }
-  Ok(())
+}
+
+/// [get_check_permissions] on a target id stored on an Update or
+/// Alert. A target which is gone took the permissions on it with
+/// it, so only those on every resource of its type can still allow
+/// the request: exactly when the lists show its history
+/// ([ListPermits::Unrestricted]). Otherwise it's a `403`, not a
+/// `404`: the Update or Alert the request names was found.
+async fn check_target<T: KomodoResource>(
+  id: &str,
+  user: &User,
+  required: PermissionLevelAndSpecifics,
+) -> anyhow::Result<()> {
+  // Transparent mode gives Read on every resource of the type,
+  // existing or deleted: no need to look them up.
+  if core_config().transparent_mode
+    && required.level <= PermissionLevel::Read
+    && required.specific.is_empty()
+  {
+    return Ok(());
+  }
+  match get_check_permissions::<T>(id, user, required.clone()).await {
+    Ok(_) => return Ok(()),
+    Err(e) if e.downcast_ref::<NotFound>().is_some() => {}
+    Err(e) => return Err(e),
+  }
+  if let ListPermits::Unrestricted =
+    load_list_permits::<T>(user, required.clone()).await?
+  {
+    return Ok(());
+  }
+  Err(forbidden(format!(
+    "User does not have required permissions on this {}, which was deleted. Must have at least {} permissions on every {}{}",
+    T::resource_type(),
+    required.level,
+    T::resource_type(),
+    required_specifics_for_log(&required)
+  )))
 }

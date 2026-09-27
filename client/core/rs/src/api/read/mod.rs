@@ -293,7 +293,7 @@ pub fn list_active_resources() {}
 ///   - Repos: `Cloning`, `Pulling`, `Building`
 ///   - Procedures: `Running`
 ///   - Actions: `Running`
-///   - In progress `GlobalAutoUpdate` updates (admins, or all users in transparent mode)
+///   - In progress `GlobalAutoUpdate` updates (admins only)
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -320,6 +320,6 @@ pub struct ListActiveResourcesResponse {
   /// Actions which are `Running`.
   pub actions: Vec<ActionListItem>,
   /// `GlobalAutoUpdate` updates which are `InProgress`.
-  /// Only populated for admins (or in transparent mode).
+  /// Only populated for admins.
   pub global_auto_updates: Vec<UpdateListItem>,
 }
