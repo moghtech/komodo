@@ -251,25 +251,20 @@ export default function Containers() {
       description="See containers across all servers."
     >
       <Stack>
-        <Group justify="space-between">
-          <Group w={{ base: "100%", xs: "fit-content" }}>
-            <ResourceMultiSelector
-              type="Server"
-              value={selectedServers}
-              onChange={setSelectedServers}
-            />
-            <DockerBatchExecutions type="Container" />
-            <ListPagination
-              page={page}
-              setPage={setPage}
-              count={containers.length}
-            />
-          </Group>
-
-          <Group w={{ base: "100%", xs: "fit-content" }}>
-            <TagsFilter />
-            <SearchInput value={search} onSearch={setSearch} />
-          </Group>
+        <Group w={{ base: "100%", xs: "fit-content" }}>
+          <ResourceMultiSelector
+            type="Server"
+            value={selectedServers}
+            onChange={setSelectedServers}
+          />
+          <DockerBatchExecutions type="Container" />
+          <SearchInput value={search} onSearch={setSearch} />
+          <TagsFilter />
+          <ListPagination
+            page={page}
+            setPage={setPage}
+            count={containers.length}
+          />
         </Group>
 
         {Table}

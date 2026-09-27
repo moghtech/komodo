@@ -71,7 +71,7 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
           )
         }
       >
-        <Group justify="space-between">
+        <Group>
           <NewProviderAccount type={type} />
           <SearchInput value={search} onSearch={setSearch} />
         </Group>

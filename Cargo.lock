@@ -3559,9 +3559,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "6.0.0"
+version = "6.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54afa164addb9dc0d9c065853a64c3934d39d71938eefe8ff94e1ef646ff9e88"
+checksum = "295050fa1043c829e209dd44f5a7209ee32e9da9ff255061fdc00eab753a899d"
 dependencies = [
  "anyhow",
  "axum",

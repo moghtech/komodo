@@ -19,6 +19,8 @@ import {
   useCanCreate,
 } from "@/lib/hooks";
 import { Types } from "komodo_client";
+import ServerShowStats from "./server/show-stats";
+import ExportToml from "@/components/export-toml";
 
 export interface ResourceTableProps extends StackProps {
   type: UsableResource;
@@ -145,32 +147,29 @@ export default function ResourceTable({
 
   return (
     <Stack {...stackProps}>
-      <Group justify="space-between" w="100%">
-        <Group w={{ base: "100%", xs: "fit-content" }}>
-          {canCreate && <RC.New {...newProps} />}
-          <RC.BatchExecutions />
-          <ListPagination
-            page={page}
-            setPage={setPage}
-            count={resources.length}
-          />
-        </Group>
-
-        <Group w={{ base: "100%", xs: "fit-content" }}>
-          {showAvailableUpdatesQuery &&
-            (type === "Stack" || type === "Deployment") && (
-              <LabelledSwitch
-                label="Pending Update"
-                checked={filterUpdateAvailable}
-                onCheckedChange={toggleFilterUpdateAvailable}
-                opacity={0.7}
-                fz="sm"
-              />
-            )}
-          {showTemplateQuery && <TemplateQuerySelector />}
-          {showTagsQuery && <TagsFilter />}
-          <SearchInput value={search} onSearch={setSearch} />
-        </Group>
+      <Group w={{ base: "100%", xs: "fit-content" }}>
+        {canCreate && <RC.New {...newProps} />}
+        <RC.BatchExecutions />
+        <ListPagination
+          page={page}
+          setPage={setPage}
+          count={resources.length}
+        />
+        <SearchInput value={search} onSearch={setSearch} />
+        {showTagsQuery && <TagsFilter />}
+        {showAvailableUpdatesQuery &&
+          (type === "Stack" || type === "Deployment") && (
+            <LabelledSwitch
+              label="Pending Update"
+              checked={filterUpdateAvailable}
+              onCheckedChange={toggleFilterUpdateAvailable}
+              opacity={0.7}
+              fz="sm"
+            />
+          )}
+        {showTemplateQuery && <TemplateQuerySelector />}
+        {type === "Server" && <ServerShowStats />}
+        <ExportToml listQuery={{ type, query }} tags={tags} />
       </Group>
 
       {Table}

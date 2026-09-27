@@ -186,7 +186,6 @@ export default function SettingsOnboardingKeys() {
             color={expires && expires <= Date.now() ? "red" : "accent"}
             fz="sm"
             p="sm"
-            styles={{ label: { width: "fit-content", height: "fit-content" } }}
             size={expiresSize}
           >
             {expires ? fmtDateWithMinutes(new Date(expires)) : "Never"}
@@ -207,9 +206,11 @@ export default function SettingsOnboardingKeys() {
   return (
     <Section
       title="Server Onboarding Keys"
-      icon={<ICONS.OnboardingKey className="w-5 h-5" />}
-      actions={<NewOnboardingKey />}
+      icon={<ICONS.OnboardingKey size="1.2rem" />}
     >
+      <Group>
+        <NewOnboardingKey />
+      </Group>
       <DataTable
         tableKey="server-onboarding-keys-v1"
         data={keys}

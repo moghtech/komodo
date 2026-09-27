@@ -4,7 +4,7 @@ import { filterBySplit } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import { DataTable } from "mogh_ui";
 import { Section } from "mogh_ui";
-import { Box, Group } from "@mantine/core";
+import { Group } from "@mantine/core";
 import { useNavigate } from "react-router-dom";
 import DeleteUserGroup from "../../../components/user/delete-group";
 import NewUserGroup from "./new-group";
@@ -21,22 +21,12 @@ export default function SettingsUserGroups({
   const groups = useRead("ListUserGroups", {}).data;
   const filtered = filterBySplit(groups, search, (group) => group.name);
   return (
-    <Section
-      title="User Groups"
-     
-      icon={<ICONS.Users size="1.3rem" />}
-      titleRight={
-        <Box ml="md">
-          <NewUserGroup />
-        </Box>
-      }
-      actions={
-        <Group>
-          <SearchInput value={search} onSearch={setSearch} />
-          <ExportToml userGroups={groups?.map((g) => g._id?.$oid!)} />
-        </Group>
-      }
-    >
+    <Section title="User Groups" icon={<ICONS.Users size="1.3rem" />}>
+      <Group>
+        <NewUserGroup />
+        <SearchInput value={search} onSearch={setSearch} />
+        <ExportToml userGroups={groups?.map((g) => g._id?.$oid!)} />
+      </Group>
       <DataTable
         tableKey="user-groups"
         data={filtered}

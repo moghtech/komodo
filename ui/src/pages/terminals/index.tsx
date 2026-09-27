@@ -72,14 +72,12 @@ export default function Terminals() {
               refetch={refetch}
               noTerminals={!terminals?.length}
             />
-          </Group>
-          <Group>
+            <SearchInput value={search} onSearch={setSearch} />
             <ListPagination
               page={page}
               setPage={setPage}
               count={terminals?.length ?? 0}
             />
-            <SearchInput value={search} onSearch={setSearch} />
           </Group>
         </Group>
 

@@ -204,17 +204,19 @@ const WaitingForCore = ({ failure }: { failure: unknown }) => {
     <Center mt="30vh" px="md">
       <Stack align="center" gap="sm" maw={480}>
         <Loader size="xl" />
-        <Text fw={500} mt="sm">
-          Waiting for Komodo Core
-        </Text>
-        <Text
-          c="dimmed"
-          fz="sm"
-          ta="center"
-          style={{ overflowWrap: "anywhere" }}
-        >
-          {detail}
-        </Text>
+        <Stack align="center" gap="0">
+          <Text fw={500} mt="sm">
+            Waiting for Komodo Core
+          </Text>
+          <Text
+            c="dimmed"
+            fz="sm"
+            ta="center"
+            style={{ overflowWrap: "anywhere" }}
+          >
+            {detail}
+          </Text>
+        </Stack>
       </Stack>
     </Center>
   );

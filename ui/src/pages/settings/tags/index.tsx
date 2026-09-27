@@ -18,7 +18,7 @@ export default function SettingsTags() {
 
   return (
     <Stack>
-      <Group justify="space-between">
+      <Group>
         <NewTag />
         <SearchInput value={search} onSearch={setSearch} />
       </Group>

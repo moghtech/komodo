@@ -155,40 +155,36 @@ export default function Stats() {
       title="Stats"
       icon={ICONS.Stats}
       description="System stats across all servers."
+      mb="30vh"
     >
-      <Stack>
-        <Group justify="space-between">
-          <Group w={{ base: "100%", xs: "fit-content" }}>
-            <ResourceMultiSelector
-              type="Server"
-              value={selectedServers}
-              onChange={setSelectedServers}
-            />
-            <Select
-              value={sortBy}
-              onChange={(s) => setSortBy(s ?? Types.ServerSortBy.LoadAverage)}
-              data={[
-                Types.ServerSortBy.LoadAverage,
-                Types.ServerSortBy.Cpu,
-                Types.ServerSortBy.Memory,
-                Types.ServerSortBy.Disk,
-                Types.ServerSortBy.Network,
-              ].map((s) => ({ value: s, label: fmtUpperCamelcase(s) }))}
-              allowDeselect={false}
-              leftSection={
-                <Text c="dimmed" size="sm" ml="2">
-                  Sort By:
-                </Text>
-              }
-              leftSectionWidth={64}
-              leftSectionPointerEvents="none"
-            />
-          </Group>
-
-          <Group w={{ base: "100%", xs: "fit-content" }}>
-            <TagsFilter />
-            <SearchInput value={search} onSearch={setSearch} />
-          </Group>
+      <Stack gap="xl">
+        <Group w={{ base: "100%", xs: "fit-content" }}>
+          <ResourceMultiSelector
+            type="Server"
+            value={selectedServers}
+            onChange={setSelectedServers}
+          />
+          <Select
+            value={sortBy}
+            onChange={(s) => setSortBy(s ?? Types.ServerSortBy.LoadAverage)}
+            data={[
+              Types.ServerSortBy.LoadAverage,
+              Types.ServerSortBy.Cpu,
+              Types.ServerSortBy.Memory,
+              Types.ServerSortBy.Disk,
+              Types.ServerSortBy.Network,
+            ].map((s) => ({ value: s, label: fmtUpperCamelcase(s) }))}
+            allowDeselect={false}
+            leftSection={
+              <Text c="dimmed" size="sm" ml="2">
+                Sort By:
+              </Text>
+            }
+            leftSectionWidth={64}
+            leftSectionPointerEvents="none"
+          />
+          <SearchInput value={search} onSearch={setSearch} />
+          <TagsFilter />
         </Group>
 
         {Content}
@@ -492,7 +488,9 @@ function MultiServerStatChart({
                 fontSize: 12,
               }}
               labelStyle={{ color: "var(--mantine-color-dimmed)" }}
-              labelFormatter={(label) => new Date(Number(label)).toLocaleString()}
+              labelFormatter={(label) =>
+                new Date(Number(label)).toLocaleString()
+              }
               // List the busiest server first.
               itemSorter={(item) => -Number(item.value)}
               formatter={(value, name) => {

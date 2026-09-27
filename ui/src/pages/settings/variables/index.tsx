@@ -59,10 +59,8 @@ export default function SettingsVariables() {
       <Stack>
         <Group>
           <NewVariable />
-          <Group>
-            <SearchInput value={search} onSearch={setSearch} />
-            <ExportToml includeVariables />
-          </Group>
+          <SearchInput value={search} onSearch={setSearch} />
+          <ExportToml includeVariables />
         </Group>
 
         <DataTable
