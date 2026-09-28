@@ -19,6 +19,7 @@ use komodo_client::entities::{
 use mogh_auth_server::{Login, LoginKind, SecondFactor};
 
 use crate::{
+  auth::{JWT_PROVIDER, trusted_issuer},
   helpers::{
     query::get_user,
     update::{add_update, make_update},
@@ -77,6 +78,7 @@ pub async fn record_update(
 /// errors are logged: by now a one time credential
 /// (TOTP step, recovery code) may have been consumed.
 pub async fn record_login(login: Login) {
+  let ts = komodo_timestamp();
   let kind = match login.kind {
     LoginKind::Local => LoginRecordKind::Local {},
     LoginKind::Provider {
@@ -91,12 +93,17 @@ pub async fn record_login(login: Login) {
       issuer_name,
       rule_id,
       rule_name,
-    } => LoginRecordKind::Workload {
-      issuer_id,
-      issuer_name,
-      rule_id,
-      rule_name,
-    },
+    } => {
+      let expires_at =
+        workload_token_expiry(ts, &issuer_id, &rule_id).await;
+      LoginRecordKind::Workload {
+        issuer_id,
+        issuer_name,
+        rule_id,
+        rule_name,
+        expires_at,
+      }
+    }
   };
   let second_factor =
     login
@@ -111,7 +118,7 @@ pub async fn record_login(login: Login) {
     user_id: login.user_id,
     username: login.username,
     ip: login.ip.to_string(),
-    ts: komodo_timestamp(),
+    ts,
     kind,
     second_factor,
   };
@@ -122,4 +129,39 @@ pub async fn record_login(login: Login) {
       record.username, record.user_id
     );
   }
+}
+
+/// When the token issued for a workload exchange expires: the login
+/// time plus the rule's `token_ttl_secs`, `0` and anything above the
+/// `jwt_ttl` meaning the `jwt_ttl` — the TTL the auth server gives
+/// the token itself. The auth server computes it after this hook
+/// returns and doesn't pass it, so it is recomputed from the same
+/// cached rule the exchange matched. Without the rule (changed in
+/// between, lookup failed), the `jwt_ttl` cap alone is used.
+async fn workload_token_expiry(
+  ts: i64,
+  issuer_id: &str,
+  rule_id: &str,
+) -> i64 {
+  let rule_ttl_ms =
+    trusted_issuer::read_issuers(|static_issuers, stored| {
+      // Static issuers first, like the auth server resolves them.
+      static_issuers
+        .iter()
+        .chain(stored)
+        .find(|issuer| issuer.id == issuer_id)
+        .and_then(|issuer| {
+          issuer.rules.iter().find(|rule| rule.id == rule_id)
+        })
+        .map(|rule| u128::from(rule.token_ttl_secs) * 1000)
+    })
+    .await
+    .ok()
+    .flatten();
+  let default_ttl_ms = JWT_PROVIDER.ttl_ms();
+  let ttl_ms = match rule_ttl_ms {
+    None | Some(0) => default_ttl_ms,
+    Some(ttl_ms) => ttl_ms.min(default_ttl_ms),
+  };
+  ts.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX))
 }

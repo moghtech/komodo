@@ -3287,6 +3287,22 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "RotateEncryptionKey"
+            },
+            "params": {
+              "$ref": "#/definitions/RotateEncryptionKey"
+            }
+          },
+          "required": [
+            "type",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "Sleep"
             },
             "params": {
@@ -3691,7 +3707,7 @@
       ]
     },
     "RunStackService": {
-      "description": "Runs a one-time command against a service using `docker compose run`. Response: [Update]",
+      "description": "Runs a one-time command against a service using `docker compose run`.\nRequires Execute on the Stack and Terminal permission.\nResponse: [Update]",
       "type": "object",
       "properties": {
         "stack": {
@@ -5108,6 +5124,10 @@
           "default": false
         }
       }
+    },
+    "RotateEncryptionKey": {
+      "description": "**Admin only.** Rotates the database encryption key\nwhen `encryption_key` is a `file:` path (the default).\nResponse: [Update].\n\nGenerates a new key, writes it to the key file, keeps the\nprevious key at `<key file>.old`, and re-encrypts every\nstored secret under the new key. Back up the new key file\nafterwards. The previous key at `<key file>.old` is needed to\nrestore database backups taken before the rotation.\n\nA key given directly in the config is rotated through the\nconfig instead: set `last_encryption_key` to the current key and\n`encryption_key` to the new one, then restart Core.\n\nOther Core replicas sharing the key file must be restarted\nafter the rotation.",
+      "type": "object"
     },
     "Sleep": {
       "description": "Sleeps for the specified time.",

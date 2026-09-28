@@ -67,6 +67,11 @@ pub enum LoginRecordKind {
     issuer_name: String,
     rule_id: String,
     rule_name: String,
+    /// Unix timestamp in milliseconds when the token issued for
+    /// this exchange expires. `0` on records from before this
+    /// was recorded.
+    #[serde(default)]
+    expires_at: I64,
   },
 }
 

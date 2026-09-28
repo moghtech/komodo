@@ -9607,6 +9607,12 @@ export type LoginRecordKind =
         issuer_name: string;
         rule_id: string;
         rule_name: string;
+        /**
+         * Unix timestamp in milliseconds when the token issued for
+         * this exchange expires. `0` on records from before this
+         * was recorded.
+         */
+        expires_at?: I64;
     };
 };
 /** The second factor a login was completed with. */

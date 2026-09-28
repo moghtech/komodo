@@ -48,6 +48,13 @@ export default function LoginRecordsTable({
   const admin = !!self?.admin;
   const superAdmin = !!self?.super_admin;
   const providers = useLoginOptions().data?.providers;
+  const records = data?.records ?? [];
+  // Workload logins are token exchanges, their records carry when
+  // the issued token expires. Interactive logins don't, so the
+  // column only shows where workload logins are (or can be) listed.
+  const showExpires =
+    !!issuerId ||
+    records.some((record) => record.kind.type === "Workload");
 
   return (
     <Section
@@ -74,7 +81,7 @@ export default function LoginRecordsTable({
     >
       <DataTable
         tableKey="login-records-v1"
-        data={data?.records ?? []}
+        data={records}
         noResults={<Text c="dimmed">No logins recorded.</Text>}
         columns={[
           {
@@ -120,6 +127,16 @@ export default function LoginRecordsTable({
               );
             },
           },
+          showExpires && {
+            header: "Expires",
+            accessorFn: (record) =>
+              record.kind.type === "Workload"
+                ? (record.kind.data.expires_at ?? 0)
+                : 0,
+            cell: ({ row: { original: record } }) => (
+              <ExpiresCell kind={record.kind} />
+            ),
+          },
           {
             header: "2FA",
             accessorKey: "second_factor",
@@ -140,6 +157,31 @@ export default function LoginRecordsTable({
         ]}
       />
     </Section>
+  );
+}
+
+/**
+ * When the token of a workload login expires, dimmed once it has.
+ * Interactive logins, and workload logins recorded before the
+ * expiry was, show a dimmed dash.
+ */
+function ExpiresCell({ kind }: { kind: Types.LoginRecordKind }) {
+  const expires_at =
+    kind.type === "Workload" ? kind.data.expires_at : undefined;
+  if (!expires_at) {
+    return (
+      <Text c="dimmed" size="sm">
+        —
+      </Text>
+    );
+  }
+  const expired = expires_at < Date.now();
+  return expired ? (
+    <Text c="dimmed" size="sm">
+      {fmtDateWithMinutes(new Date(expires_at))}
+    </Text>
+  ) : (
+    <>{fmtDateWithMinutes(new Date(expires_at))}</>
   );
 }
 
