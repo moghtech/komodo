@@ -1153,37 +1153,43 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b96dc6450d6bd4f850743e394a53919ab9660825f44336563b0f517b031527c6"
+checksum = "73f2b79a2c416ac041f7d32b9f0b2f833ef79463bbf1f80f03607e8d5549c60b"
 dependencies = [
  "async_timing_util",
  "chrono",
+ "futures-util",
  "http 1.5.0",
- "mogh_auth_client 2.1.0",
+ "mogh_auth_client",
  "mogh_error",
- "mogh_pki 1.3.0",
+ "mogh_pki",
  "mogh_resolver",
+ "rand 0.10.3",
  "reqwest 0.13.5",
+ "rustls 0.23.45",
  "serde",
  "serde_json",
  "strum 0.28.0",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
  "tracing",
  "typeshare",
 ]
 
 [[package]]
 name = "cicada_loader"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12ce88ea92ab9162c5878b9aabd4a1c0f19b9c04cb9c98c9b3a743e1a298aa45"
+checksum = "f1a405150868452dd5522253a224c3ae4d3f67ecda63649c504d2af5806727f8"
 dependencies = [
  "anyhow",
  "cicada_client",
  "envy",
- "mogh_pki 1.3.0",
  "serde",
+ "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -3156,7 +3162,7 @@ dependencies = [
  "mogh_config",
  "mogh_encryption",
  "mogh_logger",
- "mogh_pki 2.0.2",
+ "mogh_pki",
  "mogh_secret_file",
  "rustls 0.23.45",
  "serde",
@@ -3183,10 +3189,10 @@ dependencies = [
  "futures-util",
  "indexmap 2.14.2",
  "ipnetwork",
- "mogh_auth_client 6.0.0",
+ "mogh_auth_client",
  "mogh_error",
  "mogh_logger",
- "mogh_pki 2.0.2",
+ "mogh_pki",
  "mogh_resolver",
  "mogh_server",
  "mongo_indexed",
@@ -3243,14 +3249,14 @@ dependencies = [
  "interpolate",
  "komodo_client",
  "libc",
- "mogh_auth_client 6.0.0",
+ "mogh_auth_client",
  "mogh_auth_server",
  "mogh_cache",
  "mogh_config",
  "mogh_encryption",
  "mogh_error",
  "mogh_logger",
- "mogh_pki 2.0.2",
+ "mogh_pki",
  "mogh_rate_limit",
  "mogh_resolver",
  "mogh_secret_file",
@@ -3315,7 +3321,7 @@ dependencies = [
  "mogh_config",
  "mogh_error",
  "mogh_logger",
- "mogh_pki 2.0.2",
+ "mogh_pki",
  "mogh_resolver",
  "mogh_secret_file",
  "mogh_server",
@@ -3522,23 +3528,6 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d3c0d6d964f8e64205ea3df31e56292f09818fd9f9aeec324f4721f85f89cb2"
-dependencies = [
- "anyhow",
- "mogh_error",
- "mogh_resolver",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "strum 0.28.0",
- "typeshare",
- "webauthn-rs",
-]
-
-[[package]]
-name = "mogh_auth_client"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e909d2074fbf6395cf6e85568c38c1e59a9c67533b1dc85f9a32e8d6175c625c"
@@ -3569,9 +3558,9 @@ dependencies = [
  "data-encoding",
  "http-body-util",
  "jsonwebtoken",
- "mogh_auth_client 6.0.0",
+ "mogh_auth_client",
  "mogh_error",
- "mogh_pki 2.0.2",
+ "mogh_pki",
  "mogh_rate_limit",
  "mogh_request_ip",
  "mogh_resolver",
@@ -3607,9 +3596,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "2.0.3"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42bd6de2b665b2f75a3907b41ca773745df1d6f2d6d21694e4522f3eae640541"
+checksum = "e0d4bca09ebf06a4b76270e03e7310935d4ee00f5e2edb5daaa7d862e14ffb44"
 dependencies = [
  "cicada_loader",
  "colored",
@@ -3667,25 +3656,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "mogh_pki"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecd1fabebc5843ada55a02b78e9fcca6b6ada09c336b8f0728bb1abfdacc38af"
-dependencies = [
- "anyhow",
- "arc-swap",
- "data-encoding",
- "der",
- "mogh_secret_file",
- "pem-rfc7468 1.0.0",
- "pkcs8",
- "snow",
- "spki",
- "subtle",
- "tracing",
 ]
 
 [[package]]
@@ -4461,7 +4431,7 @@ dependencies = [
  "anyhow",
  "encoding",
  "komodo_client",
- "mogh_pki 2.0.2",
+ "mogh_pki",
  "mogh_resolver",
  "serde",
  "strum 0.28.0",
@@ -6551,7 +6521,7 @@ dependencies = [
  "encoding",
  "futures-util",
  "mogh_error",
- "mogh_pki 2.0.2",
+ "mogh_pki",
  "periphery_client",
  "pin-project-lite",
  "rand 0.10.3",
