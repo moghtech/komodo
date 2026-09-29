@@ -30,6 +30,7 @@ git = { path = "lib/git" }
 
 # MOGH
 slack = { version = "2.0.0", package = "slack_client_rs", default-features = false, features = ["rustls"] }
+mogh_server = { version = "2.2.0", features = ["openapi"] }
 mogh_config = { version = "3.0.0", features = ["cicada"] }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
@@ -43,7 +44,6 @@ partial_derive2 = "0.5.0"
 mongo_indexed = "2.2.0"
 mogh_resolver = "1.0.1"
 mogh_logger = "1.5.0"
-mogh_server = "2.1.0"
 toml_pretty = "2.0.0"
 mogh_cache = "1.2.0"
 mogh_error = "1.1.0"
@@ -66,7 +66,6 @@ axum = { version = "0.8.9", features = ["ws", "json", "macros"] }
 axum-extra = { version = "0.12.6", features = ["typed-header"] }
 
 # OPENAPI
-utoipa-scalar = { version = "0.4.0", features = ["axum"] }
 utoipa = "6.0.0"
 
 # SER/DE

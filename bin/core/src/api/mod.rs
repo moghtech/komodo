@@ -7,12 +7,13 @@ use axum::{
   response::Response,
   routing::get,
 };
-use komodo_client::entities::user::User;
+use komodo_client::{entities::user::User, openapi::KomodoApi};
 use mogh_error::{Json, Serror};
 use mogh_server::{
-  cors::cors_layer, session::memory_session_layer,
-  ui::serve_static_ui,
+  cors::cors_layer, openapi::serve_docs,
+  session::memory_session_layer, ui::serve_static_ui,
 };
+use utoipa::OpenApi as _;
 
 use crate::{
   auth::{self, KomodoAuthImpl},
@@ -25,7 +26,6 @@ pub mod read;
 pub mod write;
 
 mod listener;
-mod openapi;
 mod terminal;
 mod ws;
 
@@ -37,7 +37,7 @@ struct Variant {
 pub fn app() -> Router {
   let config = core_config();
   Router::new()
-    .merge(openapi::serve_docs())
+    .merge(serve_docs("Komodo API Docs", &KomodoApi::openapi()))
     .route("/version", get(|| async { env!("CARGO_PKG_VERSION") }))
     .nest(
       "/auth",
