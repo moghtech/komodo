@@ -363,9 +363,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ec2"
-version = "1.264.0"
+version = "1.265.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a9b34ec1eb134b32ce7a9caf90b5b2f61da7955a997f00b31a07f947f7b7ba0"
+checksum = "35eadd26b829187111733e0ddfcbf9db080eb9f70f79681e42213ca0fc950e60"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -3528,9 +3528,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "6.0.0"
+version = "6.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e909d2074fbf6395cf6e85568c38c1e59a9c67533b1dc85f9a32e8d6175c625c"
+checksum = "91b664b41ddcaf8664c0adbc89add1bcfd4451d80afa894b2606185815a2560f"
 dependencies = [
  "anyhow",
  "mogh_error",
@@ -3548,9 +3548,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "6.1.0"
+version = "6.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7afcd2f26fa81509fb30613c60ad24389bfe86dd6310727cb002de4681b4d5a3"
+checksum = "7b800c8fda6bb4c65e44bce9e5e9cf72993d34aadb2fa4d3b933c90a51251664"
 dependencies = [
  "anyhow",
  "axum",

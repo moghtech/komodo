@@ -56,7 +56,7 @@ pub type GetDeploymentResponse = Deployment;
   description = "List deployments matching optional query.",
   request_body(content = ListDeployments),
   responses(
-    (status = 200, description = "The list of deployments", body = ListDeploymentsResponse),
+    (status = 200, description = "The list of deployments", body = [crate::entities::deployment::DeploymentListItemSchema]),
   ),
 )]
 pub fn list_deployments() {}
@@ -72,6 +72,10 @@ pub fn list_deployments() {}
 pub struct ListDeployments {
   /// optional structured query to filter deployments.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::deployment::DeploymentQuerySchema)
+  )]
   pub query: DeploymentQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -112,7 +116,7 @@ pub type ListDeploymentsResponse = Vec<DeploymentListItem>;
   description = "List deployments matching optional query.",
   request_body(content = ListFullDeployments),
   responses(
-    (status = 200, description = "The list of deployments", body = ListFullDeploymentsResponse),
+    (status = 200, description = "The list of deployments", body = [crate::entities::deployment::DeploymentSchema]),
   ),
 )]
 pub fn list_full_deployments() {}
@@ -128,6 +132,10 @@ pub fn list_full_deployments() {}
 pub struct ListFullDeployments {
   /// optional structured query to filter deployments.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::deployment::DeploymentQuerySchema)
+  )]
   pub query: DeploymentQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -460,7 +468,7 @@ pub struct GetDeploymentsSummaryResponse {
   description = "Gets a list of existing values used as extra args across other deployments.",
   request_body(content = ListCommonDeploymentExtraArgs),
   responses(
-    (status = 200, description = "The common extra args", body = ListCommonDeploymentExtraArgsResponse),
+    (status = 200, description = "The common extra args", body = [String]),
   ),
 )]
 pub fn list_common_deployment_extra_args() {}
@@ -476,6 +484,10 @@ pub fn list_common_deployment_extra_args() {}
 pub struct ListCommonDeploymentExtraArgs {
   /// optional structured query to filter deployments.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::deployment::DeploymentQuerySchema)
+  )]
   pub query: DeploymentQuery,
 }
 

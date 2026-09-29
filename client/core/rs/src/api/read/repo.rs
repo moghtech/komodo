@@ -50,7 +50,7 @@ pub type GetRepoResponse = Repo;
   description = "List repos matching optional query.",
   request_body(content = ListRepos),
   responses(
-    (status = 200, description = "The list of repos", body = ListReposResponse),
+    (status = 200, description = "The list of repos", body = [crate::entities::repo::RepoListItemSchema]),
   ),
 )]
 pub fn list_repos() {}
@@ -65,6 +65,10 @@ pub fn list_repos() {}
 pub struct ListRepos {
   /// optional structured query to filter repos.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::repo::RepoQuerySchema)
+  )]
   pub query: RepoQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -105,7 +109,7 @@ pub type ListReposResponse = Vec<RepoListItem>;
   description = "List repos matching optional query.",
   request_body(content = ListFullRepos),
   responses(
-    (status = 200, description = "The list of repos", body = ListFullReposResponse),
+    (status = 200, description = "The list of repos", body = [crate::entities::repo::RepoSchema]),
   ),
 )]
 pub fn list_full_repos() {}
@@ -120,6 +124,10 @@ pub fn list_full_repos() {}
 pub struct ListFullRepos {
   /// optional structured query to filter repos.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::repo::RepoQuerySchema)
+  )]
   pub query: RepoQuery,
 
   /// Retrieve more results by incrementing the page.

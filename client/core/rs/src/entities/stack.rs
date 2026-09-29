@@ -38,10 +38,9 @@ use super::{
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Stack)]
-pub struct StackSchema(
-  #[schema(inline)] pub Resource<StackConfig, StackInfo>,
+super::resource::alias_schema!(
+  StackSchema, "Stack", Stack,
+  deps: [StackConfig, StackInfo]
 );
 
 #[typeshare]
@@ -144,6 +143,12 @@ fn default_stack_file_paths() -> &'static [String] {
 
 #[typeshare]
 pub type StackListItem = ResourceListItem<StackListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  StackListItemSchema, "StackListItem", StackListItem,
+  deps: [StackListItemInfo]
+);
 
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1005,6 +1010,12 @@ pub struct StackActionState {
 
 #[typeshare]
 pub type StackQuery = ResourceQuery<StackQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  StackQuerySchema, "StackQuery", StackQuery,
+  deps: [StackQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

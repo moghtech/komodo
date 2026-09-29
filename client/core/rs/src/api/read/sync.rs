@@ -51,7 +51,7 @@ pub type GetResourceSyncResponse = ResourceSync;
   description = "List syncs matching optional query.",
   request_body(content = ListResourceSyncs),
   responses(
-    (status = 200, description = "The list of resource syncs", body = ListResourceSyncsResponse),
+    (status = 200, description = "The list of resource syncs", body = [crate::entities::sync::ResourceSyncListItemSchema]),
   ),
 )]
 pub fn list_resource_syncs() {}
@@ -66,6 +66,10 @@ pub fn list_resource_syncs() {}
 pub struct ListResourceSyncs {
   /// optional structured query to filter syncs.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::sync::ResourceSyncQuerySchema)
+  )]
   pub query: ResourceSyncQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -106,7 +110,7 @@ pub type ListResourceSyncsResponse = Vec<ResourceSyncListItem>;
   description = "List syncs matching optional query.",
   request_body(content = ListFullResourceSyncs),
   responses(
-    (status = 200, description = "The list of resource syncs", body = ListFullResourceSyncsResponse),
+    (status = 200, description = "The list of resource syncs", body = [crate::entities::sync::ResourceSyncSchema]),
   ),
 )]
 pub fn list_full_resource_syncs() {}
@@ -121,6 +125,10 @@ pub fn list_full_resource_syncs() {}
 pub struct ListFullResourceSyncs {
   /// optional structured query to filter syncs.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::sync::ResourceSyncQuerySchema)
+  )]
   pub query: ResourceSyncQuery,
 
   /// Retrieve more results by incrementing the page.

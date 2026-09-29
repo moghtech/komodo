@@ -23,11 +23,9 @@ use super::{
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Deployment)]
-pub struct DeploymentSchema(
-  #[schema(inline)]
-  pub  Resource<DeploymentConfig, crate::entities::NoData>,
+super::resource::alias_schema!(
+  DeploymentSchema, "Deployment", Deployment,
+  deps: [DeploymentConfig, DeploymentInfo]
 );
 
 #[typeshare]
@@ -60,6 +58,12 @@ impl Deployment {
 #[typeshare]
 pub type DeploymentListItem =
   ResourceListItem<DeploymentListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  DeploymentListItemSchema, "DeploymentListItem", DeploymentListItem,
+  deps: [DeploymentListItemInfo]
+);
 
 impl DeploymentListItem {
   /// Configured custom container / service name,
@@ -669,6 +673,12 @@ pub struct DeploymentActionState {
 
 #[typeshare]
 pub type DeploymentQuery = ResourceQuery<DeploymentQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  DeploymentQuerySchema, "DeploymentQuery", DeploymentQuery,
+  deps: [DeploymentQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

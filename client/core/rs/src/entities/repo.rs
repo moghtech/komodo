@@ -23,6 +23,12 @@ use super::{
 #[typeshare]
 pub type RepoListItem = ResourceListItem<RepoListItemInfo>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  RepoListItemSchema, "RepoListItem", RepoListItem,
+  deps: [RepoListItemInfo]
+);
+
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -93,10 +99,9 @@ pub enum RepoState {
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Repo)]
-pub struct RepoSchema(
-  #[schema(inline)] pub Resource<RepoConfig, RepoInfo>,
+super::resource::alias_schema!(
+  RepoSchema, "Repo", Repo,
+  deps: [RepoConfig, RepoInfo]
 );
 
 #[typeshare]
@@ -346,6 +351,12 @@ pub struct RepoActionState {
 
 #[typeshare]
 pub type RepoQuery = ResourceQuery<RepoQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  RepoQuerySchema, "RepoQuery", RepoQuery,
+  deps: [RepoQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

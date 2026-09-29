@@ -166,7 +166,7 @@ pub struct GetCoreInfoResponse {
   description = "List the git providers available in Core / Periphery config files.",
   request_body(content = ListGitProvidersFromConfig),
   responses(
-    (status = 200, description = "The available git providers", body = ListGitProvidersFromConfigResponse),
+    (status = 200, description = "The available git providers", body = [GitProvider]),
     (status = 400, description = "Target must be `Server` or `Builder`", body = mogh_error::Serror),
     (status = 500, description = "Failed", body = mogh_error::Serror),
   ),
@@ -204,7 +204,7 @@ pub type ListGitProvidersFromConfigResponse = Vec<GitProvider>;
   description = "List the image registry providers available in Core / Periphery config files.",
   request_body(content = ListImageRegistriesFromConfig),
   responses(
-    (status = 200, description = "The available image registries", body = ListImageRegistriesFromConfigResponse),
+    (status = 200, description = "The available image registries", body = [ImageRegistry]),
     (status = 400, description = "Target must be `Server` or `Builder`", body = mogh_error::Serror),
     (status = 500, description = "Failed", body = mogh_error::Serror),
   ),
@@ -244,7 +244,7 @@ pub type ListImageRegistriesFromConfigResponse = Vec<ImageRegistry>;
   description = "List the secret keys (not values) in the core configuration file.",
   request_body(content = ListSecrets),
   responses(
-    (status = 200, description = "The available secret keys", body = ListSecretsResponse),
+    (status = 200, description = "The available secret keys", body = [String]),
     (status = 400, description = "Target must be `Server` or `Builder`", body = mogh_error::Serror),
     (status = 500, description = "Failed", body = mogh_error::Serror),
   ),
@@ -308,16 +308,40 @@ pub struct ListActiveResources {}
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ListActiveResourcesResponse {
   /// Stacks which are `Deploying`, `Restarting`, or `Removing`.
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = Vec<crate::entities::stack::StackListItemSchema>)
+  )]
   pub stacks: Vec<StackListItem>,
   /// Deployments which are `Deploying`, `Restarting`, or `Removing`.
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = Vec<crate::entities::deployment::DeploymentListItemSchema>)
+  )]
   pub deployments: Vec<DeploymentListItem>,
   /// Builds which are `Building`.
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = Vec<crate::entities::build::BuildListItemSchema>)
+  )]
   pub builds: Vec<BuildListItem>,
   /// Repos which are `Cloning`, `Pulling`, or `Building`.
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = Vec<crate::entities::repo::RepoListItemSchema>)
+  )]
   pub repos: Vec<RepoListItem>,
   /// Procedures which are `Running`.
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = Vec<crate::entities::procedure::ProcedureListItemSchema>)
+  )]
   pub procedures: Vec<ProcedureListItem>,
   /// Actions which are `Running`.
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = Vec<crate::entities::action::ActionListItemSchema>)
+  )]
   pub actions: Vec<ActionListItem>,
   /// `GlobalAutoUpdate` updates which are `InProgress`.
   /// Only populated for admins.

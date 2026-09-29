@@ -15,11 +15,9 @@ use super::{
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Alerter)]
-pub struct AlerterSchema(
-  #[schema(inline)]
-  pub  Resource<AlerterConfig, crate::entities::NoData>,
+super::resource::alias_schema!(
+  AlerterSchema, "Alerter", Alerter,
+  deps: [AlerterConfig, ()]
 );
 
 #[typeshare]
@@ -27,6 +25,12 @@ pub type Alerter = Resource<AlerterConfig, ()>;
 
 #[typeshare]
 pub type AlerterListItem = ResourceListItem<AlerterListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  AlerterListItemSchema, "AlerterListItem", AlerterListItem,
+  deps: [AlerterListItemInfo]
+);
 
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -322,6 +326,12 @@ fn default_pushover_url() -> String {
 // QUERY
 #[typeshare]
 pub type AlerterQuery = ResourceQuery<AlerterQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  AlerterQuerySchema, "AlerterQuery", AlerterQuery,
+  deps: [AlerterQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

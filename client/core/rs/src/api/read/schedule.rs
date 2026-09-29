@@ -22,7 +22,7 @@ use super::KomodoReadRequest;
   description = "List configured schedules.",
   request_body(content = ListSchedules),
   responses(
-    (status = 200, description = "The list of schedules", body = ListSchedulesResponse),
+    (status = 200, description = "The list of schedules", body = [Schedule]),
   ),
 )]
 pub fn list_schedules() {}

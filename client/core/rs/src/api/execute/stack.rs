@@ -67,7 +67,7 @@ pub struct DeployStack {
   description = "Deploys multiple Stacks in parallel that match pattern.",
   request_body(content = BatchDeployStack),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_deploy_stack() {}
@@ -168,7 +168,7 @@ pub struct DeployStackIfChanged {
   description = "Deploys multiple Stacks if changed in parallel that match pattern.",
   request_body(content = BatchDeployStackIfChanged),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_deploy_stack_if_changed() {}
@@ -259,7 +259,7 @@ pub struct PullStack {
   description = "Pulls multiple Stacks in parallel that match pattern.",
   request_body(content = BatchPullStack),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_pull_stack() {}
@@ -578,7 +578,7 @@ fn env_parser(args: &str) -> anyhow::Result<HashMap<String, String>> {
   description = "Destroys multiple Stacks in parallel that match pattern.",
   request_body(content = BatchDestroyStack),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_destroy_stack() {}

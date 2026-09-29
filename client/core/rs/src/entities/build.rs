@@ -24,10 +24,9 @@ use super::{
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Build)]
-pub struct BuildSchema(
-  #[schema(inline)] pub Resource<BuildConfig, BuildInfo>,
+super::resource::alias_schema!(
+  BuildSchema, "Build", Build,
+  deps: [BuildConfig, BuildInfo]
 );
 
 #[typeshare]
@@ -197,6 +196,12 @@ impl Build {
 
 #[typeshare]
 pub type BuildListItem = ResourceListItem<BuildListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  BuildListItemSchema, "BuildListItem", BuildListItem,
+  deps: [BuildListItemInfo]
+);
 
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -713,6 +718,12 @@ pub struct BuildActionState {
 
 #[typeshare]
 pub type BuildQuery = ResourceQuery<BuildQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  BuildQuerySchema, "BuildQuery", BuildQuery,
+  deps: [BuildQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

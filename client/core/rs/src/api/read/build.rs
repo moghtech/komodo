@@ -52,7 +52,7 @@ pub type GetBuildResponse = Build;
   description = "List builds matching optional query.",
   request_body(content = ListBuilds),
   responses(
-    (status = 200, description = "The list of builds", body = ListBuildsResponse),
+    (status = 200, description = "The list of builds", body = [crate::entities::build::BuildListItemSchema]),
   ),
 )]
 pub fn list_builds() {}
@@ -67,6 +67,10 @@ pub fn list_builds() {}
 pub struct ListBuilds {
   /// optional structured query to filter builds.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::build::BuildQuerySchema)
+  )]
   pub query: BuildQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -107,7 +111,7 @@ pub type ListBuildsResponse = Vec<BuildListItem>;
   description = "List builds matching optional query.",
   request_body(content = ListFullBuilds),
   responses(
-    (status = 200, description = "The list of builds", body = ListFullBuildsResponse),
+    (status = 200, description = "The list of builds", body = [crate::entities::build::BuildSchema]),
   ),
 )]
 pub fn list_full_builds() {}
@@ -122,6 +126,10 @@ pub fn list_full_builds() {}
 pub struct ListFullBuilds {
   /// optional structured query to filter builds.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::build::BuildQuerySchema)
+  )]
   pub query: BuildQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -300,7 +308,7 @@ impl GetBuildMonthlyStatsResponse {
   description = "Retrieve versions of the build that were built in the past and available for deployment, sorted by most recent first.",
   request_body(content = ListBuildVersions),
   responses(
-    (status = 200, description = "The list of build versions", body = ListBuildVersionsResponse),
+    (status = 200, description = "The list of build versions", body = [BuildVersionResponseItem]),
   ),
 )]
 pub fn list_build_versions() {}
@@ -348,7 +356,7 @@ pub struct BuildVersionResponseItem {
   description = "Gets a list of existing values used as extra args across other builds.",
   request_body(content = ListCommonBuildExtraArgs),
   responses(
-    (status = 200, description = "The common extra args", body = ListCommonBuildExtraArgsResponse),
+    (status = 200, description = "The common extra args", body = [String]),
   ),
 )]
 pub fn list_common_build_extra_args() {}
@@ -364,6 +372,10 @@ pub fn list_common_build_extra_args() {}
 pub struct ListCommonBuildExtraArgs {
   /// optional structured query to filter builds.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::build::BuildQuerySchema)
+  )]
   pub query: BuildQuery,
 }
 

@@ -71,7 +71,7 @@ pub struct GetContainersSummaryResponse {
   description = "List all containers on the target servers.",
   request_body(content = ListAllContainers),
   responses(
-    (status = 200, description = "The list of containers", body = ListAllContainersResponse),
+    (status = 200, description = "The list of containers", body = [ContainerListItem]),
   ),
 )]
 pub fn list_all_containers() {}
@@ -141,7 +141,7 @@ pub type ListAllContainersResponse = Vec<ContainerListItem>;
   description = "List all containers on the target server.",
   request_body(content = ListContainers),
   responses(
-    (status = 200, description = "The list of containers", body = ListContainersResponse),
+    (status = 200, description = "The list of containers", body = [ContainerListItem]),
   ),
 )]
 pub fn list_containers() {}
@@ -341,7 +341,7 @@ pub type SearchContainerLogResponse = Log;
   description = "List all compose projects on the target server.",
   request_body(content = ListComposeProjects),
   responses(
-    (status = 200, description = "The list of compose projects", body = ListComposeProjectsResponse),
+    (status = 200, description = "The list of compose projects", body = [ComposeProject]),
   ),
 )]
 pub fn list_compose_projects() {}
@@ -372,7 +372,7 @@ pub type ListComposeProjectsResponse = Vec<ComposeProject>;
   description = "List the container networks on the server.",
   request_body(content = ListNetworks),
   responses(
-    (status = 200, description = "The list of networks", body = ListNetworksResponse),
+    (status = 200, description = "The list of networks", body = [NetworkListItem]),
   ),
 )]
 pub fn list_networks() {}
@@ -438,7 +438,7 @@ pub type InspectNetworkResponse = Network;
   description = "List the container images locally cached on the target server.",
   request_body(content = ListImages),
   responses(
-    (status = 200, description = "The list of images", body = ListImagesResponse),
+    (status = 200, description = "The list of images", body = [ImageListItem]),
   ),
 )]
 pub fn list_images() {}
@@ -505,7 +505,7 @@ pub type InspectImageResponse = Image;
   description = "Get image history from the server.",
   request_body(content = ListImageHistory),
   responses(
-    (status = 200, description = "The image history", body = ListImageHistoryResponse),
+    (status = 200, description = "The image history", body = [ImageHistoryResponseItem]),
   ),
 )]
 pub fn list_image_history() {}
@@ -539,7 +539,7 @@ pub type ListImageHistoryResponse = Vec<ImageHistoryResponseItem>;
   description = "List all container volumes on the target server.",
   request_body(content = ListVolumes),
   responses(
-    (status = 200, description = "The list of volumes", body = ListVolumesResponse),
+    (status = 200, description = "The list of volumes", body = [VolumeListItem]),
   ),
 )]
 pub fn list_volumes() {}

@@ -15,11 +15,9 @@ use super::{
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Builder)]
-pub struct BuilderSchema(
-  #[schema(inline)]
-  pub  Resource<BuilderConfig, crate::entities::NoData>,
+super::resource::alias_schema!(
+  BuilderSchema, "Builder", Builder,
+  deps: [BuilderConfig, ()]
 );
 
 #[typeshare]
@@ -27,6 +25,12 @@ pub type Builder = Resource<BuilderConfig, ()>;
 
 #[typeshare]
 pub type BuilderListItem = ResourceListItem<BuilderListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  BuilderListItemSchema, "BuilderListItem", BuilderListItem,
+  deps: [BuilderListItemInfo]
+);
 
 #[typeshare(serialized_as = "Partial<BuilderConfig>")]
 pub type _PartialBuilderConfig = PartialBuilderConfig;
@@ -677,6 +681,12 @@ impl utoipa::ToSchema for PartialAwsBuilderConfig {}
 
 #[typeshare]
 pub type BuilderQuery = ResourceQuery<BuilderQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  BuilderQuerySchema, "BuilderQuery", BuilderQuery,
+  deps: [BuilderQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

@@ -18,7 +18,7 @@ use super::KomodoReadRequest;
   description = "List Terminals.",
   request_body(content = ListTerminals),
   responses(
-    (status = 200, description = "The list of terminals", body = ListTerminalsResponse),
+    (status = 200, description = "The list of terminals", body = [Terminal]),
   ),
 )]
 pub fn list_terminals() {}

@@ -54,7 +54,7 @@ pub type GetServerResponse = Server;
   description = "List servers matching optional query.",
   request_body(content = ListServers),
   responses(
-    (status = 200, description = "The list of servers", body = ListServersResponse),
+    (status = 200, description = "The list of servers", body = [crate::entities::server::ServerListItemSchema]),
   ),
 )]
 pub fn list_servers() {}
@@ -69,6 +69,10 @@ pub fn list_servers() {}
 pub struct ListServers {
   /// optional structured query to filter servers.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::server::ServerQuerySchema)
+  )]
   pub query: ServerQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -109,7 +113,7 @@ pub type ListServersResponse = Vec<ServerListItem>;
   description = "List servers matching optional query.",
   request_body(content = ListFullServers),
   responses(
-    (status = 200, description = "The list of servers", body = ListFullServersResponse),
+    (status = 200, description = "The list of servers", body = [crate::entities::server::ServerSchema]),
   ),
 )]
 pub fn list_full_servers() {}
@@ -124,6 +128,10 @@ pub fn list_full_servers() {}
 pub struct ListFullServers {
   /// optional structured query to filter servers.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::server::ServerQuerySchema)
+  )]
   pub query: ServerQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -317,7 +325,7 @@ pub type GetSystemStatsResponse = SystemStats;
   description = "List the processes running on the target server.",
   request_body(content = ListSystemProcesses),
   responses(
-    (status = 200, description = "The list of processes", body = ListSystemProcessesResponse),
+    (status = 200, description = "The list of processes", body = [SystemProcess]),
   ),
 )]
 pub fn list_system_processes() {}

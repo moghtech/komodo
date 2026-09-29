@@ -61,7 +61,7 @@ pub type GetSwarmResponse = Swarm;
   description = "List Swarms matching optional query.",
   request_body(content = ListSwarms),
   responses(
-    (status = 200, description = "The list of swarms", body = ListSwarmsResponse),
+    (status = 200, description = "The list of swarms", body = [crate::entities::swarm::SwarmListItemSchema]),
   ),
 )]
 pub fn list_swarms() {}
@@ -76,6 +76,10 @@ pub fn list_swarms() {}
 pub struct ListSwarms {
   /// Optional structured query to filter Swarms.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::swarm::SwarmQuerySchema)
+  )]
   pub query: SwarmQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -116,7 +120,7 @@ pub type ListSwarmsResponse = Vec<SwarmListItem>;
   description = "List Swarms matching optional query.",
   request_body(content = ListFullSwarms),
   responses(
-    (status = 200, description = "The list of swarms", body = ListFullSwarmsResponse),
+    (status = 200, description = "The list of swarms", body = [crate::entities::swarm::SwarmSchema]),
   ),
 )]
 pub fn list_full_swarms() {}
@@ -131,6 +135,10 @@ pub fn list_full_swarms() {}
 pub struct ListFullSwarms {
   /// optional structured query to filter swarms.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::swarm::SwarmQuerySchema)
+  )]
   pub query: SwarmQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -263,7 +271,7 @@ pub type InspectSwarmResponse = SwarmInspectInfo;
   description = "List nodes part of the target Swarm.",
   request_body(content = ListSwarmNodes),
   responses(
-    (status = 200, description = "The list of swarm nodes", body = ListSwarmNodesResponse),
+    (status = 200, description = "The list of swarm nodes", body = [SwarmNodeListItem]),
   ),
 )]
 pub fn list_swarm_nodes() {}
@@ -327,7 +335,7 @@ pub type InspectSwarmNodeResponse = SwarmNode;
   description = "List services on the target Swarm.",
   request_body(content = ListSwarmServices),
   responses(
-    (status = 200, description = "The list of swarm services", body = ListSwarmServicesResponse),
+    (status = 200, description = "The list of swarm services", body = [SwarmServiceListItem]),
   ),
 )]
 pub fn list_swarm_services() {}
@@ -504,7 +512,7 @@ pub type SearchSwarmServiceLogResponse = Log;
   description = "List tasks on the target Swarm.",
   request_body(content = ListSwarmTasks),
   responses(
-    (status = 200, description = "The list of swarm tasks", body = ListSwarmTasksResponse),
+    (status = 200, description = "The list of swarm tasks", body = [SwarmTaskListItem]),
   ),
 )]
 pub fn list_swarm_tasks() {}
@@ -568,7 +576,7 @@ pub type InspectSwarmTaskResponse = SwarmTask;
   description = "List secrets on the target Swarm.",
   request_body(content = ListSwarmSecrets),
   responses(
-    (status = 200, description = "The list of swarm secrets", body = ListSwarmSecretsResponse),
+    (status = 200, description = "The list of swarm secrets", body = [SwarmSecretListItem]),
   ),
 )]
 pub fn list_swarm_secrets() {}
@@ -632,7 +640,7 @@ pub type InspectSwarmSecretResponse = SwarmSecret;
   description = "List configs on the target Swarm.",
   request_body(content = ListSwarmConfigs),
   responses(
-    (status = 200, description = "The list of swarm configs", body = ListSwarmConfigsResponse),
+    (status = 200, description = "The list of swarm configs", body = [SwarmConfigListItem]),
   ),
 )]
 pub fn list_swarm_configs() {}
@@ -696,7 +704,7 @@ pub type InspectSwarmConfigResponse = SwarmConfigDetails;
   description = "List stacks on the target Swarm.",
   request_body(content = ListSwarmStacks),
   responses(
-    (status = 200, description = "The list of swarm stacks", body = ListSwarmStacksResponse),
+    (status = 200, description = "The list of swarm stacks", body = [SwarmStackListItem]),
   ),
 )]
 pub fn list_swarm_stacks() {}
@@ -760,7 +768,7 @@ pub type InspectSwarmStackResponse = SwarmStack;
   description = "List the networks on the swarm.",
   request_body(content = ListSwarmNetworks),
   responses(
-    (status = 200, description = "The list of swarm networks", body = ListSwarmNetworksResponse),
+    (status = 200, description = "The list of swarm networks", body = [NetworkListItem]),
   ),
 )]
 pub fn list_swarm_networks() {}

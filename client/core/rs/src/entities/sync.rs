@@ -20,6 +20,12 @@ use super::{
 pub type ResourceSyncListItem =
   ResourceListItem<ResourceSyncListItemInfo>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ResourceSyncListItemSchema, "ResourceSyncListItem", ResourceSyncListItem,
+  deps: [ResourceSyncListItemInfo]
+);
+
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -85,10 +91,9 @@ pub enum ResourceSyncState {
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = ResourceSync)]
-pub struct ResourceSyncSchema(
-  #[schema(inline)] pub Resource<ResourceSyncConfig, ResourceSyncInfo>,
+super::resource::alias_schema!(
+  ResourceSyncSchema, "ResourceSync", ResourceSync,
+  deps: [ResourceSyncConfig, ResourceSyncInfo]
 );
 
 #[typeshare]
@@ -432,6 +437,12 @@ pub struct ResourceSyncActionState {
 #[typeshare]
 pub type ResourceSyncQuery =
   ResourceQuery<ResourceSyncQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ResourceSyncQuerySchema, "ResourceSyncQuery", ResourceSyncQuery,
+  deps: [ResourceSyncQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

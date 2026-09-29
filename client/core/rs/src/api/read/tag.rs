@@ -45,7 +45,7 @@ pub type GetTagResponse = Tag;
   description = "List data for tags matching optional mongo query.",
   request_body(content = ListTags),
   responses(
-    (status = 200, description = "The list of tags", body = ListTagsResponse),
+    (status = 200, description = "The list of tags", body = [Tag]),
   ),
 )]
 pub fn list_tags() {}

@@ -19,7 +19,7 @@ use super::KomodoReadRequest;
   description = "Gets list of api keys for the calling user.",
   request_body(content = ListApiKeys),
   responses(
-    (status = 200, description = "The list of api keys", body = ListApiKeysResponse),
+    (status = 200, description = "The list of api keys", body = [ApiKey]),
   ),
 )]
 pub fn list_api_keys() {}
@@ -46,7 +46,7 @@ pub type ListApiKeysResponse = Vec<ApiKey>;
   description = "**Admin only.** Gets list of api keys for the user.",
   request_body(content = ListApiKeysForServiceUser),
   responses(
-    (status = 200, description = "The list of api keys", body = ListApiKeysForServiceUserResponse),
+    (status = 200, description = "The list of api keys", body = [ApiKey]),
   ),
 )]
 pub fn list_api_keys_for_service_user() {}
@@ -159,7 +159,7 @@ pub type FindUserResponse = User;
   description = "**Admin only.** Gets list of Komodo users.",
   request_body(content = ListUsers),
   responses(
-    (status = 200, description = "The list of users", body = Vec<User>),
+    (status = 200, description = "The list of users", body = [User]),
   ),
 )]
 pub fn list_users() {}

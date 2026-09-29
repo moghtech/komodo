@@ -16,6 +16,12 @@ use super::{
 #[typeshare]
 pub type ProcedureListItem = ResourceListItem<ProcedureListItemInfo>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ProcedureListItemSchema, "ProcedureListItem", ProcedureListItem,
+  deps: [ProcedureListItemInfo]
+);
+
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -62,11 +68,9 @@ pub enum ProcedureState {
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Procedure)]
-pub struct ProcedureSchema(
-  #[schema(inline)]
-  pub  Resource<ProcedureConfig, crate::entities::NoData>,
+super::resource::alias_schema!(
+  ProcedureSchema, "Procedure", Procedure,
+  deps: [ProcedureConfig, ()]
 );
 
 /// Procedures run a series of stages sequentially, where
@@ -255,6 +259,12 @@ pub struct ProcedureActionState {
 
 #[typeshare]
 pub type ProcedureQuery = ResourceQuery<ProcedureQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ProcedureQuerySchema, "ProcedureQuery", ProcedureQuery,
+  deps: [ProcedureQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

@@ -51,7 +51,7 @@ pub type GetProcedureResponse = Procedure;
   description = "List procedures matching optional query.",
   request_body(content = ListProcedures),
   responses(
-    (status = 200, description = "The list of procedures", body = ListProceduresResponse),
+    (status = 200, description = "The list of procedures", body = [crate::entities::procedure::ProcedureListItemSchema]),
   ),
 )]
 pub fn list_procedures() {}
@@ -66,6 +66,10 @@ pub fn list_procedures() {}
 pub struct ListProcedures {
   /// optional structured query to filter procedures.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::procedure::ProcedureQuerySchema)
+  )]
   pub query: ProcedureQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -106,7 +110,7 @@ pub type ListProceduresResponse = Vec<ProcedureListItem>;
   description = "List procedures matching optional query.",
   request_body(content = ListFullProcedures),
   responses(
-    (status = 200, description = "The list of procedures", body = ListFullProceduresResponse),
+    (status = 200, description = "The list of procedures", body = [crate::entities::procedure::ProcedureSchema]),
   ),
 )]
 pub fn list_full_procedures() {}
@@ -121,6 +125,10 @@ pub fn list_full_procedures() {}
 pub struct ListFullProcedures {
   /// optional structured query to filter procedures.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::procedure::ProcedureQuerySchema)
+  )]
   pub query: ProcedureQuery,
 
   /// Retrieve more results by incrementing the page.

@@ -55,7 +55,7 @@ pub type GetStackResponse = Stack;
   description = "List stacks matching optional query.",
   request_body(content = ListStacks),
   responses(
-    (status = 200, description = "The list of stacks", body = ListStacksResponse),
+    (status = 200, description = "The list of stacks", body = [crate::entities::stack::StackListItemSchema]),
   ),
 )]
 pub fn list_stacks() {}
@@ -70,6 +70,10 @@ pub fn list_stacks() {}
 pub struct ListStacks {
   /// optional structured query to filter stacks.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::stack::StackQuerySchema)
+  )]
   pub query: StackQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -110,7 +114,7 @@ pub type ListStacksResponse = Vec<StackListItem>;
   description = "List stacks matching optional query.",
   request_body(content = ListFullStacks),
   responses(
-    (status = 200, description = "The list of stacks", body = ListFullStacksResponse),
+    (status = 200, description = "The list of stacks", body = [crate::entities::stack::StackSchema]),
   ),
 )]
 pub fn list_full_stacks() {}
@@ -125,6 +129,10 @@ pub fn list_full_stacks() {}
 pub struct ListFullStacks {
   /// optional structured query to filter stacks.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::stack::StackQuerySchema)
+  )]
   pub query: StackQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -155,7 +163,7 @@ pub type ListFullStacksResponse = Vec<Stack>;
   description = "Lists a specific stacks services (the containers).",
   request_body(content = ListStackServices),
   responses(
-    (status = 200, description = "The list of services", body = ListStackServicesResponse),
+    (status = 200, description = "The list of services", body = [StackService]),
   ),
 )]
 pub fn list_stack_services() {}
@@ -185,7 +193,7 @@ pub type ListStackServicesResponse = Vec<StackService>;
   description = "List all stack services on the target servers / stacks.",
   request_body(content = ListAllStackServices),
   responses(
-    (status = 200, description = "The list of stack services", body = ListAllStackServicesResponse),
+    (status = 200, description = "The list of stack services", body = [StackService]),
   ),
 )]
 pub fn list_all_stack_services() {}
@@ -438,7 +446,7 @@ pub type SearchStackLogResponse = Log;
   description = "Gets a list of existing values used as extra args across other stacks.",
   request_body(content = ListCommonStackExtraArgs),
   responses(
-    (status = 200, description = "The list of extra args", body = ListCommonStackExtraArgsResponse),
+    (status = 200, description = "The list of extra args", body = [String]),
   ),
 )]
 pub fn list_common_stack_extra_args() {}
@@ -454,6 +462,10 @@ pub fn list_common_stack_extra_args() {}
 pub struct ListCommonStackExtraArgs {
   /// optional structured query to filter stacks.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::stack::StackQuerySchema)
+  )]
   pub query: StackQuery,
 }
 
@@ -469,7 +481,7 @@ pub type ListCommonStackExtraArgsResponse = Vec<String>;
   description = "Gets a list of existing values used as build extra args across other stacks.",
   request_body(content = ListCommonStackBuildExtraArgs),
   responses(
-    (status = 200, description = "The list of build extra args", body = ListCommonStackBuildExtraArgsResponse),
+    (status = 200, description = "The list of build extra args", body = [String]),
   ),
 )]
 pub fn list_common_stack_build_extra_args() {}
@@ -485,6 +497,10 @@ pub fn list_common_stack_build_extra_args() {}
 pub struct ListCommonStackBuildExtraArgs {
   /// optional structured query to filter stacks.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::stack::StackQuerySchema)
+  )]
   pub query: StackQuery,
 }
 

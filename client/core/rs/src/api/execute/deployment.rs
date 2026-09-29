@@ -58,7 +58,7 @@ pub struct Deploy {
   description = "Deploys multiple Deployments in parallel that match pattern.",
   request_body(content = BatchDeploy),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_deploy() {}
@@ -330,7 +330,7 @@ pub struct DestroyDeployment {
   description = "Destroys multiple Deployments in parallel that match pattern.",
   request_body(content = BatchDestroyDeployment),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_destroy_deployment() {}

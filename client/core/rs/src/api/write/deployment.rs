@@ -251,7 +251,7 @@ pub struct CheckDeploymentForUpdateResponse {
   description = "Checks for newer image than what is deployed.",
   request_body(content = BatchCheckDeploymentForUpdate),
   responses(
-    (status = 200, description = "Per deployment result", body = BatchCheckDeploymentForUpdateResponse),
+    (status = 200, description = "Per deployment result", body = [CheckDeploymentForUpdateResponse]),
   ),
 )]
 pub fn batch_check_deployment_for_update() {}

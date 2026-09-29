@@ -21,10 +21,9 @@ use super::{
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Server)]
-pub struct ServerSchema(
-  #[schema(inline)] pub Resource<ServerConfig, ServerInfo>,
+super::resource::alias_schema!(
+  ServerSchema, "Server", Server,
+  deps: [ServerConfig, ServerInfo]
 );
 
 #[typeshare]
@@ -32,6 +31,12 @@ pub type Server = Resource<ServerConfig, ServerInfo>;
 
 #[typeshare]
 pub type ServerListItem = ResourceListItem<ServerListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ServerListItemSchema, "ServerListItem", ServerListItem,
+  deps: [ServerListItemInfo]
+);
 
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,6 +518,12 @@ pub enum ServerState {
 /// Server-specific query
 #[typeshare]
 pub type ServerQuery = ResourceQuery<ServerQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ServerQuerySchema, "ServerQuery", ServerQuery,
+  deps: [ServerQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

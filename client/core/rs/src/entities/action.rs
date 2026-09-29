@@ -21,6 +21,12 @@ use super::{
 #[typeshare]
 pub type ActionListItem = ResourceListItem<ActionListItemInfo>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ActionListItemSchema, "ActionListItem", ActionListItem,
+  deps: [ActionListItemInfo]
+);
+
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -65,10 +71,9 @@ pub enum ActionState {
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Action)]
-pub struct ActionSchema(
-  #[schema(inline)] pub Resource<ActionConfig, NoData>,
+super::resource::alias_schema!(
+  ActionSchema, "Action", Action,
+  deps: [ActionConfig, NoData]
 );
 
 #[typeshare]
@@ -255,6 +260,12 @@ pub struct ActionActionState {
 
 #[typeshare]
 pub type ActionQuery = ResourceQuery<ActionQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ActionQuerySchema, "ActionQuery", ActionQuery,
+  deps: [ActionQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(
