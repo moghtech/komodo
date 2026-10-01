@@ -30,20 +30,24 @@ pub fn core_keys() -> &'static RotatableKeyPair {
   })
 }
 
-pub fn core_connection_query() -> &'static String {
-  static CORE_HOSTNAME: OnceLock<String> = OnceLock::new();
-  CORE_HOSTNAME.get_or_init(|| {
-    let host = url::Url::parse(&core_config().host)
-      .context("Failed to parse config field 'host' as URL")
-      .unwrap()
-      .host()
-      .context(
-        "Failed to parse config field 'host' | missing host part",
-      )
-      .unwrap()
-      .to_string();
-    format!("core={}", urlencoding::encode(&host))
-  })
+/// The query Core connects to Periphery with, naming the host of
+/// the config field 'host'. An error when that is no url with a host:
+/// only Core -> Periphery connections need it, so they fail with it
+/// rather than Core as a whole.
+pub fn core_connection_query() -> anyhow::Result<&'static str> {
+  static CORE_HOSTNAME: OnceLock<Option<String>> = OnceLock::new();
+  CORE_HOSTNAME
+    .get_or_init(|| {
+      let host = url::Url::parse(&core_config().host)
+        .ok()?
+        .host()?
+        .to_string();
+      Some(format!("core={}", urlencoding::encode(&host)))
+    })
+    .as_deref()
+    .context(
+      "Failed to parse config field 'host' as URL with a host, eg. 'https://komodo.example.com'",
+    )
 }
 
 pub fn periphery_public_keys() -> Option<&'static [SpkiPublicKey]> {
@@ -71,7 +75,10 @@ pub fn periphery_public_keys() -> Option<&'static [SpkiPublicKey]> {
               } else {
                 (None, public_key.clone())
               };
-              match SpkiPublicKey::from_maybe_pem(&maybe_pem) {
+              match SpkiPublicKey::from_maybe_pem(
+                PkiKind::Mutual,
+                &maybe_pem,
+              ) {
                 Ok(public_key) => Some(public_key),
                 Err(e) => {
                   warn!(
@@ -527,12 +534,6 @@ pub fn core_config() -> &'static CoreConfig {
       ssl_cert_file: env
         .komodo_ssl_cert_file
         .unwrap_or(config.ssl_cert_file),
-      reporting_enabled: env
-        .komodo_reporting_enabled
-        .unwrap_or(config.reporting_enabled),
-      reporting_private_key: env
-        .komodo_reporting_private_key
-        .unwrap_or(config.reporting_private_key),
       ui_path: env.komodo_ui_path.unwrap_or(config.ui_path),
       ui_index_force_no_cache: env
         .komodo_ui_index_force_no_cache

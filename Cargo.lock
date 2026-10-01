@@ -223,9 +223,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.48"
+version = "0.4.50"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb61aea1a7def73ee7c350a184f0e70b32c182344e2e75bf70c9b621b83417fd"
+checksum = "ee19bd99b43e3691acbad4e840420a4881cea6c0b66a208125a824f8fd53f5a1"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -363,9 +363,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ec2"
-version = "1.265.0"
+version = "1.267.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35eadd26b829187111733e0ddfcbf9db080eb9f70f79681e42213ca0fc950e60"
+checksum = "15c55586175b6f18392168f9a669398c81ceb8df42e19989e1575a6a3dd7b6b4"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -521,9 +521,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-http-client"
-version = "1.4.2"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bd25384a4e437aa8d8f339afad4b69e786b936a7cb10db668a7aaf66717b1a8"
+checksum = "51c89cc3f1f281d659a67a519a1b5c6d445b5ce09fa7e5aee40c2c2707e9509d"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
@@ -584,9 +584,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "591e0024cdf2a8de8711860f7e1d5cfbca26b800ce13793a9aa2f4f5918e6d95"
+checksum = "d6e302ac1d88b99652489df31abdec6ac42a2ab2ac3982ad0ac49f64dfaf28ba"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-http",
@@ -608,9 +608,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime-api"
-version = "1.18.0"
+version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bb0deb40a69de59f7809251cfe1ab16de135f42c49d222d1202b4d0ce19720f"
+checksum = "c0730c16f91124c6a2abb4932c77e299288b3dd9f967ea2e9ec48cc6731e87a4"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api-macros",
@@ -1153,9 +1153,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.19.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73f2b79a2c416ac041f7d32b9f0b2f833ef79463bbf1f80f03607e8d5549c60b"
+checksum = "3110b7d40cecac064206e4fcada9b22d14bfaf5fb8e0ed375dda03332d446af8"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -1168,10 +1168,12 @@ dependencies = [
  "rand 0.10.3",
  "reqwest 0.13.5",
  "rustls 0.23.45",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "strum 0.28.0",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-tungstenite 0.30.0",
  "tracing",
  "typeshare",
@@ -1179,9 +1181,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.19.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1a405150868452dd5522253a224c3ae4d3f67ecda63649c504d2af5806727f8"
+checksum = "4df5af5c0a0f9ff9861cbe3620bc9aec745552bdd4ff2ed5aefbe19c6d79ac59"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -1319,9 +1321,9 @@ dependencies = [
 
 [[package]]
 name = "compression-codecs"
-version = "0.4.43"
+version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bef16c47ba2797aa6a909cc37d39911f3a6743811fe7408ac0b0cc0276b656e9"
+checksum = "98fc98460ba0ad5317075d3632b8dfc45d0be8c4a49347c2a38272019717614a"
 dependencies = [
  "compression-core",
  "flate2",
@@ -3538,13 +3540,15 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "6.0.1"
+version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91b664b41ddcaf8664c0adbc89add1bcfd4451d80afa894b2606185815a2560f"
+checksum = "7524e9980fea974a71d811fb826029b564bf6738e64af81c674bf3dcd3030196"
 dependencies = [
  "anyhow",
  "mogh_error",
+ "mogh_pki",
  "mogh_resolver",
+ "rand 0.10.3",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -3558,9 +3562,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "6.1.1"
+version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b800c8fda6bb4c65e44bce9e5e9cf72993d34aadb2fa4d3b933c90a51251664"
+checksum = "da4eeb4946d5545de44748a4382994dce8ca8e7e3998610affb7f07005d2bf67"
 dependencies = [
  "anyhow",
  "axum",
@@ -3606,9 +3610,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "3.0.0"
+version = "3.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0d4bca09ebf06a4b76270e03e7310935d4ee00f5e2edb5daaa7d862e14ffb44"
+checksum = "34e48c2ac591d2ee36656fb9ee13b7396c98c99f063bee620e2e3f7682b3683f"
 dependencies = [
  "cicada_loader",
  "colored",
@@ -3670,9 +3674,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_pki"
-version = "2.0.2"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a233f40bb4ab34c9aa23053de57c8c22b40003fdcb93b859adb188a86824946"
+checksum = "639a337029e4fa7aecf654effa199f1b453543df541854e73f14aa14cda096b1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3680,9 +3684,11 @@ dependencies = [
  "colored",
  "data-encoding",
  "der",
+ "ed25519-dalek",
  "mogh_secret_file",
  "pem-rfc7468 1.0.0",
  "pkcs8",
+ "rand 0.10.3",
  "serde",
  "serde_json",
  "snow",

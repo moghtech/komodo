@@ -136,7 +136,7 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
 /// - Api key: expiry checked, secret bcrypt verified,
 ///   and the api key cidr whitelist enforced against `ip`.
 /// - Public key (a request signed with a signing key): not supported
-///   for Komodo users. Without [AuthImpl::server_private_key], the
+///   for Komodo users. Without [AuthImpl::signing_keys_enabled], the
 ///   auth server already refuses signed requests before this.
 pub async fn resolve_user_id(
   auth: RequestAuthentication,
@@ -1054,10 +1054,10 @@ impl AuthImpl for KomodoAuthImpl {
   // = SIGNING KEYS =
   // ================
   // Komodo has no signing keys: users authenticate with api keys.
-  // `server_private_key` is left `None` (the default), so the auth
-  // server refuses requests signed with a signing key up front
+  // `signing_keys_enabled` is left `false` (the default), so the
+  // auth server refuses requests signed with a signing key up front
   // (401 "Signing keys are not enabled"), without reading their
-  // body or running a key exchange. The overrides below make the
+  // body or verifying a signature. The overrides below make the
   // management requests fail with a clear 4xx rather than the
   // crate's "Must implement" 500s.
 

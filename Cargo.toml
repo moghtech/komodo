@@ -31,11 +31,11 @@ git = { path = "lib/git" }
 # MOGH
 slack = { version = "2.0.0", package = "slack_client_rs", default-features = false, features = ["rustls"] }
 mogh_server = { version = "2.2.0", features = ["openapi"] }
-mogh_config = { version = "3.0.0", features = ["cicada"] }
+mogh_config = { version = "3.0.2", features = ["cicada"] }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
-mogh_auth_client = "6.0.1"
-mogh_auth_server = "6.1.1"
+mogh_auth_client = "7.0.0"
+mogh_auth_server = "7.0.0"
 mogh_secret_file = "1.3.0"
 mogh_validations = "1.0.3"
 mogh_encryption = "2.1.0"
@@ -47,7 +47,7 @@ mogh_logger = "1.5.0"
 toml_pretty = "2.0.0"
 mogh_cache = "1.2.0"
 mogh_error = "1.1.0"
-mogh_pki = "2.0.2"
+mogh_pki = "3.0.0"
 mungos = "3.9.1"
 svi = "1.2.0"
 
@@ -119,7 +119,7 @@ shlex = "2.0.1"
 
 # CLOUD
 aws-config = "1.12.0"
-aws-sdk-ec2 = "1.265.0"
+aws-sdk-ec2 = "1.267.0"
 aws-credential-types = "1.3.0"
 
 ## CRON
@@ -129,7 +129,7 @@ chrono = "0.4.45"
 croner = "4.0.0"
 
 # MISC
-async-compression = { version = "0.4.48", features = ["tokio", "gzip"] }
+async-compression = { version = "0.4.50", features = ["tokio", "gzip"] }
 schemars = { version = "1.2.2", features = ["indexmap2"] }
 derive_builder = "0.20.2"
 comfy-table = "8.0.1"

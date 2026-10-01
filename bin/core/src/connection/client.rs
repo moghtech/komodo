@@ -41,7 +41,8 @@ impl PeripheryConnectionArgs<'_> {
     let address = fix_ws_address(address);
     let identifiers =
       AddressConnectionIdentifiers::extract(&address)?;
-    let endpoint = format!("{address}/?{}", core_connection_query());
+    let query = core_connection_query()?;
+    let endpoint = format!("{address}/?{query}");
 
     let (connection, mut receiver) =
       periphery_connections().insert(id.clone(), self).await;
@@ -75,16 +76,14 @@ impl PeripheryConnectionArgs<'_> {
 
         debug!(
           host = identifiers.host(),
-          query = core_connection_query(),
+          query = query,
           sec_websocket_accept = accept.to_str().unwrap_or_default(),
           resource_id = connection.args.id,
           "[PERIPHERY AUTH] Zero trust identifiers"
         );
 
-        let identifiers = identifiers.build(
-          accept.as_bytes(),
-          core_connection_query().as_bytes(),
-        );
+        let identifiers =
+          identifiers.build(accept.as_bytes(), query.as_bytes());
 
         if let Err(e) =
           connection.client_login(&mut socket, identifiers).await

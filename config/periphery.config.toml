@@ -131,7 +131,8 @@ exclude_disk_mounts = []
 ## If neither these nor passkeys provided, inbound connections will not be authenticated.
 ## Accepts Spki base64 DER directly and PEM file. Use `file:/path/to/core.pub` to load from file.
 ## Env: PERIPHERY_CORE_PUBLIC_KEYS
-## Optional, no default.
+## Optional. No default for inbound connections. With `core_addresses` (Periphery -> Core),
+## defaults to "file:${root_directory}/keys/core.pub", written on the first connection.
 # core_public_keys = "MCowBQYDK2VuAyEATZgrjGHeF0KJUe0+n77+qAWOg3YzEzXOmQWaRgO3OGQ=, file:/path/to/key2.pub"
 
 ## Deprecated. Legacy v1 compatibility.
