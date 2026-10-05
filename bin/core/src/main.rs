@@ -26,6 +26,7 @@ mod schedule;
 mod stack;
 mod startup;
 mod state;
+mod supporter;
 mod sync;
 mod ts_client;
 
@@ -108,6 +109,11 @@ async fn app() -> anyhow::Result<()> {
     encryption::init()
       .await
       .context("[FATAL] Failed to initialize database encryption")?;
+    // The supporter key in use: the one stored from the UI, else
+    // the config's. Logged, with what the badge shows.
+    mogh_supporter::server::init::<auth::KomodoAuthImpl>()
+      .await
+      .context("[FATAL] Failed to load the supporter key")?;
     // Run after db connection.
     startup::on_startup().await;
 

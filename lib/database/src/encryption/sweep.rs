@@ -68,8 +68,9 @@ pub struct SealedField {
 }
 
 /// The fields Core encrypts (users, variables, accounts, login
-/// providers). The collection handles keep their physical
-/// names (eg. the legacy registry account collection).
+/// providers, the supporter key). The collection handles keep
+/// their physical names (eg. the legacy registry account
+/// collection).
 pub fn registry() -> Vec<SealedField> {
   vec![
     SealedField {
@@ -108,6 +109,9 @@ pub fn registry() -> Vec<SealedField> {
         client.db.collection("LoginProvider")
       })
     },
+    sealed(fields::SUPPORTER_KEY, |client| {
+      client.db.collection("SupporterKey")
+    }),
   ]
 }
 

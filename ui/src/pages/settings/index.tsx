@@ -10,6 +10,8 @@ import { ICONS } from "@/lib/icons";
 import SettingsOnboardingKeys from "./onboarding";
 import SettingsUsers from "./users";
 import SettingsLogin from "./login";
+import SettingsSupporter from "./supporter";
+import { Heart } from "lucide-react";
 
 const Resources = lazy(() => import("@/pages/resources"));
 
@@ -19,6 +21,8 @@ export default function Settings() {
   // Login providers and trusted issuers are managed by super admins,
   // who may lack admin (eg. created with the CLI).
   const loginAccess = admin || !!user?.super_admin;
+  // The supporter key is managed by super admins.
+  const superAdmin = !!user?.super_admin;
   const [view, setView] = useSettingsView();
   // Providers, Users, Login and Onboarding are built on admin only
   // apis, so they are hidden from non admins. Login is also shown to
@@ -67,6 +71,12 @@ export default function Settings() {
       content: <SettingsOnboardingKeys />,
       icon: ICONS.OnboardingKey,
       hidden: !admin,
+    },
+    {
+      value: "Supporter",
+      content: <SettingsSupporter />,
+      icon: Heart,
+      hidden: !superAdmin,
     },
   ];
   // The stored view is per browser, not per user, and outlives losing

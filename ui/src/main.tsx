@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { WebsocketProvider } from "@/lib/socket";
 import { Router } from "@/router";
-import { setAuthUrl, ThemeProvider } from "mogh_ui";
+import { setAuthUrl, setSupporterUrl, ThemeProvider } from "mogh_ui";
 import { themeAdditionalColors } from "@/lib/color";
 import { Notifications } from "@mantine/notifications";
 
@@ -27,6 +27,7 @@ const client = new QueryClient({
 });
 
 setAuthUrl(KOMODO_BASE_URL + "/auth");
+setSupporterUrl(KOMODO_BASE_URL + "/supporter");
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

@@ -1153,9 +1153,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3110b7d40cecac064206e4fcada9b22d14bfaf5fb8e0ed375dda03332d446af8"
+checksum = "4cdedfc3eb4998532434a1e6b87145034443743ffa7fdfebd5be5b5c9011d549"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -1181,9 +1181,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4df5af5c0a0f9ff9861cbe3620bc9aec745552bdd4ff2ed5aefbe19c6d79ac59"
+checksum = "0a78ca062846a951cffeeb43f59ee5d49a95368d7a872c1ea7c971ab3f6d3197"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -1461,9 +1461,9 @@ checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
 name = "croner"
-version = "4.0.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a59ed87528b2ee2b6d2b14d6767f6dbe41867dfc581433fc23a7c0fae847467a"
+checksum = "4b5b023fc2978536bbb2a3b71237964fc4630bec1eb31077b4977127f4cdb9c0"
 dependencies = [
  "chrono",
  "derive_builder",
@@ -3264,6 +3264,7 @@ dependencies = [
  "mogh_resolver",
  "mogh_secret_file",
  "mogh_server",
+ "mogh_supporter",
  "mogh_validations",
  "partial_derive2",
  "periphery_client",
@@ -3365,9 +3366,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.190"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
 name = "libm"
@@ -3610,9 +3611,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "3.0.2"
+version = "3.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34e48c2ac591d2ee36656fb9ee13b7396c98c99f063bee620e2e3f7682b3683f"
+checksum = "43a2babce107adb66da1e88803db82c148738894bbb90a926837fca561e23771"
 dependencies = [
  "cicada_loader",
  "colored",
@@ -3778,6 +3779,34 @@ dependencies = [
  "tower-sessions",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "mogh_supporter"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45d5cc4fbf9fa6b2c45e6e80fc7686adb365dc27cf0edbc0c9a79bc7819b2fd3"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "data-encoding",
+ "ed25519-dalek",
+ "mogh_auth_server",
+ "mogh_error",
+ "mogh_rate_limit",
+ "mogh_request_ip",
+ "mogh_resolver",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "strum 0.28.0",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "typeshare",
+ "zeroize",
 ]
 
 [[package]]
@@ -6102,9 +6131,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.53.1"
+version = "1.53.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed"
+checksum = "e95f91fcc7a621e8b030f6aa23c71fe9838ae2fb4d8118b75602a328f5144044"
 dependencies = [
  "bytes",
  "libc",
@@ -6789,9 +6818,9 @@ dependencies = [
 
 [[package]]
 name = "uuid"
-version = "1.26.1"
+version = "1.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
+checksum = "97277d36b9c3ace13e58fa6e753f8b0bbbf302a18dd193240d70f9e29681059a"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",

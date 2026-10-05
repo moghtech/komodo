@@ -1164,7 +1164,8 @@ export type SettingsView =
   | "Providers"
   | "Users"
   | "Login"
-  | "Onboard";
+  | "Onboard"
+  | "Supporter";
 
 const viewAtom = atomWithStorage<SettingsView>("settings-view-v3", "Variables");
 export function useSettingsView() {

@@ -170,6 +170,7 @@ impl mogh_logger::LogConfig for &LogConfig {
         "mogh_pki",
         "mogh_server",
         "mogh_auth_server",
+        "mogh_supporter",
       ]
       .into_iter()
       .map(str::to_string)

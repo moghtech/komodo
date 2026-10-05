@@ -34,6 +34,7 @@ git.workspace = true
 mogh_error = { workspace = true, features = ["axum"] }
 mogh_auth_client = { workspace = true, features = ["utoipa"] }
 mogh_auth_server.workspace = true
+mogh_supporter = { workspace = true, features = ["server"] }
 mogh_encryption.workspace = true
 async_timing_util.workspace = true
 partial_derive2.workspace = true

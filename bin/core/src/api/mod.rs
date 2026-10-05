@@ -50,6 +50,12 @@ pub fn app() -> Router {
           auth::login_start::limit_login_starts,
         )),
     )
+    // The supporter key (mogh_supporter): the badge's signed key for
+    // every user, and its management for super admins.
+    .nest(
+      "/supporter",
+      mogh_supporter::server::router::<KomodoAuthImpl>(),
+    )
     .nest("/user", user_router())
     .nest("/read", read::router())
     .nest("/write", write::router())

@@ -5,9 +5,19 @@ import react from "@vitejs/plugin-react";
 
 dotenv.config({ path: ".env.development" });
 
+// The `YYYY-MM-DD` of this build, for the supporter badge: a key
+// covers the releases published up to a date, compared against the
+// build, never the clock. The release build sets KOMODO_RELEASE_DATE,
+// else it is the day of the build.
+const RELEASE_DATE =
+  process.env.KOMODO_RELEASE_DATE ?? new Date().toISOString().slice(0, 10);
+
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [react()],
+  define: {
+    __RELEASE_DATE__: JSON.stringify(RELEASE_DATE),
+  },
   server: {
     allowedHosts: process.env.ALLOWED_HOSTS?.split(","),
   },
@@ -51,7 +61,7 @@ export default defineConfig({
     // mogh_ui ships ESM source for a bundler (`.module.scss`, Monaco's
     // `?worker` imports, extensionless relative imports), which the dep
     // optimizer can't prebundle: Vite serves it as source.
-    exclude: ["mogh_ui"],
+    exclude: ["mogh_ui", "mogh_supporter"],
     // path-browserify is a CJS dep of monaco-yaml's yaml.worker. Vite's dep
     // scanner doesn't traverse `?worker` graphs, so without this it gets
     // served raw ("module is not defined" inside the worker). Force it

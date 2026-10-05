@@ -51,6 +51,11 @@ pub const USER_PASSKEY: FieldId =
 pub const LOGIN_PROVIDER_CLIENT_SECRET: FieldId =
   FieldId::new("LoginProvider", "config.params.client_secret");
 
+/// The Mogh supporter key a super admin set in the UI: one
+/// document, holding the key's instance private key.
+pub const SUPPORTER_KEY: FieldId =
+  FieldId::new("SupporterKey", "key");
+
 pub const BUILD_WEBHOOK_SECRET: FieldId =
   FieldId::new("Build", "config.webhook_secret");
 pub const REPO_WEBHOOK_SECRET: FieldId =

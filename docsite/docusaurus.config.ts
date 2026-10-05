@@ -138,7 +138,15 @@ const config: Config = {
     prism: {
       theme: prismThemes.oneLight,
       darkTheme: prismThemes.oneDark,
-      additionalLanguages: ["bash", "yaml", "toml", "rust", "json", "nginx"],
+      additionalLanguages: [
+        "bash",
+        "yaml",
+        "toml",
+        "rust",
+        "json",
+        "nginx",
+        "hcl",
+      ],
     },
   } satisfies Preset.ThemeConfig,
 };
