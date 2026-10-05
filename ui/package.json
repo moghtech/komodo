@@ -28,7 +28,7 @@
     "lucide-react": "^1.52.0",
     "mogh_auth_client": "^7.0.0",
     "mogh_supporter": "^1.0.0",
-    "mogh_ui": "^3.1.0",
+    "mogh_ui": "^3.1.1",
     "monaco-editor": "^0.57.0",
     "monaco-yaml": "^5.5.1",
     "react": "^19.3.0",
