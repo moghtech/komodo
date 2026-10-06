@@ -58,7 +58,7 @@ use mogh_auth_server::{
 use mogh_error::Serror;
 
 use crate::{
-  auth::{KomodoAuthImpl, is_jwt_user_id},
+  auth::{KomodoAuthImpl, is_credential_user_id},
   config::core_config,
 };
 
@@ -195,7 +195,7 @@ fn request_type(body: &[u8]) -> Option<String> {
 fn jwt_user_id(headers: &HeaderMap) -> Option<String> {
   let jwt = extract_request_jwt(headers).ok()??;
   let user_id = get_jwt_user_id(&KomodoAuthImpl, &jwt).ok()?;
-  is_jwt_user_id(&user_id).then_some(user_id)
+  is_credential_user_id(&user_id).then_some(user_id)
 }
 
 /// Middleware for the `/auth` router: limits the login start

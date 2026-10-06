@@ -131,46 +131,63 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
 /// Authenticates the request credentials to a user id,
 /// without loading the user.
 ///
-/// - Jwt: validated (signature, expiry, iss / aud), and its subject
-///   must be the id of a user on the database.
+/// - Jwt: validated (signature, expiry, iss / aud).
 /// - Api key: expiry checked, secret bcrypt verified,
 ///   and the api key cidr whitelist enforced against `ip`.
 /// - Public key (a request signed with a signing key): not supported
 ///   for Komodo users. Without [AuthImpl::signing_keys_enabled], the
 ///   auth server already refuses signed requests before this.
+///
+/// Either way, the user id must be the id of a user on the database
+/// ([is_credential_user_id]), never a built in admin user.
 pub async fn resolve_user_id(
   auth: RequestAuthentication,
   ip: IpAddr,
 ) -> mogh_error::Result<String> {
-  match auth {
+  let user_id = match auth {
     RequestAuthentication::Jwt(jwt) => {
-      let user_id = get_jwt_user_id(&KomodoAuthImpl, &jwt)?;
-      if !is_jwt_user_id(&user_id) {
-        return Err(
-          anyhow!("Invalid user credentials")
-            .status_code(StatusCode::UNAUTHORIZED),
-        );
-      }
-      Ok(user_id)
+      get_jwt_user_id(&KomodoAuthImpl, &jwt)?
     }
     RequestAuthentication::ApiKey { key, secret } => {
       let api_key = KomodoAuthImpl.get_api_key(key, secret).await?;
       check_api_key_cidr_whitelist(api_key.as_ref(), ip)?;
-      Ok(api_key.user_id().to_string())
+      api_key.user_id().to_string()
     }
-    RequestAuthentication::PublicKey(_) => Err(
-      signing_keys_unsupported()
-        .status_code(StatusCode::UNAUTHORIZED),
-    ),
-  }
+    RequestAuthentication::PublicKey(_) => {
+      return Err(
+        signing_keys_unsupported()
+          .status_code(StatusCode::UNAUTHORIZED),
+      );
+    }
+  };
+  // Whichever credential named it, the user id must be one of a
+  // user on the database, never a built in admin.
+  check_credential_user_id(&user_id)?;
+  Ok(user_id)
 }
 
-/// Whether a jwt subject is one Core issues jwts for: the id of a
-/// user on the database. So a token signed with a leaked or guessed
-/// secret can't name a built in admin user (eg. `System`), or a user
+/// Whether a user id named by a credential (a jwt subject, the owner
+/// of an api key) is the id of a user on the database. So a token
+/// signed with a leaked or guessed secret, or an api key record
+/// written to the database by other means, can't name a built in
+/// admin user (eg. `System`, which [find_user] resolves), or a user
 /// by username.
-fn is_jwt_user_id(sub: &str) -> bool {
-  ObjectId::from_str(sub).is_ok() && admin_service_user(sub).is_none()
+fn is_credential_user_id(user_id: &str) -> bool {
+  ObjectId::from_str(user_id).is_ok()
+    && admin_service_user(user_id).is_none()
+}
+
+/// Refuses (401) a credential naming a user id which isn't
+/// [is_credential_user_id].
+fn check_credential_user_id(user_id: &str) -> mogh_error::Result<()> {
+  if is_credential_user_id(user_id) {
+    Ok(())
+  } else {
+    Err(
+      anyhow!("Invalid user credentials")
+        .status_code(StatusCode::UNAUTHORIZED),
+    )
+  }
 }
 
 /// Authenticates the requests of `router` with the auth server's
@@ -211,6 +228,9 @@ pub fn authentication_failed(e: anyhow::Error) -> mogh_error::Error {
 pub async fn get_credential_user(
   user_id: &str,
 ) -> mogh_error::Result<User> {
+  // Backstop for every caller: [find_user] resolves the reserved ids
+  // of the built in admin users, which a credential never names.
+  check_credential_user_id(user_id)?;
   let user = find_user(user_id)
     .await
     .map_err(authentication_failed)?
@@ -1126,10 +1146,15 @@ fn signing_keys_unsupported() -> anyhow::Error {
 mod tests {
   use super::*;
 
+  /// A jwt subject or api key owner must be a database user id:
+  /// never a built in admin user by reserved id or name, nor a
+  /// user by username.
   #[test]
-  fn jwt_subject_must_be_a_database_user_id() {
-    assert!(is_jwt_user_id(&ObjectId::new().to_hex()));
-    for sub in [
+  fn credential_user_id_must_be_a_database_user_id() {
+    let id = ObjectId::new().to_hex();
+    assert!(is_credential_user_id(&id));
+    assert!(check_credential_user_id(&id).is_ok());
+    for id in [
       "System",
       "000000000000000000000000",
       "000000000000000000000002",
@@ -1137,7 +1162,9 @@ mod tests {
       "admin",
       "",
     ] {
-      assert!(!is_jwt_user_id(sub), "{sub}");
+      assert!(!is_credential_user_id(id), "{id}");
+      let e = check_credential_user_id(id).unwrap_err();
+      assert_eq!(e.status, StatusCode::UNAUTHORIZED, "{id}");
     }
   }
 }
