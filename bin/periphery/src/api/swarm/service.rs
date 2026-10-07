@@ -329,11 +329,18 @@ fn docker_service_create_command(
     environment,
     labels,
     extra_args,
+    replicas,
     ..
   } = &deployment.config;
   let mut res = format!(
     "docker service create --name {name} --network {network}"
   );
+
+  // Unless the extra args set the replicas themselves,
+  // or a global mode, which takes none.
+  if !sets_replicas_or_global_mode(extra_args) {
+    write!(&mut res, " --replicas {replicas}")?;
+  }
 
   push_conversions(
     &mut res,
@@ -450,6 +457,23 @@ impl Resolve<crate::api::Args> for UpdateSwarmService {
   }
 }
 
+/// Whether the extra args set `--replicas`,
+/// or a global `--mode` (which can't take replicas).
+fn sets_replicas_or_global_mode(extra_args: &[String]) -> bool {
+  let args = extra_args.join(" ");
+  let tokens = shlex::split(&args).unwrap_or_else(|| {
+    args.split_whitespace().map(str::to_string).collect()
+  });
+  tokens.iter().enumerate().any(|(i, token)| {
+    token.starts_with("--replicas")
+      || token.starts_with("--mode=global")
+      || (token == "--mode"
+        && tokens
+          .get(i + 1)
+          .is_some_and(|mode| mode.starts_with("global")))
+  })
+}
+
 pub fn push_mounts(
   command: &mut String,
   mounts: &[Conversion],
@@ -481,4 +505,59 @@ pub fn push_mounts(
     }
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn args(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| arg.to_string()).collect()
+  }
+
+  #[test]
+  fn replicas_come_from_the_config_unless_extra_args_set_them() {
+    assert!(!sets_replicas_or_global_mode(&[]));
+    assert!(!sets_replicas_or_global_mode(&args(&[
+      "--constraint node.role==worker"
+    ])));
+    assert!(sets_replicas_or_global_mode(&args(&["--replicas 3"])));
+    assert!(sets_replicas_or_global_mode(&args(&["--replicas=3"])));
+    assert!(sets_replicas_or_global_mode(&args(&[
+      "--mode", "global"
+    ])));
+    assert!(sets_replicas_or_global_mode(&args(&[
+      "--mode global-job"
+    ])));
+    assert!(sets_replicas_or_global_mode(&args(&["--mode=global"])));
+    // Replicated modes take replicas.
+    assert!(!sets_replicas_or_global_mode(&args(&[
+      "--mode replicated-job"
+    ])));
+  }
+
+  #[test]
+  fn service_create_passes_the_replicas() {
+    let mut deployment = Deployment {
+      name: String::from("web"),
+      ..Default::default()
+    };
+    deployment.config.replicas = 3;
+    let command = docker_service_create_command(
+      &deployment,
+      "nginx:latest",
+      false,
+    )
+    .unwrap();
+    assert!(command.contains(" --replicas 3 "), "{command}");
+
+    deployment.config.extra_args = args(&["--mode global"]);
+    let command = docker_service_create_command(
+      &deployment,
+      "nginx:latest",
+      false,
+    )
+    .unwrap();
+    assert!(!command.contains("--replicas"), "{command}");
+  }
 }

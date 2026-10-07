@@ -1,10 +1,14 @@
-use std::fmt::Write;
+use std::{
+  fmt::Write,
+  path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, anyhow};
 use command::{
   CommandOptions, KomodoCommandMode,
   run_komodo_command_with_sanitization, run_komodo_standard_command,
 };
+use environment::read_env_files;
 use formatting::format_serror;
 use interpolate::Interpolator;
 use komodo_client::{
@@ -120,7 +124,6 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       .push_logs(&mut res.logs);
     replacers.extend(interpolator.secret_replacers);
 
-    // Env files are not supported by docker stack deploy so are ignored.
     let (run_directory, env_file_path) = match write_stack(
       &stack,
       repo.as_ref(),
@@ -199,16 +202,29 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       "deploy",
     );
 
-    let env_file_args = env_file_args(
+    // `docker stack deploy` has no `--env-file`, it interpolates the
+    // compose files with its own environment. So the env files are
+    // read like `docker compose --env-file` reads them, and passed as
+    // the environment of the `docker stack` commands.
+    let env = match read_env_files(&env_file_paths(
+      &run_directory,
       env_file_path,
       &stack.config.additional_env_files,
-    )?;
+    )) {
+      Ok(env) => env,
+      Err(e) => {
+        res.logs.push(Log::error(
+          "Read Env Files",
+          format_serror(&e.into()),
+        ));
+        return Ok(res);
+      }
+    };
 
     // Uses 'docker stack config' command to extract services (including image)
     // after performing interpolation
     {
-      let command =
-        format!("{env_file_args}docker stack config -c {file_args}",);
+      let command = format!("docker stack config -c {file_args}");
       let (command, wrapped) = match maybe_wrap_command(
         command,
         &compose_cmd_wrapper,
@@ -221,7 +237,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
           return Ok(res);
         }
       };
-      let mode = if wrapped || !env_file_args.is_empty() {
+      let mode = if wrapped {
         KomodoCommandMode::Shell
       } else {
         KomodoCommandMode::Standard
@@ -230,7 +246,9 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       let Some(config_log) = run_komodo_command_with_sanitization(
         "Stack Config",
         command,
-        CommandOptions::default().path(run_directory.as_path()),
+        CommandOptions::default()
+          .path(run_directory.as_path())
+          .env(&env),
         mode,
         &replacers,
       )
@@ -255,7 +273,8 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       {
         let image = image.unwrap_or_default();
         res.services.push(StackServiceNames {
-          container_name: format!("{project_name}-{service_name}"),
+          // Swarm names the services `{stack}_{service}`.
+          container_name: format!("{project_name}_{service_name}"),
           service_name,
           image,
           image_digest: None,
@@ -275,9 +294,8 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
     }
 
     // Run stack deploy
-    let mut command = format!(
-      "{env_file_args}docker stack deploy --detach=true -c {file_args}"
-    );
+    let mut command =
+      format!("docker stack deploy --detach=true -c {file_args}");
     if use_with_registry_auth {
       command += " --with-registry-auth";
     }
@@ -303,7 +321,9 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
     let Some(log) = run_komodo_command_with_sanitization(
       "Deploy Swarm Stack",
       command,
-      CommandOptions::default().path(run_directory.as_path()),
+      CommandOptions::default()
+        .path(run_directory.as_path())
+        .env(&env),
       KomodoCommandMode::Shell,
       &replacers,
     )
@@ -315,6 +335,34 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
 
     res.deployed = log.success;
     res.logs.push(log);
+
+    // `docker stack deploy` only updates the services whose spec
+    // changed. `force_recreate` restarts every service (rolling, per
+    // its update config), eg. to pick up a changed bind mounted file.
+    if res.deployed && stack.config.force_recreate {
+      for service in &res.services {
+        let mut command =
+          String::from("docker service update --force --detach");
+        if use_with_registry_auth {
+          command += " --with-registry-auth";
+        }
+        write!(
+          &mut command,
+          " -- {project_name}_{}",
+          service.service_name
+        )?;
+        let log = run_komodo_standard_command(
+          "Force Update Service",
+          command,
+          CommandOptions::default(),
+        )
+        .await;
+        // A failed restart leaves the stack not (fully) redeployed,
+        // so the next deploy if changed tries again.
+        res.deployed &= log.success;
+        res.logs.push(log);
+      }
+    }
 
     if res.deployed && !stack.config.post_deploy.is_none() {
       let post_deploy_path =
@@ -342,41 +390,21 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
   }
 }
 
-/// Prefix docker stack deploy command.
-///
-/// Produces either
-///     - Empty string (no env files defined)
-///     - 'set -a && . .env1 && . .env2 && '
-fn env_file_args(
+/// The env files of the Stack, in the order `docker compose
+/// --env-file` would get them: the additional env files, then the
+/// env file Komodo writes, which wins. Relative to the run directory.
+fn env_file_paths(
+  run_directory: &Path,
   env_file_path: Option<&str>,
   additional_env_files: &[AdditionalEnvFile],
-) -> anyhow::Result<String> {
-  let mut res = String::new();
-
-  // Add additional env files (except komodo's own, which comes last)
-  for file in additional_env_files
+) -> Vec<PathBuf> {
+  additional_env_files
     .iter()
-    .filter(|f| env_file_path != Some(f.path.as_str()))
-  {
-    let path = &file.path;
-    write!(res, ". {path} && ").with_context(|| {
-      format!("Failed to write env source arg for {path}")
-    })?;
-  }
-
-  // Add komodo's env file last for highest priority
-  if let Some(file) = env_file_path {
-    write!(res, ". {file} && ").with_context(|| {
-      format!("Failed to write env source arg for {file}")
-    })?;
-  }
-
-  if !res.is_empty() {
-    // Add 'set -a' so vars are auto exported to child 'docker stack' process.
-    Ok(format!("set -a && {res}"))
-  } else {
-    Ok(res)
-  }
+    .map(|file| file.path.as_str())
+    .filter(|path| env_file_path != Some(*path))
+    .chain(env_file_path)
+    .map(|path| run_directory.join(path).components().collect())
+    .collect()
 }
 
 #[instrument("RemoveStack", skip(res))]
@@ -386,7 +414,8 @@ async fn remove_stack(
 ) -> anyhow::Result<()> {
   let log = run_komodo_standard_command(
     "Remove Stack",
-    format!("docker stack rm --detach=false {stack}"),
+    // `--` so a name beginning with `-` is not parsed as a flag.
+    format!("docker stack rm --detach=false -- {stack}"),
     CommandOptions::default(),
   )
   .await;
