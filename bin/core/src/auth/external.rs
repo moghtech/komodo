@@ -22,7 +22,9 @@ use komodo_client::entities::{
     UserExternalLogin,
   },
 };
-use mogh_auth_server::provider::external::ExternalLoginInfo;
+use mogh_auth_server::{
+  AuthImpl as _, provider::external::ExternalLoginInfo,
+};
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _, StatusCode,
 };
@@ -141,6 +143,28 @@ pub async fn sign_up_external_user(
   info: ExternalLoginInfo,
   no_users_exist: bool,
 ) -> mogh_error::Result<String> {
+  let (_first_user, no_users_exist) =
+    super::first_user_sign_up(no_users_exist).await?;
+  if !no_users_exist {
+    // The providers of the Core config, or stored ones.
+    let provider = match super::KomodoAuthImpl
+      .static_external_providers()
+      .into_iter()
+      .find(|provider| provider.id == info.provider_id)
+    {
+      Some(provider) => Some(provider),
+      None => {
+        super::KomodoAuthImpl
+          .get_external_provider(info.provider_id.clone())
+          .await?
+      }
+    };
+    if provider.is_none_or(|provider| {
+      super::KomodoAuthImpl.external_registration_disabled(&provider)
+    }) {
+      return Err(super::registration_disabled());
+    }
+  }
   let admin = info.admin == Some(true);
   let mut user = User::new(NewUserParams {
     username,

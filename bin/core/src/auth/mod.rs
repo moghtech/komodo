@@ -240,6 +240,38 @@ pub async fn get_credential_user(
   Ok(user)
 }
 
+/// Serializes the sign ups made while no user exists: each would
+/// make its user the first super admin.
+static FIRST_USER_LOCK: tokio::sync::Mutex<()> =
+  tokio::sync::Mutex::const_new(());
+
+/// For a sign up the auth server let through as the first user (no
+/// users existed when it checked): takes the first user lock, and
+/// checks again under it, as a concurrent sign up may have created the
+/// first user since. Returns the guard, to hold over the insert, and
+/// whether this sign up still creates the first user. Within one Core
+/// process, set `init_admin_username` to rule the race out entirely.
+async fn first_user_sign_up(
+  no_users_exist: bool,
+) -> mogh_error::Result<(
+  Option<tokio::sync::MutexGuard<'static, ()>>,
+  bool,
+)> {
+  if !no_users_exist {
+    return Ok((None, false));
+  }
+  let guard = FIRST_USER_LOCK.lock().await;
+  let no_users_exist = KomodoAuthImpl.no_users_exist().await?;
+  Ok((Some(guard), no_users_exist))
+}
+
+/// The refusal of a sign up which was only let through as the first
+/// user, after another sign up became the first user.
+fn registration_disabled() -> mogh_error::Error {
+  anyhow!("User registration is disabled")
+    .status_code(StatusCode::FORBIDDEN)
+}
+
 /// Loads the user with decrypted 2fa credentials for the auth server.
 async fn load_auth_user(
   user: User,
@@ -525,6 +557,13 @@ impl AuthImpl for KomodoAuthImpl {
     no_users_exist: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
+      let (_first_user, no_users_exist) =
+        first_user_sign_up(no_users_exist).await?;
+      if !no_users_exist
+        && KomodoAuthImpl.local_registration_disabled()
+      {
+        return Err(registration_disabled());
+      }
       let user = User::new(NewUserParams {
         username,
         enabled: no_users_exist || core_config().enable_new_users,
