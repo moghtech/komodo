@@ -158,13 +158,24 @@ pub fn to_general_name(name: &str) -> String {
   name.trim().replace('\n', "_").to_string()
 }
 
-/// Produces a single, safe path component from a resource name.
-/// Spaces, newlines and path separators are replaced with `_`,
-/// and names which would resolve to the current / parent directory
-/// (or nothing) become `_`.
+/// Produces a safe relative path from a resource name,
+/// for joining onto a Komodo managed directory.
+///
+/// Spaces, newlines and backslashes are replaced with `_`.
+/// Forward slashes are kept, so a name like `team/project`
+/// is cloned into a nested folder. Any empty, `.` or `..`
+/// components are dropped, so the result is always relative
+/// and can never escape the managed directory.
+/// A name which would resolve to nothing becomes `_`.
 pub fn to_path_compatible_name(name: &str) -> String {
-  let name = name.trim().replace([' ', '\n', '/', '\\'], "_");
-  if name.is_empty() || name == "." || name == ".." {
+  let name = name
+    .trim()
+    .replace([' ', '\n', '\\'], "_")
+    .split('/')
+    .filter(|component| !matches!(*component, "" | "." | ".."))
+    .collect::<Vec<_>>()
+    .join("/");
+  if name.is_empty() {
     String::from("_")
   } else {
     name
@@ -1806,5 +1817,58 @@ impl SwarmOrServer {
       return None;
     };
     Some(&server.name)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::to_path_compatible_name;
+  use std::path::Path;
+
+  #[test]
+  fn path_compatible_name_replaces_unsafe_whitespace() {
+    assert_eq!(to_path_compatible_name("  my repo  "), "my_repo");
+    assert_eq!(to_path_compatible_name("multi\nline"), "multi_line");
+    assert_eq!(to_path_compatible_name("back\\slash"), "back_slash");
+  }
+
+  #[test]
+  fn path_compatible_name_keeps_nested_names() {
+    assert_eq!(
+      to_path_compatible_name("team/project"),
+      "team/project"
+    );
+    assert_eq!(to_path_compatible_name("a/b/c"), "a/b/c");
+  }
+
+  #[test]
+  fn path_compatible_name_normalizes_separators() {
+    assert_eq!(to_path_compatible_name("a//b/./c/"), "a/b/c");
+    assert_eq!(to_path_compatible_name("/leading"), "leading");
+    assert_eq!(to_path_compatible_name("trailing/"), "trailing");
+  }
+
+  #[test]
+  fn path_compatible_name_cannot_escape_root() {
+    assert_eq!(to_path_compatible_name("../../etc"), "etc");
+    assert_eq!(to_path_compatible_name("foo/../bar"), "foo/bar");
+    assert_eq!(to_path_compatible_name("/etc/passwd"), "etc/passwd");
+    for name in ["", "   ", ".", "..", "/", "//", "./.."] {
+      assert_eq!(to_path_compatible_name(name), "_", "{name:?}");
+    }
+    let root = Path::new("/repos");
+    for name in [
+      "..",
+      "../x",
+      "/",
+      "/etc",
+      "a/../../b",
+      "a/./../..",
+      "\\..\\x",
+    ] {
+      let path = root.join(to_path_compatible_name(name));
+      assert!(path.starts_with(root), "{name:?} -> {path:?}");
+      assert_ne!(path, root, "{name:?} resolved to the root itself");
+    }
   }
 }

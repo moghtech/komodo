@@ -194,14 +194,30 @@ impl Resolve<crate::api::Args> for RenameRepo {
       new_name,
     } = self;
     let repo_dir = periphery_config().repo_dir();
-    let renamed =
-      fs::rename(repo_dir.join(&curr_name), repo_dir.join(&new_name))
-        .await;
-    let msg = match renamed {
-      Ok(_) => String::from("Renamed Repo directory on Server"),
-      Err(_) => format!("No Repo cloned at {curr_name} to rename"),
-    };
-    Ok(Log::simple("Rename Repo on Server", msg))
+    let curr_path = repo_dir.join(&curr_name);
+    let new_path = repo_dir.join(&new_name);
+    if !curr_path.exists() {
+      return Ok(Log::simple(
+        "Rename Repo on Server",
+        format!("No Repo cloned at {curr_name} to rename"),
+      ));
+    }
+    // Names may contain '/' (eg. `team/project`),
+    // so the new parent folder may not exist yet.
+    if let Some(parent) = new_path.parent() {
+      fs::create_dir_all(parent).await.with_context(|| {
+        format!("Failed to create parent directory for {new_name}")
+      })?;
+    }
+    fs::rename(&curr_path, &new_path).await.with_context(|| {
+      format!(
+        "Failed to rename Repo directory {curr_name} -> {new_name}"
+      )
+    })?;
+    Ok(Log::simple(
+      "Rename Repo on Server",
+      String::from("Renamed Repo directory on Server"),
+    ))
   }
 }
 
