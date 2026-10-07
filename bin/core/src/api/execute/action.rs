@@ -229,10 +229,14 @@ impl Resolve<ExecuteArgs> for RunAction {
       )
       .await;
 
-      res.stdout = svi::replace_in_string(&res.stdout, &replacers)
-        .replace(&key, "<ACTION_API_KEY>");
-      res.stderr = svi::replace_in_string(&res.stderr, &replacers)
-        .replace(&secret, "<ACTION_API_SECRET>");
+      // The script can print its api key and secret to either stream.
+      let mask = |output: &str| {
+        svi::replace_in_string(output, &replacers)
+          .replace(&secret, "<ACTION_API_SECRET>")
+          .replace(&key, "<ACTION_API_KEY>")
+      };
+      res.stdout = mask(&res.stdout);
+      res.stderr = mask(&res.stderr);
 
       cleanup_run(file + ".js", &path).await;
 

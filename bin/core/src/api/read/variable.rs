@@ -3,7 +3,10 @@ use database::mungos::mongodb::options::FindOptions;
 use komodo_client::api::read::*;
 use mogh_resolver::Resolve;
 
-use crate::helpers::query::{get_variable, list_variables};
+use crate::{
+  helpers::query::{get_variable, list_variables},
+  sync::variables::mask_variable_value,
+};
 
 use super::ReadArgs;
 
@@ -16,7 +19,7 @@ impl Resolve<ReadArgs> for GetVariable {
     if !variable.is_secret || user.admin {
       return Ok(variable);
     }
-    variable.value = "#".repeat(variable.value.len());
+    variable.value = mask_variable_value(&variable.value);
     Ok(variable)
   }
 }
@@ -37,7 +40,7 @@ impl Resolve<ReadArgs> for ListVariables {
       .into_iter()
       .map(|mut variable| {
         if variable.is_secret {
-          variable.value = "#".repeat(variable.value.len());
+          variable.value = mask_variable_value(&variable.value);
         }
         variable
       })
