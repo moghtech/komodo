@@ -25,6 +25,10 @@ pub struct CommandOptions<'a> {
   /// secret into the command, it never appears in the process arguments,
   /// where any user on the host could read it out of `ps`.
   pub stdin: Option<&'a str>,
+  /// Variables added to the command's environment, on top of the
+  /// environment it inherits. A later entry wins over an earlier one
+  /// with the same name.
+  pub env: &'a [(String, String)],
 }
 
 impl<'a> CommandOptions<'a> {
@@ -35,6 +39,11 @@ impl<'a> CommandOptions<'a> {
 
   pub fn stdin(mut self, stdin: impl Into<Option<&'a str>>) -> Self {
     self.stdin = stdin.into();
+    self
+  }
+
+  pub fn env(mut self, env: &'a [(String, String)]) -> Self {
+    self.env = env;
     self
   }
 }

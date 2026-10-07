@@ -196,7 +196,10 @@ async fn run_command(
     timeout,
     cancel,
     stdin,
+    env,
   } = options;
+
+  cmd.envs(env.iter().map(|(key, value)| (key, value)));
 
   // Attach the path to cmd as current dir
   if let Some(path) = path {

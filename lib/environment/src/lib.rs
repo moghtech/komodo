@@ -4,6 +4,10 @@ use anyhow::Context;
 use formatting::format_serror;
 use komodo_client::entities::{EnvironmentVar, update::Log};
 
+mod dotenv;
+
+pub use dotenv::{parse_env, read_env_files};
+
 /// If the environment was written and needs to be passed to the compose command,
 /// will return the env file PathBuf.
 /// Should ensure all logs are successful after calling.
