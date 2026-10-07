@@ -37,9 +37,21 @@ use crate::{
 };
 
 pub fn spawn_schedule_executor() {
+  // Arms the schedules of every Procedure / Action, retrying until
+  // they can be read: one not armed now would otherwise wait for an
+  // edit of its resource, or a restart.
+  tokio::spawn(async move {
+    let mut retry = std::time::Duration::from_secs(1);
+    while let Err(e) = update_schedules().await {
+      error!(
+        "Failed to load the schedules, retrying in {retry:?} | {e:#}"
+      );
+      tokio::time::sleep(retry).await;
+      retry = (retry * 2).min(std::time::Duration::from_secs(60));
+    }
+  });
   // Executor thread
   tokio::spawn(async move {
-    update_schedules().await;
     loop {
       let current_time = async_timing_util::wait_until_timelength(
         Timelength::OneSecond,
@@ -284,28 +296,21 @@ pub fn cancel_schedule(target: &ResourceTarget) {
   schedules().write().unwrap().remove(target);
 }
 
-pub async fn update_schedules() {
-  let (procedures, actions) = tokio::join!(
-    find_collect(&db_client().procedures, None, None),
-    find_collect(&db_client().actions, None, None),
-  );
-  let procedures = match procedures
-    .context("failed to get all procedures from db")
-  {
-    Ok(procedures) => procedures,
-    Err(e) => {
-      error!("failed to get procedures for schedule update | {e:#}");
-      Vec::new()
-    }
-  };
-  let actions =
-    match actions.context("failed to get all actions from db") {
-      Ok(actions) => actions,
-      Err(e) => {
-        error!("failed to get actions for schedule update | {e:#}");
-        Vec::new()
-      }
-    };
+/// Re/arms the schedule of every Procedure / Action. Changes nothing
+/// if they can't be read.
+pub async fn update_schedules() -> anyhow::Result<()> {
+  let (procedures, actions) = tokio::try_join!(
+    async {
+      find_collect(&db_client().procedures, None, None)
+        .await
+        .context("failed to get all procedures from db")
+    },
+    async {
+      find_collect(&db_client().actions, None, None)
+        .await
+        .context("failed to get all actions from db")
+    },
+  )?;
   // clear out any schedules which don't match to existing resources
   {
     let mut lock = schedules().write().unwrap();
@@ -325,6 +330,7 @@ pub async fn update_schedules() {
   for action in actions {
     update_schedule(&action);
   }
+  Ok(())
 }
 
 /// Re/spawns the schedule for the given procedure

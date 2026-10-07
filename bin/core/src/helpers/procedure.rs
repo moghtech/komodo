@@ -252,7 +252,10 @@ async fn execute_execution(
       .context("Failed at CommitSync")?,
     // Special: sleep
     Execution::Sleep(req) => {
-      let duration = Duration::from_millis(req.duration_ms as u64);
+      // A negative duration would wrap to centuries, it means no sleep.
+      let duration = Duration::from_millis(
+        u64::try_from(req.duration_ms).unwrap_or_default(),
+      );
       tokio::time::sleep(duration).await;
       Update {
         success: true,
