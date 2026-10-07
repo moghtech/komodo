@@ -10,11 +10,11 @@
     "build-client": "cd ../client/core/ts && npm install && npm run build"
   },
   "dependencies": {
-    "@mantine/core": "^9.6.3",
-    "@mantine/form": "^9.6.3",
-    "@mantine/hooks": "^9.6.3",
-    "@mantine/notifications": "^9.6.3",
-    "@mantine/spotlight": "^9.6.3",
+    "@mantine/core": "^9.7.1",
+    "@mantine/form": "^9.7.1",
+    "@mantine/hooks": "^9.7.1",
+    "@mantine/notifications": "^9.7.1",
+    "@mantine/spotlight": "^9.7.1",
     "@monaco-editor/react": "^4.7.0",
     "@tanstack/react-query": "^5.104.1",
     "@tanstack/react-table": "^9.2.6",
@@ -28,7 +28,7 @@
     "lucide-react": "^1.52.0",
     "mogh_auth_client": "^7.0.0",
     "mogh_supporter": "^1.0.0",
-    "mogh_ui": "^3.1.1",
+    "mogh_ui": "^3.1.2",
     "monaco-editor": "^0.57.0",
     "monaco-yaml": "^5.5.1",
     "react": "^19.3.0",
@@ -47,13 +47,13 @@
     "@types/sanitize-html": "^2.16.2",
     "@types/shell-quote": "^1.7.5",
     "@vitejs/plugin-react": "^6.1.1",
-    "dotenv": "^18.0.5",
+    "dotenv": "^18.0.6",
     "postcss": "^8.5.28",
     "postcss-preset-mantine": "^1.18.0",
     "postcss-simple-vars": "^7.0.1",
     "sass-embedded": "^1.105.1",
     "typescript": "^7.0.2",
-    "vite": "^8.3.2"
+    "vite": "^8.3.3"
   },
   "engines": {
     "node": ">=26"
