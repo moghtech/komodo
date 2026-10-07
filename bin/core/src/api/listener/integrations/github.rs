@@ -2,6 +2,7 @@ use anyhow::{Context, anyhow};
 use axum::http::HeaderMap;
 use hex::ToHex;
 use hmac::{Hmac, KeyInit as _, Mac};
+use mogh_auth_server::validations::constant_time_eq;
 use serde::Deserialize;
 use sha2::Sha256;
 
@@ -43,7 +44,9 @@ impl VerifySecret for Github {
       .context("Failed to create hmac sha256 from secret")?;
     mac.update(body.as_bytes());
     let expected = mac.finalize().into_bytes().encode_hex::<String>();
-    if signature == expected {
+    // Constant time, so the response timing doesn't
+    // reveal how much of a guessed signature matched.
+    if constant_time_eq(signature, &expected) {
       Ok(())
     } else {
       Err(anyhow!("Signature does not equal expected"))

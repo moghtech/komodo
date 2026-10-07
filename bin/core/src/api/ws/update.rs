@@ -26,9 +26,6 @@ pub async fn handler(
   RequestIp(ip): RequestIp,
   ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-  // get a reveiver for internal update messages.
-  let mut receiver = update_channel().receiver.resubscribe();
-
   // handle http -> ws updgrade
   ws.on_upgrade(move |socket| async move {
     let Some((client_socket, user)) =
@@ -36,6 +33,10 @@ pub async fn handler(
     else {
       return;
     };
+
+    // get a reveiver for internal update messages,
+    // only once the client is logged in.
+    let mut receiver = update_channel().receiver.resubscribe();
 
     let (mut ws_sender, mut ws_reciever) = client_socket.split();
 

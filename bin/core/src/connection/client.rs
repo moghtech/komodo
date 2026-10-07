@@ -141,6 +141,18 @@ impl PeripheryConnection {
         .context("Failed to receive Login V1PasskeyFlow message")?;
 
     if v1_passkey_flow {
+      // The legacy passkey login only proves Core to Periphery. With a
+      // Periphery public key pinned, only the key login can prove the
+      // peer is that Periphery: sending the passkey to an unproven peer
+      // would hand it (and possibly the Core config passkey) over.
+      if self.args.periphery_public_key.is_some() {
+        return Err(anyhow!(
+          "Periphery asked for the legacy passkey login, which can't verify \
+          the Periphery public key pinned on this Server. Refusing to send \
+          the passkey. Give Periphery Core's public key ('core_public_keys'), \
+          or clear the Server's Periphery public key to keep using passkey login."
+        ));
+      }
       handle_passkey_login(
         socket,
         self.args.passkey.as_deref().map(String::as_str),

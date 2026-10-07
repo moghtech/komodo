@@ -195,10 +195,12 @@ async fn handle_passkey_login(
       .await
       .context("Failed to receive Login V1Passkey from Core")?;
 
-    if passkeys
-      .iter()
-      .any(|expected_passkey| expected_passkey.as_bytes() == passkey)
-    {
+    // Every passkey is compared, each in constant time, so timing
+    // doesn't reveal how much of a guessed passkey matched.
+    if passkeys.iter().fold(false, |matched, expected_passkey| {
+      matched
+        | constant_time_eq(expected_passkey.as_bytes(), &passkey)
+    }) {
       socket
         .send_message(LoginMessage::Success)
         .await
@@ -271,4 +273,14 @@ async fn guard_request_by_ip(
         .status_code(StatusCode::UNAUTHORIZED),
     )
   }
+}
+
+/// Whether `a` and `b` are equal, in time depending only on their
+/// lengths.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let diff = a.iter().zip(b).fold(0u8, |diff, (a, b)| diff | (a ^ b));
+  std::hint::black_box(diff) == 0
 }

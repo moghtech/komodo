@@ -28,6 +28,11 @@ mod update;
 pub(super) const WS_KEEP_ALIVE_INTERVAL: std::time::Duration =
   std::time::Duration::from_secs(30);
 
+/// How long a client has to send its login message after the
+/// websocket opens, so unauthenticated sockets can't stay open.
+const WS_LOGIN_TIMEOUT: std::time::Duration =
+  std::time::Duration::from_secs(10);
+
 pub fn router() -> Router {
   Router::new()
     // Periphery facing
@@ -42,25 +47,27 @@ async fn user_ws_login(
   ip: IpAddr,
 ) -> Option<(WebSocket, User)> {
   let res = async {
-    let message = match socket
-      .recv()
-      .await
-      .context("Failed to receive message over socket: Closed")
-      .status_code(StatusCode::BAD_REQUEST)?
-      .context("Failed to recieve message over socket: Error")
-      .status_code(StatusCode::BAD_REQUEST)?
-    {
-      ws::Message::Text(utf8_bytes) => utf8_bytes.to_string(),
-      ws::Message::Binary(bytes) => String::from_utf8(bytes.into())
-        .context("Received invalid message bytes: Not UTF-8")
-        .status_code(StatusCode::BAD_REQUEST)?,
-      message => {
-        return Err(
-          anyhow!("Received invalid message: {message:?}")
-            .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
-    };
+    let message =
+      match tokio::time::timeout(WS_LOGIN_TIMEOUT, socket.recv())
+        .await
+        .context("Timed out waiting for the login message")
+        .status_code(StatusCode::REQUEST_TIMEOUT)?
+        .context("Failed to receive message over socket: Closed")
+        .status_code(StatusCode::BAD_REQUEST)?
+        .context("Failed to recieve message over socket: Error")
+        .status_code(StatusCode::BAD_REQUEST)?
+      {
+        ws::Message::Text(utf8_bytes) => utf8_bytes.to_string(),
+        ws::Message::Binary(bytes) => String::from_utf8(bytes.into())
+          .context("Received invalid message bytes: Not UTF-8")
+          .status_code(StatusCode::BAD_REQUEST)?,
+        message => {
+          return Err(
+            anyhow!("Received invalid message: {message:?}")
+              .status_code(StatusCode::BAD_REQUEST),
+          );
+        }
+      };
 
     let auth = match WsLoginMessage::from_json_str(&message)
       .context("Invalid login message")
