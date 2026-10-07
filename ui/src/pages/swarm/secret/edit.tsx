@@ -4,9 +4,9 @@ import { ICONS } from "@/lib/icons";
 import { ConfirmUpdate } from "mogh_ui";
 import { UnsavedChanges } from "mogh_ui";
 import { Section, SectionProps } from "mogh_ui";
-import { Button, Group } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
+import { Button, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
+import { useEffect, useState } from "react";
 
 export interface SwarmSecretEditProps extends SectionProps {
   swarm: string;
@@ -18,10 +18,19 @@ export default function SwarmSecretEditSection({
   secret,
   ...sectionProps
 }: SwarmSecretEditProps) {
-  const [{ edit }, setEdit] = useLocalStorage<{ edit: string | undefined }>({
-    key: `swarm-${swarm}-secret-${secret}-edit-v2`,
-    defaultValue: { edit: undefined },
+  // Kept in memory only: an unsaved secret must not be written to
+  // browser storage.
+  const [{ edit }, setEdit] = useState<{ edit: string | undefined }>({
+    edit: undefined,
   });
+  // Remove any draft persisted by earlier versions.
+  useEffect(() => {
+    try {
+      localStorage.removeItem(`swarm-${swarm}-secret-${secret}-edit-v2`);
+    } catch {
+      // Storage may be unavailable.
+    }
+  }, [swarm, secret]);
   const {
     data: inspect,
     isPending,
@@ -92,12 +101,19 @@ export default function SwarmSecretEditSection({
       }
       {...sectionProps}
     >
-      <MonacoEditor
-        value={edit ?? "# Enter new secret and save to rotate"}
-        language={language}
-        onValueChange={(edit) => setEdit({ edit })}
-        readOnly={!canExecute}
-      />
+      <Stack gap="xs">
+        <Text size="sm" c="dimmed">
+          The current secret cannot be shown. Enter the new secret and save
+          to rotate. It is saved exactly as entered, including any trailing
+          newline.
+        </Text>
+        <MonacoEditor
+          value={edit ?? ""}
+          language={language}
+          onValueChange={(edit) => setEdit({ edit })}
+          readOnly={!canExecute}
+        />
+      </Stack>
     </Section>
   );
 }

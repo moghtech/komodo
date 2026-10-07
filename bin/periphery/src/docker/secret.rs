@@ -1,11 +1,8 @@
 use std::fmt::Write;
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use bollard::query_parameters::ListSecretsOptions;
-use command::{
-  CommandOptions, run_komodo_shell_command,
-  run_komodo_standard_command,
-};
+use command::{CommandOptions, run_komodo_standard_command};
 use futures_util::{TryStreamExt as _, stream::FuturesUnordered};
 use komodo_client::entities::{
   all_logs_success,
@@ -120,6 +117,9 @@ pub async fn create_swarm_secret(
     template_driver,
   }: &CreateSwarmSecret,
 ) -> anyhow::Result<Log> {
+  let driver = driver.as_deref().filter(|driver| !driver.is_empty());
+  validate_secret_data(data, driver)?;
+
   let mut flags = String::new();
 
   if let Some(driver) = driver {
@@ -139,24 +139,55 @@ pub async fn create_swarm_secret(
   }
 
   let name = escape(name.into());
-  let command = format!(
-    "printf '%s\\n' {} | docker secret create{flags} {name} -",
-    escape(data.trim().into())
-  );
-  let sanitized_command = format!(
-    "printf '%s\\n' <secret-data> | docker secret create{flags} {name} -"
-  );
-
-  let mut log = run_komodo_shell_command(
+  // The data goes on stdin exactly as given. Programs read a secret
+  // byte for byte, so a trimmed space or an added trailing newline
+  // would break eg. a password. Stdin also keeps it out of the
+  // command, whose arguments any user on the host can read.
+  // A driver provides the value itself, and Docker refuses any
+  // data source (even `-`) alongside it.
+  let (command, stdin) = if driver.is_some() {
+    (format!("docker secret create{flags} {name}"), None)
+  } else {
+    (
+      format!("docker secret create{flags} {name} -"),
+      Some(data.as_str()),
+    )
+  };
+  let log = run_komodo_standard_command(
     "Create Secret",
     command,
-    CommandOptions::default(),
+    CommandOptions::default().stdin(stdin),
   )
   .await;
 
-  log.command = sanitized_command;
-
   Ok(log)
+}
+
+/// Docker's limit on the size of secret and config data.
+pub const MAX_SWARM_DATA_BYTES: usize = 500 * 1024;
+
+/// Docker takes a secret's value from either its data or its driver,
+/// never both, and refuses empty data. Checked before anything is
+/// created or removed, so a rotation which can't succeed leaves the
+/// existing secret untouched.
+fn validate_secret_data(
+  data: &str,
+  driver: Option<&str>,
+) -> anyhow::Result<()> {
+  match driver {
+    Some(driver) if !data.is_empty() => Err(anyhow!(
+      "The secret gets its value from the '{driver}' driver, so its data must be empty"
+    )),
+    Some(_) => Ok(()),
+    None if data.is_empty() => {
+      Err(anyhow!("Secret data cannot be empty"))
+    }
+    None if data.len() >= MAX_SWARM_DATA_BYTES => Err(anyhow!(
+      "Secret data must be smaller than 500 KiB, got {} bytes",
+      data.len()
+    )),
+    None => Ok(()),
+  }
 }
 
 pub async fn remove_swarm_secrets(
@@ -223,6 +254,12 @@ impl DockerClient {
       .unwrap_or_default();
     let template_driver =
       spec.templating.map(|templating| templating.name);
+
+    // Before the secret is removed for the recreate.
+    validate_secret_data(
+      &data,
+      driver.as_deref().filter(|driver| !driver.is_empty()),
+    )?;
 
     let create_secret = CreateSwarmSecret {
       name,
@@ -378,4 +415,23 @@ fn extract_from_service(
     service: spec.name?,
     file: secret.file?,
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{MAX_SWARM_DATA_BYTES, validate_secret_data};
+
+  #[test]
+  fn secret_data_follows_docker_rules() {
+    assert!(validate_secret_data("hunter2", None).is_ok());
+    assert!(validate_secret_data(" spaced\n", None).is_ok());
+    assert!(validate_secret_data("", None).is_err());
+    assert!(
+      validate_secret_data(&"a".repeat(MAX_SWARM_DATA_BYTES), None)
+        .is_err()
+    );
+    // A driver provides the value, so data must be empty.
+    assert!(validate_secret_data("", Some("vault")).is_ok());
+    assert!(validate_secret_data("hunter2", Some("vault")).is_err());
+  }
 }

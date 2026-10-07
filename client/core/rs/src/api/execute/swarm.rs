@@ -204,7 +204,8 @@ pub struct CreateSwarmConfig {
   pub swarm: String,
   /// The name of the config to create
   pub name: String,
-  /// The data to store in the config
+  /// The data to store in the config, exactly as given: nothing is
+  /// trimmed or added, eg. no trailing newline. Cannot be empty.
   pub data: String,
   /// Docker labels to give the config
   #[serde(default)]
@@ -255,7 +256,8 @@ pub struct RotateSwarmConfig {
   pub swarm: String,
   /// Config name
   pub config: String,
-  /// The new config data as a string
+  /// The new config data, stored exactly as given: nothing is trimmed
+  /// or added, eg. no trailing newline. Cannot be empty.
   pub data: String,
 }
 
@@ -325,9 +327,11 @@ pub struct CreateSwarmSecret {
   pub swarm: String,
   /// The name of the secret to create
   pub name: String,
-  /// The data to store in the secret
+  /// The data to store in the secret, exactly as given: nothing is
+  /// trimmed or added, eg. no trailing newline. Must be empty with a
+  /// `driver`, and cannot be empty without one.
   pub data: String,
-  /// Optional custom secret driver
+  /// Optional custom secret driver, which provides the value.
   #[arg(long, short = 'd')]
   pub driver: Option<String>,
   /// Docker labels to give the secret
@@ -379,7 +383,9 @@ pub struct RotateSwarmSecret {
   pub swarm: String,
   /// Secret name
   pub secret: String,
-  /// The new secret data as a string
+  /// The new secret data, stored exactly as given: nothing is trimmed
+  /// or added, eg. no trailing newline. Must be empty for a secret
+  /// with a driver, and cannot be empty otherwise.
   pub data: String,
 }
 

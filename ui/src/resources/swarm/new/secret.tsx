@@ -13,7 +13,7 @@ export default function NewSwarmSecret({ id }: { id: string }) {
   const { mutateAsync: create, isPending } = useExecute("CreateSwarmSecret", {
     onSuccess: () => {
       invalidate(["ListSwarmSecrets"]);
-      notifications.show({ message: "Swarm config created." });
+      notifications.show({ message: "Swarm secret created." });
       setName("");
       setData("");
     },
@@ -47,7 +47,11 @@ export default function NewSwarmSecret({ id }: { id: string }) {
               maxHeightProportion={0.4}
             />
           </Stack>
-          <Text>Note: the content cannot be viewed again after creation, but can be rotated.</Text>
+          <Text>
+            Note: the content is saved exactly as entered, including any
+            trailing newline. It cannot be viewed again after creation, but
+            can be rotated.
+          </Text>
         </Stack>
       )}
     />

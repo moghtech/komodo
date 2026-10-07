@@ -1,10 +1,7 @@
 use std::{fmt::Write, time::Duration};
 
 use anyhow::{Context, anyhow};
-use command::{
-  CommandOptions, run_komodo_shell_command,
-  run_komodo_standard_command,
-};
+use command::{CommandOptions, run_komodo_standard_command};
 use data_encoding::{BASE64, BASE64URL};
 use futures_util::{TryStreamExt as _, stream::FuturesUnordered};
 use komodo_client::entities::{
@@ -122,6 +119,8 @@ pub async fn create_swarm_config(
     template_driver,
   }: &CreateSwarmConfig,
 ) -> anyhow::Result<Log> {
+  validate_config_data(data)?;
+
   let mut flags = String::new();
 
   for label in labels {
@@ -136,20 +135,36 @@ pub async fn create_swarm_config(
     )?;
   }
 
-  let command = format!(
-    "printf '%s\\n' {} | docker config create{flags} {} -",
-    escape(data.trim().into()),
-    escape(name.into())
-  );
-
-  let log = run_komodo_shell_command(
+  let command =
+    format!("docker config create{flags} {} -", escape(name.into()));
+  // The data goes on stdin exactly as given, so the config file holds
+  // exactly the content which was entered. Stdin also avoids the size
+  // limit of a command (a config can be up to 500KB), and keeps the
+  // content out of the arguments any user on the host can read.
+  let log = run_komodo_standard_command(
     "Create Config",
     command,
-    CommandOptions::default(),
+    CommandOptions::default().stdin(data.as_str()),
   )
   .await;
 
   Ok(log)
+}
+
+/// Docker refuses empty config data. Checked before anything is
+/// created or removed, so a rotation which can't succeed leaves the
+/// existing config untouched.
+fn validate_config_data(data: &str) -> anyhow::Result<()> {
+  if data.is_empty() {
+    return Err(anyhow!("Config data cannot be empty"));
+  }
+  if data.len() >= super::secret::MAX_SWARM_DATA_BYTES {
+    return Err(anyhow!(
+      "Config data must be smaller than 500 KiB, got {} bytes",
+      data.len()
+    ));
+  }
+  Ok(())
 }
 
 pub async fn remove_swarm_configs(
@@ -200,6 +215,8 @@ impl DockerClient {
     data: String,
     logs: &mut Vec<Log>,
   ) -> anyhow::Result<()> {
+    // Before the config is removed for the recreate.
+    validate_config_data(&data)?;
     let config = inspect_swarm_config(config).await?;
     let config_id = config.id.context("Failed to get config id")?;
     let spec = config.spec.context("Failed to get config spec")?;
