@@ -251,6 +251,27 @@ pub async fn check_target_permission(
   Ok(())
 }
 
+/// The Server whose containers a Stack / Deployment terminal runs
+/// in. In Swarm mode there is none: the containers are Swarm tasks,
+/// on any of the nodes.
+pub fn terminal_server_id<'a>(
+  resource_type: &str,
+  swarm_id: &str,
+  server_id: &'a str,
+) -> anyhow::Result<&'a str> {
+  if !swarm_id.is_empty() {
+    return Err(bad_request(format!(
+      "{resource_type} terminals are not available in Swarm mode"
+    )));
+  }
+  if server_id.is_empty() {
+    return Err(bad_request(format!(
+      "{resource_type} has no Server attached"
+    )));
+  }
+  Ok(server_id)
+}
+
 fn default_container_terminal_name(
   terminal: Option<String>,
   container: &str,
@@ -318,8 +339,12 @@ pub async fn get_stack_service_periphery_container(
   )
   .await?;
 
-  let server =
-    resource::get_stored::<Server>(&stack.config.server_id).await?;
+  let server = resource::get_stored::<Server>(terminal_server_id(
+    "Stack",
+    &stack.config.swarm_id,
+    &stack.config.server_id,
+  )?)
+  .await?;
 
   let Some(status) = stack_status_cache().get(&stack.id).await else {
     return Err(anyhow!("Could not get Stack status"));
@@ -364,9 +389,12 @@ pub async fn get_deployment_periphery_container(
   )
   .await?;
 
-  let server =
-    resource::get_stored::<Server>(&deployment.config.server_id)
-      .await?;
+  let server = resource::get_stored::<Server>(terminal_server_id(
+    "Deployment",
+    &deployment.config.swarm_id,
+    &deployment.config.server_id,
+  )?)
+  .await?;
 
   let periphery = periphery_client(&server).await?;
 

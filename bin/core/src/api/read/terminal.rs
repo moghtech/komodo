@@ -20,7 +20,8 @@ use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
-  helpers::periphery_client, permission::get_check_permissions,
+  helpers::{periphery_client, terminal::terminal_server_id},
+  permission::get_check_permissions,
   resource,
 };
 
@@ -61,29 +62,35 @@ impl Resolve<ReadArgs> for ListTerminals {
           list_terminals_on_server(&server, Some(target)).await?
         }
         TerminalTarget::Stack { stack, .. } => {
-          let server = get_check_permissions::<Stack>(
+          let stack = get_check_permissions::<Stack>(
             stack,
             user,
             PermissionLevel::Read.terminal(),
           )
-          .await?
-          .config
-          .server_id;
+          .await?;
           let server =
-            resource::get_stored::<Server>(&server).await?;
+            resource::get_stored::<Server>(terminal_server_id(
+              "Stack",
+              &stack.config.swarm_id,
+              &stack.config.server_id,
+            )?)
+            .await?;
           list_terminals_on_server(&server, Some(target)).await?
         }
         TerminalTarget::Deployment { deployment } => {
-          let server = get_check_permissions::<Deployment>(
+          let deployment = get_check_permissions::<Deployment>(
             deployment,
             user,
             PermissionLevel::Read.terminal(),
           )
-          .await?
-          .config
-          .server_id;
+          .await?;
           let server =
-            resource::get_stored::<Server>(&server).await?;
+            resource::get_stored::<Server>(terminal_server_id(
+              "Deployment",
+              &deployment.config.swarm_id,
+              &deployment.config.server_id,
+            )?)
+            .await?;
           list_terminals_on_server(&server, Some(target)).await?
         }
       },
@@ -180,8 +187,10 @@ async fn list_all_terminals_for_user(
   )?;
 
   // Ensure any missing servers are present to query
+  // Stacks / Deployments in Swarm mode have no container terminals.
   for stack in &stacks {
-    if !stack.config.server_id.is_empty()
+    if stack.config.swarm_id.is_empty()
+      && !stack.config.server_id.is_empty()
       && !servers
         .iter()
         .any(|(server, _)| server.id == stack.config.server_id)
@@ -193,7 +202,8 @@ async fn list_all_terminals_for_user(
     }
   }
   for deployment in &deployments {
-    if !deployment.config.server_id.is_empty()
+    if deployment.config.swarm_id.is_empty()
+      && !deployment.config.server_id.is_empty()
       && !servers
         .iter()
         .any(|(server, _)| server.id == deployment.config.server_id)

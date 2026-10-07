@@ -1,8 +1,14 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+  collections::HashSet,
+  sync::{Arc, OnceLock},
+  time::Duration,
+};
 
-use async_timing_util::wait_until_timelength;
+use async_timing_util::{
+  get_timelength_in_ms, wait_until_timelength,
+};
 use database::mungos::{find::find_collect, mongodb::bson::doc};
-use futures_util::future::join_all;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use helpers::insert_stacks_status_unknown;
 use komodo_client::entities::{
   deployment::Deployment,
@@ -52,18 +58,34 @@ pub fn spawn_monitoring_loops() {
 
 fn spawn_server_monitoring_loop() {
   tokio::spawn(async move {
-    refresh_all_server_cache().await;
     let interval = monitoring_interval();
+    // How long a tick waits for the Servers before checking alerts
+    // and recording stats, so one slow Server (eg. a hung Docker
+    // daemon) doesn't hold up the rest. Leaves time before the next tick.
+    let deadline = Duration::from_millis(
+      (get_timelength_in_ms(interval) as u64)
+        .saturating_sub(2_000)
+        .max(1_000),
+    );
+    refresh_all_server_cache(deadline).await;
     loop {
       let ts = (wait_until_timelength(interval, ADDITIONAL_MS).await
         - ADDITIONAL_MS) as i64;
-      refresh_all_server_cache().await;
-      tokio::join!(check_alerts(ts), record_server_stats(ts));
+      let refreshed = refresh_all_server_cache(deadline).await;
+      tokio::join!(
+        check_alerts(ts),
+        record_server_stats(ts, &refreshed)
+      );
     }
   });
 }
 
-async fn refresh_all_server_cache() {
+/// Refreshes every Server, waiting up to `deadline`. Returns the
+/// Servers refreshed in time. The ones still refreshing go on in the
+/// background, and the next ticks skip them until they finish.
+async fn refresh_all_server_cache(
+  deadline: Duration,
+) -> HashSet<String> {
   let servers =
     match find_collect(&db_client().servers, None, None).await {
       Ok(servers) => servers,
@@ -71,13 +93,34 @@ async fn refresh_all_server_cache() {
         error!(
           "Failed to get server list (refresh server cache) | {e:#}"
         );
-        return;
+        return HashSet::new();
       }
     };
-  let futures = servers.into_iter().map(|server| async move {
-    refresh_server_cache(&server, false).await;
-  });
-  join_all(futures).await;
+  let mut refreshes = servers
+    .into_iter()
+    .map(|server| {
+      tokio::spawn(async move {
+        refresh_server_cache(&server, false)
+          .await
+          .then_some(server.id)
+      })
+    })
+    .collect::<FuturesUnordered<_>>();
+  let mut refreshed = HashSet::new();
+  let all = async {
+    while let Some(res) = refreshes.next().await {
+      if let Ok(Some(id)) = res {
+        refreshed.insert(id);
+      }
+    }
+  };
+  if tokio::time::timeout(deadline, all).await.is_err() {
+    warn!(
+      "Server monitoring | {} Server(s) still refreshing after {deadline:?}, checking the others",
+      refreshes.len()
+    );
+  }
+  refreshed
 }
 
 /// Makes sure cache for server doesn't update too frequently / simultaneously.
@@ -100,10 +143,12 @@ fn refresh_server_cache_controller()
 ///
 /// Clippy is not aware of this requirement, so the `manual_async_fn` lint is allowed here.
 #[allow(clippy::manual_async_fn)]
+/// Returns whether it refreshed the status, rather than returning
+/// early.
 pub fn refresh_server_cache(
   server: &Server,
   force: bool,
-) -> impl Future<Output = ()> + Send + '_ {
+) -> impl Future<Output = bool> + Send + '_ {
   async move {
     // Concurrency controller to ensure it isn't done too often
     // when it happens in other contexts.
@@ -113,14 +158,14 @@ pub fn refresh_server_cache(
     let mut lock = match controller.try_lock() {
       Ok(lock) => lock,
       Err(_) if force => controller.lock().await,
-      Err(_) => return,
+      Err(_) => return false,
     };
 
     let now = komodo_timestamp();
 
     // early return if called again sooner than 1s.
     if !force && *lock > now - 1_000 {
-      return;
+      return false;
     }
 
     *lock = now;
@@ -141,7 +186,7 @@ pub fn refresh_server_cache(
       )
       .await;
       periphery_connections().remove(&server.id).await;
-      return;
+      return true;
     }
 
     let periphery = match periphery_client(server).await {
@@ -158,7 +203,7 @@ pub fn refresh_server_cache(
           Serror::from(&e),
         )
         .await;
-        return;
+        return true;
       }
     };
 
@@ -187,7 +232,7 @@ pub fn refresh_server_cache(
           Serror::from(&e),
         )
         .await;
-        return;
+        return true;
       }
     };
 
@@ -254,6 +299,7 @@ pub fn refresh_server_cache(
         )
         .await;
     }
+    true
   }
 }
 
@@ -265,17 +311,20 @@ struct RefreshCacheResources {
 
 impl RefreshCacheResources {
   pub async fn load_server(server: &Server) -> Self {
+    // A Stack / Deployment with a Swarm is in Swarm mode even if it
+    // has a Server too: the Swarm's monitoring loop handles it.
+    let not_swarm = || {
+      doc! {
+        "config.server_id": &server.id,
+        "$or": [
+          { "config.swarm_id": "" },
+          { "config.swarm_id": { "$exists": false } },
+        ],
+      }
+    };
     let (stacks, deployments, repos) = tokio::join!(
-      find_collect(
-        &db_client().stacks,
-        doc! { "config.server_id": &server.id },
-        None,
-      ),
-      find_collect(
-        &db_client().deployments,
-        doc! { "config.server_id": &server.id },
-        None,
-      ),
+      find_collect(&db_client().stacks, not_swarm(), None),
+      find_collect(&db_client().deployments, not_swarm(), None),
       find_collect(
         &db_client().repos,
         doc! { "config.server_id": &server.id },
