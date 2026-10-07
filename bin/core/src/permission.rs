@@ -27,6 +27,7 @@ use komodo_client::{
     swarm::Swarm,
     sync::ResourceSync,
     user::User,
+    user_group::UserGroup,
   },
 };
 use mogh_resolver::Resolve;
@@ -57,7 +58,7 @@ pub async fn get_check_permissions<T: KomodoResource>(
   }
 
   let user_permissions =
-    get_user_permission_on_resource::<T>(user, &resource.id).await?;
+    user_permission_on_loaded::<T>(user, &resource).await?;
 
   if (
     // Allow if its just read or below, and transparent mode enabled
@@ -105,11 +106,26 @@ pub fn get_user_permission_on_resource<'a, T: KomodoResource>(
     if user.admin {
       return Ok(PermissionLevel::Write.all());
     }
+    let resource = get::<T>(resource_id).await?;
+    user_permission_on_loaded::<T>(user, &resource).await
+  })
+}
+
+/// [get_user_permission_on_resource] for a resource already loaded.
+fn user_permission_on_loaded<'a, T: KomodoResource>(
+  user: &'a User,
+  resource: &'a Resource<T::Config, T::Info>,
+) -> BoxFuture<'a, anyhow::Result<PermissionLevelAndSpecifics>> {
+  Box::pin(async move {
+    // Admin returns early with max permissions
+    if user.admin {
+      return Ok(PermissionLevel::Write.all());
+    }
 
     let resource_type = T::resource_type();
-    let resource = get::<T>(resource_id).await?;
+    let resource_id = resource.id.as_str();
     let initial_specific = if let Some(additional_target) =
-      T::inherit_specific_permissions_from(&resource)
+      T::inherit_specific_permissions_from(resource)
       // Ensure target is actually assigned
       && !additional_target.is_empty()
     {
@@ -133,7 +149,7 @@ pub fn get_user_permission_on_resource<'a, T: KomodoResource>(
     }
     permission
       .specific
-      .extend(resource.base_permission.specific);
+      .extend(resource.base_permission.specific.iter().cloned());
 
     // Overlay users base on resource variant
     if let Some(user_permission) =
@@ -233,6 +249,16 @@ pub async fn load_list_permits<T: KomodoResource>(
   user: &User,
   required: PermissionLevelAndSpecifics,
 ) -> anyhow::Result<ListPermits> {
+  load_list_permits_with_groups::<T>(user, required, None).await
+}
+
+/// [load_list_permits], with the user's groups when the caller
+/// already has them (they are only queried when needed otherwise).
+async fn load_list_permits_with_groups<T: KomodoResource>(
+  user: &User,
+  required: PermissionLevelAndSpecifics,
+  groups: Option<&[UserGroup]>,
+) -> anyhow::Result<ListPermits> {
   // Check admin
   if user.admin {
     return Ok(ListPermits::Unrestricted);
@@ -264,8 +290,15 @@ pub async fn load_list_permits<T: KomodoResource>(
   }
 
   // Check user groups 'all' on variant
-  let groups = get_user_user_groups(&user.id).await?;
-  for group in &groups {
+  let loaded;
+  let groups = match groups {
+    Some(groups) => groups,
+    None => {
+      loaded = get_user_user_groups(&user.id).await?;
+      loaded.as_slice()
+    }
+  };
+  for group in groups {
     if let Some(all_permission) = group.all.get(&resource_type) {
       base.elevate(all_permission);
       // 'group.all' early return.
@@ -279,7 +312,7 @@ pub async fn load_list_permits<T: KomodoResource>(
   let permissions = find_collect(
     &db_client().permissions,
     doc! {
-      "$or": user_target_query(&user.id, &groups)?,
+      "$or": user_target_query(&user.id, groups)?,
       "resource_target.type": resource_type.as_ref(),
     },
     None,
@@ -332,6 +365,11 @@ impl ListPermits {
     // Check if already fulfils
     if perm.fulfills(&fine.required) {
       return Ok(true);
+    }
+    // Inherited permissions only add specifics,
+    // they can't make up for a missing level.
+    if perm.level < fine.required.level {
+      return Ok(false);
     }
 
     // Also check if fulfills with inherited specific
@@ -526,219 +564,92 @@ pub async fn user_resource_target_query(
       None => visible,
     }))
   } else {
-    let swarm_query = list_resource_ids_for_user::<Swarm>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Swarm", "target.id": { "$in": ids }
-      }
-    })
-    // If 'list_resource_ids_for_user' returns Ok(None), user
-    // can read all resources of this type.
-    .unwrap_or_else(|| doc! { "target.type": "Swarm" });
+    // The groups are shared by the eleven lookups.
+    let groups = get_user_user_groups(&user.id).await?;
+    let groups = groups.as_slice();
+    let (
+      swarm_query,
+      server_query,
+      stack_query,
+      deployment_query,
+      build_query,
+      repo_query,
+      procedure_query,
+      action_query,
+      builder_query,
+      alerter_query,
+      resource_sync_query,
+    ) = tokio::try_join!(
+      readable_target_query::<Swarm>(user, groups),
+      readable_target_query::<Server>(user, groups),
+      readable_target_query::<Stack>(user, groups),
+      readable_target_query::<Deployment>(user, groups),
+      readable_target_query::<Build>(user, groups),
+      readable_target_query::<Repo>(user, groups),
+      readable_target_query::<Procedure>(user, groups),
+      readable_target_query::<Action>(user, groups),
+      readable_target_query::<Builder>(user, groups),
+      readable_target_query::<Alerter>(user, groups),
+      readable_target_query::<ResourceSync>(user, groups),
+    )?;
 
-    let server_query = list_resource_ids_for_user::<Server>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Server", "target.id": { "$in": ids }
-      }
-    })
-    .unwrap_or_else(|| doc! { "target.type": "Server" });
-
-    let stack_query = list_resource_ids_for_user::<Stack>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Stack", "target.id": { "$in": ids }
-      }
-    })
-    .unwrap_or_else(|| doc! { "target.type": "Stack" });
-
-    let deployment_query = list_resource_ids_for_user::<Deployment>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Deployment", "target.id": { "$in": ids }
-      }
-    })
-    .unwrap_or_else(|| doc! { "target.type": "Deployment" });
-
-    let build_query = list_resource_ids_for_user::<Build>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Build", "target.id": { "$in": ids }
-      }
-    })
-    .unwrap_or_else(|| doc! { "target.type": "Build" });
-
-    let repo_query = list_resource_ids_for_user::<Repo>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Repo", "target.id": { "$in": ids }
-      }
-    })
-    .unwrap_or_else(|| doc! { "target.type": "Repo" });
-
-    let procedure_query = list_resource_ids_for_user::<Procedure>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Procedure", "target.id": { "$in": ids }
-      }
-    })
-    .unwrap_or_else(|| doc! { "target.type": "Procedure" });
-
-    let action_query = list_resource_ids_for_user::<Action>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Action", "target.id": { "$in": ids }
-      }
-    })
-    .unwrap_or_else(|| doc! { "target.type": "Action" });
-
-    let builder_query = list_resource_ids_for_user::<Builder>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Builder", "target.id": { "$in": ids }
-      }
-    })
-    .unwrap_or_else(|| doc! { "target.type": "Builder" });
-
-    let alerter_query = list_resource_ids_for_user::<Alerter>(
-      None,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?
-    .map(|ids| {
-      doc! {
-        "target.type": "Alerter", "target.id": { "$in": ids }
-      }
-    })
-    .unwrap_or_else(|| doc! { "target.type": "Alerter" });
-
-    let resource_sync_query =
-      list_resource_ids_for_user::<ResourceSync>(
-        None,
-        None,
-        None,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?
-      .map(|ids| {
-        doc! {
-          "target.type": "ResourceSync", "target.id": { "$in": ids }
-        }
-      })
-      // If 'list_resource_ids_for_user' returns Ok(None), user
-      // can read all resources of this type.
-      .unwrap_or_else(|| doc! { "target.type": "ResourceSync" });
-
-    let query = if let Some(query) = incoming_query {
-      doc! {
-        "$and": [
-          {
-            "$or": [
-              swarm_query,
-              server_query,
-              stack_query,
-              deployment_query,
-              build_query,
-              repo_query,
-              procedure_query,
-              action_query,
-              builder_query,
-              alerter_query,
-              resource_sync_query,
-              own_send_alert_query(user),
-            ]
-          },
-          query
-        ]
-      }
-    } else {
-      doc! {
-        "$or": [
-          swarm_query,
-          server_query,
-          stack_query,
-          deployment_query,
-          build_query,
-          repo_query,
-          procedure_query,
-          action_query,
-          builder_query,
-          alerter_query,
-          resource_sync_query,
-          own_send_alert_query(user),
-        ]
-      }
+    let visible = doc! {
+      "$or": [
+        swarm_query,
+        server_query,
+        stack_query,
+        deployment_query,
+        build_query,
+        repo_query,
+        procedure_query,
+        action_query,
+        builder_query,
+        alerter_query,
+        resource_sync_query,
+        own_send_alert_query(user),
+      ]
+    };
+    let query = match incoming_query {
+      Some(query) => doc! { "$and": [visible, query] },
+      None => visible,
     };
 
     Ok(Some(query))
   }
+}
+
+/// Matches the Update / Alert targets of type `T` the user can read:
+/// all of them when the user can read every `T` (eg. a user group
+/// with Read on the type), else those with the ids of the readable ones.
+async fn readable_target_query<T: KomodoResource>(
+  user: &User,
+  groups: &[UserGroup],
+) -> anyhow::Result<Document> {
+  let resource_type = T::resource_type();
+  let mut permits = load_list_permits_with_groups::<T>(
+    user,
+    PermissionLevel::Read.into(),
+    Some(groups),
+  )
+  .await?;
+  if let ListPermits::Unrestricted = permits {
+    return Ok(doc! { "target.type": resource_type.as_ref() });
+  }
+  let ids = list_resources_with_permits::<T, _>(
+    &mut permits,
+    None,
+    None,
+    None,
+    |resource| async move { Some(resource) },
+  )
+  .await?
+  .into_iter()
+  .map(|resource| resource.id)
+  .collect::<Vec<_>>();
+  Ok(doc! {
+    "target.type": resource_type.as_ref(),
+    "target.id": { "$in": ids },
+  })
 }
 
 /// Check the user's access to the target stored on an Update or

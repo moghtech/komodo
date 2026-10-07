@@ -2,10 +2,7 @@ use std::collections::HashSet;
 
 use anyhow::{Context, anyhow};
 use axum::{Extension, Router, extract::Path, routing::post};
-use database::mungos::{
-  find::find_collect,
-  mongodb::{bson::doc, options::FindOptions},
-};
+use database::mungos::mongodb::{bson::doc, options::FindOptions};
 use komodo_client::{
   api::read::*,
   entities::{
@@ -41,7 +38,6 @@ use crate::{
   helpers::{periphery_client, status::marked_status},
   permission::get_check_permissions,
   resource::{self, KomodoResource},
-  state::db_client,
 };
 
 use super::Variant;
@@ -787,8 +783,7 @@ async fn list_active_global_auto_updates(
     return Vec::new();
   }
   async {
-    let updates = find_collect(
-      &db_client().updates,
+    update::find_update_list_items(
       doc! {
         "operation": Operation::GlobalAutoUpdate.to_string(),
         "status": UpdateStatus::InProgress.to_string(),
@@ -796,8 +791,7 @@ async fn list_active_global_auto_updates(
       FindOptions::builder().sort(doc! { "start_ts": -1 }).build(),
     )
     .await
-    .context("failed to pull global auto updates from db")?;
-    update::to_update_list_items(updates).await
+    .context("failed to pull global auto updates from db")
   }
   .await
   .inspect_err(|e: &anyhow::Error| {

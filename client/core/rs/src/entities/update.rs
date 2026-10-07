@@ -21,6 +21,8 @@ use super::{ResourceTarget, Version};
 #[cfg_attr(feature = "mongo", sparse_doc_index({ "target.id": 1 }))]
 // The dominant query: latest update of an operation on a resource.
 #[cfg_attr(feature = "mongo", doc_index({ "target.type": 1, "target.id": 1, "operation": 1, "start_ts": -1 }))]
+// The updates of a resource, latest first (its page in the UI).
+#[cfg_attr(feature = "mongo", doc_index({ "target.type": 1, "target.id": 1, "start_ts": -1 }))]
 pub struct Update {
   /// The Mongo ID of the update.
   /// This field is de/serialized from/to JSON as

@@ -340,7 +340,12 @@ pub async fn init(
     db_name,
   }: &DatabaseConfig,
 ) -> anyhow::Result<Database> {
-  let mut client = MongoBuilder::default().app_name(app_name);
+  // A zero timeout (the builder default) means none: connecting to an
+  // address which drops the packets would hang instead of failing.
+  // 10s is the driver's own default.
+  let mut client = MongoBuilder::default()
+    .app_name(app_name)
+    .timeout(std::time::Duration::from_secs(10));
 
   match (
     !uri.is_empty(),
