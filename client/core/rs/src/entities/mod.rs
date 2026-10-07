@@ -964,7 +964,8 @@ impl TryInto<async_timing_util::Timelength> for Timelength {
   }
 }
 
-/// Days of the week
+/// Days of the week. Parses the full names (as the UI and the
+/// serialized form write them), lowercase names and abbreviations.
 #[typeshare]
 #[derive(
   Debug,
@@ -981,10 +982,16 @@ impl TryInto<async_timing_util::Timelength> for Timelength {
 pub enum DayOfWeek {
   #[default]
   #[serde(alias = "monday", alias = "Mon", alias = "mon")]
-  #[strum(serialize = "monday", serialize = "Mon", serialize = "mon")]
+  #[strum(
+    serialize = "Monday",
+    serialize = "monday",
+    serialize = "Mon",
+    serialize = "mon"
+  )]
   Monday,
   #[serde(alias = "tuesday", alias = "Tue", alias = "tue")]
   #[strum(
+    serialize = "Tuesday",
     serialize = "tuesday",
     serialize = "Tue",
     serialize = "tue"
@@ -992,6 +999,7 @@ pub enum DayOfWeek {
   Tuesday,
   #[serde(alias = "wednesday", alias = "Wed", alias = "wed")]
   #[strum(
+    serialize = "Wednesday",
     serialize = "wednesday",
     serialize = "Wed",
     serialize = "wed"
@@ -999,23 +1007,35 @@ pub enum DayOfWeek {
   Wednesday,
   #[serde(alias = "thursday", alias = "Thurs", alias = "thurs")]
   #[strum(
+    serialize = "Thursday",
     serialize = "thursday",
     serialize = "Thurs",
     serialize = "thurs"
   )]
   Thursday,
   #[serde(alias = "friday", alias = "Fri", alias = "fri")]
-  #[strum(serialize = "friday", serialize = "Fri", serialize = "fri")]
+  #[strum(
+    serialize = "Friday",
+    serialize = "friday",
+    serialize = "Fri",
+    serialize = "fri"
+  )]
   Friday,
   #[serde(alias = "saturday", alias = "Sat", alias = "sat")]
   #[strum(
+    serialize = "Saturday",
     serialize = "saturday",
     serialize = "Sat",
     serialize = "sat"
   )]
   Saturday,
   #[serde(alias = "sunday", alias = "Sun", alias = "sun")]
-  #[strum(serialize = "sunday", serialize = "Sun", serialize = "sun")]
+  #[strum(
+    serialize = "Sunday",
+    serialize = "sunday",
+    serialize = "Sun",
+    serialize = "sun"
+  )]
   Sunday,
 }
 
@@ -1822,8 +1842,28 @@ impl SwarmOrServer {
 
 #[cfg(test)]
 mod tests {
-  use super::to_path_compatible_name;
+  use super::{DayOfWeek, to_path_compatible_name};
   use std::path::Path;
+
+  /// The UI and the serialized form use the full day names.
+  #[test]
+  fn day_of_week_parses_full_names() {
+    use std::str::FromStr as _;
+    for (input, day) in [
+      ("Monday", DayOfWeek::Monday),
+      ("Tuesday", DayOfWeek::Tuesday),
+      ("Wednesday", DayOfWeek::Wednesday),
+      ("Thursday", DayOfWeek::Thursday),
+      ("Friday", DayOfWeek::Friday),
+      ("Saturday", DayOfWeek::Saturday),
+      ("Sunday", DayOfWeek::Sunday),
+      ("tuesday", DayOfWeek::Tuesday),
+      ("Tue", DayOfWeek::Tuesday),
+      ("thurs", DayOfWeek::Thursday),
+    ] {
+      assert_eq!(DayOfWeek::from_str(input).unwrap(), day, "{input}");
+    }
+  }
 
   #[test]
   fn path_compatible_name_replaces_unsafe_whitespace() {

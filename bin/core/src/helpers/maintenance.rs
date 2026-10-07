@@ -6,7 +6,7 @@ use komodo_client::entities::{
   DayOfWeek, MaintenanceScheduleType, MaintenanceWindow,
 };
 
-use crate::config::core_config;
+use crate::{config::core_config, helpers::status::bad_request};
 
 /// Serializes the key rotations of Core and the Servers
 /// (RotateCoreKeys, RotateAllServerKeys, RotateServerKeys).
@@ -15,6 +15,66 @@ use crate::config::core_config;
 pub fn key_rotation_lock() -> &'static tokio::sync::Mutex<()> {
   static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
   LOCK.get_or_init(Default::default)
+}
+
+/// Refuses maintenance windows which can't be evaluated as written,
+/// rather than storing them to be read as eg. midnight or Monday.
+pub fn validate_maintenance_windows(
+  windows: &[MaintenanceWindow],
+) -> anyhow::Result<()> {
+  for window in windows {
+    let invalid = |message: String| {
+      bad_request(format!(
+        "Maintenance window '{}': {message}",
+        window.name
+      ))
+    };
+    if window.hour > 23 {
+      return Err(invalid(format!(
+        "hour must be 0 - 23, got {}",
+        window.hour
+      )));
+    }
+    if window.minute > 59 {
+      return Err(invalid(format!(
+        "minute must be 0 - 59, got {}",
+        window.minute
+      )));
+    }
+    match window.schedule_type {
+      MaintenanceScheduleType::Daily => {}
+      // Empty is the default, Monday.
+      MaintenanceScheduleType::Weekly => {
+        if !window.day_of_week.is_empty()
+          && DayOfWeek::from_str(&window.day_of_week).is_err()
+        {
+          return Err(invalid(format!(
+            "unknown day of week '{}'",
+            window.day_of_week
+          )));
+        }
+      }
+      MaintenanceScheduleType::OneTime => {
+        if chrono::NaiveDate::parse_from_str(&window.date, "%Y-%m-%d")
+          .is_err()
+        {
+          return Err(invalid(format!(
+            "date must be YYYY-MM-DD, got '{}'",
+            window.date
+          )));
+        }
+      }
+    }
+    if !window.timezone.is_empty()
+      && window.timezone.parse::<chrono_tz::Tz>().is_err()
+    {
+      return Err(invalid(format!(
+        "unknown timezone '{}'",
+        window.timezone
+      )));
+    }
+  }
+  Ok(())
 }
 
 /// Check if a timestamp is currently in a maintenance window, given a list of windows.
@@ -134,5 +194,76 @@ fn convert_day_of_week(value: chrono::Weekday) -> DayOfWeek {
     chrono::Weekday::Fri => DayOfWeek::Friday,
     chrono::Weekday::Sat => DayOfWeek::Saturday,
     chrono::Weekday::Sun => DayOfWeek::Sunday,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn weekly(day: &str) -> MaintenanceWindow {
+    MaintenanceWindow {
+      name: String::from("weekly"),
+      description: String::new(),
+      schedule_type: MaintenanceScheduleType::Weekly,
+      day_of_week: day.to_string(),
+      date: String::new(),
+      hour: 10,
+      minute: 0,
+      duration_minutes: 60,
+      timezone: String::from("UTC"),
+      enabled: true,
+    }
+  }
+
+  fn utc_ms(day: u32, hour: u32, minute: u32) -> i64 {
+    chrono::NaiveDate::from_ymd_opt(2026, 10, day)
+      .unwrap()
+      .and_hms_opt(hour, minute, 0)
+      .unwrap()
+      .and_utc()
+      .timestamp_millis()
+  }
+
+  /// The UI writes the full day name. 2026-10-06 is a Tuesday.
+  #[test]
+  fn weekly_window_is_active_on_its_day_only() {
+    let window = weekly("Tuesday");
+    assert!(is_maintenance_window_active(&window, utc_ms(6, 10, 30)));
+    assert!(!is_maintenance_window_active(
+      &window,
+      utc_ms(6, 11, 30)
+    ));
+    // Monday, which an unparsed day used to fall back to.
+    assert!(!is_maintenance_window_active(
+      &window,
+      utc_ms(5, 10, 30)
+    ));
+  }
+
+  #[test]
+  fn invalid_maintenance_windows_are_refused() {
+    assert!(
+      validate_maintenance_windows(&[weekly("Tuesday")]).is_ok()
+    );
+    // Empty is the default day, Monday.
+    assert!(validate_maintenance_windows(&[weekly("")]).is_ok());
+    let invalid = |change: fn(&mut MaintenanceWindow)| {
+      let mut window = weekly("Tuesday");
+      change(&mut window);
+      validate_maintenance_windows(&[window]).is_err()
+    };
+    assert!(invalid(|w| w.hour = 24));
+    assert!(invalid(|w| w.minute = 60));
+    assert!(invalid(|w| w.day_of_week = String::from("Tuesdy")));
+    assert!(invalid(|w| w.timezone = String::from("Mars/Base")));
+    assert!(invalid(|w| {
+      w.schedule_type = MaintenanceScheduleType::OneTime;
+      w.date = String::from("2026-13-01");
+    }));
+    assert!(!invalid(|w| {
+      w.schedule_type = MaintenanceScheduleType::OneTime;
+      w.date = String::from("2026-12-01");
+    }));
   }
 }

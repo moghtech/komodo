@@ -180,6 +180,11 @@ async fn validate_config(
   config: &mut PartialAlerterConfig,
   user: &User,
 ) -> anyhow::Result<()> {
+  if let Some(windows) = &config.maintenance_windows {
+    crate::helpers::maintenance::validate_maintenance_windows(
+      windows,
+    )?;
+  }
   if let Some(resources) = &mut config.resources {
     resolve_targets(resources, user).await?;
   }
