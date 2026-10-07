@@ -587,8 +587,9 @@ auth_login_start_window_seconds = 60
 ############################
 
 ## Specifically set list of CORS allowed origins.
-## If empty, allows all origins (`*`).
-## Production setups should configure this explicitly.
+## If empty, no other origin is allowed (the UI Core serves itself
+## needs none). ["*"] allows any origin, never combine it with
+## cors_allow_credentials.
 ## Env: KOMODO_CORS_ALLOWED_ORIGINS
 ## Default: empty
 cors_allowed_origins = []

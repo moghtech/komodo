@@ -820,9 +820,11 @@ pub struct CoreConfig {
   // =======
   // = CORS =
   // =======
-  /// List of CORS allowed origins.
-  /// If empty, allows all origins (`*`).
-  /// Production setups should configure this explicitly.
+  /// List of CORS allowed origins, for a UI or client served from
+  /// another origin than Core.
+  /// If empty, no other origin is allowed (the UI Core serves itself
+  /// needs none). `["*"]` allows any origin; never combine it with
+  /// `cors_allow_credentials`.
   /// Example: `["https://komodo.example.com", "https://app.example.com"]`.
   #[serde(default)]
   pub cors_allowed_origins: Vec<String>,
