@@ -49,6 +49,7 @@ pub fn make_update(
 pub async fn add_update(
   mut update: Update,
 ) -> anyhow::Result<String> {
+  fit_update_size(&mut update);
   update.id = db_client()
     .updates
     .insert_one(&update)
@@ -67,6 +68,9 @@ pub async fn add_update(
 pub async fn add_update_without_send(
   update: &Update,
 ) -> anyhow::Result<String> {
+  let mut update = update.clone();
+  fit_update_size(&mut update);
+  let update = &update;
   let id = db_client()
     .updates
     .insert_one(update)
@@ -79,13 +83,91 @@ pub async fn add_update_without_send(
   Ok(id)
 }
 
-pub async fn update_update(update: Update) -> anyhow::Result<()> {
+pub async fn update_update(mut update: Update) -> anyhow::Result<()> {
+  fit_update_size(&mut update);
   update_one_by_id(&db_client().updates, &update.id, database::mungos::update::Update::Set(to_document(&update)?), None)
     .await
     .context("failed to update the update on db. the update build process was deleted")?;
   let update = update_list_item(update).await?;
   let _ = send_update(update).await;
   Ok(())
+}
+
+/// MongoDB (and the compatible backends) refuse documents over
+/// 16 MiB. This leaves room for the rest of the write command.
+const MAX_UPDATE_BYTES: usize = 15 * 1024 * 1024;
+
+/// Command output is not limited in size. An Update which would be
+/// too large to store (eg. a build logging tens of MB) has its largest
+/// log outputs shortened, keeping the start and end of each, rather
+/// than failing the write (and with it, the execution).
+fn fit_update_size(update: &mut Update) {
+  // Cheap upper bound first: most Updates are far below the limit.
+  let approx = update
+    .logs
+    .iter()
+    .map(|log| {
+      log.stage.len()
+        + log.command.len()
+        + log.stdout.len()
+        + log.stderr.len()
+        + 128
+    })
+    .sum::<usize>()
+    + update.prev_toml.len()
+    + update.current_toml.len()
+    + 4096;
+  if approx <= MAX_UPDATE_BYTES {
+    return;
+  }
+  loop {
+    let Ok(bytes) = database::bson::to_vec(&*update) else {
+      return;
+    };
+    if bytes.len() <= MAX_UPDATE_BYTES {
+      return;
+    }
+    let excess = bytes.len() - MAX_UPDATE_BYTES;
+    let Some(largest) = update
+      .logs
+      .iter_mut()
+      .flat_map(|log| [&mut log.stdout, &mut log.stderr])
+      .max_by_key(|output| output.len())
+    else {
+      return;
+    };
+    // Nothing worth cutting left, the write fails as it would have.
+    if largest.len() <= 64 * 1024 {
+      return;
+    }
+    // Cut a bit more than the excess, for the note left in its place.
+    let keep =
+      largest.len().saturating_sub(excess + 4096).max(32 * 1024);
+    shorten_middle(largest, keep);
+  }
+}
+
+/// Keeps about `keep` bytes of `output`, half from its start and
+/// half from its end, noting how much was removed in between.
+fn shorten_middle(output: &mut String, keep: usize) {
+  let mut head_end = (keep / 2).min(output.len());
+  while !output.is_char_boundary(head_end) {
+    head_end -= 1;
+  }
+  let mut tail_start =
+    output.len().saturating_sub(keep / 2).max(head_end);
+  while !output.is_char_boundary(tail_start) {
+    tail_start += 1;
+  }
+  let removed = tail_start - head_end;
+  if removed == 0 {
+    return;
+  }
+  *output = format!(
+    "{}\n\n... {removed} bytes of output removed: too large to store ...\n\n{}",
+    &output[..head_end],
+    &output[tail_start..]
+  );
 }
 
 async fn update_list_item(
@@ -381,17 +463,59 @@ pub(crate) async fn handle_resolve_result(
 ) -> anyhow::Result<Update> {
   match res {
     Ok(res) => Ok(res),
-    Err(e) => {
-      let mut update =
-        find_one_by_id(&db_client().updates, update_id)
-          .await
-          .context("Failed to query to db")?
-          .context("no update exists with given id")?;
-      update
-        .push_error_log("Execution error", format_serror(&e.into()));
-      update.finalize();
-      update_update(update.clone()).await?;
-      Ok(update)
-    }
+    Err(e) => finalize_update_with_error(update_id, &e).await,
+  }
+}
+
+/// Finalizes the stored Update of an execution whose `.resolve`
+/// returned Err, with the error attached, so it isn't left
+/// In Progress (see [handle_resolve_result]).
+pub(crate) async fn finalize_update_with_error(
+  update_id: &str,
+  e: &anyhow::Error,
+) -> anyhow::Result<Update> {
+  let mut update = find_one_by_id(&db_client().updates, update_id)
+    .await
+    .context("Failed to query to db")?
+    .context("no update exists with given id")?;
+  update.push_error_log("Execution error", format_serror(&e.into()));
+  update.finalize();
+  update_update(update.clone()).await?;
+  Ok(update)
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::update::Log;
+
+  use super::*;
+
+  #[test]
+  fn oversized_update_logs_are_shortened_to_fit() {
+    let mut update = Update {
+      logs: vec![
+        Log::simple("Small", String::from("ok")),
+        Log::simple("Build", "é".repeat(10 * 1024 * 1024)),
+        Log::error("Push", "x".repeat(2 * 1024 * 1024)),
+      ],
+      ..Default::default()
+    };
+    fit_update_size(&mut update);
+    let size = database::bson::to_vec(&update).unwrap().len();
+    assert!(size <= MAX_UPDATE_BYTES, "{size}");
+    // The start and end of the big output are kept, with a note.
+    let build = &update.logs[1].stdout;
+    assert!(build.starts_with('é') && build.ends_with('é'));
+    assert!(build.contains("bytes of output removed"));
+    // Small outputs are untouched.
+    assert_eq!(update.logs[0].stdout, "ok");
+
+    // An Update under the limit is left as it is.
+    let mut small = Update {
+      logs: vec![Log::simple("Build", "x".repeat(1024 * 1024))],
+      ..Default::default()
+    };
+    fit_update_size(&mut small);
+    assert_eq!(small.logs[0].stdout.len(), 1024 * 1024);
   }
 }

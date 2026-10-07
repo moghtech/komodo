@@ -9,7 +9,8 @@ use komodo_client::{
   },
   entities::{
     action::Action, build::Build, procedure::Procedure, repo::Repo,
-    stack::Stack, sync::ResourceSync, user::git_webhook_user,
+    stack::Stack, sync::ResourceSync, update::Update,
+    user::git_webhook_user,
   },
 };
 use mogh_resolver::Resolve;
@@ -27,7 +28,9 @@ use crate::{
     PROCEDURE_WEBHOOK_SECRET, REPO_WEBHOOK_SECRET,
     RESOURCE_SYNC_WEBHOOK_SECRET, STACK_WEBHOOK_SECRET,
   },
-  helpers::update::init_execution_update,
+  helpers::update::{
+    finalize_update_with_error, init_execution_update,
+  },
   resource,
   state::action_states,
 };
@@ -83,18 +86,21 @@ pub async fn handle_build_webhook<B: super::ExtractBranch>(
       build: build.id.clone(),
     });
     let update = init_execution_update(&cancel, &user).await?;
+    let update_id = update.id.clone();
     let ExecuteRequest::CancelBuild(cancel) = cancel else {
       unreachable!()
     };
 
-    cancel
+    let res = cancel
       .resolve(&ExecuteArgs {
         user,
         update,
         task_id: Uuid::new_v4(),
       })
-      .await
-      .ok();
+      .await;
+    // A failed cancel doesn't stop the new build,
+    // the poll below gives up if the old one keeps running.
+    finish_execution(res, &update_id).await.ok();
 
     poll_build_until_cancelled(&build.id).await?;
   }
@@ -102,20 +108,44 @@ pub async fn handle_build_webhook<B: super::ExtractBranch>(
   let user = git_webhook_user().to_owned();
   let run = ExecuteRequest::RunBuild(RunBuild { build: build.id });
   let update = init_execution_update(&run, &user).await?;
+  let update_id = update.id.clone();
   let ExecuteRequest::RunBuild(run) = run else {
     unreachable!()
   };
 
-  run
+  let res = run
     .resolve(&ExecuteArgs {
       user,
       update,
       task_id: Uuid::new_v4(),
     })
-    .await
-    .map_err(|e| e.error)?;
+    .await;
+  finish_execution(res, &update_id).await
+}
 
-  Ok(())
+/// Ends a webhook triggered execution, which runs to completion so
+/// the resource's listener lock queues the next webhook. An execution
+/// which returns Err has its Update (created by the caller) finalized
+/// with the error, as the `/execute` handler does, rather than left
+/// In Progress. The error is returned for the webhook log.
+async fn finish_execution(
+  res: mogh_error::Result<Update>,
+  update_id: &str,
+) -> anyhow::Result<()> {
+  let Err(e) = res else {
+    return Ok(());
+  };
+  // Empty when the execution inserts its own Update
+  // (DeployStackIfChanged).
+  if !update_id.is_empty()
+    && let Err(finalize) =
+      finalize_update_with_error(update_id, &e.error).await
+  {
+    warn!(
+      "Failed to finalize webhook execution Update {update_id} | {finalize:#}"
+    );
+  }
+  Err(e.error)
 }
 
 async fn poll_build_until_cancelled(
@@ -168,19 +198,19 @@ impl RepoExecution for CloneRepo {
         repo: repo.id,
       });
     let update = init_execution_update(&req, &user).await?;
+    let update_id = update.id.clone();
     let crate::api::execute::ExecuteRequest::CloneRepo(req) = req
     else {
       unreachable!()
     };
-    req
+    let res = req
       .resolve(&ExecuteArgs {
         user,
         update,
         task_id: Uuid::new_v4(),
       })
-      .await
-      .map_err(|e| e.error)?;
-    Ok(())
+      .await;
+    finish_execution(res, &update_id).await
   }
 }
 
@@ -192,19 +222,19 @@ impl RepoExecution for PullRepo {
         repo: repo.id,
       });
     let update = init_execution_update(&req, &user).await?;
+    let update_id = update.id.clone();
     let crate::api::execute::ExecuteRequest::PullRepo(req) = req
     else {
       unreachable!()
     };
-    req
+    let res = req
       .resolve(&ExecuteArgs {
         user,
         update,
         task_id: Uuid::new_v4(),
       })
-      .await
-      .map_err(|e| e.error)?;
-    Ok(())
+      .await;
+    finish_execution(res, &update_id).await
   }
 }
 
@@ -216,19 +246,19 @@ impl RepoExecution for BuildRepo {
         repo: repo.id,
       });
     let update = init_execution_update(&req, &user).await?;
+    let update_id = update.id.clone();
     let crate::api::execute::ExecuteRequest::BuildRepo(req) = req
     else {
       unreachable!()
     };
-    req
+    let res = req
       .resolve(&ExecuteArgs {
         user,
         update,
         task_id: Uuid::new_v4(),
       })
-      .await
-      .map_err(|e| e.error)?;
-    Ok(())
+      .await;
+    finish_execution(res, &update_id).await
   }
 }
 
@@ -326,17 +356,18 @@ impl StackExecution for DeployStack {
         destroy_before_deploy: None,
       });
       let update = init_execution_update(&req, &user).await?;
+      let update_id = update.id.clone();
       let ExecuteRequest::DeployStack(req) = req else {
         unreachable!()
       };
-      req
+      let res = req
         .resolve(&ExecuteArgs {
           user,
           update,
           task_id: Uuid::new_v4(),
         })
-        .await
-        .map_err(|e| e.error)?;
+        .await;
+      finish_execution(res, &update_id).await?;
     } else {
       let req =
         ExecuteRequest::DeployStackIfChanged(DeployStackIfChanged {
@@ -347,17 +378,18 @@ impl StackExecution for DeployStack {
           destroy_before_deploy: None,
         });
       let update = init_execution_update(&req, &user).await?;
+      let update_id = update.id.clone();
       let ExecuteRequest::DeployStackIfChanged(req) = req else {
         unreachable!()
       };
-      req
+      let res = req
         .resolve(&ExecuteArgs {
           user,
           update,
           task_id: Uuid::new_v4(),
         })
-        .await
-        .map_err(|e| e.error)?;
+        .await;
+      finish_execution(res, &update_id).await?;
     }
 
     Ok(())
@@ -463,18 +495,18 @@ impl SyncExecution for RunSync {
       resources: None,
     });
     let update = init_execution_update(&req, &user).await?;
+    let update_id = update.id.clone();
     let ExecuteRequest::RunSync(req) = req else {
       unreachable!()
     };
-    req
+    let res = req
       .resolve(&ExecuteArgs {
         user,
         update,
         task_id: Uuid::new_v4(),
       })
-      .await
-      .map_err(|e| e.error)?;
-    Ok(())
+      .await;
+    finish_execution(res, &update_id).await
   }
 }
 
@@ -582,18 +614,18 @@ pub async fn handle_procedure_webhook<B: super::ExtractBranch>(
     procedure: procedure.id,
   });
   let update = init_execution_update(&req, &user).await?;
+  let update_id = update.id.clone();
   let ExecuteRequest::RunProcedure(req) = req else {
     unreachable!()
   };
-  req
+  let res = req
     .resolve(&ExecuteArgs {
       user,
       update,
       task_id: Uuid::new_v4(),
     })
-    .await
-    .map_err(|e| e.error)?;
-  Ok(())
+    .await;
+  finish_execution(res, &update_id).await
 }
 
 // ========
@@ -652,16 +684,16 @@ pub async fn handle_action_webhook<B: super::ExtractBranch>(
     args: args.into(),
   });
   let update = init_execution_update(&req, &user).await?;
+  let update_id = update.id.clone();
   let ExecuteRequest::RunAction(req) = req else {
     unreachable!()
   };
-  req
+  let res = req
     .resolve(&ExecuteArgs {
       user,
       update,
       task_id: Uuid::new_v4(),
     })
-    .await
-    .map_err(|e| e.error)?;
-  Ok(())
+    .await;
+  finish_execution(res, &update_id).await
 }
