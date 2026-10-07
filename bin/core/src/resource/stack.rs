@@ -363,6 +363,14 @@ impl super::KomodoResource for Stack {
     updated: &Resource<Self::Config, Self::Info>,
     update: &mut Update,
   ) -> anyhow::Result<()> {
+    if updated.config.swarm_id.is_empty()
+      && updated.config.server_id.is_empty()
+    {
+      super::clear_detached_status(ResourceTarget::Stack(
+        updated.id.clone(),
+      ))
+      .await;
+    }
     Self::post_create(updated, update).await
   }
 

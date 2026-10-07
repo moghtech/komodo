@@ -42,21 +42,24 @@ Permission levels alone are not quite enough to provide granular access control.
 Some features are additionally gated behind a specific permission for that feature.
 
 - **`Logs`**: User can retrieve docker / docker compose logs on the associated resource.
-  - Valid on `Server`, `Stack`, `Deployment`.
+  - Valid on `Server`, `Swarm`, `Stack`, `Deployment`.
   - For admins wanting this permission by default for all users with read permissions, see below on default user groups.
-- **`Inspect`**:  User can "inspect" docker containers.
-  - Valid on `Server`, `Stack`, `Deployment`.
+- **`Inspect`**:  User can "inspect" docker containers, or the Swarm's nodes, services, tasks, configs and secrets.
+  - Valid on `Server`, `Swarm`, `Stack`, `Deployment`.
   - **On Servers**: Access to this api will expose all container environments on the given server,
   and can easily lead to secrets being leaked to unintended users if not protected.
 - **`Terminal`**: User can access the associated resource's terminal.
   - If given on a `Server`, this allows server level terminal access, and all container exec priviledges (Including attached `Stacks` / `Deployments`).
   - If given on a `Stack` or `Deployment`, this allows container exec terminal (even without `Terminal` on `Server`).
 - **`Attach`**: User can "attach" *other resources* to the resource.
-  - If given on a `Server`, allows users to attach `Stacks`, `Deployments`, `Repos`, and `Builders`.
+  - If given on a `Server`, allows users to attach `Stacks`, `Deployments`, `Repos`, and `Builders`, and to add it to a `Swarm`.
+  - If given on a `Swarm`, allows users to attach `Stacks` and `Deployments`.
   - If given on a `Builder`, allows users to attach `Builds` and `Repos`.
   - If given on a `Build`, allows users to attach it to `Deployments`.
   - If given on a `Repo`, allows users to attach it to `Stacks`, `Builds`, and `Resource Syncs`.
 - **`Processes`**: User can retrieve the full running process list on the `Server`.
+
+The user who creates a resource gets `Write` on it, along with the specific permissions which apply to its type.
 
 ## Permissioning by Resource Type
 

@@ -52,11 +52,11 @@ use crate::{
   helpers::{
     create_permission, flatten_document,
     query::{get_tag, id_or_name_filter},
-    status::{NotFoundContext as _, unmark_not_found},
+    status::{NotFoundContext as _, bad_request, unmark_not_found},
     update::{add_update, make_update},
   },
   permission::{get_check_permissions, list_resources_for_user},
-  state::db_client,
+  state::{db_client, deployment_status_cache, stack_status_cache},
   sync::include_resource_by_tags,
 };
 
@@ -642,12 +642,8 @@ pub async fn create<T: KomodoResource>(
 
   let name = T::validated_name(name);
 
-  if ObjectId::from_str(&name).is_ok() {
-    return Err(
-      anyhow!("Valid ObjectIds cannot be used as names")
-        .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
+  check_new_name(&name)
+    .map_err(|e| e.status_code(StatusCode::BAD_REQUEST))?;
 
   // Ensure an existing resource with same name doesn't already exist
   // The database indexing also ensures this but doesn't give a good error message.
@@ -1032,7 +1028,10 @@ pub async fn remove_tag_from_all<T: KomodoResource>(
   tag_id: &str,
 ) -> anyhow::Result<()> {
   T::coll()
-    .update_many(doc! {}, doc! { "$pull": { "tags": tag_id } })
+    .update_many(
+      doc! { "tags": tag_id },
+      doc! { "$pull": { "tags": tag_id } },
+    )
     .await
     .context("Failed to remove tag from resources")?;
   Ok(())
@@ -1061,6 +1060,7 @@ pub async fn rename<T: KomodoResource>(
   );
 
   let name = T::validated_name(name);
+  check_new_name(&name)?;
 
   update_one_by_id(
     T::coll(),
@@ -1094,6 +1094,23 @@ pub async fn rename<T: KomodoResource>(
   update.id = add_update(update.clone()).await?;
 
   Ok(update)
+}
+
+/// The name a resource is created or renamed with, after
+/// [KomodoResource::validated_name], can't be empty (eg. only spaces),
+/// or a valid ObjectId: the id or name lookups would take it for an id.
+pub fn check_new_name(name: &str) -> anyhow::Result<()> {
+  if name.is_empty() {
+    return Err(bad_request(
+      "Must provide non-empty name for resource",
+    ));
+  }
+  if ObjectId::from_str(name).is_ok() {
+    return Err(bad_request(
+      "Valid ObjectIds cannot be used as names",
+    ));
+  }
+  Ok(())
 }
 
 // =======
@@ -1131,14 +1148,16 @@ pub async fn delete<T: KomodoResource>(
 
   T::pre_delete(&resource, &mut update).await?;
 
-  delete_all_permissions_on_resource(target.clone()).await;
-  remove_from_recently_viewed(target.clone()).await;
-
   delete_one_by_id(T::coll(), &resource.id, None)
     .await
     .with_context(|| {
       format!("Failed to delete {} from database", T::resource_type())
     })?;
+
+  // Only once the resource is gone: should the delete fail, the users
+  // keep their permissions on the resource, to see it and try again.
+  delete_all_permissions_on_resource(target.clone()).await;
+  remove_from_recently_viewed(target.clone()).await;
 
   update.push_simple_log(
     &format!("Delete {}", T::resource_type()),
@@ -1179,12 +1198,18 @@ async fn delete_from_alerters<T: KomodoResource>(id: &str) {
   };
   if let Err(e) = db_client()
     .alerters
-    .update_many(Document::new(), doc! {
-      "$pull": {
-        "config.resources": &target_bson,
-        "config.except_resources": target_bson,
-      }
-    })
+    .update_many(
+      doc! { "$or": [
+        { "config.resources": { "$elemMatch": &target_bson } },
+        { "config.except_resources": { "$elemMatch": &target_bson } },
+      ] },
+      doc! {
+        "$pull": {
+          "config.resources": &target_bson,
+          "config.except_resources": target_bson,
+        }
+      },
+    )
     .await
     .context("Failed to clear deleted resource from alerter whitelist / blacklist")
   {
@@ -1212,6 +1237,66 @@ pub fn validate_resource_query_tags<T: Default + std::fmt::Debug>(
     })
     .collect::<anyhow::Result<Vec<_>>>()?;
   Ok(())
+}
+
+/// A Stack / Deployment detached from its Server or Swarm (deleted,
+/// or cleared from its config) is reached by no monitoring loop any
+/// more: its cached status would stay as last seen (eg. Running), and
+/// its open alerts (eg. unhealthy) would never resolve. This clears
+/// the cached status, and resolves the open alerts.
+pub async fn clear_detached_status(target: ResourceTarget) {
+  match &target {
+    ResourceTarget::Stack(id) => {
+      stack_status_cache().remove(id).await;
+    }
+    ResourceTarget::Deployment(id) => {
+      deployment_status_cache().remove(id).await;
+    }
+    _ => return,
+  }
+  let (variant, id) = target.extract_variant_id();
+  if let Err(e) = db_client()
+    .alerts
+    .update_many(
+      doc! {
+        "target.type": variant.as_ref(),
+        "target.id": id,
+        "resolved": false,
+      },
+      doc! { "$set": {
+        "resolved": true,
+        "resolved_ts": komodo_timestamp()
+      } },
+    )
+    .await
+  {
+    warn!(
+      "Failed to resolve the alerts of detached {variant} {id} | {e:#}"
+    );
+  }
+}
+
+/// The ids of the Stacks / Deployments matching `filter`,
+/// eg. those a delete is about to detach.
+pub async fn stack_and_deployment_targets(
+  filter: Document,
+) -> anyhow::Result<Vec<ResourceTarget>> {
+  let ids = |values: Vec<database::bson::Bson>| {
+    values
+      .into_iter()
+      .filter_map(|id| id.as_object_id().map(|id| id.to_hex()))
+  };
+  let (stacks, deployments) = tokio::try_join!(
+    db_client().stacks.distinct("_id", filter.clone()),
+    db_client().deployments.distinct("_id", filter),
+  )
+  .context("Failed to query the Stacks / Deployments to detach")?;
+  Ok(
+    ids(stacks)
+      .map(ResourceTarget::Stack)
+      .chain(ids(deployments).map(ResourceTarget::Deployment))
+      .collect(),
+  )
 }
 
 #[instrument("DeleteAllPermissionsOnResource")]
@@ -1258,10 +1343,10 @@ where
   if let Err(e) = db_client()
     .users
     .update_many(
-      doc! {},
+      doc! { recent_field: &id },
       doc! {
         "$pull": {
-          recent_field: id
+          recent_field: &id
         }
       },
     )

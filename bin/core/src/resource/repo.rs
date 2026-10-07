@@ -7,10 +7,11 @@ use database::mungos::{
   mongodb::{Collection, bson::doc, options::FindOneOptions},
 };
 use formatting::format_serror;
+use indexmap::IndexSet;
 use komodo_client::entities::{
   Operation, ResourceTarget, ResourceTargetVariant,
   builder::Builder,
-  permission::PermissionLevel,
+  permission::{PermissionLevel, SpecificPermission},
   repo::{
     PartialRepoConfig, Repo, RepoConfig, RepoConfigDiff, RepoInfo,
     RepoListItem, RepoListItemInfo, RepoQuerySpecifics, RepoState,
@@ -45,6 +46,11 @@ impl super::KomodoResource for Repo {
 
   fn resource_type() -> ResourceTargetVariant {
     ResourceTargetVariant::Repo
+  }
+
+  /// The creator needs Attach to attach the Repo to Stacks, Builds and Resource Syncs.
+  fn creator_specific_permissions() -> IndexSet<SpecificPermission> {
+    [SpecificPermission::Attach].into_iter().collect()
   }
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {

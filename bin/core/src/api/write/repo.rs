@@ -159,6 +159,7 @@ impl Resolve<WriteArgs> for RenameRepo {
       action_state.update(|state| state.renaming = true)?;
 
     let name = to_path_compatible_name(&self.name);
+    resource::check_new_name(&name)?;
 
     // Resolved before the name is written, so a missing
     // or unreachable Server leaves the Repo unchanged.

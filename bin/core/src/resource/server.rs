@@ -174,9 +174,14 @@ impl super::KomodoResource for Server {
   }
 
   async fn validate_create_config(
-    _config: &mut Self::PartialConfig,
+    config: &mut Self::PartialConfig,
     _user: &User,
   ) -> anyhow::Result<()> {
+    if let Some(windows) = &config.maintenance_windows {
+      crate::helpers::maintenance::validate_maintenance_windows(
+        windows,
+      )?;
+    }
     Ok(())
   }
 
@@ -196,9 +201,14 @@ impl super::KomodoResource for Server {
 
   async fn validate_update_config(
     _id: &str,
-    _config: &mut Self::PartialConfig,
+    config: &mut Self::PartialConfig,
     _user: &User,
   ) -> anyhow::Result<()> {
+    if let Some(windows) = &config.maintenance_windows {
+      crate::helpers::maintenance::validate_maintenance_windows(
+        windows,
+      )?;
+    }
     Ok(())
   }
 
@@ -262,6 +272,17 @@ impl super::KomodoResource for Server {
       .await
       .context("failed to detach server from swarms")?;
 
+    // The Stacks / Deployments in Swarm mode only lose a server_id
+    // they don't use, the others are detached from any monitoring.
+    let detached = super::stack_and_deployment_targets(doc! {
+      "config.server_id": &id,
+      "$or": [
+        { "config.swarm_id": "" },
+        { "config.swarm_id": { "$exists": false } },
+      ],
+    })
+    .await?;
+
     db.deployments
       .update_many(
         doc! { "config.server_id": &id },
@@ -277,6 +298,10 @@ impl super::KomodoResource for Server {
       )
       .await
       .context("failed to detach server from stacks")?;
+
+    for target in detached {
+      super::clear_detached_status(target).await;
+    }
 
     db.repos
       .update_many(

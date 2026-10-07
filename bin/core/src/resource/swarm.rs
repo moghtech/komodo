@@ -1,8 +1,9 @@
 use anyhow::Context;
 use database::mungos::mongodb::{Collection, bson::doc};
+use indexmap::IndexSet;
 use komodo_client::entities::{
   Operation, ResourceTarget, ResourceTargetVariant, komodo_timestamp,
-  permission::PermissionLevel,
+  permission::{PermissionLevel, SpecificPermission},
   resource::Resource,
   server::Server,
   swarm::{
@@ -31,6 +32,18 @@ impl super::KomodoResource for Swarm {
 
   fn resource_type() -> ResourceTargetVariant {
     ResourceTargetVariant::Swarm
+  }
+
+  /// The creator needs Inspect / Logs to use the Swarm's own pages, and Attach to deploy Stacks /
+  /// Deployments to it.
+  fn creator_specific_permissions() -> IndexSet<SpecificPermission> {
+    [
+      SpecificPermission::Attach,
+      SpecificPermission::Inspect,
+      SpecificPermission::Logs,
+    ]
+    .into_iter()
+    .collect()
   }
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
@@ -142,6 +155,11 @@ impl super::KomodoResource for Swarm {
       "config.server_id": ""
     } };
 
+    let detached = super::stack_and_deployment_targets(
+      doc! { "config.swarm_id": &id },
+    )
+    .await?;
+
     db.deployments
       .update_many(doc! { "config.swarm_id": &id }, detach.clone())
       .await
@@ -151,6 +169,10 @@ impl super::KomodoResource for Swarm {
       .update_many(doc! { "config.swarm_id": &id }, detach)
       .await
       .context("failed to detach swarm from stacks")?;
+
+    for target in detached {
+      super::clear_detached_status(target).await;
+    }
 
     // Resolve any open alerts on the swarm, they will
     // never be resolved by the monitor once it is deleted.
@@ -181,6 +203,11 @@ async fn validate_config(
   config: &mut PartialSwarmConfig,
   user: &User,
 ) -> anyhow::Result<()> {
+  if let Some(windows) = &config.maintenance_windows {
+    crate::helpers::maintenance::validate_maintenance_windows(
+      windows,
+    )?;
+  }
   if let Some(server_ids) = &mut config.server_ids {
     let mut res = Vec::with_capacity(server_ids.capacity());
     for server_id in server_ids.iter_mut() {
