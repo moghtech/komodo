@@ -83,6 +83,18 @@ pub async fn deploy_from_cache(
       })
       .collect::<HashMap<_, _>>();
 
+    // Only a dependency cycle leaves nothing ready to deploy
+    // (refused when building the cache), stop rather than loop.
+    if good_to_deploy.is_empty() {
+      log.push_str(&format!(
+        "\n{}: nothing left can deploy in round {}, the remaining ones wait on each other",
+        colored("ERROR", Color::Red),
+        bold(round)
+      ));
+      logs.push(Log::error("Sync Deploy", log));
+      return;
+    }
+
     // Deploy the ones ready for deployment
     let res = join_all(good_to_deploy.iter().map(
       |(target, reason)| async move {
@@ -247,6 +259,8 @@ type BuildVersionCache = HashMap<String, String>;
 pub async fn build_deploy_cache(
   params: SyncDeployParams<'_>,
 ) -> anyhow::Result<ToDeployCache> {
+  check_after_cycles(params)?;
+
   let mut cache = ToDeployCacheInner::new();
   let mut build_version_cache = BuildVersionCache::new();
 
@@ -818,6 +832,114 @@ async fn insert_target_using_after_list<'a>(
   Ok(())
 }
 
+/// Refuses `after` dependencies which form a cycle (including a
+/// resource listed in its own `after`): no deploy order satisfies
+/// them, and building the deploy cache would recurse forever.
+/// Only resources with `deploy = true` walk their `after` list.
+fn check_after_cycles(
+  SyncDeployParams {
+    deployments,
+    deployment_map,
+    stacks,
+    stack_map,
+  }: SyncDeployParams<'_>,
+) -> anyhow::Result<()> {
+  let mut graph =
+    HashMap::<ResourceTarget, Vec<ResourceTarget>>::new();
+  for deployment in deployments.iter().filter(|d| d.deploy) {
+    graph.insert(
+      ResourceTarget::Deployment(deployment.name.clone()),
+      get_after_as_resource_targets(
+        &deployment.name,
+        &deployment.after,
+        deployment_map,
+        deployments,
+        stack_map,
+        stacks,
+      )?,
+    );
+  }
+  for stack in stacks.iter().filter(|s| s.deploy) {
+    graph.insert(
+      ResourceTarget::Stack(stack.name.clone()),
+      get_after_as_resource_targets(
+        &stack.name,
+        &stack.after,
+        deployment_map,
+        deployments,
+        stack_map,
+        stacks,
+      )?,
+    );
+  }
+  match find_cycle(&graph) {
+    Some(cycle) => Err(anyhow!(
+      "The 'after' dependencies form a cycle, which no deploy order satisfies: {}",
+      cycle
+        .iter()
+        .map(|target| {
+          let (variant, name) = target.extract_variant_id();
+          format!("{variant} '{name}'")
+        })
+        .collect::<Vec<_>>()
+        .join(" -> ")
+    )),
+    None => Ok(()),
+  }
+}
+
+/// A cycle in the graph, as the path which closes it
+/// (the first node repeated at the end), if there is one.
+fn find_cycle(
+  graph: &HashMap<ResourceTarget, Vec<ResourceTarget>>,
+) -> Option<Vec<ResourceTarget>> {
+  #[derive(Clone, Copy, PartialEq)]
+  enum Mark {
+    Visiting,
+    Done,
+  }
+  let mut marks = HashMap::<&ResourceTarget, Mark>::new();
+  for start in graph.keys() {
+    if marks.contains_key(start) {
+      continue;
+    }
+    // Depth first, iterative: (node, index of its next edge).
+    let mut path = vec![(start, 0)];
+    marks.insert(start, Mark::Visiting);
+    while let Some((node, next_edge)) = path.last_mut() {
+      let edges = graph.get(*node).map(Vec::as_slice).unwrap_or(&[]);
+      let Some(next) = edges.get(*next_edge) else {
+        marks.insert(*node, Mark::Done);
+        path.pop();
+        continue;
+      };
+      *next_edge += 1;
+      match marks.get(next) {
+        Some(Mark::Done) => {}
+        Some(Mark::Visiting) => {
+          // `next` is on the path: the cycle runs from it to here.
+          let from = path.iter().position(|(n, _)| *n == next)?;
+          let mut cycle = path[from..]
+            .iter()
+            .map(|(n, _)| (*n).clone())
+            .collect::<Vec<_>>();
+          cycle.push(next.clone());
+          return Some(cycle);
+        }
+        None => {
+          // A target outside the sync has no edges, it ends here.
+          let Some((next, _)) = graph.get_key_value(next) else {
+            continue;
+          };
+          marks.insert(next, Mark::Visiting);
+          path.push((next, 0));
+        }
+      }
+    }
+  }
+  None
+}
+
 fn get_after_as_resource_targets(
   resource_name: &str,
   after: &[String],
@@ -856,4 +978,67 @@ fn get_after_as_resource_targets(
       }
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn graph(
+    edges: &[(&str, &[&str])],
+  ) -> HashMap<ResourceTarget, Vec<ResourceTarget>> {
+    edges
+      .iter()
+      .map(|(node, after)| {
+        (
+          ResourceTarget::Deployment(node.to_string()),
+          after
+            .iter()
+            .map(|a| ResourceTarget::Deployment(a.to_string()))
+            .collect(),
+        )
+      })
+      .collect()
+  }
+
+  fn names(cycle: Vec<ResourceTarget>) -> Vec<String> {
+    cycle
+      .into_iter()
+      .map(|t| t.extract_variant_id().1.to_string())
+      .collect()
+  }
+
+  #[test]
+  fn finds_after_cycles() {
+    // No cycle: a chain, a diamond, and a target outside the sync.
+    assert!(
+      find_cycle(&graph(&[
+        ("a", &["b"]),
+        ("b", &["c", "d"]),
+        ("c", &["d"]),
+        ("d", &["outside"]),
+      ]))
+      .is_none()
+    );
+    // Self reference.
+    assert_eq!(
+      names(find_cycle(&graph(&[("a", &["a"])])).unwrap()),
+      ["a", "a"]
+    );
+    // Two and three long, behind a node which isn't in the cycle.
+    let cycle = names(
+      find_cycle(&graph(&[("a", &["b"]), ("b", &["a"])])).unwrap(),
+    );
+    assert!(cycle == ["a", "b", "a"] || cycle == ["b", "a", "b"]);
+    let cycle = find_cycle(&graph(&[
+      ("x", &["a"]),
+      ("a", &["b"]),
+      ("b", &["c"]),
+      ("c", &["a"]),
+    ]))
+    .unwrap();
+    assert_eq!(cycle.len(), 4);
+    assert_eq!(cycle.first(), cycle.last());
+    assert!(!names(cycle).contains(&String::from("x")));
+  }
 }
