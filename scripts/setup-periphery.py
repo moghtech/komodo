@@ -27,8 +27,7 @@ def parse_args():
 
 	p.add_argument(
 		"--root-directory", "-r",
-		default="/etc/komodo",
-		help="Specify a specific Periphery root directory."
+		help="Specify a specific Periphery root directory. (default: /etc/komodo, or ~/komodo with --user)"
 	)
 
 	p.add_argument(
@@ -49,6 +48,7 @@ def parse_args():
 
 	p.add_argument(
 		"--force-service-file",
+		action="store_true",
 		help="Recreate the systemd service file even if it already exists."
 	)
 

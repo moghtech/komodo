@@ -2,7 +2,7 @@
 
 ```
 usage: setup-periphery [-h] [--version VERSION] [--user] [--root-directory ROOT_DIRECTORY] [--core-address CORE_ADDRESS]
-                       [--connect-as CONNECT_AS] [--onboarding-key ONBOARDING_KEY] [--force-service-file FORCE_SERVICE_FILE]
+                       [--connect-as CONNECT_AS] [--onboarding-key ONBOARDING_KEY] [--force-service-file]
                        [--config-url CONFIG_URL] [--binary-url BINARY_URL]
 
 Install systemd-managed Komodo Periphery
@@ -13,15 +13,14 @@ options:
                         Install a specific Komodo version, like 'v2.0.0' (default: latest)
   --user, -u            Install systemd '--user' service (default: False)
   --root-directory, -r ROOT_DIRECTORY
-                        Specify a specific Periphery root directory. (default: /etc/komodo)
+                        Specify a specific Periphery root directory. (default: /etc/komodo, or ~/komodo with --user)
   --core-address, -c CORE_ADDRESS
                         Specify the Komodo Core address for outbound connection. Leave blank to enable inbound connection server. (default: None)
   --connect-as, -n CONNECT_AS
                         Specify the Server name to connect as. Defaults to hostname. (default: hostname)
   --onboarding-key, -k ONBOARDING_KEY
                         Give an onboarding key for automatic Server onboarding into Komodo Core. (default: None)
-  --force-service-file FORCE_SERVICE_FILE
-                        Recreate the systemd service file even if it already exists. (default: None)
+  --force-service-file  Recreate the systemd service file even if it already exists. (default: False)
   --config-url CONFIG_URL
                         Use a custom config url. (default:
                         https://raw.githubusercontent.com/moghtech/komodo/refs/heads/main/config/periphery.config.toml)
