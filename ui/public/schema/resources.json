@@ -628,7 +628,7 @@
           }
         },
         "force_recreate": {
-          "description": "Whether to pass `--force-recreate` to `docker compose up`.\nRecreates the containers even if the compose config and images\nare unchanged, eg. to pick up changes to a bind mounted config file.\n\nUnlike `destroy_before_deploy`, the project network and any\nanonymous volumes are preserved, and services are recreated\none at a time rather than the whole Stack being taken down first.\n\nNote. Not used in Swarm mode.",
+          "description": "Whether to pass `--force-recreate` to `docker compose up`.\nRecreates the containers even if the compose config and images\nare unchanged, eg. to pick up changes to a bind mounted config file.\n\nUnlike `destroy_before_deploy`, the project network and any\nanonymous volumes are preserved, and services are recreated\none at a time rather than the whole Stack being taken down first.\n\nIn Swarm mode, every service of the Stack is restarted after\n`docker stack deploy` with `docker service update --force`\n(rolling, following each service's update config).",
           "type": [
             "boolean",
             "null"
@@ -757,14 +757,14 @@
           }
         },
         "env_file_path": {
-          "description": "The name of the written environment file before `docker compose up`.\nRelative to the run directory root.\nDefault: .env\n\nNote. Not used in Swarm mode.",
+          "description": "The name of the written environment file before `docker compose up`.\nRelative to the run directory root.\nDefault: .env\n\nIn Swarm mode, where `docker stack deploy` has no `--env-file`,\nthe env files are read the way `docker compose --env-file` reads\nthem, and passed as the environment of `docker stack deploy`.",
           "type": [
             "string",
             "null"
           ]
         },
         "additional_env_files": {
-          "description": "Add additional env files to attach with `--env-file`.\nRelative to the run directory root.\n\nNote. It is already included as an `additional_file`.\nDon't add it again there.",
+          "description": "Add additional env files to attach with `--env-file`.\nRelative to the run directory root. They come before the\n`env_file_path` file, which overrides them.\n\nIn Swarm mode, they are read the way `docker compose --env-file`\nreads them, and passed as the environment of `docker stack deploy`.\n\nNote. It is already included as an `additional_file`.\nDon't add it again there.",
           "type": [
             "array",
             "null"
@@ -888,7 +888,7 @@
           ]
         },
         "environment": {
-          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.\n\nNote. Not used in Swarm mode.",
+          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.\n\nIn Swarm mode they are used for interpolation the same way,\nsee `env_file_path`.",
           "type": [
             "string",
             "null"
@@ -4933,7 +4933,7 @@
           "type": "string"
         },
         "data": {
-          "description": "The data to store in the config",
+          "description": "The data to store in the config, exactly as given: nothing is\ntrimmed or added, eg. no trailing newline. Cannot be empty.",
           "type": "string"
         },
         "labels": {
@@ -4971,7 +4971,7 @@
           "type": "string"
         },
         "data": {
-          "description": "The new config data as a string",
+          "description": "The new config data, stored exactly as given: nothing is trimmed\nor added, eg. no trailing newline. Cannot be empty.",
           "type": "string"
         }
       },
@@ -5015,11 +5015,11 @@
           "type": "string"
         },
         "data": {
-          "description": "The data to store in the secret",
+          "description": "The data to store in the secret, exactly as given: nothing is\ntrimmed or added, eg. no trailing newline. Must be empty with a\n`driver`, and cannot be empty without one.",
           "type": "string"
         },
         "driver": {
-          "description": "Optional custom secret driver",
+          "description": "Optional custom secret driver, which provides the value.",
           "type": [
             "string",
             "null"
@@ -5060,7 +5060,7 @@
           "type": "string"
         },
         "data": {
-          "description": "The new secret data as a string",
+          "description": "The new secret data, stored exactly as given: nothing is trimmed\nor added, eg. no trailing newline. Must be empty for a secret\nwith a driver, and cannot be empty otherwise.",
           "type": "string"
         }
       },

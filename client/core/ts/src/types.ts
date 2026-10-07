@@ -2698,7 +2698,9 @@ export interface StackConfig {
 	 * anonymous volumes are preserved, and services are recreated
 	 * one at a time rather than the whole Stack being taken down first.
 	 * 
-	 * Note. Not used in Swarm mode.
+	 * In Swarm mode, every service of the Stack is restarted after
+	 * `docker stack deploy` with `docker service update --force`
+	 * (rolling, following each service's update config).
 	 */
 	force_recreate?: boolean;
 	/**
@@ -2779,12 +2781,18 @@ export interface StackConfig {
 	 * Relative to the run directory root.
 	 * Default: .env
 	 * 
-	 * Note. Not used in Swarm mode.
+	 * In Swarm mode, where `docker stack deploy` has no `--env-file`,
+	 * the env files are read the way `docker compose --env-file` reads
+	 * them, and passed as the environment of `docker stack deploy`.
 	 */
 	env_file_path: string;
 	/**
 	 * Add additional env files to attach with `--env-file`.
-	 * Relative to the run directory root.
+	 * Relative to the run directory root. They come before the
+	 * `env_file_path` file, which overrides them.
+	 * 
+	 * In Swarm mode, they are read the way `docker compose --env-file`
+	 * reads them, and passed as the environment of `docker stack deploy`.
 	 * 
 	 * Note. It is already included as an `additional_file`.
 	 * Don't add it again there.
@@ -2871,7 +2879,8 @@ export interface StackConfig {
 	 * 
 	 * If it is empty, no file will be written.
 	 * 
-	 * Note. Not used in Swarm mode.
+	 * In Swarm mode they are used for interpolation the same way,
+	 * see `env_file_path`.
 	 */
 	environment?: string;
 }
@@ -2904,8 +2913,8 @@ export interface StackServiceNames {
 	 * This stores only 1. and 2., ie stacko-mongo.
 	 * Containers will be matched via regex like `^container_name-?[0-9]*$``
 	 * 
-	 * Note. Setting container_name is not supported by Swarm,
-	 * so will always be 1. and 2. in Swarm mode.
+	 * Note. Setting container_name is not supported by Swarm. In Swarm
+	 * mode this is the Swarm service name, `{stack}_{service}`.
 	 */
 	container_name: string;
 	/** The services image. */
@@ -7516,7 +7525,10 @@ export interface CreateSwarmConfig {
 	swarm: string;
 	/** The name of the config to create */
 	name: string;
-	/** The data to store in the config */
+	/**
+	 * The data to store in the config, exactly as given: nothing is
+	 * trimmed or added, eg. no trailing newline. Cannot be empty.
+	 */
 	data: string;
 	/** Docker labels to give the config */
 	labels?: string[];
@@ -7534,9 +7546,13 @@ export interface CreateSwarmSecret {
 	swarm: string;
 	/** The name of the secret to create */
 	name: string;
-	/** The data to store in the secret */
+	/**
+	 * The data to store in the secret, exactly as given: nothing is
+	 * trimmed or added, eg. no trailing newline. Must be empty with a
+	 * `driver`, and cannot be empty without one.
+	 */
 	data: string;
-	/** Optional custom secret driver */
+	/** Optional custom secret driver, which provides the value. */
 	driver?: string;
 	/** Docker labels to give the secret */
 	labels?: string[];
@@ -11245,7 +11261,10 @@ export interface RotateSwarmConfig {
 	swarm: string;
 	/** Config name */
 	config: string;
-	/** The new config data as a string */
+	/**
+	 * The new config data, stored exactly as given: nothing is trimmed
+	 * or added, eg. no trailing newline. Cannot be empty.
+	 */
 	data: string;
 }
 
@@ -11269,7 +11288,11 @@ export interface RotateSwarmSecret {
 	swarm: string;
 	/** Secret name */
 	secret: string;
-	/** The new secret data as a string */
+	/**
+	 * The new secret data, stored exactly as given: nothing is trimmed
+	 * or added, eg. no trailing newline. Must be empty for a secret
+	 * with a driver, and cannot be empty otherwise.
+	 */
 	data: string;
 }
 
@@ -12220,7 +12243,10 @@ export interface WriteSyncFileContents {
 	contents: string;
 }
 
-/** Days of the week */
+/**
+ * Days of the week. Parses the full names (as the UI and the
+ * serialized form write them), lowercase names and abbreviations.
+ */
 export enum DayOfWeek {
 	Monday = "Monday",
 	Tuesday = "Tuesday",

@@ -1041,7 +1041,10 @@ export var SearchCombinator;
     SearchCombinator["Or"] = "Or";
     SearchCombinator["And"] = "And";
 })(SearchCombinator || (SearchCombinator = {}));
-/** Days of the week */
+/**
+ * Days of the week. Parses the full names (as the UI and the
+ * serialized form write them), lowercase names and abbreviations.
+ */
 export var DayOfWeek;
 (function (DayOfWeek) {
     DayOfWeek["Monday"] = "Monday";
