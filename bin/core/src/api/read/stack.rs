@@ -27,12 +27,14 @@ use crate::{
   helpers::{
     periphery_client,
     query::{get_all_tags, get_cached_stack_state},
-    status::NotFoundContext as _,
+    status::{NotFoundContext as _, not_found},
     swarm::swarm_request,
   },
   permission::get_check_permissions,
   resource,
-  stack::setup_stack_execution,
+  stack::{
+    services::extract_services_from_stack, setup_stack_execution,
+  },
   state::{action_states, stack_status_cache},
 };
 
@@ -315,11 +317,7 @@ impl Resolve<ReadArgs> for GetStackLog {
         swarm_request(
           &swarm.config.server_ids,
           periphery_client::api::swarm::GetSwarmServiceLog {
-            // The actual service name on swarm will be stackname_servicename
-            service: format!(
-              "{}_{service}",
-              stack.project_name(false)
-            ),
+            service: swarm_service_name(&stack, &service)?,
             tail,
             timestamps,
             no_task_ids: false,
@@ -377,11 +375,7 @@ impl Resolve<ReadArgs> for SearchStackLog {
         swarm_request(
           &swarm.config.server_ids,
           periphery_client::api::swarm::GetSwarmServiceLogSearch {
-            // The actual service name on swarm will be stackname_servicename
-            service: format!(
-              "{}_{service}",
-              stack.project_name(false)
-            ),
+            service: swarm_service_name(&stack, &service)?,
             terms,
             combinator,
             invert,
@@ -447,6 +441,26 @@ impl Resolve<ReadArgs> for InspectStackContainer {
 
     Ok(res)
   }
+}
+
+/// The name of a service of the Stack on the Swarm:
+/// `{project}_{service}`. It must be a service of the Stack, as the
+/// name alone doesn't tell Stacks apart: service `b_c` of Stack `a`
+/// is named like service `c` of Stack `a_b`.
+fn swarm_service_name(
+  stack: &Stack,
+  service: &str,
+) -> anyhow::Result<String> {
+  if !extract_services_from_stack(stack)
+    .iter()
+    .any(|s| s.service_name == service)
+  {
+    return Err(not_found(format!(
+      "No service found matching '{service}' in Stack {}",
+      stack.name
+    )));
+  }
+  Ok(format!("{}_{service}", stack.project_name(false)))
 }
 
 /// The `name` of the Stack service's container / swarm service,

@@ -41,7 +41,12 @@ export const DeployStack = ({
       ? services?.find((s) => s.service === service)?.container?.state
       : undefined) ?? Types.ContainerStateStatusEnum.Empty;
 
-  if (!stack || state === Types.StackState.Unknown) {
+  // Swarm mode only deploys the whole Stack.
+  if (
+    !stack ||
+    state === Types.StackState.Unknown ||
+    (service !== undefined && !!stack.info.swarm_id)
+  ) {
     return null;
   }
   const deployed =

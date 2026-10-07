@@ -449,7 +449,9 @@ pub struct StackConfig {
   /// anonymous volumes are preserved, and services are recreated
   /// one at a time rather than the whole Stack being taken down first.
   ///
-  /// Note. Not used in Swarm mode.
+  /// In Swarm mode, every service of the Stack is restarted after
+  /// `docker stack deploy` with `docker service update --force`
+  /// (rolling, following each service's update config).
   #[serde(default)]
   #[builder(default)]
   pub force_recreate: bool,
@@ -572,14 +574,20 @@ pub struct StackConfig {
   /// Relative to the run directory root.
   /// Default: .env
   ///
-  /// Note. Not used in Swarm mode.
+  /// In Swarm mode, where `docker stack deploy` has no `--env-file`,
+  /// the env files are read the way `docker compose --env-file` reads
+  /// them, and passed as the environment of `docker stack deploy`.
   #[serde(default = "default_env_file_path")]
   #[builder(default = "default_env_file_path()")]
   #[partial_default(default_env_file_path())]
   pub env_file_path: String,
 
   /// Add additional env files to attach with `--env-file`.
-  /// Relative to the run directory root.
+  /// Relative to the run directory root. They come before the
+  /// `env_file_path` file, which overrides them.
+  ///
+  /// In Swarm mode, they are read the way `docker compose --env-file`
+  /// reads them, and passed as the environment of `docker stack deploy`.
   ///
   /// Note. It is already included as an `additional_file`.
   /// Don't add it again there.
@@ -717,7 +725,8 @@ pub struct StackConfig {
   ///
   /// If it is empty, no file will be written.
   ///
-  /// Note. Not used in Swarm mode.
+  /// In Swarm mode they are used for interpolation the same way,
+  /// see `env_file_path`.
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,
@@ -869,8 +878,8 @@ pub struct StackServiceNames {
   /// This stores only 1. and 2., ie stacko-mongo.
   /// Containers will be matched via regex like `^container_name-?[0-9]*$``
   ///
-  /// Note. Setting container_name is not supported by Swarm,
-  /// so will always be 1. and 2. in Swarm mode.
+  /// Note. Setting container_name is not supported by Swarm. In Swarm
+  /// mode this is the Swarm service name, `{stack}_{service}`.
   pub container_name: String,
   /// The services image.
   #[serde(default)]

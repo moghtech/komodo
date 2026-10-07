@@ -122,6 +122,18 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
     swarm_or_server.verify_has_target()?;
 
+    // `docker stack deploy` always deploys every service.
+    if matches!(swarm_or_server, SwarmOrServer::Swarm(_))
+      && !self.services.is_empty()
+    {
+      return Err(
+        anyhow!(
+          "Cannot deploy specific Stack services when in Swarm mode."
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+
     let mut repo = if !stack.config.files_on_host
       && !stack.config.linked_repo.is_empty()
     {
@@ -145,7 +157,9 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
     update_update(update.clone()).await?;
 
-    if !self.services.is_empty() {
+    // Deploying some of the services leaves the others as they were.
+    let partial = !self.services.is_empty();
+    if partial {
       update.logs.push(Log::simple(
         "Service/s",
         format!(
@@ -334,24 +348,31 @@ impl Resolve<ExecuteArgs> for DeployStack {
         latest_message: commit_message,
       };
 
-      if deployed {
+      if deployed && !partial {
         resource::update_info::<Stack>(&stack.id, &info).await
       } else {
         // A failed deploy only refreshes the latest / remote fields.
         // The `deployed_*` fields above are the snapshot read before
         // the deploy started, and must not overwrite what the last
         // successful deploy recorded.
+        //
+        // So does a deploy of only some of the services: the others
+        // still run what the last full deploy recorded, so the next
+        // Deploy If Changed must still see the changes waiting for
+        // them, rather than taking the latest files as deployed.
+        let mut fields = vec![
+          "missing_files",
+          "latest_services",
+          "remote_contents",
+          "remote_errors",
+          "latest_hash",
+          "latest_message",
+        ];
+        if deployed {
+          fields.push("deployed_project_name");
+        }
         resource::update_info_fields::<Stack>(
-          &stack.id,
-          &info,
-          &[
-            "missing_files",
-            "latest_services",
-            "remote_contents",
-            "remote_errors",
-            "latest_hash",
-            "latest_message",
-          ],
+          &stack.id, &info, &fields,
         )
         .await
       }
@@ -359,7 +380,6 @@ impl Resolve<ExecuteArgs> for DeployStack {
       anyhow::Ok(())
     };
 
-    // This will be weird with single service deploys. Come back to it.
     if let Err(e) = update_info.await {
       update.push_error_log(
         "Refresh Stack Info",
@@ -493,6 +513,12 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
       },
     };
 
+    let action = if stack.config.swarm_id.is_empty() {
+      action
+    } else {
+      action.for_swarm()
+    };
+
     let mut update = update.clone();
 
     match action {
@@ -605,14 +631,28 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
           }
           // Only deploy
           (false, true) => {
-            deploy_services(
+            let mut update = deploy_services(
               stack.name,
               deploy,
               &self,
               force_recreate,
               user,
             )
-            .await
+            .await?;
+
+            if update.success {
+              // The services of every changed file were deployed,
+              // so the latest contents are the deployed contents
+              // (a partial deploy doesn't record them itself).
+              update_deployed_contents_with_latest(
+                &stack.id,
+                stack.info.remote_contents,
+                &mut update,
+              )
+              .await;
+            }
+
+            Ok(update)
           }
           // Deploy then restart, returning non-db update with executed services.
           (false, false) => {
@@ -620,8 +660,8 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
               "Execute Deploys",
               format!("Deploying: {}", deploy.join(", "),),
             );
-            // This already updates 'stack.info.deployed_services',
-            // restart doesn't require this again.
+            // A service deploy leaves 'stack.info.deployed_contents',
+            // they are recorded below once the restarts succeed too.
             let deploy_update = deploy_services(
               stack.name.clone(),
               deploy,
@@ -645,7 +685,16 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
             );
             let restart_update =
               restart_services(stack.name, restart, user).await?;
-            if !restart_update.success {
+            if restart_update.success {
+              // The services of every changed file were deployed or
+              // restarted, so the latest contents are the deployed contents.
+              update_deployed_contents_with_latest(
+                &stack.id,
+                stack.info.remote_contents,
+                &mut update,
+              )
+              .await;
+            } else {
               update.push_error_log(
                 "Execute Restarts",
                 String::from(
@@ -756,8 +805,9 @@ async fn restart_services(
 ///
 /// In the case the if changed action is not FullDeploy,
 /// the only file diff possible is to config files.
-/// Also note either full or service deploy will already update 'deployed_contents'
-/// making this method unnecessary in those cases.
+/// Also note a full deploy already updates 'deployed_contents',
+/// while a service deploy leaves it (the other services weren't
+/// deployed), so after one this method records the latest contents.
 ///
 /// Changes to config files after restart is applied should
 /// be taken as the deployed contents, otherwise next changed check
@@ -836,6 +886,44 @@ enum DeployIfChangedAction {
     /// the old file, making `requires = "Redeploy"` do nothing at all.
     force_recreate: bool,
   },
+}
+
+impl DeployIfChangedAction {
+  /// A Swarm mode Stack is only ever deployed whole: `docker stack
+  /// deploy` applies every service, and there is no compose restart.
+  /// With `force_recreate`, the deploy restarts every service
+  /// (`docker service update --force`), which also covers the changed
+  /// files whose services need a restart or a recreate.
+  fn for_swarm(self) -> DeployIfChangedAction {
+    match self {
+      DeployIfChangedAction::FullDeploy { force_recreate } => {
+        DeployIfChangedAction::FullDeploy { force_recreate }
+      }
+      DeployIfChangedAction::FullRestart => {
+        DeployIfChangedAction::FullDeploy {
+          force_recreate: true,
+        }
+      }
+      DeployIfChangedAction::Services {
+        deploy,
+        restart,
+        force_recreate,
+      } => {
+        if deploy.is_empty() && restart.is_empty() {
+          // Nothing changed.
+          DeployIfChangedAction::Services {
+            deploy,
+            restart,
+            force_recreate,
+          }
+        } else {
+          DeployIfChangedAction::FullDeploy {
+            force_recreate: force_recreate || !restart.is_empty(),
+          }
+        }
+      }
+    }
+  }
 }
 
 fn resolve_deploy_if_changed_action(
@@ -1600,5 +1688,65 @@ impl Resolve<ExecuteArgs> for RunStackService {
     update_update(update.clone()).await?;
 
     Ok(update)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn services(
+    deploy: &[&str],
+    restart: &[&str],
+    force_recreate: bool,
+  ) -> DeployIfChangedAction {
+    DeployIfChangedAction::Services {
+      deploy: deploy.iter().map(|s| s.to_string()).collect(),
+      restart: restart.iter().map(|s| s.to_string()).collect(),
+      force_recreate,
+    }
+  }
+
+  /// Swarm mode only deploys whole Stacks, restarting the
+  /// services (force recreate) when a changed file needs it.
+  #[test]
+  fn swarm_deploy_if_changed_is_a_full_deploy() {
+    let full = |action: DeployIfChangedAction| match action {
+      DeployIfChangedAction::FullDeploy { force_recreate } => {
+        Some(force_recreate)
+      }
+      _ => None,
+    };
+    assert_eq!(
+      full(
+        DeployIfChangedAction::FullDeploy {
+          force_recreate: false
+        }
+        .for_swarm()
+      ),
+      Some(false)
+    );
+    assert_eq!(
+      full(DeployIfChangedAction::FullRestart.for_swarm()),
+      Some(true)
+    );
+    assert_eq!(
+      full(services(&["web"], &[], false).for_swarm()),
+      Some(false)
+    );
+    assert_eq!(
+      full(services(&["web"], &[], true).for_swarm()),
+      Some(true)
+    );
+    assert_eq!(
+      full(services(&[], &["db"], false).for_swarm()),
+      Some(true)
+    );
+    // Nothing changed stays nothing to do.
+    assert!(matches!(
+      services(&[], &[], false).for_swarm(),
+      DeployIfChangedAction::Services { deploy, restart, .. }
+        if deploy.is_empty() && restart.is_empty()
+    ));
   }
 }
