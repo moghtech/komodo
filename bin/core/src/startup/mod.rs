@@ -45,8 +45,12 @@ use crate::{
   },
   auth::KomodoAuthImpl,
   config::core_config,
-  helpers::update::{handle_resolve_result, init_execution_update},
-  network, resource,
+  helpers::{
+    status::NotFound,
+    update::{handle_resolve_result, init_execution_update},
+  },
+  network,
+  resource::{self, KomodoResource},
   state::db_client,
 };
 
@@ -197,34 +201,29 @@ async fn open_alert_cleanup() {
   let futures = alerts.into_iter().map(|alert| async move {
     match alert.target {
       ResourceTarget::Server(id) => {
-        resource::get::<Server>(&id)
+        target_gone::<Server>(&id)
           .await
-          .is_err()
           .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
       }
       ResourceTarget::ResourceSync(id) => {
-        resource::get::<ResourceSync>(&id)
+        target_gone::<ResourceSync>(&id)
           .await
-          .is_err()
           .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
       }
       ResourceTarget::Swarm(id) => {
-        resource::get::<Swarm>(&id)
+        target_gone::<Swarm>(&id)
           .await
-          .is_err()
           .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
       }
       // Their unhealthy alerts stay open while still unhealthy.
       ResourceTarget::Stack(id) => {
-        resource::get::<Stack>(&id)
+        target_gone::<Stack>(&id)
           .await
-          .is_err()
           .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
       }
       ResourceTarget::Deployment(id) => {
-        resource::get::<Deployment>(&id)
+        target_gone::<Deployment>(&id)
           .await
-          .is_err()
           .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
       }
       // No other resources should have open alerts.
@@ -250,6 +249,15 @@ async fn open_alert_cleanup() {
     error!(
       "failed to clean up invalid open alerts on startup | {e:#}"
     )
+  }
+}
+
+/// Whether the target of an open alert no longer exists. A failed
+/// query (eg. the database briefly unavailable) isn't a deleted target.
+async fn target_gone<T: KomodoResource>(id: &str) -> bool {
+  match resource::get::<T>(id).await {
+    Ok(_) => false,
+    Err(e) => e.downcast_ref::<NotFound>().is_some(),
   }
 }
 

@@ -939,6 +939,11 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
     let id = sync.id.clone();
     let name = sync.name.clone();
     tokio::task::spawn(async move {
+      // Two refreshes of the sync at once (eg. the poll and a
+      // webhook) could otherwise both find no alert and open one.
+      let lock =
+        pending_alert_locks().get_or_insert_default(&id).await;
+      let _lock = lock.lock().await;
       let db = db_client();
       let Some(existing) = db_client()
         .alerts
@@ -966,33 +971,41 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
             data: AlertData::ResourceSyncPendingUpdates { id, name },
             resolved_ts: None,
           };
-          db.alerts
+          let opened = db
+            .alerts
             .insert_one(&alert)
             .await
-            .context("failed to open existing pending resource sync updates alert")
+            .context(
+              "failed to open pending resource sync updates alert",
+            )
             .inspect_err(|e| warn!("{e:#}"))
-            .ok();
-          if sync.config.pending_alert {
+            .is_ok();
+          // Only an alert which was opened is sent.
+          if opened && sync.config.pending_alert {
             send_alerts(&[alert]).await;
           }
         }
         // CLOSE ALERT
-        (Some(existing), false) => {
-          update_one_by_id(
-            &db.alerts,
-            &existing.id,
-            doc! {
-              "$set": {
-                "resolved": true,
-                "resolved_ts": komodo_timestamp()
-              }
-            },
-            None,
-          )
-          .await
-          .context("failed to close existing pending resource sync updates alert")
-          .inspect_err(|e| warn!("{e:#}"))
-          .ok();
+        (Some(_), false) => {
+          // Every open one, should an earlier race have left two.
+          db.alerts
+            .update_many(
+              doc! {
+                "resolved": false,
+                "target.type": "ResourceSync",
+                "target.id": &id,
+              },
+              doc! {
+                "$set": {
+                  "resolved": true,
+                  "resolved_ts": komodo_timestamp()
+                }
+              },
+            )
+            .await
+            .context("failed to close existing pending resource sync updates alert")
+            .inspect_err(|e| warn!("{e:#}"))
+            .ok();
         }
         // NOTHING TO DO
         _ => {}
@@ -1005,4 +1018,19 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
     open_or_mask_sync_for_user(&mut sync, user).await?;
     Ok(sync)
   }
+}
+
+/// Serializes the pending updates alert check of each sync,
+/// see [RefreshResourceSyncPending].
+fn pending_alert_locks() -> &'static mogh_cache::CloneCache<
+  String,
+  std::sync::Arc<tokio::sync::Mutex<()>>,
+> {
+  static LOCKS: std::sync::OnceLock<
+    mogh_cache::CloneCache<
+      String,
+      std::sync::Arc<tokio::sync::Mutex<()>>,
+    >,
+  > = std::sync::OnceLock::new();
+  LOCKS.get_or_init(Default::default)
 }

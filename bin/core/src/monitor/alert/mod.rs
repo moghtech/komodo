@@ -400,9 +400,8 @@ async fn resolve_alerts(alerts: &[(Alert, SendAlerts)]) {
         },
       )
       .await
-      .context("failed to resolve alerts on db")
-      .inspect_err(|e| warn!("{e:#}"))
-      .ok();
+      // Not resolved, so not notified: the next tick tries again.
+      .context("failed to resolve alerts on db")?;
 
     let ts = komodo_timestamp();
 
