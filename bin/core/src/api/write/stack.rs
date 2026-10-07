@@ -13,7 +13,9 @@ use komodo_client::{
     FileContents, NoData, Operation, RepoExecutionArgs,
     ResourceTarget, SwarmOrServer,
     alert::{Alert, AlertData, SeverityLevel},
-    all_logs_success, komodo_timestamp,
+    all_logs_success,
+    deployment::extract_registry_domain,
+    komodo_timestamp,
     permission::PermissionLevel,
     repo::Repo,
     resource::ResourceQuery,
@@ -774,6 +776,33 @@ pub async fn check_stack_for_update_inner(
 
   let cache = image_digest_cache();
 
+  // The Stack's registry account (which the deploy logs in with)
+  // applies to the images of its registry provider. Without it, the
+  // check only works where the host already has a login for them.
+  let registry_account = if stack.config.registry_provider.is_empty()
+    || stack.config.registry_account.is_empty()
+  {
+    None
+  } else {
+    match crate::helpers::registry_token(
+      &stack.config.registry_provider,
+      &stack.config.registry_account,
+    )
+    .await
+    {
+      Ok(token) => {
+        Some((stack.config.registry_account.clone(), token))
+      }
+      Err(e) => {
+        warn!(
+          "Failed to get registry token to check for update | Stack: {} | Error: {e:#}",
+          stack.name
+        );
+        None
+      }
+    }
+  };
+
   for service in &mut stack.info.latest_services {
     // Prefer the image coming from deployed services
     // so it will be after any interpolation.
@@ -802,7 +831,17 @@ pub async fn check_stack_for_update_inner(
       service.image_digest = None;
       continue;
     }
-    match cache.get(swarm_or_server, image, None, None).await {
+    let (account, token) = match &registry_account {
+      Some((account, token))
+        if extract_registry_domain(image).is_ok_and(|domain| {
+          domain == stack.config.registry_provider
+        }) =>
+      {
+        (Some(account.clone()), token.clone())
+      }
+      _ => (None, None),
+    };
+    match cache.get(swarm_or_server, image, account, token).await {
       Ok(digest) => service.image_digest = Some(digest),
       Err(e) => {
         warn!(

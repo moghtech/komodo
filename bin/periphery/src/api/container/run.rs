@@ -90,7 +90,9 @@ impl Resolve<crate::api::Args> for RunContainer {
       ));
     }
 
-    let _ = pull_image(image).await;
+    // A failed pull deploys the image already on the host (eg. one
+    // built there, which no registry has), so it doesn't stop the run.
+    let pull = pull_image(image).await;
     debug!("image pulled");
 
     // Remove the existing container under the previously deployed name,
@@ -108,7 +110,7 @@ impl Resolve<crate::api::Args> for RunContainer {
       .context("Unable to generate valid docker run command")?;
 
     let span = info_span!("ExecuteDockerRun");
-    let Some(log) = run_komodo_command_with_sanitization(
+    let Some(mut log) = run_komodo_command_with_sanitization(
       "Docker Run",
       command,
       CommandOptions::default(),
@@ -122,6 +124,16 @@ impl Resolve<crate::api::Args> for RunContainer {
       // this won't be the case given it is populated above.
       unreachable!()
     };
+
+    // But it's shown, so a deploy of the old image (eg. an auto
+    // update repeating each poll) can be told from an update.
+    if !pull.success {
+      log.stdout = format!(
+        "Docker Pull failed, so the image already on the host was used:\n{}\n\n{}",
+        svi::replace_in_string(&pull.combined(), &replacers),
+        log.stdout
+      );
+    }
 
     Ok(log)
   }
