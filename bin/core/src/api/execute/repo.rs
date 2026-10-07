@@ -169,10 +169,12 @@ impl Resolve<ExecuteArgs> for CloneRepo {
       .map_err(|e| e.error)
       .context("Failed to refresh repo cache")
     {
-      update.push_error_log(
-        "Refresh Repo cache",
-        format_serror(&e.into()),
-      );
+      // The Update is already finalized: a failed cache refresh
+      // doesn't fail the run, so it doesn't mark the log failed.
+      update.logs.push(Log {
+        success: true,
+        ..Log::error("Refresh Repo cache", format_serror(&e.into()))
+      });
     };
 
     // Drop action guard before updating
@@ -313,10 +315,12 @@ impl Resolve<ExecuteArgs> for PullRepo {
       .map_err(|e| e.error)
       .context("Failed to refresh repo cache")
     {
-      update.push_error_log(
-        "Refresh Repo cache",
-        format_serror(&e.into()),
-      );
+      // The Update is already finalized: a failed cache refresh
+      // doesn't fail the run, so it doesn't mark the log failed.
+      update.logs.push(Log {
+        success: true,
+        ..Log::error("Refresh Repo cache", format_serror(&e.into()))
+      });
     };
 
     // Drop action guard before updating
@@ -520,6 +524,8 @@ impl Resolve<ExecuteArgs> for BuildRepo {
           "get builder",
           format_serror(&e.context("failed to get builder").into()),
         ));
+        // Stop the cancel listener, nothing is left to cancel.
+        cancel.cancel();
         // Drop action guard before updating
         // clients to requery action state
         drop(action_guard);

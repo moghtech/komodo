@@ -209,8 +209,9 @@ pub async fn get_cached_stack_state(stack: &Stack) -> StackState {
 }
 
 pub async fn get_deployment_state(
-  id: &String,
+  deployment: &Deployment,
 ) -> anyhow::Result<DeploymentState> {
+  let id = &deployment.id;
   if action_states()
     .deployment
     .get(id)
@@ -222,6 +223,13 @@ pub async fn get_deployment_state(
     .unwrap_or_default()
   {
     return Ok(DeploymentState::Deploying);
+  }
+  // Nothing updates the status cache without a target,
+  // so the last known state would stick around.
+  if deployment.config.swarm_id.is_empty()
+    && deployment.config.server_id.is_empty()
+  {
+    return Ok(DeploymentState::NotDeployed);
   }
   let state = deployment_status_cache()
     .get(id)

@@ -154,7 +154,7 @@ impl Resolve<ReadArgs> for ListFullDeployments {
           async move {
             if states.is_empty()
               || states.contains(
-                &get_deployment_state(&deployment.id)
+                &get_deployment_state(&deployment)
                   .await
                   .unwrap_or_default(),
               )

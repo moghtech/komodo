@@ -7,6 +7,7 @@ use database::mungos::{
   mongodb::{Collection, bson::doc, options::FindOptions},
 };
 use formatting::format_serror;
+use indexmap::IndexSet;
 use komodo_client::{
   api::write::RefreshBuildCache,
   entities::{
@@ -18,7 +19,7 @@ use komodo_client::{
     },
     builder::Builder,
     environment_vars_from_str, optional_string,
-    permission::PermissionLevel,
+    permission::{PermissionLevel, SpecificPermission},
     repo::Repo,
     resource::Resource,
     to_docker_compatible_name,
@@ -52,6 +53,11 @@ impl super::KomodoResource for Build {
 
   fn resource_type() -> ResourceTargetVariant {
     ResourceTargetVariant::Build
+  }
+
+  /// The creator needs Attach to attach the Build to Deployments.
+  fn creator_specific_permissions() -> IndexSet<SpecificPermission> {
+    [SpecificPermission::Attach].into_iter().collect()
   }
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
@@ -361,8 +367,10 @@ async fn get_build_state_from_db(id: &str) -> BuildState {
         Operation::CancelBuild
       ),
     )? {
+      // A cancel which failed (eg. nothing was building)
+      // cancelled nothing.
       ([Some(build), second], Some(cancel))
-        if cancel.start_ts > build.start_ts =>
+        if cancel.start_ts > build.start_ts && cancel.success =>
       {
         match second {
           Some(build) => {

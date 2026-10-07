@@ -244,6 +244,8 @@ impl Resolve<ExecuteArgs> for RunBuild {
           "Get Builder",
           format_serror(&e.context("Failed to get Builder").into()),
         ));
+        // Stop the cancel listener, nothing is left to cancel.
+        cancel.cancel();
         return handle_early_return(
           update, build.id, build.name, false,
         )
@@ -296,7 +298,11 @@ impl Resolve<ExecuteArgs> for RunBuild {
         }
       };
 
-      update_update(update.clone()).await?;
+      // Only reports progress. Failing to write it must not skip
+      // the builder cleanup below (eg. leave an AWS builder running).
+      if let Err(e) = update_update(update.clone()).await {
+        warn!("Failed to update the Update after repo clone | {e:#}");
+      }
 
       Some(commit_message)
     } else {
@@ -402,10 +408,15 @@ impl Resolve<ExecuteArgs> for RunBuild {
     .resolve(&WriteArgs { user: user.clone() })
     .await
     {
-      update.push_error_log(
-        "Refresh build cache",
-        format_serror(&e.error.into()),
-      );
+      // The Update is already finalized: a failed cache refresh
+      // doesn't fail the build, so it doesn't mark the log failed.
+      update.logs.push(Log {
+        success: true,
+        ..Log::error(
+          "Refresh build cache",
+          format_serror(&e.error.into()),
+        )
+      });
     }
 
     update_update(update.clone()).await?;
@@ -624,9 +635,8 @@ async fn handle_post_build_redeploy(build_id: &str) {
     redeploy_deployments
       .into_iter()
       .map(|deployment| async move {
-        let state = get_deployment_state(&deployment.id)
-          .await
-          .unwrap_or_default();
+        let state =
+          get_deployment_state(&deployment).await.unwrap_or_default();
         if ![
           DeploymentState::NotDeployed,
           DeploymentState::Exited,

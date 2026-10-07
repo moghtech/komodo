@@ -302,8 +302,9 @@ impl Resolve<WriteArgs> for RenameDeployment {
       action_state.update(|state| state.renaming = true)?;
 
     let name = to_container_compatible_name(&self.name);
+    resource::check_new_name(&name)?;
 
-    let state = get_deployment_state(&deployment.id).await?;
+    let state = get_deployment_state(&deployment).await?;
 
     // When no custom name is configured, the container / service
     // follows the Deployment name, and must be kept matched:

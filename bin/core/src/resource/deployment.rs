@@ -96,9 +96,8 @@ impl super::KomodoResource for Deployment {
     deployment: Resource<Self::Config, Self::Info>,
   ) -> Self::ListItem {
     let status = deployment_status_cache().get(&deployment.id).await;
-    let state = get_deployment_state(&deployment.id)
-      .await
-      .unwrap_or_default();
+    let state =
+      get_deployment_state(&deployment).await.unwrap_or_default();
     let all = all_resources_cache().load();
     let server_name = all
       .servers
@@ -266,6 +265,14 @@ impl super::KomodoResource for Deployment {
     updated: &Self,
     update: &mut Update,
   ) -> anyhow::Result<()> {
+    if updated.config.swarm_id.is_empty()
+      && updated.config.server_id.is_empty()
+    {
+      super::clear_detached_status(ResourceTarget::Deployment(
+        updated.id.clone(),
+      ))
+      .await;
+    }
     Self::post_create(updated, update).await
   }
 
@@ -290,7 +297,7 @@ impl super::KomodoResource for Deployment {
     {
       return Ok(());
     }
-    let state = get_deployment_state(&deployment.id)
+    let state = get_deployment_state(deployment)
       .await
       .context("Failed to get deployment state")?;
     if matches!(
@@ -500,8 +507,7 @@ async fn handle_custom_name_update(
   if deployment.config.swarm_id.is_empty()
     && !deployment.config.server_id.is_empty()
   {
-    let container_state =
-      get_deployment_state(&deployment.id).await?;
+    let container_state = get_deployment_state(&deployment).await?;
     if container_state == DeploymentState::Unknown {
       return Err(anyhow!(
         "Cannot change custom container name when container status is unknown"
@@ -545,7 +551,7 @@ async fn handle_custom_name_update(
     && deployment.info.deployed_name.is_empty()
     // Includes the Unknown state, in case a service
     // is still running under the current name.
-    && get_deployment_state(&deployment.id).await?
+    && get_deployment_state(&deployment).await?
       != DeploymentState::NotDeployed
   {
     update_one_by_id(
