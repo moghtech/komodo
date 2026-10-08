@@ -1,24 +1,97 @@
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use komodo_client::entities::server::{Server, ServerState};
 use mogh_resolver::HasResponse;
+use periphery_client::api::{
+  GetVersion,
+  compose::{GetComposeContentsOnHost, WriteComposeContentsToHost},
+  docker::GetLatestImageDigest,
+  swarm::{
+    CreateSwarmConfig, CreateSwarmSecret, CreateSwarmService,
+    DeploySwarmStack, GetSwarmServiceLog, GetSwarmServiceLogSearch,
+    InspectSwarmConfig, InspectSwarmNode, InspectSwarmSecret,
+    InspectSwarmService, InspectSwarmStack, InspectSwarmTask,
+    PollSwarmStatus, RemoveSwarmConfigs, RemoveSwarmNodes,
+    RemoveSwarmSecrets, RemoveSwarmServices, RemoveSwarmStacks,
+    RotateSwarmConfig, RotateSwarmSecret, UpdateSwarmNode,
+  },
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
   helpers::periphery_client,
   resource,
-  state::{all_resources_cache, server_status_cache},
+  state::{
+    all_resources_cache, periphery_connections, server_status_cache,
+  },
 };
+
+/// A request [swarm_request] can send to a Swarm's managers.
+pub trait SwarmRequest {
+  /// Whether the request may go to the next manager after it reached
+  /// one and failed there. True for reads, which change nothing.
+  /// Anything else may have run on that manager (or still be running,
+  /// eg. when the connection dropped while waiting for it), so it only
+  /// goes to the next manager when it never reached the previous one.
+  const RETRY_SAFE: bool;
+}
+
+macro_rules! swarm_requests {
+  ($retry_safe:literal: $($request:ty),+ $(,)?) => {
+    $(
+      impl SwarmRequest for $request {
+        const RETRY_SAFE: bool = $retry_safe;
+      }
+    )+
+  };
+}
+
+swarm_requests!(true:
+  PollSwarmStatus,
+  GetVersion,
+  InspectSwarmNode,
+  InspectSwarmService,
+  InspectSwarmTask,
+  InspectSwarmStack,
+  InspectSwarmSecret,
+  InspectSwarmConfig,
+  GetSwarmServiceLog,
+  GetSwarmServiceLogSearch,
+  GetLatestImageDigest,
+  GetComposeContentsOnHost,
+  // Writing the same contents again changes nothing.
+  WriteComposeContentsToHost,
+);
+
+swarm_requests!(false:
+  DeploySwarmStack,
+  RemoveSwarmStacks,
+  CreateSwarmService,
+  RemoveSwarmServices,
+  UpdateSwarmNode,
+  RemoveSwarmNodes,
+  CreateSwarmConfig,
+  RotateSwarmConfig,
+  RemoveSwarmConfigs,
+  CreateSwarmSecret,
+  RotateSwarmSecret,
+  RemoveSwarmSecrets,
+);
 
 /// Sends the request to the Swarm's manager Servers in order,
 /// returning the first success. Servers which aren't reachable are
 /// skipped. When none succeeds, the error names what went wrong
 /// with each Server.
+///
+/// A request which isn't [SwarmRequest::RETRY_SAFE] only goes on to
+/// the next Server while it provably never reached one: the Server is
+/// unreachable, disabled or not connected. Once it reached one and
+/// failed, it's not sent again, as it may have run there.
 pub async fn swarm_request<T>(
   server_ids: &[String],
   request: T,
 ) -> anyhow::Result<T::Response>
 where
-  T: std::fmt::Debug + Clone + Serialize + HasResponse,
+  T: std::fmt::Debug + Clone + Serialize + HasResponse + SwarmRequest,
   T::Response: DeserializeOwned,
 {
   if server_ids.is_empty() {
@@ -61,15 +134,39 @@ where
         continue;
       }
     };
+    // Checked before sending (the request checks it again), so a
+    // Server which isn't connected is known not to have received it.
+    if let Err(e) = wait_connected(&periphery.id).await {
+      errors.push(format!("{}: {e:#}", server.name));
+      continue;
+    }
     match periphery.request(request.clone()).await {
       Ok(res) => return Ok(res),
-      Err(e) => errors.push(format!("{}: {e:#}", server.name)),
+      Err(e) => {
+        errors.push(format!("{}: {e:#}", server.name));
+        if !T::RETRY_SAFE {
+          return Err(anyhow!("{}", errors.join(" | ")).context(
+            "Failed to request from Swarm. Not sent to any other manager, as it may have run on this one",
+          ));
+        }
+      }
     }
   }
   Err(
     anyhow!("{}", errors.join(" | "))
       .context("Failed to request from Swarm"),
   )
+}
+
+/// Errors if the connection to the Server isn't up,
+/// after giving it a moment to reconnect.
+async fn wait_connected(server_id: &String) -> anyhow::Result<()> {
+  periphery_connections()
+    .get(server_id)
+    .await
+    .context("Server is not connected")?
+    .bail_if_not_connected()
+    .await
 }
 
 /// The Server name for an error message, or the id

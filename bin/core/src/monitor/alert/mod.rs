@@ -1,4 +1,8 @@
-use std::{collections::HashMap, str::FromStr, sync::Mutex};
+use std::{
+  collections::{HashMap, HashSet},
+  str::FromStr,
+  sync::Mutex,
+};
 
 use anyhow::Context;
 use database::mongo_indexed::Indexed;
@@ -27,6 +31,7 @@ use komodo_client::entities::{
 
 use crate::{
   alert::send_alerts,
+  helpers::maintenance::is_in_maintenance,
   resource,
   state::{CachedDeploymentStatus, db_client},
 };
@@ -35,6 +40,9 @@ mod deployment;
 mod server;
 mod stack;
 mod swarm;
+
+pub use deployment::record_state_change as record_deployment_state_change;
+pub use stack::record_state_change as record_stack_state_change;
 
 // called after cache update
 pub async fn check_alerts(ts: i64) {
@@ -46,12 +54,70 @@ pub async fn check_alerts(ts: i64) {
   let (servers, server_names) =
     server.inspect_err(|e| error!("{e:#}")).unwrap_or_default();
 
+  let in_maintenance = InMaintenance::new(&servers, &swarms, ts);
+
   tokio::join!(
     swarm::alert_swarms(ts, swarms),
     server::alert_servers(ts, servers),
-    deployment::alert_deployments(ts, &swarm_names, &server_names),
-    stack::alert_stacks(ts, &swarm_names, &server_names)
+    deployment::alert_deployments(
+      ts,
+      &swarm_names,
+      &server_names,
+      &in_maintenance
+    ),
+    stack::alert_stacks(
+      ts,
+      &swarm_names,
+      &server_names,
+      &in_maintenance
+    )
   );
+}
+
+/// The Servers and Swarms in one of their maintenance windows. Like
+/// the Servers and Swarms themselves, the Deployments and Stacks on
+/// them don't open new alerts meanwhile (state changes, unhealthy).
+/// Open alerts still resolve.
+#[derive(Default)]
+pub struct InMaintenance {
+  servers: HashSet<String>,
+  swarms: HashSet<String>,
+}
+
+impl InMaintenance {
+  fn new(
+    servers: &HashMap<String, Server>,
+    swarms: &HashMap<String, Swarm>,
+    ts: i64,
+  ) -> InMaintenance {
+    InMaintenance {
+      servers: servers
+        .values()
+        .filter(|server| {
+          is_in_maintenance(&server.config.maintenance_windows, ts)
+        })
+        .map(|server| server.id.clone())
+        .collect(),
+      swarms: swarms
+        .values()
+        .filter(|swarm| {
+          is_in_maintenance(&swarm.config.maintenance_windows, ts)
+        })
+        .map(|swarm| swarm.id.clone())
+        .collect(),
+    }
+  }
+
+  /// Whether the host of a Deployment or Stack is in maintenance:
+  /// its Swarm when it has one (which takes precedence), else its
+  /// Server.
+  pub fn host(&self, swarm_id: &str, server_id: &str) -> bool {
+    if swarm_id.is_empty() {
+      self.servers.contains(server_id)
+    } else {
+      self.swarms.contains(swarm_id)
+    }
+  }
 }
 
 async fn get_all_swarms_map()
@@ -105,6 +171,60 @@ async fn get_all_servers_map()
     .collect::<HashMap<_, _>>();
 
   Ok((servers, server_names))
+}
+
+/// A change of a Deployment / Stack lifecycle state.
+#[derive(Debug, Clone, PartialEq)]
+struct StateChange<S> {
+  id: String,
+  from: S,
+  to: S,
+}
+
+/// The lifecycle state changes not yet alerted. A refresh queues the
+/// change it writes to the status cache, and the alert check takes it
+/// off, so each one is alerted exactly once: not again by a later
+/// check which sees the same status (eg. while the next refresh of its
+/// Server / Swarm is held up), and not missed when another refresh
+/// writes over it before a check runs.
+struct StateChanges<S> {
+  changes: Mutex<Vec<StateChange<S>>>,
+}
+
+impl<S> StateChanges<S> {
+  const fn new() -> Self {
+    Self {
+      changes: Mutex::new(Vec::new()),
+    }
+  }
+
+  fn push(&self, change: StateChange<S>) {
+    self.changes.lock().unwrap().push(change);
+  }
+
+  /// Takes every queued change, in the order they happened.
+  fn take(&self) -> Vec<StateChange<S>> {
+    std::mem::take(&mut *self.changes.lock().unwrap())
+  }
+}
+
+/// The state change from `prev` to `curr` to alert on, if any. None
+/// without a previous state, or when either is `unknown`: that happens
+/// while the Server / Swarm is unreachable, which its own alert covers.
+fn state_change<S: Copy + PartialEq>(
+  id: &str,
+  prev: Option<S>,
+  curr: S,
+  unknown: S,
+) -> Option<StateChange<S>> {
+  let prev = prev?;
+  (prev != curr && prev != unknown && curr != unknown).then(|| {
+    StateChange {
+      id: id.to_string(),
+      from: prev,
+      to: curr,
+    }
+  })
 }
 
 /// Alert buffer to prevent immediate alerts on transient issues
@@ -431,7 +551,107 @@ async fn resolve_alerts(alerts: &[(Alert, SendAlerts)]) {
 
 #[cfg(test)]
 mod tests {
+  use komodo_client::entities::deployment::DeploymentState;
+
   use super::*;
+
+  #[test]
+  fn state_changes_skip_unknown_and_unchanged() {
+    use DeploymentState::*;
+    let change = |prev, curr| state_change("d", prev, curr, Unknown);
+    assert_eq!(
+      change(Some(Running), Exited),
+      Some(StateChange {
+        id: String::from("d"),
+        from: Running,
+        to: Exited,
+      })
+    );
+    assert_eq!(change(None, Running), None);
+    assert_eq!(change(Some(Running), Running), None);
+    assert_eq!(change(Some(Unknown), Running), None);
+    assert_eq!(change(Some(Running), Unknown), None);
+  }
+
+  #[test]
+  fn state_changes_are_taken_once_in_order() {
+    let changes = StateChanges::new();
+    let change = |from, to| StateChange {
+      id: String::from("d"),
+      from,
+      to,
+    };
+    changes.push(change(
+      DeploymentState::Running,
+      DeploymentState::Exited,
+    ));
+    changes.push(change(
+      DeploymentState::Exited,
+      DeploymentState::Running,
+    ));
+    assert_eq!(
+      changes.take(),
+      [
+        change(DeploymentState::Running, DeploymentState::Exited),
+        change(DeploymentState::Exited, DeploymentState::Running),
+      ]
+    );
+    // Taken off, so a later check doesn't alert them again.
+    assert!(changes.take().is_empty());
+  }
+
+  #[test]
+  fn deployments_and_stacks_follow_their_hosts_maintenance() {
+    use komodo_client::entities::{
+      MaintenanceScheduleType, MaintenanceWindow,
+      server::ServerConfig,
+    };
+    let always = MaintenanceWindow {
+      name: String::from("always"),
+      description: String::new(),
+      schedule_type: MaintenanceScheduleType::Daily,
+      day_of_week: String::new(),
+      date: String::new(),
+      hour: 0,
+      minute: 0,
+      duration_minutes: 24 * 60,
+      timezone: String::from("UTC"),
+      enabled: true,
+    };
+    let server = |id: &str, windows: Vec<MaintenanceWindow>| {
+      (
+        id.to_string(),
+        Server {
+          id: id.to_string(),
+          config: ServerConfig {
+            maintenance_windows: windows,
+            ..Default::default()
+          },
+          ..Default::default()
+        },
+      )
+    };
+    let servers = HashMap::from([
+      server("down", vec![always]),
+      server("up", Vec::new()),
+    ]);
+    let in_maintenance = InMaintenance::new(
+      &servers,
+      &HashMap::new(),
+      komodo_timestamp(),
+    );
+    assert!(in_maintenance.host("", "down"));
+    assert!(!in_maintenance.host("", "up"));
+
+    let in_maintenance = InMaintenance {
+      servers: HashSet::from([String::from("server")]),
+      swarms: HashSet::from([String::from("swarm")]),
+    };
+    assert!(in_maintenance.host("swarm", ""));
+    // The Swarm takes precedence over a leftover Server id.
+    assert!(!in_maintenance.host("other", "server"));
+    assert!(in_maintenance.host("swarm", "other"));
+  }
 
   #[test]
   fn dwell_buffer_opens_after_dwell_and_resets() {

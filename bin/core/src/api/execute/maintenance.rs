@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, sync::OnceLock};
+use std::{fmt::Write as _, sync::OnceLock, time::Duration};
 
 use anyhow::{Context, anyhow};
 use command::{CommandOptions, run_komodo_standard_command};
@@ -190,6 +190,13 @@ fn global_update_lock() -> &'static Mutex<()> {
   LOCK.get_or_init(Default::default)
 }
 
+/// How long GlobalAutoUpdate waits on a Stack / Deployment, which
+/// includes waiting for its auto update deploy to finish. An execution
+/// which never finishes mustn't hold `global_update_lock` forever,
+/// failing every later run. It goes on, it's just not waited for.
+const AUTO_UPDATE_CHECK_TIMEOUT: Duration =
+  Duration::from_secs(60 * 60);
+
 impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
   #[instrument(
     "GlobalAutoUpdate",
@@ -299,14 +306,17 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
         }
       }
 
-      if let Err(e) = check_stack_for_update_inner(
+      let check = check_stack_for_update_inner(
         stack.id,
         &swarm_or_server,
         self.skip_auto_update,
         true,
         false,
-      )
-      .await
+      );
+      if let Err(e) =
+        tokio::time::timeout(AUTO_UPDATE_CHECK_TIMEOUT, check)
+          .await
+          .unwrap_or_else(|_| Err(auto_update_check_timed_out()))
       {
         update.push_error_log(
           &format!("Check Stack {}", stack.name),
@@ -381,13 +391,16 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
 
       let name = deployment.name.clone();
 
-      if let Err(e) = check_deployment_for_update_inner(
+      let check = check_deployment_for_update_inner(
         deployment,
         &swarm_or_server,
         self.skip_auto_update,
         true,
-      )
-      .await
+      );
+      if let Err(e) =
+        tokio::time::timeout(AUTO_UPDATE_CHECK_TIMEOUT, check)
+          .await
+          .unwrap_or_else(|_| Err(auto_update_check_timed_out()))
       {
         update.push_error_log(
           &format!("Check Deployment {name}"),
@@ -408,6 +421,12 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
 
     Ok(update)
   }
+}
+
+fn auto_update_check_timed_out() -> anyhow::Error {
+  anyhow!(
+    "Still running after {AUTO_UPDATE_CHECK_TIMEOUT:?}, moved on without waiting for it"
+  )
 }
 
 //

@@ -3,19 +3,21 @@ use std::{fmt::Write, time::Duration};
 use anyhow::{Context, anyhow};
 use command::{CommandOptions, run_komodo_standard_command};
 use data_encoding::{BASE64, BASE64URL};
-use futures_util::{TryStreamExt as _, stream::FuturesUnordered};
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use komodo_client::entities::{
   all_logs_success,
   docker::{
     config::{SwarmConfigDetails, SwarmConfigListItem},
     service::{SwarmService, SwarmServiceListItem},
   },
-  random_string,
 };
 use periphery_client::api::swarm::CreateSwarmConfig;
 use shell_escape::unix::escape;
 
-use super::*;
+use super::{
+  secret::{rotation_tmp_name, switch_service_references},
+  *,
+};
 
 pub async fn list_swarm_configs(
   services: &[SwarmServiceListItem],
@@ -68,8 +70,7 @@ pub async fn inspect_swarm_config(
   let res = run_komodo_standard_command(
     "Inspect Swarm Config",
     // `--` so a name beginning with `-` is not parsed as a flag.
-    // The quotes alone give no protection, as they are stripped when lexed.
-    format!(r#"docker config inspect -- "{config}""#),
+    format!("docker config inspect -- {}", escape(config.into())),
     CommandOptions::default().timeout(Duration::from_secs(10)),
   )
   .await;
@@ -175,7 +176,7 @@ pub async fn remove_swarm_configs(
   command += " --";
   for config in configs {
     command += " ";
-    command += config;
+    command += &escape(config.into());
   }
   run_komodo_standard_command(
     "Remove Swarm Configs",
@@ -201,11 +202,11 @@ pub async fn recreate_swarm_config(
   Ok(())
 }
 
-struct ServiceConfigFile {
+struct ServiceConfigFiles {
   /// Service name
   service: String,
-  /// Config file spec
-  file: TaskSpecContainerSpecFile,
+  /// Every file the service mounts the config as.
+  files: Vec<TaskSpecContainerSpecFile>,
 }
 
 impl DockerClient {
@@ -244,18 +245,16 @@ impl DockerClient {
       .filter_map_swarm_services(|service| {
         extract_from_service(service, &config_id)
       })
-      .await?;
+      .await?
+      .into_iter()
+      .collect::<anyhow::Result<Vec<_>>>()?;
     if services.is_empty() {
       return recreate_swarm_config(&create_config, logs).await;
     }
 
     // Create a tmp config for rotation
     let tmp_create_config = CreateSwarmConfig {
-      name: format!(
-        "{}-tmp-{}",
-        create_config.name,
-        random_string(10)
-      ),
+      name: rotation_tmp_name(&create_config.name),
       data: create_config.data.clone(),
       labels: create_config.labels.clone(),
       template_driver: create_config.template_driver.clone(),
@@ -273,7 +272,7 @@ impl DockerClient {
       &tmp_create_config.name,
       logs,
     )
-    .await?;
+    .await;
     if !all_logs_success(logs) {
       return Ok(());
     }
@@ -291,7 +290,7 @@ impl DockerClient {
       &create_config.name,
       logs,
     )
-    .await?;
+    .await;
     if !all_logs_success(logs) {
       return Ok(());
     }
@@ -308,81 +307,59 @@ impl DockerClient {
 }
 
 async fn switch_services_config(
-  services: &[ServiceConfigFile],
+  services: &[ServiceConfigFiles],
   from: &str,
   to: &str,
   logs: &mut Vec<Log>,
-) -> anyhow::Result<()> {
+) {
   let res = services
     .iter()
-    .map(|service| async move {
-      switch_service_config(&service.service, from, to, &service.file)
-        .await
+    .map(|service| {
+      switch_service_references(
+        "config",
+        "Switch Service Config",
+        &service.service,
+        from,
+        to,
+        &service.files,
+      )
     })
     .collect::<FuturesUnordered<_>>()
-    .try_collect::<Vec<_>>()
-    .await?;
+    .collect::<Vec<_>>()
+    .await;
   logs.extend(res);
-  Ok(())
 }
 
-async fn switch_service_config(
-  service: &str,
-  from: &str,
-  to: &str,
-  TaskSpecContainerSpecFile {
-    name: path,
-    uid,
-    gid,
-    mode,
-  }: &TaskSpecContainerSpecFile,
-) -> anyhow::Result<Log> {
-  let mut command = format!(
-    "docker service update --config-rm {from} --config-add source={to}"
-  );
-
-  // Add same file mount options
-  if let Some(container_path) = path {
-    write!(&mut command, ",target={container_path}")?;
-  }
-  if let Some(uid) = uid {
-    write!(&mut command, ",uid={uid}")?;
-  }
-  if let Some(gid) = gid {
-    write!(&mut command, ",gid={gid}")?;
-  }
-  if let Some(mode) = mode {
-    write!(&mut command, ",mode={mode}")?;
-  }
-
-  // `--` so a name beginning with `-` is not parsed as a flag.
-  write!(&mut command, " -- {service}")?;
-
-  let log = run_komodo_standard_command(
-    "Switch Service Config",
-    command,
-    CommandOptions::default(),
-  )
-  .await;
-
-  Ok(log)
-}
-
+/// The files the service mounts the config as, when it uses the
+/// config. A service can mount the same config more than once, eg. at
+/// different targets. A reference without a file (a credential spec,
+/// on Windows) can't be added back with `docker service update`, so
+/// it fails the rotation before anything is changed.
 fn extract_from_service(
   service: SwarmService,
   config_id: &str,
-) -> Option<ServiceConfigFile> {
+) -> Option<anyhow::Result<ServiceConfigFiles>> {
   let spec = service.spec?;
-  let configs = spec.task_template?.container_spec?.configs?;
-  let config = configs.into_iter().find(|cfg| {
-    cfg
-      .config_id
-      .as_ref()
-      .map(|id| id == config_id)
-      .unwrap_or_default()
-  })?;
-  Some(ServiceConfigFile {
-    service: spec.name?,
-    file: config.file?,
-  })
+  let references = spec
+    .task_template?
+    .container_spec?
+    .configs?
+    .into_iter()
+    .filter(|config| config.config_id.as_deref() == Some(config_id))
+    .collect::<Vec<_>>();
+  if references.is_empty() {
+    return None;
+  }
+  let service = spec.name?;
+  let files = references
+    .into_iter()
+    .map(|config| {
+      config.file.with_context(|| {
+        format!(
+          "Service {service} uses the config without a file target (a credential spec), which a rotation can't switch over"
+        )
+      })
+    })
+    .collect::<anyhow::Result<Vec<_>>>();
+  Some(files.map(|files| ServiceConfigFiles { service, files }))
 }

@@ -259,7 +259,7 @@ fn extract_state_from_service_status(
         } else {
           if running == max_concurrent as u64
             // It may be just finishing up the last ones
-            || desired - completed == running
+            || desired.checked_sub(completed) == Some(running)
           {
             SwarmState::Healthy
           } else {

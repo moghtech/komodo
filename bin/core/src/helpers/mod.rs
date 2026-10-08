@@ -21,7 +21,7 @@ use mogh_resolver::HasResponse;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::helpers::swarm::swarm_request;
+use crate::helpers::swarm::{SwarmRequest, swarm_request};
 use crate::{
   config::core_config,
   connection::{PeripheryConnectionArgs, server_passkey},
@@ -309,7 +309,7 @@ pub async fn swarm_or_server_request<T>(
   request: T,
 ) -> anyhow::Result<T::Response>
 where
-  T: std::fmt::Debug + Clone + Serialize + HasResponse,
+  T: std::fmt::Debug + Clone + Serialize + HasResponse + SwarmRequest,
   T::Response: DeserializeOwned,
 {
   match swarm_or_server {

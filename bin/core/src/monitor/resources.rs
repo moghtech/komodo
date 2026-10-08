@@ -18,14 +18,12 @@ use crate::{
     StackStates, get_stack_state_from_containers,
     get_stack_state_from_swarm_services,
   },
+  monitor::helpers::{insert_deployment_status, insert_stack_status},
   stack::{
     compose_container_match_regex,
     services::extract_services_from_stack,
   },
-  state::{
-    CachedDeploymentStatus, CachedStackStatus, History,
-    deployment_status_cache, stack_status_cache,
-  },
+  state::{CachedDeploymentStatus, CachedStackStatus},
 };
 
 pub async fn update_swarm_stack_cache(
@@ -33,7 +31,6 @@ pub async fn update_swarm_stack_cache(
   swarm_stacks: &[SwarmStackListItem],
   swarm_services: &[SwarmServiceListItem],
 ) {
-  let stack_status_cache = stack_status_cache();
   for stack in stacks {
     let project_name = stack.project_name(false);
     let services = extract_services_from_stack(&stack);
@@ -124,7 +121,10 @@ pub async fn update_swarm_stack_cache(
         .map(|stack| match stack.state {
           Some(SwarmState::Healthy) => StackState::Running,
           Some(SwarmState::Unhealthy) => StackState::Unhealthy,
-          Some(SwarmState::Down) => StackState::Down,
+          // The stack exists, but none of its services want a task
+          // (eg. all scaled to 0, or jobs which completed). It's still
+          // deployed, so Destroy / deleting the Stack must remove it.
+          Some(SwarmState::Down) => StackState::Stopped,
           Some(SwarmState::Unknown) | None => StackState::Unknown,
         })
         .unwrap_or(StackState::Down);
@@ -146,28 +146,13 @@ pub async fn update_swarm_stack_cache(
       )
     };
 
-    let prev_state = stack_status_cache
-      .get(&stack.id)
-      .await
-      .map(|s| s.curr.lifecycle_state);
-
-    let status = CachedStackStatus {
-      id: stack.id.clone(),
+    insert_stack_status(CachedStackStatus {
+      id: stack.id,
       state: current_state,
       lifecycle_state,
       services: services_with_swarm_services,
-    };
-
-    stack_status_cache
-      .insert(
-        stack.id,
-        History {
-          curr: status,
-          prev: prev_state,
-        }
-        .into(),
-      )
-      .await;
+    })
+    .await;
   }
 }
 
@@ -176,7 +161,6 @@ pub async fn update_server_stack_cache(
   containers: &[ContainerListItem],
   images: &[ImageListItem],
 ) {
-  let stack_status_cache = stack_status_cache();
   for stack in stacks {
     let services = extract_services_from_stack(&stack);
     let mut services_with_containers = services.iter().map(|StackServiceNames { service_name, container_name, image, .. }| {
@@ -243,26 +227,13 @@ pub async fn update_server_stack_cache(
     services_with_containers
       .sort_by(|a, b| a.service.cmp(&b.service));
 
-    let prev_state = stack_status_cache
-      .get(&stack.id)
-      .await
-      .map(|s| s.curr.lifecycle_state);
-
-    stack_status_cache
-      .insert(
-        stack.id.clone(),
-        History {
-          curr: CachedStackStatus {
-            id: stack.id,
-            state: current_state,
-            lifecycle_state,
-            services: services_with_containers,
-          },
-          prev: prev_state,
-        }
-        .into(),
-      )
-      .await;
+    insert_stack_status(CachedStackStatus {
+      id: stack.id,
+      state: current_state,
+      lifecycle_state,
+      services: services_with_containers,
+    })
+    .await;
   }
 }
 
@@ -270,7 +241,6 @@ pub async fn update_swarm_deployment_cache(
   deployments: Vec<Deployment>,
   swarm_services: &[SwarmServiceListItem],
 ) {
-  let deployment_status_cache = deployment_status_cache();
   for deployment in deployments {
     let service = swarm_services
       .iter()
@@ -288,43 +258,33 @@ pub async fn update_swarm_deployment_cache(
       .and_then(|service| service.image.as_ref())
       .and_then(|image| ImageDigest::parse(image).map(|d| vec![d]));
 
-    let prev_state = deployment_status_cache
-      .get(&deployment.id)
-      .await
-      .map(|s| s.curr.lifecycle_state);
-
     let current_state = service
       .as_ref()
       .map(|service| match service.state {
         SwarmState::Healthy => DeploymentState::Running,
         SwarmState::Unhealthy => DeploymentState::Unhealthy,
-        SwarmState::Down => DeploymentState::NotDeployed,
+        // The service exists, but wants no tasks (scaled to 0, or a
+        // job which completed). It's still deployed, so Destroy /
+        // deleting the Deployment must remove it.
+        SwarmState::Down => DeploymentState::Exited,
         SwarmState::Unknown => DeploymentState::Unknown,
       })
       .unwrap_or(DeploymentState::NotDeployed);
 
-    deployment_status_cache
-      .insert(
-        deployment.id.clone(),
-        History {
-          curr: CachedDeploymentStatus {
-            id: deployment.id,
-            state: current_state,
-            // Unhealthy (tasks not matching desired state) is the Swarm
-            // equivalent of a failing healthcheck, so the lifecycle state is Running.
-            lifecycle_state: match current_state {
-              DeploymentState::Unhealthy => DeploymentState::Running,
-              state => state,
-            },
-            container: None,
-            service,
-            image_digests,
-          },
-          prev: prev_state,
-        }
-        .into(),
-      )
-      .await;
+    insert_deployment_status(CachedDeploymentStatus {
+      id: deployment.id,
+      state: current_state,
+      // Unhealthy (tasks not matching desired state) is the Swarm
+      // equivalent of a failing healthcheck, so the lifecycle state is Running.
+      lifecycle_state: match current_state {
+        DeploymentState::Unhealthy => DeploymentState::Running,
+        state => state,
+      },
+      container: None,
+      service,
+      image_digests,
+    })
+    .await;
   }
 }
 
@@ -333,8 +293,6 @@ pub async fn update_server_deployment_cache(
   containers: &[ContainerListItem],
   images: &[ImageListItem],
 ) {
-  let deployment_status_cache = deployment_status_cache();
-
   for deployment in deployments {
     let container = containers
       .iter()
@@ -354,11 +312,6 @@ pub async fn update_server_deployment_cache(
         })
       });
 
-    let prev_state = deployment_status_cache
-      .get(&deployment.id)
-      .await
-      .map(|s| s.curr.lifecycle_state);
-
     let current_state = container
       .as_ref()
       .map(DeploymentState::from)
@@ -369,22 +322,14 @@ pub async fn update_server_deployment_cache(
       .map(|container| container.state.into())
       .unwrap_or(DeploymentState::NotDeployed);
 
-    deployment_status_cache
-      .insert(
-        deployment.id.clone(),
-        History {
-          curr: CachedDeploymentStatus {
-            id: deployment.id,
-            state: current_state,
-            lifecycle_state,
-            container,
-            service: None,
-            image_digests,
-          },
-          prev: prev_state,
-        }
-        .into(),
-      )
-      .await;
+    insert_deployment_status(CachedDeploymentStatus {
+      id: deployment.id,
+      state: current_state,
+      lifecycle_state,
+      container,
+      service: None,
+      image_digests,
+    })
+    .await;
   }
 }

@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_timing_util::{
-  get_timelength_in_ms, wait_until_timelength,
+  Timelength, get_timelength_in_ms, wait_until_timelength,
 };
 use database::mungos::{find::find_collect, mongodb::bson::doc};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
@@ -56,17 +56,23 @@ pub fn spawn_monitoring_loops() {
   swarm::spawn_swarm_monitoring_loop();
 }
 
+/// How long a monitoring tick waits for the Servers / Swarms to
+/// refresh, so one slow one (eg. a hung Docker daemon) doesn't hold up
+/// the rest. Leaves time before the next tick.
+fn refresh_deadline(interval: Timelength) -> Duration {
+  Duration::from_millis(
+    (get_timelength_in_ms(interval) as u64)
+      .saturating_sub(2_000)
+      .max(1_000),
+  )
+}
+
 fn spawn_server_monitoring_loop() {
   tokio::spawn(async move {
     let interval = monitoring_interval();
-    // How long a tick waits for the Servers before checking alerts
-    // and recording stats, so one slow Server (eg. a hung Docker
-    // daemon) doesn't hold up the rest. Leaves time before the next tick.
-    let deadline = Duration::from_millis(
-      (get_timelength_in_ms(interval) as u64)
-        .saturating_sub(2_000)
-        .max(1_000),
-    );
+    // Each tick waits up to this for the Servers,
+    // then checks alerts and records stats.
+    let deadline = refresh_deadline(interval);
     refresh_all_server_cache(deadline).await;
     loop {
       let ts = (wait_until_timelength(interval, ADDITIONAL_MS).await

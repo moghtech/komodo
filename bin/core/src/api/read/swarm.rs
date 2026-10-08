@@ -12,12 +12,14 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::{query::get_all_tags, swarm::swarm_request},
-  permission::get_check_permissions,
+  permission::{
+    get_check_permissions, get_user_permission_on_resource,
+  },
   resource,
   state::{action_states, server_status_cache, swarm_status_cache},
 };
 
-use super::{ReadArgs, list_limit};
+use super::{ReadArgs, deployment::MAX_LOG_LENGTH, list_limit};
 
 impl Resolve<ReadArgs> for GetSwarm {
   async fn resolve(
@@ -184,11 +186,23 @@ impl Resolve<ReadArgs> for InspectSwarm {
     .await?;
     let cache =
       swarm_status_cache().get_or_insert_default(&swarm.id).await;
-    let inspect = cache
+    let mut inspect = cache
       .inspect
       .as_ref()
       .cloned()
       .context("SwarmInspectInfo not available")?;
+    // The join tokens let any machine which can reach a manager join
+    // the swarm, with the manager token as a manager: in control of
+    // every node, service and secret. So they're for those who can
+    // change the Swarm, not everyone who can inspect it.
+    if !user.admin
+      && get_user_permission_on_resource::<Swarm>(user, &swarm.id)
+        .await?
+        .level
+        < PermissionLevel::Write
+    {
+      inspect.join_tokens = None;
+    }
     Ok(inspect)
   }
 }
@@ -294,7 +308,7 @@ impl Resolve<ReadArgs> for GetSwarmServiceLog {
       &swarm.config.server_ids,
       periphery_client::api::swarm::GetSwarmServiceLog {
         service: self.service,
-        tail: self.tail,
+        tail: self.tail.min(MAX_LOG_LENGTH),
         timestamps: self.timestamps,
         no_task_ids: self.no_task_ids,
         no_resolve: self.no_resolve,

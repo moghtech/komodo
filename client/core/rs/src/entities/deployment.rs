@@ -531,16 +531,17 @@ pub enum DeploymentState {
   Removing,
   /// Server mode only. Container is paused
   Paused,
-  /// Server mode only. Container is exited
+  /// Server mode: Container is exited.
+  /// Swarm mode: The service exists, but runs no tasks
+  /// (scaled to 0 replicas, or a job which finished).
   Exited,
   /// Server mode only. Container is dead
   Dead,
   /// Swarm mode: Some tasks don't match their desired state.
   /// Server mode: Container is running, but its healthcheck reports `unhealthy`.
   Unhealthy,
-  /// The deployment is not deployed.
-  ///  - No matching Container / Service
-  ///  - Or a Swarm service with no tasks (0 replicas).
+  /// The deployment is not deployed:
+  /// no matching Container / Service.
   NotDeployed,
   /// Server / Swarm not reachable for status
   #[default]

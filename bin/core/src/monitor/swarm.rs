@@ -1,9 +1,12 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+  sync::{Arc, OnceLock},
+  time::Duration,
+};
 
 use anyhow::anyhow;
 use async_timing_util::wait_until_timelength;
 use database::mungos::find::find_collect;
-use futures_util::future::join_all;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use komodo_client::entities::{
   docker::node::NodeState,
   komodo_timestamp,
@@ -19,7 +22,7 @@ use crate::{
   config::monitoring_interval,
   helpers::swarm::swarm_request,
   monitor::{
-    RefreshCacheResources,
+    RefreshCacheResources, refresh_deadline,
     resources::{
       update_swarm_deployment_cache, update_swarm_stack_cache,
     },
@@ -31,16 +34,21 @@ const ADDITIONAL_MS: u128 = 1000;
 
 pub fn spawn_swarm_monitoring_loop() {
   tokio::spawn(async move {
-    refresh_all_swarm_cache().await;
     let interval = monitoring_interval();
+    let deadline = refresh_deadline(interval);
+    refresh_all_swarm_cache(deadline).await;
     loop {
       wait_until_timelength(interval, ADDITIONAL_MS).await;
-      refresh_all_swarm_cache().await;
+      refresh_all_swarm_cache(deadline).await;
     }
   });
 }
 
-async fn refresh_all_swarm_cache() {
+/// Refreshes every Swarm, waiting up to `deadline`, so one hung
+/// manager (eg. its Docker daemon) doesn't hold up the other Swarms.
+/// The ones still refreshing go on in the background, and the next
+/// ticks skip them until they finish.
+async fn refresh_all_swarm_cache(deadline: Duration) {
   let swarms =
     match find_collect(&db_client().swarms, None, None).await {
       Ok(swarms) => swarms,
@@ -51,10 +59,21 @@ async fn refresh_all_swarm_cache() {
         return;
       }
     };
-  let futures = swarms.into_iter().map(|swarm| async move {
-    refresh_swarm_cache(&swarm, false).await;
-  });
-  join_all(futures).await;
+  let mut refreshes = swarms
+    .into_iter()
+    .map(|swarm| {
+      tokio::spawn(async move {
+        refresh_swarm_cache(&swarm, false).await;
+      })
+    })
+    .collect::<FuturesUnordered<_>>();
+  let all = async { while refreshes.next().await.is_some() {} };
+  if tokio::time::timeout(deadline, all).await.is_err() {
+    warn!(
+      "Swarm monitoring | {} Swarm(s) still refreshing after {deadline:?}, moving on",
+      refreshes.len()
+    );
+  }
   // tokio::join!(check_alerts(ts), record_swarm_stats(ts));
 }
 
@@ -114,29 +133,40 @@ pub async fn refresh_swarm_cache(swarm: &Swarm, force: bool) {
     return;
   }
 
-  let PollSwarmStatusResponse { inspect, lists } =
-    match swarm_request(&swarm.config.server_ids, PollSwarmStatus {})
-      .await
-    {
-      Ok(info) => info,
-      Err(e) => {
-        resources.insert_status_unknown().await;
-        swarm_status_cache()
-          .insert(
-            swarm.id.clone(),
-            CachedSwarmStatus {
-              id: swarm.id.clone(),
-              state: SwarmState::Unknown,
-              inspect: None,
-              lists: None,
-              err: Some(e.into()),
-            }
-            .into(),
-          )
-          .await;
-        return;
+  let res = swarm_request(&swarm.config.server_ids, PollSwarmStatus {})
+    .await
+    .and_then(|res| {
+      // Periphery fails the poll on a Server which can't inspect the
+      // swarm (eg. not an active manager). An older one answers without
+      // the inspect instead, and empty lists, which aren't the Swarm's.
+      if res.inspect.is_none() {
+        Err(anyhow!(
+          "Swarm inspect not available, the Server may not be an active manager"
+        ))
+      } else {
+        Ok(res)
       }
-    };
+    });
+  let PollSwarmStatusResponse { inspect, lists } = match res {
+    Ok(info) => info,
+    Err(e) => {
+      resources.insert_status_unknown().await;
+      swarm_status_cache()
+        .insert(
+          swarm.id.clone(),
+          CachedSwarmStatus {
+            id: swarm.id.clone(),
+            state: SwarmState::Unknown,
+            inspect: None,
+            lists: None,
+            err: Some(e.into()),
+          }
+          .into(),
+        )
+        .await;
+      return;
+    }
+  };
 
   let mut state = SwarmState::Healthy;
 

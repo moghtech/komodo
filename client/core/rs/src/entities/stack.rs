@@ -249,7 +249,8 @@ pub enum StackState {
   Running,
   /// All containers are paused
   Paused,
-  /// All contianers are stopped
+  /// All containers are stopped. In Swarm mode: the stack's
+  /// services exist, but run no tasks (scaled to 0, or finished jobs).
   Stopped,
   /// All containers are created
   Created,
