@@ -15,7 +15,7 @@ use komodo_client::{
     build::{
       Build, BuildConfig, BuildConfigDiff, BuildInfo, BuildListItem,
       BuildListItemInfo, BuildQuerySpecifics, BuildState,
-      PartialBuildConfig,
+      PartialBuildConfig, validate_image_name, validate_image_tag,
     },
     builder::Builder,
     environment_vars_from_str, optional_string,
@@ -35,7 +35,7 @@ use crate::{
   encryption::BUILD_WEBHOOK_SECRET,
   helpers::{
     empty_or_only_spaces, query::get_latest_update, repo_link,
-    validations::validate_build_secret_name,
+    status::bad_request, validations::validate_build_secret_name,
   },
   permission::get_check_permissions,
   state::{
@@ -336,6 +336,28 @@ async fn validate_config(
   if let Some(extra_args) = &mut config.extra_args {
     extra_args.retain(|v| !empty_or_only_spaces(v))
   }
+  // These go into the image the attached Deployments run, which is
+  // passed to docker on their hosts. Write on the Build must give no
+  // way to put anything but an image reference there.
+  if let Some(image_name) = &config.image_name
+    && !image_name.is_empty()
+  {
+    validate_image_name(image_name).map_err(|e| {
+      bad_request(format!("Invalid image_name | {e:#}"))
+    })?;
+  }
+  if let Some(image_tag) = &config.image_tag
+    && !image_tag.is_empty()
+  {
+    validate_image_tag(image_tag).map_err(|e| {
+      bad_request(format!("Invalid image_tag | {e:#}"))
+    })?;
+  }
+  for registry in config.image_registry.iter().flatten() {
+    registry.validate().map_err(|e| {
+      bad_request(format!("Invalid image_registry | {e:#}"))
+    })?;
+  }
   Ok(())
 }
 
@@ -359,41 +381,22 @@ pub async fn get_build_state(id: &String) -> BuildState {
 
 async fn get_build_state_from_db(id: &str) -> BuildState {
   async {
-    let state = match tokio::try_join!(
+    let ([latest, previous], cancel) = tokio::try_join!(
       latest_2_build_updates(id),
       get_latest_update(
         ResourceTargetVariant::Build,
         id,
         Operation::CancelBuild
       ),
-    )? {
-      // A cancel which failed (eg. nothing was building)
-      // cancelled nothing.
-      ([Some(build), second], Some(cancel))
-        if cancel.start_ts > build.start_ts && cancel.success =>
-      {
-        match second {
-          Some(build) => {
-            if build.success {
-              BuildState::Ok
-            } else {
-              BuildState::Failed
-            }
-          }
-          None => BuildState::Ok,
-        }
-      }
-      ([Some(build), _], _) => {
-        if build.success {
-          BuildState::Ok
-        } else {
-          BuildState::Failed
-        }
-      }
-      _ => {
-        // No build update ever, should be fine
-        BuildState::Ok
-      }
+    )?;
+    let state = match state_deciding_run(
+      [latest.as_ref(), previous.as_ref()],
+      cancel.as_ref(),
+      Operation::RunBuild,
+    ) {
+      Some(build) if !build.success => BuildState::Failed,
+      // No build update ever, should be fine
+      _ => BuildState::Ok,
     };
     anyhow::Ok(state)
   }
@@ -404,6 +407,32 @@ async fn get_build_state_from_db(id: &str) -> BuildState {
   .unwrap_or(BuildState::Unknown)
 }
 
+/// The run whose result gives a Build's (or a Repo's) state, from
+/// its latest two runs (newest first) and its latest cancel: the
+/// latest run, unless a successful cancel started after it, which
+/// cancelled it when it is a `cancellable` run. Then the run before
+/// it gives the state, rather than the run the user stopped.
+/// A cancel which failed (eg. nothing was building) cancelled
+/// nothing. `None` when there is no run to go by.
+pub(super) fn state_deciding_run<'a>(
+  [latest, previous]: [Option<&'a Update>; 2],
+  cancel: Option<&Update>,
+  cancellable: Operation,
+) -> Option<&'a Update> {
+  let latest = latest?;
+  match cancel {
+    Some(cancel)
+      if latest.operation == cancellable
+        && cancel.success
+        && cancel.start_ts > latest.start_ts =>
+    {
+      previous
+    }
+    _ => Some(latest),
+  }
+}
+
+/// The latest two builds, newest first.
 async fn latest_2_build_updates(
   id: &str,
 ) -> anyhow::Result<[Option<Update>; 2]> {
@@ -420,8 +449,81 @@ async fn latest_2_build_updates(
       .build(),
   )
   .await
-  .context("failed to query for latest updates")?;
-  let second = builds.pop();
-  let first = builds.pop();
-  Ok([first, second])
+  .context("failed to query for latest updates")?
+  // Taken from the front: a single build is the latest one.
+  .into_iter();
+  Ok([builds.next(), builds.next()])
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn run(
+    operation: Operation,
+    start_ts: i64,
+    success: bool,
+  ) -> Update {
+    Update {
+      operation,
+      start_ts,
+      success,
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn cancelled_run_gives_the_state_of_the_one_before() {
+    let deciding = |latest: Option<&Update>,
+                    previous: Option<&Update>,
+                    cancel: Option<&Update>| {
+      state_deciding_run(
+        [latest, previous],
+        cancel,
+        Operation::BuildRepo,
+      )
+      .map(|run| (run.start_ts, run.success))
+    };
+    let ok_build = run(Operation::BuildRepo, 1, true);
+    let cancelled = run(Operation::BuildRepo, 2, false);
+    let cancel = run(Operation::CancelRepoBuild, 3, true);
+
+    // Nothing ran yet.
+    assert_eq!(deciding(None, None, None), None);
+    assert_eq!(deciding(None, None, Some(&cancel)), None);
+    // A failed run without a cancel is the state.
+    assert_eq!(
+      deciding(Some(&cancelled), Some(&ok_build), None),
+      Some((2, false))
+    );
+    // A successful cancel after it: the run before it is the state.
+    assert_eq!(
+      deciding(Some(&cancelled), Some(&ok_build), Some(&cancel)),
+      Some((1, true))
+    );
+    // The first run cancelled: nothing to go by.
+    assert_eq!(deciding(Some(&cancelled), None, Some(&cancel)), None);
+    // A failed cancel cancelled nothing.
+    let failed_cancel = run(Operation::CancelRepoBuild, 3, false);
+    assert_eq!(
+      deciding(
+        Some(&cancelled),
+        Some(&ok_build),
+        Some(&failed_cancel)
+      ),
+      Some((2, false))
+    );
+    // A cancel of an earlier run doesn't apply to a later one.
+    let later = run(Operation::BuildRepo, 4, false);
+    assert_eq!(
+      deciding(Some(&later), Some(&cancelled), Some(&cancel)),
+      Some((4, false))
+    );
+    // Only a build is cancelled, not a clone / pull after it.
+    let pull = run(Operation::PullRepo, 2, false);
+    assert_eq!(
+      deciding(Some(&pull), Some(&ok_build), Some(&cancel)),
+      Some((2, false))
+    );
+  }
 }

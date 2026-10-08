@@ -16,6 +16,7 @@ use komodo_client::{
     permission::PermissionLevel,
     server::Server,
     update::{Log, Update},
+    user::auto_redeploy_user,
   },
 };
 use mogh_cache::TimeoutCache;
@@ -128,11 +129,9 @@ impl Resolve<ExecuteArgs> for Deploy {
         } else {
           *version
         };
-        let image_name = build.get_deployment_image_name();
-        let image_tag = build.get_deployment_image_tag(version);
         // replace image with corresponding build image.
         deployment.config.image = DeploymentImage::Image {
-          image: format!("{image_name}:{image_tag}"),
+          image: build.get_deployment_image(version)?,
         };
         let first_registry = build
           .config
@@ -244,6 +243,9 @@ impl Resolve<ExecuteArgs> for Deploy {
             stop_time: self.stop_time,
             registry_token,
             replacers: secret_replacers.into_iter().collect(),
+            // An auto update only deploys for a newer image: when
+            // the pull fails, the running container stays as is.
+            require_pull: user.id == auto_redeploy_user().id,
           })
           .await
         {
@@ -319,24 +321,13 @@ pub async fn pull_deployment_inner(
   let (image, account, token) = match deployment.config.image {
     DeploymentImage::Build { build_id, version } => {
       let build = resource::get::<Build>(&build_id).await?;
-      let image_names = build.get_image_names();
-      let image_name = image_names
-        .first()
-        .context("No image name could be created")
-        .context("Failed to create image name")?;
       let version = if version.is_none() {
-        build.config.version.to_string()
+        build.config.version
       } else {
-        version.to_string()
-      };
-      // Potentially add the build image_tag postfix
-      let version = if build.config.image_tag.is_empty() {
         version
-      } else {
-        format!("{version}-{}", build.config.image_tag)
       };
-      // replace image with corresponding build image.
-      let image = format!("{image_name}:{version}");
+      // The same image Deploy runs.
+      let image = build.get_deployment_image(version)?;
       let first_registry = build
         .config
         .image_registry

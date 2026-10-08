@@ -9,7 +9,8 @@ use komodo_client::{
     read::ListBuildVersions,
   },
   entities::{
-    ResourceTarget,
+    ResourceTarget, Version,
+    build::Build,
     deployment::{
       Deployment, DeploymentConfig, DeploymentImage, DeploymentState,
       PartialDeploymentConfig,
@@ -253,8 +254,52 @@ pub async fn get_updates_for_view(
 type ToDeployCacheInner =
   HashMap<ResourceTarget, Option<(String, Vec<ResourceTarget>)>>;
 
-/// Maps build ids to latest versions as string.
-type BuildVersionCache = HashMap<String, String>;
+/// Maps build ids to the Build and its latest version.
+type BuildVersionCache = HashMap<String, CachedBuild>;
+
+/// A Build attached to Deployments in the sync.
+struct CachedBuild {
+  build: Build,
+  /// The version of its latest successful build,
+  /// `None` when it was never built.
+  latest_version: Option<Version>,
+}
+
+impl CachedBuild {
+  async fn load(build_id: &str) -> anyhow::Result<CachedBuild> {
+    let build = crate::resource::get::<Build>(build_id)
+      .await
+      .context("failed to get build")?;
+    let latest_version = (ListBuildVersions {
+      build: build.id.clone(),
+      limit: Some(1),
+      ..Default::default()
+    })
+    .resolve(&ReadArgs {
+      user: sync_user().to_owned(),
+    })
+    .await
+    .map_err(|e| e.error)
+    .context("failed to get build versions")?
+    .pop()
+    .map(|version| version.version);
+    Ok(CachedBuild {
+      build,
+      latest_version,
+    })
+  }
+}
+
+/// The tag of a container / service image reference, as Docker shows
+/// it: `name:tag`, or `name:tag@sha256:...` for a Swarm service.
+/// `None` without a tag. (Docker shows the image id for a container
+/// whose tag was since moved to another image, which matches no tag.)
+fn image_reference_tag(image: &str) -> Option<&str> {
+  let image = image.split_once('@').map_or(image, |(name, _)| name);
+  // A ':' before the last '/' is a registry port.
+  let (_, tag) = image.rsplit_once(':')?;
+  (!tag.contains('/')).then_some(tag)
+}
 
 pub async fn build_deploy_cache(
   params: SyncDeployParams<'_>,
@@ -436,76 +481,54 @@ fn build_cache_for_deployment<'a>(
     if let DeploymentImage::Build { build_id, version } =
       &original.config.image
     {
-      let deployed_version = status
+      // A Swarm mode Deployment runs as a service, not a container.
+      let deployed_tag = status
         .container
         .as_ref()
-        .and_then(|c| c.image.as_ref()?.split(':').next_back())
-        .unwrap_or("0.0.0");
-      if !version.is_none() {
+        .and_then(|container| container.image.as_deref())
+        .or_else(|| {
+          status
+            .service
+            .as_ref()
+            .and_then(|service| service.image.as_deref())
+        })
+        .and_then(image_reference_tag);
+      if !build_version_cache.contains_key(build_id) {
+        let build = CachedBuild::load(build_id).await?;
+        build_version_cache.insert(build_id.to_string(), build);
+      }
+      let build = &build_version_cache[build_id];
+      let (version, reason) = if !version.is_none() {
         // Pinned to a specific build version.
         // Only redeploy if the deployed tag differs from the pin.
-        let pinned = version.to_string();
-        if deployed_version != pinned {
-          cache.insert(
-            target,
-            Some((
-              format!("deployed version does not match pinned version: {pinned}"),
-              after,
-            )),
-          );
-          return Ok(());
-        }
+        (
+          *version,
+          format!(
+            "deployed version does not match pinned version: {version}"
+          ),
+        )
       } else {
         // Tracking the latest build version, redeploy
         // if the build has a newer version than deployed.
-        match build_version_cache.get(build_id) {
-          Some(version) if deployed_version != version => {
-            cache.insert(
-              target,
-              Some((
-                format!("build has new version: {version}"),
-                after,
-              )),
-            );
-            return Ok(());
-          }
-          // Build version is the same, still need to check 'after'
-          Some(_) => {}
-          None => {
-            let Some(version) = (ListBuildVersions {
-              build: build_id.to_string(),
-              limit: Some(1),
-              ..Default::default()
-            })
-            .resolve(&ReadArgs {
-              user: sync_user().to_owned(),
-            })
-            .await
-            .map_err(|e| e.error)
-            .context("failed to get build versions")?
-            .pop() else {
-              // The build has never been built.
-              // Skip deploy regardless of 'after' (it can't be deployed)
-              // Not sure how this would be reached on Running deployment...
-              cache.insert(target, None);
-              return Ok(());
-            };
-            let version = version.version.to_string();
-            build_version_cache
-              .insert(build_id.to_string(), version.clone());
-            if deployed_version != version {
-              // Same as 'Some' case out of the cache
-              cache.insert(
-                target,
-                Some((
-                  format!("build has new version: {version}"),
-                  after,
-                )),
-              );
-              return Ok(());
-            }
-          }
-        }
+        let Some(latest_version) = build.latest_version else {
+          // The build has never been built.
+          // Skip deploy regardless of 'after' (it can't be deployed)
+          // Not sure how this would be reached on Running deployment...
+          cache.insert(target, None);
+          return Ok(());
+        };
+        (
+          latest_version,
+          format!("build has new version: {latest_version}"),
+        )
+      };
+      // The tag Deploy would run (the same one, with the
+      // image_tag postfix, or the commit / latest tags).
+      let expected_tag =
+        build.build.get_deployment_image_tag(version);
+      if deployed_tag != Some(expected_tag.as_str()) {
+        cache.insert(target, Some((reason, after)));
+        return Ok(());
       }
     };
 
@@ -1006,6 +1029,28 @@ mod tests {
       .into_iter()
       .map(|t| t.extract_variant_id().1.to_string())
       .collect()
+  }
+
+  #[test]
+  fn reads_the_tag_of_deployed_images() {
+    assert_eq!(image_reference_tag("app:1.2.3"), Some("1.2.3"));
+    assert_eq!(
+      image_reference_tag("ghcr.io/org/app:1.2.3-dev"),
+      Some("1.2.3-dev")
+    );
+    assert_eq!(
+      image_reference_tag("registry:5000/org/app:latest"),
+      Some("latest")
+    );
+    // Swarm service images carry the digest.
+    assert_eq!(
+      image_reference_tag("org/app:1.2.3@sha256:0123abcd"),
+      Some("1.2.3")
+    );
+    // No tag.
+    assert_eq!(image_reference_tag("registry:5000/org/app"), None);
+    assert_eq!(image_reference_tag("org/app@sha256:0123abcd"), None);
+    assert_eq!(image_reference_tag("app"), None);
   }
 
   #[test]

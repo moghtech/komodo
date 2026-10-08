@@ -6,6 +6,13 @@ use crate::entities::{
   sync::ResourceSyncActionState,
 };
 
+/// Whether an execution is in progress on the resource. While
+/// it is, `ActionState::update` refuses to start another one.
+///
+/// Every flag / counter of an action state marks an execution in
+/// progress, so every one of them must make it busy: an execution
+/// let through alongside another one also resets the other's flag
+/// when its guard drops (see the test below).
 pub trait Busy {
   fn busy(&self) -> bool;
 }
@@ -22,6 +29,9 @@ impl Busy for ServerActionState {
       || self.pruning_images
       || self.pruning_networks
       || self.pruning_volumes
+      || self.pruning_builders
+      || self.pruning_buildx
+      || self.pruning_system
       || self.starting_containers > 0
       || self.restarting_containers > 0
       || self.pausing_containers > 0
@@ -33,7 +43,9 @@ impl Busy for ServerActionState {
 
 impl Busy for DeploymentActionState {
   fn busy(&self) -> bool {
-    self.deploying
+    self.pulling
+      || self.deploying
+      || self.updating
       || self.starting
       || self.restarting
       || self.pausing
@@ -46,7 +58,8 @@ impl Busy for DeploymentActionState {
 
 impl Busy for StackActionState {
   fn busy(&self) -> bool {
-    self.deploying
+    self.pulling
+      || self.deploying
       || self.starting
       || self.restarting
       || self.pausing
@@ -64,7 +77,7 @@ impl Busy for BuildActionState {
 
 impl Busy for RepoActionState {
   fn busy(&self) -> bool {
-    self.cloning || self.pulling || self.building
+    self.cloning || self.pulling || self.building || self.renaming
   }
 }
 
@@ -83,5 +96,57 @@ impl Busy for ActionActionState {
 impl Busy for ResourceSyncActionState {
   fn busy(&self) -> bool {
     self.syncing
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use serde::{Serialize, de::DeserializeOwned};
+  use serde_json::Value;
+
+  use super::*;
+
+  /// Sets each field of the action state on its own (`true`, or `1`
+  /// for a counter), and checks it makes the state busy. Reads the
+  /// fields off the serialized state, so a field added later is
+  /// checked too.
+  fn assert_every_field_busy<
+    S: Busy + Default + Serialize + DeserializeOwned,
+  >(
+    name: &str,
+  ) {
+    assert!(!S::default().busy(), "{name}: default state is busy");
+    let Value::Object(fields) =
+      serde_json::to_value(S::default()).unwrap()
+    else {
+      panic!("{name}: not serialized as an object");
+    };
+    for (field, value) in &fields {
+      let set = match value {
+        Value::Bool(_) => Value::Bool(true),
+        Value::Number(_) => Value::from(1),
+        other => panic!("{name}.{field}: unexpected value {other}"),
+      };
+      let mut state = fields.clone();
+      state.insert(field.clone(), set);
+      let state: S =
+        serde_json::from_value(Value::Object(state)).unwrap();
+      assert!(state.busy(), "{name}.{field} doesn't make it busy");
+    }
+  }
+
+  #[test]
+  fn every_action_state_field_makes_busy() {
+    assert_every_field_busy::<SwarmActionState>("Swarm");
+    assert_every_field_busy::<ServerActionState>("Server");
+    assert_every_field_busy::<DeploymentActionState>("Deployment");
+    assert_every_field_busy::<StackActionState>("Stack");
+    assert_every_field_busy::<BuildActionState>("Build");
+    assert_every_field_busy::<RepoActionState>("Repo");
+    assert_every_field_busy::<ProcedureActionState>("Procedure");
+    assert_every_field_busy::<ActionActionState>("Action");
+    assert_every_field_busy::<ResourceSyncActionState>(
+      "ResourceSync",
+    );
   }
 }

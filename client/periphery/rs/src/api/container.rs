@@ -101,6 +101,11 @@ pub struct RunContainer {
   /// Propogate any secret replacers from core interpolation.
   #[serde(default)]
   pub replacers: Vec<(String, String)>,
+  /// Stop before touching the running container when the image pull
+  /// fails, instead of running the image already on the host.
+  /// For auto updates, which only deploy to get a newer image.
+  #[serde(default)]
+  pub require_pull: bool,
 }
 
 //

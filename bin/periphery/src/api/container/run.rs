@@ -19,6 +19,7 @@ use mogh_resolver::Resolve;
 use periphery_client::api::container::{
   RemoveContainer, RunContainer,
 };
+use shell_escape::unix::escape;
 use tracing::Instrument;
 
 use crate::{
@@ -51,6 +52,7 @@ impl Resolve<crate::api::Args> for RunContainer {
       stop_time,
       registry_token,
       mut replacers,
+      require_pull,
     } = self;
 
     let mut interpolator =
@@ -91,9 +93,19 @@ impl Resolve<crate::api::Args> for RunContainer {
     }
 
     // A failed pull deploys the image already on the host (eg. one
-    // built there, which no registry has), so it doesn't stop the run.
+    // built there, which no registry has), so it doesn't stop the run,
+    // unless the run is only for a newer image (an auto update).
     let pull = pull_image(image).await;
     debug!("image pulled");
+    if !pull.success && require_pull {
+      return Ok(Log::error(
+        "Docker Pull",
+        format!(
+          "Docker Pull failed, so the running container was left as is:\n{}",
+          command::replace_secrets(&pull.combined(), &replacers),
+        ),
+      ));
+    }
 
     // Remove the existing container under the previously deployed name,
     // in case the name configuration changed since the last deploy.
@@ -130,7 +142,7 @@ impl Resolve<crate::api::Args> for RunContainer {
     if !pull.success {
       log.stdout = format!(
         "Docker Pull failed, so the image already on the host was used:\n{}\n\n{}",
-        svi::replace_in_string(&pull.combined(), &replacers),
+        command::replace_secrets(&pull.combined(), &replacers),
         log.stdout
       );
     }
@@ -185,7 +197,10 @@ fn docker_run_command(
 
   push_extra_args(&mut res, extra_args)?;
 
-  write!(&mut res, " {image}")?;
+  // The command runs in a shell. The image of a Deployment attached
+  // to a Build comes from the Build's config, which the Deployment's
+  // editors don't control, so it must stay a single argument.
+  write!(&mut res, " {}", escape(image.into()))?;
 
   if !command.is_empty() {
     write!(&mut res, " {command}")?;
@@ -204,4 +219,40 @@ fn push_restart(
   };
   write!(command, " --restart {restart}")
     .context("Failed to write restart mode")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn run_command_image(image: &str) -> String {
+    let mut deployment = Deployment {
+      name: String::from("app"),
+      ..Default::default()
+    };
+    deployment.config.image = DeploymentImage::Image {
+      image: image.to_string(),
+    };
+    let command = docker_run_command(&deployment, image).unwrap();
+    // The last word the shell sees.
+    shlex::split(&command).unwrap().pop().unwrap()
+  }
+
+  #[test]
+  fn image_is_a_single_shell_word() {
+    assert_eq!(
+      run_command_image("ghcr.io/org/app:1.2.3"),
+      "ghcr.io/org/app:1.2.3"
+    );
+    // Shell syntax in the image is passed on as part of it.
+    for image in [
+      "app:1.2.3$(touch /tmp/pwned)",
+      "app:1.2.3`id`",
+      "app:1.2.3';id;'",
+      "app:1.2.3 && id",
+      "app:1.2.3\nid",
+    ] {
+      assert_eq!(run_command_image(image), image);
+    }
+  }
 }
