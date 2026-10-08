@@ -25,7 +25,10 @@ use mogh_resolver::Resolve;
 use serde::Deserialize;
 
 use crate::{
-  helpers::status::{NotFoundContext as _, request_object_id},
+  helpers::{
+    query::{user_query_error, user_query_max_time},
+    status::{NotFoundContext as _, request_object_id},
+  },
   permission::{
     check_user_target_access, is_own_send_alert,
     user_resource_target_query,
@@ -52,6 +55,7 @@ impl Resolve<ReadArgs> for ListUpdates {
           (self.page as u64).saturating_mul(UPDATES_PER_PAGE as u64),
         )
         .limit(UPDATES_PER_PAGE)
+        .max_time(user_query_max_time(user))
         .build(),
     )
     .await?;
@@ -109,7 +113,9 @@ pub async fn find_update_list_items(
     options,
   )
   .await
-  .context("failed to pull updates from db")?;
+  .map_err(|e| {
+    user_query_error(e, "failed to pull updates from db")
+  })?;
   if updates.is_empty() {
     return Ok(Vec::new());
   }

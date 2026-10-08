@@ -1,4 +1,3 @@
-use anyhow::Context;
 use database::mongo_indexed::doc;
 use database::mungos::{
   find::find_collect, mongodb::options::FindOptions,
@@ -10,7 +9,9 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  helpers::query::{check_user_query, get_tag},
+  helpers::query::{
+    check_user_query, get_tag, user_query_error, user_query_max_time,
+  },
   state::db_client,
 };
 
@@ -35,10 +36,13 @@ impl Resolve<ReadArgs> for ListTags {
     let res = find_collect(
       &db_client().tags,
       self.query,
-      FindOptions::builder().sort(doc! { "name": 1 }).build(),
+      FindOptions::builder()
+        .sort(doc! { "name": 1 })
+        .max_time(user_query_max_time(user))
+        .build(),
     )
     .await
-    .context("failed to get tags from db")?;
+    .map_err(|e| user_query_error(e, "failed to get tags from db"))?;
     Ok(res)
   }
 }

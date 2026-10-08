@@ -1,10 +1,11 @@
-use std::{collections::HashMap, str::FromStr};
+use std::{collections::HashMap, str::FromStr, time::Duration};
 
 use anyhow::{Context, anyhow};
 use database::mungos::{
   find::find_collect,
   mongodb::{
     bson::{Bson, Document, doc, oid::ObjectId},
+    error::ErrorKind,
     options::{FindOneOptions, FindOptions},
   },
 };
@@ -81,6 +82,35 @@ const USER_QUERY_OPERATORS: &[&str] = &[
   "$size",
   "$type",
 ];
+
+/// How long a list query with a non admin's raw query
+/// ([check_user_query]) may run: a `$regex` can force a slow scan
+/// of a large collection.
+const USER_QUERY_MAX_TIME: Duration = Duration::from_secs(10);
+
+/// The time limit of a list query which may carry the `user`'s raw
+/// query: [USER_QUERY_MAX_TIME] for non admins, none for admins.
+pub fn user_query_max_time(user: &User) -> Option<Duration> {
+  (!user.admin).then_some(USER_QUERY_MAX_TIME)
+}
+
+/// The error of a list query given [user_query_max_time]: running
+/// out of time is the query's fault (`400`), anything else is
+/// `context`.
+pub fn user_query_error(
+  e: database::mungos::mongodb::error::Error,
+  context: &'static str,
+) -> anyhow::Error {
+  // MaxTimeMSExpired
+  if matches!(e.kind.as_ref(), ErrorKind::Command(e) if e.code == 50)
+  {
+    bad_request(
+      "The query took too long. Narrow it down, eg. without a regex.",
+    )
+  } else {
+    anyhow::Error::from(e).context(context)
+  }
+}
 
 /// Refuses (`400`) a raw query from a non admin using an operator
 /// outside [USER_QUERY_OPERATORS], or JavaScript.
@@ -396,7 +426,9 @@ pub fn get_stack_state_from_swarm_services(
     match swarm_state {
       SwarmState::Healthy => StackState::Running,
       SwarmState::Unhealthy => StackState::Unhealthy,
-      SwarmState::Down => StackState::Down,
+      // The services exist, but want no tasks (eg. scaled to 0, or jobs
+      // which completed). Still deployed, so not Down.
+      SwarmState::Down => StackState::Stopped,
       SwarmState::Unknown => StackState::Unknown,
     }
   };
@@ -889,6 +921,42 @@ mod tests {
     assert_eq!(e.to_string(), "Query keys can't contain NUL");
   }
 
+  #[test]
+  fn user_queries_out_of_time_are_bad_requests() {
+    use database::mungos::mongodb::{bson, error::CommandError};
+    let command_error = |code: i32| {
+      let e: CommandError = bson::from_document(doc! {
+        "code": code,
+        "codeName": "x",
+        "errmsg": "x",
+      })
+      .unwrap();
+      database::mungos::mongodb::error::Error::from(
+        ErrorKind::Command(e),
+      )
+    };
+    let e = user_query_error(command_error(50), "listing");
+    assert!(
+      e.downcast_ref::<crate::helpers::status::BadRequest>()
+        .is_some()
+    );
+    let e = user_query_error(command_error(2), "listing");
+    assert!(
+      e.downcast_ref::<crate::helpers::status::BadRequest>()
+        .is_none()
+    );
+    assert_eq!(e.to_string(), "listing");
+    let admin = User {
+      admin: true,
+      ..Default::default()
+    };
+    assert_eq!(user_query_max_time(&admin), None);
+    assert_eq!(
+      user_query_max_time(&User::default()),
+      Some(USER_QUERY_MAX_TIME)
+    );
+  }
+
   fn service(name: &str) -> StackServiceNames {
     StackServiceNames {
       service_name: name.to_string(),
@@ -1281,9 +1349,10 @@ mod tests {
     );
   }
 
-  /// All the non-ignored services are down, so the Stack is down.
+  /// All the non-ignored services exist, but want no tasks (eg. scaled
+  /// to 0). The Stack is still deployed, so it's Stopped, not Down.
   #[test]
-  fn down_swarm_services_with_ignored_service_is_down() {
+  fn down_swarm_services_with_ignored_service_is_stopped() {
     let ignore_services = [String::from("init")];
     let services = [
       swarm_service("web", SwarmState::Down),
@@ -1291,7 +1360,7 @@ mod tests {
     ];
     assert_eq!(
       swarm_states(&ignore_services, &services),
-      (StackState::Down, StackState::Down)
+      (StackState::Stopped, StackState::Stopped)
     );
   }
 }

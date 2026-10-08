@@ -9,9 +9,9 @@ use komodo_client::{
   api::write::{CreateTag, DeleteTag, RenameTag, UpdateTagColor},
   entities::{
     action::Action, alerter::Alerter, build::Build, builder::Builder,
-    deployment::Deployment, procedure::Procedure, repo::Repo,
-    server::Server, stack::Stack, swarm::Swarm, sync::ResourceSync,
-    tag::Tag,
+    deployment::Deployment, permission::PermissionLevel,
+    procedure::Procedure, repo::Repo, server::Server, stack::Stack,
+    swarm::Swarm, sync::ResourceSync, tag::Tag, user::User,
   },
 };
 use mogh_error::AddStatusCodeError;
@@ -20,8 +20,12 @@ use reqwest::StatusCode;
 
 use crate::{
   config::core_config,
-  helpers::query::{get_tag, get_tag_check_owner},
-  resource,
+  helpers::{
+    query::{get_tag, get_tag_check_owner},
+    status::forbidden,
+  },
+  permission::list_resource_ids_for_user,
+  resource::{self, KomodoResource},
   state::db_client,
 };
 
@@ -98,6 +102,7 @@ impl Resolve<WriteArgs> for RenameTag {
     }
 
     let tag = get_tag_check_owner(&self.id, user).await?;
+    check_tag_use(&tag, user).await?;
 
     update_one_by_id(
       &db_client().tags,
@@ -155,6 +160,7 @@ impl Resolve<WriteArgs> for DeleteTag {
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<Tag> {
     let tag = get_tag_check_owner(&self.id, user).await?;
+    check_tag_use(&tag, user).await?;
 
     // By the found tag's id: the request may name it instead.
     tokio::try_join!(
@@ -175,4 +181,64 @@ impl Resolve<WriteArgs> for DeleteTag {
 
     Ok(tag)
   }
+}
+
+/// A non admin owner may rename or delete a tag only when they can
+/// write every resource it's on. Otherwise renaming or deleting it
+/// changes resources they can't write, and what matches on the tag
+/// (Alerter filters, Resource Sync `match_tags`) stops matching.
+async fn check_tag_use(tag: &Tag, user: &User) -> anyhow::Result<()> {
+  if user.admin {
+    return Ok(());
+  }
+  let id = tag.id.as_str();
+  let beyond_write = tokio::try_join!(
+    tagged_beyond_write::<Swarm>(id, user),
+    tagged_beyond_write::<Server>(id, user),
+    tagged_beyond_write::<Stack>(id, user),
+    tagged_beyond_write::<Deployment>(id, user),
+    tagged_beyond_write::<Build>(id, user),
+    tagged_beyond_write::<Repo>(id, user),
+    tagged_beyond_write::<Procedure>(id, user),
+    tagged_beyond_write::<Action>(id, user),
+    tagged_beyond_write::<ResourceSync>(id, user),
+    tagged_beyond_write::<Builder>(id, user),
+    tagged_beyond_write::<Alerter>(id, user),
+  )?;
+  let (a, b, c, d, e, f, g, h, i, j, k) = beyond_write;
+  if [a, b, c, d, e, f, g, h, i, j, k]
+    .into_iter()
+    .any(|beyond| beyond)
+  {
+    return Err(forbidden(
+      "The tag is on resources you can't write. Only an admin can rename or delete it.",
+    ));
+  }
+  Ok(())
+}
+
+/// Whether the tag is on any resource of type `T`
+/// which the user can't write.
+async fn tagged_beyond_write<T: KomodoResource>(
+  tag_id: &str,
+  user: &User,
+) -> anyhow::Result<bool> {
+  let tagged = doc! { "tags": tag_id };
+  let Some(writable) = list_resource_ids_for_user::<T>(
+    Some(tagged.clone()),
+    None,
+    None,
+    user,
+    PermissionLevel::Write.into(),
+  )
+  .await?
+  else {
+    // Write on every resource of the type.
+    return Ok(false);
+  };
+  let total = T::coll()
+    .count_documents(tagged)
+    .await
+    .context("Failed to count the tagged resources")?;
+  Ok(total > writable.len() as u64)
 }

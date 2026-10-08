@@ -13,7 +13,10 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  helpers::status::{NotFoundContext as _, request_object_id},
+  helpers::{
+    query::{user_query_error, user_query_max_time},
+    status::{NotFoundContext as _, request_object_id},
+  },
   permission::{
     check_user_target_access, user_resource_target_query,
   },
@@ -41,10 +44,13 @@ impl Resolve<ReadArgs> for ListAlerts {
         .sort(doc! { "ts": -1 })
         .limit(NUM_ALERTS_PER_PAGE as i64)
         .skip(self.page.saturating_mul(NUM_ALERTS_PER_PAGE))
+        .max_time(user_query_max_time(user))
         .build(),
     )
     .await
-    .context("failed to get alerts from db")?;
+    .map_err(|e| {
+      user_query_error(e, "failed to get alerts from db")
+    })?;
 
     let next_page = if alerts.len() < NUM_ALERTS_PER_PAGE as usize {
       None
