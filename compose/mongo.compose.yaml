@@ -14,8 +14,10 @@ services:
       komodo.skip: # Prevent Komodo from stopping with StopAllContainers
     command: --quiet --wiredTigerCacheSizeGB 0.25
     restart: unless-stopped
+    ## Publishes the database on this host only. To reach it from other hosts (eg. remote backups),
+    ## remove '127.0.0.1:', and change the database credentials in compose.env first.
     # ports:
-    #   - 27017:27017
+    #   - 127.0.0.1:27017:27017
     volumes:
       - mongo-data:/data/db
       - mongo-config:/data/configdb

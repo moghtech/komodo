@@ -10,7 +10,7 @@ FROM debian:trixie-slim
 
 COPY ./bin/periphery/starship.toml /starship.toml
 COPY ./bin/periphery/debian-deps.sh .
-RUN sh ./debian-deps.sh && rm ./debian-deps.sh
+RUN bash ./debian-deps.sh && rm ./debian-deps.sh
 
 COPY --from=binaries /periphery /usr/local/bin/periphery
 
@@ -19,11 +19,15 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 
 EXPOSE 8120
 
-# Can mount config file to /config/*config*.toml and it will be picked up.
+# Config files mounted into /config are loaded when their whole name matches
+# the default keyword `*config.*`, eg. /config/config.toml or /config/periphery.config.toml.
 ENV PERIPHERY_CONFIG_PATHS="/config"
-# Change the default in container to /config/keys to match Core
+# Change the default in container to /config/keys to match Core.
+# The environment overrides `private_key` in a config file: to change
+# the key, set PERIPHERY_PRIVATE_KEY (or PERIPHERY_PRIVATE_KEY_FILE) on the container.
 ENV PERIPHERY_PRIVATE_KEY="file:/config/keys/periphery.key"
 # Periphery creates this file while connected to Core, and removes it on disconnect.
+# Also overrides `health_file` in a config file, set PERIPHERY_HEALTH_FILE on the container instead.
 ENV PERIPHERY_HEALTH_FILE="/tmp/periphery-healthy"
 
 ENTRYPOINT [ "entrypoint.sh" ]

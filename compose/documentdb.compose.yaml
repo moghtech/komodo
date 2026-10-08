@@ -15,8 +15,10 @@ services:
     labels:
       komodo.skip: # Prevent Komodo from stopping with StopAllContainers
     restart: unless-stopped
+    ## Publishes the database on this host only. To reach it from other hosts (eg. remote backups),
+    ## remove '127.0.0.1:', and change the database credentials in compose.env first.
     # ports:
-    #   - 10260:10260
+    #   - 127.0.0.1:10260:10260
     volumes:
       - documentdb-data:/data
     environment:

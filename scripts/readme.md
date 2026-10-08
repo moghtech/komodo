@@ -3,14 +3,14 @@
 ```
 usage: setup-periphery [-h] [--version VERSION] [--user] [--root-directory ROOT_DIRECTORY] [--core-address CORE_ADDRESS]
                        [--connect-as CONNECT_AS] [--onboarding-key ONBOARDING_KEY] [--force-service-file]
-                       [--config-url CONFIG_URL] [--binary-url BINARY_URL]
+                       [--config-url CONFIG_URL] [--binary-url BINARY_URL] [--core-public-keys CORE_PUBLIC_KEYS]
 
 Install systemd-managed Komodo Periphery
 
 options:
   -h, --help            show this help message and exit
   --version, -v VERSION
-                        Install a specific Komodo version, like 'v2.0.0' (default: latest)
+                        Install a specific Komodo version, like 'v2.0.0'. If not given, installs the latest release. (default: None)
   --user, -u            Install systemd '--user' service (default: False)
   --root-directory, -r ROOT_DIRECTORY
                         Specify a specific Periphery root directory. (default: /etc/komodo, or ~/komodo with --user)
@@ -27,14 +27,26 @@ options:
   --binary-url BINARY_URL
                         Use alternate binary source (default: https://github.com/moghtech/komodo/releases/download)
   --core-public-keys CORE_PUBLIC_KEYS
-                        Comma separate list of accepted public keys to allow Core(s) to connect. May include "file:/..."
+                        Comma separated list of the Core public keys Periphery accepts: base64 SPKI keys (Core's is on the Komodo
+                        Settings page), or 'file:/path/to/core.pub' (PEM). Without them, Periphery trusts the first Core which
+                        connects, and pins its key. (default: )
 ```
 
 These scripts will set up Komodo Periphery on your hosts, managed by systemd.
 
 *Note*. This script can be **run multiple times without issue**, and it won't change existing config after the first run. Just run it again after a Komodo version release, and it will update the periphery version.
+The new binary is downloaded next to the installed one, and only replaces it once it is complete and runs (`periphery --version`). A failed download leaves the installed Periphery running.
+Periphery is restarted at the end. When the script runs in a Komodo terminal on the same Server, the terminal closes with the restart.
 
 *Note*. The script can usually detect aarch64 system and use the periphery-aarch64 binary.
+
+*Note*. The config file is written readable by its owner only, as it can hold the onboarding key and other secrets.
+Re-running the script also restricts a config file written by an earlier version of the script.
+Remove `onboarding_key` from the config file once the Server shows up in Komodo.
+
+*Note*. Without `--core-address`, Periphery accepts inbound connections from Core on port 8120.
+Without `--core-public-keys`, it trusts the first Core which connects, and pins that Core's public key at `<root directory>/keys/core.pub`.
+Until Core has connected, let only Core reach the port, or pass Core's public key with `--core-public-keys` (it is on the Komodo Settings page).
 
 There's two ways to install periphery: `System` and `User`
 
@@ -51,7 +63,7 @@ curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-p
 Will install to paths:
 - periphery (binary) -> `/usr/local/bin/periphery`
 - periphery.service -> `/etc/systemd/system/periphery.service`
-- periphery.config.toml -> `/etc/komodo/periphery.config.toml`
+- periphery.config.toml -> `/etc/komodo/periphery.config.toml`
 
 ## User
 
@@ -66,7 +78,7 @@ curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-p
 Will install to paths:
 - periphery (binary) -> `$HOME/.local/bin`
 - periphery.service -> `$HOME/.config/systemd/user/periphery.service`
-- periphery.config.toml -> `$HOME/.config/komodo/periphery.config.toml`
+- periphery.config.toml -> `$HOME/.config/komodo/periphery.config.toml`
 
 *Note*. Ensure the user running periphery has write permissions to the configured `root_directory`.
 

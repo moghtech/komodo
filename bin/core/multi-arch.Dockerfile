@@ -17,7 +17,7 @@ FROM debian:trixie-slim
 
 COPY ./bin/core/starship.toml /starship.toml
 COPY ./bin/core/debian-deps.sh .
-RUN sh ./debian-deps.sh && rm ./debian-deps.sh
+RUN bash ./debian-deps.sh && rm ./debian-deps.sh
 
 WORKDIR /app
 
@@ -36,7 +36,8 @@ RUN mv /app/km/${TARGETPLATFORM} /usr/local/bin/km && rm -r /app/km
 # Copy default config / static ui / deno binary
 COPY ./config/core.config.toml /config/.default.config.toml
 COPY --from=ui /ui /app/ui
-COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+# Actions run on this Deno. Pinned, so a Deno release doesn't change it in a Komodo patch build.
+COPY --from=denoland/deno:bin-2.9.7 /deno /usr/local/bin/deno
 
 # Set $DENO_DIR and preload external Deno deps
 ENV DENO_DIR=/action-cache/deno

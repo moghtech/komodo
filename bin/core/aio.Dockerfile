@@ -2,7 +2,7 @@
 
 # Build Core
 FROM rust:1.98.0-trixie AS core-builder
-RUN cargo install cargo-strip cargo-edit
+RUN cargo install --locked cargo-strip@0.2.3 cargo-edit@0.13.13
 
 WORKDIR /builder
 COPY Cargo.toml Cargo.lock ./
@@ -36,7 +36,7 @@ FROM debian:trixie-slim
 
 COPY ./bin/core/starship.toml /starship.toml
 COPY ./bin/core/debian-deps.sh .
-RUN sh ./debian-deps.sh && rm ./debian-deps.sh
+RUN bash ./debian-deps.sh && rm ./debian-deps.sh
 
 # Setup an application directory
 WORKDIR /app
@@ -46,7 +46,8 @@ COPY ./config/core.config.toml /config/.default.config.toml
 COPY --from=ui-builder /builder/ui/dist /app/ui
 COPY --from=core-builder /builder/target/release/core /usr/local/bin/core
 COPY --from=core-builder /builder/target/release/km /usr/local/bin/km
-COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+# Actions run on this Deno. Pinned, so a Deno release doesn't change it in a Komodo patch build.
+COPY --from=denoland/deno:bin-2.9.7 /deno /usr/local/bin/deno
 
 # Set $DENO_DIR and preload external Deno deps
 ENV DENO_DIR=/action-cache/deno

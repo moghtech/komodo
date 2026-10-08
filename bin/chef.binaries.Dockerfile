@@ -3,7 +3,7 @@
 
 ## Uses chef for dependency caching to help speed up back-to-back builds.
 
-FROM lukemathwalker/cargo-chef:latest-rust-1.98.0-bookworm AS chef
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.98.0-bookworm AS chef
 WORKDIR /builder
 
 # Plan just the RECIPE to see if things have changed
@@ -12,7 +12,7 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
-RUN cargo install cargo-strip cargo-edit
+RUN cargo install --locked cargo-strip@0.2.3 cargo-edit@0.13.13
 
 # Build JUST dependencies - cached layer
 COPY --from=planner /builder/recipe.json recipe.json

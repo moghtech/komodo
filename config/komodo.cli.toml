@@ -47,7 +47,7 @@ max_backups = 14
 database.uri = ""
 ## ==== * OR * ==== ##
 # Construct the address as mongodb://{username}:{password}@{address}
-## Env: KOMODO_DATABASE_URI or KOMODO_DATABASE_URI_FILE
+## Env: KOMODO_DATABASE_ADDRESS
 database.address = "localhost:27017"
 ## Env: KOMODO_DATABASE_USERNAME or KOMODO_DATABASE_USERNAME_FILE
 database.username = ""
@@ -63,7 +63,7 @@ database.db_name = "komodo"
 database_target.uri = ""
 ## ==== * OR * ==== ##
 # Construct the address as mongodb://{username}:{password}@{address}
-## Env: KOMODO_CLI_DATABASE_TARGET_URI
+## Env: KOMODO_CLI_DATABASE_TARGET_ADDRESS
 database_target.address = "localhost:27017"
 ## Env: KOMODO_CLI_DATABASE_TARGET_USERNAME
 database_target.username = ""

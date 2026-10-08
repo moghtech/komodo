@@ -5,7 +5,8 @@ ARG BINARIES_IMAGE=ghcr.io/moghtech/komodo-binaries:2
 # This is required to work with COPY --from
 FROM ${BINARIES_IMAGE} AS binaries
 
-FROM gcr.io/distroless/cc
+# Debian 13 (glibc 2.41). The binaries are built on bookworm (glibc 2.36), which runs on it.
+FROM gcr.io/distroless/cc-debian13
 
 COPY --from=binaries /km /usr/local/bin/km
 

@@ -2,7 +2,7 @@
 ## for a specific architecture. Requires OpenSSL 3 or later.
 
 FROM rust:1.98.0-bookworm AS builder
-RUN cargo install cargo-strip cargo-edit
+RUN cargo install --locked cargo-strip@0.2.3 cargo-edit@0.13.13
 
 WORKDIR /builder
 COPY Cargo.toml Cargo.lock ./

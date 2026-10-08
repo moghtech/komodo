@@ -23,7 +23,8 @@ services:
       ## and can be ommitted once the Server exists in Komodo.
       PERIPHERY_ONBOARDING_KEY: <your-onboarding-key>
       ## List of accepted Core public keys.
-      ## File will be auto written if doesn't exist to match first Core it connects to.
+      ## Until the file exists, the first Core Periphery connects to is trusted,
+      ## and its public key written there. Other Cores are refused from then on.
       PERIPHERY_CORE_PUBLIC_KEYS: file:/config/keys/core.pub
       ## Specify the root directory used by Periphery agent.
       ## All your compose files and repos need to be inside this directory
@@ -32,9 +33,9 @@ services:
       ## Specify whether to disable the terminals feature
       ## and disallow remote shell access (inside the Periphery container).
       PERIPHERY_DISABLE_TERMINALS: false
-      ## Specify whether to disable the container exec feature
+      ## Specify whether to disable the container exec / attach features
       ## and disallow remote container shell access.
-      PERIPHERY_DISABLE_CONTAINER_EXEC: false
+      PERIPHERY_DISABLE_CONTAINER_TERMINALS: false
       ## If the disk size is overreporting, can use one of these to 
       ## whitelist / blacklist the disks to filter them, whichever is easier.
       ## Accepts comma separated list of paths.
