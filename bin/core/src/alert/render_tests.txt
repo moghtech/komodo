@@ -1,0 +1,1039 @@
+=== None ===
+--- ntfy, Pushover
+(not sent)
+--- Discord
+(not sent)
+--- Slack text
+(not sent)
+--- Slack blocks
+(not sent)
+
+=== Test ===
+--- ntfy, Pushover
+OK ✅ | If you see this message, then Alerter ops-alerts is working
+https://komodo.example.com/alerters/alerter-id
+--- Discord
+OK ✅ | If you see this message, then Alerter **ops-alerts** is **working**
+https://komodo.example.com/alerters/alerter-id
+--- Slack text
+OK ✅ | If you see this message, then Alerter *ops-alerts* is *working*
+--- Slack blocks
+[header plain_text]
+OK ✅
+[section mrkdwn]
+If you see this message, then Alerter *ops-alerts* is *working*
+[section mrkdwn]
+https://komodo.example.com/alerters/alerter-id
+
+=== SwarmUnhealthy | Ok ===
+--- ntfy, Pushover
+OK ✅ | Swarm prod-swarm is now healthy
+https://komodo.example.com/swarms/swarm-id
+--- Discord
+OK ✅ | Swarm **prod-swarm** is now **healthy**
+https://komodo.example.com/swarms/swarm-id
+--- Slack text
+OK ✅ | Swarm *prod-swarm* is now *healthy*
+--- Slack blocks
+[header plain_text]
+OK ✅
+[section mrkdwn]
+Swarm *prod-swarm* is now *healthy*
+[section mrkdwn]
+https://komodo.example.com/swarms/swarm-id
+
+=== SwarmUnhealthy | Critical, error ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Swarm prod-swarm is unhealthy ❌
+https://komodo.example.com/swarms/swarm-id
+error: Serror {
+    error: "Failed to connect to Periphery",
+    trace: [
+        "connection refused",
+    ],
+}
+--- Discord
+CRITICAL 🚨 | Swarm **prod-swarm** is **unhealthy** ❌
+https://komodo.example.com/swarms/swarm-id
+**error**: Serror {
+    error: "Failed to connect to Periphery",
+    trace: [
+        "connection refused",
+    ],
+}
+--- Slack text
+CRITICAL 🚨 | Swarm *prod-swarm* is *unhealthy* ❌
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+Swarm *prod-swarm* is *unhealthy* ❌
+*error*: Serror {
+    error: "Failed to connect to Periphery",
+    trace: [
+        "connection refused",
+    ],
+}
+[section mrkdwn]
+https://komodo.example.com/swarms/swarm-id
+
+=== SwarmUnhealthy | Critical, no error ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Swarm prod-swarm is unhealthy ❌
+https://komodo.example.com/swarms/swarm-id
+--- Discord
+CRITICAL 🚨 | Swarm **prod-swarm** is **unhealthy** ❌
+https://komodo.example.com/swarms/swarm-id
+--- Slack text
+CRITICAL 🚨 | Swarm *prod-swarm* is *unhealthy* ❌
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+Swarm *prod-swarm* is *unhealthy* ❌
+[section mrkdwn]
+https://komodo.example.com/swarms/swarm-id
+
+=== ServerUnreachable | Ok, region ===
+--- ntfy, Pushover
+OK ✅ | web-1 (us-east-1) is now connected
+https://komodo.example.com/servers/server-id
+--- Discord
+OK ✅ | **web-1** (us-east-1) is now **connected**
+https://komodo.example.com/servers/server-id
+--- Slack text
+OK ✅ | *web-1* (us-east-1) is now *connected*
+--- Slack blocks
+[header plain_text]
+OK ✅
+[section mrkdwn]
+*web-1* (us-east-1) is now *connected*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerUnreachable | Critical, region, error ===
+--- ntfy, Pushover
+CRITICAL 🚨 | web-1 (us-east-1) is unreachable ❌
+https://komodo.example.com/servers/server-id
+error: Serror {
+    error: "Failed to connect to Periphery",
+    trace: [
+        "connection refused",
+    ],
+}
+--- Discord
+CRITICAL 🚨 | **web-1** (us-east-1) is **unreachable** ❌
+https://komodo.example.com/servers/server-id
+**error**: Serror {
+    error: "Failed to connect to Periphery",
+    trace: [
+        "connection refused",
+    ],
+}
+--- Slack text
+CRITICAL 🚨 | *web-1* (us-east-1) is *unreachable* ❌
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+*web-1* (us-east-1) is *unreachable* ❌
+*error*: Serror {
+    error: "Failed to connect to Periphery",
+    trace: [
+        "connection refused",
+    ],
+}
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerUnreachable | Critical, no region or error ===
+--- ntfy, Pushover
+CRITICAL 🚨 | web-1 is unreachable ❌
+https://komodo.example.com/servers/server-id
+--- Discord
+CRITICAL 🚨 | **web-1** is **unreachable** ❌
+https://komodo.example.com/servers/server-id
+--- Slack text
+CRITICAL 🚨 | *web-1* is *unreachable* ❌
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+*web-1* is *unreachable* ❌
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerVersionMismatch | Ok ===
+--- ntfy, Pushover
+OK ✅ | web-1 | Periphery version now matches Core version ✅
+https://komodo.example.com/servers/server-id
+--- Discord
+OK ✅ | **web-1** | Periphery version now matches Core version ✅
+https://komodo.example.com/servers/server-id
+--- Slack text
+OK ✅ | *web-1* | Periphery version now matches Core version ✅
+--- Slack blocks
+[header plain_text]
+OK ✅ | web-1 | Periphery version now matches Core version ✅
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerVersionMismatch | Warning, region ===
+--- ntfy, Pushover
+WARNING ‼️ | web-1 (us-east-1) | Version mismatch detected ⚠️
+Periphery: 2.3.1 | Core: 2.4.0
+https://komodo.example.com/servers/server-id
+--- Discord
+WARNING ‼️ | **web-1** (us-east-1) | Version mismatch detected ⚠️
+Periphery: **2.3.1** | Core: **2.4.0**
+https://komodo.example.com/servers/server-id
+--- Slack text
+WARNING ‼️ | *web-1* (us-east-1) | Version mismatch detected ⚠️
+--- Slack blocks
+[header plain_text]
+WARNING ‼️ | web-1 (us-east-1) | Version mismatch detected ⚠️
+[section mrkdwn]
+Periphery: *2.3.1* | Core: *2.4.0*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerCpu | Ok ===
+--- ntfy, Pushover
+OK ✅ | web-1 cpu usage at 42.2%
+https://komodo.example.com/servers/server-id
+--- Discord
+OK ✅ | **web-1** cpu usage at **42.2%**
+https://komodo.example.com/servers/server-id
+--- Slack text
+OK ✅ | *web-1* cpu usage at *42.2%*
+--- Slack blocks
+[header plain_text]
+OK ✅
+[section mrkdwn]
+*web-1* cpu usage at *42.2%*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerCpu | Warning, region ===
+--- ntfy, Pushover
+WARNING ‼️ | web-1 (us-east-1) cpu usage at 85.0%
+https://komodo.example.com/servers/server-id
+--- Discord
+WARNING ‼️ | **web-1** (us-east-1) cpu usage at **85.0%**
+https://komodo.example.com/servers/server-id
+--- Slack text
+WARNING ‼️ | *web-1* (us-east-1) cpu usage at *85.0%*
+--- Slack blocks
+[header plain_text]
+WARNING ‼️
+[section mrkdwn]
+*web-1* (us-east-1) cpu usage at *85.0%*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerCpu | Critical ===
+--- ntfy, Pushover
+CRITICAL 🚨 | web-1 cpu usage at 97.5%
+https://komodo.example.com/servers/server-id
+--- Discord
+CRITICAL 🚨 | **web-1** cpu usage at **97.5%**
+https://komodo.example.com/servers/server-id
+--- Slack text
+CRITICAL 🚨 | *web-1* cpu usage at *97.5%*
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+*web-1* cpu usage at *97.5%*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerMem | Ok ===
+--- ntfy, Pushover
+OK ✅ | web-1 memory usage at 38.8% 💾
+Using 6.2 GiB / 16.0 GiB
+https://komodo.example.com/servers/server-id
+--- Discord
+OK ✅ | **web-1** memory usage at **38.8%** 💾
+Using **6.2 GiB** / **16.0 GiB**
+https://komodo.example.com/servers/server-id
+--- Slack text
+OK ✅ | *web-1* memory usage at *38.8%* 💾
+--- Slack blocks
+[header plain_text]
+OK ✅
+[section mrkdwn]
+*web-1* memory usage at *38.8%* 💾
+Using *6.2 GiB* / *16.0 GiB*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerMem | Critical, region ===
+--- ntfy, Pushover
+CRITICAL 🚨 | web-1 (us-east-1) memory usage at 94.4% 💾
+Using 15.1 GiB / 16.0 GiB
+https://komodo.example.com/servers/server-id
+--- Discord
+CRITICAL 🚨 | **web-1** (us-east-1) memory usage at **94.4%** 💾
+Using **15.1 GiB** / **16.0 GiB**
+https://komodo.example.com/servers/server-id
+--- Slack text
+CRITICAL 🚨 | *web-1* (us-east-1) memory usage at *94.4%* 💾
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+*web-1* (us-east-1) memory usage at *94.4%* 💾
+Using *15.1 GiB* / *16.0 GiB*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerDisk | Ok ===
+--- ntfy, Pushover
+OK ✅ | web-1 disk usage at 24.0% 💿
+mount point: "/"
+using 120.0 GiB / 500.0 GiB
+https://komodo.example.com/servers/server-id
+--- Discord
+OK ✅ | **web-1** disk usage at **24.0%** 💿
+mount point: `"/"`
+using **120.0 GiB** / **500.0 GiB**
+https://komodo.example.com/servers/server-id
+--- Slack text
+OK ✅ | *web-1* disk usage at *24.0%* 💿
+--- Slack blocks
+[header plain_text]
+OK ✅
+[section mrkdwn]
+*web-1* disk usage at *24.0%* 💿
+mount point: `"/"`
+using *120.0 GiB* / *500.0 GiB*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerDisk | Warning, region ===
+--- ntfy, Pushover
+WARNING ‼️ | web-1 (us-east-1) disk usage at 90.3% 💿
+mount point: "/mnt/data"
+using 451.5 GiB / 500.0 GiB
+https://komodo.example.com/servers/server-id
+--- Discord
+WARNING ‼️ | **web-1** (us-east-1) disk usage at **90.3%** 💿
+mount point: `"/mnt/data"`
+using **451.5 GiB** / **500.0 GiB**
+https://komodo.example.com/servers/server-id
+--- Slack text
+WARNING ‼️ | *web-1* (us-east-1) disk usage at *90.3%* 💿
+--- Slack blocks
+[header plain_text]
+WARNING ‼️
+[section mrkdwn]
+*web-1* (us-east-1) disk usage at *90.3%* 💿
+mount point: `"/mnt/data"`
+using *451.5 GiB* / *500.0 GiB*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ContainerStateChange | swarm ===
+--- ntfy, Pushover
+📦 Deployment api is now Exited 🛑
+swarm: prod-swarm
+previous: running
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+📦 Deployment **api** is now **Exited 🛑**
+swarm: **prod-swarm**
+previous: **running**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+📦 Deployment *api* is now *Exited 🛑*
+--- Slack blocks
+[header plain_text]
+📦 Deployment api is now Exited 🛑
+[section mrkdwn]
+swarm: *prod-swarm*
+previous: *running*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== ContainerStateChange | server ===
+--- ntfy, Pushover
+📦 Deployment api is now Running ▶️
+server: web-1
+previous: exited
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+📦 Deployment **api** is now **Running ▶️**
+server: **web-1**
+previous: **exited**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+📦 Deployment *api* is now *Running ▶️*
+--- Slack blocks
+[header plain_text]
+📦 Deployment api is now Running ▶️
+[section mrkdwn]
+server: *web-1*
+previous: *exited*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== ContainerStateChange | no target ===
+--- ntfy, Pushover
+📦 Deployment api is now paused
+previous: running
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+📦 Deployment **api** is now **paused**
+previous: **running**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+📦 Deployment *api* is now *paused*
+--- Slack blocks
+[header plain_text]
+📦 Deployment api is now paused
+[section mrkdwn]
+previous: *running*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== ContainerUnhealthy | Ok, server ===
+--- ntfy, Pushover
+OK ✅ | Deployment api is healthy again
+server: web-1
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+OK ✅ | Deployment **api** is **healthy** again
+server: **web-1**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+OK ✅ | Deployment *api* is *healthy* again
+--- Slack blocks
+[header plain_text]
+OK ✅
+[section mrkdwn]
+Deployment *api* is *healthy* again
+server: *web-1*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== ContainerUnhealthy | Critical, swarm ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Deployment api is unhealthy 🤒 (tasks don't match desired state)
+swarm: prod-swarm
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+CRITICAL 🚨 | Deployment **api** is **unhealthy** 🤒 (tasks don't match desired state)
+swarm: **prod-swarm**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+CRITICAL 🚨 | Deployment *api* is *unhealthy* 🤒 (tasks don't match desired state)
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+Deployment *api* is *unhealthy* 🤒 (tasks don't match desired state)
+swarm: *prod-swarm*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== ContainerUnhealthy | Critical, no target ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Deployment api is unhealthy 🤒 (failing healthcheck)
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+CRITICAL 🚨 | Deployment **api** is **unhealthy** 🤒 (failing healthcheck)
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+CRITICAL 🚨 | Deployment *api* is *unhealthy* 🤒 (failing healthcheck)
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+Deployment *api* is *unhealthy* 🤒 (failing healthcheck)
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== DeploymentImageUpdateAvailable | swarm ===
+--- ntfy, Pushover
+⬆ Deployment api has an update available
+swarm: prod-swarm
+image: ghcr.io/acme/api:latest
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+⬆ Deployment **api** has an update available
+swarm: **prod-swarm**
+image: **ghcr.io/acme/api:latest**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+⬆ Deployment *api* has an update available
+--- Slack blocks
+[header plain_text]
+⬆ Deployment api has an update available
+[section mrkdwn]
+swarm: *prod-swarm*
+image: *ghcr.io/acme/api:latest*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== DeploymentImageUpdateAvailable | server ===
+--- ntfy, Pushover
+⬆ Deployment api has an update available
+server: web-1
+image: ghcr.io/acme/api:latest
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+⬆ Deployment **api** has an update available
+server: **web-1**
+image: **ghcr.io/acme/api:latest**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+⬆ Deployment *api* has an update available
+--- Slack blocks
+[header plain_text]
+⬆ Deployment api has an update available
+[section mrkdwn]
+server: *web-1*
+image: *ghcr.io/acme/api:latest*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== DeploymentImageUpdateAvailable | no target ===
+--- ntfy, Pushover
+⬆ Deployment api has an update available
+image: ghcr.io/acme/api:latest
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+⬆ Deployment **api** has an update available
+image: **ghcr.io/acme/api:latest**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+⬆ Deployment *api* has an update available
+--- Slack blocks
+[header plain_text]
+⬆ Deployment api has an update available
+[section mrkdwn]
+image: *ghcr.io/acme/api:latest*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== DeploymentAutoUpdated | swarm ===
+--- ntfy, Pushover
+⬆ Deployment api was updated automatically ⏫
+swarm: prod-swarm
+image: ghcr.io/acme/api:latest
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+⬆ Deployment **api** was updated automatically ⏫
+swarm: **prod-swarm**
+image: **ghcr.io/acme/api:latest**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+⬆ Deployment *api* was updated automatically ⏫
+--- Slack blocks
+[header plain_text]
+⬆ Deployment api was updated automatically ⏫
+[section mrkdwn]
+swarm: *prod-swarm*
+image: *ghcr.io/acme/api:latest*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== DeploymentAutoUpdated | server ===
+--- ntfy, Pushover
+⬆ Deployment api was updated automatically ⏫
+server: web-1
+image: ghcr.io/acme/api:latest
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+⬆ Deployment **api** was updated automatically ⏫
+server: **web-1**
+image: **ghcr.io/acme/api:latest**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+⬆ Deployment *api* was updated automatically ⏫
+--- Slack blocks
+[header plain_text]
+⬆ Deployment api was updated automatically ⏫
+[section mrkdwn]
+server: *web-1*
+image: *ghcr.io/acme/api:latest*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== DeploymentAutoUpdated | no target ===
+--- ntfy, Pushover
+⬆ Deployment api was updated automatically ⏫
+image: ghcr.io/acme/api:latest
+https://komodo.example.com/deployments/deployment-id
+--- Discord
+⬆ Deployment **api** was updated automatically ⏫
+image: **ghcr.io/acme/api:latest**
+https://komodo.example.com/deployments/deployment-id
+--- Slack text
+⬆ Deployment *api* was updated automatically ⏫
+--- Slack blocks
+[header plain_text]
+⬆ Deployment api was updated automatically ⏫
+[section mrkdwn]
+image: *ghcr.io/acme/api:latest*
+[section mrkdwn]
+https://komodo.example.com/deployments/deployment-id
+
+=== StackStateChange | swarm ===
+--- ntfy, Pushover
+🥞 Stack monitoring is now Unhealthy 🤒
+swarm: prod-swarm
+previous: running
+https://komodo.example.com/stacks/stack-id
+--- Discord
+🥞 Stack **monitoring** is now **Unhealthy 🤒**
+swarm: **prod-swarm**
+previous: **running**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+🥞 Stack *monitoring* is now *Unhealthy 🤒*
+--- Slack blocks
+[header plain_text]
+🥞 Stack monitoring is now Unhealthy 🤒
+[section mrkdwn]
+swarm: *prod-swarm*
+previous: *running*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackStateChange | server ===
+--- ntfy, Pushover
+🥞 Stack monitoring is now Down ⬇️
+server: web-1
+previous: running
+https://komodo.example.com/stacks/stack-id
+--- Discord
+🥞 Stack **monitoring** is now **Down ⬇️**
+server: **web-1**
+previous: **running**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+🥞 Stack *monitoring* is now *Down ⬇️*
+--- Slack blocks
+[header plain_text]
+🥞 Stack monitoring is now Down ⬇️
+[section mrkdwn]
+server: *web-1*
+previous: *running*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackStateChange | no target ===
+--- ntfy, Pushover
+🥞 Stack monitoring is now paused
+previous: stopped
+https://komodo.example.com/stacks/stack-id
+--- Discord
+🥞 Stack **monitoring** is now **paused**
+previous: **stopped**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+🥞 Stack *monitoring* is now *paused*
+--- Slack blocks
+[header plain_text]
+🥞 Stack monitoring is now paused
+[section mrkdwn]
+previous: *stopped*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackUnhealthy | Ok, server ===
+--- ntfy, Pushover
+OK ✅ | Stack monitoring is healthy again
+server: web-1
+https://komodo.example.com/stacks/stack-id
+--- Discord
+OK ✅ | Stack **monitoring** is **healthy** again
+server: **web-1**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+OK ✅ | Stack *monitoring* is *healthy* again
+--- Slack blocks
+[header plain_text]
+OK ✅
+[section mrkdwn]
+Stack *monitoring* is *healthy* again
+server: *web-1*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackUnhealthy | Critical, swarm, two services ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Stack monitoring has unhealthy services 🤒 (tasks don't match desired state)
+swarm: prod-swarm
+services: prometheus, grafana
+https://komodo.example.com/stacks/stack-id
+--- Discord
+CRITICAL 🚨 | Stack **monitoring** has **unhealthy** services 🤒 (tasks don't match desired state)
+swarm: **prod-swarm**
+services: **prometheus, grafana**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+CRITICAL 🚨 | Stack *monitoring* has *unhealthy* services 🤒 (tasks don't match desired state)
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+Stack *monitoring* has *unhealthy* services 🤒 (tasks don't match desired state)
+swarm: *prod-swarm*
+services: *prometheus, grafana*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackUnhealthy | Critical, no target, one service ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Stack monitoring has unhealthy services 🤒 (failing healthcheck)
+services: prometheus
+https://komodo.example.com/stacks/stack-id
+--- Discord
+CRITICAL 🚨 | Stack **monitoring** has **unhealthy** services 🤒 (failing healthcheck)
+services: **prometheus**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+CRITICAL 🚨 | Stack *monitoring* has *unhealthy* services 🤒 (failing healthcheck)
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+Stack *monitoring* has *unhealthy* services 🤒 (failing healthcheck)
+services: *prometheus*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackImageUpdateAvailable | swarm ===
+--- ntfy, Pushover
+⬆ Stack monitoring has an update available
+swarm: prod-swarm
+service: grafana
+image: grafana/grafana:latest
+https://komodo.example.com/stacks/stack-id
+--- Discord
+⬆ Stack **monitoring** has an update available
+swarm: **prod-swarm**
+service: **grafana**
+image: **grafana/grafana:latest**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+⬆ Stack *monitoring* has an update available
+--- Slack blocks
+[header plain_text]
+⬆ Stack monitoring has an update available
+[section mrkdwn]
+swarm: *prod-swarm*
+service: *grafana*
+image: *grafana/grafana:latest*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackImageUpdateAvailable | server ===
+--- ntfy, Pushover
+⬆ Stack monitoring has an update available
+server: web-1
+service: grafana
+image: grafana/grafana:latest
+https://komodo.example.com/stacks/stack-id
+--- Discord
+⬆ Stack **monitoring** has an update available
+server: **web-1**
+service: **grafana**
+image: **grafana/grafana:latest**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+⬆ Stack *monitoring* has an update available
+--- Slack blocks
+[header plain_text]
+⬆ Stack monitoring has an update available
+[section mrkdwn]
+server: *web-1*
+service: *grafana*
+image: *grafana/grafana:latest*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackImageUpdateAvailable | no target ===
+--- ntfy, Pushover
+⬆ Stack monitoring has an update available
+service: grafana
+image: grafana/grafana:latest
+https://komodo.example.com/stacks/stack-id
+--- Discord
+⬆ Stack **monitoring** has an update available
+service: **grafana**
+image: **grafana/grafana:latest**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+⬆ Stack *monitoring* has an update available
+--- Slack blocks
+[header plain_text]
+⬆ Stack monitoring has an update available
+[section mrkdwn]
+service: *grafana*
+image: *grafana/grafana:latest*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackAutoUpdated | swarm, two images ===
+--- ntfy, Pushover
+⬆ Stack monitoring was updated automatically ⏫
+swarm: prod-swarm
+images: grafana/grafana:latest, prom/prometheus:latest
+https://komodo.example.com/stacks/stack-id
+--- Discord
+⬆ Stack **monitoring** was updated automatically ⏫
+swarm: **prod-swarm**
+images: **grafana/grafana:latest, prom/prometheus:latest**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+⬆ Stack *monitoring* was updated automatically ⏫
+--- Slack blocks
+[header plain_text]
+⬆ Stack monitoring was updated automatically ⏫
+[section mrkdwn]
+swarm: *prod-swarm*
+images: *grafana/grafana:latest, prom/prometheus:latest*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackAutoUpdated | server, one image ===
+--- ntfy, Pushover
+⬆ Stack monitoring was updated automatically ⏫
+server: web-1
+image: grafana/grafana:latest
+https://komodo.example.com/stacks/stack-id
+--- Discord
+⬆ Stack **monitoring** was updated automatically ⏫
+server: **web-1**
+image: **grafana/grafana:latest**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+⬆ Stack *monitoring* was updated automatically ⏫
+--- Slack blocks
+[header plain_text]
+⬆ Stack monitoring was updated automatically ⏫
+[section mrkdwn]
+server: *web-1*
+image: *grafana/grafana:latest*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== StackAutoUpdated | no target, two images ===
+--- ntfy, Pushover
+⬆ Stack monitoring was updated automatically ⏫
+images: grafana/grafana:latest, prom/prometheus:latest
+https://komodo.example.com/stacks/stack-id
+--- Discord
+⬆ Stack **monitoring** was updated automatically ⏫
+images: **grafana/grafana:latest, prom/prometheus:latest**
+https://komodo.example.com/stacks/stack-id
+--- Slack text
+⬆ Stack *monitoring* was updated automatically ⏫
+--- Slack blocks
+[header plain_text]
+⬆ Stack monitoring was updated automatically ⏫
+[section mrkdwn]
+images: *grafana/grafana:latest, prom/prometheus:latest*
+[section mrkdwn]
+https://komodo.example.com/stacks/stack-id
+
+=== AwsBuilderTerminationFailed ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Failed to terminate AWS builder instance
+instance id: i-0abc123def4567890
+UnauthorizedOperation: not allowed to terminate the instance
+--- Discord
+CRITICAL 🚨 | Failed to terminate AWS builder instance
+instance id: **i-0abc123def4567890**
+UnauthorizedOperation: not allowed to terminate the instance
+--- Slack text
+CRITICAL 🚨 | Failed to terminate AWS builder instance
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨 | Failed to terminate AWS builder instance
+[section mrkdwn]
+instance id: *i-0abc123def4567890*
+UnauthorizedOperation: not allowed to terminate the instance
+
+=== ResourceSyncPendingUpdates ===
+--- ntfy, Pushover
+OK ✅ | Pending resource sync updates on infra-sync
+https://komodo.example.com/resource-syncs/sync-id
+--- Discord
+OK ✅ | Pending resource sync updates on **infra-sync**
+https://komodo.example.com/resource-syncs/sync-id
+--- Slack text
+OK ✅ | Pending resource sync updates on *infra-sync*
+--- Slack blocks
+[header plain_text]
+OK ✅ | Pending resource sync updates on infra-sync
+[section mrkdwn]
+https://komodo.example.com/resource-syncs/sync-id
+
+=== BuildFailed ===
+--- ntfy, Pushover
+WARNING ‼️ | Build api-image failed
+version: v1.4.2
+https://komodo.example.com/builds/build-id
+--- Discord
+WARNING ‼️ | Build **api-image** failed
+version: **v1.4.2**
+https://komodo.example.com/builds/build-id
+--- Slack text
+WARNING ‼️ | Build *api-image* failed
+--- Slack blocks
+[header plain_text]
+WARNING ‼️ | Build api-image failed
+[section mrkdwn]
+version: *v1.4.2*
+[section mrkdwn]
+https://komodo.example.com/builds/build-id
+
+=== RepoBuildFailed ===
+--- ntfy, Pushover
+WARNING ‼️ | Repo build for docs-site failed
+https://komodo.example.com/repos/repo-id
+--- Discord
+WARNING ‼️ | Repo build for **docs-site** failed
+https://komodo.example.com/repos/repo-id
+--- Slack text
+WARNING ‼️ | Repo build for *docs-site* failed
+--- Slack blocks
+[header plain_text]
+WARNING ‼️ | Repo build for docs-site failed
+[section mrkdwn]
+https://komodo.example.com/repos/repo-id
+
+=== ProcedureFailed ===
+--- ntfy, Pushover
+WARNING ‼️ | Procedure nightly-backup failed
+https://komodo.example.com/procedures/procedure-id
+--- Discord
+WARNING ‼️ | Procedure **nightly-backup** failed
+https://komodo.example.com/procedures/procedure-id
+--- Slack text
+WARNING ‼️ | Procedure *nightly-backup* failed
+--- Slack blocks
+[header plain_text]
+WARNING ‼️ | Procedure nightly-backup failed
+[section mrkdwn]
+https://komodo.example.com/procedures/procedure-id
+
+=== ActionFailed ===
+--- ntfy, Pushover
+WARNING ‼️ | Action rotate-keys failed
+https://komodo.example.com/actions/action-id
+--- Discord
+WARNING ‼️ | Action **rotate-keys** failed
+https://komodo.example.com/actions/action-id
+--- Slack text
+WARNING ‼️ | Action *rotate-keys* failed
+--- Slack blocks
+[header plain_text]
+WARNING ‼️ | Action rotate-keys failed
+[section mrkdwn]
+https://komodo.example.com/actions/action-id
+
+=== ScheduleRun | Procedure ===
+--- ntfy, Pushover
+OK ✅ | nightly-backup (Procedure) | Scheduled run started 🕝
+https://komodo.example.com/procedures/procedure-id
+--- Discord
+OK ✅ | **nightly-backup** (Procedure) | Scheduled run started 🕝
+https://komodo.example.com/procedures/procedure-id
+--- Slack text
+OK ✅ | *nightly-backup* (Procedure) | Scheduled run started 🕝
+--- Slack blocks
+[header plain_text]
+OK ✅ | nightly-backup (Procedure) | Scheduled run started 🕝
+[section mrkdwn]
+https://komodo.example.com/procedures/procedure-id
+
+=== ScheduleRun | Action ===
+--- ntfy, Pushover
+OK ✅ | rotate-keys (Action) | Scheduled run started 🕝
+https://komodo.example.com/actions/action-id
+--- Discord
+OK ✅ | **rotate-keys** (Action) | Scheduled run started 🕝
+https://komodo.example.com/actions/action-id
+--- Slack text
+OK ✅ | *rotate-keys* (Action) | Scheduled run started 🕝
+--- Slack blocks
+[header plain_text]
+OK ✅ | rotate-keys (Action) | Scheduled run started 🕝
+[section mrkdwn]
+https://komodo.example.com/actions/action-id
+
+=== Custom | no details ===
+--- ntfy, Pushover
+WARNING ‼️ | Disk cleanup skipped
+--- Discord
+WARNING ‼️ | Disk cleanup skipped
+--- Slack text
+WARNING ‼️ | Disk cleanup skipped
+--- Slack blocks
+[header plain_text]
+WARNING ‼️ | Disk cleanup skipped
+
+=== Custom | details ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Backup failed
+pg_dump exited with code 1
+See the Action log.
+--- Discord
+CRITICAL 🚨 | Backup failed
+pg_dump exited with code 1
+See the Action log.
+--- Slack text
+CRITICAL 🚨 | Backup failed
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨 | Backup failed
+[section mrkdwn]
+pg_dump exited with code 1
+See the Action log.
+
+=== Custom | long message, details ===
+--- ntfy, Pushover
+WARNING ‼️ | Nightly maintenance finished with warnings on 12 servers 🛠️: certificates renewed, images pruned and volumes backed up, but 3 hosts report low disk space
+web-3, web-7, db-2
+--- Discord
+WARNING ‼️ | Nightly maintenance finished with warnings on 12 servers 🛠️: certificates renewed, images pruned and volumes backed up, but 3 hosts report low disk space
+web-3, web-7, db-2
+--- Slack text
+WARNING ‼️ | Nightly maintenance finished with warnings on 12 servers 🛠️: certificates renewed, images pruned and volumes backed up, but 3 hosts report low disk space
+--- Slack blocks
+[header plain_text]
+WARNING ‼️ | Nightly maintenance finished with warnings on 12 servers 🛠️: certificates renewed, images pruned and volumes backed up, but 3 hosts repo…
+[section mrkdwn]
+WARNING ‼️ | Nightly maintenance finished with warnings on 12 servers 🛠️: certificates renewed, images pruned and volumes backed up, but 3 hosts report low disk space
+[section mrkdwn]
+web-3, web-7, db-2
+
+=== Custom | 150 characters ===
+--- ntfy, Pushover
+OK ✅ | At the header limit ...........................................................................................................................
+--- Discord
+OK ✅ | At the header limit ...........................................................................................................................
+--- Slack text
+OK ✅ | At the header limit ...........................................................................................................................
+--- Slack blocks
+[header plain_text]
+OK ✅ | At the header limit ...........................................................................................................................
+
+=== Custom | 151 characters ===
+--- ntfy, Pushover
+OK ✅ | Over the header limit ..........................................................................................................................
+--- Discord
+OK ✅ | Over the header limit ..........................................................................................................................
+--- Slack text
+OK ✅ | Over the header limit ..........................................................................................................................
+--- Slack blocks
+[header plain_text]
+OK ✅ | Over the header limit ........................................................................................................................…
+[section mrkdwn]
+OK ✅ | Over the header limit ..........................................................................................................................

@@ -7,16 +7,19 @@ pub async fn send_alert(
   email: Option<&str>,
   alert: &Alert,
 ) -> anyhow::Result<()> {
-  let content = standard_alert_content(alert);
-  if content.is_empty() {
+  let Some(content) = alert_content(alert) else {
     return Ok(());
-  }
+  };
 
   let url = EndpointUrl::interpolate(url).await?;
 
-  send_message(&url.interpolated, email, content)
-    .await
-    .map_err(|e| url.sanitize_error("Error with request to Ntfy", e))
+  send_message(
+    &url.interpolated,
+    email,
+    content.render(Markup::Plain),
+  )
+  .await
+  .map_err(|e| url.sanitize_error("Error with request to Ntfy", e))
 }
 
 async fn send_message(
@@ -48,13 +51,12 @@ async fn send_message(
       .text()
       .await
       .map_err(reqwest::Error::without_url)
-      .with_context(|| {
-        format!(
-          "Failed to send message to ntfy | {status} | failed to get response text"
-        )
-      })?;
-    Err(anyhow!(
-      "Failed to send message to ntfy | {status} | {text}",
+      .unwrap_or_else(|e| {
+        format!("failed to get response text | {e}")
+      });
+    Err(super::SendStatusError::error(
+      status,
+      format!("Failed to send message to ntfy | {status} | {text}"),
     ))
   }
 }

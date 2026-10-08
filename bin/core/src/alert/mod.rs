@@ -1,16 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+  collections::{HashMap, HashSet},
+  time::Duration,
+};
 
 use anyhow::{Context, anyhow};
 use database::mungos::{find::find_collect, mongodb::bson::doc};
 use futures_util::future::join_all;
 use interpolate::Interpolator;
 use komodo_client::entities::{
-  ResourceTargetVariant,
-  alert::{Alert, AlertData, AlertDataVariant, SeverityLevel},
+  alert::{Alert, AlertDataVariant},
   alerter::*,
-  deployment::DeploymentState,
   komodo_timestamp,
-  stack::StackState,
 };
 
 use crate::helpers::query::get_variables_and_secrets;
@@ -23,10 +23,16 @@ use crate::{
   state::db_client,
 };
 
+use self::content::{AlertContent, Markup};
+
+mod content;
 mod discord;
 mod ntfy;
 mod pushover;
 mod slack;
+
+#[cfg(test)]
+mod render_tests;
 
 pub async fn send_alerts(alerts: &[Alert]) {
   if alerts.is_empty() {
@@ -59,15 +65,37 @@ async fn send_alert_to_alerters(alerters: &[Alerter], alert: &Alert) {
     return;
   }
 
-  let handles = alerters
-    .iter()
-    .map(|alerter| send_alert_to_alerter(alerter, alert));
+  let handles = alerters.iter().map(|alerter| async move {
+    let endpoint = match alert_destination(alerter, alert) {
+      Ok(AlertDestination::Send(endpoint)) => endpoint,
+      Ok(AlertDestination::Skip(_)) => return,
+      Err(e) => {
+        error!("{e:#}");
+        return;
+      }
+    };
+    match send_to_endpoint(&endpoint, alert, &alerter.name).await {
+      Ok(()) => {}
+      // Retried in the background, so an alert endpoint which is
+      // failing doesn't hold up the caller (eg. the monitoring loop).
+      Err(e) if is_retryable(&e) => {
+        warn!("{e:#} | Retrying");
+        let alert = alert.clone();
+        let alerter_name = alerter.name.clone();
+        tokio::spawn(async move {
+          if let Err(e) =
+            send_with_retries(&endpoint, &alert, &alerter_name, 2)
+              .await
+          {
+            error!("{e:#}");
+          }
+        });
+      }
+      Err(e) => error!("{e:#}"),
+    }
+  });
 
-  join_all(handles)
-    .await
-    .into_iter()
-    .filter_map(|res| res.err())
-    .for_each(|e| error!("{e:#}"));
+  join_all(handles).await;
 }
 
 /// Whether an alert was actually sent to an alerter,
@@ -78,20 +106,107 @@ pub enum AlertSendResult {
   Skipped(&'static str),
 }
 
+/// Sends `alert` through `alerter`, retrying a failed send which is
+/// worth retrying ([is_retryable]) before returning.
 pub async fn send_alert_to_alerter(
   alerter: &Alerter,
   alert: &Alert,
 ) -> anyhow::Result<AlertSendResult> {
+  match alert_destination(alerter, alert)? {
+    AlertDestination::Skip(reason) => {
+      Ok(AlertSendResult::Skipped(reason))
+    }
+    AlertDestination::Send(endpoint) => {
+      send_with_retries(&endpoint, alert, &alerter.name, 1).await?;
+      Ok(AlertSendResult::Sent)
+    }
+  }
+}
+
+/// How many times a send is attempted, see [send_with_retries].
+const SEND_ATTEMPTS: u32 = 3;
+
+/// Sends with up to [SEND_ATTEMPTS] attempts, retrying the failures
+/// worth retrying ([is_retryable]) after a growing delay: 2 seconds
+/// before the second attempt, 4 before the third. `attempt` is the
+/// number of the first attempt made here, so a caller which already
+/// made one passes 2.
+async fn send_with_retries(
+  endpoint: &AlerterEndpoint,
+  alert: &Alert,
+  alerter_name: &str,
+  mut attempt: u32,
+) -> anyhow::Result<()> {
+  loop {
+    if attempt > 1 {
+      tokio::time::sleep(Duration::from_secs(1 << (attempt - 1)))
+        .await;
+    }
+    match send_to_endpoint(endpoint, alert, alerter_name).await {
+      Err(e) if attempt < SEND_ATTEMPTS && is_retryable(&e) => {
+        attempt += 1;
+      }
+      res => return res,
+    }
+  }
+}
+
+/// An alert endpoint answered with a failed status. Kept typed, so
+/// the responses worth retrying can be told apart ([is_retryable]).
+#[derive(Debug)]
+struct SendStatusError {
+  status: u16,
+  message: String,
+}
+
+impl SendStatusError {
+  fn error(status: impl Into<u16>, message: String) -> anyhow::Error {
+    anyhow::Error::new(SendStatusError {
+      status: status.into(),
+      message,
+    })
+  }
+}
+
+impl std::fmt::Display for SendStatusError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.message)
+  }
+}
+
+impl std::error::Error for SendStatusError {}
+
+/// Whether a failed send is worth another attempt: the endpoint
+/// was rate limited (429) or failed itself (5xx).
+fn is_retryable(e: &anyhow::Error) -> bool {
+  e.chain().any(|e| {
+    e.downcast_ref::<SendStatusError>().is_some_and(|e| {
+      e.status == 429 || (500..600).contains(&e.status)
+    })
+  })
+}
+
+/// Where an [Alerter] sends an alert, or why it skips it.
+enum AlertDestination {
+  /// The decrypted endpoint.
+  Send(AlerterEndpoint),
+  Skip(&'static str),
+}
+
+fn alert_destination(
+  alerter: &Alerter,
+  alert: &Alert,
+) -> anyhow::Result<AlertDestination> {
   // Don't send if not enabled
   if !alerter.config.enabled {
-    return Ok(AlertSendResult::Skipped("the Alerter is disabled"));
+    return Ok(AlertDestination::Skip("the Alerter is disabled"));
   }
 
   if is_in_maintenance(
     &alerter.config.maintenance_windows,
     komodo_timestamp(),
   ) {
-    return Ok(AlertSendResult::Skipped(
+    return Ok(AlertDestination::Skip(
       "the Alerter is in a maintenance window",
     ));
   }
@@ -105,14 +220,14 @@ pub async fn send_alert_to_alerter(
     if !alerter.config.alert_types.is_empty()
       && !alerter.config.alert_types.contains(&alert_variant)
     {
-      return Ok(AlertSendResult::Skipped(
+      return Ok(AlertDestination::Skip(
         "the alert type is not in the Alerter's alert types",
       ));
     }
 
     // Don't send if resource is in the blacklist
     if alerter.config.except_resources.contains(&alert.target) {
-      return Ok(AlertSendResult::Skipped(
+      return Ok(AlertDestination::Skip(
         "the target resource is excluded by the Alerter",
       ));
     }
@@ -121,7 +236,7 @@ pub async fn send_alert_to_alerter(
     if !alerter.config.resources.is_empty()
       && !alerter.config.resources.contains(&alert.target)
     {
-      return Ok(AlertSendResult::Skipped(
+      return Ok(AlertDestination::Skip(
         "the target resource is not in the Alerter's resources",
       ));
     }
@@ -133,12 +248,21 @@ pub async fn send_alert_to_alerter(
     || format!("Failed to send alert to Alerter {}", alerter.name),
   )?;
 
-  let res = match &endpoint {
+  Ok(AlertDestination::Send(endpoint))
+}
+
+/// One attempt to send `alert` to the (decrypted) `endpoint`.
+async fn send_to_endpoint(
+  endpoint: &AlerterEndpoint,
+  alert: &Alert,
+  alerter_name: &str,
+) -> anyhow::Result<()> {
+  match endpoint {
     AlerterEndpoint::Custom(CustomAlerterEndpoint { url }) => {
       send_custom_alert(url, alert).await.with_context(|| {
         format!(
           "Failed to send alert to Custom Alerter {}",
-          alerter.name
+          alerter_name
         )
       })
     }
@@ -146,7 +270,7 @@ pub async fn send_alert_to_alerter(
       slack::send_alert(url, alert).await.with_context(|| {
         format!(
           "Failed to send alert to Slack Alerter {}",
-          alerter.name
+          alerter_name
         )
       })
     }
@@ -154,7 +278,7 @@ pub async fn send_alert_to_alerter(
       discord::send_alert(url, alert).await.with_context(|| {
         format!(
           "Failed to send alert to Discord Alerter {}",
-          alerter.name
+          alerter_name
         )
       })
     }
@@ -164,7 +288,7 @@ pub async fn send_alert_to_alerter(
         .with_context(|| {
           format!(
             "Failed to send alert to ntfy Alerter {}",
-            alerter.name
+            alerter_name
           )
         })
     }
@@ -172,12 +296,17 @@ pub async fn send_alert_to_alerter(
       pushover::send_alert(url, alert).await.with_context(|| {
         format!(
           "Failed to send alert to Pushover Alerter {}",
-          alerter.name
+          alerter_name
         )
       })
     }
-  };
-  res.map(|_| AlertSendResult::Sent)
+  }
+}
+
+/// What the alert says ([AlertContent::new]), linking to this Core.
+/// None when there is nothing to send.
+fn alert_content(alert: &Alert) -> Option<AlertContent> {
+  AlertContent::new(alert, &core_config().host)
 }
 
 /// Decrypts the url of an alerter endpoint read from the database.
@@ -216,16 +345,19 @@ async fn send_custom_alert(
     .context("failed at post request to alerter")?;
   let status = res.status();
   if !status.is_success() {
-    let text = res
-      .text()
-      .await
-      .map_err(|e| {
-        url.sanitize_error("Error with response", e.without_url())
-      })
-      .context("failed to get response text on alerter response")?;
-    return Err(anyhow!(
-      "post to alerter failed | {status} | {}",
-      url.redact(&text)
+    let text = match res.text().await {
+      Ok(text) => url.redact(&text),
+      Err(e) => format!(
+        "{:#}",
+        url.sanitize_error(
+          "failed to get response text",
+          e.without_url()
+        )
+      ),
+    };
+    return Err(SendStatusError::error(
+      status,
+      format!("post to alerter failed | {status} | {text}"),
     ));
   }
   Ok(())
@@ -284,7 +416,7 @@ impl<'a> EndpointUrl<'a> {
   /// The text with the url and the interpolated secrets replaced.
   fn redact(&self, text: &str) -> String {
     let text = redact_urls(text, &[self.raw, &self.interpolated]);
-    svi::replace_in_string(&text, &self.secret_replacers)
+    command::replace_secrets(&text, &self.secret_replacers)
   }
 
   /// An error sending to the url, redacted, as
@@ -335,429 +467,38 @@ fn redact_urls(text: &str, urls: &[&str]) -> String {
   text
 }
 
-fn fmt_region(region: &Option<String>) -> String {
-  match region {
-    Some(region) => format!(" ({region})"),
-    None => String::new(),
-  }
-}
-
-fn fmt_docker_container_state(state: &DeploymentState) -> String {
-  match state {
-    DeploymentState::Running => String::from("Running ▶️"),
-    DeploymentState::Exited => String::from("Exited 🛑"),
-    DeploymentState::Restarting => String::from("Restarting 🔄"),
-    DeploymentState::Unhealthy => String::from("Unhealthy 🤒"),
-    DeploymentState::NotDeployed => String::from("Not Deployed"),
-    _ => state.to_string(),
-  }
-}
-
-fn fmt_stack_state(state: &StackState) -> String {
-  match state {
-    StackState::Running => String::from("Running ▶️"),
-    StackState::Stopped => String::from("Stopped 🛑"),
-    StackState::Restarting => String::from("Restarting 🔄"),
-    StackState::Unhealthy => String::from("Unhealthy 🤒"),
-    StackState::Down => String::from("Down ⬇️"),
-    _ => state.to_string(),
-  }
-}
-
-/// Why a Deployment / Stack is unhealthy, for the Unhealthy alerts.
-fn unhealthy_reason(swarm_name: &Option<String>) -> &'static str {
-  if swarm_name.is_some() {
-    "tasks don't match desired state"
-  } else {
-    "failing healthcheck"
-  }
-}
-
-fn fmt_level(level: SeverityLevel) -> &'static str {
-  match level {
-    SeverityLevel::Critical => "CRITICAL 🚨",
-    SeverityLevel::Warning => "WARNING ‼️",
-    SeverityLevel::Ok => "OK ✅",
-  }
-}
-
-fn resource_link(
-  resource_type: ResourceTargetVariant,
-  id: &str,
-) -> String {
-  komodo_client::entities::resource_link(
-    &core_config().host,
-    resource_type,
-    id,
-  )
-}
-
-/// Standard message content format
-/// used by Ntfy, Pushover.
-fn standard_alert_content(alert: &Alert) -> String {
-  let level = fmt_level(alert.level);
-  match &alert.data {
-    AlertData::Test { id, name } => {
-      let link = resource_link(ResourceTargetVariant::Alerter, id);
-      format!(
-        "{level} | If you see this message, then Alerter {name} is working\n{link}",
-      )
-    }
-    AlertData::SwarmUnhealthy { id, name, err } => {
-      let link = resource_link(ResourceTargetVariant::Swarm, id);
-      match alert.level {
-        SeverityLevel::Ok => {
-          format!("{level} | Swarm {name} is now healthy\n{link}")
-        }
-        SeverityLevel::Critical => {
-          let err = err
-            .as_ref()
-            .map(|e| format!("\nerror: {e:#?}"))
-            .unwrap_or_default();
-          format!(
-            "{level} | Swarm {name} is unhealthy ❌\n{link}{err}"
-          )
-        }
-        _ => unreachable!(),
-      }
-    }
-    AlertData::ServerUnreachable {
-      id,
-      name,
-      region,
-      err,
-    } => {
-      let region = fmt_region(region);
-      let link = resource_link(ResourceTargetVariant::Server, id);
-      match alert.level {
-        SeverityLevel::Ok => {
-          format!("{level} | {name}{region} is now connected\n{link}")
-        }
-        SeverityLevel::Critical => {
-          let err = err
-            .as_ref()
-            .map(|e| format!("\nerror: {e:#?}"))
-            .unwrap_or_default();
-          format!(
-            "{level} | {name}{region} is unreachable ❌\n{link}{err}"
-          )
-        }
-        _ => unreachable!(),
-      }
-    }
-    AlertData::ServerVersionMismatch {
-      id,
-      name,
-      region,
-      server_version,
-      core_version,
-    } => {
-      let region = fmt_region(region);
-      let link = resource_link(ResourceTargetVariant::Server, id);
-      match alert.level {
-        SeverityLevel::Ok => {
-          format!(
-            "{level} | {name}{region} | Periphery version now matches Core version ✅\n{link}"
-          )
-        }
-        _ => {
-          format!(
-            "{level} | {name}{region} | Version mismatch detected ⚠️\nPeriphery: {server_version} | Core: {core_version}\n{link}"
-          )
-        }
-      }
-    }
-    AlertData::ServerCpu {
-      id,
-      name,
-      region,
-      percentage,
-    } => {
-      let region = fmt_region(region);
-      let link = resource_link(ResourceTargetVariant::Server, id);
-      format!(
-        "{level} | {name}{region} cpu usage at {percentage:.1}%\n{link}",
-      )
-    }
-    AlertData::ServerMem {
-      id,
-      name,
-      region,
-      used_gb,
-      total_gb,
-    } => {
-      let region = fmt_region(region);
-      let link = resource_link(ResourceTargetVariant::Server, id);
-      let percentage = 100.0 * used_gb / total_gb;
-      format!(
-        "{level} | {name}{region} memory usage at {percentage:.1}%💾\n\nUsing {used_gb:.1} GiB / {total_gb:.1} GiB\n{link}",
-      )
-    }
-    AlertData::ServerDisk {
-      id,
-      name,
-      region,
-      path,
-      used_gb,
-      total_gb,
-    } => {
-      let region = fmt_region(region);
-      let link = resource_link(ResourceTargetVariant::Server, id);
-      let percentage = 100.0 * used_gb / total_gb;
-      format!(
-        "{level} | {name}{region} disk usage at {percentage:.1}%💿\nmount point: {path:?}\nusing {used_gb:.1} GiB / {total_gb:.1} GiB\n{link}",
-      )
-    }
-    AlertData::ContainerStateChange {
-      id,
-      name,
-      swarm_id: _swarm_id,
-      swarm_name,
-      server_id: _server_id,
-      server_name,
-      from,
-      to,
-    } => {
-      let link = resource_link(ResourceTargetVariant::Deployment, id);
-      let to_state = fmt_docker_container_state(to);
-      let target = if let Some(swarm) = swarm_name {
-        format!("\nswarm: {swarm}")
-      } else if let Some(server) = server_name {
-        format!("\nserver: {server}")
-      } else {
-        String::new()
-      };
-      format!(
-        "📦Deployment {name} is now {to_state}{target}\nprevious: {from}\n{link}",
-      )
-    }
-    AlertData::ContainerUnhealthy {
-      id,
-      name,
-      server_id: _server_id,
-      server_name,
-      swarm_id: _swarm_id,
-      swarm_name,
-    } => {
-      let link = resource_link(ResourceTargetVariant::Deployment, id);
-      let target = if let Some(swarm) = swarm_name {
-        format!("\nswarm: {swarm}")
-      } else if let Some(server) = server_name {
-        format!("\nserver: {server}")
-      } else {
-        String::new()
-      };
-      let reason = unhealthy_reason(swarm_name);
-      match alert.level {
-        SeverityLevel::Ok => format!(
-          "{level} | Deployment {name} is healthy again{target}\n{link}"
-        ),
-        _ => format!(
-          "{level} | Deployment {name} is unhealthy 🤒 ({reason}){target}\n{link}"
-        ),
-      }
-    }
-    AlertData::DeploymentImageUpdateAvailable {
-      id,
-      name,
-      swarm_id: _swarm_id,
-      swarm_name,
-      server_id: _server_id,
-      server_name,
-      image,
-    } => {
-      let link = resource_link(ResourceTargetVariant::Deployment, id);
-      let target = if let Some(swarm) = swarm_name {
-        format!("\nswarm: {swarm}")
-      } else if let Some(server) = server_name {
-        format!("\nserver: {server}")
-      } else {
-        String::new()
-      };
-      format!(
-        "⬆ Deployment {name} has an update available{target}\nimage: {image}\n{link}",
-      )
-    }
-    AlertData::DeploymentAutoUpdated {
-      id,
-      name,
-      swarm_id: _swarm_id,
-      swarm_name,
-      server_id: _server_id,
-      server_name,
-      image,
-    } => {
-      let link = resource_link(ResourceTargetVariant::Deployment, id);
-      let target = if let Some(swarm) = swarm_name {
-        format!("\nswarm: {swarm}")
-      } else if let Some(server) = server_name {
-        format!("\nserver: {server}")
-      } else {
-        String::new()
-      };
-      format!(
-        "⬆ Deployment {name} was updated automatically{target}\nimage: {image}\n{link}",
-      )
-    }
-    AlertData::StackStateChange {
-      id,
-      name,
-      swarm_id: _swarm_id,
-      swarm_name,
-      server_id: _server_id,
-      server_name,
-      from,
-      to,
-    } => {
-      let link = resource_link(ResourceTargetVariant::Stack, id);
-      let to_state = fmt_stack_state(to);
-      let target = if let Some(swarm) = swarm_name {
-        format!("\nswarm: {swarm}")
-      } else if let Some(server) = server_name {
-        format!("\nserver: {server}")
-      } else {
-        String::new()
-      };
-      format!(
-        "🥞 Stack {name} is now {to_state}{target}\nprevious: {from}\n{link}",
-      )
-    }
-    AlertData::StackUnhealthy {
-      id,
-      name,
-      server_id: _server_id,
-      server_name,
-      swarm_id: _swarm_id,
-      swarm_name,
-      services,
-    } => {
-      let link = resource_link(ResourceTargetVariant::Stack, id);
-      let target = if let Some(swarm) = swarm_name {
-        format!("\nswarm: {swarm}")
-      } else if let Some(server) = server_name {
-        format!("\nserver: {server}")
-      } else {
-        String::new()
-      };
-      let reason = unhealthy_reason(swarm_name);
-      match alert.level {
-        SeverityLevel::Ok => format!(
-          "{level} | Stack {name} is healthy again{target}\n{link}"
-        ),
-        _ => {
-          let services = services.join(", ");
-          format!(
-            "{level} | Stack {name} has unhealthy services 🤒 ({reason}){target}\nservices: {services}\n{link}"
-          )
-        }
-      }
-    }
-    AlertData::StackImageUpdateAvailable {
-      id,
-      name,
-      swarm_id: _swarm_id,
-      swarm_name,
-      server_id: _server_id,
-      server_name,
-      service,
-      image,
-    } => {
-      let link = resource_link(ResourceTargetVariant::Stack, id);
-      let target = if let Some(swarm) = swarm_name {
-        format!("\nswarm: {swarm}")
-      } else if let Some(server) = server_name {
-        format!("\nserver: {server}")
-      } else {
-        String::new()
-      };
-      format!(
-        "⬆ Stack {name} has an update available{target}\nservice: {service}\nimage: {image}\n{link}",
-      )
-    }
-    AlertData::StackAutoUpdated {
-      id,
-      name,
-      swarm_id: _swarm_id,
-      swarm_name,
-      server_id: _server_id,
-      server_name,
-      images,
-    } => {
-      let link = resource_link(ResourceTargetVariant::Stack, id);
-      let images_label =
-        if images.len() > 1 { "images" } else { "image" };
-      let images_str = images.join(", ");
-      let target = if let Some(swarm) = swarm_name {
-        format!("\nswarm: {swarm}")
-      } else if let Some(server) = server_name {
-        format!("\nserver: {server}")
-      } else {
-        String::new()
-      };
-      format!(
-        "⬆ Stack {name} was updated automatically ⏫{target}\n{images_label}: {images_str}\n{link}",
-      )
-    }
-    AlertData::AwsBuilderTerminationFailed {
-      instance_id,
-      message,
-    } => {
-      format!(
-        "{level} | Failed to terminate AWS builder instance\ninstance id: {instance_id}\n{message}",
-      )
-    }
-    AlertData::ResourceSyncPendingUpdates { id, name } => {
-      let link =
-        resource_link(ResourceTargetVariant::ResourceSync, id);
-      format!(
-        "{level} | Pending resource sync updates on {name}\n{link}",
-      )
-    }
-    AlertData::BuildFailed { id, name, version } => {
-      let link = resource_link(ResourceTargetVariant::Build, id);
-      format!(
-        "{level} | Build {name} failed\nversion: v{version}\n{link}",
-      )
-    }
-    AlertData::RepoBuildFailed { id, name } => {
-      let link = resource_link(ResourceTargetVariant::Repo, id);
-      format!("{level} | Repo build for {name} failed\n{link}",)
-    }
-    AlertData::ProcedureFailed { id, name } => {
-      let link = resource_link(ResourceTargetVariant::Procedure, id);
-      format!("{level} | Procedure {name} failed\n{link}")
-    }
-    AlertData::ActionFailed { id, name } => {
-      let link = resource_link(ResourceTargetVariant::Action, id);
-      format!("{level} | Action {name} failed\n{link}")
-    }
-    AlertData::ScheduleRun {
-      resource_type,
-      id,
-      name,
-    } => {
-      let link = resource_link(*resource_type, id);
-      format!(
-        "{level} | {name} ({resource_type}) | Scheduled run started 🕝\n{link}"
-      )
-    }
-    AlertData::Custom { message, details } => {
-      format!(
-        "{level} | {message}{}",
-        if details.is_empty() {
-          String::new()
-        } else {
-          format!("\n{details}")
-        }
-      )
-    }
-    AlertData::None {} => Default::default(),
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn only_rate_limits_and_server_errors_are_retried() {
+    for (status, retry) in [
+      (429u16, true),
+      (500, true),
+      (503, true),
+      (400, false),
+      (404, false),
+    ] {
+      let e = SendStatusError::error(status, String::from("failed"))
+        .context("Failed to send alert to Slack Alerter a");
+      assert_eq!(is_retryable(&e), retry, "{status}");
+    }
+    // A failed request without a response, eg. a bad url.
+    assert!(!is_retryable(&anyhow!("Failed to send message")));
+  }
+
+  #[test]
+  fn slack_response_status_is_read_from_its_error() {
+    let e =
+      anyhow!("status: 429 Too Many Requests | text: rate_limited")
+        .context("Failed to send message");
+    assert_eq!(slack::response_status(&e), Some(429));
+    assert_eq!(
+      slack::response_status(&anyhow!("error sending request")),
+      None
+    );
+  }
 
   const RAW: &str = "https://hooks.example.com/services/T000/B000/XXSECRETXX?token=hunter2";
 
