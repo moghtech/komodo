@@ -208,11 +208,25 @@ impl Log {
     }
   }
 
+  /// Replaces each secret value with its `<NAME>` placeholder,
+  /// longest value first: a secret replaced before a longer one
+  /// containing it leaves the rest of the longer one in plaintext.
   #[cfg(feature = "svi")]
-  pub fn sanitize(&mut self, replacers: &Vec<(String, String)>) {
-    self.command = svi::replace_in_string(&self.command, replacers);
-    self.stdout = svi::replace_in_string(&self.stdout, replacers);
-    self.stderr = svi::replace_in_string(&self.stderr, replacers);
+  pub fn sanitize(&mut self, replacers: &[(String, String)]) {
+    // Empty values would put the placeholder between every char.
+    let mut replacers = replacers
+      .iter()
+      .filter(|(value, _)| !value.is_empty())
+      .collect::<Vec<_>>();
+    replacers.sort_by(|a, b| {
+      b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b))
+    });
+    let replace = |text: &str| {
+      svi::replace_in_string(text, replacers.iter().copied())
+    };
+    self.command = replace(&self.command);
+    self.stdout = replace(&self.stdout);
+    self.stderr = replace(&self.stderr);
   }
 }
 
@@ -241,4 +255,27 @@ pub enum UpdateStatus {
   /// The run is complete
   #[default]
   Complete,
+}
+
+#[cfg(all(test, feature = "svi"))]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn sanitize_replaces_longest_secret_first() {
+    let mut log = Log {
+      command: String::from("login admin admin:hash"),
+      stdout: String::from("admin:hash"),
+      stderr: String::from("admin"),
+      ..Default::default()
+    };
+    log.sanitize(&[
+      (String::from("admin"), String::from("USER")),
+      (String::from("admin:hash"), String::from("AUTH")),
+      (String::new(), String::from("EMPTY")),
+    ]);
+    assert_eq!(log.command, "login <USER> <AUTH>");
+    assert_eq!(log.stdout, "<AUTH>");
+    assert_eq!(log.stderr, "<USER>");
+  }
 }

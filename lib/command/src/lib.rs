@@ -93,11 +93,41 @@ pub async fn run_komodo_command_with_sanitization(
   }?;
 
   // Sanitize the command and output
-  log.command = svi::replace_in_string(&log.command, replacers);
-  log.stdout = svi::replace_in_string(&log.stdout, replacers);
-  log.stderr = svi::replace_in_string(&log.stderr, replacers);
+  log.command = replace_secrets(&log.command, replacers);
+  log.stdout = replace_secrets(&log.stdout, replacers);
+  log.stderr = replace_secrets(&log.stderr, replacers);
 
   Some(log)
+}
+
+/// Replaces each secret value in `text` with its `<NAME>`
+/// placeholder, like [svi::replace_in_string], but longest value
+/// first. The replacers come out of sets, in any order, and a secret
+/// replaced before a longer one containing it (`admin` before
+/// `admin:<password hash>`) leaves the rest of the longer one in
+/// plaintext.
+pub fn replace_secrets<'a>(
+  text: &str,
+  replacers: impl IntoIterator<Item = &'a (String, String)>,
+) -> String {
+  svi::replace_in_string(text, longest_first(replacers))
+}
+
+/// The replacers to apply in order, longest value first. Empty
+/// values are left out: they would put the placeholder between
+/// every char.
+fn longest_first<'a>(
+  replacers: impl IntoIterator<Item = &'a (String, String)>,
+) -> Vec<&'a (String, String)> {
+  let mut replacers = replacers
+    .into_iter()
+    .filter(|(value, _)| !value.is_empty())
+    .collect::<Vec<_>>();
+  // Equal lengths are ordered too, so the result
+  // never depends on the order they came in.
+  replacers
+    .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+  replacers
 }
 
 pub fn output_into_log(
@@ -317,6 +347,72 @@ mod tests {
   use tokio_util::sync::CancellationToken;
 
   use super::*;
+
+  fn replacers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+      .iter()
+      .map(|(value, name)| (value.to_string(), name.to_string()))
+      .collect()
+  }
+
+  /// A secret contained in another is replaced after it, whatever
+  /// order the replacers come in, so none of the longer one stays.
+  #[test]
+  fn secrets_are_replaced_longest_first() {
+    let user = ("admin", "BASIC_AUTH_USER");
+    let auth = ("admin:$apr1$Qx..$hash", "BASIC_AUTH");
+    let text = "user admin, auth admin:$apr1$Qx..$hash";
+    let expected = "user <BASIC_AUTH_USER>, auth <BASIC_AUTH>";
+    assert_eq!(
+      replace_secrets(text, &replacers(&[user, auth])),
+      expected
+    );
+    assert_eq!(
+      replace_secrets(text, &replacers(&[auth, user])),
+      expected
+    );
+    // The interpolator hands them over in a set.
+    let set = replacers(&[user, auth])
+      .into_iter()
+      .collect::<std::collections::HashSet<_>>();
+    assert_eq!(replace_secrets(text, &set), expected);
+  }
+
+  #[test]
+  fn empty_secret_values_are_skipped() {
+    assert_eq!(
+      replace_secrets(
+        "abc hunter2",
+        &replacers(&[("", "EMPTY"), ("hunter2", "PASSWORD")])
+      ),
+      "abc <PASSWORD>"
+    );
+  }
+
+  /// The command, stdout and stderr of a command log are all
+  /// sanitized longest first.
+  #[tokio::test]
+  async fn command_logs_are_sanitized_longest_first() {
+    let log = run_komodo_command_with_sanitization(
+      "Echo",
+      "echo id=key-id creds=key-id:key-secret; echo key-id:key-secret >&2",
+      CommandOptions::default(),
+      KomodoCommandMode::Shell,
+      &replacers(&[
+        ("key-id", "ACCESS_KEY_ID"),
+        ("key-id:key-secret", "CREDENTIALS"),
+      ]),
+    )
+    .await
+    .unwrap();
+    assert!(log.success, "{log:?}");
+    assert_eq!(
+      log.stdout.trim(),
+      "id=<ACCESS_KEY_ID> creds=<CREDENTIALS>"
+    );
+    assert_eq!(log.stderr.trim(), "<CREDENTIALS>");
+    assert!(!log.command.contains("key-secret"), "{}", log.command);
+  }
 
   /// On timeout, a backgrounded grandchild (here `sleep 31337`, started
   /// with `&` so it is not the direct child of our spawned shell) must be

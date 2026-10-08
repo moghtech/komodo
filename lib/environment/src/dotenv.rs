@@ -11,7 +11,8 @@
 //!
 //! - `KEY=VALUE` and `KEY: VALUE`, with an optional `export ` prefix.
 //!   Spaces around the key and the separator are ignored.
-//! - Blank lines, and lines starting with `#`, are skipped.
+//! - Blank lines, and lines starting with `#`, are skipped. So is a
+//!   UTF-8 byte order mark at the start of the file.
 //! - A key alone on its line is taken from the shell environment.
 //! - Unquoted values end at the line end, or at ` #` (inline comment),
 //!   are trimmed, and have variables expanded.
@@ -58,6 +59,11 @@ pub fn parse_env(
   env: &mut Vec<(String, String)>,
   shell: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<()> {
+  // Editors on Windows often start a UTF-8 file with a byte order
+  // mark, which compose skips. Kept, it would be part of the first
+  // key (or stop the first line being read as a comment).
+  let contents =
+    contents.strip_prefix('\u{feff}').unwrap_or(contents);
   let contents = contents.replace("\r\n", "\n");
   let mut rest = contents.as_str();
   let mut line = 1;
@@ -489,6 +495,25 @@ mod tests {
     assert_eq!(get(&env, "V"), "unset");
     assert_eq!(get(&env, "W"), "plus");
     assert_eq!(get(&env, "X"), "");
+  }
+
+  #[test]
+  fn leading_byte_order_mark_is_skipped() {
+    let env = parse("\u{feff}APP_PORT=8080\r\nB=2\r\n");
+    assert_eq!(get(&env, "APP_PORT"), "8080");
+    assert_eq!(get(&env, "B"), "2");
+    // A first line comment is still a comment.
+    let env = parse("\u{feff}# comment\nA=1\n");
+    assert_eq!(env, vec![(String::from("A"), String::from("1"))]);
+    // Only at the start of the file, like compose.
+    let env = parse("A=1\nB=\u{feff}x\n");
+    assert_eq!(get(&env, "B"), "\u{feff}x");
+    assert!(
+      parse_with("A=1\n\u{feff}C=3\n", &[])
+        .unwrap_err()
+        .to_string()
+        .contains("unexpected character '\\u{feff}'")
+    );
   }
 
   #[test]
