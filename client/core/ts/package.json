@@ -13,7 +13,7 @@
     "build": "tsc"
   },
   "dependencies": {
-    "mogh_auth_client": "^7.0.0"
+    "mogh_auth_client": "^7.0.1"
   },
   "devDependencies": {
     "typescript": "^7.0.2"
