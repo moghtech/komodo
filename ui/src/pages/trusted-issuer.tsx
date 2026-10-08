@@ -25,8 +25,8 @@ export default function TrustedIssuer() {
 function IssuerPage() {
   const id = useParams().id as string;
   // The back button leads to the Settings Login tab.
-  const [_, setSettingsView] = useSettingsView();
-  useEffect(() => setSettingsView("Login"), []);
+  const [, setSettingsView] = useSettingsView();
+  useEffect(() => setSettingsView("Login"), [setSettingsView]);
   const groups = useRead("ListUserGroups", {}).data;
   const name = useTrustedIssuers().data?.find((item) => item.issuer.id === id)
     ?.issuer.name;

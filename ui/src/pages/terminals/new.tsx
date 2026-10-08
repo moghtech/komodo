@@ -249,8 +249,11 @@ function CreateServerTerminal({
   };
   useEffect(() => {
     if (changed) return;
-    setServer(firstServer);
-  }, [opened, firstServer]);
+    // Use the raw setter here: the wrapped one marks the value
+    // as user-changed, which would block applying the default
+    // when the list query resolves after mount.
+    _setServer(firstServer);
+  }, [opened, firstServer, changed]);
   return (
     <CreateTerminalLayout
       type={type}
@@ -312,8 +315,8 @@ function CreateContainerTerminal({
     // Use the raw setter here: the wrapped one marks the value
     // as user-changed, which would block applying the default
     // when the list query resolves after mount.
-    _setParams({ ...params, server: firstServer });
-  }, [opened, firstServer]);
+    _setParams((params) => ({ ...params, server: firstServer }));
+  }, [opened, firstServer, changed]);
   return (
     <CreateTerminalLayout
       type={type}
@@ -399,8 +402,8 @@ function CreateStackServiceTerminal({
     // Use the raw setter here: the wrapped one marks the value
     // as user-changed, which would block applying the default
     // when the list query resolves after mount.
-    _setParams({ ...params, stack: firstStack });
-  }, [opened, firstStack]);
+    _setParams((params) => ({ ...params, stack: firstStack }));
+  }, [opened, firstStack, changed]);
   return (
     <CreateTerminalLayout
       type={type}
@@ -486,8 +489,11 @@ function CreateDeploymentTerminal({
   };
   useEffect(() => {
     if (changed) return;
-    setDeployment(firstDeployment);
-  }, [opened, firstDeployment]);
+    // Use the raw setter here: the wrapped one marks the value
+    // as user-changed, which would block applying the default
+    // when the list query resolves after mount.
+    _setDeployment(firstDeployment);
+  }, [opened, firstDeployment, changed]);
   return (
     <CreateTerminalLayout
       type={type}

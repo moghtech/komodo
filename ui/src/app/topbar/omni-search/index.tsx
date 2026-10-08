@@ -7,7 +7,7 @@ import classes from "./index.module.scss";
 import { useLocalStorage } from "@mantine/hooks";
 import { useState } from "react";
 
-export default function OmniSearch({}: {}) {
+export default function OmniSearch() {
   const [opened, setOpened] = useState(false);
   const { search, setSearch, actions, spotlight, spotlightStore } =
     useOmniSearch(opened);

@@ -75,12 +75,13 @@ export default function ResourceSelector({
   );
 
   const resources = useMemo(
-    () =>
-      (__resources?.filter(
+    (): Types.ResourceListItem<unknown>[] =>
+      __resources?.filter(
         (r) =>
-          (!state || (r.info as any).state === state) &&
+          // Only the infos of some resource types have a state.
+          (!state || (r.info as { state?: unknown }).state === state) &&
           (!excludeIds || r.id === selected || !excludeIds?.includes(r.id)),
-      ) ?? []) as Array<Types.ResourceListItem<any>>,
+      ) ?? [],
     [__resources, state, excludeIds, selected],
   );
 
@@ -90,6 +91,7 @@ export default function ResourceSelector({
     // which can leave nothing selected. Select the first option
     // whenever newly settled options render.
     combobox.selectFirstOption();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- combobox (Mantine's useCombobox) is a new object every render, depending on it would reset the highlighted option on every render
   }, [resources]);
 
   const name = selectedResource?.name;

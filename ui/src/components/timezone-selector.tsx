@@ -11,7 +11,6 @@ export interface TimezoneSelectorProps extends Omit<SelectProps, "onChange"> {
 export default function TimezoneSelector({
   timezone,
   onChange,
-  disabled,
   ...selectProps
 }: TimezoneSelectorProps) {
   const coreTz = useRead("GetCoreInfo", {}).data?.timezone || "Core TZ";

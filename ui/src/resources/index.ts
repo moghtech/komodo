@@ -58,11 +58,23 @@ export const ResourceComponents: {
 
 type IdComponent = React.FC<{ id: string }>;
 
+/**
+ * A type depending on the resource type (its config, info, list item
+ * info, query specifics or sort field), where the resource type is only
+ * known at runtime: the `ResourceComponents` map, `List${type}s` requests.
+ * TypeScript can't pair these with a resource type known at runtime.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- the per resource type types can't be paired with a resource type only known at runtime
+export type ResourceTypeDependent = any;
+
+/** The `List<Type>s` query of any resource type. */
+export type AnyResourceQuery = Types.ResourceQuery<ResourceTypeDependent>;
+
 export interface RequiredResourceComponents<
-  Config = any,
-  Info = any,
-  ListItemInfo = any,
-  ResourceQuerySpecifics = any,
+  Config = ResourceTypeDependent,
+  Info = ResourceTypeDependent,
+  ListItemInfo = ResourceTypeDependent,
+  ResourceQuerySpecifics = ResourceTypeDependent,
 > {
   useList: (
     query?: Types.ResourceQuery<ResourceQuerySpecifics>,

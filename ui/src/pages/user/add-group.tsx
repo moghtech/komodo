@@ -70,14 +70,18 @@ export default function UserAddUserGroup({
           placeholder="search..."
         />
         <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((group) => (
-            <Combobox.Option key={group._id?.$oid!} value={group._id?.$oid!}>
-              <Group gap="xs">
-                <ICONS.UserGroup size="1rem" />
-                <Text>{group.name}</Text>
-              </Group>
-            </Combobox.Option>
-          ))}
+          {filtered.map((group) => {
+            const groupId = group._id?.$oid;
+            if (groupId === undefined) return null;
+            return (
+              <Combobox.Option key={groupId} value={groupId}>
+                <Group gap="xs">
+                  <ICONS.UserGroup size="1rem" />
+                  <Text>{group.name}</Text>
+                </Group>
+              </Combobox.Option>
+            );
+          })}
           {filtered.length === 0 && (
             <Combobox.Empty>No results.</Combobox.Empty>
           )}

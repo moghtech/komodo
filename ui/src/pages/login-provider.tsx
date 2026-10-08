@@ -28,8 +28,8 @@ export default function LoginProvider() {
 function ProviderPage() {
   const id = useParams().id as string;
   // The back button leads to the Settings Login tab.
-  const [_, setSettingsView] = useSettingsView();
-  useEffect(() => setSettingsView("Login"), []);
+  const [, setSettingsView] = useSettingsView();
+  useEffect(() => setSettingsView("Login"), [setSettingsView]);
   const name = useExternalLoginProviders().data?.find(
     (item) => item.provider.id === id,
   )?.provider.name;

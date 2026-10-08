@@ -18,7 +18,7 @@ export default function SecretSelector({
   ...comboboxProps
 }: SecretSelectorProps) {
   const nav = useNavigate();
-  const [_, setSettingsView] = useSettingsView();
+  const [, setSettingsView] = useSettingsView();
   const { search, setSearch, combobox } = useSearchCombobox({
     disableSelectFirst: true,
   });

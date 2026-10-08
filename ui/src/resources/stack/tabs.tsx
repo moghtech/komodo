@@ -85,20 +85,14 @@ export default function StackTabs({ id }: { id: string }) {
         icon: ICONS.Terminal,
       },
     ],
-    [
-      hideInfo,
-      specificLogs,
-      hideLogs,
-      specificTerminal,
-      terminalDisabled,
-    ],
+    [hideInfo, hideLogs, specificTerminal, terminalDisabled],
   );
 
   const Selector = (
     <MobileFriendlyTabsSelector
       tabs={tabs}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as StackTabsView)}
     />
   );
 

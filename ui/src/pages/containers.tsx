@@ -51,24 +51,25 @@ export default function Containers() {
     setPage(0);
   }, [selectedServers, tags, sort.sort_by, sort.sort_desc]);
 
-  const containers =
-    useRead(
-      "ListAllContainers",
-      {
-        terms,
-        servers: selectedServers,
-        tags,
-        page,
-        sort_by: sort.sort_by,
-        sort_desc: sort.sort_desc,
-      },
-      {
-        refetchInterval: 15_000,
-        // Keep the previous rows visible while fetching after a query key
-        // change (page / sort / search / filters) to prevent table flashing.
-        placeholderData: keepPreviousData,
-      },
-    ).data ?? [];
+  const containersData = useRead(
+    "ListAllContainers",
+    {
+      terms,
+      servers: selectedServers,
+      tags,
+      page,
+      sort_by: sort.sort_by,
+      sort_desc: sort.sort_desc,
+    },
+    {
+      refetchInterval: 15_000,
+      // Keep the previous rows visible while fetching after a query key
+      // change (page / sort / search / filters) to prevent table flashing.
+      placeholderData: keepPreviousData,
+    },
+  ).data;
+  // A stable empty list while loading, for the table memo below.
+  const containers = useMemo(() => containersData ?? [], [containersData]);
 
   const Table = useMemo(() => {
     return (

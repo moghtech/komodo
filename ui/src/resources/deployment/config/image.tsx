@@ -34,16 +34,16 @@ export default function DeploymentImageConfig({
         disabled={disabled}
         onSelect={(type) =>
           setUpdate({
-            image: {
-              type: type,
-              params:
-                type === "Image"
-                  ? { image: "" }
-                  : ({
+            image:
+              type === "Image"
+                ? { type, params: { image: "" } }
+                : {
+                    type,
+                    params: {
                       build_id: "",
                       version: { major: 0, minor: 0, patch: 0 },
-                    } as any),
-            },
+                    },
+                  },
           })
         }
       />

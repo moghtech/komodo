@@ -246,8 +246,8 @@ function DockerBatchExecutionsModal({
                 const [server, name] = splitDockerResource(resource);
                 execute(
                   type === "Container"
-                    ? ({ server, container: name } as any)
-                    : ({ server, name } as any),
+                    ? { server, container: name }
+                    : { server, name },
                 );
               }
               if (isDelete) {

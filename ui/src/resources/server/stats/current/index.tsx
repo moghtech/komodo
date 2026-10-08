@@ -17,11 +17,8 @@ export default function ServerCurrentStats({
   stats: Types.SystemStats | undefined;
 }) {
   const server = useFullServer(id);
-  const usedDisk = stats?.disks.reduce((acc, curr) => (acc += curr.used_gb), 0);
-  const totalDisk = stats?.disks.reduce(
-    (acc, curr) => (acc += curr.total_gb),
-    0,
-  );
+  const usedDisk = stats?.disks.reduce((acc, curr) => acc + curr.used_gb, 0);
+  const totalDisk = stats?.disks.reduce((acc, curr) => acc + curr.total_gb, 0);
   return (
     <Section title="Current" icon={<Clock size="1.3rem" />}>
       <Group align="stretch">

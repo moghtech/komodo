@@ -1,7 +1,9 @@
 import { Group, Stack, StackProps } from "@mantine/core";
 import {
+  AnyResourceQuery,
   RequiredResourceComponents,
   ResourceComponents,
+  ResourceTypeDependent,
   UsableResource,
 } from ".";
 import ResourceNotFound from "./not-found";
@@ -18,7 +20,6 @@ import {
   useTemplatesQueryBehavior,
   useCanCreate,
 } from "@/lib/hooks";
-import { Types } from "komodo_client";
 import ServerShowStats from "./server/show-stats";
 import ExportToml from "@/components/export-toml";
 
@@ -27,9 +28,8 @@ export interface ResourceTableProps extends StackProps {
   showTagsQuery?: boolean;
   showTemplateQuery?: boolean;
   showAvailableUpdatesQuery?: boolean;
-  onQueryChange?: (query: Types.ResourceQuery<any>) => void;
   newProps?: Parameters<RequiredResourceComponents["New"]>[0];
-  specific?: any;
+  specific?: AnyResourceQuery["specific"];
 }
 
 export default function ResourceTable({
@@ -37,7 +37,6 @@ export default function ResourceTable({
   showTagsQuery,
   showTemplateQuery,
   showAvailableUpdatesQuery,
-  onQueryChange,
   newProps,
   specific,
   ...stackProps
@@ -72,8 +71,8 @@ export default function ResourceTable({
     [type],
   );
 
-  const query: Types.ResourceQuery<any> = useMemo(() => {
-    const query = {
+  const query: AnyResourceQuery = useMemo(
+    () => ({
       terms,
       tags: showTagsQuery ? tags : undefined,
       templates: showTemplateQuery ? templates : undefined,
@@ -81,39 +80,39 @@ export default function ResourceTable({
         showAvailableUpdatesQuery && (type === "Stack" || type === "Deployment")
           ? { update_available: filterUpdateAvailable, ...specific }
           : specific,
-    };
-    onQueryChange?.(query);
-    return query;
-  }, [
-    type,
-    terms,
-    showTagsQuery,
-    tags,
-    showTemplateQuery,
-    templates,
-    showAvailableUpdatesQuery,
-    filterUpdateAvailable,
-    specific,
-  ]);
+    }),
+    [
+      type,
+      terms,
+      showTagsQuery,
+      tags,
+      showTemplateQuery,
+      templates,
+      showAvailableUpdatesQuery,
+      filterUpdateAvailable,
+      specific,
+    ],
+  );
 
-  const resources =
-    useRead(
-      `List${type}s`,
-      {
-        query,
-        page,
-        sort_by: sort.sort_by as any,
-        sort_desc: sort.sort_desc,
-      },
-      {
-        refetchInterval: 15_000,
-        // Keep the previous rows visible while fetching after a query key
-        // change (page / sort / search / filters) to prevent table flashing.
-        // Must NOT keep them across a change of resource type.
-        placeholderData: (prev, prevQuery) =>
-          prevQuery?.queryKey[0] === `List${type}s` ? prev : undefined,
-      },
-    ).data ?? [];
+  const resourcesData = useRead(
+    `List${type}s`,
+    {
+      query,
+      page,
+      sort_by: sort.sort_by as ResourceTypeDependent,
+      sort_desc: sort.sort_desc,
+    },
+    {
+      refetchInterval: 15_000,
+      // Keep the previous rows visible while fetching after a query key
+      // change (page / sort / search / filters) to prevent table flashing.
+      // Must NOT keep them across a change of resource type.
+      placeholderData: (prev, prevQuery) =>
+        prevQuery?.queryKey[0] === `List${type}s` ? prev : undefined,
+    },
+  ).data;
+  // A stable empty list while loading, for the table memo below.
+  const resources = useMemo(() => resourcesData ?? [], [resourcesData]);
 
   // Set to page 0 whenever the resource type, any filter,
   // or the sort changes, otherwise the query can point past
@@ -138,7 +137,7 @@ export default function ResourceTable({
       ) : (
         <TableSkeleton />
       ),
-    [resources, setSort],
+    [RC, resources, setSort],
   );
 
   if (!RC) {

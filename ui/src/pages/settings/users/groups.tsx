@@ -25,7 +25,7 @@ export default function SettingsUserGroups({
       <Group>
         <NewUserGroup />
         <SearchInput value={search} onSearch={setSearch} />
-        <ExportToml userGroups={groups?.map((g) => g._id?.$oid!)} />
+        <ExportToml userGroups={groups?.flatMap((g) => g._id?.$oid ?? [])} />
       </Group>
       <DataTable
         tableKey="user-groups"

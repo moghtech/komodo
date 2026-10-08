@@ -104,7 +104,9 @@ export default function NewApiKey({ userId }: { userId?: string }) {
                 <Text>Expiry</Text>
                 <Select
                   value={expires}
-                  onChange={(expires) => expires && setExpires(expires as any)}
+                  onChange={(expires) =>
+                    expires && setExpires(expires as ExpiresOptions)
+                  }
                   data={Object.keys(expiresOptions)}
                   w={{ base: 200, lg: 300 }}
                 />

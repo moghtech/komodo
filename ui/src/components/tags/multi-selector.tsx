@@ -1,5 +1,6 @@
 import { useRead } from "@/lib/hooks";
 import { ComboboxProps, Group } from "@mantine/core";
+import { Types } from "komodo_client";
 import TagSelector from "./selector";
 import Tags from ".";
 import { CircleMinus } from "lucide-react";
@@ -25,9 +26,11 @@ export default function TagMultiSelector({
   ...props
 }: TagMultiSelectorProps) {
   const tags = useRead("ListTags", {}).data;
-  const otherTags = tags?.filter(
-    (tag) => !value.includes(useName ? tag.name : tag._id?.$oid!),
-  );
+  const tagValue = (tag: Types.Tag) => (useName ? tag.name : tag._id?.$oid);
+  const otherTags = tags?.filter((tag) => {
+    const v = tagValue(tag);
+    return v === undefined || !value.includes(v);
+  });
 
   return (
     <Group>
@@ -45,10 +48,9 @@ export default function TagMultiSelector({
       <Tags
         tagIds={
           tags
-            ?.filter((tag) =>
-              value.includes(useName ? tag.name : tag._id?.$oid!),
-            )
-            .map((tag) => (useName ? tag.name : tag._id?.$oid!)) ?? []
+            ?.map(tagValue)
+            .filter((v): v is string => v !== undefined && value.includes(v)) ??
+          []
         }
         onBadgeClick={
           disabled

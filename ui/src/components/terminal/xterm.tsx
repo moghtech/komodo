@@ -1,6 +1,6 @@
 import { Box, useComputedColorScheme } from "@mantine/core";
 import { useEffect, useMemo, useRef } from "react";
-import { ITheme } from "@xterm/xterm";
+import type { ITheme, Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { useXTerm, UseXTermProps } from "react-xtermjs";
 import { TerminalCallbacks } from "komodo_client";
@@ -19,6 +19,11 @@ const DARK_THEME: ITheme = {
   cursor: "#FFFFFF",
   selectionBackground: "#B4BFD6",
   scrollbarSliderBackground: "#232528",
+};
+
+/** The private xterm internals holding the scrolling viewport element. */
+type XTermInternals = {
+  _core?: { viewport?: { _viewportElement?: HTMLDivElement } };
 };
 
 export default function Terminal({
@@ -68,6 +73,8 @@ export default function Terminal({
     wsRef.current.send(buf);
   };
 
+  // Refits (and focuses) the terminal when it is shown / hidden.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- only on show / hide, a new terminal instance is fitted when its websocket opens (on_open)
   useEffect(resize, [selected]);
 
   const params: UseXTermProps = useMemo(
@@ -88,14 +95,15 @@ export default function Terminal({
       },
       addons: [fitRef.current],
     }),
+    // useXTerm registers the listeners once per terminal.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- useXTerm recreates the terminal whenever the options / addons change, so only the theme may change them
     [theme],
   );
 
   const { instance: term, ref: termRef } = useXTerm(params);
 
-  const viewport = (term as any)?._core?.viewport?._viewportElement as
-    | HTMLDivElement
-    | undefined;
+  const viewport = (term as (XTerm & XTermInternals) | null)?._core?.viewport
+    ?._viewportElement;
 
   useEffect(() => {
     if (!term || !viewport) return;
@@ -113,7 +121,7 @@ export default function Terminal({
       delta = 0;
     }, 100);
     return () => clearInterval(int);
-  }, [term, termRef.current]);
+  }, [term, viewport]);
 
   useEffect(() => {
     if (!selected || !term) return;
@@ -127,7 +135,7 @@ export default function Terminal({
         // console.log("Logged into terminal");
       },
       on_open: resize,
-      on_message: (e: MessageEvent<any>) => {
+      on_message: (e: MessageEvent<unknown>) => {
         // Core sends errors / exit notices as text frames,
         // the PTY output as binary frames.
         const data =
@@ -139,10 +147,10 @@ export default function Terminal({
             viewport.scrollTop = viewport.scrollHeight - viewport.clientHeight;
           }
           clearTimeout(debounce);
-          debounce = setTimeout(() => {
+          debounce = window.setTimeout(() => {
             if (!viewport) return;
             viewport.scrollTop = viewport.scrollHeight - viewport.clientHeight;
-          }, 500) as any;
+          }, 500);
         });
       },
       on_close: () => {
@@ -160,9 +168,10 @@ export default function Terminal({
       ws.close();
       wsRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- resize (on_open) is recreated every render, depending on it would reconnect every render. It only closes over term, a dependency
   }, [term, viewport, makeWs, selected, _reconnect]);
 
-  useEffect(() => term?.clear(), [_clear]);
+  useEffect(() => term?.clear(), [_clear, term]);
 
   return (
     <Box

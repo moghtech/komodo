@@ -26,10 +26,12 @@ export function useUserTargetPermissions(userTarget: Types.UserTarget) {
       );
     }
     return permissions;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- allResources is a new object every render, its resource arrays are the dependencies
   }, [
     userTarget,
     allPermissions,
     // Diff against resource arrays individually
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a fixed set of resource arrays, so the dependency count never changes
     ...Object.values(allResources),
   ]);
 

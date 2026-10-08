@@ -7,7 +7,8 @@ export interface AccountSelectorProps extends Omit<SelectProps, "onSelect"> {
   type: "Server" | "Builder" | "None";
   id?: string;
   accountType: "git" | "docker";
-  provider: string;
+  /** Unset (eg. no registry chosen yet) matches no accounts. */
+  provider: string | undefined;
   selected: string | undefined;
   onSelect: (id: string) => void;
   placeholder?: string;
@@ -22,7 +23,6 @@ export default function AccountSelector({
   provider,
   selected,
   onSelect,
-  placeholder,
   showLabel,
   ...selectProps
 }: AccountSelectorProps) {
@@ -64,8 +64,11 @@ export default function AccountSelector({
       disabled={disabled}
       data={accounts}
       w="fit-content"
-      placeholder="Select account"
       {...selectProps}
+      // Overrides any passed placeholder: the select always has a value
+      // ("None" when empty), so this only shows when the selected
+      // account isn't one of the options.
+      placeholder="Select account"
     />
   );
 }

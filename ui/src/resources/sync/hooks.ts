@@ -2,7 +2,7 @@ import { resourceSyncNoChanges } from "@/lib/utils";
 import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 
-type ResourceSyncTabsView = "Config" | "Info" | "Execute" | "Commit";
+export type ResourceSyncTabsView = "Config" | "Info" | "Execute" | "Commit";
 
 export function useResourceSyncTabsView(sync: Types.ResourceSync | undefined) {
   const [_view, setView] = useLocalStorage<ResourceSyncTabsView>({

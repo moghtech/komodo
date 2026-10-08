@@ -134,7 +134,7 @@ export default function SpecificPermissionsSection({
         ]}
       />
     );
-  }, [showAll, resourceType, permissions]);
+  }, [showAll, resourceType, permissions, update, userTarget]);
 
   return (
     <Section

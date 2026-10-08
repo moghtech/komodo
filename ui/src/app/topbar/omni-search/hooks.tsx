@@ -110,7 +110,7 @@ export function useOmniSearch(opened: boolean) {
 
   const user = useUser().data;
   const resources = useAllResources(debouncedTerms, 10, 15_000, opened);
-  const [_, setSettingsView] = useSettingsView();
+  const [, setSettingsView] = useSettingsView();
 
   const _actions = useMemo(() => {
     return [

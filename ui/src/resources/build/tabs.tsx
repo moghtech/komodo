@@ -58,7 +58,7 @@ export default function BuildTabs({ id }: { id: string }) {
     <MobileFriendlyTabsSelector
       tabs={tabsNoContent}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as BuildTabsView)}
     />
   );
 

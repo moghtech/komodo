@@ -9,11 +9,8 @@ export default function DeleteUserGroup({ group }: { group: Types.UserGroup }) {
   const nav = useNavigate();
   const inv = useInvalidate();
   const { mutateAsync: deleteGroup, isPending } = useWrite("DeleteUserGroup", {
-    onSuccess: () => {
-      inv(
-        ["ListUserGroups"],
-        ["GetUserGroup", { user_group: group._id?.$oid! }],
-      );
+    onSuccess: (_, { id }) => {
+      inv(["ListUserGroups"], ["GetUserGroup", { user_group: id }]);
       notifications.show({
         message: `Deleted User Group ${group.name}`,
         color: "green",
@@ -25,7 +22,10 @@ export default function DeleteUserGroup({ group }: { group: Types.UserGroup }) {
   return (
     <ConfirmModal
       icon={<ICONS.Delete size="1rem" />}
-      onConfirm={() => deleteGroup({ id: group._id?.$oid! })}
+      onConfirm={async () => {
+        const id = group._id?.$oid;
+        if (id) await deleteGroup({ id });
+      }}
       confirmText={group.name}
       loading={isPending}
       confirmProps={{ variant: "filled", color: "red" }}

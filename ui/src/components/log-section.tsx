@@ -71,7 +71,7 @@ export function LogSectionInner({
       ...targetParams(target),
       timestamps,
       tail: Number(tail),
-    } as any,
+    },
     { enabled: !terms.length, refetchInterval: poll ? 10_000 : undefined },
   );
 
@@ -87,7 +87,7 @@ export function LogSectionInner({
       combinator: Types.SearchCombinator.And,
       invert,
       timestamps,
-    } as any,
+    },
     { enabled: !!terms.length, refetchInterval: poll ? 10_000 : undefined },
   );
 

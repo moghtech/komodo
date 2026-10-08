@@ -24,7 +24,7 @@ export default function UserGroupAddUser({
   const users = useRead("ListUsers", {}).data?.filter(
     (user) =>
       // Only show users not already in group
-      !group?.users?.includes(user._id?.$oid!) &&
+      !group?.users?.some((id) => id === user._id?.$oid) &&
       // The groups of workload users are defined by their rule
       user.config.type !== "Workload",
   );
@@ -73,11 +73,15 @@ export default function UserGroupAddUser({
           placeholder="search..."
         />
         <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((user) => (
-            <Combobox.Option key={user._id?.$oid!} value={user._id?.$oid!}>
-              <UserAvatar userId={user._id?.$oid!} fz="md" />
-            </Combobox.Option>
-          ))}
+          {filtered.map((user) => {
+            const userId = user._id?.$oid;
+            if (userId === undefined) return null;
+            return (
+              <Combobox.Option key={userId} value={userId}>
+                <UserAvatar userId={userId} fz="md" />
+              </Combobox.Option>
+            );
+          })}
           {filtered.length === 0 && (
             <Combobox.Empty>No results.</Combobox.Empty>
           )}

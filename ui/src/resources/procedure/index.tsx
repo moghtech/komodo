@@ -106,7 +106,7 @@ export const ProcedureComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useProcedure(id)?.info.state;
+    const state = useProcedure(id)?.info.state;
     return <StatusBadge text={state} intent={procedureStateIntention(state)} />;
   },
   Info: {

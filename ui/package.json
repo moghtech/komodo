@@ -7,7 +7,10 @@
     "dev": "vite --host",
     "preview": "vite preview --host --port 5173",
     "build": "tsc && vite build",
-    "build-client": "cd ../client/core/ts && npm install && npm run build"
+    "build-client": "cd ../client/core/ts && npm install && npm run build",
+    "lint:install": "npm --prefix lint ci",
+    "lint": "lint/node_modules/.bin/eslint src",
+    "lint:fix": "lint/node_modules/.bin/eslint --fix src"
   },
   "dependencies": {
     "@mantine/core": "^9.7.1",

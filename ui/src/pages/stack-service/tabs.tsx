@@ -61,11 +61,13 @@ export default function StackServiceTabs({
       ? "Log"
       : _view;
 
+  const hasSwarmService = !!swarmService;
+  const hasContainer = !!container;
   const tabs = useMemo<TabNoContent[]>(
     () => [
       {
         value: "Tasks",
-        hidden: !swarmService,
+        hidden: !hasSwarmService,
         icon: ICONS.SwarmTask,
       },
       {
@@ -81,18 +83,24 @@ export default function StackServiceTabs({
       {
         value: "Terminals",
         disabled: terminalDisabled,
-        hidden: !container,
+        hidden: !hasContainer,
         icon: ICONS.Terminal,
       },
     ],
-    [!swarmService, logDisabled, inspectDisabled, terminalDisabled],
+    [
+      hasSwarmService,
+      hasContainer,
+      logDisabled,
+      inspectDisabled,
+      terminalDisabled,
+    ],
   );
 
   const Selector = (
     <MobileFriendlyTabsSelector
       tabs={tabs}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as StackServiceTabsView)}
     />
   );
 

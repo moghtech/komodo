@@ -101,17 +101,18 @@ export default function Stats() {
     defaultValue: Types.ServerSortBy.LoadAverage,
   });
 
-  const servers =
-    useRead(
-      "ListServers",
-      {
-        query: { terms, tags },
-        limit: 0,
-        sort_by: sortBy,
-        sort_desc: true,
-      },
-      { refetchInterval: 30_000, placeholderData: keepPreviousData },
-    ).data ?? [];
+  const serversData = useRead(
+    "ListServers",
+    {
+      query: { terms, tags },
+      limit: 0,
+      sort_by: sortBy,
+      sort_desc: true,
+    },
+    { refetchInterval: 30_000, placeholderData: keepPreviousData },
+  ).data;
+  // A stable empty list while loading, for the memos below.
+  const servers = useMemo(() => serversData ?? [], [serversData]);
 
   // Stable color per server, keyed on the full (unfiltered) list
   // so the assignment survives filtering.
@@ -147,7 +148,7 @@ export default function Stats() {
           </Section>
         </>
       ),
-    [servers, filteredServers],
+    [servers, filteredServers, serverColors],
   );
 
   return (

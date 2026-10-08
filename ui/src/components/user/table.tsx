@@ -73,7 +73,8 @@ export default function UserTable({
             icon={<ICONS.Remove size="1rem" />}
             onClick={(e) => {
               e.stopPropagation();
-              onUserRemove(row.original._id?.$oid!);
+              const userId = row.original._id?.$oid;
+              if (userId) onUserRemove(userId);
             }}
           >
             Remove
@@ -89,7 +90,11 @@ export default function UserTable({
         <ConfirmModal
           icon={<ICONS.Delete size="1rem" />}
           confirmText={row.original.username}
-          onConfirm={() => onUserDelete(row.original._id?.$oid!)}
+          onConfirm={async () => {
+            // Without an id the modal is disabled, see below.
+            const userId = row.original._id?.$oid;
+            if (userId) await onUserDelete(userId);
+          }}
           disabled={
             row.original._id?.$oid
               ? (userDeleteDisabled?.(row.original._id.$oid) ?? true)

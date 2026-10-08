@@ -93,7 +93,7 @@ export default function SwarmDockerResources({
     <MobileFriendlyTabsSelector
       tabs={tabsNoContent}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as SwarmDockerView)}
     />
   );
 

@@ -13,13 +13,23 @@ export function ServerLoadAverage({
   stats: Types.SystemStats | undefined;
 }) {
   if (!stats?.load_average) return null;
-  const { one = 0, five = 0, fifteen = 0 } = stats.load_average || {};
+  return <LoadAverageCard id={id} loadAverage={stats.load_average} />;
+}
+
+function LoadAverageCard({
+  id,
+  loadAverage,
+}: {
+  id: string;
+  loadAverage: Types.SystemLoadAverage;
+}) {
   const isServerAvailable = useIsServerAvailable(id);
   const sysInfo = useRead(
     "GetSystemInformation",
     { server: id },
     { enabled: isServerAvailable },
   ).data;
+  const { one = 0, five = 0, fifteen = 0 } = loadAverage;
   const cores = sysInfo?.logical_core_count || sysInfo?.core_count;
 
   const pct = (load: number) =>

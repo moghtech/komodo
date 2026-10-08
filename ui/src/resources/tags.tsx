@@ -152,14 +152,18 @@ export const AddResourceTags = (target: UsableResourceTarget) => {
           }}
         />
         <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((tag) => (
-            <Combobox.Option key={tag._id?.$oid} value={tag._id?.$oid!}>
-              <Group justify="space-between">
-                <Text>{tag.name}</Text>
-                <Box w={25} h={25} bg={tagColor(tag.color)} bdrs="md" />
-              </Group>
-            </Combobox.Option>
-          ))}
+          {filtered.map((tag) => {
+            const tagId = tag._id?.$oid;
+            if (tagId === undefined) return null;
+            return (
+              <Combobox.Option key={tagId} value={tagId}>
+                <Group justify="space-between">
+                  <Text>{tag.name}</Text>
+                  <Box w={25} h={25} bg={tagColor(tag.color)} bdrs="md" />
+                </Group>
+              </Combobox.Option>
+            );
+          })}
 
           <Divider />
 

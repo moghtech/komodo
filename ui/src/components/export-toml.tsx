@@ -1,6 +1,6 @@
 import { useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { UsableResource } from "@/resources";
+import { AnyResourceQuery, UsableResource } from "@/resources";
 import { Box, Button, Modal } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { Types } from "komodo_client";
@@ -17,7 +17,7 @@ export interface ExportTomlProps {
    */
   listQuery?: {
     type: UsableResource;
-    query: Types.ResourceQuery<any>;
+    query: AnyResourceQuery;
   };
   userGroups?: string[];
   tags?: string[];

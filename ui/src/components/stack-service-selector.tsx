@@ -49,8 +49,10 @@ export default function StackServiceSelector({
   }).data?.filter((service) => !state || service?.container?.state === state);
 
   const firstService = services?.[0]?.service;
+  // Selects the first service once the list loads (or it changes).
   useEffect(() => {
     !clearable && firstService && !selected && onSelect?.(firstService);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the first service changes, reading selected / onSelect (an inline callback) at that time
   }, [firstService]);
 
   const selectedService = services?.find((s) => s.service === selected);

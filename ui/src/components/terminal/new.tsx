@@ -49,9 +49,11 @@ export default function NewTerminal({
     if (!existingTerminals) return;
     const name = nextTerminalName(command, service, existingTerminals);
     await createTerminal({
-      target: service
-        ? { ...target, params: { ...target.params, service } as any }
-        : target,
+      // Only Stack targets are given services to choose from.
+      target:
+        service && target.type === "Stack"
+          ? { ...target, params: { ...target.params, service } }
+          : target,
       name,
       command,
       mode:

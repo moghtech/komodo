@@ -93,7 +93,7 @@ export default function Settings() {
       <SettingsCoreInfo />
       <MobileFriendlyTabs
         value={currentView}
-        onValueChange={setView as any}
+        onValueChange={(value) => setView(value as SettingsView)}
         tabsProps={{ color: "green" }}
         tabs={tabs}
       />

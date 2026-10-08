@@ -137,7 +137,7 @@ export default function UserGroup() {
                 users={
                   users?.filter((user) =>
                     group
-                      ? (group.users ?? []).includes(user._id?.$oid!)
+                      ? (group.users ?? []).some((id) => id === user._id?.$oid)
                       : false,
                   ) ?? []
                 }

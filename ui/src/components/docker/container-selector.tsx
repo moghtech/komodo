@@ -45,8 +45,10 @@ export default function ContainerSelector({
   }).data?.filter((container) => !state || container.state === state);
 
   const firstContainer = containers?.[0]?.name;
+  // Selects the first container once the list loads (or it changes).
   useEffect(() => {
     !clearable && firstContainer && !selected && onSelect?.(firstContainer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the first container changes, reading selected / onSelect (an inline callback) at that time
   }, [firstContainer]);
 
   const name = containers?.find((r) => r.name === selected)?.name;

@@ -14,6 +14,7 @@ export interface UserHeaderProps {
 }
 
 export default function UserHeader({ user }: UserHeaderProps) {
+  const userId = user?._id?.$oid;
   const enabledIntent = user?.enabled ? "Good" : "Critical";
   const Header = (
     <Stack justify="space-between">
@@ -25,9 +26,7 @@ export default function UserHeader({ user }: UserHeaderProps) {
           state={user?.enabled ? "Enabled" : "Disabled"}
         />
         <DividedChildren px="md">
-          <Box>
-            <UserAvatar userId={user?._id?.$oid!} onlyAvatar />
-          </Box>
+          <Box>{userId && <UserAvatar userId={userId} onlyAvatar />}</Box>
           <Text>
             Level:{" "}
             <b>

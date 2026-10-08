@@ -52,7 +52,11 @@ export const BuilderComponents: RequiredResourceComponents<
   New: () => {
     const [type, setType] = useState<Types.BuilderConfig["type"]>("Server");
     return (
-      <NewResource<{ type: Types.BuilderConfig["type"]; params: {} }>
+      // Empty params: Core fills in the defaults of the builder type.
+      <NewResource<{
+        type: Types.BuilderConfig["type"];
+        params: Record<string, never>;
+      }>
         type="Builder"
         config={() => ({ type, params: {} })}
         extraInputs={

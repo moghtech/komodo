@@ -74,48 +74,9 @@ export default function SettingsOnboardingKeys() {
       {
         accessorKey: "tags",
         header: "Tags",
-        cell: ({ row }) => {
-          const tags = useRead("ListTags", {}).data;
-          const otherTags = tags?.filter(
-            (tag) => !row.original.tags?.includes(tag.name),
-          );
-          return (
-            <Group wrap="nowrap" gap="sm">
-              <TagSelector
-                title="Select Tags"
-                tags={otherTags}
-                onSelect={(tag) =>
-                  mutate({
-                    public_key: row.original.public_key,
-                    tags: [...(row.original.tags ?? []), tag],
-                  })
-                }
-                position="bottom-start"
-                useName
-                canCreate
-              />
-
-              <Tags
-                tagIds={
-                  tags
-                    ?.filter((tag) => row.original.tags?.includes(tag.name))
-                    .map((tag) => tag.name) ?? []
-                }
-                onBadgeClick={(toRemove) =>
-                  mutate({
-                    public_key: row.original.public_key,
-                    tags: row.original.tags?.filter(
-                      (tagName) => tagName !== toRemove,
-                    ),
-                  })
-                }
-                icon={<ICONS.Remove size="1rem" />}
-                fz="1rem"
-                useName
-              />
-            </Group>
-          );
-        },
+        cell: ({ row }) => (
+          <OnboardingKeyTags onboardingKey={row.original} mutate={mutate} />
+        ),
       },
       {
         accessorKey: "privileged",
@@ -200,7 +161,7 @@ export default function SettingsOnboardingKeys() {
         ),
       },
     ],
-    [mutate],
+    [mutate, expiresSize],
   );
 
   return (
@@ -217,5 +178,52 @@ export default function SettingsOnboardingKeys() {
         columns={columns}
       />
     </Section>
+  );
+}
+
+function OnboardingKeyTags({
+  onboardingKey,
+  mutate,
+}: {
+  onboardingKey: Types.OnboardingKey;
+  mutate: (params: Types.UpdateOnboardingKey) => void;
+}) {
+  const tags = useRead("ListTags", {}).data;
+  const otherTags = tags?.filter(
+    (tag) => !onboardingKey.tags?.includes(tag.name),
+  );
+  return (
+    <Group wrap="nowrap" gap="sm">
+      <TagSelector
+        title="Select Tags"
+        tags={otherTags}
+        onSelect={(tag) =>
+          mutate({
+            public_key: onboardingKey.public_key,
+            tags: [...(onboardingKey.tags ?? []), tag],
+          })
+        }
+        position="bottom-start"
+        useName
+        canCreate
+      />
+
+      <Tags
+        tagIds={
+          tags
+            ?.filter((tag) => onboardingKey.tags?.includes(tag.name))
+            .map((tag) => tag.name) ?? []
+        }
+        onBadgeClick={(toRemove) =>
+          mutate({
+            public_key: onboardingKey.public_key,
+            tags: onboardingKey.tags?.filter((tagName) => tagName !== toRemove),
+          })
+        }
+        icon={<ICONS.Remove size="1rem" />}
+        fz="1rem"
+        useName
+      />
+    </Group>
   );
 }

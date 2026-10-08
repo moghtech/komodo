@@ -165,7 +165,7 @@ export const StackComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let info = useStack(id)?.info;
+    const info = useStack(id)?.info;
     return (
       <StatusBadge
         text={info?.state}

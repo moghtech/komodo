@@ -29,7 +29,7 @@ export function useFullAction(id: string) {
 
 export const ActionComponents: RequiredResourceComponents<
   Types.ActionConfig,
-  {},
+  Types.NoData,
   Types.ActionListItemInfo,
   Types.ActionQuerySpecifics
 > = {
@@ -102,7 +102,7 @@ export const ActionComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useAction(id)?.info.state;
+    const state = useAction(id)?.info.state;
     return <StatusBadge text={state} intent={actionStateIntention(state)} />;
   },
   Info: {

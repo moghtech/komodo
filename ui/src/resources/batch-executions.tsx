@@ -33,7 +33,8 @@ export default function BatchExecutions<T extends Request>({
   type,
   executions,
 }: BatchExecutionsProps<T>) {
-  const [execution, setExecution] = useState<T>();
+  // Also the Refresh / Delete writes added by the dropdown menu.
+  const [execution, setExecution] = useState<Request>();
   const [selected] = useSelectedResources(type);
 
   return (
@@ -62,7 +63,7 @@ function BatchExecutionsDropdownMenu<T extends Request>({
 }: {
   type: UsableResource;
   executions: [T, FC<{ size?: string | number }>][];
-  onSelect: (item: T) => void;
+  onSelect: (item: Request) => void;
   disabled: boolean;
 }) {
   const width = useMatches({
@@ -85,7 +86,7 @@ function BatchExecutionsDropdownMenu<T extends Request>({
         <Stack gap="xs" p="sm">
           {type === "ResourceSync" && (
             <Menu.Item
-              onClick={() => onSelect("RefreshResourceSyncPending" as any)}
+              onClick={() => onSelect("RefreshResourceSyncPending")}
               renderRoot={(props) => <Button fullWidth {...props} />}
             >
               Refresh
@@ -108,7 +109,7 @@ function BatchExecutionsDropdownMenu<T extends Request>({
           <Divider />
 
           <Menu.Item
-            onClick={() => onSelect(`Delete${type}` as any)}
+            onClick={() => onSelect(`Delete${type}`)}
             renderRoot={(props) => (
               <Button
                 variant="filled"
@@ -216,16 +217,18 @@ function BatchExecutionsModal({
             onClick={() => {
               for (const resource of selected) {
                 if (execution.startsWith("Delete")) {
-                  write({ id: resource } as any);
+                  write({ id: resource });
                 } else if (
                   execution.startsWith("Refresh") ||
-                  execution.startsWith("Check")
+                  execution.startsWith("Check") ||
+                  // A write request, Core's execute api doesn't take it.
+                  execution === "CommitSync"
                 ) {
-                  write({ [usableResourceExecuteKey(type)]: resource } as any);
+                  write({ [usableResourceExecuteKey(type)]: resource });
                 } else {
                   execute({
                     [usableResourceExecuteKey(type)]: resource,
-                  } as any);
+                  });
                 }
               }
               if (execution.startsWith("Delete")) {

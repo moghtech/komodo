@@ -13,7 +13,7 @@ export default function ActionLastRun({ id }: { id: string }) {
 
   const full_update = useRead(
     "GetUpdate",
-    { id: update?.id! },
+    { id: update?.id ?? "" },
     { enabled: !!update?.id },
   ).data;
 

@@ -57,7 +57,7 @@ export default function RepoTabs({ id }: { id: string }) {
     <MobileFriendlyTabsSelector
       tabs={tabs}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as RepoTabsView)}
     />
   );
 

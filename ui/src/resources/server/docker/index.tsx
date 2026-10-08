@@ -79,7 +79,7 @@ export default function ServerDockerResources({
     <MobileFriendlyTabsSelector
       tabs={tabsNoContent}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as ServerDockerView)}
     />
   );
 

@@ -57,7 +57,8 @@ export default function TagSelector({
       return;
     }
     const tag = await create({ name });
-    onSelect?.(useName ? tag.name : tag._id?.$oid!);
+    const value = useName ? tag.name : tag._id?.$oid;
+    if (value !== undefined) onSelect?.(value);
   };
 
   const allTags = useRead("ListTags", {}).data ?? [];
@@ -121,17 +122,18 @@ export default function TagSelector({
           }}
         />
         <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((tag) => (
-            <Combobox.Option
-              key={tag._id?.$oid}
-              value={useName ? tag.name : tag._id?.$oid!}
-            >
-              <Group justify="space-between">
-                <Text>{tag.name}</Text>
-                <Box w={25} h={25} bg={`Tag${tag.color}.9`} bdrs="md" />
-              </Group>
-            </Combobox.Option>
-          ))}
+          {filtered.map((tag) => {
+            const value = useName ? tag.name : tag._id?.$oid;
+            if (value === undefined) return null;
+            return (
+              <Combobox.Option key={tag._id?.$oid} value={value}>
+                <Group justify="space-between">
+                  <Text>{tag.name}</Text>
+                  <Box w={25} h={25} bg={`Tag${tag.color}.9`} bdrs="md" />
+                </Group>
+              </Combobox.Option>
+            );
+          })}
           {!canCreate && filtered.length === 0 && (
             <Combobox.Empty>No results.</Combobox.Empty>
           )}

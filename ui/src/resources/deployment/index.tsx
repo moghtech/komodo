@@ -155,7 +155,7 @@ export const DeploymentComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let info = useDeployment(id)?.info;
+    const info = useDeployment(id)?.info;
     return (
       <StatusBadge
         text={info?.state}
@@ -205,7 +205,7 @@ export const DeploymentComponents: RequiredResourceComponents<
       const containerName = deploymentContainerName(deployment);
       const service = useRead(
         "ListSwarmServices",
-        { swarm: deployment?.info.swarm_id! },
+        { swarm: deployment?.info.swarm_id ?? "" },
         { enabled: !!deployment?.info.swarm_id },
       ).data?.find((service) => service.Name === containerName);
       if (
@@ -262,7 +262,7 @@ export const DeploymentComponents: RequiredResourceComponents<
       const container = useRead(
         "ListContainers",
         {
-          server: deployment?.info.server_id!,
+          server: deployment?.info.server_id ?? "",
         },
         { refetchInterval: 10_000, enabled: !!deployment?.info.server_id },
       ).data?.find((container) => container.name === containerName);

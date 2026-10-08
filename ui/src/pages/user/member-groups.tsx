@@ -67,9 +67,10 @@ export default function UserMemberGroups({
                 <ConfirmIcon
                   variant="filled"
                   color="red"
-                  onClick={() =>
-                    remove({ user_group: group._id?.$oid!, user: userId })
-                  }
+                  onClick={() => {
+                    const groupId = group._id?.$oid;
+                    if (groupId) remove({ user_group: groupId, user: userId });
+                  }}
                   loading={removePending}
                 >
                   <ICONS.Remove size="1rem" />

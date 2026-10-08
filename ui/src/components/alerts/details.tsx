@@ -151,7 +151,10 @@ export function AlertDetailsContent({
         {isAdmin && !alert.resolved && (
           <ConfirmButton
             icon={<ICONS.Delete size="1rem" />}
-            onClick={() => closeAlert({ id: alert?._id?.$oid! })}
+            onClick={() => {
+              const alertId = alert._id?.$oid;
+              if (alertId) closeAlert({ id: alertId });
+            }}
             loading={closePending}
             confirmProps={{ variant: "filled", color: "red" }}
           >
