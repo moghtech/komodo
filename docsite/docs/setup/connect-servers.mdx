@@ -48,10 +48,28 @@ curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-p
   --onboarding-key="O-..."
 ```
 
+#### Inbound install
+
+Without `--core-address`, Periphery doesn't connect to Core: it accepts connections from Core on port `8120` instead,
+and you add the Server in Komodo with the address `https://<host>:8120`.
+Pass Core's public key, which is on the Komodo **Settings** page, so Periphery only accepts that Core:
+
+```bash
+curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-periphery.py \
+  | python3 - \
+  --core-public-keys="<core-public-key>"
+```
+
+Without `--core-public-keys`, Periphery trusts the first Core which connects, and pins its key (see [Core's public key](#cores-public-key)).
+Until Core has connected, anyone who can reach port `8120` could connect first, so let only Core reach the port until then.
+
 #### Enable the Periphery service to start automatically after a reboot.
 
 ```bash
+## Root install
 sudo systemctl enable periphery
+## User install
+systemctl --user enable periphery
 ```
 
 :::warning Important
@@ -70,12 +88,17 @@ The configuration file location will depend on root vs system install:
 - Root install: `/etc/komodo/periphery.config.toml`
 - User install: `$HOME/.config/komodo/periphery.config.toml`
 
+The script writes it readable by its owner only, as it can hold the onboarding key and other secrets (and restricts a config file written by an earlier version of the script when run again).
+Once the Server shows up in Komodo, remove `onboarding_key` from the file: it isn't needed anymore, and it can onboard more Servers.
+
 The [full example configuration file is here](#configuration).
 
 You can find more information (and view the script) in the [script readme](https://github.com/moghtech/komodo/tree/main/scripts).
 
 :::info
 This script can be run multiple times without issue, and it won't change existing config after the first run. Just run it again after a Komodo version release, and it will update the periphery version.
+The new binary only replaces the installed one once it is fully downloaded and runs, so a failed download leaves Periphery as it was.
+Periphery restarts at the end. If the script runs in a Komodo terminal on that Server, the terminal closes then.
 :::
 
 :::tip
@@ -98,6 +121,13 @@ You can use a docker compose file:
 :::info
 The Periphery image defines a Docker healthcheck which reports `healthy` only while Periphery is connected to Core.
 See [Container Healthchecks](./advanced.mdx#container-healthchecks).
+:::
+
+:::note
+The Periphery image sets `PERIPHERY_CONFIG_PATHS=/config`, `PERIPHERY_PRIVATE_KEY=file:/config/keys/periphery.key`
+and `PERIPHERY_HEALTH_FILE=/tmp/periphery-healthy` in its environment. Environment variables override config files,
+so `private_key` and `health_file` in a mounted config file have no effect in the container.
+Set the variables on the container instead, eg. `PERIPHERY_PRIVATE_KEY_FILE` to use another key.
 :::
 
 ### Binary
@@ -142,7 +172,7 @@ command: periphery --config-path /path/in/container/to/periphery.config.base.tom
 
 ## Authentication and Key Rotation
 
-Core and Periphery authenticate using automatically generated public/private key pairs. No manual key management is required.
+Core and Periphery authenticate each other using automatically generated public/private key pairs.
 
 ### How it works
 
@@ -154,6 +184,25 @@ Core and Periphery authenticate using automatically generated public/private key
    and validating the transfered public key matches.
 
 The onboarding key is no longer needed after the initial connection, and the Periphery private key never leaves the server.
+Remove it from the Periphery config once the Server is onboarded: onboarding keys are reusable.
+
+### Core's public key
+
+Periphery checks Core's public key on every connection, in either direction, against `core_public_keys`.
+By default, that is the key in `${root_directory}/keys/core.pub`. The bundled compose files point Periphery at
+`/config/keys/core.pub` instead, in the `keys` volume Core writes its public key to.
+
+While that file doesn't exist, Periphery **trusts the first Core to log in**, and writes its public key there.
+Cores with another key are refused from then on. To trust another Core, put its public key in that file
+(or set `core_public_keys`), and restart Periphery.
+
+:::warning
+For a Periphery which accepts inbound connections (installed without `--core-address`, or an [AWS Builder](../build.md#aws-ec2-builder)),
+the first client to reach port `8120` is trusted as Core. Give Periphery Core's public key up front
+(`--core-public-keys` with the install script, or `core_public_keys` / `PERIPHERY_CORE_PUBLIC_KEYS`),
+or let only Core reach the port until it has connected.
+Core's public key is on the Komodo **Settings** page, and Core logs it on startup (`Public Key: ...`).
+:::
 
 ### Default key locations
 
@@ -164,6 +213,8 @@ The onboarding key is no longer needed after the initial connection, and the Per
 | Periphery | Systemd        | `${root_directory}/keys/periphery.key` |
 
 Keys can also be specified inline in config instead of as file paths.
+In the Periphery container, set its key with `PERIPHERY_PRIVATE_KEY` (or `PERIPHERY_PRIVATE_KEY_FILE`) on the container,
+as the image's environment overrides `private_key` in a config file.
 
 :::note
 The Core `keys` volume also holds `/config/keys/encryption.key`, which encrypts the secrets Core stores on the database.
@@ -216,23 +267,43 @@ wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/config/per
 
 ### Passing config files
 
-Either file paths or directory paths can be passed to `--config-path` (alias: `-c`). By default, no paths will be used, meaning the configuration is entirely
-loaded via environment variables.
+Either file paths or directory paths can be passed to `--config-path` (alias: `-c`), which can be given multiple times,
+or as `PERIPHERY_CONFIG_PATHS` (comma separated). By default, no paths will be used, meaning the configuration is entirely
+loaded via environment variables. The Periphery image sets `PERIPHERY_CONFIG_PATHS=/config`.
 
-When using directories, the file entries can be filtered by name with the `--config-keyword` argument, which can be passed multiple times to add more keywords.
-These are each wildcard patterns to match file names.
-Only config files with file names that contain a keyword will be merged, with files matching later defined keywords having higher priority on field conflicts.
-By default, the only keyword is `*config*.*`. This matches files like `config.toml`, `periphery.config.yaml`, etc.
+When using directories, the file entries can be filtered by name with the `--config-keyword` argument (alias: `-m`, or `PERIPHERY_CONFIG_KEYWORDS`),
+which can be passed multiple times to add more keywords.
+These are each wildcard patterns which have to match the **whole** file name (`*` matches any characters, `?` one character),
+with files matching later defined keywords having higher priority on field conflicts.
+By default, the only keyword is `*config.*`. This matches files like `config.toml`, `periphery.config.yaml`, etc, but not `config_old.toml`.
 
 When passing multiple config files, later --config-path given in the command will always override previous ones.
-Directory config files are merged in alphabetical order by name, so `config_b.toml` will override `config_a.toml`.
+Directory config files are merged in alphabetical order by name, so `b.config.toml` will override `a.config.toml`.
+A `.peripheryinclude` file in a directory lists more files or directories to load after the directory's own files, one per line.
 
-There are two ways to merge config files.
-The default behavior is to completely replace any base fields with whatever fields are present in the override config.
-So if you pass `allowed_ips = []` in your override config, the final allowed_ips will be an empty list as well.
+There are two settings for merging config files, both on by default:
 
-`--merge-nested-config true` will merge config fields recursively and extend config array fields.
+- `--merge-nested-config` (`PERIPHERY_MERGE_NESTED_CONFIG`): tables are merged key by key, rather than replaced.
+- `--extend-config-arrays` (`PERIPHERY_EXTEND_CONFIG_ARRAYS`): lists are extended, rather than replaced.
 
-For example, with `--merge-nested-config true` you can specify an allowed ip in the base config, and another in the override config, they will both be present in the final config.
+For example, you can specify an allowed ip in the base config, and another in the override config, they will both be present in the final config.
 
 Similarly, you can specify a base Docker / GitHub account pair, and extend them with additional accounts in the override config.
+
+So an override config can't remove list entries, eg. narrow down the base config's `allowed_ips` or `core_public_keys`.
+To have the last file which sets a list replace it, pass `--extend-config-arrays false`.
+
+Values can read environment variables with `${VARIABLE}`, like [Core's config files](./advanced.mdx#config-files).
+
+:::warning
+A config file which can't be read, or doesn't parse, stops Periphery at startup, with an error naming the file.
+So does an `allowed_ips` entry which isn't an ip address or subnet (CIDR), eg. a hostname or `10.0.0.*`.
+Before v2.4, these were skipped with a warning, which could leave Periphery without its `allowed_ips` or Core public keys.
+Blank files and files with only comments are fine.
+:::
+
+Environment variables override the config files. A list in a variable is comma separated, and the entries are trimmed,
+with empty ones dropped, eg. `PERIPHERY_ALLOWED_IPS="10.0.0.1, 10.0.10.0/24"`.
+When both the old and the current name of a variable are set, eg. `PERIPHERY_DISABLE_CONTAINER_EXEC` and
+`PERIPHERY_DISABLE_CONTAINER_TERMINALS`, the old one is ignored with a warning.
+`[secrets]`, `[[git_provider]]` and `[[image_registry]]` can only be set in config files.

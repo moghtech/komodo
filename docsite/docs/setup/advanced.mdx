@@ -185,6 +185,22 @@ and disabled super admins can't manage login providers or trusted issuers.
 Every login is recorded with the user, IP, login method and second factor, including token exchanges and workload logins.
 Admins can view them in `Settings / Login` and on user pages. Records older than `keep_login_records_for_days` (default `90`) are pruned.
 
+## Ending Sessions
+
+A login (in the UI, or `km` with a login token) is a **session**, valid until its token expires (`jwt_ttl`). Sessions end early:
+
+- **On a password or 2FA change.** Changing the password (or removing it), enrolling or removing a passkey or TOTP ends the user's other sessions. The session which made the change stays logged in.
+- **Log out everywhere.** On the profile page, `Log Out Everywhere` ends all of the user's sessions, the current one included (`EndUserSessions` in the API).
+- **By an admin.** `End Sessions` on a user's page ends all of that user's sessions. Ending an admin's sessions needs a super admin.
+- **From the CLI.** `km update user <username> password` and `km update user <username> clear2fa` end all of the user's sessions.
+
+An ended session is answered `401`, and open websockets of it are closed: the update socket on its next update, terminals within 30 seconds.
+These refusals don't count against [auth rate limiting](#auth-rate-limiting) (except on the auth API, `/auth/manage`),
+so a user's many open tabs being refused at once doesn't lock out others sharing their ip.
+Sessions are ended by when they were issued, to the second: a login in the same second as the change is ended too.
+
+Api keys are separate credentials, and keep working. Delete them to revoke them.
+
 ## Limit Periphery IPs
 
 If using a reverse proxy with Komodo Core, you can limit the IPs which can connect to the Periphery endpoint. For example with Caddy:
@@ -234,6 +250,8 @@ trusted_proxies = ["private", "203.0.113.10"]
   and other hosts on the private network or VPN may reach Core directly. In those setups use `["none"]` when nothing
   is in front of Core, or list the exact proxy ip(s), otherwise clients can choose the ip they are rate limited
   and whitelisted as.
+- The bundled compose files publish Core's port directly. If clients use that port, with no reverse proxy in front of Core,
+  set `KOMODO_TRUSTED_PROXIES=none` in `compose.env`.
 
 ## Auth Rate Limiting
 
@@ -353,6 +371,37 @@ You can use it-tools to convert this TOML file to your preferred format:
 :::info
 Configuration can still be passed in environment variables, and will take precedent over what is passed in the file.
 :::
+
+:::warning
+The bundled compose files pass `compose.env` to Core, and every variable set there, **even to an empty value**,
+replaces the same setting in the config file. Comment out the lines in `compose.env` of the settings you move into the config file.
+:::
+
+### Config Files
+
+- **Paths.** Core loads the config files at `KOMODO_CONFIG_PATHS` (comma separated files or directories, default `/config`),
+  later ones overriding earlier ones. `/config` holds the default config bundled into the image, `/config/.default.config.toml`,
+  so a mounted `/config/config.toml` overrides it.
+- **Keywords.** In a directory, Core loads the files whose **whole name** matches one of the wildcard patterns in `KOMODO_CONFIG_KEYWORDS`
+  (default `*config.*`), in name order. The default matches `config.toml` and `core.config.yaml`, but not `config_old.toml`.
+- **Includes.** A `.kcoreinclude` file in a directory lists more files or directories to load after the directory's own files, one per line.
+- **Merging.** Tables (eg. `[secrets]`) are merged key by key, and lists (eg. `trusted_proxies`) are extended,
+  so a later file can add to them but not remove from them. With `KOMODO_MERGE_NESTED_CONFIG=false` / `KOMODO_EXTEND_CONFIG_ARRAYS=false`,
+  the last file setting a table / list replaces it instead.
+- **Interpolation.** Values can use `${VARIABLE}`, replaced by the environment variable (empty when it isn't set),
+  and `$(command)`, replaced by the output of a command without arguments, eg. `$(hostname)`.
+- **Errors.** A config file which can't be read, or doesn't parse, stops Core at startup, with an error naming the file.
+  (Before v2.4 it was skipped with a warning, and Core ran without its settings.) Blank files and files with only comments are fine.
+  `KOMODO_CONFIG_DEBUG=true` logs which files are loaded.
+- **Older names.** Some fields have an older name which still works, eg. `[mongo]` for `[database]`, and `id` / `secret` for
+  `github_oauth.client_id` / `client_secret`. Use one name per field across your files: a field given by both names fails to parse.
+
+Environment variables override the config files. A list in a variable is comma separated, and the entries are trimmed,
+with empty ones dropped: `KOMODO_LOCK_LOGIN_CREDENTIALS_FOR="demo, admin"` locks `demo` and `admin`.
+When both the old and the current name of a variable are set, eg. `KOMODO_MONGO_ADDRESS` and `KOMODO_DATABASE_ADDRESS`,
+the old one is ignored with a warning.
+
+Periphery loads its config files the same way, see [Passing config files](./connect-servers.mdx#passing-config-files).
 
 Quick download to `./komodo/core.config.toml`:
 ```bash

@@ -38,8 +38,21 @@ https://<HOST>/listener/<AUTH_TYPE>/<RESOURCE_TYPE>/<ID_OR_NAME>/<EXECUTION>
 2. On your git provider, go to the repo's **Settings > Webhooks** and create a new webhook.
 3. Set the **Payload URL** to the copied URL.
 4. Set **Content-type** to `application/json`.
-5. Set **Secret** to your `KOMODO_WEBHOOK_SECRET`.
+5. Set **Secret** to your `KOMODO_WEBHOOK_SECRET`, or to the resource's own `webhook_secret` if it sets one.
 6. Select **Push events** as the trigger.
+
+## Webhook Secret
+
+Every webhook must be signed (GitHub) or carry the token (GitLab) with a secret Komodo knows:
+the resource's own `webhook_secret` if set, else the Core `webhook_secret` (`KOMODO_WEBHOOK_SECRET`).
+Generate a random one, eg. with `openssl rand -hex 32`.
+
+- Without either, Komodo rejects the resource's webhooks.
+- The example values of earlier example configs, `a_random_secret` (from `compose.env`) and `a_random_webhook_secret`,
+  are public. Core doesn't use them: it treats them as unset, and logs an error on startup.
+  Set a random secret, and update it at your git providers.
+- Webhooks are enabled by default on Builds, Repos, Stacks, Resource Syncs, Procedures and Actions (`webhook_enabled`).
+  Disable them on the resources which don't need them.
 
 ## Branch Filtering
 

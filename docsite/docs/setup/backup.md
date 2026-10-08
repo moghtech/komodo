@@ -34,6 +34,17 @@ it's just created by default for guidance / convenience.
 When Komodo takes a database backup, it creates a **folder named for the time the backup was taken**,
 and dumps the gzip-compressed documents to files in this folder. 
 In order to store the backups to disk, **mount a host path to `/backups`** in the Komodo Core container.
+The bundled compose files mount `COMPOSE_KOMODO_BACKUPS_PATH` from `compose.env` there, by default `/etc/komodo/backups`.
+
+The backups hold everything on the database which isn't [encrypted](./encryption.md), such as user password hashes
+and resource configs (eg. Stack and Deployment environments). So the backup folders and files are written readable
+by their owner only (`0700` / `0600`), which is root in the Core container.
+
+- Backups taken before v2.4 keep the permissions they were written with. Restrict them with
+  `chmod -R go-rwx /etc/komodo/backups` (or your backups path).
+- The default path is inside the Periphery root directory (`/etc/komodo`), which the bundled compose files mount into Periphery.
+  Periphery runs as root, so users with `Terminal` access on that Server, or who can run commands there, can read the backups.
+  Use a path outside the Periphery root directory to keep them from Periphery.
 
 Due to its larger size and relative unimportance, the `Stats` collection (containing historical server cpu / mem / disk usage)
 is not included in dated backups. Just latest Stats are maintained at the top level of the backup folder.
@@ -41,6 +52,16 @@ is not included in dated backups. Just latest Stats are maintained at the top le
 In order to prevent unbounded growth, the backup process implements a pruning feature which will ensure
 only the most recent 14 backup folders are kept. To change this number, set `max_backups` (`KOMODO_CLI_MAX_BACKUPS`)
 in `core.config.toml`, `komodo.cli.toml`, or in the Core container environment.
+
+Each collection is written to `<Collection>.gz.tmp` first, and renamed to `<Collection>.gz` once complete.
+A backup which fails to write, compress or sync a file:
+
+- fails: `km database backup` exits with `1`, and the `BackupCoreDatabase` Update shows as failed,
+- doesn't prune old backups,
+- never truncates an existing file, like the `Stats.gz` of the previous backup.
+
+A failed backup can leave its dated folder with only the collections which finished.
+`km database restore` without `--restore-folder` restores the newest folder, so check it before restoring.
 
 ```
 # Folder structure
@@ -85,6 +106,12 @@ services:
       KOMODO_DATABASE_DB_NAME: komodo
       KOMODO_CLI_MAX_BACKUPS: 30 # set to your preference
 ```
+
+:::warning
+This needs the database port published to the remote host, which the bundled compose files don't do
+(their commented out mapping only publishes it on the local host). Anyone who can reach the port can try to log in:
+first change the database credentials from the `compose.env` defaults, and limit which hosts can reach the port.
+:::
 
 ## Restore
 

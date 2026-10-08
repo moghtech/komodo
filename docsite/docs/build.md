@@ -89,6 +89,28 @@ When `image_tag` is set, an additional pure tag is also pushed: `:aarch64`.
 
 By default, the build's name is used as the image name. Set `image_name` to override this, e.g. if the build name doesn't match the desired image name on the registry.
 
+### Validation
+
+`image_name`, `image_tag` and the `image_registry` domain and organization are checked against Docker's image reference rules
+when the Build is saved, and an invalid value is refused (`400`):
+
+- `image_name`: lowercase letters, digits and separators (`.`, `_`, `__`, `-`) between them, in `/` separated parts,
+  optionally after a registry domain (eg. `ghcr.io/org/app`), at most 255 characters.
+- `image_tag`: letters, digits, `_`, `.` and `-`, starting with a letter, digit or `_`, at most 128 characters.
+
+Deploying or pulling a Deployment attached to a Build whose image is still invalid (eg. saved before v2.4) fails, with an error naming the image.
+
+### Deployment image tag
+
+A Deployment attached to a Build deploys (and pulls) the Build's image with the first tag of this list which applies:
+
+1. The version tag (`1.2.3` / `1.2.3-{image_tag}`, for the Deployment's pinned version, or the Build's version), if `include_version_tags` is on.
+2. The commit tag (`a6v8h83` / `a6v8h83-{image_tag}`), if `include_commit_tag` is on, the Build has a repo, and its last build recorded the commit hash.
+3. `latest` / `latest-{image_tag}`, if `include_latest_tag` is on, or `image_tag` is empty.
+4. Otherwise `{image_tag}`.
+
+Deploy, PullDeployment and the deploys of a Resource Sync all use this tag.
+
 ### Manual versioning
 
 Set `auto_increment_version = false` to manage the `version` field yourself. The major and minor versions are always set manually — only the patch auto-increments.
@@ -161,9 +183,15 @@ params.user_data = """
 #!/bin/bash
 curl -sSL \
    https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-periphery.py | \
-  HOME=/root python3 - --version=v2.X.X
+  HOME=/root python3 - --version=v2.X.X \
+  --core-public-keys=<core-public-key>
 """
 ```
+
+The builder's Periphery accepts inbound connections from Core on port `8120`.
+`--core-public-keys` makes it accept only your Core: Core's public key is on the Komodo **Settings** page.
+Without it, the builder trusts the first Core which connects, so the security group must let only Core reach port `8120`.
+See [Core's public key](setup/connect-servers.mdx#cores-public-key).
 
 To create the AMI:
 

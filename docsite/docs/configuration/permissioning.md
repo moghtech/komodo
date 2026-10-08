@@ -36,6 +36,21 @@ Only admins can create these two resource types, and only admins can grant Write
 **Execute** permission is narrower. It only runs whatever an admin has already configured.
 :::
 
+:::note
+A **Procedure** runs its stages as the built in Procedure user, an admin. So the permissions are checked when the Procedure is saved:
+the user saving it needs what running each stage directly needs on its target, eg. Execute on a Deployment for `Deploy`,
+and Execute **and** `Terminal` on the Stack for `RunStackService`. Anyone with Execute on the Procedure can then run the stages.
+:::
+
+:::note
+Resource **names** aren't treated as secret. A user can learn that a resource exists without any permission on it:
+
+- Asking for a resource they can't read by name answers `403` when it exists and `404` when it doesn't, and creating one answers `409` when the name is taken.
+- List items show the names of the resources they link to (eg. a Deployment's Server or Swarm, a Build's Builder, a Stack's linked Repo) from the resources the user can read, even when the user can't read the linked resource itself.
+
+Their configs, states and logs stay hidden. Name resources accordingly where that matters.
+:::
+
 ## Specific Permissions
 
 Permission levels alone are not quite enough to provide granular access control.
@@ -48,6 +63,8 @@ Some features are additionally gated behind a specific permission for that featu
   - Valid on `Server`, `Swarm`, `Stack`, `Deployment`.
   - **On Servers**: Access to this api will expose all container environments on the given server,
   and can easily lead to secrets being leaked to unintended users if not protected.
+  - **On Swarms**: The swarm's join tokens are only included for admins and users with **Write** on the Swarm.
+  Any machine which can reach a manager can join the swarm with them, and the manager token gives full control of the swarm.
 - **`Terminal`**: User can access the associated resource's terminal.
   - If given on a `Server`, this allows server level terminal access, and all container exec priviledges (Including attached `Stacks` / `Deployments`).
   - If given on a `Stack` or `Deployment`, this allows container exec terminal (even without `Terminal` on `Server`).

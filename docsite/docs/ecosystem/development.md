@@ -48,6 +48,7 @@ Add `.dev/core.config.toml` with the following contents:
 ```toml
 host = "http://localhost:9120"
 private_key = "file:.dev/keys/core.key"
+encryption_key = "file:.dev/keys/encryption.key"
 local_auth = true
 enable_new_users = true
 jwt_secret = "a_random_dev_secret_of_at_least_32_bytes"

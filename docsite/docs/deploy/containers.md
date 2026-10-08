@@ -48,6 +48,8 @@ volumes = """
 There are two ways to specify the image:
 
 - **Komodo Build** — attach a Build resource and Komodo deploys the latest (or a pinned) version. The registry credentials are inherited from the Build by default.
+  Which of the Build's tags is deployed (and pulled) is described in [Deployment image tag](../build.md#deployment-image-tag).
+  Deploying a Build image which isn't a valid image reference (eg. a Build saved before v2.4) fails, see [Validation](../build.md#validation).
 - **Custom image** — specify an image string directly, e.g. `mongo` or `ghcr.io/myorg/my-app:1.0.0`. Select a Docker registry account if the image is private.
 
 ## Container Lifecycle

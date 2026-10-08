@@ -36,6 +36,18 @@ executions = [
 | `schedule_format` | `English` or `Cron`. | `English` |
 | `schedule_enabled` | Whether the schedule is active. | `true` |
 
+### Refused stages
+
+A Procedure can't have `CreateSwarmSecret` or `RotateSwarmSecret` stages: the secret data would be stored in plain text
+in the Procedure config, visible to every user with Read on it, and written to the logs of each run.
+Saving a Procedure with one is refused, for every user and for Resource Syncs. Create and rotate Swarm secrets directly instead.
+
+A Procedure saved before v2.4 which still has such a stage enabled refuses to run: nothing runs, and the run fails with that message.
+Remove or disable the stage.
+
+Each stage runs as the built in Procedure user, an admin, so the permissions are checked when the Procedure is saved:
+the user saving it needs what running each execution directly needs, eg. Execute and `Terminal` on the Stack for `RunStackService`.
+
 ### Batch Executions
 
 Many executions have a `Batch` variant (e.g. [**BatchDeployStackIfChanged**](https://docs.rs/komodo_client/latest/komodo_client/api/execute/struct.BatchDeployStackIfChanged.html)) that matches multiple resources by name using [wildcard](https://docs.rs/wildcard/latest/wildcard) and [regex](https://docs.rs/regex/latest/regex) syntax.
@@ -77,6 +89,15 @@ for (const app of APPS) {
 ```
 
 The Typescript client is also [published on NPM](https://www.npmjs.com/package/komodo_client).
+
+### Arguments
+
+The script gets its arguments as `ARGS`: the Action's configured `arguments`, with the arguments of the run request
+merged over them. A run triggered by a [webhook](webhooks.md) passes `WEBHOOK_BRANCH` and `WEBHOOK_BODY` (the webhook payload).
+
+[Variables and secrets](../configuration/variables.md) (`[[VARIABLE]]`) are interpolated into the Action's configured `arguments`
+and its script only. The arguments of a run request, and those a webhook passes, reach the script exactly as sent:
+a `[[SECRET]]` in them, eg. in a commit message, stays as written.
 
 ### Action examples
 

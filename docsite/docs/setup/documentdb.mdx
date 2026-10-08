@@ -9,7 +9,8 @@ It can also be run on some systems which [do not support MongoDB](https://github
 wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/documentdb.compose.yaml && \
   wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/compose.env
 ```
-2. Edit the variables in `komodo/compose.env`.
+2. Edit the variables in `komodo/compose.env`. Before the first start, change the database credentials and
+   `KOMODO_INIT_ADMIN_PASSWORD`, and set `KOMODO_HOST`. To use [webhooks](../automate/webhooks.md), set `KOMODO_WEBHOOK_SECRET`.
 3. Deploy using command:
 
 ```bash

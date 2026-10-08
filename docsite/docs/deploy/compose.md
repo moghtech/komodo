@@ -54,6 +54,32 @@ Stacks support three ways to provide compose files:
    it rejects paths which lead out of the repo (absolute paths, `..`, symlinks pointing outside) or into `.git`.
    Periphery, which deploys the Stack, doesn't restrict the paths, see [Limitations](../setup/encryption.md#limitations).
 
+## Environment
+
+Komodo writes the Stack's `environment` to an env file in the run directory (`env_file_path`, default `.env`),
+and passes it to compose with `--env-file`. The file starts with the line
+`# Written by Komodo from the configured environment. Changes made here are overwritten.`
+
+When the `environment` is empty, an existing file at that path isn't passed to compose (except in Files on Server mode,
+where you may keep the env file yourself). It is deleted if it starts with that line, and left alone otherwise:
+files written by versions before v2.4 don't have the line, so they stay on disk.
+Compose still loads a `.env` file in the project directory by itself.
+
+`additional_env_files` are passed to compose with `--env-file` as well, before the Stack's own env file, which overrides them.
+Tracked ones (the default) are shown and compared by Komodo. Untracked ones (`track = false`) are only passed to compose,
+eg. a file which a `compose_cmd_wrapper` like `sops exec-file` provides.
+In Swarm mode, `docker stack deploy` takes the env files differently, see [Swarm Stacks](../swarm.md#stacks).
+
+### Run Stack Service
+
+`RunStackService` runs a one off command in a new container of a service (`docker compose run`), which needs Execute and `Terminal` on the Stack.
+Its extra `env` is passed in a temporary file only Periphery's user can read, with `docker compose run --env-from-file`,
+which needs Docker Compose v2.34.0 or newer on the host (only when an `env` is given).
+
+- The values are set exactly as written, without interpolation.
+- The names can use letters, digits and `_ . - [ ]`.
+- The `env` only sets the container's environment. It isn't interpolated into the compose files.
+
 ## Importing Existing Projects
 
 To import a running compose project, create a Stack in Komodo with access to the same compose files and attach the correct Server. Komodo matches projects by compose project name — if the running project name differs from the Stack name, set a custom `project_name` in the config. Run `docker compose ls` on the host to find existing project names.

@@ -3,6 +3,9 @@
 Copy the Komodo database contents between running, mongo-compatible databases.
 Can be used to move between MongoDB / FerretDB, or upgrade from FerretDB v1 to v2.
 
+The examples use the database variables of the 2.x `compose.env`, `KOMODO_DATABASE_USERNAME` / `KOMODO_DATABASE_PASSWORD`.
+A `compose.env` from 1.x names them `KOMODO_DB_USERNAME` / `KOMODO_DB_PASSWORD`.
+
 ```yaml
 services:
 
@@ -10,9 +13,9 @@ services:
     image: ghcr.io/moghtech/komodo-cli
     command: km database copy -y
     environment:
-      KOMODO_DATABASE_URI: mongodb://${KOMODO_DB_USERNAME}:${KOMODO_DB_PASSWORD}@source:27017
+      KOMODO_DATABASE_URI: mongodb://${KOMODO_DATABASE_USERNAME}:${KOMODO_DATABASE_PASSWORD}@source:27017
       KOMODO_DATABASE_DB_NAME: ${KOMODO_DATABASE_DB_NAME:-komodo}
-      KOMODO_CLI_DATABASE_TARGET_URI: mongodb://${KOMODO_DB_USERNAME}:${KOMODO_DB_PASSWORD}@target:27017
+      KOMODO_CLI_DATABASE_TARGET_URI: mongodb://${KOMODO_DATABASE_USERNAME}:${KOMODO_DATABASE_PASSWORD}@target:27017
       KOMODO_CLI_DATABASE_TARGET_DB_NAME: ${KOMODO_DATABASE_DB_NAME:-komodo}
 
 ```
@@ -50,8 +53,8 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     environment:
-      POSTGRES_USER: ${KOMODO_DB_USERNAME}
-      POSTGRES_PASSWORD: ${KOMODO_DB_PASSWORD}
+      POSTGRES_USER: ${KOMODO_DATABASE_USERNAME}
+      POSTGRES_PASSWORD: ${KOMODO_DATABASE_PASSWORD}
       POSTGRES_DB: postgres # Do not change
 
   ferretdb2:
@@ -68,7 +71,7 @@ services:
     volumes:
       - ferretdb-state:/state
     environment:
-      FERRETDB_POSTGRESQL_URL: postgres://${KOMODO_DB_USERNAME}:${KOMODO_DB_PASSWORD}@postgres2:5432/postgres
+      FERRETDB_POSTGRESQL_URL: postgres://${KOMODO_DATABASE_USERNAME}:${KOMODO_DATABASE_PASSWORD}@postgres2:5432/postgres
 
   ...(unchanged)
 
@@ -93,9 +96,9 @@ services:
     image: ghcr.io/moghtech/komodo-cli
     command: km database copy -y
     environment:
-      KOMODO_DATABASE_URI: mongodb://${KOMODO_DB_USERNAME}:${KOMODO_DB_PASSWORD}@ferretdb:27017/${KOMODO_DATABASE_DB_NAME:-komodo}?authMechanism=PLAIN
+      KOMODO_DATABASE_URI: mongodb://${KOMODO_DATABASE_USERNAME}:${KOMODO_DATABASE_PASSWORD}@ferretdb:27017/${KOMODO_DATABASE_DB_NAME:-komodo}?authMechanism=PLAIN
       KOMODO_DATABASE_DB_NAME: ${KOMODO_DATABASE_DB_NAME:-komodo}
-      KOMODO_CLI_DATABASE_TARGET_URI: mongodb://${KOMODO_DB_USERNAME}:${KOMODO_DB_PASSWORD}@ferretdb2:27017
+      KOMODO_CLI_DATABASE_TARGET_URI: mongodb://${KOMODO_DATABASE_USERNAME}:${KOMODO_DATABASE_PASSWORD}@ferretdb2:27017
       KOMODO_CLI_DATABASE_TARGET_DB_NAME: ${KOMODO_DATABASE_DB_NAME:-komodo}
 
   ...(unchanged)
@@ -122,8 +125,8 @@ services:
     ...(unchanged)
     environment:
       KOMODO_DATABASE_ADDRESS: ferretdb2:27017
-      KOMODO_DATABASE_USERNAME: ${KOMODO_DB_USERNAME}
-      KOMODO_DATABASE_PASSWORD: ${KOMODO_DB_PASSWORD}
+      KOMODO_DATABASE_USERNAME: ${KOMODO_DATABASE_USERNAME}
+      KOMODO_DATABASE_PASSWORD: ${KOMODO_DATABASE_PASSWORD}
 ```
 
 ### **Step 5**: Final *Compose Up*

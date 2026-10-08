@@ -25,6 +25,9 @@ As an alternative to the UI, providers can be defined in config files:
 
 Accounts from config files also appear in the UI under **Settings > Providers**, but their tokens cannot be read back through the API or UI.
 
+In config files, `accounts` is required: a Core config provider without it fails to parse, which stops Core from starting.
+Periphery skips such a provider with a warning.
+
 ## Git Providers
 
 Komodo supports cloning repos over HTTP/S from any provider that supports 
@@ -49,7 +52,7 @@ Forgejo, Gitea, and many other git providers.
 |-------|---------|-------------|
 | `domain` | `github.com` | The hostname of the git provider. Do not include the protocol (`http://` or `https://`). |
 | `https` | `true` | Whether to clone over HTTPS. Set to `false` for HTTP (e.g. local development). |
-| `accounts` | `[]` | A list of `{ username, token }` pairs. Each account provides access to repos visible to that user. |
+| `accounts` | Required | A list of `{ username, token }` pairs. Each account provides access to repos visible to that user. |
 
 ### Configuration
 
@@ -85,7 +88,7 @@ Komodo supports pushing and pulling images from any Docker-compatible registry, 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `domain` | `docker.io` | The hostname of the registry. Can include `http://` for insecure registries, but this requires [insecure registries](https://docs.docker.com/reference/cli/dockerd/#insecure-registries) enabled on your hosts. |
-| `accounts` | `[]` | A list of `{ username, token }` pairs for registry authentication. |
+| `accounts` | Required | A list of `{ username, token }` pairs for registry authentication. |
 | `organizations` | `[]` | Optional list of organization/namespace names. When attached to a Build, images are published under the organization's namespace instead of the account's. |
 
 ### Configuration
