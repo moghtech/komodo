@@ -4,7 +4,7 @@ extern crate tracing;
 use std::{net::SocketAddr, str::FromStr};
 
 use anyhow::Context;
-use axum::{routing::post, Json, Router};
+use axum::{Json, Router, routing::post};
 use komodo_client::entities::alert::{Alert, SeverityLevel};
 use serde::Deserialize;
 
@@ -37,7 +37,9 @@ fn default_port() -> u16 {
 
 async fn app() -> anyhow::Result<()> {
   dotenvy::dotenv().ok();
-  mogh_logger::init(&Default::default())?;
+  mogh_logger::init(
+    &komodo_client::entities::logger::LogConfig::default(),
+  )?;
 
   let Env { port } =
     envy::from_env().context("failed to parse env")?;

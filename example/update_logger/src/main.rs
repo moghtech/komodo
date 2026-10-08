@@ -1,19 +1,22 @@
 #[macro_use]
 extern crate tracing;
 
-use komodo_client::{ws::UpdateWsMessage, KomodoClient};
+use komodo_client::{
+  KomodoClient, entities::logger::LogConfig,
+  ws::update::UpdateWsMessage,
+};
 
 /// Entrypoint for handling each incoming update.
 async fn handle_incoming_update(update: UpdateWsMessage) {
   info!("{update:?}");
 }
 
-/// ========================
-/// Ws Listener boilerplate.
-/// ========================
+// ========================
+// Ws Listener boilerplate.
+// ========================
 
 async fn app() -> anyhow::Result<()> {
-  mogh_logger::init(&Default::default())?;
+  mogh_logger::init(&LogConfig::default())?;
 
   info!("v {}", env!("CARGO_PKG_VERSION"));
 
