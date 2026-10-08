@@ -1,4 +1,4 @@
-import { useUser, useUserInvalidate } from "@/lib/hooks";
+import { useUser, useUserInvalidate, useWrite } from "@/lib/hooks";
 import {
   ActionIcon,
   Group,
@@ -8,9 +8,11 @@ import {
   TextInput,
 } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import { Save } from "lucide-react";
+import { LogOut, Save } from "lucide-react";
 import { useEffect, useState } from "react";
+import { MoghAuth } from "komodo_client";
 import {
+  ConfirmButton,
   EnableSwitch,
   useLoginOptions,
   useManageAuth,
@@ -49,6 +51,17 @@ export default function Profile() {
       refetchUser();
     },
   });
+  // Ends every login session of the user, this one included.
+  const { mutate: endSessions, isPending: endingSessions } = useWrite(
+    "EndUserSessions",
+    {
+      onSuccess: () => {
+        const user_id = user?._id?.$oid;
+        user_id && MoghAuth.LOGIN_TOKENS!.remove(user_id);
+        location.reload();
+      },
+    },
+  );
   const { mutate: updateExternalSkip2fa } = useManageAuth(
     "UpdateExternalSkip2fa",
     {
@@ -129,6 +142,23 @@ export default function Profile() {
                       </ActionIcon>
                     </Group>
                   )}
+
+                  <Group mt="sm">
+                    <ConfirmButton
+                      icon={<LogOut size="1rem" />}
+                      variant="filled"
+                      color="red"
+                      loading={endingSessions}
+                      onClick={() => endSessions({ user: "" })}
+                    >
+                      Log Out Everywhere
+                    </ConfirmButton>
+                    <Text c="dimmed" size="sm">
+                      Ends every login session of this user, this one
+                      included. Changing the password or 2FA ends the
+                      other sessions. Api keys keep working.
+                    </Text>
+                  </Group>
                 </Stack>
               </Section>
 

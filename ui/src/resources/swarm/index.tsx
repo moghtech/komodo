@@ -98,13 +98,18 @@ export const SwarmComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useSwarm(id)?.info.state;
+    const state = useSwarm(id)?.info.state;
     return <StatusBadge text={state} intent={swarmStateIntention(state)} />;
   },
   Info: {
     Join: ({ id }) => {
       const [opened, { open, close }] = useDisclosure();
-      const { specificInspect } = usePermissions({ type: "Swarm", id });
+      const { level, specificInspect } = usePermissions({ type: "Swarm", id });
+      // The join tokens let any machine which reaches a manager join the
+      // swarm, as a manager in control of all of it: Core only gives
+      // them with Write on the Swarm (in `InspectSwarm`, which needs
+      // Inspect as well).
+      if (level !== Types.PermissionLevel.Write) return null;
       return (
         <Box>
           <Modal
@@ -120,6 +125,11 @@ export const SwarmComponents: RequiredResourceComponents<
             onClick={open}
             leftSection={<ICONS.JoinSwarm size="1rem" />}
             disabled={!specificInspect}
+            title={
+              specificInspect
+                ? undefined
+                : "Needs the Inspect permission on the Swarm"
+            }
           >
             Join
           </Button>

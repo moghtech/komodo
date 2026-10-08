@@ -1,10 +1,16 @@
 import { languageFromPath, MonacoEditor } from "mogh_ui";
-import { useExecute, usePermissions, useRead } from "@/lib/hooks";
+import {
+  requestErrorMessage,
+  useExecute,
+  usePermissions,
+  useRead,
+  waitForUpdate,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { ConfirmUpdate } from "mogh_ui";
 import { UnsavedChanges } from "mogh_ui";
 import { Section, SectionProps } from "mogh_ui";
-import { Button, Group, Stack, Text } from "@mantine/core";
+import { Button, Group, Loader, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { useEffect, useState } from "react";
 
@@ -31,31 +37,55 @@ export default function SwarmSecretEditSection({
       // Storage may be unavailable.
     }
   }, [swarm, secret]);
+  // The list only needs Read on the Swarm (Inspect isn't needed to rotate).
   const {
-    data: inspect,
+    data: secrets,
     isPending,
-    refetch,
     isError,
-  } = useRead("InspectSwarmSecret", {
-    swarm,
-    secret,
-  });
+  } = useRead("ListSwarmSecrets", { swarm });
+  const name = secrets?.find(
+    (item) => item.ID === secret || item.Name === secret,
+  )?.Name;
   const { canExecute } = usePermissions({
     type: "Swarm",
     id: swarm,
   });
-  const { mutateAsync: confirmEdit } = useExecute("RotateSwarmSecret", {
-    onSuccess: (res) => {
-      notifications.show({
-        message: res.success ? "Secret updated." : "Failed to update secret.",
-        color: res.success ? "green" : "red",
-      });
-      setEdit({ edit: undefined });
-      refetch();
-    },
-  });
+  const { mutateAsync: rotate } = useExecute("RotateSwarmSecret");
+  const [rotating, setRotating] = useState(false);
 
-  const name = inspect?.Spec?.Name;
+  const onConfirm = async () => {
+    if (!name || edit === undefined) return;
+    const rotated = edit;
+    const update = await rotate({ swarm, secret: name, data: rotated });
+    // The rotation runs after this answers, and updates every service
+    // using the secret: keep the new value until it is done.
+    notifications.show({ message: "Rotating secret..." });
+    setRotating(true);
+    waitForUpdate(update)
+      .then((done) => {
+        if (done.success) {
+          notifications.show({ message: "Secret rotated.", color: "green" });
+          // Unless edited again meanwhile.
+          setEdit((current) =>
+            current.edit === rotated ? { edit: undefined } : current,
+          );
+        } else {
+          notifications.show({
+            message:
+              "Failed to rotate secret, see the Update for details. The new value is kept to try again.",
+            color: "red",
+          });
+        }
+      })
+      .catch((e) =>
+        notifications.show({
+          message: `Failed to follow the rotation: ${requestErrorMessage(e)}`,
+          color: "red",
+        }),
+      )
+      .finally(() => setRotating(false));
+  };
+
   const language = name ? languageFromPath(name) : undefined;
 
   return (
@@ -63,14 +93,15 @@ export default function SwarmSecretEditSection({
       isPending={isPending}
       error={
         isError
-          ? "Failed to inspect swarm secret."
-          : !inspect
+          ? "Failed to list swarm secrets."
+          : !name
             ? `No swarm secret found with given name: ${secret}`
             : undefined
       }
       actions={
         canExecute && (
           <Group>
+            {rotating && <Loader size="sm" />}
             {edit !== undefined && <UnsavedChanges />}{" "}
             <Button
               variant="outline"
@@ -87,12 +118,8 @@ export default function SwarmSecretEditSection({
             <ConfirmUpdate
               original={{ contents: "" }}
               update={{ contents: edit }}
-              onConfirm={async () =>
-                name &&
-                edit !== undefined &&
-                (await confirmEdit({ swarm, secret: name, data: edit }))
-              }
-              disabled={edit === undefined}
+              onConfirm={onConfirm}
+              disabled={edit === undefined || rotating}
               language={language}
               loading={isPending}
             />

@@ -1,7 +1,6 @@
 import { MonacoEditor } from "mogh_ui";
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
 import { Config, ConfigList } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 
 export default function AwsBuilderConfig({ id }: { id: string }) {
@@ -10,7 +9,7 @@ export default function AwsBuilderConfig({ id }: { id: string }) {
     ?.params as Types.AwsBuilderConfig;
   const global_disabled =
     useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.AwsBuilderConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.AwsBuilderConfig>>({
     key: `aws-builder-${id}-update-v1`,
     defaultValue: {},
   });

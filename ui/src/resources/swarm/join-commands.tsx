@@ -11,10 +11,22 @@ export default function JoinSwarmCommands({
   id: string;
   close: () => void;
 }) {
-  const addr = useRead("ListSwarmNodes", { swarm: id }).data?.find(
+  const nodes = useRead("ListSwarmNodes", { swarm: id });
+  const addr = nodes.data?.find(
     (node) => node.State === Types.NodeState.READY && node.ManagerAddr,
   )?.ManagerAddr;
-  const tokens = useRead("InspectSwarm", { swarm: id }).data?.JoinTokens;
+  const inspect = useRead("InspectSwarm", { swarm: id });
+  const tokens = inspect.data?.JoinTokens;
+  // Why there are no commands to show, once loaded.
+  const missing = inspect.isError
+    ? "Failed to inspect the Swarm."
+    : nodes.isError
+      ? "Failed to list the Swarm nodes."
+      : inspect.data && !tokens
+        ? "The join commands need Write permission on the Swarm."
+        : nodes.data && !addr
+          ? "There is no ready manager node to join through."
+          : undefined;
   const managerCmd = `docker swarm join --token ${tokens?.Manager} ${addr}`;
   const workerCmd = `docker swarm join --token ${tokens?.Worker} ${addr}`;
 
@@ -64,6 +76,8 @@ export default function JoinSwarmCommands({
             </Group>
           </Group>
         </>
+      ) : missing ? (
+        <Text c="red">{missing}</Text>
       ) : (
         <Center>
           <Loader size="md" />

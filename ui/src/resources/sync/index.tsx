@@ -80,6 +80,7 @@ export const ResourceSyncComponents: RequiredResourceComponents<
       type="ResourceSync"
       readableType="Sync"
       config={() => ({ linked_repo: repoId })}
+      copyConfig={() => (repoId ? { linked_repo: repoId } : {})}
     />
   ),
 
@@ -119,7 +120,7 @@ export const ResourceSyncComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useResourceSync(id)?.info.state;
+    const state = useResourceSync(id)?.info.state;
     return (
       <StatusBadge text={state} intent={resourceSyncStateIntention(state)} />
     );

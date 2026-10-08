@@ -1,5 +1,4 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
-import { useLocalStorage } from "@mantine/hooks";
+import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
 import { ReactNode, useState } from "react";
 import { useFullBuild } from ".";
@@ -22,7 +21,7 @@ export default function BuildInfo({
   id: string;
   titleOther: ReactNode;
 }) {
-  const [edits, setEdits] = useLocalStorage<{ contents: string | undefined }>({
+  const [edits, setEdits] = useLocalDraft<{ contents: string | undefined }>({
     key: `build-${id}-edits`,
     defaultValue: { contents: undefined },
   });
@@ -48,7 +47,7 @@ export default function BuildInfo({
   const lastBuild = useRead(
     "GetUpdate",
     {
-      id: _lastBuild?.id!,
+      id: _lastBuild?.id ?? "",
     },
     { enabled: !!_lastBuild },
   ).data;

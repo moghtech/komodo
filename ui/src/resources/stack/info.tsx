@@ -1,5 +1,4 @@
-import { usePermissions, useWrite } from "@/lib/hooks";
-import { useLocalStorage } from "@mantine/hooks";
+import { usePermissions, useWrite, useLocalDraft } from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
 import { ReactNode, useState } from "react";
 import { DEFAULT_STACK_FILE_CONTENTS, useFullStack, useStack } from ".";
@@ -22,7 +21,7 @@ export default function StackInfo({
   id: string;
   titleOther: ReactNode;
 }) {
-  const [edits, setEdits] = useLocalStorage<Record<string, string | undefined>>(
+  const [edits, setEdits] = useLocalDraft<Record<string, string | undefined>>(
     { key: `stack-${id}-edits`, defaultValue: {} },
   );
   const [show, setShow] = useState<Record<string, boolean | undefined>>({});

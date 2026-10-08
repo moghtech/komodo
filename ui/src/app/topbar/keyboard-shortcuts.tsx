@@ -16,7 +16,7 @@ import { useNavigate } from "react-router-dom";
 export default function KeyboardShortcuts() {
   const [opened, { open, close }] = useDisclosure();
   const nav = useNavigate();
-  const [_, setSettingsView] = useSettingsView();
+  const [, setSettingsView] = useSettingsView();
 
   useShiftKeyListener("H", () => nav("/"));
   useShiftKeyListener("G", () => nav("/servers"));
@@ -26,7 +26,8 @@ export default function KeyboardShortcuts() {
   useShiftKeyListener("R", () => nav("/repos"));
   useShiftKeyListener("P", () => nav("/procedures"));
   useShiftKeyListener("X", () => nav("/terminals"));
-  useShiftKeyListener("C", () => nav("/schedules"));
+  // Shift + C clears the filter tags (`TagsFilter`).
+  useShiftKeyListener("E", () => nav("/schedules"));
   useShiftKeyListener("V", () => {
     setSettingsView("Variables");
     nav("/settings");

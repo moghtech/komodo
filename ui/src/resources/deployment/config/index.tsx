@@ -1,7 +1,6 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
 import { Config, ConfigItem, ConfigList, ConfigSwitch } from "mogh_ui";
 import { Group, Stack, Text } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import ResourceLink from "@/resources/link";
 import ResourceSelector from "@/resources/selector";
@@ -32,7 +31,7 @@ export default function DeploymentConfig({
   const globalDisabled =
     useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const swarmsExist = useRead("ListSwarms", {}).data?.length ? true : false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.DeploymentConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.DeploymentConfig>>({
     key: `deployment-${id}-update-v1`,
     defaultValue: {},
   });

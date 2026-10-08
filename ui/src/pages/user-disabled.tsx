@@ -2,6 +2,7 @@ import { useUser } from "@/lib/hooks";
 import { Button, Center, Paper, Stack, Text } from "@mantine/core";
 import { LogOut, UserX } from "lucide-react";
 import { MoghAuth } from "komodo_client";
+import { clearLocalDrafts } from "@/lib/utils";
 
 export default function UserDisabled() {
   const user_id = useUser().data?._id?.$oid;
@@ -17,6 +18,7 @@ export default function UserDisabled() {
             leftSection={<LogOut size="1rem" />}
             onClick={() => {
               user_id && MoghAuth.LOGIN_TOKENS!.remove(user_id);
+              clearLocalDrafts();
               location.reload();
             }}
           >

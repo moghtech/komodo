@@ -4,69 +4,9 @@ import sanitizeHtml from "sanitize-html";
 import ConvertAnsiToHtml from "ansi-to-html";
 import { RowSelectionState } from "@tanstack/react-table";
 import { Crumb } from "mogh_ui";
-import { CSSProperties } from "react";
+import { CSSProperties, ReactNode } from "react";
 
 export const EXECUTION_ACTION_STATE_REQUERY_MS = 500;
-
-export function textToEnv(env: string): Types.EnvironmentVar[] {
-  return env
-    .split("\n")
-    .filter((line) => keepLine(line))
-    .map((entry) => {
-      const [first, ...rest] = entry.replaceAll('"', "").split("=");
-      return [first, rest.join("=")];
-    })
-    .map(([variable, value]) => ({ variable, value }));
-}
-
-function keepLine(line: string) {
-  if (line.length === 0) return false;
-  let firstIndex = -1;
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] !== " ") {
-      firstIndex = i;
-      break;
-    }
-  }
-  if (firstIndex === -1) return false;
-  if (line[firstIndex] === "#") return false;
-  return true;
-}
-
-export function parseKeyValue(
-  input: string,
-): Array<{ key: string; value: string }> {
-  const trimmed = input.trim();
-  if (trimmed.length === 0) return [];
-  return trimmed
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(
-      (line) =>
-        line.length > 0 && !line.startsWith("#") && !line.startsWith("//"),
-    )
-    .map((line) => {
-      const no_comment = line.split(" #", 1)[0].trim();
-      const no_dash = no_comment.startsWith("-")
-        ? no_comment.slice(1).trim()
-        : no_comment;
-      const no_leading_quote = no_dash.startsWith('"')
-        ? no_dash.slice(1)
-        : no_dash;
-      const no_trailing_quote = no_leading_quote.endsWith('"')
-        ? no_leading_quote.slice(0, -1)
-        : no_leading_quote;
-      const res = no_trailing_quote.split(/[=: ]/, 1);
-      const [key, value] = [res[0]?.trim() ?? "", res[1]?.trim() ?? ""];
-      const value_no_leading_quote = value.startsWith('"')
-        ? value.slice(1)
-        : value;
-      const value_no_trailing_quote = value_no_leading_quote.endsWith('"')
-        ? value_no_leading_quote.slice(0, -1)
-        : value_no_leading_quote;
-      return { key, value: value_no_trailing_quote.trim() };
-    });
-}
 
 export function versionIsNone(version?: Types.Version) {
   if (!version) return true;
@@ -133,6 +73,37 @@ export function usableResourcePath(resource: UsableResource) {
 export function usableResourceExecuteKey(resource: UsableResource) {
   if (resource === "ResourceSync") return "sync";
   return `${resource.toLowerCase()}`;
+}
+
+/** The `Get<Type>` params of a resource, eg. `{ server: id }`. */
+export function usableResourceGetParams(
+  type: UsableResource,
+  id: string,
+): Extract<Types.ReadRequest, { type: `Get${UsableResource}` }>["params"] {
+  switch (type) {
+    case "Server":
+      return { server: id };
+    case "Swarm":
+      return { swarm: id };
+    case "Stack":
+      return { stack: id };
+    case "Deployment":
+      return { deployment: id };
+    case "Build":
+      return { build: id };
+    case "Repo":
+      return { repo: id };
+    case "Procedure":
+      return { procedure: id };
+    case "Action":
+      return { action: id };
+    case "Builder":
+      return { builder: id };
+    case "Alerter":
+      return { alerter: id };
+    case "ResourceSync":
+      return { sync: id };
+  }
 }
 
 export function sanitizeOnlySpan(log: string) {
@@ -301,17 +272,40 @@ export function resourceTypeCrumb(type: UsableResource): Crumb {
   return { label: `${name}s`, to: `/${usableResourcePath(type)}` };
 }
 
+/** The localStorage keys of unsaved config drafts / file edits. */
+const DRAFT_KEY = /-(update-v\d+|edits?(-v\d+)?)$/;
+
+/** The prefix of the keys of the drafts of a user ([userDraftKey]). */
+const USER_DRAFT_PREFIX = "user-";
+
+/**
+ * The localStorage key of an unsaved draft (`useLocalDraft`), under the
+ * user it belongs to: drafts must never show for another user of the
+ * same browser, however the user changed (a session which expired and
+ * someone else signing in, another account added, ...).
+ */
+export function userDraftKey(userId: string | undefined, key: string) {
+  return `${USER_DRAFT_PREFIX}${userId ?? ""}/${key}`;
+}
+
 /**
  * Unsaved config drafts / file edits are kept in localStorage under
  * resource keyed names. Clear them on logout / account switch so they
  * never carry over to another user of the same browser.
+ *
+ * `unscopedOnly` clears only the drafts stored by earlier versions, under
+ * keys which don't tell whose they are.
  */
-export function clearLocalDrafts() {
+export function clearLocalDrafts({ unscopedOnly = false } = {}) {
   try {
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key && /-(update-v\d+|edits(-v\d+)?)$/.test(key)) {
+      if (
+        key &&
+        DRAFT_KEY.test(key) &&
+        !(unscopedOnly && key.startsWith(USER_DRAFT_PREFIX))
+      ) {
         keys.push(key);
       }
     }
@@ -384,4 +378,14 @@ export function multiSelectStyles(
     pill: { flexShrink: 0 },
     inputField: { width: inputWidth },
   };
+}
+
+/**
+ * Config group `fields` which only render something (eg. the webhook
+ * urls), under names which aren't config fields. `Config` renders a
+ * field function under any name, the `fields` type only has the config
+ * fields: spread these into it.
+ */
+export function renderOnlyFields(fields: { [name: string]: () => ReactNode }) {
+  return fields;
 }

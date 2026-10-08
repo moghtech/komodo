@@ -4,12 +4,14 @@ import { ProviderSelectorConfig } from "@/components/config/provider-selector";
 import { MonacoEditor } from "mogh_ui";
 import WebhookBuilder from "@/components/webhook/builder";
 import CopyWebhookUrl from "@/components/webhook/copy-url";
+import { renderOnlyFields } from "@/lib/utils";
 import {
   usePermissions,
   useRead,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
+  useLocalDraft,
 } from "@/lib/hooks";
 import {
   Config,
@@ -66,7 +68,7 @@ export default function ResourceSyncConfig({
   const coreInfo = useRead("GetCoreInfo", {}).data;
   const globalDisabled = coreInfo?.ui_write_disabled ?? false;
   const enableFancyToml = coreInfo?.enable_fancy_toml ?? false;
-  const [update, setUpdate] = useLocalStorage<
+  const [update, setUpdate] = useLocalDraft<
     Partial<Types.ResourceSyncConfig>
   >({
     key: `sync-${id}-update-v1`,
@@ -319,35 +321,37 @@ export default function ResourceSyncConfig({
         />
       ),
       fields: {
-        ["Guard" as any]: () => {
-          if (update.branch ?? config.branch) {
-            return null;
-          }
-          return (
-            <ConfigItem label="Configure Branch">
-              <Text>Must configure Branch before webhooks will work.</Text>
-            </ConfigItem>
-          );
-        },
-        ["Builder" as any]: () => <WebhookBuilder gitProvider={gitProvider} />,
-        ["Refresh" as any]: () =>
-          (update.branch ?? config.branch) && (
-            <CopyWebhookUrl
-              label="Webhook URL - Refresh Pending"
-              description="Trigger an update of the pending sync cache."
-              integration={webhookIntegration}
-              path={`/sync/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/refresh`}
-            />
-          ),
-        ["Sync" as any]: () =>
-          (update.branch ?? config.branch) && (
-            <CopyWebhookUrl
-              label="Webhook URL - Execute Sync"
-              description="Trigger an execution of the sync."
-              integration={webhookIntegration}
-              path={`/sync/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/sync`}
-            />
-          ),
+        ...renderOnlyFields({
+          Guard: () => {
+            if (update.branch ?? config.branch) {
+              return null;
+            }
+            return (
+              <ConfigItem label="Configure Branch">
+                <Text>Must configure Branch before webhooks will work.</Text>
+              </ConfigItem>
+            );
+          },
+          Builder: () => <WebhookBuilder gitProvider={gitProvider} />,
+          Refresh: () =>
+            (update.branch ?? config.branch) && (
+              <CopyWebhookUrl
+                label="Webhook URL - Refresh Pending"
+                description="Trigger an update of the pending sync cache."
+                integration={webhookIntegration}
+                path={`/sync/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/refresh`}
+              />
+            ),
+          Sync: () =>
+            (update.branch ?? config.branch) && (
+              <CopyWebhookUrl
+                label="Webhook URL - Execute Sync"
+                description="Trigger an execution of the sync."
+                integration={webhookIntegration}
+                path={`/sync/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/sync`}
+              />
+            ),
+        }),
         webhook_enabled: true,
         webhook_secret: {
           description:

@@ -1,7 +1,6 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
 import { ReactNode } from "react";
 import { useFullSwarm } from ".";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { Config, ConfigItem, ConfigList } from "mogh_ui";
 import { ActionIcon, Button, Group } from "@mantine/core";
@@ -21,7 +20,7 @@ export default function SwarmConfig({
   const config = swarm?.config;
   const globalDisabled =
     useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.SwarmConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.SwarmConfig>>({
     key: `swarm-${id}-update-v1`,
     defaultValue: {},
   });
@@ -85,9 +84,7 @@ export default function SwarmConfig({
                               onClick={() =>
                                 set({
                                   server_ids: [
-                                    ...serverIds?.filter(
-                                      (_, i) => i !== index,
-                                    ),
+                                    ...serverIds.filter((_, i) => i !== index),
                                   ],
                                 })
                               }

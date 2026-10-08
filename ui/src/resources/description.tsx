@@ -1,4 +1,5 @@
 import { useInvalidate, usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { usableResourceGetParams } from "@/lib/utils";
 import { UsableResource } from ".";
 import { notifications } from "@mantine/notifications";
 import { TextUpdateModal } from "mogh_ui";
@@ -14,11 +15,10 @@ export default function ResourceDescription({
 }) {
   const { canWrite } = usePermissions({ type, id });
   const inv = useInvalidate();
-  const key = type === "ResourceSync" ? "sync" : type.toLowerCase();
-
-  const resource = useRead(`Get${type}`, {
-    [key]: id,
-  } as any).data;
+  const resource = useRead(
+    `Get${type}`,
+    usableResourceGetParams(type, id),
+  ).data;
 
   const { mutate: updateDescription } = useWrite("UpdateResourceMeta", {
     onSuccess: () => {

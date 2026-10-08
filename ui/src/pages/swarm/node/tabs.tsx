@@ -17,14 +17,14 @@ type SwarmNodeTabsView = "Tasks" | "Inspect";
 export interface SwarmNodeTabsProps {
   swarm: Types.SwarmListItem;
   _node: string;
-  node: Types.SwarmNode;
+  nodeId: string;
   intent: ColorIntention;
 }
 
 export default function SwarmNodeTabs({
   swarm,
   _node,
-  node,
+  nodeId,
   intent,
 }: SwarmNodeTabsProps) {
   const [_view, setView] = useLocalStorage<SwarmNodeTabsView>({
@@ -58,7 +58,7 @@ export default function SwarmNodeTabs({
     <MobileFriendlyTabsSelector
       tabs={tabs}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as SwarmNodeTabsView)}
     />
   );
 
@@ -79,7 +79,7 @@ export default function SwarmNodeTabs({
       View = (
         <SwarmNodeTasksSection
           id={swarm.id}
-          nodeId={node.ID}
+          nodeId={nodeId}
           titleOther={Selector}
           _search={_search}
         />

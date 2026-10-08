@@ -4,6 +4,7 @@ import {
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
+  useLocalDraft,
 } from "@/lib/hooks";
 import {
   Config,
@@ -33,6 +34,7 @@ import { AccountSelectorConfig } from "@/components/config/account-selector";
 import { ReactNode } from "react";
 import WebhookBuilder from "@/components/webhook/builder";
 import CopyWebhookUrl from "@/components/webhook/copy-url";
+import { renderOnlyFields } from "@/lib/utils";
 import { useFullBuild } from ".";
 
 type BuildMode = "UI Defined" | "Files On Server" | "Git Repo" | undefined;
@@ -78,7 +80,7 @@ export default function BuildConfig({
   const name = build?.name;
   const globalDisabled =
     useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.BuildConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.BuildConfig>>({
     key: `build-${id}-update-v1`,
     defaultValue: {},
   });
@@ -179,7 +181,11 @@ export default function BuildConfig({
             description="Version the image with major.minor.patch. It can be interpolated using [[$VERSION]]."
             placeholder="0.0.0"
             value={version}
-            onValueChange={(version) => set({ version: version as any })}
+            onValueChange={(version) =>
+              // Stored as typed, so partial input (eg. "1.") stays in the
+              // field. Core also takes the version as a "x.y.z" string.
+              set({ version: version as unknown as Types.Version })
+            }
             disabled={disabled}
           />
         );
@@ -570,27 +576,29 @@ export default function BuildConfig({
             />
           ),
           fields: {
-            ["Guard" as any]: () => {
-              if (update.branch ?? config.branch) {
-                return null;
-              }
-              return (
-                <ConfigItem label="Configure Branch">
-                  <Text>Must configure Branch before webhooks will work.</Text>
-                </ConfigItem>
-              );
-            },
-            ["Builder" as any]: () => (
-              <WebhookBuilder gitProvider={gitProvider} />
-            ),
-            ["Build" as any]: () =>
-              (update.branch ?? config.branch) && (
-                <CopyWebhookUrl
-                  label="Webhook URL - Build"
-                  integration={webhookIntegration}
-                  path={`/build/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}`}
-                />
-              ),
+            ...renderOnlyFields({
+              Guard: () => {
+                if (update.branch ?? config.branch) {
+                  return null;
+                }
+                return (
+                  <ConfigItem label="Configure Branch">
+                    <Text>
+                      Must configure Branch before webhooks will work.
+                    </Text>
+                  </ConfigItem>
+                );
+              },
+              Builder: () => <WebhookBuilder gitProvider={gitProvider} />,
+              Build: () =>
+                (update.branch ?? config.branch) && (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Build"
+                    integration={webhookIntegration}
+                    path={`/build/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}`}
+                  />
+                ),
+            }),
             webhook_enabled: true,
             webhook_secret: {
               description:

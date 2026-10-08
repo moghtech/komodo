@@ -2,11 +2,8 @@ import { useEffect, useState } from "react";
 import { Group, Select, Stack, Text } from "@mantine/core";
 import { useExecute, useInvalidate, useListItem, useRead } from "@/lib/hooks";
 import { Types } from "komodo_client";
-import {
-  EXECUTION_ACTION_STATE_REQUERY_MS,
-  deploymentIsUp,
-  parseKeyValue,
-} from "@/lib/utils";
+import { EXECUTION_ACTION_STATE_REQUERY_MS, deploymentIsUp } from "@/lib/utils";
+import { parseKeyValue } from "@/lib/parse";
 import { useDeployment } from ".";
 import { ICONS } from "@/lib/icons";
 import { ConfirmButton } from "mogh_ui";

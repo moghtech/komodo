@@ -1,5 +1,11 @@
 import { languageFromPath, MonacoEditor } from "mogh_ui";
-import { useExecute, useInvalidate, usePermissions } from "@/lib/hooks";
+import {
+  requestErrorMessage,
+  useExecute,
+  useInvalidate,
+  usePermissions,
+  waitForUpdate,
+} from "@/lib/hooks";
 import { CreateModal } from "mogh_ui";
 import { Stack, Text, TextInput } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
@@ -10,22 +16,52 @@ export default function NewSwarmConfig({ id }: { id: string }) {
   const { canExecute } = usePermissions({ type: "Swarm", id });
   const [name, setName] = useState("");
   const [data, setData] = useState("");
-  const { mutateAsync: create, isPending } = useExecute("CreateSwarmConfig", {
-    onSuccess: () => {
-      invalidate(["ListSwarmConfigs"]);
-      notifications.show({ message: "Swarm config created." });
-      setName("");
-      setData("");
-    },
-  });
+  const { mutateAsync: create, isPending } = useExecute("CreateSwarmConfig");
+  const [waiting, setWaiting] = useState(false);
+
+  /** Closes the dialog only once the config was created. */
+  const onConfirm = async () => {
+    let update;
+    try {
+      update = await create({ swarm: id, name, data });
+    } catch {
+      // The execute call shows the error.
+      return false;
+    }
+    // The config is created after this answers.
+    setWaiting(true);
+    try {
+      const done = await waitForUpdate(update);
+      if (!done.success) {
+        notifications.show({
+          message: "Failed to create the Swarm config, see the Update for details.",
+          color: "red",
+        });
+        return false;
+      }
+    } catch (e) {
+      notifications.show({
+        message: `Failed to follow the creation: ${requestErrorMessage(e)}`,
+        color: "red",
+      });
+      return false;
+    } finally {
+      setWaiting(false);
+    }
+    invalidate(["ListSwarmConfigs"]);
+    notifications.show({ message: "Swarm config created.", color: "green" });
+    setName("");
+    setData("");
+    return true;
+  };
   const language = useMemo(() => languageFromPath(name), [name]);
   return (
     <CreateModal
       modalSize="xl"
       entityType="Swarm Config"
-      onConfirm={() => create({ swarm: id, name, data }).then(() => true)}
+      onConfirm={onConfirm}
       disabled={!canExecute}
-      loading={isPending}
+      loading={isPending || waiting}
       configureLabel="a unique name and content"
       configSection={() => (
         <Stack>

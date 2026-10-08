@@ -88,6 +88,11 @@ export const BuildComponents: RequiredResourceComponents<
           builder_id: _builderId ?? builderId,
           linked_repo: repoId,
         })}
+        // Only what the page gives: a template keeps its own otherwise.
+        copyConfig={() => ({
+          ...(_builderId ? { builder_id: _builderId } : {}),
+          ...(repoId ? { linked_repo: repoId } : {}),
+        })}
         extraInputs={
           !_builderId && (
             <ResourceSelector
@@ -142,7 +147,7 @@ export const BuildComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useBuild(id)?.info.state;
+    const state = useBuild(id)?.info.state;
     return <StatusBadge text={state} intent={buildStateIntention(state)} />;
   },
 

@@ -1,29 +1,34 @@
 import ContainerSelector from "@/components/docker/container-selector";
-import { MonacoEditor } from "mogh_ui";
+import { fmtUpperCamelcase, MonacoEditor } from "mogh_ui";
 import StackServiceSelector from "@/components/stack-service-selector";
 import { useRead } from "@/lib/hooks";
-import { multiSelectStyles, textToEnv } from "@/lib/utils";
+import { multiSelectStyles } from "@/lib/utils";
+import { envToText, parseCommandArgs, textToEnv } from "@/lib/parse";
 import ResourceSelector from "@/resources/selector";
+import ResourceMultiSelector from "@/resources/multi-selector";
 import { ICONS } from "@/lib/icons";
 import { EnableSwitch } from "mogh_ui";
 import { TextUpdateModal } from "mogh_ui";
 import {
   Button,
+  Code,
   Group,
   Modal,
   MultiSelect,
+  Select,
   SimpleGrid,
   Stack,
   Switch,
   Text,
+  Textarea,
   TextInput,
 } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "komodo_client";
 import { CheckCircle } from "lucide-react";
-import { useEffect, useState } from "react";
-import { quote as shellQuote, parse as shellParse } from "shell-quote";
+import { FC, useEffect, useMemo, useState } from "react";
+import { quote as shellQuote } from "shell-quote";
 import TagMultiSelector from "@/components/tags/multi-selector";
 
 export type ExecutionType = Types.Execution["type"];
@@ -67,6 +72,129 @@ export type ProcedureExecutions = {
   };
 };
 
+/** The props of an execution's editor, for a type known at runtime. */
+type ExecutionEditorProps = {
+  params: Types.Execution["params"];
+  setParams: (params: Types.Execution["params"]) => void;
+  disabled: boolean;
+};
+
+/**
+ * The editor of an execution, for a type known at runtime. Types
+ * without one (eg. `TestAlerter` or the Swarm executions, which a sync
+ * or the API can put in a stage) show and edit their params as JSON.
+ */
+export function ExecutionEditor({
+  type,
+  ...props
+}: ExecutionEditorProps & { type: ExecutionType }) {
+  // Each execution type's component takes the params of that type,
+  // TypeScript can't pair them up for a type known at runtime.
+  const Component = (
+    PROCEDURE_EXECUTIONS as Partial<
+      Record<ExecutionType, { Component: unknown }>
+    >
+  )[type]?.Component as FC<ExecutionEditorProps> | undefined;
+  if (!Component) return <ExecutionParamsJson type={type} {...props} />;
+  return <Component {...props} />;
+}
+
+/** Edits the params of an execution without an editor of its own as JSON. */
+function ExecutionParamsJson({
+  type,
+  params,
+  setParams,
+  disabled,
+}: ExecutionEditorProps & { type: ExecutionType }) {
+  const [opened, { open, close }] = useDisclosure();
+  const [text, setText] = useState("");
+  const [error, setError] = useState<string>();
+  const onUpdate = () => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (e) {
+      setError(`Invalid JSON: ${e instanceof Error ? e.message : e}`);
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      setError("The params must be a JSON object");
+      return;
+    }
+    setParams(parsed as Types.Execution["params"]);
+    close();
+  };
+  return (
+    <>
+      <Modal
+        opened={opened}
+        onClose={close}
+        title={<Text fz="h2">{fmtUpperCamelcase(type)} (JSON)</Text>}
+        size="xl"
+      >
+        <Stack>
+          <Text c="dimmed" size="sm">
+            There is no editor for this execution here, its params are
+            shown as JSON.
+          </Text>
+          <MonacoEditor
+            value={text}
+            onValueChange={(text) => {
+              setText(text);
+              setError(undefined);
+            }}
+            language="json"
+            readOnly={disabled}
+          />
+          {error && (
+            <Text c="red" size="sm">
+              {error}
+            </Text>
+          )}
+          {!disabled && (
+            <Group justify="end">
+              <Button
+                leftSection={<CheckCircle size="1rem" />}
+                onClick={onUpdate}
+              >
+                Update
+              </Button>
+            </Group>
+          )}
+        </Stack>
+      </Modal>
+      {/* Not labelled with the params: they can hold secrets
+          (eg. `CreateSwarmSecret`). */}
+      <Button
+        variant="outline"
+        onClick={() => {
+          setText(JSON.stringify(params ?? {}, undefined, 2));
+          setError(undefined);
+          open();
+        }}
+      >
+        {disabled ? "View" : "Edit"} Params (JSON)
+      </Button>
+    </>
+  );
+}
+
+/** How a saved Run Stack Service command shows in the editor. */
+function runCommandText(command: string[] | undefined) {
+  return command?.length ? shellQuote(command) : "";
+}
+
+/** How the saved Run Stack Service env shows in the editor. */
+function runEnvText(env: Record<string, string> | undefined) {
+  return env ? envToText(env) : "  # VARIABLE = value\n";
+}
+
+function runEnvFromText(text: string) {
+  const vars = textToEnv(text).filter(({ variable }) => variable);
+  if (!vars.length) return undefined;
+  return Object.fromEntries(vars.map(({ variable, value }) => [variable, value]));
+}
+
 export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
   None: {
     params: {},
@@ -79,7 +207,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Procedure"
         selected={params.procedure}
-        onSelect={(procedure) => setParams({ procedure })}
+        onSelect={(procedure) => setParams({ ...params, procedure })}
         disabled={disabled}
       />
     ),
@@ -119,14 +247,14 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         <ResourceSelector
           type="Action"
           selected={params.action}
-          onSelect={(action) => setParams({ action, args: params.args })}
+          onSelect={(action) => setParams({ ...params, action })}
           disabled={disabled}
         />
         <TextUpdateModal
           title="Action Arguments (JSON)"
           value={JSON.stringify(params.args ?? {}, undefined, 2)}
           onUpdate={(args) =>
-            setParams({ action: params.action, args: JSON.parse(args) })
+            setParams({ ...params, args: JSON.parse(args) })
           }
           disabled={disabled}
           useMonaco
@@ -169,7 +297,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Build"
         selected={params.build}
-        onSelect={(build) => setParams({ build })}
+        onSelect={(build) => setParams({ ...params, build })}
         disabled={disabled}
       />
     ),
@@ -207,7 +335,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Build"
         selected={params.build}
-        onSelect={(build) => setParams({ build })}
+        onSelect={(build) => setParams({ ...params, build })}
         disabled={disabled}
       />
     ),
@@ -220,7 +348,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         <ResourceSelector
           type="Deployment"
           selected={params.deployment}
-          onSelect={(deployment) => setParams({ deployment })}
+          onSelect={(deployment) => setParams({ ...params, deployment })}
           disabled={disabled}
         />
       );
@@ -259,7 +387,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Deployment"
         selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
+        onSelect={(deployment) => setParams({ ...params, deployment })}
         disabled={disabled}
       />
     ),
@@ -270,7 +398,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Deployment"
         selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
+        onSelect={(deployment) => setParams({ ...params, deployment })}
         disabled={disabled}
       />
     ),
@@ -281,7 +409,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Deployment"
         selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
+        onSelect={(deployment) => setParams({ ...params, deployment })}
         disabled={disabled}
       />
     ),
@@ -292,7 +420,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Deployment"
         selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
+        onSelect={(deployment) => setParams({ ...params, deployment })}
         disabled={disabled}
       />
     ),
@@ -303,7 +431,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Deployment"
         selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
+        onSelect={(deployment) => setParams({ ...params, deployment })}
         disabled={disabled}
       />
     ),
@@ -314,7 +442,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Deployment"
         selected={params.deployment}
-        onSelect={(id) => setParams({ deployment: id })}
+        onSelect={(deployment) => setParams({ ...params, deployment })}
         disabled={disabled}
       />
     ),
@@ -325,7 +453,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Deployment"
         selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
+        onSelect={(deployment) => setParams({ ...params, deployment })}
         disabled={disabled}
       />
     ),
@@ -471,7 +599,9 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             selected={params.stack}
             onSelect={(id) =>
               setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
+                id
+                  ? { ...params, stack: id }
+                  : { ...params, stack: id, services: [] },
               )
             }
             disabled={disabled}
@@ -531,7 +661,9 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             selected={params.stack}
             onSelect={(id) =>
               setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
+                id
+                  ? { ...params, stack: id }
+                  : { ...params, stack: id, services: [] },
               )
             }
             disabled={disabled}
@@ -564,7 +696,9 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             selected={params.stack}
             onSelect={(id) =>
               setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
+                id
+                  ? { ...params, stack: id }
+                  : { ...params, stack: id, services: [] },
               )
             }
             disabled={disabled}
@@ -597,7 +731,9 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             selected={params.stack}
             onSelect={(id) =>
               setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
+                id
+                  ? { ...params, stack: id }
+                  : { ...params, stack: id, services: [] },
               )
             }
             disabled={disabled}
@@ -630,7 +766,9 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             selected={params.stack}
             onSelect={(id) =>
               setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
+                id
+                  ? { ...params, stack: id }
+                  : { ...params, stack: id, services: [] },
               )
             }
             disabled={disabled}
@@ -663,7 +801,9 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             selected={params.stack}
             onSelect={(id) =>
               setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
+                id
+                  ? { ...params, stack: id }
+                  : { ...params, stack: id, services: [] },
               )
             }
             disabled={disabled}
@@ -696,7 +836,9 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             selected={params.stack}
             onSelect={(id) =>
               setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
+                id
+                  ? { ...params, stack: id }
+                  : { ...params, stack: id, services: [] },
               )
             }
             disabled={disabled}
@@ -764,9 +906,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       const [stack, setStack] = useState(params.stack ?? "");
       const [service, setService] = useState(params.service ?? "");
       const [commandText, setCommand] = useState(
-        params.command && params.command.length
-          ? shellQuote(params.command)
-          : "",
+        runCommandText(params.command),
       );
       const [no_tty, setNoTty] = useState(!!params.no_tty);
       const [no_deps, setNoDeps] = useState(!!params.no_deps);
@@ -776,23 +916,12 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       const [user, setUser] = useState(params.user ?? "");
       const [entrypoint, setEntrypoint] = useState(params.entrypoint ?? "");
       const [pull, setPull] = useState(!!params.pull);
-      const env_text = (
-        params.env
-          ? Object.entries(params.env)
-              .map(([k, v]) => `${k}=${v}`)
-              .join("\n")
-          : "  # VARIABLE = value\n"
-      ) as string;
-      const [envText, setEnvText] = useState(env_text);
+      const [envText, setEnvText] = useState(runEnvText(params.env));
 
       useEffect(() => {
         setStack(params.stack ?? "");
         setService(params.service ?? "");
-        setCommand(
-          params.command && params.command.length
-            ? shellQuote(params.command)
-            : "",
-        );
+        setCommand(runCommandText(params.command));
         setNoTty(!!params.no_tty);
         setNoDeps(!!params.no_deps);
         setDetach(!!params.detach);
@@ -801,35 +930,27 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         setUser(params.user ?? "");
         setEntrypoint(params.entrypoint ?? "");
         setPull(!!params.pull);
-        setEnvText(
-          params.env
-            ? Object.entries(params.env)
-                .map(([k, v]) => `${k}=${v}`)
-                .join("\n")
-            : "  # VARIABLE = value\n",
-        );
+        setEnvText(runEnvText(params.env));
       }, [params]);
 
+      const parsedCommand = useMemo(
+        () => parseCommandArgs(commandText),
+        [commandText],
+      );
+
       const onConfirm = () => {
-        const envArray = textToEnv(envText);
-        const env = envArray.length
-          ? envArray.reduce<Record<string, string>>(
-              (acc, { variable, value }) => {
-                if (variable) acc[variable] = value;
-                return acc;
-              },
-              {},
-            )
-          : undefined;
-        const parsed = commandText.trim()
-          ? shellParse(commandText.trim()).map((tok) =>
-              typeof tok === "string" ? tok : ((tok as any).op ?? String(tok)),
-            )
-          : [];
+        if (parsedCommand.error !== undefined) return;
         setParams({
+          ...params,
           stack,
           service,
-          command: parsed.length ? (parsed as string[]) : undefined,
+          // Text left as it was keeps the saved command / env as they are.
+          command:
+            commandText === runCommandText(params.command)
+              ? params.command
+              : parsedCommand.args.length
+                ? parsedCommand.args
+                : undefined,
           no_tty: no_tty ? true : undefined,
           no_deps: no_deps ? true : undefined,
           service_ports: service_ports ? true : undefined,
@@ -838,16 +959,17 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
           entrypoint: entrypoint || undefined,
           pull: pull ? true : undefined,
           detach: detach ? true : undefined,
-          env,
-        } as any);
+          env:
+            envText === runEnvText(params.env)
+              ? params.env
+              : runEnvFromText(envText),
+        });
         close();
       };
 
       return (
         <>
-          <Button disabled={disabled} onClick={open}>
-            Configure
-          </Button>
+          <Button onClick={open}>Configure</Button>
 
           <Modal
             opened={opened}
@@ -884,12 +1006,36 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
 
               <Stack gap="0">
                 <Text>Command</Text>
-                <TextInput
+                {/* Multiline, so a saved argument with a newline (eg. a
+                    `sh -c` script) shows and saves as it is. */}
+                <Textarea
                   placeholder="Enter command (Optional)"
                   value={commandText}
                   onChange={(e) => setCommand(e.target.value)}
                   disabled={disabled}
+                  autosize
+                  minRows={1}
+                  maxRows={10}
+                  error={parsedCommand.error}
                 />
+                <Text size="sm" c="dimmed" mt="0.25rem">
+                  Split into arguments like a shell does, but nothing is
+                  expanded: <Code>$VAR</Code>, <Code>*</Code> and{" "}
+                  <Code>#</Code> are passed as written. No shell runs the
+                  command, use eg. <Code>sh -c '...'</Code> for one.
+                </Text>
+                {!!parsedCommand.args?.length && (
+                  <Group gap="0.3rem" mt="0.4rem">
+                    <Text size="sm" c="dimmed">
+                      Arguments:
+                    </Text>
+                    {parsedCommand.args.map((arg, i) => (
+                      <Code key={i} style={{ whiteSpace: "pre-wrap" }}>
+                        {arg}
+                      </Code>
+                    ))}
+                  </Group>
+                )}
               </Stack>
 
               <SimpleGrid cols={{ base: 1, sm: 2 }}>
@@ -925,6 +1071,10 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
 
               <Stack gap="0">
                 <Text>Extra Env</Text>
+                <Text size="sm" c="dimmed">
+                  One <Code>KEY=value</Code> per line, the value as written
+                  (quotes included).
+                </Text>
                 <MonacoEditor
                   value={envText}
                   onValueChange={setEnvText}
@@ -996,7 +1146,11 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
               </Stack>
 
               {!disabled && (
-                <Button onClick={onConfirm} leftSection={<CheckCircle />}>
+                <Button
+                  onClick={onConfirm}
+                  leftSection={<CheckCircle />}
+                  disabled={parsedCommand.error !== undefined}
+                >
                   Confirm
                 </Button>
               )}
@@ -1013,7 +1167,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Repo"
         selected={params.repo}
-        onSelect={(repo) => setParams({ repo })}
+        onSelect={(repo) => setParams({ ...params, repo })}
         disabled={disabled}
       />
     ),
@@ -1051,7 +1205,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Repo"
         selected={params.repo}
-        onSelect={(repo) => setParams({ repo })}
+        onSelect={(repo) => setParams({ ...params, repo })}
         disabled={disabled}
       />
     ),
@@ -1089,7 +1243,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Repo"
         selected={params.repo}
-        onSelect={(repo) => setParams({ repo })}
+        onSelect={(repo) => setParams({ ...params, repo })}
         disabled={disabled}
       />
     ),
@@ -1127,7 +1281,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Repo"
         selected={params.repo}
-        onSelect={(repo) => setParams({ repo })}
+        onSelect={(repo) => setParams({ ...params, repo })}
         disabled={disabled}
       />
     ),
@@ -1140,17 +1294,13 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         <ResourceSelector
           type="Server"
           selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
+          onSelect={(server) => setParams({ ...params, server })}
           disabled={disabled}
         />
         <ContainerSelector
           serverId={params.server}
           selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
+          onSelect={(container) => setParams({ ...params, container })}
           disabled={disabled}
         />
       </Group>
@@ -1163,17 +1313,13 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         <ResourceSelector
           type="Server"
           selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
+          onSelect={(server) => setParams({ ...params, server })}
           disabled={disabled}
         />
         <ContainerSelector
           serverId={params.server}
           selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
+          onSelect={(container) => setParams({ ...params, container })}
           disabled={disabled}
         />
       </Group>
@@ -1186,17 +1332,13 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         <ResourceSelector
           type="Server"
           selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
+          onSelect={(server) => setParams({ ...params, server })}
           disabled={disabled}
         />
         <ContainerSelector
           serverId={params.server}
           selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
+          onSelect={(container) => setParams({ ...params, container })}
           disabled={disabled}
         />
       </Group>
@@ -1209,17 +1351,13 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         <ResourceSelector
           type="Server"
           selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
+          onSelect={(server) => setParams({ ...params, server })}
           disabled={disabled}
         />
         <ContainerSelector
           serverId={params.server}
           selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
+          onSelect={(container) => setParams({ ...params, container })}
           disabled={disabled}
         />
       </Group>
@@ -1232,17 +1370,13 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         <ResourceSelector
           type="Server"
           selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
+          onSelect={(server) => setParams({ ...params, server })}
           disabled={disabled}
         />
         <ContainerSelector
           serverId={params.server}
           selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
+          onSelect={(container) => setParams({ ...params, container })}
           disabled={disabled}
         />
       </Group>
@@ -1255,17 +1389,13 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         <ResourceSelector
           type="Server"
           selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
+          onSelect={(server) => setParams({ ...params, server })}
           disabled={disabled}
         />
         <ContainerSelector
           serverId={params.server}
           selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
+          onSelect={(container) => setParams({ ...params, container })}
           disabled={disabled}
         />
       </Group>
@@ -1277,7 +1407,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1288,7 +1418,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1299,7 +1429,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1310,7 +1440,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1321,7 +1451,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1332,7 +1462,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(server) => setParams({ server })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1343,7 +1473,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(server) => setParams({ server })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1354,7 +1484,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(server) => setParams({ server })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1365,7 +1495,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(server) => setParams({ server })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1376,7 +1506,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(server) => setParams({ server })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1387,7 +1517,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(server) => setParams({ server })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1398,7 +1528,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="Server"
         selected={params.server}
-        onSelect={(server) => setParams({ server })}
+        onSelect={(server) => setParams({ ...params, server })}
         disabled={disabled}
       />
     ),
@@ -1409,7 +1539,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="ResourceSync"
         selected={params.sync}
-        onSelect={(id) => setParams({ sync: id })}
+        onSelect={(sync) => setParams({ ...params, sync })}
         disabled={disabled}
       />
     ),
@@ -1420,7 +1550,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       <ResourceSelector
         type="ResourceSync"
         selected={params.sync}
-        onSelect={(id) => setParams({ sync: id })}
+        onSelect={(sync) => setParams({ ...params, sync })}
         disabled={disabled}
       />
     ),
@@ -1441,7 +1571,10 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         style={{ cursor: !disabled ? "pointer" : undefined }}
         onClick={() => {
           if (!disabled) {
-            setParams({ skip_auto_update: !params.skip_auto_update });
+            setParams({
+              ...params,
+              skip_auto_update: !params.skip_auto_update,
+            });
           }
         }}
       >
@@ -1461,7 +1594,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         style={{ cursor: !disabled ? "pointer" : undefined }}
         onClick={() => {
           if (!disabled) {
-            setParams({ force: !params.force });
+            setParams({ ...params, force: !params.force });
           }
         }}
       >
@@ -1478,15 +1611,49 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
   SendAlert: {
     params: { message: "" },
     Component: ({ params, setParams, disabled }) => (
-      <TextUpdateModal
-        title="Alert message"
-        value={params.message}
-        placeholder="Configure custom alert message"
-        onUpdate={(message) => setParams({ message })}
-        disabled={disabled}
-        useMonaco
-        monacoLanguage={undefined}
-      />
+      <Group>
+        <Select
+          aria-label="Alert level"
+          value={params.level ?? Types.SeverityLevel.Ok}
+          onChange={(level) =>
+            level &&
+            setParams({ ...params, level: level as Types.SeverityLevel })
+          }
+          data={Object.values(Types.SeverityLevel)}
+          disabled={disabled}
+          w={130}
+        />
+        <TextUpdateModal
+          title="Alert message"
+          value={params.message}
+          placeholder="Configure custom alert message"
+          onUpdate={(message) => setParams({ ...params, message })}
+          disabled={disabled}
+          useMonaco
+          monacoLanguage={undefined}
+        />
+        <TextUpdateModal
+          title="Alert details"
+          value={params.details}
+          placeholder="Optional details"
+          onUpdate={(details) => setParams({ ...params, details })}
+          disabled={disabled}
+          useMonaco
+          monacoLanguage={undefined}
+          target={(open) => (
+            <Button variant="outline" onClick={open}>
+              Details
+            </Button>
+          )}
+        />
+        <ResourceMultiSelector
+          type="Alerter"
+          value={params.alerters ?? []}
+          onChange={(alerters) => setParams({ ...params, alerters })}
+          placeholder="Alerters with Custom alerts"
+          disabled={disabled}
+        />
+      </Group>
     ),
   },
 
@@ -1508,7 +1675,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
           onBlur={() => {
             const duration_ms = Number(internal);
             if (duration_ms) {
-              setParams({ duration_ms });
+              setParams({ ...params, duration_ms });
             } else {
               notifications.show({
                 message: "Duration must be valid number",

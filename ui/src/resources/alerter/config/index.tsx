@@ -1,6 +1,5 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
 import { Config } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import AlerterConfigEndpoint from "./endpoint";
 import AlerterConfigAlertTypes from "./alert-types";
@@ -14,7 +13,7 @@ export default function AlerterConfig({ id }: { id: string }) {
   const global_disabled =
     useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const { mutateAsync } = useWrite("UpdateAlerter");
-  const [update, setUpdate] = useLocalStorage<Partial<Types.AlerterConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.AlerterConfig>>({
     key: `alerter-${id}-update-v1`,
     defaultValue: {},
   });

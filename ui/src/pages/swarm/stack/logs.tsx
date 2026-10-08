@@ -16,17 +16,19 @@ export default function SwarmStackLogsSection({
   disabled,
   ...sectionProps
 }: SwarmStackLogsSectionProps) {
-  const [service, setService] = useState(stack.Services[0].Name ?? "");
+  const [selected, setSelected] = useState<string>();
+  // Docker can list a stack without services (eg. while it is removed).
+  const service = selected ?? stack.Services[0]?.Name ?? "";
   return (
     <LogSection
       {...sectionProps}
       target={{ type: "SwarmService", swarmId, service }}
-      disabled={disabled}
+      disabled={disabled || !service}
       extraController={
         <Select
           placeholder="Select service"
           value={service}
-          onChange={(service) => service && setService(service)}
+          onChange={(service) => service && setSelected(service)}
           data={stack.Services.map((s) => s.Name).filter((s) => s!) as string[]}
           searchable
         />

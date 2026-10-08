@@ -12,7 +12,11 @@ import { Types } from "komodo_client";
 import { defaultEnabledExecution } from ".";
 import { ICONS } from "@/lib/icons";
 import ProcedureExecutionSelector from "./execution-selector";
-import { PROCEDURE_EXECUTIONS, ProcedureMinExecutionType } from "./executions";
+import {
+  ExecutionEditor,
+  PROCEDURE_EXECUTIONS,
+  ProcedureMinExecutionType,
+} from "./executions";
 import { EnableSwitch } from "mogh_ui";
 import { ArrowDown, ArrowUp, Ellipsis, Plus, Trash } from "lucide-react";
 
@@ -147,7 +151,7 @@ export default function ProcedureStage({
                               params:
                                 PROCEDURE_EXECUTIONS[
                                   type as ProcedureMinExecutionType
-                                ].params,
+                                ]?.params ?? {},
                             },
                           } as Types.EnabledExecution)
                         : item,
@@ -167,14 +171,12 @@ export default function ProcedureStage({
                 index,
               },
             }) => {
-              const Component =
-                PROCEDURE_EXECUTIONS[type as ProcedureMinExecutionType]
-                  .Component;
               return (
-                <Component
+                <ExecutionEditor
+                  type={type}
                   disabled={disabled}
-                  params={params as any}
-                  setParams={(params: any) =>
+                  params={params}
+                  setParams={(params) =>
                     setStage({
                       ...stage,
                       executions: stage.executions!.map((item, i) =>

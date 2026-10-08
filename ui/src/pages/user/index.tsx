@@ -9,7 +9,7 @@ import {
 } from "mogh_ui";
 import { Alert, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import { UserCheck, UserMinus } from "lucide-react";
+import { LogOut, UserCheck, UserMinus } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import UserMemberGroups from "./member-groups";
 import SpecificPermissionsSection from "@/components/permissions/specific-section";
@@ -39,6 +39,16 @@ export default function User() {
       });
     },
   });
+  const { mutate: endSessions, isPending: endingSessions } = useWrite(
+    "EndUserSessions",
+    {
+      onSuccess: () =>
+        notifications.show({
+          message: "Ended the user's login sessions",
+          color: "green",
+        }),
+    },
+  );
   const { mutate: updateAdmin } = useWrite("UpdateUserAdmin", {
     onSuccess: () => {
       inv(["FindUser"]);
@@ -132,6 +142,15 @@ export default function User() {
                     }
                   >
                     {user?.admin ? "Take Admin" : "Make Admin"}
+                  </ConfirmButton>
+                  <ConfirmButton
+                    icon={<LogOut className="w-4 h-4" />}
+                    variant="filled"
+                    color="red"
+                    loading={endingSessions}
+                    onClick={() => endSessions({ user: userId })}
+                  >
+                    End Sessions
                   </ConfirmButton>
 
                   {!user?.admin &&

@@ -1,8 +1,7 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
 import { useFullServer } from ".";
 import { ReactNode, useEffect, useState } from "react";
 import { Types } from "komodo_client";
-import { useLocalStorage } from "@mantine/hooks";
 import { Config, ConfigInput, ConfigList } from "mogh_ui";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
@@ -31,7 +30,7 @@ export default function ServerConfig({
       setPublicKey(server.info.public_key);
     }
   }, [server?.info?.public_key]);
-  const [update, setUpdate] = useLocalStorage<Partial<Types.ServerConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.ServerConfig>>({
     key: `server-${id}-update-v1`,
     defaultValue: {},
   });

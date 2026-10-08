@@ -15,7 +15,7 @@ import { StatusBadge } from "mogh_ui";
 import { ActionIcon, Group, Pagination, Select, Stack } from "@mantine/core";
 import { Types } from "komodo_client";
 import { keepPreviousData } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 const ALERT_TYPES_BY_RESOURCE: { [key: string]: Types.AlertData["type"][] } = {
@@ -52,7 +52,8 @@ export default function Alerts() {
     () => ({
       type: (params.get("type") as UsableResource) ?? undefined,
       id: params.get("id") ?? undefined,
-      alertType: (params.get("alert") as Types.AlertData["type"]) ?? undefined,
+      alertType:
+        (params.get("alertType") as Types.AlertData["type"]) ?? undefined,
       open: params.get("open") === "true" || undefined,
     }),
     [params],
@@ -65,7 +66,8 @@ export default function Alerts() {
         "target.type": type,
         "target.id": id,
         "data.type": alertType,
-        resolved: !open,
+        // Only open ones, or all of them.
+        resolved: open ? false : undefined,
       },
       page,
     },
@@ -73,6 +75,12 @@ export default function Alerts() {
     // query key change (page / filters) to prevent table flashing.
     { placeholderData: keepPreviousData },
   );
+
+  // Back to the first page whenever a filter changes, otherwise
+  // the query can point past the last page and come back empty.
+  useEffect(() => {
+    setPage(0);
+  }, [type, id, alertType, open]);
 
   const alertTypes: string[] = type
     ? (ALERT_TYPES_BY_RESOURCE[type] ?? FALLBACK_ALERT_TYPES)
@@ -98,7 +106,8 @@ export default function Alerts() {
                 p.delete("type");
               }
               p.delete("id");
-              p.delete("operation");
+              // The alert types depend on the resource type.
+              p.delete("alertType");
               setParams(p);
             }}
           />
@@ -119,7 +128,7 @@ export default function Alerts() {
 
           {/* ALERT TYPE */}
           <Select
-            value={alertType}
+            value={alertType ?? null}
             placeholder="Select alert type"
             onChange={(type) => {
               const p = new URLSearchParams(params.toString());
@@ -141,7 +150,7 @@ export default function Alerts() {
 
           <LabelledSwitch
             label="Only Open"
-            checked={open}
+            checked={!!open}
             onCheckedChange={() => {
               const p = new URLSearchParams(params.toString());
               open ? p.delete("open") : p.set("open", "true");
@@ -219,7 +228,10 @@ export default function Alerts() {
               accessorKey: "data.type",
             },
           ]}
-          onRowClick={(row) => openDetails(row._id?.$oid!)}
+          onRowClick={(row) => {
+            const alertId = row._id?.$oid;
+            if (alertId) openDetails(alertId);
+          }}
         />
       </Stack>
     </Page>

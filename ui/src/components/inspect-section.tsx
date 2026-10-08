@@ -4,7 +4,7 @@ import { useState } from "react";
 import { ShowHideButton } from "mogh_ui";
 import { Box } from "@mantine/core";
 import { Types } from "komodo_client";
-import { useRead } from "@/lib/hooks";
+import { useReadRequest } from "@/lib/hooks";
 import { MonacoEditor } from "mogh_ui";
 
 export interface InspectSectionProps extends Omit<SectionProps, "children"> {
@@ -30,10 +30,7 @@ export default function InspectSection({
     data: _json,
     isPending,
     isError,
-  } = useRead(request?.type!, request?.params!, {
-    enabled: !!request,
-    refetchInterval: 10_000,
-  });
+  } = useReadRequest(request, { refetchInterval: 10_000 });
   const json = __json ? __json : _json;
   const [_show, _setShow] = useState(true);
   const show = showToggle ? _show : __show;
@@ -41,7 +38,7 @@ export default function InspectSection({
     <Section
       isPending={!__json && isPending}
       error={
-        !!__json
+        __json
           ? undefined
           : isError
             ? "There was an error fetching the information"

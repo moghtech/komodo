@@ -1,4 +1,4 @@
-import { useExecute, useRead } from "@/lib/hooks";
+import { useExecute, usePermissions, useRead } from "@/lib/hooks";
 import { multiSelectStyles } from "@/lib/utils";
 import {
   Button,
@@ -28,6 +28,7 @@ export default function UpdateSwarmNodes({
   nodes,
 }: UpdateSwarmNodeProps) {
   const [opened, { open, close }] = useDisclosure();
+  const { canExecute } = usePermissions({ type: "Swarm", id: swarm });
   const { data: inspect, isPending } = useRead(
     "InspectSwarmNode",
     { swarm, node: nodes[0] },
@@ -145,7 +146,7 @@ export default function UpdateSwarmNodes({
               <TagsInput
                 label="Labels to Remove"
                 placeholder="key"
-                data={currentLabels.map(([key, _]) => key)}
+                data={currentLabels.map(([key]) => key)}
                 value={labelsToRemove}
                 onChange={setLabelsToRemove}
                 styles={multiSelectStyles()}
@@ -180,7 +181,7 @@ export default function UpdateSwarmNodes({
 
       <Button
         onClick={open}
-        disabled={!nodes.length}
+        disabled={!nodes.length || !canExecute}
         rightSection={<ICONS.Edit size="1rem" />}
         justify="space-between"
         w={{ base: "100%", xs: 190 }}

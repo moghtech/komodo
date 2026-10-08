@@ -11,6 +11,7 @@ import {
   UseMutationOptions,
   UseQueryOptions,
   keepPreviousData,
+  skipToken,
   useMutation,
   useQuery,
   useQueryClient,
@@ -26,7 +27,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
-import { atom, useAtom } from "jotai";
+import { atom, PrimitiveAtom, useAtom } from "jotai";
 import { atomFamily } from "jotai-family";
 import { atomWithHash } from "jotai-location";
 import { useParams } from "react-router-dom";
@@ -36,8 +37,10 @@ import {
   resourceTargetFromTerminalTarget,
   setSelectedStateHandler,
   termMatchesTypeKeyword,
+  userDraftKey,
 } from "@/lib/utils";
 import { notifications } from "@mantine/notifications";
+import { useLocalStorage } from "@mantine/hooks";
 import { useDebounce } from "mogh_ui";
 import { DockerResourceType } from "@/components/docker";
 
@@ -116,6 +119,20 @@ export function useResetOnUserChange() {
     // Refetches what is still mounted, with the new token.
     qc.resetQueries();
   }, [qc, userId]);
+}
+
+/**
+ * `useLocalStorage` for an unsaved draft (a config update, file edits),
+ * stored under the current user ([userDraftKey]): another user of the
+ * browser never sees it, also when the user changed without going
+ * through the user menu (which clears the drafts, [clearLocalDrafts]).
+ */
+export function useLocalDraft<T>(options: { key: string; defaultValue: T }) {
+  const userId = useCurrentUserId();
+  return useLocalStorage<T>({
+    ...options,
+    key: userDraftKey(userId, options.key),
+  });
 }
 
 // ============== RESOLVER ==============
@@ -379,6 +396,26 @@ export function useRead<
   });
 }
 
+/**
+ * [useRead] for a whole request, which may not be known (yet), eg. an
+ * optional prop. The query is skipped while `request` is undefined.
+ */
+export function useReadRequest(
+  request: Types.ReadRequest | undefined,
+  config?: { refetchInterval?: number },
+) {
+  const authenticated = useIsAuthenticated();
+  return useQuery({
+    ...config,
+    queryKey: [request?.type, request?.params],
+    queryFn: request
+      ? () =>
+          sendWithToken((client) => client.read(request.type, request.params))
+      : skipToken,
+    enabled: authenticated,
+  });
+}
+
 export function useInvalidate() {
   const qc = useQueryClient();
   return <
@@ -414,15 +451,26 @@ const GET_RESOURCE_PARAM: { [key in UsableResource]: string } = {
 };
 
 function invalidateResourceReads(qc: QueryClient, resource: string) {
-  for (const key of [
-    `Get${resource}`,
-    `List${resource}s`,
-    `ListFull${resource}s`,
-    `Get${resource}sSummary`,
-  ]) {
-    qc.invalidateQueries({ queryKey: [key] });
-  }
+  return Promise.all(
+    [
+      `Get${resource}`,
+      `List${resource}s`,
+      `ListFull${resource}s`,
+      `Get${resource}sSummary`,
+    ].map((key) => qc.invalidateQueries({ queryKey: [key] })),
+  );
 }
+
+/**
+ * Writes which change a resource (its file contents / pending changes)
+ * without returning it, by the resource type.
+ */
+const RESOURCE_CONTENT_WRITES: { [type: string]: UsableResource } = {
+  WriteStackFileContents: "Stack",
+  WriteBuildFileContents: "Build",
+  WriteSyncFileContents: "ResourceSync",
+  CommitSync: "ResourceSync",
+};
 
 /**
  * Resync the reads a successful write invalidates.
@@ -437,7 +485,15 @@ function resyncAfterWrite(
   type: string,
   data: unknown,
   variables: unknown,
-) {
+): Promise<unknown> | undefined {
+  // The file editors clear their draft once the write resolves, and then
+  // show the resource's contents: the write waits for the refetch (see
+  // `useWrite`), so they show what was just written.
+  const contentResource = RESOURCE_CONTENT_WRITES[type];
+  if (contentResource) {
+    return invalidateResourceReads(qc, contentResource);
+  }
+
   // Common meta (name / description / tags / template), targeted by ResourceTarget
   // rather than by a per-resource-type write.
   if (type === "UpdateResourceMeta") {
@@ -516,8 +572,10 @@ export function useWrite<
     mutationFn: (params: P) =>
       sendWithToken((client) => client.write<T, R>(type, params)),
     onSuccess: (data, variables, ...args) => {
-      resyncAfterWrite(qc, type, data, variables);
-      (config?.onSuccess as any)?.(data, variables, ...args);
+      const resync = resyncAfterWrite(qc, type, data, variables);
+      config?.onSuccess?.(data, variables, ...args);
+      // Returned to be awaited before the write resolves.
+      return resync;
     },
     onError: (e: RequestError, ...args) => {
       showRequestError("Write", type, e);
@@ -545,6 +603,31 @@ export function useExecute<
       config?.onError && config.onError(e, ...args);
     },
   });
+}
+
+/** How long [waitForUpdate] follows an execution before giving up. */
+const WAIT_FOR_UPDATE_MS = 30 * 60_000;
+
+/**
+ * The Update of an execution once it is complete. The execute calls
+ * answer as soon as the Update is created, before the execution ran
+ * (its `success` is still `true` then): this polls it until complete.
+ * Rejects with a [RequestError] if it can't be followed (or takes
+ * longer than 30 minutes, the execution goes on).
+ */
+export async function waitForUpdate(
+  update: Types.Update,
+): Promise<Types.Update> {
+  if (update.status === Types.UpdateStatus.Complete) return update;
+  const id = update._id?.$oid ?? "";
+  return await sendWithToken((client) =>
+    client.poll_update_until_complete(id, { timeout_ms: WAIT_FOR_UPDATE_MS }),
+  );
+}
+
+/** A readable message for what [waitForUpdate] rejects with. */
+export function requestErrorMessage(e: unknown) {
+  return (e as Partial<RequestError> | undefined)?.result?.error ?? String(e);
 }
 
 // ============== UTILITY ==============
@@ -1000,7 +1083,9 @@ export function useWebhookIdOrName() {
   return useAtom<WebhookIdOrName>(WEBHOOK_ID_OR_NAME_ATOM);
 }
 
-const selectedResources = atomFamily((_: UsableResource) => atom<string[]>([]));
+const selectedResources = atomFamily<UsableResource, PrimitiveAtom<string[]>>(
+  () => atom<string[]>([]),
+);
 export function useSelectedResources(type: UsableResource) {
   return useAtom(selectedResources(type));
 }
@@ -1015,9 +1100,10 @@ export function useResourceSelectionState(
   return useSelectionState(selected, setSelected);
 }
 
-const selectedDockerResources = atomFamily((_: DockerResourceType) =>
-  atom<string[]>([]),
-);
+const selectedDockerResources = atomFamily<
+  DockerResourceType,
+  PrimitiveAtom<string[]>
+>(() => atom<string[]>([]));
 /** Holds list of `${server_id} ${resource_name}`
  * (concatenated with a space)
  */
@@ -1083,6 +1169,7 @@ export function usePermissions({ type, id }: Types.ResourceTarget) {
 
   if (user?.admin) {
     return {
+      level: Types.PermissionLevel.Write,
       canWrite: true,
       canExecute: true,
       canCreate: true,
@@ -1129,6 +1216,8 @@ export function usePermissions({ type, id }: Types.ResourceTarget) {
   const canCreate = canCreateResource(type, user, disable_non_admin_create);
 
   return {
+    /** The permission level, unlike `canWrite` also with `ui_write_disabled`. */
+    level,
     canWrite,
     canExecute,
     canCreate,

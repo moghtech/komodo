@@ -4,9 +4,9 @@ import {
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
+  useLocalDraft,
 } from "@/lib/hooks";
 import { Config, ConfigItem, ConfigList } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import ResourceLink from "@/resources/link";
 import ResourceSelector from "@/resources/selector";
@@ -18,6 +18,7 @@ import { MonacoEditor } from "mogh_ui";
 import SystemCommand from "@/components/config/system-command";
 import { ReactNode } from "react";
 import CopyWebhookUrl from "@/components/webhook/copy-url";
+import { renderOnlyFields } from "@/lib/utils";
 import WebhookBuilder from "@/components/webhook/builder";
 import { useFullRepo } from ".";
 
@@ -34,7 +35,7 @@ export default function RepoConfig({
   const name = repo?.name;
   const global_disabled =
     useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.RepoConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.RepoConfig>>({
     key: `repo-${id}-update-v1`,
     defaultValue: {},
   });
@@ -256,42 +257,42 @@ export default function RepoConfig({
             label: "Webhooks",
             description: `Copy the webhook given here, and configure your ${webhookIntegration}-style repo provider to send webhooks to Komodo`,
             fields: {
-              ["Guard" as any]: () => {
-                if (update.branch ?? config.branch) {
-                  return null;
-                }
-                return (
-                  <ConfigItem label="Configure Branch">
-                    <Text>
-                      Must configure Branch before webhooks will work.
-                    </Text>
-                  </ConfigItem>
-                );
-              },
-              ["Builder" as any]: () => (
-                <WebhookBuilder gitProvider={gitProvider} />
-              ),
-              ["Pull" as any]: () => (
-                <CopyWebhookUrl
-                  label="Webhook URL - Pull"
-                  integration={webhookIntegration}
-                  path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/pull`}
-                />
-              ),
-              ["Clone" as any]: () => (
-                <CopyWebhookUrl
-                  label="Webhook URL - Clone"
-                  integration={webhookIntegration}
-                  path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/clone`}
-                />
-              ),
-              ["Build" as any]: () => (
-                <CopyWebhookUrl
-                  label="Webhook URL - Build"
-                  integration={webhookIntegration}
-                  path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/build`}
-                />
-              ),
+              ...renderOnlyFields({
+                Guard: () => {
+                  if (update.branch ?? config.branch) {
+                    return null;
+                  }
+                  return (
+                    <ConfigItem label="Configure Branch">
+                      <Text>
+                        Must configure Branch before webhooks will work.
+                      </Text>
+                    </ConfigItem>
+                  );
+                },
+                Builder: () => <WebhookBuilder gitProvider={gitProvider} />,
+                Pull: () => (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Pull"
+                    integration={webhookIntegration}
+                    path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/pull`}
+                  />
+                ),
+                Clone: () => (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Clone"
+                    integration={webhookIntegration}
+                    path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/clone`}
+                  />
+                ),
+                Build: () => (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Build"
+                    integration={webhookIntegration}
+                    path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/build`}
+                  />
+                ),
+              }),
               webhook_enabled: true,
               webhook_secret: {
                 description:

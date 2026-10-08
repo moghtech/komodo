@@ -4,8 +4,9 @@ import {
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
+  useLocalDraft,
 } from "@/lib/hooks";
-import { multiSelectStyles } from "@/lib/utils";
+import { multiSelectStyles, renderOnlyFields } from "@/lib/utils";
 import { ICONS } from "@/lib/icons";
 import {
   Config,
@@ -89,7 +90,7 @@ export default function StackConfig({
   const global_disabled =
     useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const swarmsExist = useRead("ListSwarms", {}).data?.length ? true : false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.StackConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.StackConfig>>({
     key: `stack-${id}-update-v1`,
     defaultValue: {},
   });
@@ -276,13 +277,15 @@ export default function StackConfig({
       additional_env_files:
         (mode === "Files On Server" || mode === "Git Repo") &&
         ((values, set) => {
-          const files = (values ?? []).map((v: any) =>
+          // Plain paths are the older format (eg. in a saved draft).
+          const entries: (Types.AdditionalEnvFile | string)[] = values ?? [];
+          const files = entries.map((v) =>
             typeof v === "string" ? { path: v, track: true } : v,
           );
           return (
             <ConfigItem label="Additional Env Files">
               <Stack>
-                {files.map((file: any, i: number) => (
+                {files.map((file, i) => (
                   <Group key={i}>
                     <TextInput
                       value={file.path || ""}
@@ -324,7 +327,7 @@ export default function StackConfig({
                         onClick={() => {
                           set({
                             additional_env_files: files.filter(
-                              (_: any, idx: number) => idx !== i,
+                              (_, idx) => idx !== i,
                             ),
                           });
                         }}
@@ -925,27 +928,29 @@ export default function StackConfig({
           ),
           contentHidden: !show.webhooks,
           fields: {
-            ["Guard" as any]: () => {
-              if (update.branch ?? config.branch) {
-                return null;
-              }
-              return (
-                <ConfigItem label="Configure Branch">
-                  <Text>Must configure Branch before webhooks will work.</Text>
-                </ConfigItem>
-              );
-            },
-            ["Builder" as any]: () => (
-              <WebhookBuilder gitProvider={gitProvider} />
-            ),
-            ["Deploy" as any]: () =>
-              (update.branch ?? config.branch) && (
-                <CopyWebhookUrl
-                  label="Webhook URL - Deploy"
-                  integration={webhookIntegration}
-                  path={`/stack/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/deploy`}
-                />
-              ),
+            ...renderOnlyFields({
+              Guard: () => {
+                if (update.branch ?? config.branch) {
+                  return null;
+                }
+                return (
+                  <ConfigItem label="Configure Branch">
+                    <Text>
+                      Must configure Branch before webhooks will work.
+                    </Text>
+                  </ConfigItem>
+                );
+              },
+              Builder: () => <WebhookBuilder gitProvider={gitProvider} />,
+              Deploy: () =>
+                (update.branch ?? config.branch) && (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Deploy"
+                    integration={webhookIntegration}
+                    path={`/stack/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/deploy`}
+                  />
+                ),
+            }),
             webhook_force_deploy: {
               description:
                 "Usually the Stack won't deploy unless there are changes to the files. Use this to force deploy.",

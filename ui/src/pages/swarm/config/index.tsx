@@ -15,18 +15,18 @@ export default function SwarmConfig() {
   };
   const _config = decodeURIComponent(__config);
   const swarm = useSwarm(swarmId);
-  const inUse = useRead("ListSwarmConfigs", { swarm: swarmId }).data?.find(
-    (config) => config.ID === _config || config.Name === _config,
-  )?.InUse;
+  // The list only needs Read on the Swarm, Inspect is for the
+  // tabs showing the config's data.
   const {
-    data: config,
+    data: configs,
     isPending,
     isError,
-  } = useRead("InspectSwarmConfig", {
-    swarm: swarmId,
-    config: _config,
-  });
-  useSetTitle(`${swarm?.name} | Config | ${config?.Spec?.Name ?? "Unknown"}`);
+  } = useRead("ListSwarmConfigs", { swarm: swarmId });
+  const config = configs?.find(
+    (config) => config.ID === _config || config.Name === _config,
+  );
+  const inUse = config?.InUse;
+  useSetTitle(`${swarm?.name} | Config | ${config?.Name ?? "Unknown"}`);
 
   const intent = inUse ? "Good" : "Critical";
 
@@ -35,7 +35,7 @@ export default function SwarmConfig() {
       isPending={isPending}
       error={
         isError
-          ? "Failed to inspect swarm config."
+          ? "Failed to list swarm configs."
           : !config
             ? `No swarm config found with given name: ${_config}`
             : undefined
@@ -45,7 +45,7 @@ export default function SwarmConfig() {
         entityTypeName="Swarm Config"
         parentType="Swarm"
         parentId={swarmId}
-        name={config?.Spec?.Name}
+        name={config?.Name}
         icon={ICONS.SwarmConfig}
         intent={intent}
         state={
@@ -61,7 +61,7 @@ export default function SwarmConfig() {
               swarmId={swarmId}
               type="Config"
               resourceId={config.ID}
-              resourceName={config.Spec?.Name}
+              resourceName={config.Name}
               disabled={inUse}
             />
           )

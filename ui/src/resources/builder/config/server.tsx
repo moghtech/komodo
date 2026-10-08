@@ -1,26 +1,26 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
 import ResourceSelector from "@/resources/selector";
 import { Config } from "mogh_ui";
 import { ConfigItem } from "mogh_ui";
 import { ActionIcon, Button, Group } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { ICONS } from "@/lib/icons";
 
 export default function ServerBuilderConfig({ id }: { id: string }) {
   const { canWrite } = usePermissions({ type: "Builder", id });
   const config = useRead("GetBuilder", { builder: id }).data?.config;
-  const [update, setUpdate] = useLocalStorage<
+  const [update, setUpdate] = useLocalDraft<
     Partial<Types.ServerBuilderConfig>
   >({
     key: `server-builder-${id}-update-v1`,
     defaultValue: {},
   });
   const { mutateAsync } = useWrite("UpdateBuilder");
-  if (!config) return null;
-
   const global_disabled =
     useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
+
+  if (!config) return null;
+
   const disabled = global_disabled || !canWrite;
 
   return (
@@ -78,9 +78,7 @@ export default function ServerBuilderConfig({ id }: { id: string }) {
                               onClick={() =>
                                 set({
                                   server_ids: [
-                                    ...serverIds?.filter(
-                                      (_, i) => i !== index,
-                                    ),
+                                    ...serverIds.filter((_, i) => i !== index),
                                   ],
                                 })
                               }

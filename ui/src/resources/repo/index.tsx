@@ -70,7 +70,13 @@ export const RepoComponents: RequiredResourceComponents<
 
   Description: () => <>Configure git repositories.</>,
 
-  New: () => <NewResource type="Repo" />,
+  New: ({ serverId }) => (
+    <NewResource<Types.RepoConfig>
+      type="Repo"
+      config={() => ({ server_id: serverId })}
+      copyConfig={() => (serverId ? { server_id: serverId } : {})}
+    />
+  ),
 
   BatchExecutions: () => (
     <BatchExecutions
@@ -109,7 +115,7 @@ export const RepoComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useRepo(id)?.info.state;
+    const state = useRepo(id)?.info.state;
     return <StatusBadge text={state} intent={repoStateIntention(state)} />;
   },
   Info: {

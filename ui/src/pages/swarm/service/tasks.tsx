@@ -15,11 +15,13 @@ export default function SwarmServiceTasksSection({
   serviceId,
   ...props
 }: SwarmServiceTasksSectionProps) {
+  // Polled like the other Swarm lists: a redeploy replaces the service's
+  // tasks (and a Deployment's service), which no Swarm Update announces.
   const tasks =
     useRead(
       "ListSwarmTasks",
       { swarm: id },
-      { enabled: !!serviceId },
+      { enabled: !!serviceId, refetchInterval: 10_000 },
     ).data?.filter((task) => serviceId && task.ServiceID === serviceId) ?? [];
   return <SwarmTasksSection id={id} tasks={tasks} {...props} />;
 }

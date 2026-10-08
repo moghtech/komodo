@@ -23,7 +23,7 @@ import {
 } from "@mantine/core";
 import { Types } from "komodo_client";
 import { keepPreviousData } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 export default function Updates() {
@@ -52,6 +52,12 @@ export default function Updates() {
     // query key change (page / filters) to prevent table flashing.
     { placeholderData: keepPreviousData },
   );
+
+  // Back to the first page whenever a filter changes, otherwise
+  // the query can point past the last page and come back empty.
+  useEffect(() => {
+    setPage(0);
+  }, [type, id, operation]);
 
   return (
     <Page

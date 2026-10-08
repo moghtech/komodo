@@ -6,6 +6,7 @@ import { Router } from "@/router";
 import { setAuthUrl, setSupporterUrl, ThemeProvider } from "mogh_ui";
 import { themeAdditionalColors } from "@/lib/color";
 import { Notifications } from "@mantine/notifications";
+import { clearLocalDrafts } from "@/lib/utils";
 
 import "@mantine/core/styles.css";
 // ‼️ import extra package styles after core package styles
@@ -19,6 +20,11 @@ import "mogh_ui/index.scss";
 // Loaded dynamically to keep monaco-editor / monaco-yaml out of the entry chunk.
 // Doesn't need to be awaited - applies in background when ready.
 import("@/monaco").then(({ default: initMonaco }) => initMonaco());
+
+// Drafts are stored under their user (`useLocalDraft`). The ones stored
+// before that don't tell whose they are: drop them rather than show them
+// to whoever signs in.
+clearLocalDrafts({ unscopedOnly: true });
 
 export const KOMODO_BASE_URL =
   import.meta.env.VITE_KOMODO_HOST || location.origin;

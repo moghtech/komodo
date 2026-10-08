@@ -37,13 +37,18 @@ export default function SwarmConfigTabs({
   });
   const _search = useState("");
 
-  const view = !specificInspect && _view === "Inspect" ? "Edit" : _view;
+  // The Edit tab shows the config's data, which needs Inspect too.
+  const view =
+    !specificInspect && (_view === "Inspect" || _view === "Edit")
+      ? "Services"
+      : _view;
 
   const tabs = useMemo<TabNoContent[]>(
     () => [
       {
         value: "Edit",
         icon: ICONS.Edit,
+        disabled: !specificInspect,
       },
       {
         value: "Services",
@@ -66,7 +71,7 @@ export default function SwarmConfigTabs({
     <MobileFriendlyTabsSelector
       tabs={tabs}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as SwarmConfigTabsView)}
     />
   );
 

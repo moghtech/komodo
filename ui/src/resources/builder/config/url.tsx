@@ -1,22 +1,21 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
 import { Config } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 
 export default function UrlBuilderConfig({ id }: { id: string }) {
   const { canWrite } = usePermissions({ type: "Builder", id });
   const config = useRead("GetBuilder", { builder: id }).data?.config;
 
-  const [update, setUpdate] = useLocalStorage<Partial<Types.UrlBuilderConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.UrlBuilderConfig>>({
     key: `url-builder-${id}-update-v1`,
     defaultValue: {},
   });
   const { mutateAsync } = useWrite("UpdateBuilder");
+  const global_disabled =
+    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
 
   if (!config) return null;
 
-  const global_disabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const disabled = global_disabled || !canWrite;
   const params = config.params as Types.UrlBuilderConfig;
   const address = update.address ?? params.address;

@@ -1,5 +1,4 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
-import { useLocalStorage } from "@mantine/hooks";
+import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
 import { ReactNode, useState } from "react";
 import { useFullResourceSync } from ".";
@@ -21,7 +20,7 @@ export default function ResourceSyncInfo({
   id: string;
   titleOther: ReactNode;
 }) {
-  const [edits, setEdits] = useLocalStorage<Record<string, string | undefined>>(
+  const [edits, setEdits] = useLocalDraft<Record<string, string | undefined>>(
     { key: `sync-${id}-edits-v1`, defaultValue: {} },
   );
   const [show, setShow] = useState<Record<string, boolean | undefined>>({});

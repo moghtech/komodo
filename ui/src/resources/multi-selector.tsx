@@ -17,6 +17,7 @@ export default function ResourceMultiSelector({
   onChange,
   templates = Types.TemplatesQueryBehavior.Exclude,
   placeholder,
+  disabled,
 }: {
   type: UsableResource;
   /** The selected resource names. */
@@ -24,22 +25,22 @@ export default function ResourceMultiSelector({
   onChange: (names: string[]) => void;
   templates?: Types.TemplatesQueryBehavior;
   placeholder?: string;
+  disabled?: boolean;
 }) {
   const { search, setSearch, terms } = useDebouncedTermSearch();
 
-  const resources =
-    useRead(
-      `List${type}s`,
-      { query: { templates, terms }, limit: 10 },
-      // Keep the previous options visible while the
-      // next search fetches, to prevent flashing.
-      { placeholderData: keepPreviousData },
-    ).data ?? [];
+  const resources = useRead(
+    `List${type}s`,
+    { query: { templates, terms }, limit: 10 },
+    // Keep the previous options visible while the
+    // next search fetches, to prevent flashing.
+    { placeholderData: keepPreviousData },
+  ).data;
 
   // Keep the selected names in the options,
   // even when they don't match the current search.
   const data = useMemo(() => {
-    const names = resources.map((resource) => resource.name);
+    const names = (resources ?? []).map((resource) => resource.name);
     for (const name of value) {
       if (!names.includes(name)) {
         names.push(name);
@@ -58,6 +59,7 @@ export default function ResourceMultiSelector({
       styles={multiSelectStyles()}
       searchable
       clearable
+      disabled={disabled}
       searchValue={search}
       onSearchChange={setSearch}
       // The results are already filtered server side,

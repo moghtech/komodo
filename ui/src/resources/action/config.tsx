@@ -1,5 +1,4 @@
 import { Anchor, Group, Select, Stack, Text, TextInput } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
 import { useState } from "react";
 import { Types } from "komodo_client";
 import {
@@ -8,6 +7,7 @@ import {
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
+  useLocalDraft,
 } from "@/lib/hooks";
 import { fmtSnakeCaseToUpperSpaceCase } from "mogh_ui";
 import { MonacoEditor } from "mogh_ui";
@@ -18,6 +18,7 @@ import SecretsSearch from "@/components/config/secrets-search";
 import WebhookBuilder from "@/components/webhook/builder";
 import { LabelledSwitch } from "mogh_ui";
 import CopyWebhookUrl from "@/components/webhook/copy-url";
+import { renderOnlyFields } from "@/lib/utils";
 import { useFullAction } from ".";
 
 const ACTION_GIT_PROVIDER = "Action";
@@ -30,7 +31,7 @@ export default function ActionConfig({ id }: { id: string }) {
   const name = action?.name;
   const global_disabled =
     useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.ActionConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.ActionConfig>>({
     key: `action-${id}-update-v1`,
     defaultValue: {},
   });
@@ -249,41 +250,43 @@ export default function ActionConfig({ id }: { id: string }) {
             label: "Webhooks",
             description: `Copy the webhook given here, and configure your ${webhookIntegration}-style repo provider to send webhooks to Komodo`,
             fields: {
-              ["Builder" as any]: () => (
-                <WebhookBuilder
-                  gitProvider={ACTION_GIT_PROVIDER}
-                  extra={
-                    <Group align="end">
-                      <TextInput
-                        label="Listen on branch?"
-                        placeholder="Branch"
-                        value={branch}
-                        onChange={(e) => setBranch(e.target.value)}
-                        w={{ base: "100%", sm: 200 }}
-                        disabled={branch === "__ANY__"}
-                      />
-                      <LabelledSwitch
-                        label="No branch check"
-                        checked={branch === "__ANY__"}
-                        onCheckedChange={(checked) => {
-                          if (checked) {
-                            setBranch("__ANY__");
-                          } else {
-                            setBranch("main");
-                          }
-                        }}
-                      />
-                    </Group>
-                  }
-                />
-              ),
-              ["run" as any]: () => (
-                <CopyWebhookUrl
-                  label="Webhook URL - Run"
-                  integration={webhookIntegration}
-                  path={`/action/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/${branch}`}
-                />
-              ),
+              ...renderOnlyFields({
+                Builder: () => (
+                  <WebhookBuilder
+                    gitProvider={ACTION_GIT_PROVIDER}
+                    extra={
+                      <Group align="end">
+                        <TextInput
+                          label="Listen on branch?"
+                          placeholder="Branch"
+                          value={branch}
+                          onChange={(e) => setBranch(e.target.value)}
+                          w={{ base: "100%", sm: 200 }}
+                          disabled={branch === "__ANY__"}
+                        />
+                        <LabelledSwitch
+                          label="No branch check"
+                          checked={branch === "__ANY__"}
+                          onCheckedChange={(checked) => {
+                            if (checked) {
+                              setBranch("__ANY__");
+                            } else {
+                              setBranch("main");
+                            }
+                          }}
+                        />
+                      </Group>
+                    }
+                  />
+                ),
+                run: () => (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Run"
+                    integration={webhookIntegration}
+                    path={`/action/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/${branch}`}
+                  />
+                ),
+              }),
               webhook_enabled: true,
               webhook_secret: {
                 description:

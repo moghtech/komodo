@@ -181,18 +181,21 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
           console.info(count, "| Update websocket connection closed");
           setWs((ws) => ({ ...ws, connected: false }));
           if (!disable_reconnect) {
-            timeout = setTimeout(() => {
+            timeout = window.setTimeout(() => {
               if (countRef.current === count) {
                 console.info(count, "| Automatically triggering reconnect");
                 reconnect();
               }
-            }, 5_000) as any;
+            }, 5_000);
           }
         },
       });
       setWs((ws) => ({ ...ws, ws: socket }));
       return () => clearTimeout(timeout);
     }
+    // The socket keeps the callbacks it was created with, which only reach
+    // stable values (the query client, the atom setter).
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reconnect / userRecheck / on_update_fn are recreated every render, rerunning on each would clear the pending reconnect timeout and reconnect right away (a reconnect loop while Core is down)
   }, [user, userFailing, disable_reconnect, ws.ws, ws.count]);
 
   /**
@@ -285,6 +288,20 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
 
 // Prevents multiple redundant in progress notifications
 const IN_PROGRESS_UPDATES: Set<string> = new Set();
+
+/**
+ * The Swarm reads a Stack / Deployment Update changes, when it targets
+ * a Swarm: a deploy replaces services and their tasks. Only the reads
+ * on screen refetch.
+ */
+const SWARM_WORKLOAD_READS: Array<[Types.ReadRequest["type"]]> = [
+  ["ListSwarmStacks"],
+  ["InspectSwarmStack"],
+  ["ListSwarmServices"],
+  ["InspectSwarmService"],
+  ["ListSwarmTasks"],
+  ["InspectSwarmTask"],
+];
 
 function onUpdate(
   update: Types.UpdateListItem,
@@ -441,6 +458,9 @@ function onUpdate(
         ["GetStack"],
         ["ListStackServices"],
         ["GetResourceMatchingContainer"],
+        ["InspectStackSwarmService"],
+        ["InspectStackSwarmInfo"],
+        ...SWARM_WORKLOAD_READS,
       );
     }
 
@@ -457,6 +477,8 @@ function onUpdate(
         ["SearchDeploymentLog", { deployment: update.target.id }],
         ["GetDeploymentContainer"],
         ["GetResourceMatchingContainer"],
+        ["InspectDeploymentSwarmService"],
+        ...SWARM_WORKLOAD_READS,
       );
     }
 

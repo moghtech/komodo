@@ -1,7 +1,7 @@
 import { useNavigate } from "react-router-dom";
 import { UsableResource } from ".";
 import { usePermissions, useRead, useWrite } from "@/lib/hooks";
-import { usableResourcePath } from "@/lib/utils";
+import { usableResourceGetParams, usableResourcePath } from "@/lib/utils";
 import { ConfirmModal } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 
@@ -13,11 +13,11 @@ export default function DeleteResource({
   id: string;
 }) {
   const nav = useNavigate();
-  const key = type === "ResourceSync" ? "sync" : type.toLowerCase();
   const { canWrite } = usePermissions({ type, id });
-  const resource = useRead(`Get${type}`, {
-    [key]: id,
-  } as any).data;
+  const resource = useRead(
+    `Get${type}`,
+    usableResourceGetParams(type, id),
+  ).data;
   const { mutateAsync, isPending } = useWrite(`Delete${type}`, {
     onSuccess: () => nav(`/${usableResourcePath(type)}`),
   });

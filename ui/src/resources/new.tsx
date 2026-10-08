@@ -12,6 +12,12 @@ import { Copy } from "lucide-react";
 
 export interface NewResourceProps<Config> {
   config?: () => Partial<Config>;
+  /**
+   * The config the page's context gives (eg. its server, its build),
+   * applied with `Update<Type>` to a resource made from a template:
+   * `Copy<Type>` only takes the name, so the copy has the template's.
+   */
+  copyConfig?: () => Partial<Config>;
   copyId?: string;
   type: UsableResource;
   readableType?: string;
@@ -22,6 +28,7 @@ export interface NewResourceProps<Config> {
 
 export default function NewResource<Config>({
   config,
+  copyConfig,
   copyId = "",
   type,
   readableType,
@@ -41,6 +48,10 @@ export default function NewResource<Config>({
 
   const { mutateAsync: copy, isPending: copyPending } = useWrite(`Copy${type}`);
 
+  const { mutateAsync: update, isPending: updatePending } = useWrite(
+    `Update${type}`,
+  );
+
   const [templateId, setTemplateId] = useState(copyId);
   const [name, setName] = useState(_name);
 
@@ -52,19 +63,28 @@ export default function NewResource<Config>({
       notifications.show({ message: "Name cannot be empty", color: "red" });
       return false;
     }
+    let resourceId: string | undefined;
     try {
       const result = templateId
         ? await copy({ name: name.trim(), id: templateId })
         : await create({ name: name.trim(), config: config?.() ?? {} });
-      const resourceId = result._id?.$oid;
-      if (resourceId) {
-        nav(`/${usableResourcePath(type)}/${resourceId}`);
+      resourceId = result._id?.$oid;
+      const context =
+        templateId && resourceId
+          ? missingConfig(result.config, copyConfig?.())
+          : undefined;
+      if (resourceId && context) {
+        // Shows its own error if it fails, the copy exists either way.
+        await update({ id: resourceId, config: context }).catch(() => {});
       }
-      return true;
-    } catch (error) {
+    } catch {
       notifications.show({ message: "Unexpected error.", color: "red" });
       return false;
     }
+    if (resourceId) {
+      nav(`/${usableResourcePath(type)}/${resourceId}`);
+    }
+    return true;
   };
 
   return (
@@ -72,7 +92,7 @@ export default function NewResource<Config>({
       entityType={readableType ?? type}
       onConfirm={onConfirm}
       disabled={false}
-      loading={createPending || copyPending}
+      loading={createPending || copyPending || updatePending}
       openShiftKeyListener="N"
       leftSection={copyId && <Copy size="1rem" />}
       configSection={() => (
@@ -131,4 +151,35 @@ export default function NewResource<Config>({
       {copyId ? "Copy" : null}
     </CreateModal>
   );
+}
+
+/**
+ * The fields of `context` which `config` doesn't have yet. Objects
+ * match in part, eg. a Deployment's image of the same build keeps the
+ * template's version.
+ */
+function missingConfig(
+  config: unknown,
+  context: object | undefined,
+): Record<string, unknown> | undefined {
+  if (!context) return undefined;
+  const missing = Object.entries(context).filter(
+    ([key, value]) =>
+      value !== undefined &&
+      !hasValues((config as Record<string, unknown> | undefined)?.[key], value),
+  );
+  return missing.length ? Object.fromEntries(missing) : undefined;
+}
+
+function hasValues(value: unknown, wanted: unknown): boolean {
+  if (wanted && typeof wanted === "object" && !Array.isArray(wanted)) {
+    return (
+      !!value &&
+      typeof value === "object" &&
+      Object.entries(wanted).every(([key, wanted]) =>
+        hasValues((value as Record<string, unknown>)[key], wanted),
+      )
+    );
+  }
+  return JSON.stringify(value) === JSON.stringify(wanted);
 }
