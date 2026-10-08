@@ -43,6 +43,7 @@ pub fn app() -> Router {
       "/auth",
       mogh_auth_server::api::router::<KomodoAuthImpl>()
         .layer(axum::middleware::from_fn(auth::audit::layer))
+        .layer(axum::middleware::from_fn(auth::session::layer))
         .layer(axum::middleware::from_fn(
           hide_unauthenticated_server_errors,
         ))

@@ -127,6 +127,7 @@ use crate::api::write;
     // user
     write::push_recently_viewed,
     write::set_last_seen_update,
+    write::end_user_sessions,
     write::delete_user,
     write::create_local_user,
     write::create_service_user,

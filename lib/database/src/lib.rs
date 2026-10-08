@@ -180,7 +180,8 @@ impl Client {
     })
   }
 
-  /// Updates a user's password using a DB call.
+  /// Updates a user's password using a DB call,
+  /// ending all of the user's login sessions.
   pub async fn set_user_password(
     &self,
     user: &User,
@@ -191,25 +192,35 @@ impl Client {
     }
     let hashed_password =
       hash_password(password).context("Failed to hash password")?;
-    self.set_user_hashed_password(user, hashed_password).await
+    self
+      .set_user_hashed_password(
+        user,
+        hashed_password,
+        Some(end_sessions_set(None)),
+      )
+      .await
   }
 
-  /// Updates a user's password using a DB call.
+  /// Updates a user's password using a DB call. `end_sessions`
+  /// ([end_sessions_set]) ends the user's login sessions with it.
   pub async fn set_user_hashed_password(
     &self,
     user: &User,
     hashed_password: String,
+    end_sessions: Option<Document>,
   ) -> anyhow::Result<()> {
     self
       .set_hashed_password_for(
         &user.id,
         UserConfigVariant::from(&user.config).as_ref(),
         hashed_password,
+        end_sessions,
       )
       .await
   }
 
-  /// Updates the password of the user with the username.
+  /// Updates the password of the user with the username,
+  /// ending all of the user's login sessions.
   /// Reads the user untyped, so it works on
   /// databases Core hasn't migrated yet.
   pub async fn set_user_password_by_username(
@@ -224,7 +235,12 @@ impl Client {
     let hashed_password =
       hash_password(password).context("Failed to hash password")?;
     self
-      .set_hashed_password_for(&id, &config_type, hashed_password)
+      .set_hashed_password_for(
+        &id,
+        &config_type,
+        hashed_password,
+        Some(end_sessions_set(None)),
+      )
       .await
   }
 
@@ -260,8 +276,9 @@ impl Client {
     user_id: &str,
     config_type: &str,
     hashed_password: String,
+    end_sessions: Option<Document>,
   ) -> anyhow::Result<()> {
-    let update = match config_type {
+    let mut update = match config_type {
       "Service" => {
         return Err(anyhow!(
           "Service Users cannot add additional login methods"
@@ -294,6 +311,12 @@ impl Client {
       }
     };
 
+    if let Some(end_sessions) = end_sessions
+      && let Ok(set) = update.get_document_mut("$set")
+    {
+      set.extend(end_sessions);
+    }
+
     update_one_by_id(&self.users, user_id, update, None)
       .await
       .context("Failed to update user password on database.")?;
@@ -301,7 +324,8 @@ impl Client {
     Ok(())
   }
 
-  /// Clears users configured passkey / totp 2FA methods.
+  /// Clears users configured passkey / totp 2FA methods,
+  /// ending all of the user's login sessions.
   /// Useful if user gets locked out after losing access to their second factor.
   pub async fn clear_user_2fa_methods(
     &self,
@@ -312,7 +336,7 @@ impl Client {
       Ok(id) => doc! { "_id": id },
       Err(_) => doc! { "username": id_or_username },
     };
-    self
+    let res = self
       .users
       .update_one(
         query,
@@ -320,12 +344,38 @@ impl Client {
           "$unset": {
             "passkey": "",
             "totp": "",
-          }
+          },
+          "$set": end_sessions_set(None),
         },
       )
       .await
       .context("Failed to clear user 2FA methods on database.")?;
+    // Matching no user is not a success: the caller is
+    // likely locked out, and mistyped the username.
+    if res.matched_count == 0 {
+      return Err(anyhow!("No user found with given username or id"));
+    }
     Ok(())
+  }
+}
+
+/// The `$set` fields which end a user's login sessions issued until
+/// now (see [UserSessions][komodo_client::entities::user::UserSessions]),
+/// except the one whose login token has the SHA-256 (hex) `keep`:
+/// the session which changed the password or 2FA.
+///
+/// Login tokens carry their issue time in whole seconds, so this
+/// also ends the ones issued later in the current second: a token
+/// issued in the same second as the change can't be told apart from
+/// one issued just before it.
+pub fn end_sessions_set(keep: Option<&str>) -> Document {
+  let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|since| since.as_secs())
+    .unwrap_or_default();
+  doc! {
+    "sessions.valid_after": (now + 1) as i64,
+    "sessions.kept": keep.unwrap_or_default(),
   }
 }
 

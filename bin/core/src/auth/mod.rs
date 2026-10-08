@@ -23,8 +23,7 @@ use mogh_auth_server::{
   AuthImpl, Login, RequestAuthentication,
   api_key::{AuthApiKey, BoxAuthApiKey},
   middleware::{
-    check_api_key_cidr_whitelist, get_jwt_user_id,
-    verify_api_key_secret_async,
+    check_api_key_cidr_whitelist, verify_api_key_secret_async,
   },
   provider::{
     external::ExternalLoginInfo,
@@ -62,9 +61,11 @@ mod trusted_issuer;
 mod user;
 mod workload;
 
+pub mod action_key;
 pub mod audit;
 pub mod login_start;
 pub mod middleware;
+pub mod session;
 pub mod workload_access;
 
 pub use user::{AuthUser, CidrUser};
@@ -128,30 +129,54 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
     )
   });
 
-/// Authenticates the request credentials to a user id,
-/// without loading the user.
+/// Who request credentials authenticate as ([resolve_credential]).
+#[derive(Debug, PartialEq)]
+pub enum Credential {
+  /// The user on the database with this `id`. A login token is a
+  /// login `session` ([session::check]), an api key isn't.
+  User {
+    id: String,
+    session: Option<session::Session>,
+  },
+  /// A running Action ([action_key]), which authenticates as the
+  /// built in Action user, never loaded from the database. Only
+  /// accepted straight from Core's own host
+  /// ([action_key::check_origin]).
+  Action,
+}
+
+/// Authenticates the request credentials, without loading the user.
 ///
 /// - Jwt: validated (signature, expiry, iss / aud).
-/// - Api key: expiry checked, secret bcrypt verified,
-///   and the api key cidr whitelist enforced against `ip`.
+/// - Api key: a running Action's ([action_key]), or one on the
+///   database: expiry checked, secret bcrypt verified, and the
+///   api key cidr whitelist enforced against `ip`.
 /// - Public key (a request signed with a signing key): not supported
 ///   for Komodo users. Without [AuthImpl::signing_keys_enabled], the
 ///   auth server already refuses signed requests before this.
 ///
-/// Either way, the user id must be the id of a user on the database
-/// ([is_credential_user_id]), never a built in admin user.
-pub async fn resolve_user_id(
+/// A jwt or database api key must name the id of a user on the
+/// database ([is_credential_user_id]), never a built in admin user.
+pub async fn resolve_credential(
   auth: RequestAuthentication,
   ip: IpAddr,
-) -> mogh_error::Result<String> {
-  let user_id = match auth {
+) -> mogh_error::Result<Credential> {
+  let (user_id, session) = match auth {
     RequestAuthentication::Jwt(jwt) => {
-      get_jwt_user_id(&KomodoAuthImpl, &jwt)?
+      let claims = KomodoAuthImpl
+        .jwt_provider()
+        .decode_claims(&jwt)
+        .status_code(StatusCode::UNAUTHORIZED)?;
+      let session = session::Session::new(&jwt, claims.iat);
+      (claims.sub, Some(session))
     }
     RequestAuthentication::ApiKey { key, secret } => {
+      if let Some(res) = action_key::authenticate(&key, &secret) {
+        return res.map(|_| Credential::Action);
+      }
       let api_key = KomodoAuthImpl.get_api_key(key, secret).await?;
       check_api_key_cidr_whitelist(api_key.as_ref(), ip)?;
-      api_key.user_id().to_string()
+      (api_key.user_id().to_string(), None)
     }
     RequestAuthentication::PublicKey(_) => {
       return Err(
@@ -163,7 +188,10 @@ pub async fn resolve_user_id(
   // Whichever credential named it, the user id must be one of a
   // user on the database, never a built in admin.
   check_credential_user_id(&user_id)?;
-  Ok(user_id)
+  Ok(Credential::User {
+    id: user_id,
+    session,
+  })
 }
 
 /// Whether a user id named by a credential (a jwt subject, the owner
@@ -193,8 +221,10 @@ fn check_credential_user_id(user_id: &str) -> mogh_error::Result<()> {
 /// Authenticates the requests of `router` with the auth server's
 /// `authenticate_request` ([KomodoAuthImpl::handle_request_authentication]),
 /// then answers the ones of workload users whose trusted issuer is out
-/// of sync ([workload_access::answer_out_of_sync]). Every router of
-/// authenticated requests goes through this.
+/// of sync ([workload_access::answer_out_of_sync]) and of ended login
+/// sessions ([session::answer_session_ended]), neither counted against
+/// the auth rate limit. Every router of authenticated requests goes
+/// through this.
 pub fn authenticated<const REQUIRE_USER_ENABLED: bool>(
   router: axum::Router,
 ) -> axum::Router {
@@ -202,6 +232,7 @@ pub fn authenticated<const REQUIRE_USER_ENABLED: bool>(
     .layer(axum::middleware::from_fn(
       workload_access::answer_out_of_sync,
     ))
+    .layer(axum::middleware::from_fn(session::answer_session_ended))
     .layer(axum::middleware::from_fn(
       mogh_auth_server::middleware::authenticate_request::<
         KomodoAuthImpl,
@@ -407,9 +438,14 @@ impl AuthImpl for KomodoAuthImpl {
     mogh_error::Result<axum::extract::Request>,
   > {
     Box::pin(async move {
+      let origin = action_key::RequestOrigin::of(
+        req.headers(),
+        req.extensions(),
+      );
       match middleware::authenticate_user(
         auth,
         ip,
+        origin,
         require_user_enabled,
       )
       .await
@@ -426,6 +462,10 @@ impl AuthImpl for KomodoAuthImpl {
         // handlers can't run even without it.
         Err(e) if OutOfSync::is(&e) => {
           req.extensions_mut().insert(OutOfSync);
+        }
+        // Not a refused credential either, see [session::SessionEnded].
+        Err(e) if session::SessionEnded::is(&e) => {
+          req.extensions_mut().insert(session::SessionEnded);
         }
         Err(e) => return Err(e),
       }
@@ -444,9 +484,27 @@ impl AuthImpl for KomodoAuthImpl {
     ip: IpAddr,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
-      let user_id = resolve_user_id(auth, ip).await?;
-      audit::set_actor(&user_id);
-      Ok(user_id)
+      match resolve_credential(auth, ip).await? {
+        Credential::User { id, session } => {
+          if session.is_some() {
+            // The auth server loads the user itself after this,
+            // but not the session.
+            let user = get_credential_user(&id).await?;
+            session::check(&user, session.as_ref())?;
+          }
+          // Lets a password / 2FA change keep this session
+          // ([session::end_other_sessions]).
+          session::set_manage_request(session.as_ref());
+          audit::set_actor(&id);
+          Ok(id)
+        }
+        // The auth api manages the callers own login and credentials,
+        // which the Action user has none of.
+        Credential::Action => Err(
+          anyhow!("Action credentials can't use the auth api")
+            .status_code(StatusCode::FORBIDDEN),
+        ),
+      }
     })
   }
 
@@ -636,7 +694,11 @@ impl AuthImpl for KomodoAuthImpl {
     Box::pin(async move {
       let user = get_user(&user_id).await?;
       db_client()
-        .set_user_hashed_password(&user, hashed_password)
+        .set_user_hashed_password(
+          &user,
+          hashed_password,
+          session::end_other_sessions(),
+        )
         .await?;
       Ok(())
     })
@@ -845,6 +907,9 @@ impl AuthImpl for KomodoAuthImpl {
         }
       };
 
+      // Enrolling / unenrolling ends the other sessions. The passkey
+      // login also stores the passkey (its counter), which doesn't.
+      let update = session::with_end_other_sessions(update);
       update_one_by_id(&db_client().users, &user_id, update, None)
         .await
         .context(
@@ -877,13 +942,13 @@ impl AuthImpl for KomodoAuthImpl {
       update_one_by_id(
         &db_client().users,
         &user_id,
-        doc! {
+        session::with_end_other_sessions(doc! {
           "$set": {
             "totp.secret": totp_secret,
             "totp.confirmed_at": komodo_timestamp(),
             "totp.recovery_codes": recovery_codes,
           }
-        },
+        }),
         None,
       )
       .await
@@ -900,13 +965,13 @@ impl AuthImpl for KomodoAuthImpl {
       update_one_by_id(
         &db_client().users,
         &user_id,
-        doc! {
+        session::with_end_other_sessions(doc! {
           "$set": {
             "totp.secret": "",
             "totp.confirmed_at": 0,
             "totp.recovery_codes": [],
           }
-        },
+        }),
         None,
       )
       .await
@@ -1205,5 +1270,72 @@ mod tests {
       let e = check_credential_user_id(id).unwrap_err();
       assert_eq!(e.status, StatusCode::UNAUTHORIZED, "{id}");
     }
+  }
+
+  const LOCALHOST: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+  fn api_key(
+    credential: &action_key::ActionCredential,
+  ) -> RequestAuthentication {
+    RequestAuthentication::ApiKey {
+      key: credential.key().to_string(),
+      secret: credential.secret().to_string(),
+    }
+  }
+
+  /// A running Action's api key authenticates as the built in
+  /// Action user, without the database, straight from this host.
+  #[tokio::test]
+  async fn action_credential_authenticates_as_action_user() {
+    let credential = action_key::ActionCredential::issue();
+    assert_eq!(
+      resolve_credential(api_key(&credential), LOCALHOST)
+        .await
+        .unwrap(),
+      Credential::Action
+    );
+    let user = middleware::authenticate_user(
+      api_key(&credential),
+      LOCALHOST,
+      action_key::RequestOrigin::ThisHost,
+      true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      user.id,
+      komodo_client::entities::user::action_user().id
+    );
+    assert!(user.enabled && user.admin);
+  }
+
+  /// Through a proxy, or from another host, it is refused.
+  #[tokio::test]
+  async fn action_credential_refused_from_other_origins() {
+    let credential = action_key::ActionCredential::issue();
+    let e = middleware::authenticate_user(
+      api_key(&credential),
+      LOCALHOST,
+      action_key::RequestOrigin::Other,
+      true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.status, StatusCode::FORBIDDEN);
+  }
+
+  /// The auth api, which manages the callers own credentials,
+  /// refuses a running Action's api key.
+  #[tokio::test]
+  async fn action_credential_refused_by_auth_api() {
+    let credential = action_key::ActionCredential::issue();
+    let e = KomodoAuthImpl
+      .get_user_id_from_request_authentication(
+        api_key(&credential),
+        LOCALHOST,
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(e.status, StatusCode::FORBIDDEN);
   }
 }

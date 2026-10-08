@@ -27,15 +27,8 @@ use komodo_client::{
     permission::PermissionLevel,
     random_string,
     update::{Update, UpdateStatus},
-    user::action_user,
   },
   parsers::{QUOTE_PATTERN, parse_key_value_list},
-};
-use mogh_auth_client::api::manage::{
-  CreateApiKey, CreateApiKeyResponse,
-};
-use mogh_auth_server::api::manage::api_key::{
-  create_api_key, delete_api_key,
 };
 use mogh_config::merge_objects;
 use mogh_resolver::Resolve;
@@ -45,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
   alert::send_alerts,
   api::execute::ExecuteRequest,
-  auth::KomodoAuthImpl,
+  auth::action_key::ActionCredential,
   config::core_config,
   helpers::{
     query::{VariablesAndSecrets, get_variables_and_secrets},
@@ -135,36 +128,17 @@ impl Resolve<ExecuteArgs> for RunAction {
 
     update_update(update.clone()).await?;
 
-    let default_args = parse_action_arguments(
+    let mut default_args = parse_action_arguments(
       &action.config.arguments,
       action.config.arguments_format,
     )
     .context("Failed to parse default Action arguments")?;
 
-    let mut args = merge_objects(
-      default_args,
-      self.args.unwrap_or_default(),
-      true,
-      true,
-    )
-    .context("Failed to merge request args with default args")?;
+    // Authenticates the script as the Action user, only held in
+    // memory until dropped after the run (see [ActionCredential]).
+    let credential = ActionCredential::issue();
+    let (key, secret) = (credential.key(), credential.secret());
 
-    let CreateApiKeyResponse { key, secret } = create_api_key(
-      &KomodoAuthImpl,
-      action_user().id.clone(),
-      CreateApiKey {
-        name: update.id.clone(),
-        expires: 0,
-        cidr_whitelist: Default::default(),
-      },
-    )
-    .await?;
-
-    // Do next steps in seperate error handling block,
-    // and delete the API key before unwrapping the error.
-    // If Komodo shuts down during these steps, there will
-    // be a dangling api key in the DB with user_id: "000000000000000000000002".
-    // These need to be
     let res = async {
       let contents = &mut action.config.file_contents;
 
@@ -172,22 +146,26 @@ impl Resolve<ExecuteArgs> for RunAction {
       // before the args are serialized. Interpolating the serialized
       // JSON as text would let a value containing quotes, backslashes
       // or newlines break the generated script.
+      //
+      // Only the Action's own arguments are interpolated, which its
+      // Write holders configure along with the script (see [run_args]).
       let replacers = interpolate(
-        &mut args,
+        &mut default_args,
         contents,
         &mut update,
-        key.clone(),
-        secret.clone(),
+        key.to_string(),
+        secret.to_string(),
       )
       .await?
       .into_iter()
       .collect::<Vec<_>>();
 
+      let args = run_args(default_args, self.args)?;
       let args = serde_json::to_string(&args)
         .context("Failed to serialize action run arguments")?;
 
       // Wrap the file contents in the execution context.
-      *contents = full_contents(contents, &args, &key, &secret);
+      *contents = full_contents(contents, &args, key, secret);
 
       let file = format!("{}.ts", random_string(10));
       let path = core_config().action_directory.join(&file);
@@ -231,9 +209,9 @@ impl Resolve<ExecuteArgs> for RunAction {
 
       // The script can print its api key and secret to either stream.
       let mask = |output: &str| {
-        svi::replace_in_string(output, &replacers)
-          .replace(&secret, "<ACTION_API_SECRET>")
-          .replace(&key, "<ACTION_API_KEY>")
+        command::replace_secrets(output, &replacers)
+          .replace(secret, "<ACTION_API_SECRET>")
+          .replace(key, "<ACTION_API_KEY>")
       };
       res.stdout = mask(&res.stdout);
       res.stderr = mask(&res.stderr);
@@ -247,14 +225,8 @@ impl Resolve<ExecuteArgs> for RunAction {
     }
     .await;
 
-    if let Err(e) =
-      delete_api_key(&KomodoAuthImpl, &action_user().id, key).await
-    {
-      warn!(
-        "Failed to delete API key after action execution | {:#}",
-        e.error
-      );
-    };
+    // The run is over: its credential no longer authenticates.
+    drop(credential);
 
     action_cancel_cache().remove(&update.id).await;
 
@@ -304,9 +276,36 @@ impl Resolve<ExecuteArgs> for RunAction {
   }
 }
 
-#[instrument("Interpolate", skip(args, contents, update, secret))]
+/// The `ARGS` of a run: the Action's arguments, already interpolated,
+/// with the request args merged over them as they were sent.
+///
+/// The request args come from whoever can run the Action (Execute
+/// on it), and for a webhook from the git provider's payload, where
+/// anyone with a pushed commit message or file path controls them.
+/// They are never interpolated: a `[[SECRET]]` in them would reach
+/// the script as the secret's value, which the script may pass on
+/// to places the logs' masking doesn't cover.
+fn run_args(
+  interpolated_default_args: JsonObject,
+  request_args: Option<JsonObject>,
+) -> anyhow::Result<JsonObject> {
+  merge_objects(
+    interpolated_default_args,
+    request_args.unwrap_or_default(),
+    true,
+    true,
+  )
+  .context("Failed to merge request args with default args")
+}
+
+/// Interpolates the Action's own arguments (not the request args,
+/// see [run_args]) and its script.
+#[instrument(
+  "Interpolate",
+  skip(default_args, contents, update, secret)
+)]
 async fn interpolate(
-  args: &mut JsonObject,
+  default_args: &mut JsonObject,
   contents: &mut String,
   update: &mut Update,
   key: String,
@@ -323,7 +322,7 @@ async fn interpolate(
   let mut interpolator =
     Interpolator::new(Some(&variables), &secrets);
 
-  interpolate_json_object(&mut interpolator, args)?;
+  interpolate_json_object(&mut interpolator, default_args)?;
 
   interpolator
     .interpolate_string(contents)?
@@ -719,6 +718,46 @@ mod tests {
       interpolator
         .secret_replacers
         .contains(&(String::from("s3cret"), String::from("TOKEN")))
+    );
+  }
+
+  #[test]
+  fn request_args_are_not_interpolated() {
+    let variables = HashMap::new();
+    let secrets = HashMap::from([(
+      String::from("TOKEN"),
+      String::from("s3cret"),
+    )]);
+    let mut interpolator =
+      Interpolator::new(Some(&variables), &secrets);
+
+    let mut default_args = parse_action_arguments(
+      r#"{ "configured": "[[TOKEN]]", "overridden": "[[TOKEN]]" }"#,
+      FileFormat::Json,
+    )
+    .unwrap();
+    interpolate_json_object(&mut interpolator, &mut default_args)
+      .unwrap();
+
+    // Eg. a webhook payload with a commit message naming a secret.
+    let request_args = serde_json::json!({
+      "overridden": "[[TOKEN]]",
+      "WEBHOOK_BODY": {
+        "head_commit": { "message": "fix: [[TOKEN]]" }
+      }
+    });
+    let serde_json::Value::Object(request_args) = request_args else {
+      unreachable!()
+    };
+
+    let args = run_args(default_args, Some(request_args)).unwrap();
+    // The Action's own argument is interpolated.
+    assert_eq!(args["configured"], "s3cret");
+    // The request args reach the script exactly as sent.
+    assert_eq!(args["overridden"], "[[TOKEN]]");
+    assert_eq!(
+      args["WEBHOOK_BODY"]["head_commit"]["message"],
+      "fix: [[TOKEN]]"
     );
   }
 }

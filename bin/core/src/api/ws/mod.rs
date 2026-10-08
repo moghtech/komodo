@@ -16,7 +16,9 @@ use mogh_auth_server::RequestAuthentication;
 use crate::{
   auth::{
     GENERAL_RATE_LIMITER,
-    middleware::authenticate_user,
+    action_key::RequestOrigin,
+    middleware::authenticate_session,
+    session::{self, Session, SessionEnded},
     workload_access::{OutOfSync, check_workload_user},
   },
   helpers::query::get_user,
@@ -42,10 +44,14 @@ pub fn router() -> Router {
     .route("/terminal", get(terminal::handler))
 }
 
+/// Logs the socket in with its first message. Gives the login
+/// session (`None` for an api key), which the socket checks
+/// again while open ([check_user_valid]).
 async fn user_ws_login(
   mut socket: WebSocket,
   ip: IpAddr,
-) -> Option<(WebSocket, User)> {
+  origin: RequestOrigin,
+) -> Option<(WebSocket, User, Option<Session>)> {
   let res = async {
     let message =
       match tokio::time::timeout(WS_LOGIN_TIMEOUT, socket.recv())
@@ -78,10 +84,12 @@ async fn user_ws_login(
         RequestAuthentication::ApiKey { key, secret }
       }
     };
-    match authenticate_user(auth, ip, true).await {
+    match authenticate_session(auth, ip, origin, true).await {
       // Not a refused credential, answered without counting it
       // against the auth rate limit (see [OutOfSync::is]).
-      Err(e) if OutOfSync::is(&e) => Ok(Err(e)),
+      Err(e) if OutOfSync::is(&e) || SessionEnded::is(&e) => {
+        Ok(Err(e))
+      }
       res => res.map(Ok),
     }
   }
@@ -92,9 +100,9 @@ async fn user_ws_login(
   .await
   .and_then(|res| res);
   match res {
-    Ok(user) => {
+    Ok((user, session)) => {
       let _ = socket.send(ws::Message::text("LOGGED_IN")).await;
-      Some((socket, user))
+      Some((socket, user, session))
     }
     // Not logged in yet: like the other unauthenticated routes,
     // server errors carry no details (logged instead).
@@ -121,12 +129,18 @@ async fn user_ws_login(
   }
 }
 
-async fn check_user_valid(user_id: &str) -> anyhow::Result<User> {
+async fn check_user_valid(
+  user_id: &str,
+  session: Option<&Session>,
+) -> anyhow::Result<User> {
   let user = get_user(user_id).await?;
   if !user.enabled {
     return Err(anyhow!("User not enabled"));
   }
   // A workload user whose rule no longer grants it access.
   check_workload_user(&user).await.map_err(|e| e.error)?;
+  // A login session ended since (log out everywhere, a password
+  // or 2FA change elsewhere).
+  session::check(&user, session).map_err(|e| e.error)?;
   Ok(user)
 }

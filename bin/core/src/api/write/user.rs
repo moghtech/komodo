@@ -4,7 +4,7 @@ use anyhow::{Context, anyhow};
 use async_timing_util::unix_timestamp_ms;
 use database::{
   bson::to_bson,
-  hash_password,
+  end_sessions_set, hash_password,
   mungos::{
     by_id::update_one_by_id,
     mongodb::bson::{doc, oid::ObjectId},
@@ -13,7 +13,7 @@ use database::{
 use komodo_client::{
   api::write::*,
   entities::{
-    komodo_timestamp,
+    NoData, komodo_timestamp,
     user::{NewUserParams, User, UserConfig},
   },
 };
@@ -23,7 +23,7 @@ use reqwest::StatusCode;
 
 use crate::{
   helpers::{
-    query::get_user,
+    query::{find_user, get_user},
     status::not_found,
     user::delete_users_with_cleanup,
     validations::{validate_password, validate_username},
@@ -191,6 +191,56 @@ impl Resolve<WriteArgs> for CreateLocalUser {
 }
 
 //
+
+impl Resolve<WriteArgs> for EndUserSessions {
+  #[instrument(
+    "EndUserSessions",
+    skip_all,
+    fields(operator = user.id, user = self.user)
+  )]
+  async fn resolve(
+    self,
+    WriteArgs { user }: &WriteArgs,
+  ) -> mogh_error::Result<EndUserSessionsResponse> {
+    let own = self.user.is_empty()
+      || self.user == user.id
+      || self.user == user.username;
+    let target_id = if own {
+      user.id.clone()
+    } else {
+      if !user.admin {
+        return Err(
+          anyhow!("Only admins can end another user's sessions.")
+            .status_code(StatusCode::FORBIDDEN),
+        );
+      }
+      let target = find_user(&self.user).await?.ok_or_else(|| {
+        not_found("No user found with given id / username")
+      })?;
+      if target.admin && !user.super_admin {
+        return Err(
+          anyhow!("Only a Super Admin can end an admin's sessions.")
+            .status_code(StatusCode::FORBIDDEN),
+        );
+      }
+      target.id
+    };
+    // Built in users (eg. Action) have no user on the database
+    // and no login sessions: nothing to end.
+    if User::is_service_user(&target_id) {
+      return Ok(NoData {});
+    }
+    update_one_by_id(
+      &db_client().users,
+      &target_id,
+      doc! { "$set": end_sessions_set(None) },
+      None,
+    )
+    .await
+    .context("Failed to end user sessions on database")?;
+    Ok(NoData {})
+  }
+}
 
 impl Resolve<WriteArgs> for DeleteUser {
   #[instrument(

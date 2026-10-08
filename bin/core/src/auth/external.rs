@@ -434,6 +434,8 @@ pub async fn unlink_local_login(
       "$set": { "updated_at": komodo_timestamp() },
     },
   };
+  // Removing the password ends the other sessions, like changing it.
+  let update = super::session::with_end_other_sessions(update);
   update_one_by_id(&db_client().users, &user_id, update, None)
     .await
     .context("Failed to remove user password on database")?;

@@ -89,6 +89,11 @@ pub struct User {
   #[serde(default = "default_external_skip_2fa")]
   pub external_skip_2fa: bool,
 
+  /// Ends the user's login sessions issued before a time:
+  /// on a password or 2FA change, and on request (log out everywhere).
+  #[serde(default)]
+  pub sessions: UserSessions,
+
   /// When the user last opened updates dropdown.
   #[serde(default)]
   pub last_update_view: I64,
@@ -149,6 +154,7 @@ impl User {
       totp: Default::default(),
       passkey: Default::default(),
       external_skip_2fa: Default::default(),
+      sessions: Default::default(),
     }
   }
 }
@@ -339,6 +345,30 @@ impl UserPasskeyConfig {
   }
 }
 
+/// Ends a user's login sessions (the login tokens of the UI and
+/// `km`) issued before [UserSessions::valid_after]. Api keys are
+/// separate credentials, these don't end them.
+#[typeshare]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UserSessions {
+  /// Login sessions issued before this time (unix seconds) are ended,
+  /// except the [UserSessions::kept] one.
+  #[serde(default)]
+  pub valid_after: I64,
+  /// The SHA-256 (hex) of the login token of the one session issued
+  /// before `valid_after` which isn't ended: the one which changed
+  /// the password or 2FA. Empty when every session was ended.
+  #[serde(default)]
+  pub kept: String,
+}
+
+impl UserSessions {
+  pub fn sanitize(&mut self) {
+    self.kept.clear();
+  }
+}
+
 impl User {
   /// Prepares user object for transport by clearing any sensitive fields
   pub fn sanitize(&mut self) {
@@ -350,6 +380,7 @@ impl User {
       .for_each(UserConfig::sanitize);
     self.totp.sanitize();
     self.passkey.sanitize();
+    self.sessions.sanitize();
   }
 
   /// The users password hash, if local login is enabled for them.

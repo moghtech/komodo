@@ -24,7 +24,7 @@ impl AuthUser {
   /// passkey and TOTP secret as not enrolled in 2fa, so credentials
   /// which can't be decrypted or parsed must refuse the login,
   /// never skip the second factor. An admin can clear the 2fa of
-  /// a user locked out this way with `km update user <user> clear-2fa`.
+  /// a user locked out this way with `km update user <user> clear2fa`.
   pub fn load(user: User) -> anyhow::Result<AuthUser> {
     let totp_secret = if user.totp.secret.is_empty() {
       None

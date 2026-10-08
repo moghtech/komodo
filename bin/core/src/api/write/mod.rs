@@ -172,6 +172,7 @@ pub enum WriteRequest {
   PushRecentlyViewed(PushRecentlyViewed),
   SetLastSeenUpdate(SetLastSeenUpdate),
   CreateLocalUser(CreateLocalUser),
+  EndUserSessions(EndUserSessions),
   DeleteUser(DeleteUser),
 
   // ==== SERVICE USER ====

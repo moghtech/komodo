@@ -15,6 +15,7 @@ use tokio::select;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+  auth::action_key::RequestOrigin,
   helpers::{
     channel::update_channel, query::get_user_permission_on_target,
     status::NotFound,
@@ -24,12 +25,13 @@ use crate::{
 
 pub async fn handler(
   RequestIp(ip): RequestIp,
+  origin: RequestOrigin,
   ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
   // handle http -> ws updgrade
   ws.on_upgrade(move |socket| async move {
-    let Some((client_socket, user)) =
-      super::user_ws_login(socket,  ip).await
+    let Some((client_socket, user, session)) =
+      super::user_ws_login(socket, ip, origin).await
     else {
       return;
     };
@@ -75,7 +77,8 @@ pub async fn handler(
 
         // before sending every update, verify user is still valid.
         // kill the connection is user if found to be invalid.
-        let user = super::check_user_valid(&user.id).await;
+        let user =
+          super::check_user_valid(&user.id, session.as_ref()).await;
         let user = match user {
           Err(e) => {
             let _ = ws_sender
