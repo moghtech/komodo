@@ -34,6 +34,15 @@ export function requestFailed(error) {
         error,
     };
 }
+/** What the client rejects with when it gives up on its own (`status: 0`). */
+export function clientError(error, trace = []) {
+    return { status: 0, result: { error, trace } };
+}
+/**
+ * The line `execute_terminal_stream` ends with when the command
+ * finished, followed by its exit code: `__KOMODO_EXIT_CODE:0`.
+ */
+export const KOMODO_EXIT_CODE = "__KOMODO_EXIT_CODE:";
 /** The body of a response, or what the request rejects with. */
 async function responseText(response) {
     try {

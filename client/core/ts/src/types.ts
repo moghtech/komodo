@@ -1229,6 +1229,25 @@ export interface UserPasskeyConfig {
 	created_at: I64;
 }
 
+/**
+ * Ends a user's login sessions (the login tokens of the UI and
+ * `km`) issued before [UserSessions::valid_after]. Api keys are
+ * separate credentials, these don't end them.
+ */
+export interface UserSessions {
+	/**
+	 * Login sessions issued before this time (unix seconds) are ended,
+	 * except the [UserSessions::kept] one.
+	 */
+	valid_after?: I64;
+	/**
+	 * The SHA-256 (hex) of the login token of the one session issued
+	 * before `valid_after` which isn't ended: the one which changed
+	 * the password or 2FA. Empty when every session was ended.
+	 */
+	kept?: string;
+}
+
 export interface User {
 	/**
 	 * The Mongo ID of the User.
@@ -1272,6 +1291,11 @@ export interface User {
 	passkey?: UserPasskeyConfig;
 	/** Allow external / third party logins to skip 2fa. */
 	external_skip_2fa: boolean;
+	/**
+	 * Ends the user's login sessions issued before a time:
+	 * on a password or 2FA change, and on request (log out everywhere).
+	 */
+	sessions?: UserSessions;
 	/** When the user last opened updates dropdown. */
 	last_update_view?: I64;
 	/** Recently viewed ids */
@@ -1556,7 +1580,11 @@ export enum DeploymentState {
 	Removing = "removing",
 	/** Server mode only. Container is paused */
 	Paused = "paused",
-	/** Server mode only. Container is exited */
+	/**
+	 * Server mode: Container is exited.
+	 * Swarm mode: The service exists, but runs no tasks
+	 * (scaled to 0 replicas, or a job which finished).
+	 */
 	Exited = "exited",
 	/** Server mode only. Container is dead */
 	Dead = "dead",
@@ -1566,9 +1594,8 @@ export enum DeploymentState {
 	 */
 	Unhealthy = "unhealthy",
 	/**
-	 * The deployment is not deployed.
-	 * - No matching Container / Service
-	 * - Or a Swarm service with no tasks (0 replicas).
+	 * The deployment is not deployed:
+	 * no matching Container / Service.
 	 */
 	NotDeployed = "not_deployed",
 	/** Server / Swarm not reachable for status */
@@ -1633,6 +1660,8 @@ export interface DeploymentQuerySpecifics {
 }
 
 export type DeploymentQuery = ResourceQuery<DeploymentQuerySpecifics>;
+
+export type EndUserSessionsResponse = NoData;
 
 /** Response containing pretty formatted toml contents. */
 export interface TomlResponse {
@@ -5809,7 +5838,10 @@ export enum StackState {
 	Running = "running",
 	/** All containers are paused */
 	Paused = "paused",
-	/** All contianers are stopped */
+	/**
+	 * All containers are stopped. In Swarm mode: the stack's
+	 * services exist, but run no tasks (scaled to 0, or finished jobs).
+	 */
 	Stopped = "stopped",
 	/** All containers are created */
 	Created = "created",
@@ -7999,6 +8031,21 @@ export interface DockerLists {
 	images: ImageListItem[];
 	volumes: VolumeListItem[];
 	projects: ComposeProject[];
+}
+
+/**
+ * End all of a user's login sessions (the login tokens of the UI
+ * and `km`), logging them out everywhere. Ending your own sessions
+ * ends the one making the request too. Api keys are separate
+ * credentials, they keep working.
+ * 
+ * Any user can end their own sessions. Ending another user's
+ * is admin only, and an admin's needs a Super Admin.
+ * Response: [NoData].
+ */
+export interface EndUserSessions {
+	/** User id or username. Empty for the calling user. */
+	user?: string;
 }
 
 export interface EnvironmentVar {
@@ -12708,6 +12755,7 @@ export type WriteRequest =
 	| { type: "PushRecentlyViewed", params: PushRecentlyViewed }
 	| { type: "SetLastSeenUpdate", params: SetLastSeenUpdate }
 	| { type: "CreateLocalUser", params: CreateLocalUser }
+	| { type: "EndUserSessions", params: EndUserSessions }
 	| { type: "DeleteUser", params: DeleteUser }
 	| { type: "CreateServiceUser", params: CreateServiceUser }
 	| { type: "UpdateServiceUserDescription", params: UpdateServiceUserDescription }

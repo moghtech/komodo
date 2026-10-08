@@ -1,9 +1,28 @@
 import { ExecuteResponses, ReadResponses, WriteResponses } from "./responses.js";
-import { TerminalCallbacks, RequestError } from "./terminal.js";
-import { ConnectTerminalQuery, ExecuteRequest, ExecuteTerminalBody, ReadRequest, Update, UpdateListItem, User, WriteRequest } from "./types.js";
+import { KOMODO_EXIT_CODE, TerminalCallbacks, RequestError } from "./terminal.js";
+import { BatchExecutionResponseItem, ConnectTerminalQuery, ExecuteRequest, ExecuteTerminalBody, ReadRequest, Update, UpdateListItem, User, WriteRequest } from "./types.js";
 export * as MoghAuth from "npm:mogh_auth_client";
 export * as Types from "./types.js";
 export type { ExecuteResponses, ReadResponses, WriteResponses, TerminalCallbacks, RequestError, };
+export { KOMODO_EXIT_CODE };
+/**
+ * How long polling an Update waits for it to complete by default.
+ * Longer than executions take: it only keeps a caller from waiting
+ * forever on an Update which never completes.
+ */
+export declare const DEFAULT_POLL_TIMEOUT_MS: number;
+/** Options for polling an Update until it is complete. */
+export type PollOptions = {
+    /**
+     * Give up after this many milliseconds, rejecting with a
+     * [RequestError] with `status: 0`. The execution keeps running on
+     * Core. Default: [DEFAULT_POLL_TIMEOUT_MS] (24 hours), `Infinity`
+     * waits as long as it takes.
+     */
+    timeout_ms?: number;
+    /** The wait between two polls, in milliseconds. Default: 1000. */
+    interval_ms?: number;
+};
 export type InitOptions = {
     type: "jwt";
     params: {
@@ -103,7 +122,7 @@ export declare function KomodoClient(url: string, options: InitOptions): {
      * ```
      *
      * NOTE. These calls return immediately when the update is created, NOT when the execution task finishes.
-     * To have the call only return when the task finishes, use [execute_and_poll_until_complete].
+     * To have the call only return when the task finishes, use [execute_and_poll].
      *
      * https://docs.rs/komodo_client/latest/komodo_client/api/execute/index.html
      */
@@ -119,26 +138,36 @@ export declare function KomodoClient(url: string, options: InitOptions): {
      * });
      * ```
      *
+     * Polls like [poll_update_until_complete], which takes the same `options`.
+     * Rejects when the Update can't be followed (Core answered without its id).
+     * For a batch execution, an Update which can't be followed to completion is
+     * returned as an `Err` item, like the executions which failed to start.
+     *
      * https://docs.rs/komodo_client/latest/komodo_client/api/execute/index.html
      */
     execute_and_poll: <T extends ExecuteRequest["type"], Req extends Extract<ExecuteRequest, {
         type: T;
-    }>>(type: T, params: Req["params"]) => Promise<(Update | {
-        status: "Err";
-        data: import("./types.js").BatchExecutionResponseItemErr;
-    })[] | Update>;
+    }>>(type: T, params: Req["params"], options?: PollOptions) => Promise<(Update | BatchExecutionResponseItem)[] | Update>;
     /**
      * Poll an Update (returned by the `execute` calls) until the `status` is `Complete`.
      * https://docs.rs/komodo_client/latest/komodo_client/entities/update/struct.Update.html#structfield.status.
+     *
+     * Polls failing for a while (Core restarting, a proxy's `502`, a `429`) are retried with
+     * backoff, for up to 5 minutes in a row. Other failures reject at once. Gives up after
+     * `timeout_ms` (default 24 hours), rejecting with a [RequestError] with `status: 0`.
+     *
+     * ```
+     * const update = await komodo.poll_update_until_complete(id, { timeout_ms: 600_000 });
+     * ```
      */
-    poll_update_until_complete: (update_id: string) => Promise<Update>;
+    poll_update_until_complete: (update_id: string, { timeout_ms, interval_ms, }?: PollOptions) => Promise<Update>;
     /** Returns the version of Komodo Core the client is calling to. */
     core_version: () => Promise<string>;
     /**
      * Connects to update websocket, performs login and attaches handlers,
      * and returns the WebSocket handle.
      */
-    get_update_websocket: ({ on_update, on_login, on_open, on_close, on_invalid_user, }: {
+    get_update_websocket: (handlers: {
         on_update: (update: UpdateListItem) => void;
         on_login?: () => void;
         on_open?: () => void;
@@ -149,13 +178,23 @@ export declare function KomodoClient(url: string, options: InitOptions): {
     /**
      * Subscribes to the update websocket with automatic reconnect loop.
      *
-     * Note. Awaiting this method will never finish.
+     * Note. Awaiting this method only finishes once cancelled, or once
+     * Core refuses the login (bad credentials, `[401]` / `[403]`) or
+     * the user (disabled / deleted, `INVALID_USER`), after calling
+     * `on_invalid_user`: logging in again would only be refused again,
+     * and count against Core's auth rate limit.
      */
-    subscribe_to_update_websocket: ({ on_update, on_open, on_login, on_close, retry, retry_timeout_ms, cancel, on_cancel, }: {
+    subscribe_to_update_websocket: ({ on_update, on_open, on_login, on_close, on_invalid_user, retry, retry_timeout_ms, cancel, on_cancel, }: {
         on_update: (update: UpdateListItem) => void;
         on_login?: () => void;
         on_open?: () => void;
         on_close?: () => void;
+        /**
+         * Core refused the login, or the user is no longer valid
+         * (disabled / deleted / logged out). Also called for a login
+         * which failed otherwise (eg. `[429]: ...`), which is retried.
+         */
+        on_invalid_user?: (msg: any) => void;
         retry?: boolean;
         retry_timeout_ms?: number;
         cancel?: CancelToken;
@@ -201,7 +240,7 @@ export declare function KomodoClient(url: string, options: InitOptions): {
      * and returns a stream to process the output as it comes in.
      *
      * Note. The final line of the stream will usually be
-     * `__KOMODO_EXIT_CODE__:0`. The number
+     * `__KOMODO_EXIT_CODE:0` (see `KOMODO_EXIT_CODE`). The number
      * is the exit code of the command.
      *
      * If this line is NOT present, it means the stream

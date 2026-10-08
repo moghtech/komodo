@@ -227,6 +227,7 @@ export type WriteResponses = {
     PushRecentlyViewed: Types.PushRecentlyViewedResponse;
     SetLastSeenUpdate: Types.SetLastSeenUpdateResponse;
     CreateLocalUser: Types.CreateLocalUserResponse;
+    EndUserSessions: Types.EndUserSessionsResponse;
     DeleteUser: Types.DeleteUserResponse;
     CreateServiceUser: Types.CreateServiceUserResponse;
     UpdateServiceUserDescription: Types.UpdateServiceUserDescriptionResponse;

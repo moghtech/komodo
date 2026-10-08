@@ -268,7 +268,11 @@ export var DeploymentState;
     DeploymentState["Removing"] = "removing";
     /** Server mode only. Container is paused */
     DeploymentState["Paused"] = "paused";
-    /** Server mode only. Container is exited */
+    /**
+     * Server mode: Container is exited.
+     * Swarm mode: The service exists, but runs no tasks
+     * (scaled to 0 replicas, or a job which finished).
+     */
     DeploymentState["Exited"] = "exited";
     /** Server mode only. Container is dead */
     DeploymentState["Dead"] = "dead";
@@ -278,9 +282,8 @@ export var DeploymentState;
      */
     DeploymentState["Unhealthy"] = "unhealthy";
     /**
-     * The deployment is not deployed.
-     * - No matching Container / Service
-     * - Or a Swarm service with no tasks (0 replicas).
+     * The deployment is not deployed:
+     * no matching Container / Service.
      */
     DeploymentState["NotDeployed"] = "not_deployed";
     /** Server / Swarm not reachable for status */
@@ -804,7 +807,10 @@ export var StackState;
     StackState["Running"] = "running";
     /** All containers are paused */
     StackState["Paused"] = "paused";
-    /** All contianers are stopped */
+    /**
+     * All containers are stopped. In Swarm mode: the stack's
+     * services exist, but run no tasks (scaled to 0, or finished jobs).
+     */
     StackState["Stopped"] = "stopped";
     /** All containers are created */
     StackState["Created"] = "created";

@@ -14,7 +14,9 @@ export type ExecuteCallbacks = {
 export type RequestError = {
     /**
      * The http status. `1` when Core wasn't reached
-     * (network / CORS failure).
+     * (network / CORS failure, or no answer in time). `0` when the
+     * client gave up on its own, eg. polling an Update past the given
+     * deadline, or an Update which can't be polled.
      */
     status: number;
     /**
@@ -39,6 +41,13 @@ export type RequestError = {
 };
 /** What a request which never reached Core rejects with. */
 export declare function requestFailed(error: unknown): RequestError;
+/** What the client rejects with when it gives up on its own (`status: 0`). */
+export declare function clientError(error: string, trace?: string[]): RequestError;
+/**
+ * The line `execute_terminal_stream` ends with when the command
+ * finished, followed by its exit code: `__KOMODO_EXIT_CODE:0`.
+ */
+export declare const KOMODO_EXIT_CODE = "__KOMODO_EXIT_CODE:";
 /**
  * What a response other than `200` rejects with: Core's error body
  * when it has its shape (a string `error`, keeping only the strings of

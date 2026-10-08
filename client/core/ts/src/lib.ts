@@ -5,6 +5,8 @@ import {
   WriteResponses,
 } from "./responses.js";
 import {
+  clientError,
+  KOMODO_EXIT_CODE,
   requestFailed,
   responseJson,
   terminal_methods,
@@ -13,6 +15,7 @@ import {
 } from "./terminal.js";
 import {
   BatchExecutionResponse,
+  BatchExecutionResponseItem,
   ConnectTerminalQuery,
   ExecuteRequest,
   ExecuteTerminalBody,
@@ -35,6 +38,91 @@ export type {
   TerminalCallbacks,
   RequestError,
 };
+
+export { KOMODO_EXIT_CODE };
+
+/**
+ * How long polling an Update waits for it to complete by default.
+ * Longer than executions take: it only keeps a caller from waiting
+ * forever on an Update which never completes.
+ */
+export const DEFAULT_POLL_TIMEOUT_MS = 24 * 60 * 60_000;
+
+/** Options for polling an Update until it is complete. */
+export type PollOptions = {
+  /**
+   * Give up after this many milliseconds, rejecting with a
+   * [RequestError] with `status: 0`. The execution keeps running on
+   * Core. Default: [DEFAULT_POLL_TIMEOUT_MS] (24 hours), `Infinity`
+   * waits as long as it takes.
+   */
+  timeout_ms?: number;
+  /** The wait between two polls, in milliseconds. Default: 1000. */
+  interval_ms?: number;
+};
+
+/** Each poll gives up on a request after this long, and tries again. */
+const POLL_REQUEST_TIMEOUT_MS = 30_000;
+/** The longest wait between two polls while they fail. */
+const POLL_MAX_BACKOFF_MS = 30_000;
+/**
+ * How long polls may keep failing (Core restarting, a proxy answering
+ * 502, ...) before the poll gives up with the last error.
+ */
+const POLL_MAX_FAILING_MS = 5 * 60_000;
+
+/**
+ * Whether a failed poll is worth trying again: Core wasn't reached or
+ * didn't answer in time, is rate limiting, or failed itself (eg. a
+ * proxy's 502 while Core restarts). Anything else (a `400` for a bad
+ * id, a refused token: `401` / `403`, ...) won't pass by retrying.
+ */
+function transientFailure(error: unknown) {
+  const status = (error as Partial<RequestError> | undefined)?.status;
+  return (
+    status === 1 ||
+    status === 408 ||
+    status === 429 ||
+    (typeof status === "number" && status >= 500 && status <= 599)
+  );
+}
+
+/** A rejection with a note added to its trace. */
+function withNote(error: unknown, note: string): unknown {
+  const e = error as Partial<RequestError> | undefined;
+  if (!e?.result || typeof e.result.error !== "string") return error;
+  return {
+    ...e,
+    result: {
+      ...e.result,
+      trace: [...(Array.isArray(e.result.trace) ? e.result.trace : []), note],
+    },
+  };
+}
+
+/** The `{ error, trace }` of a rejection, for a batch item. */
+function errorResult(error: unknown): { error: string; trace: string[] } {
+  const result = (error as Partial<RequestError> | undefined)?.result;
+  if (result && typeof result.error === "string") {
+    return {
+      error: result.error,
+      trace: Array.isArray(result.trace) ? result.trace : [],
+    };
+  }
+  return { error: String(error), trace: [] };
+}
+
+/**
+ * The status of Core's reply to a failed websocket login,
+ * which reads `[401]: ...`.
+ */
+function wsLoginFailureStatus(message: string) {
+  const status = /^\[(\d{3})\]/.exec(message)?.[1];
+  return status ? Number(status) : undefined;
+}
+
+const sleep = (ms: number) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
 
 export type InitOptions =
   | { type: "jwt"; params: { jwt: string } }
@@ -72,11 +160,13 @@ export function KomodoClient(url: string, options: InitOptions) {
     type: string,
     params: Params,
     method = "POST",
+    signal?: AbortSignal,
   ): Promise<Res> => {
     let response: Response;
     try {
       response = await fetch(`${url}${path}${type ? "/" + type : ""}`, {
         method,
+        signal,
         body: JSON.stringify(params),
         headers: {
           ...(state.jwt
@@ -147,57 +237,145 @@ export function KomodoClient(url: string, options: InitOptions) {
   >(
     type: T,
     params: Req["params"],
+    options?: PollOptions,
   ) => {
     const res = await execute(type, params);
     // Check if its a batch of updates or a single update;
     if (Array.isArray(res)) {
       const batch = res as any as BatchExecutionResponse;
       return await Promise.all(
-        batch.map(async (item) => {
-          if (item.status === "Err") {
-            return item;
-          }
-          return await poll_update_until_complete(item.data._id?.$oid!);
-        }),
+        batch.map(
+          async (item): Promise<Update | BatchExecutionResponseItem> => {
+            if (item.status === "Err") {
+              return item;
+            }
+            try {
+              return await poll_execution_update(item.data, options);
+            } catch (error) {
+              // Reported with the item, the others are still followed.
+              return {
+                status: "Err",
+                data: { name: item.data.target?.id ?? "", error: errorResult(error) },
+              };
+            }
+          },
+        ),
       );
     } else {
       // it is a single update
-      const update = res as any as Update;
-
-      if (update.status === UpdateStatus.Complete || !update._id?.$oid) {
-        return update;
-      }
-
-      return await poll_update_until_complete(update._id?.$oid!);
+      return await poll_execution_update(res as any as Update, options);
     }
   };
 
-  const poll_update_until_complete = async (update_id: string) => {
+  /** Follows the Update an execute call answered with until it completes. */
+  const poll_execution_update = async (
+    update: Update,
+    options?: PollOptions,
+  ) => {
+    if (update.status === UpdateStatus.Complete) return update;
+    const id = update._id?.$oid;
+    if (!id) {
+      // Its `success` says nothing about the execution yet.
+      throw clientError(
+        `Core answered ${update.operation} with an in progress Update without an id, which can't be followed to completion`,
+        ["Its result can be found among the Updates of the target"],
+      );
+    }
+    return await poll_update_until_complete(id, options);
+  };
+
+  const poll_update_until_complete = async (
+    update_id: string,
+    {
+      timeout_ms = DEFAULT_POLL_TIMEOUT_MS,
+      interval_ms = 1_000,
+    }: PollOptions = {},
+  ): Promise<Update> => {
+    if (!update_id) {
+      throw clientError("Can't poll an Update without an id");
+    }
+    const deadline = Date.now() + timeout_ms;
+    let status: UpdateStatus | undefined;
+    const timedOut = () =>
+      clientError(`Timed out waiting for Update ${update_id} to complete`, [
+        `Still ${status ?? "not polled"} after ${timeout_ms}ms, the execution keeps running on Core`,
+      ]);
+    // Consecutive failed polls, and since when.
+    let failures = 0;
+    let failingSince: number | undefined;
     while (true) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      const update = await read("GetUpdate", { id: update_id });
-      if (update.status === UpdateStatus.Complete) {
-        return update;
+      const wait = failures
+        ? Math.min(interval_ms * 2 ** failures, POLL_MAX_BACKOFF_MS)
+        : interval_ms;
+      const untilDeadline = deadline - Date.now();
+      if (untilDeadline <= 0) throw timedOut();
+      await sleep(Math.min(wait, untilDeadline));
+      // Each request gets a timeout of its own, a stalled connection
+      // would otherwise hang the poll. The last one before the
+      // deadline still gets a second.
+      const requestTimeout = Math.min(
+        POLL_REQUEST_TIMEOUT_MS,
+        Math.max(deadline - Date.now(), 1_000),
+      );
+      try {
+        const update = await request<{ id: string }, Update>(
+          "/read",
+          "GetUpdate",
+          { id: update_id },
+          "POST",
+          AbortSignal.timeout(requestTimeout),
+        );
+        failures = 0;
+        failingSince = undefined;
+        status = update.status;
+        if (update.status === UpdateStatus.Complete) {
+          return update;
+        }
+      } catch (error) {
+        if (!transientFailure(error)) throw error;
+        failures += 1;
+        failingSince ??= Date.now();
+        if (Date.now() - failingSince > POLL_MAX_FAILING_MS) {
+          throw withNote(
+            error,
+            `Stopped polling Update ${update_id} after failing for ${POLL_MAX_FAILING_MS / 60_000} minutes, the execution may still be running`,
+          );
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw timedOut();
       }
     }
   };
 
   const core_version = () => read("GetVersion", {}).then((res) => res.version);
 
-  const get_update_websocket = ({
-    on_update,
-    on_login,
-    on_open,
-    on_close,
-    on_invalid_user,
-  }: {
+  type UpdateWebsocketHandlers = {
     on_update: (update: UpdateListItem) => void;
     on_login?: () => void;
     on_open?: () => void;
     on_close?: () => void;
     /** The user is no longer valid (disabled / deleted / bad credentials). */
     on_invalid_user?: (msg: any) => void;
-  }) => {
+  };
+
+  const get_update_websocket = (handlers: UpdateWebsocketHandlers) =>
+    connect_update_websocket(handlers);
+
+  /**
+   * [get_update_websocket], also telling when Core refused the
+   * credentials (`[401]` / `[403]` login reply) or the user
+   * (`INVALID_USER`), rather than failing the login otherwise
+   * (eg. `[429]` / `[500]`).
+   */
+  const connect_update_websocket = ({
+    on_update,
+    on_login,
+    on_open,
+    on_close,
+    on_invalid_user,
+    on_refused,
+  }: UpdateWebsocketHandlers & { on_refused?: () => void }) => {
     const ws = new WebSocket(url.replace("http", "ws") + "/ws/update");
 
     // Handle login on websocket open
@@ -228,11 +406,14 @@ export function KomodoClient(url: string, options: InitOptions) {
         message = JSON.parse(data);
       } catch {
         // eg. the "[401]: ..." login failure text
+        const status = wsLoginFailureStatus(String(data));
+        if (status === 401 || status === 403) on_refused?.();
         return on_invalid_user?.(String(data));
       }
       // Control frame sent by Core before it closes the socket
       // when the user is no longer valid (disabled / deleted).
       if (message?.type === "INVALID_USER") {
+        on_refused?.();
         return on_invalid_user?.(message.msg);
       }
       if (!message?.target || !message?.operation) return;
@@ -251,6 +432,7 @@ export function KomodoClient(url: string, options: InitOptions) {
     on_open,
     on_login,
     on_close,
+    on_invalid_user,
     retry = true,
     retry_timeout_ms = 5_000,
     cancel = new CancelToken(),
@@ -260,6 +442,12 @@ export function KomodoClient(url: string, options: InitOptions) {
     on_login?: () => void;
     on_open?: () => void;
     on_close?: () => void;
+    /**
+     * Core refused the login, or the user is no longer valid
+     * (disabled / deleted / logged out). Also called for a login
+     * which failed otherwise (eg. `[429]: ...`), which is retried.
+     */
+    on_invalid_user?: (msg: any) => void;
     retry?: boolean;
     retry_timeout_ms?: number;
     cancel?: CancelToken;
@@ -272,21 +460,42 @@ export function KomodoClient(url: string, options: InitOptions) {
       }
 
       try {
-        const ws = get_update_websocket({
+        // Whether Core refused the credentials (`[401]` / `[403]`)
+        // or the user (`INVALID_USER`). Logging in again would be
+        // refused too, and each refusal counts against Core's per IP
+        // auth rate limit, which every client on this IP shares.
+        let refused = false;
+        const ws = connect_update_websocket({
           on_open,
           on_login,
           on_update,
           on_close,
+          on_invalid_user,
+          on_refused: () => {
+            refused = true;
+          },
+        });
+        // The close event comes after every message Core sent before
+        // closing (eg. `INVALID_USER`), unlike the `readyState` change.
+        let closed = false;
+        ws.addEventListener("close", () => {
+          closed = true;
         });
 
         // This while loop will end when the socket is closed
-        while (
-          ws.readyState !== WebSocket.CLOSING &&
-          ws.readyState !== WebSocket.CLOSED
-        ) {
+        while (!closed) {
           if (cancel.cancelled) ws.close();
           // Sleep for a bit before checking for websocket closed
           await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+
+        if (cancel.cancelled) {
+          // Handled above, without waiting to retry first.
+          continue;
+        }
+
+        if (refused) {
+          return;
         }
 
         if (retry) {
@@ -381,7 +590,7 @@ export function KomodoClient(url: string, options: InitOptions) {
      * ```
      *
      * NOTE. These calls return immediately when the update is created, NOT when the execution task finishes.
-     * To have the call only return when the task finishes, use [execute_and_poll_until_complete].
+     * To have the call only return when the task finishes, use [execute_and_poll].
      *
      * https://docs.rs/komodo_client/latest/komodo_client/api/execute/index.html
      */
@@ -395,12 +604,25 @@ export function KomodoClient(url: string, options: InitOptions) {
      * });
      * ```
      *
+     * Polls like [poll_update_until_complete], which takes the same `options`.
+     * Rejects when the Update can't be followed (Core answered without its id).
+     * For a batch execution, an Update which can't be followed to completion is
+     * returned as an `Err` item, like the executions which failed to start.
+     *
      * https://docs.rs/komodo_client/latest/komodo_client/api/execute/index.html
      */
     execute_and_poll,
     /**
      * Poll an Update (returned by the `execute` calls) until the `status` is `Complete`.
      * https://docs.rs/komodo_client/latest/komodo_client/entities/update/struct.Update.html#structfield.status.
+     *
+     * Polls failing for a while (Core restarting, a proxy's `502`, a `429`) are retried with
+     * backoff, for up to 5 minutes in a row. Other failures reject at once. Gives up after
+     * `timeout_ms` (default 24 hours), rejecting with a [RequestError] with `status: 0`.
+     *
+     * ```
+     * const update = await komodo.poll_update_until_complete(id, { timeout_ms: 600_000 });
+     * ```
      */
     poll_update_until_complete,
     /** Returns the version of Komodo Core the client is calling to. */
@@ -413,7 +635,11 @@ export function KomodoClient(url: string, options: InitOptions) {
     /**
      * Subscribes to the update websocket with automatic reconnect loop.
      *
-     * Note. Awaiting this method will never finish.
+     * Note. Awaiting this method only finishes once cancelled, or once
+     * Core refuses the login (bad credentials, `[401]` / `[403]`) or
+     * the user (disabled / deleted, `INVALID_USER`), after calling
+     * `on_invalid_user`: logging in again would only be refused again,
+     * and count against Core's auth rate limit.
      */
     subscribe_to_update_websocket,
     /**
@@ -454,7 +680,7 @@ export function KomodoClient(url: string, options: InitOptions) {
      * and returns a stream to process the output as it comes in.
      *
      * Note. The final line of the stream will usually be
-     * `__KOMODO_EXIT_CODE__:0`. The number
+     * `__KOMODO_EXIT_CODE:0` (see `KOMODO_EXIT_CODE`). The number
      * is the exit code of the command.
      *
      * If this line is NOT present, it means the stream
