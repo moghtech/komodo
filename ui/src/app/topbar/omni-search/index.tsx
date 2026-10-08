@@ -1,4 +1,4 @@
-import { ActionIcon, Badge, Button, Group, Switch, Text } from "@mantine/core";
+import { ActionIcon, Badge, Button, Group, Switch } from "@mantine/core";
 import { Spotlight } from "@mantine/spotlight";
 import { useOmniSearch } from "./hooks";
 import { ICONS } from "@/lib/icons";
@@ -57,19 +57,13 @@ export default function OmniSearch() {
           leftSection={<ICONS.Search size="1.3rem" />}
           placeholder="search..."
         />
-        <Group justify="flex-end">
-          <Group
-            gap="xs"
-            onClick={() => setClearOnClose((v) => !v)}
-            p="0.5rem 1rem"
-            style={{ cursor: "pointer" }}
-          >
-            <Text>Clear on close</Text>
-            <Switch
-              checked={clearOnClose}
-              onChange={() => setClearOnClose((v) => !v)}
-            />
-          </Group>
+        <Group justify="flex-end" p="0.5rem 1rem">
+          <Switch
+            label="Clear on close"
+            labelPosition="left"
+            checked={clearOnClose}
+            onChange={(e) => setClearOnClose(e.currentTarget.checked)}
+          />
         </Group>
         <Spotlight.ActionsList>
           {actions.map((group) => (
