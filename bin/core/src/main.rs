@@ -71,14 +71,14 @@ async fn app() -> anyhow::Result<()> {
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", core_keys().load().public);
 
-    match config.webhook_secret.as_str() {
-      "" => warn!(
+    if config::example_webhook_secret_dropped() {
+      error!(
+        "'webhook_secret' (KOMODO_WEBHOOK_SECRET) is the example value from the bundled config, which anyone can sign webhooks with. It is not used: incoming webhooks are rejected unless the resource configures a custom webhook secret. Set it to a random secret, eg. 'openssl rand -hex 32'."
+      );
+    } else if config.webhook_secret.is_empty() {
+      warn!(
         "'webhook_secret' is not configured. Incoming webhooks will be rejected unless the resource configures a custom webhook secret."
-      ),
-      "a_random_webhook_secret" | "a_random_secret" => warn!(
-        "'webhook_secret' is set to the example placeholder value. Change it to a strong random secret."
-      ),
-      _ => {}
+      );
     }
 
     // The session cookie ('Secure' for an https host), passkeys and
@@ -89,6 +89,12 @@ async fn app() -> anyhow::Result<()> {
     ) {
       warn!(
         "'host' (KOMODO_HOST) is set to the example placeholder value. Set it to the url users open Komodo at, scheme included (eg. 'http://192.168.1.10:9120'), or logins with 2fa, passkeys or external providers fail."
+      );
+    }
+
+    if config.passkey.as_deref().is_some_and(|p| !p.is_empty()) {
+      warn!(
+        "'passkey' (KOMODO_PASSKEY) is no longer used. A Server which Periphery asks for the legacy passkey login needs its own passkey, or better, key based login: give Periphery Core's public key ('core_public_keys')."
       );
     }
 

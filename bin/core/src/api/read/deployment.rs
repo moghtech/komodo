@@ -194,7 +194,10 @@ impl Resolve<ReadArgs> for GetDeploymentContainer {
   }
 }
 
-const MAX_LOG_LENGTH: u64 = 5000;
+/// The most log lines a log read returns ("Max: 5000" in the API).
+/// The lines of a large log can add up to more than the Core /
+/// Periphery connection carries in one message.
+pub(super) const MAX_LOG_LENGTH: u64 = 5000;
 
 impl Resolve<ReadArgs> for GetDeploymentLog {
   async fn resolve(
@@ -222,7 +225,7 @@ impl Resolve<ReadArgs> for GetDeploymentLog {
         &swarm.config.server_ids,
         periphery_client::api::swarm::GetSwarmServiceLog {
           service: deployment.deployed_name().to_string(),
-          tail,
+          tail: cmp::min(tail, MAX_LOG_LENGTH),
           timestamps,
           no_task_ids: false,
           no_resolve: false,

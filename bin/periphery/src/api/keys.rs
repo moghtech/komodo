@@ -136,9 +136,12 @@ mod tests {
     };
     assert_eq!(core_public_key_pin(&inline), None);
 
-    // A Periphery server without keys pins nothing.
+    // A Periphery server without keys has the default pin too.
     let server = PeripheryConfig::default();
     assert!(server.server_enabled());
-    assert_eq!(core_public_key_pin(&server), None);
+    assert_eq!(
+      core_public_key_pin(&server),
+      Some(PathBuf::from("/etc/komodo/keys/core.pub"))
+    );
   }
 }

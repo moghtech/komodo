@@ -14,7 +14,7 @@ use transport::{
     ConnectionIdentifiers, LoginFlow, LoginFlowArgs,
     PublicKeyValidator,
   },
-  channel::{BufferedReceiver, Sender},
+  channel::{BufferedReceiver, Sender, UndeliveredMessage},
   websocket::{
     Websocket, WebsocketReceiverExt as _, WebsocketSender as _,
   },
@@ -84,6 +84,11 @@ async fn handle_socket<W: Websocket>(
   let (mut ws_write, mut ws_read) = socket.split();
 
   let forward_writes = async {
+    // A resend cut off by the last connection closing,
+    // as this future is dropped once the reads end.
+    if let Some(message) = receiver.take_undelivered() {
+      answer_undelivered(sender, message);
+    }
     loop {
       let message = match tokio::time::timeout(
         Duration::from_secs(5),
@@ -107,6 +112,9 @@ async fn handle_socket<W: Websocket>(
         Ok(_) => receiver.clear_buffer(),
         Err(e) => {
           warn!("Failed to send response | {e:?}");
+          if let Some(message) = receiver.take_undelivered() {
+            answer_undelivered(sender, message);
+          }
           break;
         }
       }
@@ -144,6 +152,27 @@ async fn handle_socket<W: Websocket>(
   crate::health::core_disconnected(core).await;
 }
 
+/// Answers the channel of a message which failed to send also after
+/// reconnecting, so Core gets an error rather than waiting for it
+/// until it times out.
+fn answer_undelivered(
+  sender: &Sender<EncodedTransportMessage>,
+  message: EncodedTransportMessage,
+) {
+  warn!(
+    "Dropped a message to Core which failed to send, also after reconnecting"
+  );
+  let Some(answer) = UndeliveredMessage::of(message)
+    .and_then(|message| message.answer())
+  else {
+    return;
+  };
+  // Not waiting for space: this is the loop draining the channel.
+  if let Err(e) = sender.try_send(answer) {
+    warn!("Failed to answer the dropped message | {e:#}");
+  }
+}
+
 fn handle_request(
   core: String,
   sender: Sender<EncodedTransportMessage>,
@@ -170,7 +199,7 @@ fn handle_request(
           Err(e) => (&e).encode(),
         };
       if let Err(e) = sender.send_response(channel, response).await {
-        error!("Failed to send response over channel | {e:?}");
+        error!("Failed to send response over channel | {e:#}");
       }
     };
 

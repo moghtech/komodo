@@ -34,7 +34,10 @@ use komodo_client::{
     user::{action_user, system_user},
   },
 };
-use mogh_auth_server::api::login::local::sign_up_local_user;
+use mogh_auth_server::{
+  api::login::local::sign_up_local_user,
+  middleware::verify_api_key_secret_async,
+};
 use mogh_resolver::Resolve;
 use uuid::Uuid;
 
@@ -141,9 +144,56 @@ pub async fn on_startup() {
     open_alert_cleanup(),
     action_api_key_cleanup(),
     ensure_first_server_and_builder(),
-    ensure_init_user_and_resources(),
+    async {
+      ensure_init_user_and_resources().await;
+      warn_example_init_admin_password().await;
+    },
     crate::auth::startup_checks(),
   );
+}
+
+/// The default `init_admin_password`, which anyone can look up.
+const EXAMPLE_INIT_ADMIN_PASSWORD: &str = "changeme";
+
+/// Warns while the init admin user can still log in with the example
+/// password: anyone reaching Komodo could log in as super admin.
+/// Checked against the user's password hash, as the password is
+/// usually changed in the UI, not in the config.
+async fn warn_example_init_admin_password() {
+  let config = core_config();
+  // Without local auth, no password logs in.
+  if !config.local_auth {
+    return;
+  }
+  let Some(username) = &config.init_admin_username else {
+    return;
+  };
+  let user = match db_client()
+    .users
+    .find_one(doc! { "username": username })
+    .await
+  {
+    Ok(Some(user)) => user,
+    Ok(None) => return,
+    Err(e) => {
+      warn!(
+        "Failed to query the init admin user to check its password | {e:#}"
+      );
+      return;
+    }
+  };
+  // A disabled user can't log in.
+  if !user.enabled {
+    return;
+  }
+  let Some(hashed_password) = user.hashed_password() else {
+    return;
+  };
+  if is_example_init_admin_password(hashed_password).await {
+    warn!(
+      "The init admin user ('init_admin_username') still logs in with the example password '{EXAMPLE_INIT_ADMIN_PASSWORD}'. Anyone who can reach Komodo can log in with it as super admin: change the password now."
+    );
+  }
 }
 
 async fn in_progress_update_cleanup() {
@@ -261,6 +311,10 @@ async fn target_gone<T: KomodoResource>(id: &str) -> bool {
   }
 }
 
+/// Action runs used to store their api key on the database, left
+/// behind when Core stopped during a run. They now hold it only in
+/// memory ([crate::auth::action_key]), and Core refuses database api
+/// keys of built in users. Removes the ones older versions left.
 async fn action_api_key_cleanup() {
   if let Err(e) = db_client()
     .api_keys
@@ -571,6 +625,21 @@ async fn ensure_init_user_and_resources() {
   }.await;
 }
 
+/// Whether the password hash is the one of the example
+/// init admin password.
+async fn is_example_init_admin_password(
+  hashed_password: &str,
+) -> bool {
+  // The public bcrypt verification, run off the async runtime.
+  verify_api_key_secret_async(
+    &KomodoAuthImpl,
+    EXAMPLE_INIT_ADMIN_PASSWORD.to_string(),
+    Some(hashed_password.to_string()),
+  )
+  .await
+  .is_ok()
+}
+
 /// v1.17.5 removes the ServerTemplate resource.
 /// References to this resource type need to be cleaned up
 /// to avoid type errors reading from the database.
@@ -668,5 +737,22 @@ async fn v2_init_missing_resource_info() {
     .await
   {
     error!("Failed to migrate DeploymentInfo to v2 | {e:?}");
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn the_example_init_admin_password_is_recognized() {
+    let example =
+      database::hash_password(EXAMPLE_INIT_ADMIN_PASSWORD).unwrap();
+    assert!(is_example_init_admin_password(&example).await);
+    let changed =
+      database::hash_password("a-real-password-for-admin").unwrap();
+    assert!(!is_example_init_admin_password(&changed).await);
+    // Not a hash at all.
+    assert!(!is_example_init_admin_password("changeme").await);
   }
 }

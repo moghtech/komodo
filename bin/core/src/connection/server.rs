@@ -33,14 +33,15 @@ use transport::{
     PublicKeyValidator, ServerLoginFlow,
   },
   websocket::{
-    Websocket, WebsocketExt as _, axum::AxumWebsocket,
+    Websocket, WebsocketExt as _,
+    axum::{AxumWebsocket, limit_message_size},
     login::LoginWebsocketExt,
   },
 };
 
 use crate::{
   api::write::WriteArgs,
-  config::core_keys,
+  config::{core_config, core_keys},
   helpers::query::id_or_name_filter,
   monitor::refresh_server_cache,
   resource::{self, KomodoResource},
@@ -56,9 +57,12 @@ pub async fn handler(
   mut headers: HeaderMap,
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<Response> {
-  let identifiers =
-    HeaderConnectionIdentifiers::extract(&mut headers)
-      .status_code(StatusCode::UNAUTHORIZED)?;
+  let identifiers = HeaderConnectionIdentifiers::extract(
+    &mut headers,
+    core_config().ssl_enabled,
+  )
+  .status_code(StatusCode::UNAUTHORIZED)?;
+  let ws = limit_message_size(ws);
 
   if server_query.is_empty() {
     return Err(
@@ -135,7 +139,7 @@ async fn existing_server_handler(
     };
 
     debug!(
-      host = identifiers.host.to_str().unwrap_or_default(),
+      host = identifiers.host(),
       query,
       sec_websocket_accept = identifiers.accept,
       resource_id = &server.id,

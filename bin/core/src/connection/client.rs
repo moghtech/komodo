@@ -18,10 +18,8 @@ use transport::{
 };
 
 use crate::{
-  config::{core_config, core_connection_query},
-  monitor::refresh_server_cache,
-  periphery::PeripheryClient,
-  state::periphery_connections,
+  config::core_connection_query, monitor::refresh_server_cache,
+  periphery::PeripheryClient, state::periphery_connections,
 };
 
 use super::{PeripheryConnection, PeripheryConnectionArgs};
@@ -144,7 +142,7 @@ impl PeripheryConnection {
       // The legacy passkey login only proves Core to Periphery. With a
       // Periphery public key pinned, only the key login can prove the
       // peer is that Periphery: sending the passkey to an unproven peer
-      // would hand it (and possibly the Core config passkey) over.
+      // would hand it over.
       if self.args.periphery_public_key.is_some() {
         return Err(anyhow!(
           "Periphery asked for the legacy passkey login, which can't verify \
@@ -173,16 +171,16 @@ async fn handle_passkey_login(
   passkey: Option<&str>,
 ) -> anyhow::Result<()> {
   let res = async {
-    let passkey = if let Some(passkey) = passkey {
-      passkey.as_bytes().to_vec()
-    } else {
-      core_config()
-        .passkey
-        .as_deref()
-        .context("Periphery requires passkey auth")?
-        .as_bytes()
-        .to_vec()
-    };
+    // Only the Server's own passkey: the global `passkey` of the
+    // Core config is no longer a fallback.
+    let passkey = passkey
+      .context(
+        "Periphery asked for the legacy passkey login, but no passkey \
+        is set on the Server / Builder. Give Periphery Core's public key \
+        ('core_public_keys'), or set the passkey.",
+      )?
+      .as_bytes()
+      .to_vec();
 
     socket
       .send_message(LoginMessage::V1Passkey(passkey))

@@ -15,13 +15,15 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::{
   Connector, MaybeTlsStream, WebSocketStream,
   tungstenite::{
-    self, client::IntoClientRequest as _,
-    handshake::client::Response, protocol::CloseFrame,
+    self,
+    client::IntoClientRequest as _,
+    handshake::client::Response,
+    protocol::{CloseFrame, WebSocketConfig},
   },
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::timeout::MaybeWithTimeout;
+use crate::{MAX_MESSAGE_SIZE, timeout::MaybeWithTimeout};
 
 use super::{
   Websocket, WebsocketMessage, WebsocketReceiver, WebsocketSender,
@@ -184,8 +186,12 @@ impl TungsteniteWebsocket {
   pub async fn connect(
     url: &str,
   ) -> mogh_error::Result<(Self, HeaderValue)> {
-    let res =
-      tokio_tungstenite::connect_async(make_request(url)?).await;
+    let res = tokio_tungstenite::connect_async_with_config(
+      make_request(url)?,
+      Some(websocket_config()),
+      false,
+    )
+    .await;
     Self::handle_connection_result(url, res)
   }
 
@@ -194,7 +200,7 @@ impl TungsteniteWebsocket {
   ) -> mogh_error::Result<(Self, HeaderValue)> {
     let res = tokio_tungstenite::connect_async_tls_with_config(
       make_request(url)?,
-      None,
+      Some(websocket_config()),
       false,
       Some(Connector::Rustls(Arc::new(
         ClientConfig::builder()
@@ -241,7 +247,17 @@ impl TungsteniteWebsocket {
   }
 }
 
-fn make_request(url: &str) -> mogh_error::Result<http::Request<()>> {
+/// Receives messages up to [MAX_MESSAGE_SIZE], the limit the server
+/// side applies too ([super::axum::limit_message_size]).
+fn websocket_config() -> WebSocketConfig {
+  WebSocketConfig::default()
+    .max_message_size(Some(MAX_MESSAGE_SIZE))
+    .max_frame_size(Some(MAX_MESSAGE_SIZE))
+}
+
+pub(crate) fn make_request(
+  url: &str,
+) -> mogh_error::Result<http::Request<()>> {
   let mut request =
     url.into_client_request().context("Invalid websocket URL")?;
   request.headers_mut().insert(

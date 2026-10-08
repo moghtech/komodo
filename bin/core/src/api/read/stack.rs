@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{cmp, collections::HashSet};
 
 use anyhow::{Context, anyhow};
 use komodo_client::{
@@ -38,7 +38,7 @@ use crate::{
   state::{action_states, stack_status_cache},
 };
 
-use super::{ReadArgs, list_limit};
+use super::{ReadArgs, deployment::MAX_LOG_LENGTH, list_limit};
 
 impl Resolve<ReadArgs> for GetStack {
   async fn resolve(
@@ -318,7 +318,7 @@ impl Resolve<ReadArgs> for GetStackLog {
           &swarm.config.server_ids,
           periphery_client::api::swarm::GetSwarmServiceLog {
             service: swarm_service_name(&stack, &service)?,
-            tail,
+            tail: cmp::min(tail, MAX_LOG_LENGTH),
             timestamps,
             no_task_ids: false,
             no_resolve: false,
@@ -333,7 +333,7 @@ impl Resolve<ReadArgs> for GetStackLog {
         .request(GetComposeLog {
           project: stack.project_name(false),
           services,
-          tail,
+          tail: cmp::min(tail, MAX_LOG_LENGTH),
           timestamps,
         })
         .await

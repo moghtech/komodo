@@ -1,10 +1,20 @@
-use std::{path::PathBuf, sync::OnceLock};
+use std::{
+  path::{Path, PathBuf},
+  sync::OnceLock,
+};
 
 use clap::Parser;
 use colored::Colorize;
-use komodo_client::entities::{
-  config::periphery::{CliArgs, Env, PeripheryConfig},
-  logger::{LogConfig, LogLevel},
+use komodo_client::{
+  deserializers::ForgivingVec,
+  entities::{
+    config::{
+      ShadowedEnvAlias, drop_shadowed_env_aliases,
+      files::find_unloadable_config_file,
+      periphery::{CliArgs, Env, PeripheryConfig},
+    },
+    logger::{LogConfig, LogLevel},
+  },
 };
 use mogh_config::ConfigLoader;
 use mogh_secret_file::{
@@ -20,8 +30,17 @@ pub fn periphery_config() -> &'static PeripheryConfig {
   static PERIPHERY_CONFIG: OnceLock<PeripheryConfig> =
     OnceLock::new();
   PERIPHERY_CONFIG.get_or_init(|| {
-    let env: Env = envy::from_env()
-      .expect("failed to parse periphery environment");
+    let (vars, dropped) =
+      drop_shadowed_env_aliases(std::env::vars(), Env::ALIASES);
+    for ShadowedEnvAlias { current, old } in dropped {
+      println!(
+        "{}: {old} is ignored, as {current} is set too. Remove {old}, the old name of {current}.",
+        "WARN".yellow(),
+      );
+    }
+    let env: Env = envy::from_iter(vars).unwrap_or_else(|e| {
+      panic!("Failed to parse Periphery environment | {e}")
+    });
     let args = periphery_args();
 
     let config_paths = args
@@ -36,19 +55,32 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       );
       PeripheryConfig::default()
     } else {
+      let paths = config_paths
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<Vec<_>>();
+      let keywords = args
+        .config_keyword
+        .as_ref()
+        .unwrap_or(&env.periphery_config_keywords)
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+      // The loader skips a file which doesn't parse with a warning,
+      // and without its settings this would be a Periphery with an
+      // inbound server for any client.
+      if let Some(file) = find_unloadable_config_file(
+        &paths,
+        &keywords,
+        INCLUDE_FILE_NAME,
+        config_file_parses,
+      ) {
+        panic!("{file}");
+      }
       (ConfigLoader {
-        paths: &config_paths
-          .iter()
-          .map(PathBuf::as_path)
-          .collect::<Vec<_>>(),
-        match_wildcards: &args
-          .config_keyword
-          .as_ref()
-          .unwrap_or(&env.periphery_config_keywords)
-          .iter()
-          .map(String::as_str)
-          .collect::<Vec<_>>(),
-        include_file_name: ".peripheryinclude",
+        paths: &paths,
+        match_wildcards: &keywords,
+        include_file_name: INCLUDE_FILE_NAME,
         merge_nested: args
           .merge_nested_config
           .unwrap_or(env.periphery_merge_nested_config),
@@ -64,7 +96,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
           .unwrap_or_default(),
       })
       .load()
-      .expect("failed at parsing config from paths")
+      .unwrap_or_else(|e| {
+        panic!("Failed at parsing config from paths | {e}")
+      })
     };
 
     PeripheryConfig {
@@ -168,9 +202,11 @@ pub fn periphery_config() -> &'static PeripheryConfig {
         .unwrap_or(config.allowed_ips),
       include_disk_mounts: env
         .periphery_include_disk_mounts
+        .map(ForgivingVec)
         .unwrap_or(config.include_disk_mounts),
       exclude_disk_mounts: env
         .periphery_exclude_disk_mounts
+        .map(ForgivingVec)
         .unwrap_or(config.exclude_disk_mounts),
       ssl_enabled: env
         .periphery_ssl_enabled
@@ -189,4 +225,91 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       image_registries: config.image_registries,
     }
   })
+}
+
+const INCLUDE_FILE_NAME: &str = ".peripheryinclude";
+
+/// Whether the config loader parses the file into a non empty config,
+/// see [find_unloadable_config_file].
+fn config_file_parses(file: &Path) -> bool {
+  ConfigLoader {
+    paths: &[file],
+    match_wildcards: &[],
+    include_file_name: INCLUDE_FILE_NAME,
+    merge_nested: true,
+    extend_array: true,
+    debug_print: false,
+  }
+  .load::<serde_json::Map<String, serde_json::Value>>()
+  .is_ok_and(|config| !config.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The loader redacts values from parse errors, as they may be
+  /// secrets: the 'allowed_ips' entry which isn't one stays named.
+  #[test]
+  fn invalid_allowed_ips_entries_are_named() {
+    let e = mogh_config::deserialize_final::<PeripheryConfig>(
+      &serde_json::json!({ "allowed_ips": ["10.0.0.1", "192.168.1.*"] }),
+    )
+    .err()
+    .unwrap();
+    assert!(e.to_string().contains("'192.168.1.*'"), "{e}");
+    // From an env file source: a comma separated string.
+    let e = mogh_config::deserialize_final::<PeripheryConfig>(
+      &serde_json::json!({ "allowed_ips": "10.0.0.1, localhost" }),
+    )
+    .err()
+    .unwrap();
+    assert!(e.to_string().contains("'localhost'"), "{e}");
+    let config = mogh_config::deserialize_final::<PeripheryConfig>(
+      &serde_json::json!({ "allowed_ips": "10.0.0.1, 10.0.0.0/8" }),
+    )
+    .unwrap();
+    assert_eq!(config.allowed_ips.len(), 2);
+  }
+
+  #[test]
+  fn a_periphery_config_file_which_does_not_parse_is_found() {
+    let dir = std::env::temp_dir().join(format!(
+      "komodo_periphery_config_test_{}",
+      std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("periphery.config.toml");
+    std::fs::write(
+      &file,
+      "core_address = \"wss://komodo.example.com\"\nallowed_ips = [\"10.0.0.1\"]",
+    )
+    .unwrap();
+    assert!(config_file_parses(&file));
+    assert_eq!(
+      find_unloadable_config_file(
+        &[&file],
+        &[],
+        INCLUDE_FILE_NAME,
+        config_file_parses
+      ),
+      None
+    );
+    // A duplicated key after uncommenting the example.
+    std::fs::write(
+      &file,
+      "core_address = \"wss://komodo.example.com\"\ncore_address = \"wss://other\"",
+    )
+    .unwrap();
+    assert!(!config_file_parses(&file));
+    let unloadable = find_unloadable_config_file(
+      &[&file],
+      &[],
+      INCLUDE_FILE_NAME,
+      config_file_parses,
+    )
+    .unwrap();
+    assert_eq!(unloadable.path, file);
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 }

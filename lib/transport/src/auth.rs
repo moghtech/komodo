@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::HeaderMap;
 use data_encoding::BASE64;
 use mogh_pki::{
   PkiKind, SpkiPublicKey, mutual::MutualNoiseHandshake,
@@ -265,6 +265,18 @@ impl ConnectionIdentifiers<'_> {
   }
 }
 
+/// The host a connection is bound to: the host of the url as the url
+/// crate normalizes it (ascii lowercased, ip addresses in canonical
+/// form), with the port unless it is the default port of the scheme.
+fn url_host(url: &::url::Url) -> Option<String> {
+  let mut host = url.host()?.to_string();
+  if let Some(port) = url.port() {
+    host.push(':');
+    host.push_str(&port.to_string());
+  };
+  Some(host)
+}
+
 pub struct AddressConnectionIdentifiers {
   host: String,
 }
@@ -273,11 +285,7 @@ impl AddressConnectionIdentifiers {
   pub fn extract(address: &str) -> anyhow::Result<Self> {
     let url = ::url::Url::parse(address)
       .context("Failed to parse server address")?;
-    let mut host = url.host().context("url has no host")?.to_string();
-    if let Some(port) = url.port() {
-      host.push(':');
-      host.push_str(&port.to_string());
-    };
+    let host = url_host(&url).context("url has no host")?;
     Ok(Self { host })
   }
 
@@ -301,18 +309,28 @@ impl AddressConnectionIdentifiers {
 /// Used to extract owned connection identifier
 /// in server side connection handler.
 pub struct HeaderConnectionIdentifiers {
-  pub host: HeaderValue,
+  /// The host the client connected to, normalized like the client
+  /// side does ([AddressConnectionIdentifiers]).
+  pub host: String,
   pub accept: String,
 }
 
 impl HeaderConnectionIdentifiers {
+  /// `tls`: Whether this server serves TLS itself, which tells the
+  /// scheme the client used when no proxy says (`X-Forwarded-Proto`).
   pub fn extract(
     headers: &mut HeaderMap,
+    tls: bool,
   ) -> anyhow::Result<HeaderConnectionIdentifiers> {
     let host = headers
       .remove("x-forwarded-host")
       .or(headers.remove("host"))
       .context("Failed to get connection host")?;
+    let host = host
+      .to_str()
+      .context("Failed to parse header host to string")?;
+    let tls = forwarded_tls(headers).unwrap_or(tls);
+    let host = normalize_header_host(host, tls);
     let key = headers
       .remove("sec-websocket-key")
       .context("Headers do not contain Sec-Websocket-Key")?;
@@ -320,12 +338,8 @@ impl HeaderConnectionIdentifiers {
     Ok(HeaderConnectionIdentifiers { host, accept })
   }
 
-  pub fn host(&self) -> anyhow::Result<String> {
-    self
-      .host
-      .to_str()
-      .map(str::to_string)
-      .context("Failed to parse header host to string")
+  pub fn host(&self) -> &str {
+    &self.host
   }
 
   pub fn build<'a>(
@@ -340,6 +354,52 @@ impl HeaderConnectionIdentifiers {
   }
 }
 
+/// Whether a proxy in front of the server says the client connected
+/// over TLS (`X-Forwarded-Proto: https`), from the first, client
+/// facing, entry.
+fn forwarded_tls(headers: &HeaderMap) -> Option<bool> {
+  let proto = headers.get("x-forwarded-proto")?.to_str().ok()?;
+  let proto = proto.split(',').next()?.trim();
+  if proto.eq_ignore_ascii_case("https")
+    || proto.eq_ignore_ascii_case("wss")
+  {
+    Some(true)
+  } else if proto.eq_ignore_ascii_case("http")
+    || proto.eq_ignore_ascii_case("ws")
+  {
+    Some(false)
+  } else {
+    None
+  }
+}
+
+/// The client binds the handshake to the host of the address it
+/// connects to, as the url crate normalizes it ([url_host]). The
+/// `Host` header carries the host as written in that address, so
+/// eg. `https://NAS.lan:8120` or `https://komodo.example.com:443`
+/// arrive as `NAS.lan:8120` / `komodo.example.com:443`, while the
+/// client bound `nas.lan:8120` / `komodo.example.com`. The header is
+/// normalized the same way, the default port being the one of the
+/// scheme the client used (`tls`). The first entry of a list (a
+/// proxy chain's `X-Forwarded-Host`) is the client facing host.
+///
+/// A header which isn't a plain host and port is kept as received.
+fn normalize_header_host(host: &str, tls: bool) -> String {
+  let first = host.split(',').next().unwrap_or_default().trim();
+  let scheme = if tls { "wss" } else { "ws" };
+  ::url::Url::parse(&format!("{scheme}://{first}/"))
+    .ok()
+    .filter(|url| {
+      url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+    })
+    .and_then(|url| url_host(&url))
+    .unwrap_or_else(|| host.to_string())
+}
+
 pub fn compute_sec_websocket_accept(
   sec_websocket_key: &[u8],
 ) -> String {
@@ -350,4 +410,108 @@ pub fn compute_sec_websocket_accept(
   sha1.update(GUID);
   let digest = sha1.finalize();
   BASE64.encode(&digest)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The host the server binds a connection to is the one the
+  /// client bound it to, from the `Host` header the client sends.
+  #[test]
+  fn server_and_client_bind_the_same_host() {
+    for address in [
+      "wss://komodo.example.com",
+      "wss://komodo.example.com:443",
+      "wss://Komodo.Example.com:443",
+      "wss://NAS.lan:8120",
+      "ws://NAS.lan:80",
+      "ws://192.168.1.10:9120",
+      "ws://192.168.1.10:443",
+      "wss://192.168.1.10:80",
+      "wss://[::1]:8120",
+      "wss://[0:0:0:0:0:0:0:1]:8120",
+      "wss://user@komodo.example.com",
+    ] {
+      let client = AddressConnectionIdentifiers::extract(address)
+        .unwrap()
+        .host()
+        .clone();
+      let request = crate::websocket::tungstenite::make_request(
+        &format!("{address}/ws/periphery?server=a"),
+      )
+      .unwrap();
+      let header = request.headers().get("host").unwrap();
+      let mut headers = HeaderMap::new();
+      headers.insert("host", header.clone());
+      headers.insert(
+        "sec-websocket-key",
+        "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+      );
+      let tls = address.starts_with("wss");
+      let server =
+        HeaderConnectionIdentifiers::extract(&mut headers, tls)
+          .unwrap();
+      assert_eq!(server.host(), client, "{address}");
+    }
+  }
+
+  #[test]
+  fn proxies_tell_the_scheme_and_client_facing_host() {
+    let extract = |headers: &[(&'static str, &'static str)], tls| {
+      let mut map = HeaderMap::new();
+      for (name, value) in headers {
+        map.insert(*name, value.parse().unwrap());
+      }
+      map.insert(
+        "sec-websocket-key",
+        "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+      );
+      HeaderConnectionIdentifiers::extract(&mut map, tls)
+        .unwrap()
+        .host
+    };
+    // A TLS proxy in front of Core serving plain http.
+    assert_eq!(
+      extract(
+        &[
+          ("host", "komodo.example.com:443"),
+          ("x-forwarded-proto", "https")
+        ],
+        false
+      ),
+      "komodo.example.com"
+    );
+    // The forwarded host wins over the host, the first entry being
+    // the one the client connected to.
+    assert_eq!(
+      extract(
+        &[
+          ("host", "core:9120"),
+          ("x-forwarded-host", "Komodo.Example.com, proxy.internal"),
+          ("x-forwarded-proto", "https, http"),
+        ],
+        false
+      ),
+      "komodo.example.com"
+    );
+    // Without a proxy, the server's own TLS tells the scheme.
+    assert_eq!(
+      extract(&[("host", "periphery:443")], true),
+      "periphery"
+    );
+    assert_eq!(
+      extract(&[("host", "periphery:443")], false),
+      "periphery:443"
+    );
+    assert_eq!(
+      extract(&[("host", "periphery:80")], false),
+      "periphery"
+    );
+    // Something which isn't a host is kept as received.
+    assert_eq!(
+      extract(&[("host", "periphery/path")], false),
+      "periphery/path"
+    );
+  }
 }

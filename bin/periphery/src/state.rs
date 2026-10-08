@@ -1,12 +1,13 @@
 use std::{
   collections::HashMap,
-  path::PathBuf,
+  path::{Path, PathBuf},
   sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, anyhow};
 use arc_swap::ArcSwap;
 use komodo_client::entities::{
+  config::periphery::PeripheryConfig,
   docker::container::ContainerStats, terminal::TerminalStdinMessage,
 };
 use mogh_cache::{CloneCache, CloneVecCache};
@@ -57,10 +58,13 @@ pub fn core_public_keys() -> &'static CorePublicKeys {
 
 pub struct CorePublicKeys {
   keys: ArcSwap<Vec<SpkiPublicKey>>,
-  /// If any keys fail to write, store them here.
-  /// For Periphery -> Core connection, Periphery will
-  /// write the Core pub keys to these files as they connect.
+  /// The pin files which don't hold a key yet: the key of the
+  /// next Core which connects is written there (pinned).
   to_write: ArcSwap<Vec<PathBuf>>,
+  /// Pinning is check then write: two Cores connecting at
+  /// once must not both be accepted, the second one's key
+  /// replacing the first.
+  pin_lock: Mutex<()>,
 }
 
 impl Default for CorePublicKeys {
@@ -68,6 +72,7 @@ impl Default for CorePublicKeys {
     let keys = CorePublicKeys {
       keys: Default::default(),
       to_write: Default::default(),
+      pin_lock: Default::default(),
     };
     keys.refresh();
     keys
@@ -80,14 +85,19 @@ impl CorePublicKeys {
   }
 
   pub async fn is_valid(&self, public_key: &str) -> bool {
-    // For Periphery -> Core connection, maybe init
-    // Core public key file if it doesn't exist.
+    // Pins the key of the first Core which connects,
+    // while no key is pinned yet.
     self.maybe_write(public_key).await;
     let keys = self.keys.load();
     keys.is_empty() || keys.iter().any(|pk| pk.as_str() == public_key)
   }
 
   async fn maybe_write(&self, public_key: &str) {
+    if self.to_write.load().is_empty() {
+      return;
+    }
+    let _pin = self.pin_lock.lock().await;
+    // Another connection may have pinned a key meanwhile.
     let to_write = self.to_write.load();
     let path = match to_write.as_slice() {
       // Do nothing if empty
@@ -104,18 +114,38 @@ impl CorePublicKeys {
         return;
       }
     };
-    // Check equality at path again before trying to rewrite.
-    match SpkiPublicKey::from_file(PkiKind::Mutual, path) {
-      Ok(existing) if existing == public_key => {
+    // A key which got there meanwhile (eg. Core rotated its key) is
+    // the one checked, never replaced by the connecting one.
+    if SpkiPublicKey::from_file(PkiKind::Mutual, path).is_ok() {
+      self.refresh();
+      return;
+    }
+    match public_key.write_pem_async(path).await {
+      Ok(()) => {
         self.refresh();
-        return;
+        let message = format!(
+          "Pinned the public key of the Core which connected, {public_key}, at {path:?}. Core connections with another key are refused from now on: to trust another Core, put its public key there (or set 'core_public_keys') and restart Periphery."
+        );
+        // Any client reaching the inbound server could be the
+        // first, so the pin is worth checking.
+        if periphery_config().server_enabled() {
+          warn!("{message}");
+        } else {
+          info!("{message}");
+        }
       }
-      _ => {}
+      Err(e) => {
+        // Pinned all the same, rather than accepting
+        // any Core until the file can be written.
+        warn!(
+          "Pinned the public key of the Core which connected, {public_key}, until Periphery restarts: failed to write it to {path:?} | {e:#}"
+        );
+        let mut keys = self.keys.load().as_ref().clone();
+        keys.push(public_key);
+        self.keys.store(Arc::new(keys));
+        self.to_write.store(Arc::new(to_write[1..].to_vec()));
+      }
     }
-    if let Err(e) = public_key.write_pem_async(path).await {
-      warn!("Failed to pin incoming public key | {e:#}");
-    }
-    self.refresh();
   }
 
   pub fn refresh(&self) {
@@ -128,24 +158,22 @@ impl CorePublicKeys {
     let core_public_keys = core_public_keys_spec
       .iter()
       .flat_map(|public_key| {
-        if let Some(path) = public_key.strip_prefix("file:")
-        {
-          match (
-            SpkiPublicKey::from_file(PkiKind::Mutual, path),
-            config.server_enabled(),
-          ) {
-            (Ok(public_key), _) => Some(public_key),
-            (Err(e), false) => {
-              // If only outbound connections, only warn.
-              // It will be written when Core public key received.
-              warn!("{e:#}");
-              to_write.push(path.into());
-              None
-            }
-            (Err(e), true) => {
-              // This is too dangerous to allow if server_enabled.
-              error!("{e:#}");
-              std::process::exit(1)
+        if let Some(path) = public_key.strip_prefix("file:") {
+          match SpkiPublicKey::from_file(PkiKind::Mutual, path) {
+            Ok(public_key) => Some(public_key),
+            Err(e) => {
+              if pins_first_core(config, Path::new(path)) {
+                // Written when the first Core connects.
+                warn!(
+                  "No Core public key is pinned at {path:?} yet: the first Core to log in (in either direction) is trusted, and its key pinned there. To pin Core's key up front, write it there, or set 'core_public_keys' (PERIPHERY_CORE_PUBLIC_KEYS) | {e:#}"
+                );
+                to_write.push(path.into());
+                None
+              } else {
+                // This is too dangerous to allow if server_enabled.
+                error!("{e:#}");
+                std::process::exit(1)
+              }
             }
           }
         } else {
@@ -162,6 +190,21 @@ impl CorePublicKeys {
     self.keys.store(Arc::new(core_public_keys));
     self.to_write.store(Arc::new(to_write));
   }
+}
+
+/// Whether a `file:` Core public key which doesn't load is pinned
+/// to the first Core which connects, rather than stopping Periphery.
+///
+/// - With only outbound connections, Periphery connects to the
+///   Core it is configured with.
+/// - The inbound server, which any client can reach, pins
+///   the default file (`keys/core.pub`) when it doesn't exist.
+///   A file configured in 'core_public_keys', or a default one
+///   which exists but doesn't hold a key, is a mistake to fix:
+///   pinning whoever connects next could pin another client.
+fn pins_first_core(config: &PeripheryConfig, path: &Path) -> bool {
+  !config.server_enabled()
+    || (config.core_public_keys.is_none() && !path.exists())
 }
 
 /// Core Address / Host -> Channel
@@ -360,4 +403,61 @@ type CancelCache = CloneCache<String, CancellationToken>;
 pub fn build_cancel_cache() -> &'static CancelCache {
   static BUILD_CANCEL_CACHE: OnceLock<CancelCache> = OnceLock::new();
   BUILD_CANCEL_CACHE.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn which_missing_core_public_keys_pin_the_first_core() {
+    let dir = std::env::temp_dir().join(format!(
+      "komodo_periphery_pin_test_{}",
+      std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("missing.pub");
+    let existing = dir.join("invalid.pub");
+    std::fs::write(&existing, "not a key").unwrap();
+
+    // Outbound only: pins whatever doesn't load, as before.
+    let outbound = PeripheryConfig {
+      core_addresses: vec![String::from("wss://komodo.example.com")],
+      ..Default::default()
+    };
+    assert!(pins_first_core(&outbound, &missing));
+    assert!(pins_first_core(&outbound, &existing));
+    let outbound_configured = PeripheryConfig {
+      core_public_keys: Some(vec![format!(
+        "file:{}",
+        missing.display()
+      )]),
+      ..outbound.clone()
+    };
+    assert!(pins_first_core(&outbound_configured, &missing));
+
+    // Inbound without 'core_public_keys': the default pin file is
+    // written by the first Core, also for both directions.
+    let inbound = PeripheryConfig::default();
+    assert!(inbound.server_enabled());
+    assert!(pins_first_core(&inbound, &missing));
+    let both = PeripheryConfig {
+      server_enabled: Some(true),
+      ..outbound.clone()
+    };
+    assert!(pins_first_core(&both, &missing));
+    // But a default pin file which doesn't hold a key is no
+    // missing pin, and a configured file is the operator's.
+    assert!(!pins_first_core(&inbound, &existing));
+    let inbound_configured = PeripheryConfig {
+      core_public_keys: Some(vec![format!(
+        "file:{}",
+        missing.display()
+      )]),
+      ..Default::default()
+    };
+    assert!(!pins_first_core(&inbound_configured, &missing));
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 }

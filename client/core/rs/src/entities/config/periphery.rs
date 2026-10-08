@@ -43,8 +43,8 @@ use super::{
 /// periphery \
 ///   --config-path /path/to/periphery.config.base.toml \
 ///   --config-path /other_path/to/overide-periphery-config-directory \
-///   --config-keyword periphery \
-///   --config-keyword config \
+///   --config-keyword '*periphery*' \
+///   --config-keyword '*config.*' \
 ///   --merge-nested-config true \
 ///   --extend-config-arrays false \
 ///   --log-level info
@@ -61,9 +61,11 @@ pub struct CliArgs {
   #[arg(long, short = 'c')]
   pub config_path: Option<Vec<PathBuf>>,
 
-  /// Sets the keywords to match directory periphery config file names on.
-  /// Supports wildcard syntax.
+  /// Sets the keywords to match directory periphery config file names on:
+  /// wildcard patterns matching the whole file name
+  /// (`*` matches any sequence, `?` one character).
   /// Can use multiple times to match multiple patterns independently.
+  /// Default: `*config.*`
   #[arg(long, short = 'm')]
   pub config_keyword: Option<Vec<String>>,
 
@@ -109,18 +111,24 @@ pub struct Env {
   /// If not provided, will use Default config.
   ///
   /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
-  #[serde(default, alias = "periphery_config_path")]
+  #[serde(
+    default,
+    alias = "periphery_config_path",
+    deserialize_with = "super::env_list"
+  )]
   pub periphery_config_paths: Vec<PathBuf>,
-  /// If specifying folders, use this to narrow down which
-  /// files will be matched to parse into the final [PeripheryConfig].
-  /// Only files inside the folders which have names containing a keywords
-  /// provided to `config_keywords` will be included.
-  /// Keywords support wildcard matching syntax.
+  /// Which files in the config folders are loaded into the final
+  /// [PeripheryConfig]: those whose whole file name matches one of
+  /// these wildcard patterns (`*` matches any sequence, `?` one
+  /// character).
+  /// Default: `*config.*`, which matches eg. `config.toml` and
+  /// `periphery.config.yaml`, but not `config_a.toml`.
   ///
   /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
   #[serde(
     default = "super::default_config_keywords",
-    alias = "periphery_config_keyword"
+    alias = "periphery_config_keyword",
+    deserialize_with = "super::env_list"
   )]
   pub periphery_config_keywords: Vec<String>,
 
@@ -147,14 +155,23 @@ pub struct Env {
   /// Override `onboarding_key` from file
   pub periphery_onboarding_key_file: Option<PathBuf>,
   /// Override `core_public_keys`
-  #[serde(alias = "periphery_core_public_key")]
+  #[serde(
+    default,
+    alias = "periphery_core_public_key",
+    deserialize_with = "super::option_env_list"
+  )]
   pub periphery_core_public_keys: Option<Vec<String>>,
   /// Override `passkeys`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub periphery_passkeys: Option<Vec<String>>,
   /// Override `passkeys` from file
   pub periphery_passkeys_file: Option<PathBuf>,
   /// Override `core_addresses`
-  #[serde(alias = "periphery_core_address")]
+  #[serde(
+    default,
+    alias = "periphery_core_address",
+    deserialize_with = "super::option_env_list"
+  )]
   pub periphery_core_addresses: Option<Vec<String>>,
   /// Override `core_tls_insecure_skip_verify`
   pub periphery_core_tls_insecure_skip_verify: Option<bool>,
@@ -213,11 +230,14 @@ pub struct Env {
   pub periphery_pretty_startup_config: Option<bool>,
 
   /// Override `allowed_ips`
-  pub periphery_allowed_ips: Option<ForgivingVec<IpNetwork>>,
+  #[serde(default, deserialize_with = "option_allowed_ips")]
+  pub periphery_allowed_ips: Option<Vec<IpNetwork>>,
   /// Override `include_disk_mounts`
-  pub periphery_include_disk_mounts: Option<ForgivingVec<PathBuf>>,
+  #[serde(default, deserialize_with = "super::option_env_list")]
+  pub periphery_include_disk_mounts: Option<Vec<PathBuf>>,
   /// Override `exclude_disk_mounts`
-  pub periphery_exclude_disk_mounts: Option<ForgivingVec<PathBuf>>,
+  #[serde(default, deserialize_with = "super::option_env_list")]
+  pub periphery_exclude_disk_mounts: Option<Vec<PathBuf>>,
 
   /// Override `ssl_enabled`
   pub periphery_ssl_enabled: Option<bool>,
@@ -243,6 +263,11 @@ pub struct PeripheryConfig {
   /// and use it going forward.
   ///
   /// Default: ${root_directory}/keys/periphery.key
+  ///
+  /// The Periphery image sets it through the environment
+  /// (`PERIPHERY_PRIVATE_KEY=file:/config/keys/periphery.key`), which
+  /// overrides a config file: change it there with
+  /// `PERIPHERY_PRIVATE_KEY` / `PERIPHERY_PRIVATE_KEY_FILE`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub private_key: Option<String>,
 
@@ -251,12 +276,16 @@ pub struct PeripheryConfig {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub onboarding_key: Option<String>,
 
-  /// Optionally pin a specific Core public key for additional trust.
+  /// The public keys Core may have. Checked on every Core connection,
+  /// inbound (Core -> Periphery) and outbound (Periphery -> Core).
   ///
   /// Supports openssl generated pem file, `openssl pkey -in private.key -pubout -out public.key`.
   /// To load from file, include `file:/path/to/public.key` in the list.
   ///
-  /// If not provided and `core_addresses` are defined, defaults to ["file:${root_directory}/keys/core.pub"]
+  /// Default: `["file:${root_directory}/keys/core.pub"]`. Until that
+  /// file exists, the first Core which connects (in either direction)
+  /// is trusted, and its public key is written there (pinned). To
+  /// trust another Core later, update the file and restart Periphery.
   #[serde(
     default,
     alias = "core_public_key",
@@ -309,12 +338,15 @@ pub struct PeripheryConfig {
   #[serde(default = "default_periphery_bind_ip")]
   pub bind_ip: String,
 
-  /// Limits which IP addresses are allowed to call the api.
+  /// Limits which IP addresses are allowed to call the api:
+  /// ip addresses or subnets (CIDR), eg. `10.0.0.1`, `10.0.0.0/24`.
+  /// An entry which is neither keeps Periphery from starting, as
+  /// leaving it out could leave the list empty, which allows all.
   /// Default: none
   ///
   /// Note: this should be configured to increase security.
-  #[serde(default)]
-  pub allowed_ips: ForgivingVec<IpNetwork>,
+  #[serde(default, deserialize_with = "allowed_ips")]
+  pub allowed_ips: Vec<IpNetwork>,
 
   /// Whether to enable ssl.
   /// Default: true
@@ -418,7 +450,11 @@ pub struct PeripheryConfig {
   /// Any stale file is removed on startup. The Periphery Docker image uses this for its HEALTHCHECK.
   ///
   /// Default: none, no file is written.
-  /// Image Default: `/tmp/periphery-healthy`
+  ///
+  /// The Periphery image sets it through the environment
+  /// (`PERIPHERY_HEALTH_FILE=/tmp/periphery-healthy`, which its
+  /// HEALTHCHECK reads), which overrides a config file: change or
+  /// disable it there (`PERIPHERY_HEALTH_FILE=`).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub health_file: Option<PathBuf>,
 
@@ -491,6 +527,64 @@ fn default_ssl_enabled() -> bool {
 
 fn default_http_header_read_timeout_seconds() -> u64 {
   30
+}
+
+/// `allowed_ips`, trimmed entries (empty ones dropped), each an ip
+/// address or subnet. One which isn't is an error naming it: left
+/// out, the list could end up empty, which allows every ip.
+fn allowed_ips<'de, D>(
+  deserializer: D,
+) -> Result<Vec<IpNetwork>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  parse_allowed_ips(Vec::<String>::deserialize(deserializer)?)
+}
+
+/// [allowed_ips] for the environment.
+fn option_allowed_ips<'de, D>(
+  deserializer: D,
+) -> Result<Option<Vec<IpNetwork>>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  Option::<Vec<String>>::deserialize(deserializer)?
+    .map(parse_allowed_ips)
+    .transpose()
+}
+
+fn parse_allowed_ips<E: serde::de::Error>(
+  entries: Vec<String>,
+) -> Result<Vec<IpNetwork>, E> {
+  entries
+    .iter()
+    .map(|entry| entry.trim())
+    .filter(|entry| !entry.is_empty())
+    .map(|entry| {
+      // No double quotes: the config loader would redact
+      // the entry as a possible secret.
+      entry.parse().map_err(|e| {
+        E::custom(format!(
+          "Invalid 'allowed_ips' entry '{entry}' ({e}). Entries are ip addresses or subnets (CIDR), eg. 10.0.0.1 or 10.0.0.0/24"
+        ))
+      })
+    })
+    .collect()
+}
+
+impl Env {
+  /// The old names of variables, kept working for older installs,
+  /// as `(current, old)`. See [super::drop_shadowed_env_aliases].
+  pub const ALIASES: &[(&str, &str)] = &[
+    ("periphery_config_paths", "periphery_config_path"),
+    ("periphery_config_keywords", "periphery_config_keyword"),
+    ("periphery_core_public_keys", "periphery_core_public_key"),
+    ("periphery_core_addresses", "periphery_core_address"),
+    (
+      "periphery_disable_container_terminals",
+      "periphery_disable_container_exec",
+    ),
+  ];
 }
 
 impl Default for PeripheryConfig {
@@ -631,17 +725,16 @@ impl PeripheryConfig {
       .unwrap_or(self.core_addresses.is_empty())
   }
 
+  /// The `core_public_keys` in use, see [Self::core_public_keys].
   pub fn core_public_keys_spec(&self) -> Option<Vec<String>> {
     // Return explicitly set public key spec.
     if let Some(public_keys) = self.core_public_keys.clone() {
       return Some(public_keys);
     };
-    // If server enabled, pass through empty public keys exactly
-    if self.server_enabled() {
-      return None;
-    }
-    // Defaults to $root_directory/keys/core.pub for Periphery -> Core.
-    // If it doesn't exist, will be auto written on first connection with Core.
+    // Defaults to $root_directory/keys/core.pub, in both connection
+    // directions: an inbound server without it would accept any key
+    // as Core's. If it doesn't exist, the key of the first Core which
+    // connects is written there.
     let path = format!(
       "file:{}",
       self.root_directory.join("keys/core.pub").display()
@@ -768,6 +861,141 @@ mod tests {
     assert_eq!(
       env.periphery_http_header_read_timeout_seconds,
       Some(90)
+    );
+  }
+
+  fn env(vars: &[(&str, &str)]) -> Result<Env, envy::Error> {
+    envy::from_iter(
+      vars
+        .iter()
+        .map(|(var, value)| (var.to_string(), value.to_string())),
+    )
+  }
+
+  /// An entry which isn't an ip or subnet stops Periphery, rather
+  /// than being left out: the list could end up empty, allowing all.
+  #[test]
+  fn allowed_ips_entries_must_be_ips_or_subnets() {
+    let config: PeripheryConfig =
+      serde_json::from_value(serde_json::json!({
+        "allowed_ips": [" 10.0.0.1", "10.0.0.0/24", "::1", ""],
+      }))
+      .unwrap();
+    assert_eq!(
+      config.allowed_ips,
+      [
+        "10.0.0.1".parse::<IpNetwork>().unwrap(),
+        "10.0.0.0/24".parse().unwrap(),
+        "::1".parse().unwrap(),
+      ]
+    );
+    for invalid in ["192.168.1.*", "10.0.0.0/33", "localhost"] {
+      let e = serde_json::from_value::<PeripheryConfig>(
+        serde_json::json!({ "allowed_ips": ["10.0.0.1", invalid] }),
+      )
+      .unwrap_err();
+      assert!(e.to_string().contains(&format!("'{invalid}'")), "{e}");
+    }
+
+    // The env list form, spaces after the commas included.
+    let allowed =
+      env(&[("PERIPHERY_ALLOWED_IPS", "10.0.0.1, 10.0.0.2")])
+        .unwrap();
+    assert_eq!(allowed.periphery_allowed_ips.unwrap().len(), 2);
+    let e = env(&[("PERIPHERY_ALLOWED_IPS", "10.0.0.1,localhost")])
+      .err()
+      .unwrap();
+    assert!(e.to_string().contains("'localhost'"), "{e}");
+    assert_eq!(env(&[]).unwrap().periphery_allowed_ips, None);
+  }
+
+  #[test]
+  fn env_list_entries_are_trimmed() {
+    let env = env(&[
+      (
+        "PERIPHERY_CORE_PUBLIC_KEYS",
+        "file:/config/keys/a.pub, file:/config/keys/b.pub",
+      ),
+      ("PERIPHERY_CORE_ADDRESSES", " wss://komodo.example.com"),
+      ("PERIPHERY_INCLUDE_DISK_MOUNTS", "/etc/hostname, /mnt/data"),
+    ])
+    .unwrap();
+    assert_eq!(
+      env.periphery_core_public_keys.unwrap(),
+      ["file:/config/keys/a.pub", "file:/config/keys/b.pub"]
+    );
+    assert_eq!(
+      env.periphery_core_addresses.unwrap(),
+      ["wss://komodo.example.com"]
+    );
+    assert_eq!(
+      env.periphery_include_disk_mounts.unwrap(),
+      [PathBuf::from("/etc/hostname"), PathBuf::from("/mnt/data")]
+    );
+  }
+
+  /// Each listed alias is one of the field (both set fail as a
+  /// duplicate field), and the current name wins.
+  #[test]
+  fn env_aliases_give_way_to_the_current_name() {
+    for (current, old) in Env::ALIASES {
+      let vars = [
+        (current.to_uppercase(), String::from("true")),
+        (old.to_uppercase(), String::from("false")),
+      ];
+      let e = envy::from_iter::<_, Env>(vars.clone()).err().unwrap();
+      assert!(
+        e.to_string().contains("duplicate field"),
+        "{current} | {old} | {e}"
+      );
+      let (vars, dropped) =
+        super::super::drop_shadowed_env_aliases(vars, Env::ALIASES);
+      assert_eq!(
+        dropped,
+        [super::super::ShadowedEnvAlias {
+          current: current.to_uppercase(),
+          old: old.to_uppercase()
+        }]
+      );
+      let env = envy::from_iter::<_, Env>(vars).unwrap();
+      if *current == "periphery_disable_container_terminals" {
+        assert_eq!(
+          env.periphery_disable_container_terminals,
+          Some(true)
+        );
+      }
+    }
+  }
+
+  /// Without 'core_public_keys', Core's key is pinned at the default
+  /// file in both directions: inbound too, where any client may
+  /// connect, and with both directions enabled.
+  #[test]
+  fn core_public_keys_default_to_the_core_pub_pin() {
+    let pin = vec![String::from("file:/etc/komodo/keys/core.pub")];
+    let inbound = PeripheryConfig::default();
+    assert!(inbound.server_enabled());
+    assert_eq!(inbound.core_public_keys_spec(), Some(pin.clone()));
+    let outbound = PeripheryConfig {
+      core_addresses: vec![String::from("wss://komodo.example.com")],
+      ..Default::default()
+    };
+    assert!(!outbound.server_enabled());
+    assert_eq!(outbound.core_public_keys_spec(), Some(pin.clone()));
+    let both = PeripheryConfig {
+      server_enabled: Some(true),
+      ..outbound.clone()
+    };
+    assert_eq!(both.core_public_keys_spec(), Some(pin));
+    let configured = PeripheryConfig {
+      core_public_keys: Some(vec![String::from(
+        "file:/keys/core.pub",
+      )]),
+      ..both
+    };
+    assert_eq!(
+      configured.core_public_keys_spec(),
+      Some(vec![String::from("file:/keys/core.pub")])
     );
   }
 }

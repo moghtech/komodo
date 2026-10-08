@@ -1,11 +1,19 @@
-use std::{path::PathBuf, sync::OnceLock};
+use std::{
+  path::{Path, PathBuf},
+  sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+  },
+};
 
 use anyhow::Context;
 use colored::Colorize;
 use komodo_client::entities::{
   config::{
-    DatabaseConfig,
+    DatabaseConfig, ShadowedEnvAlias,
     core::{AwsCredentials, CoreConfig, Env},
+    drop_shadowed_env_aliases,
+    files::find_unloadable_config_file,
   },
   logger::LogConfig,
 };
@@ -132,15 +140,66 @@ pub fn unhealthy_alert_dwell_ms() -> i64 {
   })
 }
 
+/// The example `webhook_secret` values of the bundled config files.
+/// Anyone can sign webhooks with them.
+const EXAMPLE_WEBHOOK_SECRETS: [&str; 2] =
+  ["a_random_secret", "a_random_webhook_secret"];
+
+/// Whether [core_config] dropped an example `webhook_secret`, which
+/// is logged once logging is set up.
+pub fn example_webhook_secret_dropped() -> bool {
+  EXAMPLE_WEBHOOK_SECRET_DROPPED.load(Ordering::Relaxed)
+}
+
+static EXAMPLE_WEBHOOK_SECRET_DROPPED: AtomicBool =
+  AtomicBool::new(false);
+
+/// The `webhook_secret` to use: none in place of an example one.
+/// Webhooks of resources without their own secret are refused then,
+/// rather than accepted from anyone who read the example.
+fn webhook_secret(configured: String) -> String {
+  if EXAMPLE_WEBHOOK_SECRETS.contains(&configured.as_str()) {
+    EXAMPLE_WEBHOOK_SECRET_DROPPED.store(true, Ordering::Relaxed);
+    String::new()
+  } else {
+    configured
+  }
+}
+
+const INCLUDE_FILE_NAME: &str = ".kcoreinclude";
+
+/// Whether the config loader parses the file into a non empty config,
+/// see [find_unloadable_config_file].
+fn config_file_parses(file: &Path) -> bool {
+  ConfigLoader {
+    paths: &[file],
+    match_wildcards: &[],
+    include_file_name: INCLUDE_FILE_NAME,
+    merge_nested: true,
+    extend_array: true,
+    debug_print: false,
+  }
+  .load::<serde_json::Map<String, serde_json::Value>>()
+  .is_ok_and(|config| !config.is_empty())
+}
+
 pub fn core_config() -> &'static CoreConfig {
   static CORE_CONFIG: OnceLock<CoreConfig> = OnceLock::new();
   CORE_CONFIG.get_or_init(|| {
-    let env: Env = match envy::from_env()
+    let (vars, dropped) =
+      drop_shadowed_env_aliases(std::env::vars(), Env::ALIASES);
+    for ShadowedEnvAlias { current, old } in dropped {
+      println!(
+        "{}: {old} is ignored, as {current} is set too. Remove {old}, the old name of {current}.",
+        "WARN".yellow(),
+      );
+    }
+    let env: Env = match envy::from_iter(vars)
       .context("Failed to parse Komodo Core environment")
     {
       Ok(env) => env,
       Err(e) => {
-        panic!("{e:?}");
+        panic!("{e:#}");
       }
     };
     let config = if env.komodo_config_paths.is_empty() {
@@ -160,20 +219,34 @@ pub fn core_config() -> &'static CoreConfig {
         "INFO".green(),
         "Config File Keywords".dimmed(),
       );
+      let paths = env
+        .komodo_config_paths
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<Vec<_>>();
+      // The loader skips a file which doesn't parse with a warning,
+      // and Core would run without the settings in it, eg. a
+      // 'disable_user_registration' or 'trusted_proxies'.
+      if let Some(file) = find_unloadable_config_file(
+        &paths,
+        &config_keywords,
+        INCLUDE_FILE_NAME,
+        config_file_parses,
+      ) {
+        panic!("{file}");
+      }
       (ConfigLoader {
-        paths: &env
-          .komodo_config_paths
-          .iter()
-          .map(PathBuf::as_path)
-          .collect::<Vec<_>>(),
+        paths: &paths,
         match_wildcards: &config_keywords,
-        include_file_name: ".kcoreinclude",
+        include_file_name: INCLUDE_FILE_NAME,
         merge_nested: env.komodo_merge_nested_config,
         extend_array: env.komodo_extend_config_arrays,
         debug_print: env.komodo_config_debug,
       })
       .load::<CoreConfig>()
-      .expect("Failed at parsing config from paths")
+      .unwrap_or_else(|e| {
+        panic!("Failed at parsing config from paths | {e}")
+      })
     };
 
     // recreating CoreConfig here makes sure apply all env overrides applied.
@@ -207,11 +280,13 @@ pub fn core_config() -> &'static CoreConfig {
         env.komodo_jwt_secret,
       )
       .unwrap_or(config.jwt_secret),
-      webhook_secret: maybe_read_item_from_file(
-        env.komodo_webhook_secret_file,
-        env.komodo_webhook_secret,
-      )
-      .unwrap_or(config.webhook_secret),
+      webhook_secret: webhook_secret(
+        maybe_read_item_from_file(
+          env.komodo_webhook_secret_file,
+          env.komodo_webhook_secret,
+        )
+        .unwrap_or(config.webhook_secret),
+      ),
       database: DatabaseConfig {
         uri: maybe_read_item_from_file(
           env.komodo_database_uri_file,
@@ -366,7 +441,10 @@ pub fn core_config() -> &'static CoreConfig {
       trusted_proxies: env
         .komodo_trusted_proxies
         .unwrap_or(config.trusted_proxies),
-      timezone: env.komodo_timezone.unwrap_or(config.timezone),
+      timezone: env
+        .komodo_timezone
+        .or(env.tz)
+        .unwrap_or(config.timezone),
       periphery_public_keys: env
         .komodo_periphery_public_keys
         .or(config.periphery_public_keys),
@@ -443,6 +521,9 @@ pub fn core_config() -> &'static CoreConfig {
       keep_alerts_for_days: env
         .komodo_keep_alerts_for_days
         .unwrap_or(config.keep_alerts_for_days),
+      keep_updates_for_days: env
+        .komodo_keep_updates_for_days
+        .unwrap_or(config.keep_updates_for_days),
       webhook_base_url: env
         .komodo_webhook_base_url
         .unwrap_or(config.webhook_base_url),
@@ -554,4 +635,145 @@ pub fn core_config() -> &'static CoreConfig {
       image_registries: config.image_registries,
     }
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::config::files::matches_config_keyword;
+
+  use super::*;
+
+  struct TestDir(PathBuf);
+
+  impl TestDir {
+    fn new(name: &str) -> TestDir {
+      let path = std::env::temp_dir().join(format!(
+        "komodo_core_config_test_{}_{name}",
+        std::process::id()
+      ));
+      let _ = std::fs::remove_dir_all(&path);
+      std::fs::create_dir_all(&path).unwrap();
+      TestDir(path)
+    }
+
+    fn write(&self, file: &str, contents: &str) -> PathBuf {
+      let path = self.0.join(file);
+      std::fs::write(&path, contents).unwrap();
+      path
+    }
+  }
+
+  impl Drop for TestDir {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  /// The keywords match the files the loader matches with them.
+  #[test]
+  fn config_keywords_match_like_the_loader() {
+    let keywords = [
+      "*config.*",
+      "*config*.*",
+      "*periphery*",
+      "config.?oml",
+      "*",
+      "",
+      "a*b?c",
+      r"config\*.toml",
+      r"\a*",
+      "config.*\\",
+    ];
+    let names = [
+      "config.toml",
+      ".default.config.toml",
+      "core.config.yaml",
+      "config_a.toml",
+      "config",
+      "periphery.config.toml",
+      "config*.toml",
+      "configX.toml",
+      "aXbYc",
+      "abc",
+      "a.toml",
+      "",
+    ];
+    for keyword in keywords {
+      for name in names {
+        let loader = wildcard::Wildcard::new(keyword.as_bytes())
+          .is_ok_and(|wildcard| wildcard.is_match(name.as_bytes()));
+        assert_eq!(
+          matches_config_keyword(keyword, name),
+          loader,
+          "{keyword} | {name}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn config_files_parse_with_the_loader() {
+    let dir = TestDir::new("parses");
+    for (file, contents, parses) in [
+      ("config.toml", "host = \"https://komodo.example.com\"", true),
+      ("table.toml", "[database]", true),
+      ("config.yaml", "host: https://komodo.example.com", true),
+      ("config.json", r#"{ "port": 9120 }"#, true),
+      ("config.env", "KOMODO_HOST=https://komodo.example.com", true),
+      ("broken.toml", "host = \"https://komodo.example.com", false),
+      ("duplicate.toml", "port = 9120\nport = 9121", false),
+      ("broken.yaml", "host: [", false),
+      ("list.yaml", "- a", false),
+      ("broken.json", "{ \"port\": }", false),
+    ] {
+      let path = dir.write(file, contents);
+      assert_eq!(config_file_parses(&path), parses, "{file}");
+    }
+  }
+
+  /// A config file which doesn't parse keeps Core from starting,
+  /// rather than Core starting without its settings.
+  #[test]
+  fn finds_config_files_which_do_not_parse() {
+    let dir = TestDir::new("unloadable");
+    dir.write(".default.config.toml", "title = \"Komodo\"");
+    dir.write("config.toml", "# nothing set yet\n");
+    let paths = [dir.0.as_path()];
+    assert_eq!(
+      find_unloadable_config_file(
+        &paths,
+        &["*config.*"],
+        INCLUDE_FILE_NAME,
+        config_file_parses
+      ),
+      None
+    );
+    let config = dir.write(
+      "config.toml",
+      "disable_user_registration = true\ntrusted_proxies = [\"none\"",
+    );
+    let unloadable = find_unloadable_config_file(
+      &paths,
+      &["*config.*"],
+      INCLUDE_FILE_NAME,
+      config_file_parses,
+    )
+    .unwrap();
+    assert_eq!(unloadable.path.file_name(), config.file_name());
+  }
+
+  #[test]
+  fn example_webhook_secrets_are_not_used() {
+    assert_eq!(webhook_secret(String::from("a_random_secret")), "");
+    assert_eq!(
+      webhook_secret(String::from("a_random_webhook_secret")),
+      ""
+    );
+    assert!(example_webhook_secret_dropped());
+    assert_eq!(webhook_secret(String::new()), "");
+    assert_eq!(
+      webhook_secret(String::from("4f6c0e1e2b9d")),
+      "4f6c0e1e2b9d"
+    );
+  }
 }

@@ -8,6 +8,16 @@ pub mod channel;
 pub mod timeout;
 pub mod websocket;
 
+/// The largest message Core and Periphery send each other, in bytes.
+///
+/// Both ends refuse to receive a larger websocket message, so
+/// [channel::Sender] refuses to send one: it would never arrive,
+/// and the connection drops each time it is sent.
+///
+/// 16 MiB, the frame limit websocket libraries default to,
+/// so a peer on an older version accepts every message too.
+pub const MAX_MESSAGE_SIZE: usize = 16 << 20;
+
 /// - Fixes ws addresses:
 ///   - `11.11.11.11:9120` => `ws://11.11.11.11:9120`
 ///   - `server.domain` => `wss://server.domain`

@@ -40,21 +40,25 @@ use super::{GitProvider, ImageRegistry, empty_or_redacted};
 /// or simply override whichever fields you need using the environment.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Env {
-  /// Specify a custom config path for the core config toml.
-  /// Default: `/config/config.toml`
+  /// The config files or directories to build the [CoreConfig] from,
+  /// merged in order (later ones override earlier ones).
+  /// Default: `/config`, which in the image holds the bundled default
+  /// config (`/config/.default.config.toml`).
   #[serde(
     default = "default_core_config_paths",
-    alias = "komodo_config_path"
+    alias = "komodo_config_path",
+    deserialize_with = "super::env_list"
   )]
   pub komodo_config_paths: Vec<PathBuf>,
-  /// If specifying folders, use this to narrow down which
-  /// files will be matched to parse into the final [PeripheryConfig].
-  /// Only files inside the folders which have names containing a keywords
-  /// provided to `config_keywords` will be included.
-  /// Keywords support wildcard matching syntax.
+  /// Which files in the config directories are loaded into the final
+  /// [CoreConfig]: those whose whole file name matches one of these
+  /// wildcard patterns (`*` matches any sequence, `?` one character).
+  /// Default: `*config.*`, which matches eg. `config.toml` and
+  /// `core.config.yaml`, but not `config_a.toml`.
   #[serde(
     default = "super::default_config_keywords",
-    alias = "komodo_config_keyword"
+    alias = "komodo_config_keyword",
+    deserialize_with = "super::env_list"
   )]
   pub komodo_config_keywords: Vec<String>,
   /// Will merge nested config object (eg. secrets, providers) across multiple
@@ -78,6 +82,7 @@ pub struct Env {
   /// Override `bind_ip`
   pub komodo_bind_ip: Option<String>,
   /// Override `trusted_proxies`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub komodo_trusted_proxies: Option<Vec<String>>,
   /// Override `private_key`
   pub komodo_private_key: Option<String>,
@@ -92,15 +97,22 @@ pub struct Env {
   /// Override `last_encryption_key` with file
   pub komodo_last_encryption_key_file: Option<PathBuf>,
   /// Override `periphery_public_keys`
-  #[serde(alias = "komodo_periphery_public_key")]
+  #[serde(
+    default,
+    alias = "komodo_periphery_public_key",
+    deserialize_with = "super::option_env_list"
+  )]
   pub komodo_periphery_public_keys: Option<Vec<String>>,
   /// Override `passkey`
   pub komodo_passkey: Option<String>,
   /// Override `passkey` from file
   pub komodo_passkey_file: Option<PathBuf>,
   /// Override `timezone`
-  #[serde(alias = "tz")]
   pub komodo_timezone: Option<String>,
+  /// Override `timezone` when `KOMODO_TIMEZONE` isn't set.
+  /// No alias of it: the two are often both set, as container
+  /// platforms and compose files set `TZ`.
+  pub tz: Option<String>,
   /// Override `first_server_name`
   pub komodo_first_server_name: Option<String>,
   /// Override `first_server_address`
@@ -127,6 +139,8 @@ pub struct Env {
   pub komodo_keep_stats_for_days: Option<u64>,
   /// Override `keep_alerts_for_days`
   pub komodo_keep_alerts_for_days: Option<u64>,
+  /// Override `keep_updates_for_days`
+  pub komodo_keep_updates_for_days: Option<u64>,
   /// Override `webhook_secret`
   pub komodo_webhook_secret: Option<String>,
   /// Override `webhook_secret` with file
@@ -149,6 +163,7 @@ pub struct Env {
   /// Override `disable_oidc_user_registration`
   pub komodo_disable_oidc_user_registration: Option<bool>,
   /// Override `lock_login_credentials_for`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub komodo_lock_login_credentials_for: Option<Vec<String>>,
   /// Override `disable_confirm_dialog`
   pub komodo_disable_confirm_dialog: Option<bool>,
@@ -191,22 +206,27 @@ pub struct Env {
   /// Override `oidc_use_full_email`
   pub komodo_oidc_use_full_email: Option<bool>,
   /// Override `oidc_additional_audiences`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub komodo_oidc_additional_audiences: Option<Vec<String>>,
   /// Override `oidc_additional_audiences` from file
   pub komodo_oidc_additional_audiences_file: Option<PathBuf>,
   /// Override `oidc_auto_redirect`
   pub komodo_oidc_auto_redirect: Option<bool>,
   /// Override `oidc_additional_scopes`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub komodo_oidc_additional_scopes: Option<Vec<String>>,
   /// Override `oidc_groups_claim`
   pub komodo_oidc_groups_claim: Option<String>,
   /// Override `oidc_allowed_groups`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub komodo_oidc_allowed_groups: Option<Vec<String>>,
   /// Override `oidc_admin_groups`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub komodo_oidc_admin_groups: Option<Vec<String>>,
   /// Override `oidc_token_exchange.enabled`
   pub komodo_oidc_token_exchange_enabled: Option<bool>,
   /// Override `oidc_token_exchange.audiences`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub komodo_oidc_token_exchange_audiences: Option<Vec<String>>,
   /// Override `oidc_token_exchange.max_token_age_secs`
   pub komodo_oidc_token_exchange_max_token_age_secs: Option<u64>,
@@ -224,6 +244,7 @@ pub struct Env {
   /// Override `google_oauth_token_exchange.enabled`
   pub komodo_google_oauth_token_exchange_enabled: Option<bool>,
   /// Override `google_oauth_token_exchange.audiences`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub komodo_google_oauth_token_exchange_audiences:
     Option<Vec<String>>,
   /// Override `google_oauth_token_exchange.max_token_age_secs`
@@ -253,6 +274,7 @@ pub struct Env {
   pub komodo_auth_login_start_window_seconds: Option<u64>,
 
   /// Override `cors_allowed_origins`
+  #[serde(default, deserialize_with = "super::option_env_list")]
   pub komodo_cors_allowed_origins: Option<Vec<String>>,
   /// Override `cors_allow_credentials`
   pub komodo_cors_allow_credentials: Option<bool>,
@@ -269,7 +291,7 @@ pub struct Env {
   pub komodo_x_frame_options: Option<String>,
   /// Override `x_xss_protection`
   pub komodo_x_xss_protection: Option<String>,
-  /// Override `x_referrer_policy`
+  /// Override `referrer_policy`
   pub komodo_referrer_policy: Option<String>,
   /// Override `content_security_policy`
   pub komodo_content_security_policy: Option<String>,
@@ -360,10 +382,40 @@ fn default_core_config_paths() -> Vec<PathBuf> {
   vec![PathBuf::from("/config")]
 }
 
+impl Env {
+  /// The old names of variables, kept working for older installs,
+  /// as `(current, old)`. See [super::drop_shadowed_env_aliases].
+  pub const ALIASES: &[(&str, &str)] = &[
+    ("komodo_config_paths", "komodo_config_path"),
+    ("komodo_config_keywords", "komodo_config_keyword"),
+    (
+      "komodo_periphery_public_keys",
+      "komodo_periphery_public_key",
+    ),
+    ("komodo_first_server_address", "komodo_first_server"),
+    ("komodo_database_uri", "komodo_mongo_uri"),
+    ("komodo_database_uri_file", "komodo_mongo_uri_file"),
+    ("komodo_database_address", "komodo_mongo_address"),
+    ("komodo_database_username", "komodo_mongo_username"),
+    (
+      "komodo_database_username_file",
+      "komodo_mongo_username_file",
+    ),
+    ("komodo_database_password", "komodo_mongo_password"),
+    (
+      "komodo_database_password_file",
+      "komodo_mongo_password_file",
+    ),
+    ("komodo_database_app_name", "komodo_mongo_app_name"),
+    ("komodo_database_db_name", "komodo_mongo_db_name"),
+  ];
+}
+
 /// # Core Configuration File
 ///
 /// The Core API initializes it's configuration by reading the environment,
-/// parsing the [CoreConfig] schema from the file path specified by `env.komodo_config_path`,
+/// parsing the [CoreConfig] schema from the config files found at
+/// `env.komodo_config_paths` (files or directories, merged in order),
 /// and then applying any config field overrides specified in the environment.
 ///
 /// *Note.* The Komodo Core docker image includes the default core configuration found at
@@ -499,14 +551,17 @@ pub struct CoreConfig {
   )]
   pub periphery_public_keys: Option<Vec<String>>,
 
-  /// Deprecated. Legacy v1 compatibility.
+  /// Deprecated, no longer used: Servers which Periphery asks for the
+  /// legacy passkey login use their own passkey. Core logs a warning
+  /// at startup when this is set.
   /// Users should upgrade to private / public key authentication.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub passkey: Option<String>,
 
   /// A TZ Identifier. If not provided, will use Core local timezone.
   /// https://en.wikipedia.org/wiki/List_of_tz_database_time_zones.
-  /// This will be populated by TZ env variable in addition to KOMODO_TIMEZONE.
+  /// Env: `KOMODO_TIMEZONE`, else `TZ`: with both set,
+  /// `KOMODO_TIMEZONE` is used.
   #[serde(default)]
   pub timezone: String,
 
@@ -563,8 +618,9 @@ pub struct CoreConfig {
   #[serde(default)]
   pub local_auth: bool,
 
-  /// Configure a minimum password length.
-  /// Default: 1
+  /// Configure a minimum password length, for new passwords
+  /// (existing ones still log in).
+  /// Default: 8
   #[serde(default = "default_min_password_length")]
   pub min_password_length: u16,
 
@@ -574,6 +630,8 @@ pub struct CoreConfig {
   pub init_admin_username: Option<String>,
 
   /// Upon fresh launch, initalize an Admin user with this password.
+  /// Core logs a warning at startup for as long as that user
+  /// still logs in with the default.
   /// Default: `changeme`
   #[serde(default = "default_init_admin_password")]
   pub init_admin_password: String,
@@ -874,12 +932,12 @@ pub struct CoreConfig {
   /// to omit the header.
   #[serde(default = "default_x_content_type_options")]
   pub x_content_type_options: String,
-  /// `X-Frame-Options` header value. Return an empty string to
+  /// `X-Frame-Options` header value. Set an empty string to
   /// omit the header entirely and allow iframe on any origin. Use `"SAMEORIGIN"` to allow
   /// same-origin embedding only. Defaults to `"DENY"`.
   #[serde(default = "default_x_frame_options")]
   pub x_frame_options: String,
-  /// `X-XSS-PROTECTION` header value. Return an empty string to
+  /// `X-XSS-PROTECTION` header value. Set an empty string to
   /// omit the header entirely. Default: `1; mode=block`
   #[serde(default = "default_x_xss_protection")]
   pub x_xss_protection: String,
@@ -890,7 +948,7 @@ pub struct CoreConfig {
   pub referrer_policy: String,
   /// Apply Content Security Policy directives.
   /// If empty string, no header is applied.
-  /// Default: None
+  /// Default: empty string (no header)
   ///
   /// Example:
   /// `default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'`
@@ -903,6 +961,11 @@ pub struct CoreConfig {
   /// Used to verify validity from webhooks.
   /// Should be some secure hash maybe 20-40 chars.
   /// It is given to git provider when configuring the webhook.
+  ///
+  /// The example values of the bundled config files
+  /// (`a_random_secret`, `a_random_webhook_secret`) are public:
+  /// Core doesn't use them, and logs an error. Without a webhook
+  /// secret, webhooks are refused unless the resource sets its own.
   #[serde(default)]
   pub webhook_secret: String,
 
@@ -948,12 +1011,21 @@ pub struct CoreConfig {
   #[serde(default = "default_prune_days")]
   pub keep_alerts_for_days: u64,
 
+  /// Number of days to keep Updates (and their logs), or 0 to disable
+  /// pruning. Finished Updates older than this number of days are
+  /// deleted on a daily cycle, except the latest ones which resource
+  /// states and last run times are derived from (eg. a Build's last
+  /// run, which failed).
+  /// Default: 0
+  #[serde(default)]
+  pub keep_updates_for_days: u64,
+
   // ==================
   // = Poll Intervals =
   // ==================
   /// Interval at which to poll resources for any updates / automated actions.
-  /// Options: `15-sec`, `1-min`, `5-min`, `15-min`, `1-hr`
-  /// Default: `5-min`.  
+  /// Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html
+  /// Default: `1-hr`.
   #[serde(default = "default_poll_interval")]
   pub resource_poll_interval: Timelength,
 
@@ -1049,6 +1121,7 @@ pub struct CoreConfig {
   pub action_directory: PathBuf,
 
   /// The path to the built ui folder.
+  /// Default: `/app/ui`
   #[serde(default = "default_ui_path")]
   pub ui_path: String,
 
@@ -1106,7 +1179,7 @@ fn default_jwt_ttl() -> Timelength {
 }
 
 fn default_min_password_length() -> u16 {
-  1
+  8
 }
 
 fn default_init_admin_password() -> String {
@@ -1273,6 +1346,7 @@ impl Default for CoreConfig {
       unsafe_unsanitized_startup_config: Default::default(),
       keep_stats_for_days: default_prune_days(),
       keep_alerts_for_days: default_prune_days(),
+      keep_updates_for_days: Default::default(),
       resource_poll_interval: default_poll_interval(),
       monitoring_interval: default_monitoring_interval(),
       unhealthy_alert_dwell: default_unhealthy_alert_dwell(),
@@ -1337,6 +1411,7 @@ impl CoreConfig {
       unhealthy_alert_dwell: config.unhealthy_alert_dwell,
       keep_stats_for_days: config.keep_stats_for_days,
       keep_alerts_for_days: config.keep_alerts_for_days,
+      keep_updates_for_days: config.keep_updates_for_days,
       logging: config.logging,
       pretty_startup_config: config.pretty_startup_config,
       unsafe_unsanitized_startup_config: config
@@ -1628,5 +1703,101 @@ mod tests {
     assert_eq!(env.komodo_max_sessions, Some(2000));
     assert_eq!(env.komodo_auth_login_start_limit, Some(10));
     assert_eq!(env.komodo_auth_login_start_window_seconds, Some(30));
+  }
+
+  fn env(vars: &[(&str, &str)]) -> Result<Env, envy::Error> {
+    envy::from_iter(
+      vars
+        .iter()
+        .map(|(var, value)| (var.to_string(), value.to_string())),
+    )
+  }
+
+  /// Compose files commonly set `TZ`, which used to be an alias of
+  /// `KOMODO_TIMEZONE`: setting both failed with a duplicate field.
+  #[test]
+  fn timezone_can_be_set_next_to_tz() {
+    let both = env(&[
+      ("TZ", "Etc/UTC"),
+      ("KOMODO_TIMEZONE", "America/New_York"),
+    ])
+    .unwrap();
+    assert_eq!(
+      both.komodo_timezone.as_deref(),
+      Some("America/New_York")
+    );
+    assert_eq!(both.tz.as_deref(), Some("Etc/UTC"));
+    let tz = env(&[("TZ", "Etc/UTC")]).unwrap();
+    assert_eq!(tz.komodo_timezone, None);
+    assert_eq!(tz.tz.as_deref(), Some("Etc/UTC"));
+  }
+
+  #[test]
+  fn env_list_entries_are_trimmed() {
+    let env = env(&[
+      ("KOMODO_LOCK_LOGIN_CREDENTIALS_FOR", "demo, admin"),
+      ("KOMODO_OIDC_ALLOWED_GROUPS", " users ,ops,"),
+      ("KOMODO_PERIPHERY_PUBLIC_KEYS", "file:/a.pub, file:/b.pub"),
+      ("KOMODO_CONFIG_PATHS", "/config, /extra/config.toml"),
+      ("KOMODO_CORS_ALLOWED_ORIGINS", ""),
+    ])
+    .unwrap();
+    assert_eq!(
+      env.komodo_lock_login_credentials_for.unwrap(),
+      ["demo", "admin"]
+    );
+    assert_eq!(
+      env.komodo_oidc_allowed_groups.unwrap(),
+      ["users", "ops"]
+    );
+    assert_eq!(
+      env.komodo_periphery_public_keys.unwrap(),
+      ["file:/a.pub", "file:/b.pub"]
+    );
+    assert_eq!(
+      env.komodo_config_paths,
+      [
+        PathBuf::from("/config"),
+        PathBuf::from("/extra/config.toml")
+      ]
+    );
+    assert_eq!(env.komodo_cors_allowed_origins.unwrap(), [""; 0]);
+    // Unset lists stay unset, so the config file applies.
+    assert_eq!(env.komodo_oidc_admin_groups, None);
+    assert_eq!(env.komodo_config_keywords, ["*config.*"]);
+  }
+
+  /// Each listed alias is one of the field (both set fail as a
+  /// duplicate field), and the current name wins.
+  #[test]
+  fn env_aliases_give_way_to_the_current_name() {
+    for (current, old) in Env::ALIASES {
+      let vars = [
+        (current.to_uppercase(), String::from("true")),
+        (old.to_uppercase(), String::from("false")),
+      ];
+      let e = envy::from_iter::<_, Env>(vars.clone()).unwrap_err();
+      assert!(
+        e.to_string().contains("duplicate field"),
+        "{current} | {old} | {e}"
+      );
+      let (vars, dropped) =
+        super::super::drop_shadowed_env_aliases(vars, Env::ALIASES);
+      assert_eq!(
+        dropped,
+        [super::super::ShadowedEnvAlias {
+          current: current.to_uppercase(),
+          old: old.to_uppercase()
+        }]
+      );
+      envy::from_iter::<_, Env>(vars).unwrap();
+    }
+    // The old name alone still works.
+    let old =
+      env(&[("KOMODO_MONGO_ADDRESS", "mongo:27017")]).unwrap();
+    assert_eq!(
+      old.komodo_database_address.as_deref(),
+      Some("mongo:27017")
+    );
   }
 }

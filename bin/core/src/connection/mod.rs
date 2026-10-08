@@ -12,8 +12,8 @@ use database::{
   mungos::{by_id::update_one_by_id, mongodb::bson::doc},
 };
 use encoding::{
-  CastBytes as _, Decode as _, EncodedJsonMessage, EncodedResponse,
-  WithChannel,
+  CastBytes as _, Decode as _, Encode as _, EncodedJsonMessage,
+  EncodedResponse, WithChannel,
 };
 use komodo_client::entities::{
   builder::{AwsBuilderConfig, UrlBuilderConfig},
@@ -32,7 +32,9 @@ use transport::{
     ConnectionIdentifiers, LoginFlow, LoginFlowArgs,
     PublicKeyValidator,
   },
-  channel::{BufferedReceiver, Sender, buffered_channel},
+  channel::{
+    BufferedReceiver, Sender, UndeliveredMessage, buffered_channel,
+  },
   websocket::{
     Websocket, WebsocketReceiver as _, WebsocketReceiverExt,
     WebsocketSender as _,
@@ -429,6 +431,10 @@ impl PeripheryConnection {
     receiver.set_cancel(cancel.clone());
 
     let forward_writes = async {
+      // A resend cut off by the last connection closing.
+      if let Some(message) = receiver.take_undelivered() {
+        self.answer_undelivered(message).await;
+      }
       loop {
         let message = match tokio::time::timeout(
           Duration::from_secs(5),
@@ -451,6 +457,9 @@ impl PeripheryConnection {
           Ok(_) => receiver.clear_buffer(),
           Err(e) => {
             self.set_error(e).await;
+            if let Some(message) = receiver.take_undelivered() {
+              self.answer_undelivered(message).await;
+            }
             break;
           }
         }
@@ -477,6 +486,37 @@ impl PeripheryConnection {
     tokio::join!(forward_writes, handle_reads);
 
     self.set_connected(false);
+  }
+
+  /// Answers the channel of a message which failed to send also
+  /// after reconnecting: the request or terminal waiting on it gets
+  /// an error, rather than waiting until it times out.
+  async fn answer_undelivered(
+    &self,
+    message: EncodedTransportMessage,
+  ) {
+    warn!(
+      "Dropped a message to Server {} which failed to send, also after reconnecting",
+      self.args.id
+    );
+    let Some(undelivered) = UndeliveredMessage::of(message) else {
+      return;
+    };
+    // Not waiting for space, the connection loop must go on.
+    match undelivered {
+      UndeliveredMessage::Request(channel) => {
+        if let Some(response) = self.responses.get(&channel).await {
+          let _ = response.try_send((&undelivered.error()).encode());
+        }
+      }
+      UndeliveredMessage::Terminal(channel) => {
+        if let Some(terminal) = self.terminals.get(&channel).await {
+          let _ = terminal.try_send(Err(undelivered.error()));
+        }
+      }
+      // Only Periphery sends responses.
+      UndeliveredMessage::Response(_) => {}
+    }
   }
 
   pub async fn handle_incoming_message(

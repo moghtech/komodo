@@ -26,7 +26,8 @@ use transport::{
     ServerLoginFlow,
   },
   websocket::{
-    Websocket, WebsocketExt, axum::AxumWebsocket,
+    Websocket, WebsocketExt,
+    axum::{AxumWebsocket, limit_message_size},
     login::LoginWebsocketExt,
   },
 };
@@ -64,9 +65,12 @@ async fn handler(
   mut headers: HeaderMap,
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<Response> {
-  let identifiers =
-    HeaderConnectionIdentifiers::extract(&mut headers)
-      .status_code(StatusCode::UNAUTHORIZED)?;
+  let identifiers = HeaderConnectionIdentifiers::extract(
+    &mut headers,
+    periphery_config().ssl_enabled,
+  )
+  .status_code(StatusCode::UNAUTHORIZED)?;
+  let ws = limit_message_size(ws);
 
   let channel = core_connections().get_or_insert_default(&core).await;
 
@@ -110,7 +114,7 @@ async fn handler(
     let query = format!("core={}", urlencoding::encode(&core));
 
     debug!(
-      host = identifiers.host.to_str().unwrap_or_default(),
+      host = identifiers.host(),
       query,
       sec_websocket_accept = identifiers.accept,
       "[CORE AUTH] Zero trust identifiers"
