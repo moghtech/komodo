@@ -20,13 +20,16 @@ use komodo_client::entities::{
   stack::Stack,
   swarm::Swarm,
   sync::ResourceSync,
-  update::{Update, UpdateListItem, UpdateStatus},
+  update::{Log, Update, UpdateListItem, UpdateStatus},
   user::User,
 };
 
 use crate::{
-  api::execute::ExecuteRequest, helpers::status::forbidden,
-  permission::get_check_permissions, state::db_client,
+  api::execute::ExecuteRequest,
+  helpers::status::forbidden,
+  permission::get_check_permissions,
+  stack::mask::{SecretMasker, mask_stack_logs},
+  state::db_client,
 };
 
 use super::channel::update_channel;
@@ -209,7 +212,7 @@ pub async fn init_execution_update(
   user: &User,
 ) -> anyhow::Result<Update> {
   let target = check_execution_target(request, user).await?;
-  create_execution_update(request, target, user).await
+  create_execution_update(target, user).await
 }
 
 /// The [Operation] and [ResourceTarget] of an execution, `None` for
@@ -421,7 +424,6 @@ pub async fn check_execution_target(
 /// [check_execution_target]. A default (empty) Update for the batch
 /// executions.
 pub async fn create_execution_update(
-  request: &ExecuteRequest,
   target: Option<(Operation, ResourceTarget)>,
   user: &User,
 ) -> anyhow::Result<Update> {
@@ -432,11 +434,8 @@ pub async fn create_execution_update(
   let mut update = make_update(target, operation, user);
   update.in_progress();
 
-  // Hold off on even adding update for DeployStackIfChanged
-  if !matches!(&request, ExecuteRequest::DeployStackIfChanged(_)) {
-    // Don't actually send it here, let the handlers send it after they can set action state.
-    update.id = add_update_without_send(&update).await?;
-  }
+  // Don't actually send it here, let the handlers send it after they can set action state.
+  update.id = add_update_without_send(&update).await?;
 
   Ok(update)
 }
@@ -478,17 +477,106 @@ pub(crate) async fn finalize_update_with_error(
     .await
     .context("Failed to query to db")?
     .context("no update exists with given id")?;
-  update.push_error_log("Execution error", format_serror(&e.into()));
+  push_masked_error_log(
+    &mut update,
+    &SecretMasker::load().await,
+    "Execution error",
+    format_serror(&e.into()),
+  );
   update.finalize();
   update_update(update.clone()).await?;
   Ok(update)
 }
 
+/// Pushes the error log of a failed execution to its Update.
+///
+/// The error can quote what the execution worked on, which may hold
+/// secret values in plaintext (eg. an error from Periphery about a
+/// config Core interpolated), and the Update is readable by every
+/// user with Read on its target. So the secrets Core knows are
+/// masked, as in the Stack logs (see [mask_stack_logs]), which also
+/// adds a warning when they failed to load (`masker`).
+pub fn push_masked_error_log(
+  update: &mut Update,
+  masker: &anyhow::Result<SecretMasker>,
+  stage: &str,
+  error: String,
+) {
+  let mut logs = vec![Log::error(stage, error)];
+  mask_stack_logs(masker, &mut logs);
+  update.logs.extend(logs);
+}
+
+/// The text with the secrets Core knows masked (see
+/// [push_masked_error_log]), as it is when they failed to load.
+pub fn mask_secrets(
+  masker: &anyhow::Result<SecretMasker>,
+  text: &str,
+) -> String {
+  match masker {
+    Ok(masker) => masker.mask(text),
+    Err(_) => text.to_string(),
+  }
+}
+
 #[cfg(test)]
 mod tests {
-  use komodo_client::entities::update::Log;
+  use std::collections::HashMap;
+
+  use anyhow::anyhow;
 
   use super::*;
+
+  /// An error quoting a config Core interpolated
+  /// is stored with the secret values masked.
+  #[test]
+  fn execution_error_logs_are_masked() {
+    let secrets = HashMap::from([
+      (String::from("DB_PASS"), String::from("Tq8[[vR2!")),
+      (String::from("API_KEY"), String::from("sk_live_123")),
+    ]);
+    let error = format_serror(
+      &(&anyhow!("DB_PASS=Tq8[[vR2!\nAPI_KEY=sk_live_123")
+        .context("Failed to deploy"))
+        .into(),
+    );
+    let mut update = Update::default();
+    let masker = Ok(SecretMasker::new(&secrets));
+    push_masked_error_log(&mut update, &masker, "Task Error", error);
+    assert_eq!(update.logs.len(), 1);
+    let log = &update.logs[0];
+    assert!(!log.success);
+    assert!(
+      log.stderr.contains("DB_PASS=<DB_PASS>"),
+      "{}",
+      log.stderr
+    );
+    assert!(
+      log.stderr.contains("API_KEY=<API_KEY>"),
+      "{}",
+      log.stderr
+    );
+    assert!(!log.stderr.contains("sk_live_123"), "{}", log.stderr);
+    assert_eq!(
+      mask_secrets(&masker, "key sk_live_123"),
+      "key <API_KEY>"
+    );
+
+    // Without the secrets, the error is kept with a warning after it.
+    let mut update = Update::default();
+    let failed =
+      Err(anyhow!("Failed to query database for variables"));
+    push_masked_error_log(
+      &mut update,
+      &failed,
+      "Task Error",
+      String::from("error"),
+    );
+    assert_eq!(update.logs.len(), 2);
+    assert_eq!(update.logs[0].stderr, "error");
+    assert!(update.logs[1].stderr.contains("may show secret values"));
+    assert_eq!(mask_secrets(&failed, "text"), "text");
+  }
 
   #[test]
   fn oversized_update_logs_are_shortened_to_fit() {

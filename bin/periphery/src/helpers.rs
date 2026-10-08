@@ -159,6 +159,8 @@ pub async fn handle_post_repo_execution(
     &environment,
     &res.path,
     env_file_path,
+    // Not Files on Server mode, the env file goes into the clone.
+    false,
     &mut res.logs,
   )
   .await;

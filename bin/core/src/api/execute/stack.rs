@@ -1,4 +1,7 @@
-use std::{collections::HashSet, str::FromStr};
+use std::{
+  collections::{HashMap, HashSet},
+  str::FromStr,
+};
 
 use anyhow::{Context, anyhow};
 use database::mungos::mongodb::bson::{doc, oid::ObjectId, to_bson};
@@ -34,8 +37,7 @@ use crate::{
     stack_git_token,
     swarm::swarm_request,
     update::{
-      add_update, add_update_without_send, handle_resolve_result,
-      init_execution_update, update_update,
+      handle_resolve_result, init_execution_update, update_update,
     },
   },
   monitor::{refresh_server_cache, refresh_swarm_cache},
@@ -521,41 +523,34 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
 
     let mut update = update.clone();
 
+    // The Update is stored before the execution starts, so the caller
+    // can follow it by its id whatever the outcome, also when nothing
+    // changed. A full deploy runs with this Update. The deploys /
+    // restarts of some services run with Updates of their own, and
+    // this one records which ran and how they went.
+    update_update(update.clone()).await?;
+
     match action {
       // Existing path pre 1.19.1
       DeployIfChangedAction::FullDeploy { force_recreate } => {
-        // Don't actually send it here, let the handler send it after it can set action state.
-        // This is usually done in crate::helpers::update::init_execution_update.
-        update.id = add_update_without_send(&update).await?;
-        let update_id = update.id.clone();
-
-        // The update was inserted here rather than by the /execute
-        // handler, so an Err must be finalized onto it here as well.
-        Ok(
-          handle_resolve_result(
-            DeployStack {
-              stack: stack.name,
-              services: Vec::new(),
-              stop_time: self.stop_time,
-              auto_pull: self.auto_pull,
-              // An explicit per run override wins, otherwise force the
-              // recreate only when the diff actually needs it.
-              force_recreate: self
-                .force_recreate
-                .or(force_recreate.then_some(true)),
-              destroy_before_deploy: self.destroy_before_deploy,
-            }
-            .resolve(&ExecuteArgs {
-              user: user.clone(),
-              update,
-              task_id: *task_id,
-            })
-            .await
-            .map_err(|e| e.error),
-            &update_id,
-          )
-          .await?,
-        )
+        DeployStack {
+          stack: stack.name,
+          services: Vec::new(),
+          stop_time: self.stop_time,
+          auto_pull: self.auto_pull,
+          // An explicit per run override wins, otherwise force the
+          // recreate only when the diff actually needs it.
+          force_recreate: self
+            .force_recreate
+            .or(force_recreate.then_some(true)),
+          destroy_before_deploy: self.destroy_before_deploy,
+        }
+        .resolve(&ExecuteArgs {
+          user: user.clone(),
+          update,
+          task_id: *task_id,
+        })
+        .await
       }
       DeployIfChangedAction::FullRestart => {
         // For git repo based stacks, need to do a
@@ -565,10 +560,17 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
           return finalize_failed_pull(update, e).await;
         }
 
-        let mut update =
+        let restart_update =
           restart_services(stack.name, Vec::new(), user).await?;
+        push_execution_log(
+          &mut update,
+          "Execute Restarts",
+          "Restart",
+          &[],
+          &restart_update,
+        );
 
-        if update.success {
+        if restart_update.success {
           // Need to update 'info.deployed_contents' with the
           // latest contents so next check doesn't read the same diff.
           update_deployed_contents_with_latest(
@@ -579,6 +581,8 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
           .await;
         }
 
+        update.finalize();
+        update_update(update.clone()).await?;
         Ok(update)
       }
       DeployIfChangedAction::Services {
@@ -599,8 +603,6 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
                 "Deploy cancelled after no changes detected.",
               ),
             );
-            update.finalize();
-            Ok(update)
           }
           // Only restart
           (true, false) => {
@@ -613,10 +615,18 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
               return finalize_failed_pull(update, e).await;
             }
 
-            let mut update =
-              restart_services(stack.name, restart, user).await?;
+            let restart_update =
+              restart_services(stack.name, restart.clone(), user)
+                .await?;
+            push_execution_log(
+              &mut update,
+              "Execute Restarts",
+              "Restart",
+              &restart,
+              &restart_update,
+            );
 
-            if update.success {
+            if restart_update.success {
               // Need to update 'info.deployed_contents' with the
               // latest contents so next check doesn't read the same diff.
               update_deployed_contents_with_latest(
@@ -626,21 +636,26 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
               )
               .await;
             }
-
-            Ok(update)
           }
           // Only deploy
           (false, true) => {
-            let mut update = deploy_services(
+            let deploy_update = deploy_services(
               stack.name,
-              deploy,
+              deploy.clone(),
               &self,
               force_recreate,
               user,
             )
             .await?;
+            push_execution_log(
+              &mut update,
+              "Execute Deploys",
+              "Deploy",
+              &deploy,
+              &deploy_update,
+            );
 
-            if update.success {
+            if deploy_update.success {
               // The services of every changed file were deployed,
               // so the latest contents are the deployed contents
               // (a partial deploy doesn't record them itself).
@@ -651,64 +666,89 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
               )
               .await;
             }
-
-            Ok(update)
           }
-          // Deploy then restart, returning non-db update with executed services.
+          // Deploy then restart.
           (false, false) => {
-            update.push_simple_log(
-              "Execute Deploys",
-              format!("Deploying: {}", deploy.join(", "),),
-            );
             // A service deploy leaves 'stack.info.deployed_contents',
             // they are recorded below once the restarts succeed too.
             let deploy_update = deploy_services(
               stack.name.clone(),
-              deploy,
+              deploy.clone(),
               &self,
               force_recreate,
               user,
             )
             .await?;
-            if !deploy_update.success {
-              update.push_error_log(
-                "Execute Deploys",
-                String::from("There was a failure in service deploy"),
-              );
-              update.finalize();
-              return Ok(update);
-            }
-
-            update.push_simple_log(
-              "Execute Restarts",
-              format!("Restarting: {}", restart.join(", "),),
+            push_execution_log(
+              &mut update,
+              "Execute Deploys",
+              "Deploy",
+              &deploy,
+              &deploy_update,
             );
-            let restart_update =
-              restart_services(stack.name, restart, user).await?;
-            if restart_update.success {
-              // The services of every changed file were deployed or
-              // restarted, so the latest contents are the deployed contents.
-              update_deployed_contents_with_latest(
-                &stack.id,
-                stack.info.remote_contents,
-                &mut update,
-              )
-              .await;
-            } else {
-              update.push_error_log(
-                "Execute Restarts",
-                String::from(
-                  "There was a failure in a service restart",
-                ),
-              );
-            }
 
-            update.finalize();
-            Ok(update)
+            if deploy_update.success {
+              let restart_update =
+                restart_services(stack.name, restart.clone(), user)
+                  .await?;
+              push_execution_log(
+                &mut update,
+                "Execute Restarts",
+                "Restart",
+                &restart,
+                &restart_update,
+              );
+              if restart_update.success {
+                // The services of every changed file were deployed or
+                // restarted, so the latest contents are the deployed contents.
+                update_deployed_contents_with_latest(
+                  &stack.id,
+                  stack.info.remote_contents,
+                  &mut update,
+                )
+                .await;
+              }
+            }
           }
         }
+
+        update.finalize();
+        update_update(update.clone()).await?;
+        Ok(update)
       }
     }
+  }
+}
+
+/// Records a deploy / restart which [DeployStackIfChanged] ran with
+/// an Update of its own on the DeployStackIfChanged Update, so the
+/// caller following it sees what ran, and whether it succeeded.
+fn push_execution_log(
+  update: &mut Update,
+  stage: &str,
+  // "Deploy" / "Restart"
+  verb: &str,
+  services: &[String],
+  execution: &Update,
+) {
+  let services = if services.is_empty() {
+    String::from("all services")
+  } else {
+    services.join(", ")
+  };
+  if execution.success {
+    update.push_simple_log(
+      stage,
+      format!("{verb}: {services} | Update: {}", execution.id),
+    );
+  } else {
+    update.push_error_log(
+      stage,
+      format!(
+        "{verb} failed: {services} | See Update: {}",
+        execution.id
+      ),
+    );
   }
 }
 
@@ -728,9 +768,8 @@ async fn deploy_services(
   force_recreate: Option<bool>,
   user: &User,
 ) -> mogh_error::Result<Update> {
-  // The existing update is initialized to DeployStack,
-  // but also has not been created on database.
-  // Setup a new update here.
+  // The DeployStackIfChanged Update records the result,
+  // the deploy itself runs with an Update of its own.
   let req = ExecuteRequest::DeployStack(DeployStack {
     stack,
     services,
@@ -773,9 +812,8 @@ async fn restart_services(
   services: Vec<String>,
   user: &User,
 ) -> mogh_error::Result<Update> {
-  // The existing update is initialized to DeployStack,
-  // but also has not been created on database.
-  // Setup a new update here.
+  // The DeployStackIfChanged Update records the result,
+  // the restart itself runs with an Update of its own.
   let req =
     ExecuteRequest::RestartStack(RestartStack { stack, services });
   let update = init_execution_update(&req, user).await?;
@@ -849,12 +887,11 @@ async fn update_deployed_contents_with_latest(
   })
   .await
   {
+    // The caller finalizes the update.
     update.push_error_log(
       "Update content cache",
       format_serror(&e.into()),
     );
-    update.finalize();
-    let _ = update_update(update.clone()).await;
   }
 }
 
@@ -1044,15 +1081,15 @@ impl Resolve<ExecuteArgs> for BatchPullStack {
   }
 }
 
-/// The pull before restart failed. The (not yet inserted) update
-/// is finalized with the error and persisted, so the failure is visible.
+/// The pull before restart failed. The DeployStackIfChanged update
+/// is finalized with the error, so the failure is visible.
 async fn finalize_failed_pull(
   mut update: Update,
   e: anyhow::Error,
 ) -> mogh_error::Result<Update> {
   update.push_error_log("Pull Stack", format_serror(&e.into()));
   update.finalize();
-  update.id = add_update(update.clone()).await?;
+  update_update(update.clone()).await?;
   Ok(update)
 }
 
@@ -1572,7 +1609,7 @@ impl Resolve<ExecuteArgs> for RunStackService {
       update_id = update.id,
       stack = self.stack,
       service = self.service,
-      request = format!("{self:?}"),
+      // Not the whole request: the env values may be secrets.
     )
   )]
   async fn resolve(
@@ -1629,7 +1666,10 @@ impl Resolve<ExecuteArgs> for RunStackService {
     )?;
 
     // The masker for the logs periphery returns reuses the secrets loaded to interpolate.
-    let (secret_replacers, masker) =
+    // The run env is not interpolated: its values come with the
+    // request, so interpolating them would let the caller read any
+    // secret out of the run.
+    let (secret_replacers, secrets) =
       if !stack.config.skip_secret_interp {
         let VariablesAndSecrets { variables, secrets } =
           get_variables_and_secrets().await?;
@@ -1645,13 +1685,24 @@ impl Resolve<ExecuteArgs> for RunStackService {
         }
         interpolator.push_logs(&mut update.logs);
 
-        (
-          interpolator.secret_replacers,
-          Ok(SecretMasker::new(&secrets)),
-        )
+        (interpolator.secret_replacers, Ok(secrets))
       } else {
-        (Default::default(), SecretMasker::load().await)
+        (
+          Default::default(),
+          get_variables_and_secrets().await.map(|vs| vs.secrets),
+        )
       };
+    // The run env values are masked like the secrets: the logs are
+    // shown to every user with Read on the Stack, and the values
+    // may well be secrets the caller passed in plain text. They are
+    // masked even when the secrets failed to load.
+    let run_env_masker = SecretMasker::new(&with_run_env(
+      Default::default(),
+      self.env.as_ref(),
+    ));
+    let masker = secrets.map(|secrets| {
+      SecretMasker::new(&with_run_env(secrets, self.env.as_ref()))
+    });
 
     let log = periphery_client(&server)
       .await?
@@ -1679,6 +1730,9 @@ impl Resolve<ExecuteArgs> for RunStackService {
     // can hold secrets in plaintext.
     let mut logs = vec![log];
     mask_stack_logs(&masker, &mut logs);
+    if masker.is_err() {
+      run_env_masker.mask_logs(&mut logs);
+    }
     update.logs.extend(logs);
     update.finalize();
 
@@ -1691,9 +1745,52 @@ impl Resolve<ExecuteArgs> for RunStackService {
   }
 }
 
+/// The secrets to mask in the logs of a RunStackService, with the
+/// run env values added under their keys. A run env value under the
+/// name of a secret with another value gets a name of its own, so
+/// both stay masked.
+fn with_run_env(
+  mut secrets: HashMap<String, String>,
+  env: Option<&HashMap<String, String>>,
+) -> HashMap<String, String> {
+  for (key, value) in env.into_iter().flatten() {
+    match secrets.get(key) {
+      Some(secret) if secret == value => {}
+      Some(_) => {
+        secrets.insert(format!("{key} (run env)"), value.clone());
+      }
+      None => {
+        secrets.insert(key.clone(), value.clone());
+      }
+    }
+  }
+  secrets
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn run_env_values_are_masked() {
+    let secrets = HashMap::from([
+      (String::from("DB_PASSWORD"), String::from("s3cret")),
+      (String::from("API_KEY"), String::from("k3y")),
+    ]);
+    let env = HashMap::from([
+      // Same value as the secret of the same name.
+      (String::from("DB_PASSWORD"), String::from("s3cret")),
+      // Another value under the name of a secret.
+      (String::from("API_KEY"), String::from("0th3r-k3y")),
+      (String::from("TOKEN"), String::from("t0k3n")),
+    ]);
+    let masker =
+      SecretMasker::new(&with_run_env(secrets, Some(&env)));
+    assert_eq!(
+      masker.mask("s3cret k3y 0th3r-k3y t0k3n"),
+      "<DB_PASSWORD> <API_KEY> <API_KEY (run env)> <TOKEN>"
+    );
+  }
 
   fn services(
     deploy: &[&str],

@@ -15,7 +15,7 @@ use komodo_client::{
     alerter::Alerter,
     build::Build,
     deployment::Deployment,
-    permission::PermissionLevel,
+    permission::{PermissionLevel, PermissionLevelAndSpecifics},
     procedure::{
       PartialProcedureConfig, Procedure, ProcedureConfig,
       ProcedureConfigDiff, ProcedureListItem, ProcedureListItemInfo,
@@ -37,7 +37,7 @@ use crate::{
   encryption::PROCEDURE_WEBHOOK_SECRET,
   helpers::{
     query::{get_last_run_at, get_procedure_state},
-    status::forbidden,
+    status::{bad_request, forbidden},
   },
   schedule::{
     cancel_schedule, get_schedule_item_info, update_schedule,
@@ -204,6 +204,12 @@ async fn validate_config(
   };
   for stage in stages {
     for exec in &mut stage.executions {
+      if let Some(reason) = refused_stage(&exec.execution) {
+        return Err(bad_request(reason));
+      }
+      // Each stage runs as the admin Procedure user, so the
+      // permission the request itself needs is only checked here.
+      let required = stage_permission(&exec.execution);
       macro_rules! check_execution_perms {
         (
           execute: [$(($Variant:ident, $Type:ident, $field:ident)),* $(,)?],
@@ -216,7 +222,7 @@ async fn validate_config(
                 let resource = super::get_check_permissions::<$Type>(
                   &params.$field,
                   user,
-                  PermissionLevel::Execute.into(),
+                  required.clone(),
                 )
                 .await?;
                 params.$field = resource.id;
@@ -261,7 +267,7 @@ async fn validate_config(
               let sync = super::get_check_permissions::<ResourceSync>(
                 &params.sync,
                 user,
-                PermissionLevel::Write.into(),
+                required.clone(),
               )
               .await?;
               params.sync = sync.id;
@@ -286,6 +292,9 @@ async fn validate_config(
                 .await?;
             }
             Execution::None(_) | Execution::Sleep(_) => {}
+            // Refused above
+            Execution::CreateSwarmSecret(_)
+            | Execution::RotateSwarmSecret(_) => {}
           }
         };
       }
@@ -347,6 +356,7 @@ async fn validate_config(
           (UnpauseStack, Stack, stack),
           (StopStack, Stack, stack),
           (DestroyStack, Stack, stack),
+          // Also needs Terminal, see stage_permission
           (RunStackService, Stack, stack),
           // Alerter
           (TestAlerter, Alerter, alerter),
@@ -358,8 +368,6 @@ async fn validate_config(
           (CreateSwarmConfig, Swarm, swarm),
           (RotateSwarmConfig, Swarm, swarm),
           (RemoveSwarmConfigs, Swarm, swarm),
-          (CreateSwarmSecret, Swarm, swarm),
-          (RotateSwarmSecret, Swarm, swarm),
           (RemoveSwarmSecrets, Swarm, swarm),
         ],
         batch_admin: [
@@ -389,6 +397,37 @@ async fn validate_config(
   }
 
   Ok(())
+}
+
+/// The executions a Procedure refuses as a stage, with why.
+/// Checked on save, and again before a run for the Procedures
+/// saved before the check.
+pub fn refused_stage(execution: &Execution) -> Option<&'static str> {
+  match execution {
+    Execution::CreateSwarmSecret(_)
+    | Execution::RotateSwarmSecret(_) => Some(
+      "A Procedure cannot create or rotate a Swarm secret: the secret data would be stored in plain text in the Procedure config, visible to every user with Read on the Procedure, and written to the logs of each run. Use CreateSwarmSecret / RotateSwarmSecret directly instead.",
+    ),
+    _ => None,
+  }
+}
+
+/// The permission a user needs on the target of a stage to put it
+/// in a Procedure: what running the execution directly needs. The
+/// stage runs as the admin Procedure user, so nothing checks it later.
+fn stage_permission(
+  execution: &Execution,
+) -> PermissionLevelAndSpecifics {
+  match execution {
+    // Runs a command in a new container of the service,
+    // which the request gates like a terminal.
+    Execution::RunStackService(_) => {
+      PermissionLevel::Execute.terminal()
+    }
+    // Commits to the sync's file / repo.
+    Execution::CommitSync(_) => PermissionLevel::Write.into(),
+    _ => PermissionLevel::Execute.into(),
+  }
 }
 
 pub fn spawn_procedure_state_refresh_loop() {
@@ -449,4 +488,72 @@ async fn get_procedure_state_from_db(id: &str) -> ProcedureState {
     warn!("Failed to get Procedure state for {id} | {e:#}")
   })
   .unwrap_or(ProcedureState::Unknown)
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::permission::SpecificPermission;
+
+  use super::*;
+
+  fn execution(json: serde_json::Value) -> Execution {
+    serde_json::from_value(json).unwrap()
+  }
+
+  #[test]
+  fn run_stack_service_stage_needs_terminal() {
+    let run = execution(serde_json::json!({
+      "type": "RunStackService",
+      "params": { "stack": "db", "service": "migrate" }
+    }));
+    let required = stage_permission(&run);
+    assert_eq!(required.level, PermissionLevel::Execute);
+    assert!(
+      required.specific.contains(&SpecificPermission::Terminal)
+    );
+
+    // The other Stack executions need Execute alone.
+    let deploy = execution(serde_json::json!({
+      "type": "DeployStack",
+      "params": { "stack": "db" }
+    }));
+    let required = stage_permission(&deploy);
+    assert_eq!(required.level, PermissionLevel::Execute);
+    assert!(required.specific.is_empty());
+
+    let commit = execution(serde_json::json!({
+      "type": "CommitSync",
+      "params": { "sync": "prod" }
+    }));
+    assert_eq!(
+      stage_permission(&commit).level,
+      PermissionLevel::Write
+    );
+  }
+
+  #[test]
+  fn swarm_secret_data_stages_are_refused() {
+    let create = execution(serde_json::json!({
+      "type": "CreateSwarmSecret",
+      "params": { "swarm": "prod", "name": "db_password", "data": "S3cr3t!" }
+    }));
+    let rotate = execution(serde_json::json!({
+      "type": "RotateSwarmSecret",
+      "params": { "swarm": "prod", "secret": "db_password", "data": "S3cr3t!" }
+    }));
+    assert!(refused_stage(&create).is_some());
+    assert!(refused_stage(&rotate).is_some());
+
+    // Removing secrets, or the Swarm configs, carry no secret data.
+    let remove = execution(serde_json::json!({
+      "type": "RemoveSwarmSecrets",
+      "params": { "swarm": "prod", "secrets": ["db_password"] }
+    }));
+    let config = execution(serde_json::json!({
+      "type": "RotateSwarmConfig",
+      "params": { "swarm": "prod", "config": "app", "data": "a = 1" }
+    }));
+    assert!(refused_stage(&remove).is_none());
+    assert!(refused_stage(&config).is_none());
+  }
 }

@@ -1,4 +1,6 @@
-use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
+use std::{
+  collections::HashMap, path::PathBuf, sync::OnceLock, time::Duration,
+};
 
 use anyhow::{Context, anyhow};
 use database::{
@@ -59,6 +61,13 @@ use crate::{
 };
 
 use super::WriteArgs;
+
+/// How long an auto update waits for its DeployStack to finish, to
+/// send the StackAutoUpdated alert. A deploy which never finishes (eg.
+/// a hung Docker daemon) mustn't hold up whatever waits for the auto
+/// update, like GlobalAutoUpdate. The deploy itself goes on, it's
+/// just not waited for.
+const AUTO_UPDATE_WAIT: Duration = Duration::from_secs(60 * 60);
 
 impl Resolve<WriteArgs> for CreateStack {
   #[instrument(
@@ -480,6 +489,7 @@ impl Resolve<WriteArgs> for RefreshStackCache {
       PermissionLevel::Execute.into(),
     )
     .await?;
+    let previous_info = stack.info.clone();
 
     let repo = if !stack.config.files_on_host
       && !stack.config.linked_repo.is_empty()
@@ -671,8 +681,9 @@ impl Resolve<WriteArgs> for RefreshStackCache {
     // Only the fields computed by this refresh are written.
     // The `deployed_*` fields are owned by DeployStack, and a deploy
     // may have finished while the remote contents were fetched above.
-    resource::update_info_fields::<Stack>(
+    resource::update_changed_info_fields::<Stack>(
       &stack.id,
+      &previous_info,
       &info,
       &[
         "missing_files",
@@ -1059,9 +1070,21 @@ pub async fn check_stack_for_update_inner(
         let ExecutionResult::Single(update) = res else {
           unreachable!()
         };
-        let Ok(update) = poll_update_until_complete(&update.id).await
-        else {
-          return;
+        let update = match tokio::time::timeout(
+          AUTO_UPDATE_WAIT,
+          poll_update_until_complete(&update.id),
+        )
+        .await
+        {
+          Ok(Ok(update)) => update,
+          Ok(Err(_)) => return,
+          Err(_) => {
+            warn!(
+              "Auto update of Stack {} still running after {AUTO_UPDATE_WAIT:?}, not waiting for it",
+              stack.name
+            );
+            return;
+          }
         };
         if update.success {
           let ts = komodo_timestamp();

@@ -135,11 +135,8 @@ async fn finish_execution(
   let Err(e) = res else {
     return Ok(());
   };
-  // Empty when the execution inserts its own Update
-  // (DeployStackIfChanged).
-  if !update_id.is_empty()
-    && let Err(finalize) =
-      finalize_update_with_error(update_id, &e.error).await
+  if let Err(finalize) =
+    finalize_update_with_error(update_id, &e.error).await
   {
     warn!(
       "Failed to finalize webhook execution Update {update_id} | {finalize:#}"

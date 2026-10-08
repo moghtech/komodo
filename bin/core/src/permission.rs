@@ -189,14 +189,31 @@ fn user_permission_on_loaded<'a, T: KomodoResource>(
     .into_iter()
     // get the max resource permission user has between personal / any user groups
     .fold(permission, |mut permission, resource_permission| {
-      if resource_permission.level > permission.level {
-        permission.level = resource_permission.level
-      }
-      permission.specific.extend(resource_permission.specific);
+      permission.elevate(&resource_permission);
       permission
     });
     Ok(permission)
   })
+}
+
+/// Combines the permission table rows of a user on resources of one
+/// type into one per resource id, the way [user_permission_on_loaded]
+/// does for a single resource: the highest level of the user's own
+/// row, their groups' rows and the everyone groups' rows on it, with
+/// the specifics of all of them. A user can have several rows on a
+/// resource, eg. their own and their group's.
+fn combine_permission_rows(
+  rows: impl IntoIterator<Item = Permission>,
+) -> HashMap<String, PermissionLevelAndSpecifics> {
+  let mut combined =
+    HashMap::<String, PermissionLevelAndSpecifics>::new();
+  for row in rows {
+    combined
+      .entry(row.resource_target.extract_variant_id().1.to_string())
+      .or_default()
+      .elevate(&row);
+  }
+  combined
 }
 
 /// The user's specific permissions on the target a resource inherits
@@ -239,7 +256,8 @@ pub enum ListPermits {
 pub struct FineListPermits {
   required: PermissionLevelAndSpecifics,
   base: PermissionLevelAndSpecifics,
-  permission_by_resource_id: HashMap<String, Permission>,
+  permission_by_resource_id:
+    HashMap<String, PermissionLevelAndSpecifics>,
   additional_specific_cache:
     HashMap<ResourceTarget, IndexSet<SpecificPermission>>,
   user: User,
@@ -320,15 +338,8 @@ async fn load_list_permits_with_groups<T: KomodoResource>(
   .await
   .context("failed to query permissions on db")?;
 
-  let permission_by_resource_id = permissions
-    .into_iter()
-    .map(|perm| {
-      (
-        perm.resource_target.extract_variant_id().1.to_string(),
-        perm,
-      )
-    })
-    .collect::<HashMap<_, _>>();
+  let permission_by_resource_id =
+    combine_permission_rows(permissions);
 
   Ok(ListPermits::Fine(
     FineListPermits {
@@ -737,4 +748,69 @@ async fn check_target<T: KomodoResource>(
     T::resource_type(),
     required_specifics_for_log(&required)
   )))
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::permission::UserTarget;
+
+  use super::*;
+
+  fn row(
+    user_target: UserTarget,
+    stack: &str,
+    level: PermissionLevel,
+    specific: &[SpecificPermission],
+  ) -> Permission {
+    Permission {
+      id: Default::default(),
+      user_target,
+      resource_target: ResourceTarget::Stack(stack.to_string()),
+      level,
+      specific: specific.iter().cloned().collect(),
+    }
+  }
+
+  #[test]
+  fn list_permissions_combine_every_row_of_a_resource() {
+    let user = || UserTarget::User(String::from("alice"));
+    let group = || UserTarget::UserGroup(String::from("everyone"));
+    // Whichever row comes last, the highest level and all the
+    // specifics of the user's own and group rows count.
+    for rows in [
+      vec![
+        row(user(), "x", PermissionLevel::Execute, &[]),
+        row(
+          group(),
+          "x",
+          PermissionLevel::Read,
+          &[SpecificPermission::Logs],
+        ),
+      ],
+      vec![
+        row(
+          group(),
+          "x",
+          PermissionLevel::Read,
+          &[SpecificPermission::Logs],
+        ),
+        row(user(), "x", PermissionLevel::Execute, &[]),
+      ],
+    ] {
+      let combined = combine_permission_rows(rows);
+      let x = &combined["x"];
+      assert_eq!(x.level, PermissionLevel::Execute);
+      assert!(x.specific.contains(&SpecificPermission::Logs));
+    }
+
+    // A None row of the user's own doesn't hide a group's Write.
+    let combined = combine_permission_rows([
+      row(group(), "y", PermissionLevel::Write, &[]),
+      row(user(), "y", PermissionLevel::None, &[]),
+      row(user(), "z", PermissionLevel::Read, &[]),
+    ]);
+    assert_eq!(combined["y"].level, PermissionLevel::Write);
+    assert_eq!(combined["z"].level, PermissionLevel::Read);
+    assert_eq!(combined.len(), 2);
+  }
 }

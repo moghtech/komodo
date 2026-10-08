@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Duration};
 
 use anyhow::{Context, anyhow};
 use database::mungos::{by_id::update_one_by_id, mongodb::bson::doc};
@@ -511,6 +511,13 @@ fn deployment_alert_sent_cache() -> &'static SetCache<String> {
   CACHE.get_or_init(Default::default)
 }
 
+/// How long an auto update waits for its Deploy to finish, to send
+/// the DeploymentAutoUpdated alert. A Deploy which never finishes
+/// (eg. a hung Docker daemon) mustn't hold up whatever waits for the
+/// auto update, like GlobalAutoUpdate, which blocks any other run
+/// meanwhile. The Deploy itself goes on, it's just not waited for.
+const AUTO_UPDATE_WAIT: Duration = Duration::from_secs(60 * 60);
+
 /// Checks remote registry for latest image digest,
 /// and saves it to database associated with the deployment.
 ///
@@ -571,8 +578,9 @@ pub async fn check_deployment_for_update_inner(
   // `deployed_name` is owned by Deploy / Destroy / rename, any of which
   // may have run during the registry query above, so only the digest
   // computed here is written.
-  resource::update_info_fields::<Deployment>(
+  resource::update_changed_info_fields::<Deployment>(
     &deployment.id,
+    &deployment.info,
     &DeploymentInfo {
       latest_image_digest: latest_digest.clone(),
       deployed_name: Default::default(),
@@ -639,10 +647,20 @@ pub async fn check_deployment_for_update_inner(
           let ExecutionResult::Single(update) = res else {
             unreachable!()
           };
-          let Ok(update) =
-            poll_update_until_complete(&update.id).await
-          else {
-            return;
+          let update = match tokio::time::timeout(
+            AUTO_UPDATE_WAIT,
+            poll_update_until_complete(&update.id),
+          )
+          .await
+          {
+            Ok(Ok(update)) => update,
+            Ok(Err(_)) => return,
+            Err(_) => {
+              warn!(
+                "Auto update of Deployment {name} still running after {AUTO_UPDATE_WAIT:?}, not waiting for it"
+              );
+              return;
+            }
           };
           if update.success {
             let ts = komodo_timestamp();

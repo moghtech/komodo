@@ -111,6 +111,8 @@ async fn write_stack_files_on_host(
     &stack.config.env_vars()?,
     run_directory.as_path(),
     &stack.config.env_file_path,
+    // The user may keep the env file on the host themself.
+    true,
     res.logs(),
   )
   .await;
@@ -195,6 +197,7 @@ async fn write_stack_linked_repo<'a>(
     .await?
   };
 
+  let repo_env_file_path = clone_res.env_file_path;
   res.logs().extend(clone_res.res.logs);
   res.set_commit_hash(clone_res.res.commit_hash);
   res.set_commit_message(clone_res.res.commit_message);
@@ -208,13 +211,28 @@ async fn write_stack_linked_repo<'a>(
     .components()
     .collect::<PathBuf>();
 
-  let env_file_path = environment::write_env_file(
-    &stack.config.env_vars()?,
-    run_directory.as_path(),
-    &stack.config.env_file_path,
-    res.logs(),
-  )
-  .await;
+  let environment = stack.config.env_vars()?;
+  let stack_env_file_path = run_directory
+    .join(&stack.config.env_file_path)
+    .components()
+    .collect::<PathBuf>();
+
+  // At the env file path of the linked Repo, the env file its
+  // environment was just written to is the Stack's env file too.
+  let env_file_path = if environment.is_empty()
+    && repo_env_file_path.as_ref() == Some(&stack_env_file_path)
+  {
+    Some(stack_env_file_path)
+  } else {
+    environment::write_env_file(
+      &environment,
+      run_directory.as_path(),
+      &stack.config.env_file_path,
+      false,
+      res.logs(),
+    )
+    .await
+  };
   if !all_logs_success(res.logs()) {
     return Err(anyhow!("Failed to write env file, stopping run"));
   }
@@ -297,6 +315,7 @@ async fn write_stack_inline_repo<'a>(
     &stack.config.env_vars()?,
     run_directory.as_path(),
     &stack.config.env_file_path,
+    false,
     res.logs(),
   )
   .await;
@@ -344,6 +363,7 @@ async fn write_stack_ui_defined(
     &stack.config.env_vars()?,
     run_directory.as_path(),
     &stack.config.env_file_path,
+    false,
     res.logs(),
   )
   .await;

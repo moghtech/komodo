@@ -369,6 +369,7 @@ impl Resolve<WriteArgs> for RefreshBuildCache {
       PermissionLevel::Execute.into(),
     )
     .await?;
+    let previous_info = build.info.clone();
 
     let repo = if !build.config.files_on_host
       && !build.config.linked_repo.is_empty()
@@ -439,8 +440,9 @@ impl Resolve<WriteArgs> for RefreshBuildCache {
     // Only the fields computed by this refresh are written.
     // The `built_*` fields are owned by RunBuild, and a build
     // may have finished while the remote contents were fetched above.
-    resource::update_info_fields::<Build>(
+    resource::update_changed_info_fields::<Build>(
       &build.id,
+      &previous_info,
       &info,
       &[
         "remote_path",

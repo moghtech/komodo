@@ -221,6 +221,7 @@ impl Resolve<WriteArgs> for RefreshRepoCache {
       PermissionLevel::Execute.into(),
     )
     .await?;
+    let previous_info = repo.info.clone();
 
     if repo.config.git_provider.is_empty()
       || repo.config.repo.is_empty()
@@ -268,8 +269,9 @@ impl Resolve<WriteArgs> for RefreshRepoCache {
     // Only the fields computed by this refresh are written.
     // `last_pulled_at` / `built_*` are owned by the repo executions,
     // which may have finished while the repo was pulled above.
-    resource::update_info_fields::<Repo>(
+    resource::update_changed_info_fields::<Repo>(
       &repo.id,
+      &previous_info,
       &info,
       &["latest_hash", "latest_message"],
     )

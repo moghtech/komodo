@@ -9,11 +9,8 @@ use futures_util::future::join_all;
 use komodo_client::{
   api::execute::*,
   entities::{
-    Operation,
-    permission::PermissionLevel,
-    resource::ResourceQuery,
-    update::{Log, Update},
-    user::User,
+    Operation, permission::PermissionLevel, resource::ResourceQuery,
+    update::Update, user::User,
   },
 };
 use mogh_error::Json;
@@ -32,10 +29,12 @@ use crate::{
     query::get_all_tags,
     status::marked_status,
     update::{
-      check_execution_target, create_execution_update, update_update,
+      check_execution_target, create_execution_update, mask_secrets,
+      push_masked_error_log, update_update,
     },
   },
   resource::{KomodoResource, list_full_for_user_using_pattern},
+  stack::mask::SecretMasker,
   state::db_client,
 };
 
@@ -256,8 +255,7 @@ pub fn inner_handler(
     // An update_id to cancel must exist: 404, not a failed Update.
     action::validate_cancel_action(&request).await?;
 
-    let update =
-      create_execution_update(&request, target, &user).await?;
+    let update = create_execution_update(target, &user).await?;
 
     // This will be the case for the Batch exections,
     // they don't have their own updates.
@@ -280,25 +278,28 @@ pub fn inner_handler(
     tokio::spawn({
       let update_id = update.id.clone();
       async move {
-        let log = match handle.await {
-          Ok(Err(e)) => {
-            warn!(
-              api = "Execute",
-              task_id = task_id.to_string(),
-              "/execute request task error: {e:#}",
-            );
-            Log::error("Task Error", format_serror(&e.into()))
-          }
-          Err(e) => {
-            warn!(
-              api = "Execute",
-              task_id = task_id.to_string(),
-              "/execute request spawn error: {e:?}",
-            );
-            Log::error("Spawn Error", format!("{e:#?}"))
-          }
+        let (warning, stage, error) = match handle.await {
+          Ok(Err(e)) => (
+            format!("/execute request task error: {e:#}"),
+            "Task Error",
+            format_serror(&e.into()),
+          ),
+          Err(e) => (
+            format!("/execute request spawn error: {e:?}"),
+            "Spawn Error",
+            format!("{e:#?}"),
+          ),
           _ => return,
         };
+        // The error can quote secret values,
+        // see [push_masked_error_log].
+        let masker = SecretMasker::load().await;
+        warn!(
+          api = "Execute",
+          task_id = task_id.to_string(),
+          "{}",
+          mask_secrets(&masker, &warning),
+        );
         let res = async {
           // Nothing to do if update was never actually created,
           // which is the case when the id is empty.
@@ -310,7 +311,7 @@ pub fn inner_handler(
               .await
               .context("Failed to query to db")?
               .context("No Update exists with given id")?;
-          update.logs.push(log);
+          push_masked_error_log(&mut update, &masker, stage, error);
           update.finalize();
           update_update(update).await
         }
@@ -367,13 +368,17 @@ async fn task(
   };
 
   if let Err(e) = &res {
+    // The error can quote secret values,
+    // see [push_masked_error_log].
+    let error =
+      mask_secrets(&SecretMasker::load().await, &format!("{e:#}"));
     warn!(
       api = "Execute",
       task_id = id.to_string(),
       method = method.to_string(),
       user_id,
       username,
-      "EXECUTE REQUEST | ERROR: {e:#}"
+      "EXECUTE REQUEST | ERROR: {error}"
     );
   }
 

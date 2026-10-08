@@ -727,6 +727,7 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
         PermissionLevel::Execute.into(),
       )
       .await?;
+    let previous_info = sync.info.clone();
 
     let repo = if !sync.config.files_on_host
       && !sync.config.linked_repo.is_empty()
@@ -916,8 +917,9 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
     // Only the fields computed by this refresh are written.
     // The `last_sync_*` fields are owned by RunSync, which may have
     // finished while the remote resources were fetched above.
-    resource::update_info_fields::<ResourceSync>(
+    resource::update_changed_info_fields::<ResourceSync>(
       &sync.id,
+      &previous_info,
       &info,
       &[
         "remote_contents",

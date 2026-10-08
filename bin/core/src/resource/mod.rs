@@ -84,7 +84,8 @@ pub use build::{
 };
 pub use deployment::setup_deployment_execution;
 pub use procedure::{
-  refresh_procedure_state_cache, spawn_procedure_state_refresh_loop,
+  refresh_procedure_state_cache, refused_stage,
+  spawn_procedure_state_refresh_loop,
 };
 pub use refresh::{
   refresh_all_resources_cache,
@@ -997,6 +998,45 @@ pub async fn update_info_fields<T: KomodoResource>(
   Ok(())
 }
 
+/// [update_info_fields] for the cache refreshers, which recompute
+/// the same info every poll: writes only the `fields` whose value
+/// differs from `previous` (the info read before computing `info`),
+/// and nothing when none do. Rewriting unchanged fields (eg. whole
+/// compose files) every poll is a constant write load on Postgres
+/// based databases (FerretDB, DocumentDB).
+pub async fn update_changed_info_fields<T: KomodoResource>(
+  id_or_name: &str,
+  previous: &T::Info,
+  info: &T::Info,
+  fields: &[&str],
+) -> anyhow::Result<()> {
+  let changed = changed_info_fields(previous, info, fields)?;
+  if changed.is_empty() {
+    return Ok(());
+  }
+  update_info_fields::<T>(id_or_name, info, &changed).await
+}
+
+/// The `fields` whose serialized value differs
+/// between `previous` and `info`.
+pub fn changed_info_fields<'a, I: Serialize>(
+  previous: &I,
+  info: &I,
+  fields: &[&'a str],
+) -> anyhow::Result<Vec<&'a str>> {
+  let previous = to_document(previous)
+    .context("Failed to serialize resource info to BSON")?;
+  let info = to_document(info)
+    .context("Failed to serialize resource info to BSON")?;
+  Ok(
+    fields
+      .iter()
+      .copied()
+      .filter(|field| previous.get(field) != info.get(field))
+      .collect(),
+  )
+}
+
 /// Builds the update document for [update_info_fields]:
 /// `$set` for every requested field present in the serialized `info`,
 /// `$unset` for requested fields the serializer omitted.
@@ -1354,5 +1394,45 @@ where
     .context("Failed to remove resource from users recently viewed")
   {
     warn!("{e:#}");
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::stack::StackInfo;
+
+  use super::*;
+
+  #[test]
+  fn only_changed_info_fields_are_written() {
+    let previous = StackInfo {
+      latest_hash: Some(String::from("a")),
+      latest_message: Some(String::from("first")),
+      ..Default::default()
+    };
+    let fields = ["latest_hash", "latest_message", "remote_errors"];
+    // A poll which found nothing new writes nothing.
+    assert!(
+      changed_info_fields(&previous, &previous.clone(), &fields)
+        .unwrap()
+        .is_empty()
+    );
+    let info = StackInfo {
+      latest_hash: Some(String::from("b")),
+      ..previous.clone()
+    };
+    assert_eq!(
+      changed_info_fields(&previous, &info, &fields).unwrap(),
+      ["latest_hash"]
+    );
+    // A field going away (eg. hash back to None) is a change too.
+    let info = StackInfo {
+      latest_message: None,
+      ..previous.clone()
+    };
+    assert_eq!(
+      changed_info_fields(&previous, &info, &fields).unwrap(),
+      ["latest_message"]
+    );
   }
 }

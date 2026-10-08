@@ -29,7 +29,9 @@ use crate::{
     write::WriteArgs,
   },
   config::core_config,
-  resource::{KomodoResource, list_full_for_user_using_pattern},
+  resource::{
+    KomodoResource, list_full_for_user_using_pattern, refused_stage,
+  },
   state::all_resources_cache,
 };
 
@@ -45,6 +47,20 @@ pub async fn execute_procedure(
   update: &Mutex<Update>,
   cancel: CancellationToken,
 ) -> anyhow::Result<()> {
+  // A Procedure saved before its stages were checked can still
+  // hold a refused one. Nothing runs, rather than stopping half
+  // way, and the stage isn't logged: its config holds secret data.
+  if let Some(reason) = procedure
+    .config
+    .stages
+    .iter()
+    .filter(|stage| stage.enabled)
+    .flat_map(|stage| &stage.executions)
+    .filter(|item| item.enabled)
+    .find_map(|item| refused_stage(&item.execution))
+  {
+    return Err(anyhow!(reason));
+  }
   for stage in &procedure.config.stages {
     if cancel.is_cancelled() {
       add_line_to_update(

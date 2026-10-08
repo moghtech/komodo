@@ -521,7 +521,7 @@ pub fn run_stack_service() {}
 /// Response: [Update]
 #[typeshare]
 #[derive(
-  Debug, Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,
+  Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -569,6 +569,47 @@ fn env_parser(args: &str) -> anyhow::Result<HashMap<String, String>> {
   serde_qs::from_str(args).context("Failed to parse env")
 }
 
+/// Shows the `env` keys only: the values may be secrets, and the
+/// request is recorded in tracing spans and logs (eg. as a stage of
+/// a Procedure).
+impl std::fmt::Debug for RunStackService {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let RunStackService {
+      stack,
+      service,
+      command,
+      no_tty,
+      no_deps,
+      detach,
+      service_ports,
+      env,
+      workdir,
+      user,
+      entrypoint,
+      pull,
+    } = self;
+    let env_keys = env.as_ref().map(|env| {
+      let mut keys = env.keys().collect::<Vec<_>>();
+      keys.sort();
+      keys
+    });
+    f.debug_struct("RunStackService")
+      .field("stack", stack)
+      .field("service", service)
+      .field("command", command)
+      .field("no_tty", no_tty)
+      .field("no_deps", no_deps)
+      .field("detach", detach)
+      .field("service_ports", service_ports)
+      .field("env (keys)", &env_keys)
+      .field("workdir", workdir)
+      .field("user", user)
+      .field("entrypoint", entrypoint)
+      .field("pull", pull)
+      .finish()
+  }
+}
+
 //
 
 #[cfg(feature = "utoipa")]
@@ -610,4 +651,31 @@ pub struct BatchDestroyStack {
   /// If empty, skips tag filtering.
   #[serde(default)]
   pub tags: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn run_stack_service_debug_leaves_out_env_values() {
+    let request: RunStackService =
+      serde_json::from_value(serde_json::json!({
+        "stack": "app",
+        "service": "migrate",
+        "env": { "DB_PASSWORD": "s3cret" }
+      }))
+      .unwrap();
+    // Also as a Procedure stage.
+    for debug in [
+      format!("{request:?}"),
+      format!(
+        "{:?}",
+        super::super::Execution::RunStackService(request)
+      ),
+    ] {
+      assert!(debug.contains("DB_PASSWORD"), "{debug}");
+      assert!(!debug.contains("s3cret"), "{debug}");
+    }
+  }
 }

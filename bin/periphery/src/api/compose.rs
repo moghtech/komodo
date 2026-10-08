@@ -1,4 +1,7 @@
-use std::{borrow::Cow, fmt::Write, path::PathBuf, time::Duration};
+use std::{
+  borrow::Cow, collections::HashMap, fmt::Write, path::PathBuf,
+  time::Duration,
+};
 
 use anyhow::{Context, anyhow};
 use command::{
@@ -10,7 +13,7 @@ use formatting::format_serror;
 use interpolate::Interpolator;
 use komodo_client::{
   entities::{
-    FileContents, all_logs_success,
+    FileContents, all_logs_success, random_string,
     stack::{AdditionalEnvFile, StackRemoteFileContents},
     to_path_compatible_name,
     update::Log,
@@ -562,7 +565,8 @@ impl Resolve<crate::api::Args> for ComposeUp {
 
       // attach sanitized merged config in any case.
       res.merged_config =
-        svi::replace_in_string(&config_log.stdout, &replacers).into();
+        command::replace_secrets(&config_log.stdout, &replacers)
+          .into();
 
       if let Err(e) = parse_compose_services(
         &config_log.stdout,
@@ -957,14 +961,33 @@ impl Resolve<crate::api::Args> for ComposeRun {
         escape(entrypoint.into())
       ));
     }
-    if let Some(env) = env {
-      for (k, v) in env {
-        // Escaped as a single KEY=VALUE token, which is what compose expects.
-        run_flags.push_str(&format!(
-          " -e {}",
-          escape(format!("{k}={v}").into())
-        ));
-      }
+
+    // The run env goes to compose in a private file, not on the
+    // command line as `-e KEY=VALUE`, where every user on the host
+    // could read the values (`ps`), and the logs showed them.
+    // `--env-from-file` only sets the container environment. Values
+    // in the environment of the compose process (for `-e KEY`), or in
+    // an `--env-file`, would also be interpolated into the compose
+    // files, and the process environment reaches the shell the command
+    // runs in, where a variable like SHELLOPTS or BASH_ENV runs
+    // commands on the host.
+    let run_env = match env.filter(|env| !env.is_empty()) {
+      Some(env) => match RunEnvFile::write(env).await {
+        Ok(file) => Some(file),
+        Err(e) => {
+          return Ok(Log::error(
+            "Write Run Env",
+            format_serror(&e.into()),
+          ));
+        }
+      },
+      None => None,
+    };
+    if let Some(run_env) = &run_env {
+      run_flags.push_str(&format!(
+        " --env-from-file {}",
+        escape(run_env.path().display().to_string().into())
+      ));
     }
 
     let command_args = command
@@ -983,32 +1006,145 @@ impl Resolve<crate::api::Args> for ComposeRun {
     let run_command = format!(
       "{docker_compose} -p {project_name} -f {file_args}{env_file_args} run{run_flags} -- {service}{command_args}",
     );
-    let (run_command, _) = match maybe_wrap_command(
+    let mut log = match maybe_wrap_command(
       run_command,
       &compose_cmd_wrapper,
       &wrapper_include,
       "run",
     ) {
-      Ok(result) => result,
-      Err(log) => return Ok(log),
+      Ok((run_command, _)) => {
+        let span = info_span!("RunComposeRun", run_command);
+        let Some(log) = run_komodo_command_with_sanitization(
+          "Compose Run",
+          run_command,
+          CommandOptions::default().path(run_directory.as_path()),
+          KomodoCommandMode::Shell,
+          &replacers,
+        )
+        .instrument(span)
+        .await
+        else {
+          unreachable!()
+        };
+        log
+      }
+      Err(log) => log,
     };
 
-    let span = info_span!("RunComposeRun", run_command);
-    let Some(log) = run_komodo_command_with_sanitization(
-      "Compose Run",
-      run_command,
-      CommandOptions::default().path(run_directory.as_path()),
-      KomodoCommandMode::Shell,
-      &replacers,
-    )
-    .instrument(span)
-    .await
-    else {
-      unreachable!()
-    };
+    // Compose has read the run env by the time it returns,
+    // also with `--detach`.
+    if let Some(run_env) = run_env {
+      run_env.remove().await;
+      if !log.success && log.stderr.contains("--env-from-file") {
+        log.stderr.push_str(
+          "\n\nThe run env is passed with 'docker compose run --env-from-file', which needs docker compose v2.34.0 or newer. Update docker compose on the host to run with an env.",
+        );
+      }
+    }
 
     Ok(log)
   }
+}
+
+/// The run env of a [ComposeRun], in a file only the Periphery
+/// user can read, passed to compose with `--env-from-file`.
+/// Like the build secrets, the file is outside the run directory,
+/// and removed after the run.
+struct RunEnvFile {
+  dir: PathBuf,
+}
+
+impl RunEnvFile {
+  const FILE_NAME: &str = "run.env";
+
+  async fn write(
+    env: HashMap<String, String>,
+  ) -> anyhow::Result<Self> {
+    let contents = run_env_file_contents(env)?;
+    let dir = std::env::temp_dir()
+      .join(format!("komodo-run-env-{}", random_string(16)));
+    tokio::fs::create_dir_all(&dir).await.with_context(|| {
+      format!("Failed to create run env directory {dir:?}")
+    })?;
+    let file = RunEnvFile { dir };
+    let res = async {
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(
+          &file.dir,
+          std::fs::Permissions::from_mode(0o700),
+        )
+        .await
+        .context("Failed to set run env directory permissions")?;
+      }
+      mogh_secret_file::write_async(file.path(), contents)
+        .await
+        .context("Failed to write run env file")
+    }
+    .await;
+    match res {
+      Ok(()) => Ok(file),
+      Err(e) => {
+        file.remove().await;
+        Err(e)
+      }
+    }
+  }
+
+  fn path(&self) -> PathBuf {
+    self.dir.join(Self::FILE_NAME)
+  }
+
+  async fn remove(self) {
+    if let Err(e) = tokio::fs::remove_dir_all(&self.dir).await {
+      warn!(
+        "Failed to clean up run env directory {:?} | {e:?}",
+        self.dir
+      );
+    }
+  }
+}
+
+/// The run env as an env file: each value double quoted, with the
+/// characters the compose dotenv parser treats specially inside
+/// double quotes escaped (`\`, `"`, `$`, and line breaks / tabs), so
+/// compose sets each value exactly as given, without expanding it.
+/// Sorted by key, so the file doesn't depend on the map order.
+fn run_env_file_contents(
+  env: HashMap<String, String>,
+) -> anyhow::Result<String> {
+  let mut env = env.into_iter().collect::<Vec<_>>();
+  env.sort();
+  let mut contents = String::new();
+  for (key, value) in env {
+    // The variable names the compose dotenv parser accepts.
+    if key.is_empty()
+      || !key.chars().all(|c| {
+        c.is_alphanumeric()
+          || matches!(c, '_' | '.' | '-' | '[' | ']')
+      })
+    {
+      return Err(anyhow!(
+        "Invalid run env variable name {key:?}. Only letters, numbers and _ . - [ ] are allowed."
+      ));
+    }
+    contents.push_str(&key);
+    contents.push_str("=\"");
+    for c in value.chars() {
+      match c {
+        '\\' => contents.push_str("\\\\"),
+        '"' => contents.push_str("\\\""),
+        '$' => contents.push_str("\\$"),
+        '\n' => contents.push_str("\\n"),
+        '\r' => contents.push_str("\\r"),
+        '\t' => contents.push_str("\\t"),
+        c => contents.push(c),
+      }
+    }
+    contents.push_str("\"\n");
+  }
+  Ok(contents)
 }
 
 fn env_file_args(
@@ -1095,4 +1231,43 @@ fn escaped_services(services: &[String]) -> String {
     .map(|service| escape(service.into()))
     .collect::<Vec<_>>()
     .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn run_env_file_keeps_values_as_given() {
+    let env = HashMap::from(
+      [
+        ("PLAIN", "value"),
+        ("QUOTES", r#"say "hi", it's 'quoted'"#),
+        ("DOLLARS", "pa$$word $HOME ${HOME:-x} $"),
+        ("BACKSLASHES", r"C:\path\ \n \$ \"),
+        ("LINES", "line 1\nline 2\r\n\ttabbed"),
+        ("COMMENT", "a # b"),
+        ("EMPTY", ""),
+        ("unicode_ключ.v-1[0]", "värde"),
+      ]
+      .map(|(k, v)| (k.to_string(), v.to_string())),
+    );
+    let contents = run_env_file_contents(env.clone()).unwrap();
+    // Read back the way compose reads it.
+    let mut parsed = Vec::new();
+    environment::parse_env(&contents, &mut parsed, &|_| None)
+      .unwrap();
+    assert_eq!(parsed.into_iter().collect::<HashMap<_, _>>(), env);
+    // One line per variable, sorted by name.
+    assert_eq!(contents.lines().count(), env.len());
+    assert!(contents.starts_with("BACKSLASHES="));
+  }
+
+  #[test]
+  fn run_env_file_refuses_invalid_names() {
+    for key in ["", "A B", "A=B", "A\nB=c", "BASH_FUNC_x%%", "$A"] {
+      let env = HashMap::from([(key.to_string(), String::from("x"))]);
+      assert!(run_env_file_contents(env).is_err(), "{key:?}");
+    }
+  }
 }

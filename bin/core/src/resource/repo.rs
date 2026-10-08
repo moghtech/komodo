@@ -4,7 +4,7 @@ use anyhow::Context;
 use database::encryption::FieldId;
 use database::mungos::{
   find::find_collect,
-  mongodb::{Collection, bson::doc, options::FindOneOptions},
+  mongodb::{Collection, bson::doc, options::FindOptions},
 };
 use formatting::format_serror;
 use indexmap::IndexSet;
@@ -27,14 +27,14 @@ use periphery_client::api::git::DeleteRepo;
 use crate::{
   config::core_config,
   encryption::REPO_WEBHOOK_SECRET,
-  helpers::{periphery_client, repo_link},
+  helpers::{periphery_client, query::get_latest_update, repo_link},
   state::{
     action_states, all_resources_cache, db_client, repo_state_cache,
     repo_status_cache,
   },
 };
 
-use super::get_check_permissions;
+use super::{build::state_deciding_run, get_check_permissions};
 
 impl super::KomodoResource for Repo {
   type Config = RepoConfig;
@@ -333,34 +333,54 @@ pub async fn get_repo_state(id: &String) -> RepoState {
 
 async fn get_repo_state_from_db(id: &str) -> RepoState {
   async {
-    let state = db_client()
-      .updates
-      .find_one(doc! {
-        "target.type": "Repo",
-        "target.id": id,
-        "$or": [
-          { "operation": "CloneRepo" },
-          { "operation": "PullRepo" },
-          { "operation": "BuildRepo" },
-        ],
-      })
-      .with_options(
-        FindOneOptions::builder()
-          .sort(doc! { "start_ts": -1 })
-          .build(),
-      )
-      .await?
-      .map(|u| {
-        if u.success {
-          RepoState::Ok
-        } else {
-          RepoState::Failed
-        }
-      })
-      .unwrap_or(RepoState::Ok);
+    let ([latest, previous], cancel) = tokio::try_join!(
+      latest_2_repo_runs(id),
+      get_latest_update(
+        ResourceTargetVariant::Repo,
+        id,
+        Operation::CancelRepoBuild
+      ),
+    )?;
+    // A cancelled build shows the result before it, like a Build.
+    let state = match state_deciding_run(
+      [latest.as_ref(), previous.as_ref()],
+      cancel.as_ref(),
+      Operation::BuildRepo,
+    ) {
+      Some(run) if !run.success => RepoState::Failed,
+      // No clone / pull / build ever, should be fine
+      _ => RepoState::Ok,
+    };
     anyhow::Ok(state)
   }
   .await
   .inspect_err(|e| warn!("failed to get repo state for {id} | {e:#}"))
   .unwrap_or(RepoState::Unknown)
+}
+
+/// The latest two clones / pulls / builds of the Repo, newest first.
+async fn latest_2_repo_runs(
+  id: &str,
+) -> anyhow::Result<[Option<Update>; 2]> {
+  let mut runs = find_collect(
+    &db_client().updates,
+    doc! {
+      "target.type": "Repo",
+      "target.id": id,
+      "$or": [
+        { "operation": "CloneRepo" },
+        { "operation": "PullRepo" },
+        { "operation": "BuildRepo" },
+      ],
+    },
+    FindOptions::builder()
+      .sort(doc! { "start_ts": -1 })
+      .limit(2)
+      .build(),
+  )
+  .await
+  .context("failed to query for latest updates")?
+  // Taken from the front: a single run is the latest one.
+  .into_iter();
+  Ok([runs.next(), runs.next()])
 }
