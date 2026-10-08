@@ -576,10 +576,10 @@ mod tests {
       ),
       "services:\n  db:\n    environment:\n      PASSWORD: <DB_PASSWORD>\n      KEY: \"<API_KEY>\"\n"
     );
-    // The same placeholder the interpolator puts in logs.
+    // The same placeholder the logs get.
     assert_eq!(
       masker.mask("hunter2"),
-      svi::replace_in_string(
+      command::replace_secrets(
         "hunter2",
         &[(String::from("hunter2"), String::from("DB_PASSWORD"))]
       )
