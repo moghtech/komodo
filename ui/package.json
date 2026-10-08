@@ -28,7 +28,7 @@
     "jotai-family": "^1.1.0",
     "jotai-location": "^0.6.2",
     "komodo_client": "file:../client/core/ts",
-    "lucide-react": "^1.52.0",
+    "lucide-react": "^1.53.0",
     "mogh_auth_client": "^7.0.0",
     "mogh_supporter": "^1.0.0",
     "mogh_ui": "^3.1.2",
