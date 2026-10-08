@@ -28,7 +28,7 @@
 //! let update = client.execute(RunBuild { build: "test-build".to_string() }).await?:
 //! ```
 
-use std::{sync::OnceLock, time::Duration};
+use std::sync::OnceLock;
 
 use anyhow::Context;
 use api::read::GetVersion;
@@ -45,7 +45,10 @@ pub mod ws;
 #[cfg(feature = "utoipa")]
 pub mod openapi;
 
+mod poll;
 mod request;
+
+pub use poll::DEFAULT_POLL_TIMEOUT;
 
 /// &'static KomodoClient initialized from environment.
 pub fn komodo_client() -> &'static KomodoClient {
@@ -173,45 +176,5 @@ impl KomodoClient {
   ) -> Self {
     self.reqwest = reqwest;
     self
-  }
-
-  /// Poll an [Update][entities::update::Update] (returned by the `execute` calls) until the
-  /// [UpdateStatus][entities::update::UpdateStatus] is `Complete`, and then return it.
-  #[cfg(not(feature = "blocking"))]
-  pub async fn poll_update_until_complete(
-    &self,
-    update_id: impl Into<String>,
-  ) -> anyhow::Result<entities::update::Update> {
-    let update_id = update_id.into();
-    loop {
-      let update = self
-        .read(api::read::GetUpdate {
-          id: update_id.clone(),
-        })
-        .await?;
-      if update.status == entities::update::UpdateStatus::Complete {
-        return Ok(update);
-      }
-      tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-  }
-
-  /// Poll an [Update][entities::update::Update] (returned by the `execute` calls) until the
-  /// [UpdateStatus][entities::update::UpdateStatus] is `Complete`, and then return it.
-  #[cfg(feature = "blocking")]
-  pub fn poll_update_until_complete(
-    &self,
-    update_id: impl Into<String>,
-  ) -> anyhow::Result<entities::update::Update> {
-    let update_id = update_id.into();
-    loop {
-      let update = self.read(api::read::GetUpdate {
-        id: update_id.clone(),
-      })?;
-      if update.status == entities::update::UpdateStatus::Complete {
-        return Ok(update);
-      }
-      std::thread::sleep(Duration::from_millis(500));
-    }
   }
 }

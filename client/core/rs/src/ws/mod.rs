@@ -78,7 +78,7 @@ impl KomodoClient {
             return Ok(ws);
           } else {
             let _ = ws.close(None).await;
-            return Err(anyhow!("Failed to log in | {msg}"));
+            return Err(LoginRefused::from_reply(&msg).into());
           }
         }
         Some(tungstenite::Message::Close(_)) | None => {
@@ -89,5 +89,77 @@ impl KomodoClient {
         Some(_) => {}
       };
     }
+  }
+}
+
+/// Core's answer to a websocket login it refused:
+/// `[<status>]: <reason>`, eg. `[401 Unauthorized]: ...`.
+#[derive(Debug)]
+pub(crate) struct LoginRefused {
+  reply: String,
+  /// The http status of the refusal.
+  status: Option<u16>,
+}
+
+impl LoginRefused {
+  fn from_reply(reply: &str) -> LoginRefused {
+    let status = reply.strip_prefix('[').and_then(|rest| {
+      let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+      rest[..end].parse().ok()
+    });
+    LoginRefused {
+      reply: reply.to_string(),
+      status,
+    }
+  }
+
+  /// The reply Core sent.
+  pub(crate) fn reply(&self) -> &str {
+    &self.reply
+  }
+
+  /// Whether logging in again the same way would be refused the same
+  /// way: a 4xx refusal (eg. a deleted api key, a disabled user), but
+  /// for the timeout waiting for the login (408) and the rate limit
+  /// (429). Each refused login counts against Core's auth rate limit
+  /// for the client's ip, which then refuses every request from it.
+  pub(crate) fn is_final(&self) -> bool {
+    self.status.is_some_and(|status| {
+      (400..500).contains(&status) && !matches!(status, 408 | 429)
+    })
+  }
+}
+
+impl std::fmt::Display for LoginRefused {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "Failed to log in | {}", self.reply)
+  }
+}
+
+impl std::error::Error for LoginRefused {}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn login_refusals_retried_or_not() {
+    let refused = |reply| LoginRefused::from_reply(reply).is_final();
+    assert!(refused("[401 Unauthorized]: Invalid user credentials"));
+    assert!(refused("[403 Forbidden]: ip not allowed"));
+    assert!(refused("[400 Bad Request]: Invalid login message"));
+    assert!(!refused("[429 Too Many Requests]: Too many attempts"));
+    assert!(!refused("[408 Request Timeout]: Timed out"));
+    assert!(!refused(
+      "[503 Service Unavailable]: Service Unavailable"
+    ));
+    assert!(!refused("[500 Internal Server Error]: Server Error"));
+    assert!(!refused("Unexpected reply"));
+    assert_eq!(
+      LoginRefused::from_reply("[401 Unauthorized]: x").to_string(),
+      "Failed to log in | [401 Unauthorized]: x"
+    );
   }
 }

@@ -4,6 +4,7 @@ use komodo_client::{
   api::{read::ListAllContainers, terminal::InitTerminal},
   entities::{
     config::cli::args::terminal::{Attach, Connect, Exec},
+    docker::container::ContainerListItem,
     terminal::{
       ContainerTerminalMode, TerminalRecreateMode,
       TerminalResizeMessage, TerminalStdinMessage,
@@ -122,7 +123,7 @@ async fn get_server(
 
   let client = super::komodo_client().await?;
 
-  let mut containers = client
+  let containers = client
     .read(ListAllContainers {
       servers: Default::default(),
       tags: Default::default(),
@@ -135,36 +136,63 @@ async fn get_server(
     })
     .await?;
 
-  if containers.is_empty() {
+  server_for_container(container, containers)
+}
+
+/// The Server running the container named `container`, given the
+/// containers whose name contains it (the `terms` search matches
+/// substrings, case insensitively). Core connects the terminal to
+/// the container with exactly this name, so only those count, and
+/// the others are only listed as suggestions.
+fn server_for_container(
+  container: &str,
+  containers: Vec<ContainerListItem>,
+) -> anyhow::Result<String> {
+  let (exact, similar): (Vec<_>, Vec<_>) =
+    containers.into_iter().partition(|c| c.name == container);
+
+  if !exact.is_empty() {
+    let mut servers = exact
+      .into_iter()
+      .map(|c| {
+        c.server_name.context("Container doesn't have server_name")
+      })
+      .collect::<anyhow::Result<Vec<_>>>()?;
+    servers.sort();
+    servers.dedup();
+    if servers.len() == 1 {
+      return Ok(servers.remove(0));
+    }
+    let servers = servers
+      .iter()
+      .map(|name| format!("\t- {}", name.bold()))
+      .collect::<Vec<_>>()
+      .join("\n");
+    return Err(anyhow!(
+      "Containers named '{}' run on multiple Servers, choose one with --server:\n{servers}",
+      container.bold(),
+    ));
+  }
+
+  if similar.is_empty() {
     return Err(anyhow!(
       "Did not find any container matching {container}"
     ));
   }
 
-  if containers.len() == 1 {
-    return containers
-      .pop()
-      .context("Shouldn't happen")?
-      .server_name
-      .context("Container doesn't have server_name");
-  }
-
-  let mut servers = containers
+  let mut similar = similar
     .into_iter()
-    .flat_map(|container| container.server_name)
+    .map(|c| match c.server_name {
+      Some(server) => format!("\t- {} (on {server})", c.name.bold()),
+      None => format!("\t- {}", c.name.bold()),
+    })
     .collect::<Vec<_>>();
-  servers.sort();
-  servers.dedup();
-
-  let servers = servers
-    .iter()
-    .map(|name| format!("\t- {}", name.bold()))
-    .collect::<Vec<_>>()
-    .join("\n");
-
+  similar.sort();
+  similar.dedup();
   Err(anyhow!(
-    "Multiple containers matching '{}' on Servers:\n{servers}",
+    "No container named '{}'. Containers with similar names:\n{}",
     container.bold(),
+    similar.join("\n")
   ))
 }
 
@@ -374,5 +402,79 @@ async fn future_or_cancel<T, F: Future<Output = T>>(
   tokio::select! {
     res = fut => Some(res),
     _ = cancel.cancelled() => None
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn containers(
+    containers: &[(&str, &str)],
+  ) -> Vec<ContainerListItem> {
+    containers
+      .iter()
+      .map(|(name, server)| ContainerListItem {
+        name: name.to_string(),
+        server_name: Some(server.to_string()),
+        ..Default::default()
+      })
+      .collect()
+  }
+
+  #[test]
+  fn exact_name_wins_over_names_containing_it() {
+    let found = server_for_container(
+      "postgres",
+      containers(&[
+        ("postgres-backup", "server-b"),
+        ("postgres", "server-a"),
+        ("my-postgres", "server-a"),
+      ]),
+    )
+    .unwrap();
+    assert_eq!(found, "server-a");
+  }
+
+  #[test]
+  fn exact_name_on_several_servers_is_ambiguous() {
+    let e = server_for_container(
+      "postgres",
+      containers(&[
+        ("postgres", "server-a"),
+        ("postgres", "server-b"),
+        ("postgres-backup", "server-c"),
+      ]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("--server"), "{e}");
+    assert!(e.contains("server-a") && e.contains("server-b"), "{e}");
+    assert!(!e.contains("server-c"), "{e}");
+  }
+
+  #[test]
+  fn similar_names_are_only_suggested() {
+    let e = server_for_container(
+      "postgres",
+      containers(&[("postgres-backup", "server-a")]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("No container named"), "{e}");
+    assert!(e.contains("postgres-backup"), "{e}");
+    assert!(e.contains("server-a"), "{e}");
+    // The search is case insensitive, container names aren't.
+    assert!(
+      server_for_container(
+        "postgres",
+        containers(&[("Postgres", "server-a")])
+      )
+      .is_err()
+    );
+    let e = server_for_container("postgres", Vec::new())
+      .unwrap_err()
+      .to_string();
+    assert!(e.contains("Did not find any container"), "{e}");
   }
 }

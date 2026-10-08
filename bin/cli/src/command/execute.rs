@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use anyhow::anyhow;
 use colored::Colorize;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use komodo_client::{
@@ -165,11 +166,18 @@ pub async fn handle(
     ],
   );
 
+  // A failed execution is an error, so `km` exits non-zero
+  // and scripts / CI can tell.
   match res {
     Ok(ExecutionResult::Single(update)) => {
-      poll_update_until_complete(&update).await
+      if poll_update_until_complete(&update).await? {
+        Ok(())
+      } else {
+        Err(anyhow!("Execution failed"))
+      }
     }
     Ok(ExecutionResult::Batch(updates)) => {
+      let total = updates.len();
       let mut handles = updates
         .iter()
         .map(|update| async move {
@@ -179,31 +187,39 @@ pub async fn handle(
             }
             BatchExecutionResponseItem::Err(e) => {
               error!("{e:#?}");
-              Ok(())
+              Ok(false)
             }
           }
         })
         .collect::<FuturesUnordered<_>>();
+      let mut failed = 0;
       while let Some(res) = handles.next().await {
         match res {
-          Ok(()) => {}
+          Ok(true) => {}
+          Ok(false) => failed += 1,
           Err(e) => {
             error!("{e:#?}");
+            failed += 1;
           }
         }
       }
-      Ok(())
+      if failed == 0 {
+        Ok(())
+      } else {
+        Err(anyhow!("{failed} of {total} executions failed"))
+      }
     }
     Err(e) => {
       error!("{e:#?}");
-      Ok(())
+      Err(anyhow!("Execution request failed"))
     }
   }
 }
 
+/// Whether the execution succeeded.
 async fn poll_update_until_complete(
   update: &Update,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
   let link = if update.id.is_empty() {
     let (resource_type, id) = update.target.extract_variant_id();
     resource_link(&cli_config().host, resource_type, id)
@@ -229,5 +245,5 @@ async fn poll_update_until_complete(
       "EXECUTION FAILED".red(),
     );
   }
-  Ok(())
+  Ok(update.success)
 }

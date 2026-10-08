@@ -305,18 +305,6 @@ pub struct SystemCommand {
 }
 
 impl SystemCommand {
-  pub fn command(&self) -> Option<String> {
-    if self.is_none() {
-      None
-    } else {
-      Some(format!("cd {} && {}", self.path, self.command))
-    }
-  }
-
-  pub fn into_option(self) -> Option<SystemCommand> {
-    if self.is_none() { None } else { Some(self) }
-  }
-
   pub fn is_none(&self) -> bool {
     self.command.is_empty()
   }
