@@ -315,9 +315,9 @@ export var Timelength;
 (function (Timelength) {
     /** `1-sec` */
     Timelength["OneSecond"] = "1-sec";
-    /** `1-sec` */
+    /** `2-sec` */
     Timelength["TwoSeconds"] = "2-sec";
-    /** `1-sec` */
+    /** `3-sec` */
     Timelength["ThreeSeconds"] = "3-sec";
     /** `5-sec` */
     Timelength["FiveSeconds"] = "5-sec";

@@ -28,6 +28,7 @@ export type ReadResponses = {
     SearchSwarmServiceLog: Types.SearchSwarmServiceLogResponse;
     ListSwarmNetworks: Types.ListSwarmNetworksResponse;
     GetServersSummary: Types.GetServersSummaryResponse;
+    GetServerResourceCounts: Types.GetServerResourceCountsResponse;
     GetServer: Types.GetServerResponse;
     GetServerState: Types.GetServerStateResponse;
     GetPeripheryInformation: Types.GetPeripheryInformationResponse;

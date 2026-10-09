@@ -367,7 +367,7 @@
           ]
         },
         "passkey": {
-          "description": "Deprecated. Use private / public keys instead.\nAn optional override passkey to use\nto authenticate with periphery agent.\nIf this is empty, will use passkey in core config.",
+          "description": "Deprecated. Use private / public keys instead.\nThe passkey Core sends when this Server's Periphery asks for the\nlegacy passkey login (Periphery v1). There is no fallback: the\nCore config `passkey` is no longer used. Encrypted on the\ndatabase with Core's encryption key.",
           "type": [
             "string",
             "null"
@@ -5003,7 +5003,7 @@
       ]
     },
     "CreateSwarmSecret": {
-      "description": "`docker config create [OPTIONS] CONFIG file|-`\n\nhttps://docs.docker.com/reference/cli/docker/config/create/",
+      "description": "`docker secret create [OPTIONS] SECRET [file|-]`\n\nhttps://docs.docker.com/reference/cli/docker/secret/create/",
       "type": "object",
       "properties": {
         "swarm": {
@@ -5126,7 +5126,7 @@
       }
     },
     "RotateEncryptionKey": {
-      "description": "**Admin only.** Rotates the database encryption key\nwhen `encryption_key` is a `file:` path (the default).\nResponse: [Update].\n\nGenerates a new key, writes it to the key file, keeps the\nprevious key at `<key file>.old`, and re-encrypts every\nstored secret under the new key. Back up the new key file\nafterwards. The previous key at `<key file>.old` is needed to\nrestore database backups taken before the rotation.\n\nA key given directly in the config is rotated through the\nconfig instead: set `last_encryption_key` to the current key and\n`encryption_key` to the new one, then restart Core.\n\nOther Core replicas sharing the key file must be restarted\nafter the rotation.",
+      "description": "**Admin only.** Rotates the database encryption key\nwhen `encryption_key` is a `file:` path (the default).\nResponse: [Update].\n\nGenerates a new key, writes it to the key file, keeps the\nprevious key at `<key file>.old`, and re-encrypts every\nstored secret under the new key. Back up the new key file\nafterwards. The previous key at `<key file>.old` is needed to\nrestore database backups taken before the rotation.\n\nA key given directly in the config is rotated through the\nconfig instead: set `last_encryption_key` to the current key and\n`encryption_key` to the new one, then restart Core.",
       "type": "object"
     },
     "Sleep": {
@@ -6012,7 +6012,7 @@
           ]
         },
         "passkey": {
-          "description": "Deprecated. Use private / public keys instead.\nAn optional override passkey to use\nto authenticate with periphery agent.\nIf this is empty, will use passkey in core config.",
+          "description": "Deprecated. Use private / public keys instead.\nThe passkey Core sends when this Builder's Periphery asks for the\nlegacy passkey login (Periphery v1). There is no fallback: the\nCore config `passkey` is no longer used. Encrypted on the\ndatabase with Core's encryption key.",
           "type": [
             "string",
             "null"
@@ -6292,7 +6292,7 @@
       "type": "object",
       "properties": {
         "linked_repo": {
-          "description": "Choose a Komodo Repo (Resource) to source the sync files.",
+          "description": "Choose a Komodo Repo (Resource) to source the sync files.\nThe sync then follows wherever the Repo points, so Write on\nthe Repo is equivalent to Write on this sync (and so to Admin).",
           "type": [
             "string",
             "null"
@@ -6362,7 +6362,7 @@
           ]
         },
         "resource_path": {
-          "description": "The path of the resource file(s) to sync.\n - If Files on Host, this is relative to the configured `sync_directory` in core config.\n - If Git Repo based, this is relative to the root of the repo.\nCan be a specific file, or a directory containing multiple files / folders.\nSee [https://komo.do/docs/sync-resources](https://komo.do/docs/sync-resources) for more information.",
+          "description": "The path of the resource file(s) to sync.\n - If Files on Host, this is relative to the configured `sync_directory` in core config.\n - If Git Repo based, this is relative to the root of the repo.\nCan be a specific file, or a directory containing multiple files / folders.\nRequired for both: without a path nothing is read, which is a file error.\nSee [https://komo.do/docs/sync-resources](https://komo.do/docs/sync-resources) for more information.",
           "type": [
             "array",
             "null"
@@ -6380,6 +6380,13 @@
         },
         "delete": {
           "description": "Whether sync should delete resources\nnot declared in the resource files",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "allow_empty_delete": {
+          "description": "Lets a `delete` / `managed` sync whose files declare nothing it\nmanages (no resources, nor Variables / User Groups when it\nincludes those) run its delete pass anyway, deleting every\nresource, Variable and User Group it includes. Without it such a\nrun refuses the delete pass, and the pending view shows why: an\nempty file, a file renamed or moved away from the resource path,\nor an empty directory reads as nothing declared.\nDefault: false",
           "type": [
             "boolean",
             "null"
@@ -6634,7 +6641,7 @@
           "default": ""
         },
         "is_secret": {
-          "description": "If marked as secret, the variable value will be hidden in updates / logs.\nAdditionally the value will not be served in read requests by non admin users.\n\nNote that the value is NOT encrypted in the database, and will likely show up in database logs.\nThe security of these variables comes down to the security\nof the database (system level encryption, network isolation, etc.)",
+          "description": "If marked as secret, the variable value will be hidden in updates / logs.\nAdditionally the value will not be served in read requests by non admin users.\n\nThe value of a secret variable is encrypted on the database with\nCore's encryption key (see `encryption_key` in the Core config),\nso database backups hold it as ciphertext. The value of a plain\nvariable is stored as it is.",
           "type": "boolean",
           "default": false
         }

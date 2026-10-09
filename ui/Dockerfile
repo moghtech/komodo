@@ -11,6 +11,9 @@ ENV VITE_KOMODO_HOST=$VITE_KOMODO_HOST
 
 # Build the client, then the ui (which links it via `file:../client/core/ts`)
 RUN cd client/core/ts && npm ci && npm run build
+# The supporter badge compares supporter keys with the UI's release date:
+# `releaseDate` in ui/package.json, set with the version (never the day of
+# this build). The production build fails without it.
 RUN cd ui && npm ci && npm run build
 
 # Copy just the static ui to scratch image

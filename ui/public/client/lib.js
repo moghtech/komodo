@@ -1,7 +1,7 @@
-import { MoghAuthClient } from "npm:mogh_auth_client";
-import { clientError, KOMODO_EXIT_CODE, requestFailed, responseJson, terminal_methods, } from "./terminal.js";
+import { credentialHeaders, fetchJson, MoghAuthClient, } from "npm:mogh_auth_client@^8.0.0";
+import { clientError, KOMODO_EXIT_CODE, terminal_methods, } from "./terminal.js";
 import { UpdateStatus, } from "./types.js";
-export * as MoghAuth from "npm:mogh_auth_client";
+export * as MoghAuth from "npm:mogh_auth_client@^8.0.0";
 export * as Types from "./types.js";
 export { KOMODO_EXIT_CODE };
 /**
@@ -57,11 +57,12 @@ function errorResult(error) {
     return { error: String(error), trace: [] };
 }
 /**
- * The status of Core's reply to a failed websocket login,
- * which reads `[401]: ...`.
+ * The status of Core's reply to a failed websocket login, which reads
+ * `[<status> <reason>]: <error>`, eg.
+ * `[401 Unauthorized]: Invalid user credentials`.
  */
 function wsLoginFailureStatus(message) {
-    const status = /^\[(\d{3})\]/.exec(message)?.[1];
+    const status = /^\[(\d{3})\b/.exec(message)?.[1];
     return status ? Number(status) : undefined;
 }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -74,43 +75,35 @@ export class CancelToken {
         this.cancelled = true;
     }
 }
-/** Initialize a new client for Komodo */
+/**
+ * Initialize a new client for Komodo. The url may end with `/`
+ * (eg. `https://komodo.example.com/`): it is trimmed, the paths
+ * start with one.
+ */
 export function KomodoClient(url, options) {
+    url = url.replace(/\/+$/, "");
     const state = {
         jwt: options.type === "jwt" ? options.params.jwt : undefined,
         key: options.type === "api-key" ? options.params.key : undefined,
         secret: options.type === "api-key" ? options.params.secret : undefined,
     };
-    const auth = MoghAuthClient(url + "/auth", state.jwt);
-    /** Rejects with a [RequestError]. */
-    const request = async (path, type, params, method = "POST", signal) => {
-        let response;
-        try {
-            response = await fetch(`${url}${path}${type ? "/" + type : ""}`, {
-                method,
-                signal,
-                body: JSON.stringify(params),
-                headers: {
-                    ...(state.jwt
-                        ? {
-                            authorization: state.jwt,
-                        }
-                        : state.key && state.secret
-                            ? {
-                                "x-api-key": state.key,
-                                "x-api-secret": state.secret,
-                            }
-                            : {}),
-                    "content-type": "application/json",
-                },
-                credentials: "include",
-            });
-        }
-        catch (error) {
-            throw requestFailed(error);
-        }
-        return await responseJson(response);
-    };
+    // The api key too: `auth.manage` works for an api key client.
+    const auth = MoghAuthClient(url + "/auth", state);
+    /**
+     * Rejects with a [RequestError] (mogh_auth_client's `fetchJson`): a
+     * request with an api key follows no redirect, the api key would go
+     * along to wherever it points.
+     */
+    const request = async (path, type, params, method = "POST", signal) => await fetchJson(`${url}${path}${type ? "/" + type : ""}`, {
+        method,
+        signal,
+        body: JSON.stringify(params),
+        headers: {
+            ...credentialHeaders(state),
+            "content-type": "application/json",
+        },
+        credentials: "include",
+    });
     const getUser = async () => await request("/user", "", undefined, "GET");
     const read = async (type, params) => await request("/read", type, params);
     const write = async (type, params) => await request("/write", type, params);
@@ -203,9 +196,9 @@ export function KomodoClient(url, options) {
     const get_update_websocket = (handlers) => connect_update_websocket(handlers);
     /**
      * [get_update_websocket], also telling when Core refused the
-     * credentials (`[401]` / `[403]` login reply) or the user
-     * (`INVALID_USER`), rather than failing the login otherwise
-     * (eg. `[429]` / `[500]`).
+     * credentials (a `[401 Unauthorized]: ...` / `[403 Forbidden]: ...`
+     * login reply) or the user (`INVALID_USER`), rather than failing
+     * the login otherwise (eg. `[429 Too Many Requests]: ...`).
      */
     const connect_update_websocket = ({ on_update, on_login, on_open, on_close, on_invalid_user, on_refused, }) => {
         const ws = new WebSocket(url.replace("http", "ws") + "/ws/update");
@@ -236,16 +229,17 @@ export function KomodoClient(url, options) {
                 message = JSON.parse(data);
             }
             catch {
-                // eg. the "[401]: ..." login failure text
+                // eg. the "[401 Unauthorized]: ..." login failure text
                 const status = wsLoginFailureStatus(String(data));
-                if (status === 401 || status === 403)
-                    on_refused?.();
+                if (status === 401 || status === 403) {
+                    on_refused?.(status, String(data));
+                }
                 return on_invalid_user?.(String(data));
             }
             // Control frame sent by Core before it closes the socket
             // when the user is no longer valid (disabled / deleted).
             if (message?.type === "INVALID_USER") {
-                on_refused?.();
+                on_refused?.(undefined, String(message.msg ?? "INVALID_USER"));
                 return on_invalid_user?.(message.msg);
             }
             if (!message?.target || !message?.operation)
@@ -261,22 +255,23 @@ export function KomodoClient(url, options) {
         while (true) {
             if (cancel.cancelled) {
                 on_cancel?.();
-                return;
+                return { type: "Cancelled" };
             }
             try {
-                // Whether Core refused the credentials (`[401]` / `[403]`)
-                // or the user (`INVALID_USER`). Logging in again would be
-                // refused too, and each refusal counts against Core's per IP
-                // auth rate limit, which every client on this IP shares.
-                let refused = false;
+                // Whether Core refused the credentials (`[401 Unauthorized]`
+                // / `[403 Forbidden]`) or the user (`INVALID_USER`). Logging
+                // in again would be refused too, and each refusal counts
+                // against Core's per IP auth rate limit, which every client
+                // on this IP shares.
+                let refused;
                 const ws = connect_update_websocket({
                     on_open,
                     on_login,
                     on_update,
                     on_close,
                     on_invalid_user,
-                    on_refused: () => {
-                        refused = true;
+                    on_refused: (status, message) => {
+                        refused = { status, message };
                     },
                 });
                 // The close event comes after every message Core sent before
@@ -297,14 +292,14 @@ export function KomodoClient(url, options) {
                     continue;
                 }
                 if (refused) {
-                    return;
+                    return { type: "Refused", ...refused };
                 }
                 if (retry) {
                     // Sleep for a bit before retrying connection to avoid spam.
                     await new Promise((resolve) => setTimeout(resolve, retry_timeout_ms));
                 }
                 else {
-                    return;
+                    return { type: "Closed" };
                 }
             }
             catch (error) {
@@ -314,7 +309,7 @@ export function KomodoClient(url, options) {
                     await new Promise((resolve) => setTimeout(resolve, retry_timeout_ms));
                 }
                 else {
-                    return;
+                    return { type: "Closed" };
                 }
             }
         }
@@ -427,10 +422,12 @@ export function KomodoClient(url, options) {
          * Subscribes to the update websocket with automatic reconnect loop.
          *
          * Note. Awaiting this method only finishes once cancelled, or once
-         * Core refuses the login (bad credentials, `[401]` / `[403]`) or
-         * the user (disabled / deleted, `INVALID_USER`), after calling
-         * `on_invalid_user`: logging in again would only be refused again,
-         * and count against Core's auth rate limit.
+         * Core refuses the login (bad credentials, `[401 Unauthorized]` /
+         * `[403 Forbidden]`) or the user (disabled / deleted,
+         * `INVALID_USER`), after calling `on_invalid_user`: logging in
+         * again would only be refused again, and count against Core's auth
+         * rate limit. It resolves with the reason ([UpdateSubscriptionEnd]),
+         * the refusal included.
          */
         subscribe_to_update_websocket,
         /**

@@ -1,26 +1,11 @@
 import path from "path";
-import dotenv from "dotenv";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv, UserConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { releaseDate } from "mogh_supporter/vite";
+import packageJson from "./package.json";
 
-dotenv.config({ path: ".env.development" });
-
-// The `YYYY-MM-DD` of this build, for the supporter badge: a key
-// covers the releases published up to a date, compared against the
-// build, never the clock. The release build sets KOMODO_RELEASE_DATE,
-// else it is the day of the build.
-const RELEASE_DATE =
-  process.env.KOMODO_RELEASE_DATE ?? new Date().toISOString().slice(0, 10);
-
-// https://vitejs.dev/config/
-export default defineConfig({
+const CONFIG: UserConfig = {
   plugins: [react()],
-  define: {
-    __RELEASE_DATE__: JSON.stringify(RELEASE_DATE),
-  },
-  server: {
-    allowedHosts: process.env.ALLOWED_HOSTS?.split(","),
-  },
   resolve: {
     alias: [
       { find: "@", replacement: path.resolve(import.meta.dirname, "./src") },
@@ -113,4 +98,28 @@ export default defineConfig({
       },
     },
   },
+};
+
+// https://vitejs.dev/config/
+export default defineConfig(({ mode }) => {
+  // The env files of this mode only (`.env.development` for the dev
+  // server), read without changing process.env. Vite puts every
+  // VITE_* of process.env into the bundle, so loading
+  // `.env.development` into process.env (as this config did) baked the
+  // dev VITE_KOMODO_HOST into production builds: their users then sent
+  // their logins and requests to that host.
+  const env = loadEnv(mode, process.cwd(), "");
+  return {
+    ...CONFIG,
+    define: {
+      // The release date the supporter badge compares keys with, never
+      // the clock: the `releaseDate` of package.json, bumped with the
+      // version, so a rebuild keeps it. A production build fails
+      // without one, the dev server falls back to today.
+      __RELEASE_DATE__: JSON.stringify(releaseDate({ mode, packageJson })),
+    },
+    server: {
+      allowedHosts: env.ALLOWED_HOSTS?.split(","),
+    },
+  };
 });

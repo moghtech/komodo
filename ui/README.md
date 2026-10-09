@@ -20,11 +20,25 @@ You can make a new file `.env.development` (gitignored) which holds:
 VITE_KOMODO_HOST=https://demo.komo.do
 ```
 You can point it to any Komodo host you like, including the demo.
+Only the dev server (`npm run dev`) reads it: a build (`npm run build`)
+always talks to the Core serving it.
 
 Now you can start the dev ui server:
 ```sh
 npm run dev
 ```
+
+## Tests
+
+```sh
+npm test
+```
+
+runs the node tests (`src/**/*.test.mjs`, `fix_public_client.test.mjs`)
+of the UI's pure modules: the log html, socket batching, filters,
+links, timezones, ... Node strips the types of the `.ts` modules they
+load, which have no `@/` imports for that reason. There is no browser
+test suite.
 
 ## Notes
 
