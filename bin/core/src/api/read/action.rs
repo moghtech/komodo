@@ -1,4 +1,3 @@
-use anyhow::Context;
 use komodo_client::{
   api::read::*,
   entities::{
@@ -13,9 +12,9 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::query::{get_action_state, get_all_tags},
-  permission::get_check_permissions,
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  state::{action_state_cache, action_states},
+  state::{action_state_cache, action_states, all_resources_cache},
 };
 
 use super::{ReadArgs, list_limit};
@@ -161,16 +160,13 @@ impl Resolve<ReadArgs> for GetActionsSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetActionsSummaryResponse> {
-    let actions = resource::list_full_for_user::<Action>(
-      Default::default(),
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let actions = cached_resources_for_user::<Action>(
+      &all,
       user,
       PermissionLevel::Read.into(),
-      &[],
     )
-    .await
-    .context("failed to get actions from db")?;
+    .await?;
 
     let mut res = GetActionsSummaryResponse::default();
 

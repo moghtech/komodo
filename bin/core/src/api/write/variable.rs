@@ -11,14 +11,15 @@ use reqwest::StatusCode;
 
 use crate::{
   helpers::{
-    query::{
-      get_stored_variable, get_variable, open_variable,
-      open_variable_or_redact, stored_variable_value,
-    },
+    status::conflict_on_duplicate,
     update::{add_update, make_update},
     validations::{validate_variable_name, validate_variable_value},
   },
   state::db_client,
+  variables::{
+    get_stored_variable, get_variable, open_variable,
+    open_variable_or_redact, stored_variable_value,
+  },
 };
 
 use super::WriteArgs;
@@ -68,6 +69,11 @@ impl Resolve<WriteArgs> for CreateVariable {
       .variables
       .insert_one(&variable)
       .await
+      .map_err(|e| {
+        conflict_on_duplicate(e, || {
+          format!("Variable '{}' already exists", variable.name)
+        })
+      })
       .context("Failed to create Variable on db")?;
 
     let mut update = make_update(

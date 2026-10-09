@@ -1,6 +1,5 @@
 use std::{
   collections::{HashMap, HashSet},
-  future::IntoFuture,
   time::Duration,
 };
 
@@ -8,10 +7,7 @@ use anyhow::{Context, anyhow};
 use database::mungos::{
   by_id::update_one_by_id,
   find::find_collect,
-  mongodb::{
-    bson::{doc, to_bson, to_document},
-    options::FindOneOptions,
-  },
+  mongodb::bson::{doc, to_bson},
 };
 use formatting::format_serror;
 use futures_util::future::join_all;
@@ -25,7 +21,8 @@ use komodo_client::{
     write::RefreshBuildCache,
   },
   entities::{
-    alert::{Alert, AlertData, SeverityLevel},
+    Operation, ResourceTarget,
+    alert::AlertData,
     all_logs_success,
     build::{Build, BuildConfig},
     builder::Builder,
@@ -39,28 +36,25 @@ use komodo_client::{
 };
 use mogh_resolver::Resolve;
 use periphery_client::api;
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::{
-  alert::send_alerts,
   api::write::WriteArgs,
   helpers::{
-    build_git_token,
-    builder::{cleanup_builder_instance, connect_builder_periphery},
+    builder::{
+      BuilderRun, cleanup_builder_instance,
+      connect_builder_periphery, end_builder_run,
+      validate_cancel_run,
+    },
     channel::build_cancel_channel,
-    query::{
-      VariablesAndSecrets, get_deployment_state,
-      get_variables_and_secrets,
-    },
+    git_token_for,
+    query::get_deployment_state,
     registry_token,
-    update::{
-      handle_resolve_result, init_execution_update, update_update,
-    },
+    update::update_update,
   },
   permission::get_check_permissions,
-  resource::{self, refresh_build_state_cache},
+  resource,
   state::{action_states, db_client},
+  variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
 
 use super::{ExecuteArgs, ExecuteRequest};
@@ -145,6 +139,10 @@ impl Resolve<ExecuteArgs> for RunBuild {
       return Err(anyhow!("Must attach builder to RunBuild").into());
     }
 
+    // Subscribed before the build is marked building (see
+    // [BuilderRun::subscribe]).
+    let mut run = BuilderRun::subscribe(build_cancel_channel());
+
     // get the action state for the build (or insert default).
     let action_state =
       action_states().build.get_or_insert_default(&build.id).await;
@@ -163,8 +161,13 @@ impl Resolve<ExecuteArgs> for RunBuild {
     update.version = build.config.version;
     update_update(update.clone()).await?;
 
-    let git_token =
-      build_git_token(&mut build, repo.as_mut()).await?;
+    let git_token = git_token_for(
+      &build.config.git_provider,
+      &build.config.git_account,
+      &mut build.config.git_https,
+      repo.as_mut(),
+    )
+    .await?;
 
     let registry_tokens =
       validate_account_extract_registry_tokens(&build).await?;
@@ -189,41 +192,23 @@ impl Resolve<ExecuteArgs> for RunBuild {
       Default::default()
     };
 
-    let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
-    let mut cancel_recv =
-      build_cancel_channel().receiver.resubscribe();
-    let build_id = build.id.clone();
-
     let builder =
       resource::get::<Builder>(&build.config.builder_id).await?;
 
-    tokio::spawn(async move {
-      let poll = async {
-        loop {
-          let (incoming_build_id, mut update) = tokio::select! {
-            _ = cancel_clone.cancelled() => return Ok(()),
-            id = cancel_recv.recv() => id?
-          };
-          if incoming_build_id == build_id {
-            update.push_simple_log("Cancel acknowledged", "The build cancellation has been queued, it may still take some time.");
-            update.finalize();
-            let id = update.id.clone();
-            if let Err(e) = update_update(update).await {
-              warn!("Failed to modify Update {id} on db | {e:#}");
-            }
-            cancel_clone.cancel();
-            return Ok(());
-          }
-        }
-        #[allow(unreachable_code)]
-        anyhow::Ok(())
-      };
-      tokio::select! {
-        _ = cancel_clone.cancelled() => {}
-        _ = poll => {}
-      }
+    run.listen(build.id.clone(), |cancel| {
+      cancel.push_simple_log(
+        "Cancel acknowledged",
+        "The build cancellation has been queued, it may still take some time.",
+      );
+      true
     });
+
+    let target = ResourceTarget::Build(build.id.clone());
+    let failure_alert = AlertData::BuildFailed {
+      id: build.id.clone(),
+      name: build.name.clone(),
+      version: build.config.version,
+    };
 
     // GET BUILDER PERIPHERY
     let (periphery, cleanup_data) = match connect_builder_periphery(
@@ -244,12 +229,11 @@ impl Resolve<ExecuteArgs> for RunBuild {
           "Get Builder",
           format_serror(&e.context("Failed to get Builder").into()),
         ));
-        // Stop the cancel listener, nothing is left to cancel.
-        cancel.cancel();
-        return handle_early_return(
-          update, build.id, build.name, false,
-        )
-        .await;
+        drop(action_guard);
+        return Ok(
+          end_builder_run(update, &target, false, failure_alert)
+            .await?,
+        );
       }
     };
 
@@ -258,26 +242,38 @@ impl Resolve<ExecuteArgs> for RunBuild {
         || !build.config.linked_repo.is_empty())
     {
       // PULL OR CLONE REPO
-      let res = tokio::select! {
-        res = periphery
-          .request(api::git::PullOrCloneRepo {
-            args: repo.as_ref().map(Into::into).unwrap_or((&build).into()),
-            git_token,
-            environment: Default::default(),
-            env_file_path: Default::default(),
-            on_clone: None,
-            on_pull: None,
-            skip_secret_interp: Default::default(),
-            replacers: Default::default(),
-          }) => res,
-        _ = cancel.cancelled() => {
-          debug!("Build cancelled during repo clone, cleaning up builder");
-          update.push_error_log("Build cancelled", String::from("Build cancelled during repo clone"));
-          cleanup_builder_instance(periphery, cleanup_data, &mut update)
-            .await;
-          debug!("Builder cleaned up");
-          return handle_early_return(update, build.id, build.name, true).await
-        },
+      let Some(res) = run
+        .race(periphery.request(api::git::PullOrCloneRepo {
+          args:
+            repo.as_ref().map(Into::into).unwrap_or((&build).into()),
+          git_token,
+          environment: Default::default(),
+          env_file_path: Default::default(),
+          on_clone: None,
+          on_pull: None,
+          skip_secret_interp: Default::default(),
+          replacers: Default::default(),
+        }))
+        .await
+      else {
+        debug!(
+          "Build cancelled during repo clone, cleaning up builder"
+        );
+        update.push_error_log(
+          "Build cancelled",
+          String::from("Build cancelled during repo clone"),
+        );
+        cleanup_builder_instance(
+          periphery,
+          cleanup_data,
+          &mut update,
+        )
+        .await;
+        drop(action_guard);
+        return Ok(
+          end_builder_run(update, &target, true, failure_alert)
+            .await?,
+        );
       };
 
       let commit_message = match res {
@@ -311,35 +307,50 @@ impl Resolve<ExecuteArgs> for RunBuild {
 
     if all_logs_success(&update.logs) {
       // RUN BUILD
-      let res = tokio::select! {
-        res = periphery
-          .request(api::build::Build {
-            build: build.clone(),
-            repo,
-            registry_tokens,
-            replacers: secret_replacers.into_iter().collect(),
-            // To push a commit hash tagged image
-            commit_hash: optional_string(&update.commit_hash),
-            // Unused for now
-            additional_tags: Default::default(),
-          }) => res.context("Failed at call to Periphery to build"),
-        _ = cancel.cancelled() => {
-          info!("Build cancelled during build, cleaning up builder");
-          if let Err(e) = periphery.request(api::build::CancelBuild {
-            id: build.id.clone()
+      let Some(res) = run
+        .race(periphery.request(api::build::Build {
+          build: build.clone(),
+          repo,
+          registry_tokens,
+          replacers: secret_replacers.into_iter().collect(),
+          // To push a commit hash tagged image
+          commit_hash: optional_string(&update.commit_hash),
+          // Unused for now
+          additional_tags: Default::default(),
+        }))
+        .await
+      else {
+        info!("Build cancelled during build, cleaning up builder");
+        if let Err(e) = periphery
+          .request(api::build::CancelBuild {
+            id: build.id.clone(),
           })
           .await
-          .context("Failed to cancel build execution on Server") {
-            update.push_error_log("Cancel Build", format_serror(&e.into()));
-          }
-          update.push_error_log("Build Cancelled", String::from("User cancelled build during image build step"));
-          cleanup_builder_instance(periphery, cleanup_data, &mut update)
-            .await;
-          return handle_early_return(update, build.id, build.name, true).await
-        },
+          .context("Failed to cancel build execution on Server")
+        {
+          update
+            .push_error_log("Cancel Build", format_serror(&e.into()));
+        }
+        update.push_error_log(
+          "Build Cancelled",
+          String::from(
+            "User cancelled build during image build step",
+          ),
+        );
+        cleanup_builder_instance(
+          periphery,
+          cleanup_data,
+          &mut update,
+        )
+        .await;
+        drop(action_guard);
+        return Ok(
+          end_builder_run(update, &target, true, failure_alert)
+            .await?,
+        );
       };
 
-      match res {
+      match res.context("Failed at call to Periphery to build") {
         Ok(logs) => {
           debug!("finished build");
           update.logs.extend(logs);
@@ -354,13 +365,9 @@ impl Resolve<ExecuteArgs> for RunBuild {
       };
     }
 
-    update.finalize();
-
-    let db = db_client();
-
-    if update.success {
+    if all_logs_success(&update.logs) {
       let _ = update_one_by_id(
-        &db.builds,
+        &db_client().builds,
         &build.id,
         doc! { "$set": {
           "config.version": to_bson(&build.config.version)
@@ -374,9 +381,6 @@ impl Resolve<ExecuteArgs> for RunBuild {
       .await;
     }
 
-    // stop the cancel listening task from going forever
-    cancel.cancel();
-
     // If building on temporary cloud server (AWS),
     // this will terminate the server.
     cleanup_builder_instance(periphery, cleanup_data, &mut update)
@@ -386,21 +390,6 @@ impl Resolve<ExecuteArgs> for RunBuild {
     // clients to requery action state
     drop(action_guard);
 
-    // Need to manually update the update before cache refresh,
-    // and before broadcast with add_update.
-    // The Err case of to_document should be unreachable,
-    // but will fail to update cache in that case.
-    if let Ok(update_doc) = to_document(&update) {
-      let _ = update_one_by_id(
-        &db.updates,
-        &update.id,
-        database::mungos::update::Update::Set(update_doc),
-        None,
-      )
-      .await;
-      refresh_build_state_cache().await;
-    }
-
     // Refresh cache before the final broadcast
     if let Err(e) = (RefreshBuildCache {
       build: build.name.clone(),
@@ -408,8 +397,8 @@ impl Resolve<ExecuteArgs> for RunBuild {
     .resolve(&WriteArgs { user: user.clone() })
     .await
     {
-      // The Update is already finalized: a failed cache refresh
-      // doesn't fail the build, so it doesn't mark the log failed.
+      // A failed cache refresh doesn't fail the build,
+      // so it doesn't mark the log failed.
       update.logs.push(Log {
         success: true,
         ..Log::error(
@@ -419,30 +408,14 @@ impl Resolve<ExecuteArgs> for RunBuild {
       });
     }
 
-    update_update(update.clone()).await?;
-
-    let Build { id, name, .. } = build;
+    let update =
+      end_builder_run(update, &target, false, failure_alert).await?;
 
     if update.success {
       // don't hold response up for user
+      let id = build.id;
       tokio::spawn(async move {
         handle_post_build_redeploy(&id).await;
-      });
-    } else {
-      let name = name.clone();
-      let target = update.target.clone();
-      let version = update.version;
-      tokio::spawn(async move {
-        let alert = Alert {
-          id: Default::default(),
-          target,
-          ts: komodo_timestamp(),
-          resolved_ts: Some(komodo_timestamp()),
-          resolved: true,
-          level: SeverityLevel::Warning,
-          data: AlertData::BuildFailed { id, name, version },
-        };
-        send_alerts(&[alert]).await
       });
     }
 
@@ -450,94 +423,18 @@ impl Resolve<ExecuteArgs> for RunBuild {
   }
 }
 
-#[instrument("HandleEarlyReturn", skip(update))]
-async fn handle_early_return(
-  mut update: Update,
-  build_id: String,
-  build_name: String,
-  is_cancel: bool,
-) -> mogh_error::Result<Update> {
-  update.finalize();
-  // Need to manually update the update before cache refresh,
-  // and before broadcast with add_update.
-  // The Err case of to_document should be unreachable,
-  // but will fail to update cache in that case.
-  if let Ok(update_doc) = to_document(&update) {
-    let _ = update_one_by_id(
-      &db_client().updates,
-      &update.id,
-      database::mungos::update::Update::Set(update_doc),
-      None,
-    )
-    .await;
-    refresh_build_state_cache().await;
-  }
-  update_update(update.clone()).await?;
-  if !update.success && !is_cancel {
-    let target = update.target.clone();
-    let version = update.version;
-    tokio::spawn(async move {
-      let alert = Alert {
-        id: Default::default(),
-        target,
-        ts: komodo_timestamp(),
-        resolved_ts: Some(komodo_timestamp()),
-        resolved: true,
-        level: SeverityLevel::Warning,
-        data: AlertData::BuildFailed {
-          id: build_id,
-          name: build_name,
-          version,
-        },
-      };
-      send_alerts(&[alert]).await
-    });
-  }
-  Ok(update.clone())
-}
-
 pub async fn validate_cancel_build(
   request: &ExecuteRequest,
 ) -> anyhow::Result<()> {
   if let ExecuteRequest::CancelBuild(req) = request {
     let build = resource::get::<Build>(&req.build).await?;
-
-    let db = db_client();
-
-    let (latest_build, latest_cancel) = tokio::try_join!(
-      db.updates
-        .find_one(doc! {
-          "operation": "RunBuild",
-          "target.id": &build.id,
-        },)
-        .with_options(
-          FindOneOptions::builder()
-            .sort(doc! { "start_ts": -1 })
-            .build()
-        )
-        .into_future(),
-      db.updates
-        .find_one(doc! {
-          "operation": "CancelBuild",
-          "target.id": &build.id,
-        },)
-        .with_options(
-          FindOneOptions::builder()
-            .sort(doc! { "start_ts": -1 })
-            .build()
-        )
-        .into_future()
-    )?;
-
-    match (latest_build, latest_cancel) {
-      (Some(build), Some(cancel))
-        if cancel.start_ts > build.start_ts =>
-      {
-        return Err(anyhow!("Build has already been cancelled"));
-      }
-      (None, _) => return Err(anyhow!("No build in progress")),
-      _ => {}
-    };
+    validate_cancel_run(
+      &ResourceTarget::Build(build.id),
+      Operation::RunBuild,
+      Operation::CancelBuild,
+      "Build",
+    )
+    .await?;
   }
   Ok(())
 }
@@ -644,34 +541,15 @@ async fn handle_post_build_redeploy(build_id: &str) {
         ]
         .contains(&state)
         {
-          let req = super::ExecuteRequest::Deploy(Deploy {
-            deployment: deployment.id.clone(),
-            stop_signal: None,
-            stop_time: None,
-          });
-          let user = auto_redeploy_user().to_owned();
-          let res = async {
-            let update = init_execution_update(&req, &user).await?;
-            let update_id = update.id.clone();
-            // Finalize the update on Err, it is not
-            // going through the /execute handler monitor.
-            handle_resolve_result(
-              Deploy {
-                deployment: deployment.id.clone(),
-                stop_signal: None,
-                stop_time: None,
-              }
-              .resolve(&ExecuteArgs {
-                user,
-                update,
-                task_id: Uuid::new_v4(),
-              })
-              .await
-              .map_err(|e| e.error),
-              &update_id,
-            )
-            .await
-          }
+          let res = super::run_inline(
+            Deploy {
+              deployment: deployment.id.clone(),
+              stop_signal: None,
+              stop_time: None,
+            },
+            super::ExecuteRequest::Deploy,
+            auto_redeploy_user(),
+          )
           .await;
           Some((deployment.id.clone(), res))
         } else {

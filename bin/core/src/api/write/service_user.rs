@@ -9,15 +9,19 @@ use komodo_client::{
 };
 use mogh_auth_client::api::manage::CreateApiKey;
 use mogh_auth_server::api::manage::api_key::create_api_key;
-use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
+use mogh_error::AddStatusCodeError as _;
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
   auth::KomodoAuthImpl,
   helpers::{
-    status::{NotFoundContext as _, request_object_id},
-    validations::validate_username,
+    status::{
+      NotFoundContext as _, is_duplicate_key, request_object_id,
+    },
+    user::{
+      check_can_make_credentials, check_new_username, username_taken,
+    },
   },
   state::db_client,
 };
@@ -44,9 +48,9 @@ impl Resolve<WriteArgs> for CreateServiceUser {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
+    check_can_make_credentials(user)?;
 
-    validate_username(&self.username)
-      .status_code(StatusCode::BAD_REQUEST)?;
+    check_new_username(&self.username).await?;
 
     let config = UserConfig::Service {
       description: self.description,
@@ -65,7 +69,15 @@ impl Resolve<WriteArgs> for CreateServiceUser {
       .users
       .insert_one(&user)
       .await
-      .context("failed to create service user on db")?
+      .map_err(|e| {
+        if is_duplicate_key(&e) {
+          username_taken()
+        } else {
+          anyhow::Error::from(e)
+            .context("failed to create service user on db")
+            .into()
+        }
+      })?
       .inserted_id
       .as_object_id()
       .context("inserted id is not object id")?
@@ -153,6 +165,7 @@ impl Resolve<WriteArgs> for CreateApiKeyForServiceUser {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
+    check_can_make_credentials(user)?;
 
     request_object_id(&self.user_id)?;
     let service_user =

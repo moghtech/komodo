@@ -2,6 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, anyhow};
 use encoding::Decode as _;
+use mogh_cache::CloneCache;
 use mogh_resolver::HasResponse;
 use periphery_client::api;
 use serde::{Serialize, de::DeserializeOwned};
@@ -10,19 +11,20 @@ use transport::channel::channel;
 use uuid::Uuid;
 
 use crate::{
-  connection::{
-    PeripheryConnection, PeripheryConnectionArgs, ResponseChannels,
-  },
+  connection::{PeripheryConnection, PeripheryConnectionArgs},
   state::periphery_connections,
 };
 
 pub mod terminal;
 
+/// Sends requests over the current connection of a Server (or
+/// Builder). It holds only the id: each request looks the connection
+/// up and registers its response channel on that same connection,
+/// which may have been replaced since the client was created.
 #[derive(Debug)]
 pub struct PeripheryClient {
   /// Usually the server id
   pub id: String,
-  pub responses: Arc<ResponseChannels>,
 }
 
 impl PeripheryClient {
@@ -45,11 +47,10 @@ impl PeripheryClient {
     };
 
     // Ensure the connection args are unchanged.
-    if args.matches(&connection.args) {
-      return Ok(PeripheryClient {
-        id,
-        responses: connection.responses.clone(),
-      });
+    if args.matches(&connection.args)
+      || connection.logged_in_key_still_accepted(args)
+    {
+      return Ok(PeripheryClient { id });
     }
 
     // The args have changed.
@@ -58,14 +59,10 @@ impl PeripheryClient {
       // Remove this connection, wait and see if client reconnects
       connections.remove(&id).await;
       tokio::time::sleep(Duration::from_millis(500)).await;
-      let connection = connections
-        .get(&id)
-        .await
-        .with_context(|| format!("Server {id} is not connected"))?;
-      Ok(PeripheryClient {
-        id,
-        responses: connection.responses.clone(),
-      })
+      if connections.get(&id).await.is_none() {
+        return Err(anyhow!("Server {id} is not connected"));
+      }
+      Ok(PeripheryClient { id })
     } else {
       // Core -> Periphery connection
       args.spawn_client_connection(id.clone(), insecure_tls).await
@@ -99,7 +96,14 @@ impl PeripheryClient {
 
     let channel_id = Uuid::new_v4();
     let (response_sender, mut response_receiever) = channel();
-    self.responses.insert(channel_id, response_sender).await;
+    // On the connection the request goes out on, where Periphery's
+    // response comes back.
+    let registered = RegisteredChannel::register(
+      connection.responses.clone(),
+      channel_id,
+      response_sender,
+    )
+    .await;
 
     if let Err(e) = connection
       .sender
@@ -113,7 +117,7 @@ impl PeripheryClient {
       .await
       .context("Failed to send request over channel")
     {
-      self.responses.remove(&channel_id).await;
+      registered.remove().await;
       return Err(e);
     }
 
@@ -139,8 +143,165 @@ impl PeripheryClient {
     }
     .await;
 
-    self.responses.remove(&channel_id).await;
+    registered.remove().await;
 
     res
+  }
+}
+
+/// A channel registered in a connection's channel map ([ResponseChannels],
+/// [TerminalChannels](crate::connection::TerminalChannels)), which
+/// takes it out again when dropped: also when the future waiting on
+/// it is dropped mid-request (a cancelled Build, a timeout around the
+/// request, an api handler whose client went away), which would
+/// otherwise leave it in the map for the life of the connection.
+pub struct RegisteredChannel<T: Clone + Send + Sync + 'static> {
+  channels: Arc<CloneCache<Uuid, T>>,
+  channel: Uuid,
+  removed: bool,
+}
+
+impl<T: Clone + Send + Sync + 'static> RegisteredChannel<T> {
+  pub async fn register(
+    channels: Arc<CloneCache<Uuid, T>>,
+    channel: Uuid,
+    sender: T,
+  ) -> Self {
+    channels.insert(channel, sender).await;
+    RegisteredChannel {
+      channels,
+      channel,
+      removed: false,
+    }
+  }
+
+  /// Takes the channel out of the map now.
+  pub async fn remove(mut self) {
+    self.channels.remove(&self.channel).await;
+    self.removed = true;
+  }
+}
+
+impl<T: Clone + Send + Sync + 'static> Drop for RegisteredChannel<T> {
+  fn drop(&mut self) {
+    if self.removed {
+      return;
+    }
+    // Dropping needs no runtime: then there is no map left to clean.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+      return;
+    };
+    let channels = self.channels.clone();
+    let channel = self.channel;
+    runtime.spawn(async move {
+      channels.remove(&channel).await;
+    });
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn requests_register_on_the_connection_they_send_on() {
+    use encoding::{
+      CastBytes as _, Encode as _, EncodedChannel,
+      EncodedJsonMessage, Response, WithChannel,
+    };
+    use komodo_client::entities::builder::UrlBuilderConfig;
+    use periphery_client::transport::{
+      ResponseMessage, TransportMessage,
+    };
+
+    let id = format!("server-{}", Uuid::new_v4());
+    let config = UrlBuilderConfig::default();
+    let args =
+      PeripheryConnectionArgs::from_url_builder(&id, &config, "");
+    let connections = periphery_connections();
+    let (_old, _old_receiver) =
+      connections.insert(id.clone(), args).await;
+    // Created while the first connection is current.
+    let client = PeripheryClient { id: id.clone() };
+
+    // Replaced by a fresh connection, without carrying its channel
+    // maps over (eg. removed first, as for changed inbound args).
+    connections.remove(&id).await;
+    let (new, mut new_receiver) =
+      connections.insert(id.clone(), args).await;
+    new.set_connected(true);
+
+    let request =
+      tokio::spawn(
+        async move { client.request(api::GetHealth {}).await },
+      );
+
+    // The request goes out on the new connection...
+    let message = tokio::time::timeout(
+      Duration::from_secs(5),
+      new_receiver.recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let TransportMessage::Request(message) =
+      message.decode().unwrap()
+    else {
+      panic!("expected a request");
+    };
+    let WithChannel { channel, .. } =
+      EncodedChannel::<Vec<u8>>::from_vec(message.into_vec())
+        .decode()
+        .unwrap();
+
+    // ...and its response, back on it, reaches the request.
+    let response = ResponseMessage::new(
+      channel,
+      Response::Ok(EncodedJsonMessage::from_vec(b"{}".to_vec()))
+        .encode(),
+    )
+    .encode()
+    .decode()
+    .unwrap();
+    new.handle_incoming_message(response).await;
+    tokio::time::timeout(Duration::from_secs(5), request)
+      .await
+      .expect("the response didn't reach the request")
+      .unwrap()
+      .unwrap();
+    assert!(new.responses.get(&channel).await.is_none());
+
+    connections.remove(&id).await;
+  }
+
+  #[tokio::test]
+  async fn a_dropped_registration_takes_its_channel_out() {
+    let channels = Arc::new(CloneCache::<Uuid, u8>::default());
+
+    let channel = Uuid::new_v4();
+    let registered =
+      RegisteredChannel::register(channels.clone(), channel, 1).await;
+    assert_eq!(channels.get(&channel).await, Some(1));
+    registered.remove().await;
+    assert_eq!(channels.get(&channel).await, None);
+
+    // Eg. the future of a request dropped while it waits.
+    let channel = Uuid::new_v4();
+    let request = async {
+      let _registered =
+        RegisteredChannel::register(channels.clone(), channel, 1)
+          .await;
+      std::future::pending::<()>().await;
+    };
+    let _ =
+      tokio::time::timeout(Duration::from_millis(10), request).await;
+    // Removed by a spawned task.
+    for _ in 0..100 {
+      if channels.get(&channel).await.is_none() {
+        return;
+      }
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the dropped registration left its channel");
   }
 }

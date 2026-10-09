@@ -2,43 +2,31 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use formatting::{Color, bold, colored, muted};
-use futures_util::future::join_all;
+use futures_util::{
+  FutureExt as _, StreamExt as _, stream::FuturesUnordered,
+};
 use komodo_client::{
   api::execute::*,
   entities::{
-    action::Action,
-    build::Build,
-    deployment::Deployment,
-    permission::PermissionLevel,
-    procedure::{Procedure, ProcedureStage},
-    repo::Repo,
-    resource::ResourceQuery,
-    stack::Stack,
-    update::Update,
+    action::Action, build::Build, deployment::Deployment,
+    permission::PermissionLevel, procedure::Procedure, repo::Repo,
+    resource::ResourceQuery, stack::Stack, update::Update,
     user::procedure_user,
   },
 };
 use mogh_resolver::Resolve;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::{
   api::{
-    execute::{ExecuteArgs, ExecuteRequest},
+    execute::{ExecuteRequest, run_inline},
     write::WriteArgs,
   },
   config::core_config,
+  helpers::{query::get_all_tags, update::update_update},
   resource::{
     KomodoResource, list_full_for_user_using_pattern, refused_stage,
-  },
-  state::all_resources_cache,
-};
-
-use super::{
-  query::get_all_tags,
-  update::{
-    handle_resolve_result, init_execution_update, update_update,
   },
 };
 
@@ -97,6 +85,7 @@ pub async fn execute_procedure(
       &procedure.id,
       &procedure.name,
       update,
+      &cancel,
     )
     .await
     .with_context(|| {
@@ -122,12 +111,19 @@ pub async fn execute_procedure(
   Ok(())
 }
 
+/// Runs the executions of a stage concurrently, each in a task of
+/// its own. A cancel of the Procedure stops the waiting: the
+/// executions still running go on to their end in the background,
+/// their own Updates recording them (stopping one half way would
+/// leave its Update In Progress and its work half done), while a
+/// Sleep stops at once.
 #[instrument("ExecuteProcedureStage", skip_all)]
 async fn execute_procedure_stage(
   _executions: Vec<Execution>,
   parent_id: &str,
   parent_name: &str,
   update: &Mutex<Update>,
+  cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
   let mut executions = Vec::with_capacity(_executions.capacity());
   // Expands the batch executions into their matching
@@ -166,75 +162,90 @@ async fn execute_procedure_stage(
     BatchPullStack,
     BatchDestroyStack,
   );
-  let futures = executions.into_iter().map(|execution| async move {
+
+  // The Update (with its whole log) is written once for the stage's
+  // starts, and once per batch of executions found finished: a batch
+  // stage over 50 Stacks wrote it 100 times, each a full rewrite and a
+  // broadcast every client refetches on.
+  let mut running = FuturesUnordered::new();
+  let mut started = Vec::with_capacity(executions.len());
+  for (index, execution) in executions.into_iter().enumerate() {
+    started
+      .push(format!("{}: Executing: {execution:?}", muted("INFO")));
     let now = Instant::now();
-    add_line_to_update(
-      update,
-      &format!("{}: Executing: {execution:?}", muted("INFO")),
-    )
-    .await;
-    let fail_log = format!(
-      "{}: Failed on {execution:?}",
-      colored("ERROR", Color::Red)
-    );
-    let res =
-      execute_execution(execution.clone(), parent_id, parent_name)
-        .await
-        .context(fail_log);
-    add_line_to_update(
-      update,
-      &format!(
+    let task = tokio::spawn(execute_execution(
+      execution.clone(),
+      parent_id.to_string(),
+      parent_name.to_string(),
+      cancel.clone(),
+    ));
+    running.push(async move { (index, execution, now, task.await) });
+  }
+  add_lines_to_update(update, started).await;
+
+  let mut results = Vec::with_capacity(running.len());
+  loop {
+    let next = tokio::select! {
+      next = running.next() => match next {
+        Some(finished) => finished,
+        None => break,
+      },
+      _ = cancel.cancelled() => {
+        return Err(anyhow!(
+          "Procedure cancelled during the stage. The {} execution(s) still running go on to their end, see their Updates.",
+          running.len()
+        ));
+      }
+    };
+    // With the others finished by now, in the same write.
+    let mut finished = vec![next];
+    while let Some(Some(next)) = running.next().now_or_never() {
+      finished.push(next);
+    }
+    let mut lines = Vec::with_capacity(finished.len());
+    for (index, execution, now, res) in finished {
+      lines.push(format!(
         "{}: {} execution in {:?}: {execution:?}",
         muted("INFO"),
         colored("Finished", Color::Green),
         now.elapsed()
-      ),
-    )
-    .await;
-    res
-  });
-  join_all(futures)
-    .await
-    .into_iter()
-    .collect::<anyhow::Result<Vec<_>>>()?;
-  Ok(())
+      ));
+      let res = res
+        .context("Execution task panicked")
+        .and_then(|res| res)
+        .with_context(|| {
+          format!(
+            "{}: Failed on {execution:?}",
+            colored("ERROR", Color::Red)
+          )
+        });
+      results.push((index, res));
+    }
+    add_lines_to_update(update, lines).await;
+  }
+
+  // The first failure in stage order.
+  results.sort_by_key(|(index, _)| *index);
+  results.into_iter().try_for_each(|(_, res)| res)
 }
 
 #[instrument(
   "ExecuteProcedureExecution",
-  skip(parent_id, parent_name)
+  skip(parent_id, parent_name, cancel)
 )]
 async fn execute_execution(
   execution: Execution,
   // used to prevent recursive procedure
-  parent_id: &str,
-  parent_name: &str,
+  parent_id: String,
+  parent_name: String,
+  cancel: CancellationToken,
 ) -> anyhow::Result<()> {
   let user = procedure_user().to_owned();
-  let task_id = Uuid::new_v4();
-  // Standard pattern: init update, resolve with ExecuteArgs, handle result.
+  // Each stage execution runs with an Update of its own.
   macro_rules! resolve_execute {
-    ($Variant:ident, $req:expr) => {{
-      let req = ExecuteRequest::$Variant($req);
-      let update = init_execution_update(&req, &user).await?;
-      let ExecuteRequest::$Variant(req) = req else {
-        unreachable!()
-      };
-      let update_id = update.id.clone();
-      handle_resolve_result(
-        req
-          .resolve(&ExecuteArgs {
-            user,
-            update,
-            task_id,
-          })
-          .await
-          .map_err(|e| e.error)
-          .context(concat!("Failed at ", stringify!($Variant))),
-        &update_id,
-      )
-      .await?
-    }};
+    ($Variant:ident, $req:expr) => {
+      run_inline($req, ExecuteRequest::$Variant, &user).await?
+    };
   }
 
   // Batch methods must be expanded in `execute_stage`.
@@ -272,7 +283,12 @@ async fn execute_execution(
       let duration = Duration::from_millis(
         u64::try_from(req.duration_ms).unwrap_or_default(),
       );
-      tokio::time::sleep(duration).await;
+      tokio::select! {
+        _ = tokio::time::sleep(duration) => {}
+        _ = cancel.cancelled() => {
+          return Err(anyhow!("Sleep cancelled with the Procedure"));
+        }
+      }
       Update {
         success: true,
         ..Default::default()
@@ -490,13 +506,41 @@ async fn execute_execution(
 
 /// ASSUMES FIRST LOG IS ALREADY CREATED
 async fn add_line_to_update(update: &Mutex<Update>, line: &str) {
+  add_lines_to_update(update, [line.to_string()]).await
+}
+
+/// Adds the `lines` to the Procedure's log, and writes its Update
+/// once for them. ASSUMES FIRST LOG IS ALREADY CREATED.
+async fn add_lines_to_update(
+  update: &Mutex<Update>,
+  lines: impl IntoIterator<Item = String>,
+) {
+  write_lines(update, lines, async |update| {
+    update_update(update).await
+  })
+  .await
+}
+
+/// [add_lines_to_update], writing with `write`. The lock is held
+/// across the write, so the snapshots are written in the order they
+/// were taken: the stored log never loses a line to an older
+/// snapshot written last.
+async fn write_lines(
+  update: &Mutex<Update>,
+  lines: impl IntoIterator<Item = String>,
+  write: impl AsyncFnOnce(Update) -> anyhow::Result<()>,
+) {
   let mut lock = update.lock().await;
+  let mut lines = lines.into_iter().peekable();
+  if lines.peek().is_none() {
+    return;
+  }
   let log = &mut lock.logs[0];
-  log.stdout.push('\n');
-  log.stdout.push_str(line);
-  let update = lock.clone();
-  drop(lock);
-  if let Err(e) = update_update(update).await {
+  for line in lines {
+    log.stdout.push('\n');
+    log.stdout.push_str(&line);
+  }
+  if let Err(e) = write(lock.clone()).await {
     error!("Failed to update an update during procedure | {e:#}");
   };
 }
@@ -654,128 +698,73 @@ impl ExtendBatch for BatchDestroyStack {
   }
 }
 
-pub fn replace_procedure_stage_ids_with_names(
-  stages: &mut Vec<ProcedureStage>,
-) {
-  let all = all_resources_cache().load();
-  for stage in stages {
-    for execution in &mut stage.executions {
-      // Replaces an id field on config with the resource name from `all`.
-      macro_rules! replace_id_with_name {
-          ($($Variant:ident => $field:ident, $collection:ident);* $(;)?) => {
-            match &mut execution.execution {
-              $(
-                Execution::$Variant(config) => {
-                  config.$field = all
-                    .$collection
-                    .get(&config.$field)
-                    .map(|r| r.name.clone())
-                    .unwrap_or_default();
-                }
-              )*
-              // SendAlert maps a Vec of alerter ids
-              Execution::SendAlert(config) => {
-                config.alerters = config
-                  .alerters
-                  .iter()
-                  .map(|alerter| {
-                    all
-                      .alerters
-                      .get(alerter)
-                      .map(|a| a.name.clone())
-                      .unwrap_or_default()
-                  })
-                  .collect();
-              }
-              // No-op variants
-              Execution::None(_)
-              | Execution::BatchRunProcedure(_)
-              | Execution::BatchRunAction(_)
-              | Execution::BatchRunBuild(_)
-              | Execution::BatchDeploy(_)
-              | Execution::BatchDestroyDeployment(_)
-              | Execution::BatchCloneRepo(_)
-              | Execution::BatchPullRepo(_)
-              | Execution::BatchBuildRepo(_)
-              | Execution::BatchDeployStack(_)
-              | Execution::BatchDeployStackIfChanged(_)
-              | Execution::BatchPullStack(_)
-              | Execution::BatchDestroyStack(_)
-              | Execution::ClearRepoCache(_)
-              | Execution::BackupCoreDatabase(_)
-              | Execution::GlobalAutoUpdate(_)
-              | Execution::RotateAllServerKeys(_)
-              | Execution::RotateCoreKeys(_)
-              | Execution::RotateEncryptionKey(_)
-              | Execution::Sleep(_) => {}
-            }
-          };
-        }
+#[cfg(test)]
+mod tests {
+  use std::time::Duration;
 
-      replace_id_with_name!(
-        RunProcedure => procedure, procedures;
-        CancelProcedure => procedure, procedures;
-        RunAction => action, actions;
-        CancelAction => action, actions;
-        RunBuild => build, builds;
-        CancelBuild => build, builds;
-        Deploy => deployment, deployments;
-        PullDeployment => deployment, deployments;
-        StartDeployment => deployment, deployments;
-        RestartDeployment => deployment, deployments;
-        PauseDeployment => deployment, deployments;
-        UnpauseDeployment => deployment, deployments;
-        StopDeployment => deployment, deployments;
-        DestroyDeployment => deployment, deployments;
-        CloneRepo => repo, repos;
-        PullRepo => repo, repos;
-        BuildRepo => repo, repos;
-        CancelRepoBuild => repo, repos;
-        StartContainer => server, servers;
-        RestartContainer => server, servers;
-        PauseContainer => server, servers;
-        UnpauseContainer => server, servers;
-        StopContainer => server, servers;
-        DestroyContainer => server, servers;
-        StartAllContainers => server, servers;
-        RestartAllContainers => server, servers;
-        PauseAllContainers => server, servers;
-        UnpauseAllContainers => server, servers;
-        StopAllContainers => server, servers;
-        PruneContainers => server, servers;
-        DeleteNetwork => server, servers;
-        PruneNetworks => server, servers;
-        DeleteImage => server, servers;
-        PruneImages => server, servers;
-        DeleteVolume => server, servers;
-        PruneVolumes => server, servers;
-        PruneDockerBuilders => server, servers;
-        PruneBuildx => server, servers;
-        PruneSystem => server, servers;
-        RunSync => sync, syncs;
-        CommitSync => sync, syncs;
-        DeployStack => stack, stacks;
-        DeployStackIfChanged => stack, stacks;
-        PullStack => stack, stacks;
-        StartStack => stack, stacks;
-        RestartStack => stack, stacks;
-        PauseStack => stack, stacks;
-        UnpauseStack => stack, stacks;
-        StopStack => stack, stacks;
-        DestroyStack => stack, stacks;
-        RunStackService => stack, stacks;
-        TestAlerter => alerter, alerters;
-        RemoveSwarmNodes => swarm, swarms;
-        UpdateSwarmNode => swarm, swarms;
-        RemoveSwarmStacks => swarm, swarms;
-        RemoveSwarmServices => swarm, swarms;
-        CreateSwarmConfig => swarm, swarms;
-        RotateSwarmConfig => swarm, swarms;
-        RemoveSwarmConfigs => swarm, swarms;
-        CreateSwarmSecret => swarm, swarms;
-        RotateSwarmSecret => swarm, swarms;
-        RemoveSwarmSecrets => swarm, swarms;
-      );
-    }
+  use komodo_client::api::execute::Sleep;
+
+  use super::*;
+
+  /// Lines are written in batches, and in the order they were added
+  /// even when the writes overlap: a write holds the log until its
+  /// snapshot is stored.
+  #[tokio::test]
+  async fn lines_are_written_in_batches_in_order() {
+    use komodo_client::entities::update::Log;
+    let update = Mutex::new(Update {
+      logs: vec![Log::simple(
+        "Execute procedure",
+        String::from("start"),
+      )],
+      ..Default::default()
+    });
+    let stored = Mutex::new(Vec::<String>::new());
+    let write = |delay: u64| {
+      let stored = &stored;
+      async move |update: Update| {
+        // The first write is the slowest to store.
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        stored.lock().await.push(update.logs[0].stdout.clone());
+        anyhow::Ok(())
+      }
+    };
+    tokio::join!(
+      write_lines(
+        &update,
+        [String::from("a"), String::from("b")],
+        write(50)
+      ),
+      async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        write_lines(&update, [String::from("c")], write(0)).await
+      },
+      // Nothing to add: no write.
+      write_lines(&update, [], write(0)),
+    );
+    assert_eq!(
+      *stored.lock().await,
+      ["start\na\nb", "start\na\nb\nc"]
+    );
+  }
+
+  /// CancelProcedure stops a Sleep stage at once.
+  #[tokio::test]
+  async fn a_cancel_stops_a_sleep() {
+    let cancel = CancellationToken::new();
+    let sleep = tokio::spawn(execute_execution(
+      Execution::Sleep(Sleep {
+        duration_ms: 3_600_000,
+      }),
+      String::from("procedure-id"),
+      String::from("procedure"),
+      cancel.clone(),
+    ));
+    cancel.cancel();
+    let res = tokio::time::timeout(Duration::from_secs(5), sleep)
+      .await
+      .expect("the sleep wasn't cancelled")
+      .unwrap();
+    assert!(res.is_err());
   }
 }

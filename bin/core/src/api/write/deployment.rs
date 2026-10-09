@@ -634,8 +634,10 @@ pub async fn check_deployment_for_update_inner(
 
     let run = async move {
       match execute::inner_handler(
+        // By id: by name, a rename meanwhile (the registry check
+        // takes a while) would deploy whichever Deployment has it.
         ExecuteRequest::Deploy(Deploy {
-          deployment: name.clone(),
+          deployment: id.clone(),
           stop_signal: None,
           stop_time: None,
         }),

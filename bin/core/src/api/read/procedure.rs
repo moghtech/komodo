@@ -1,4 +1,3 @@
-use anyhow::Context;
 use komodo_client::{
   api::read::*,
   entities::{
@@ -12,9 +11,11 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::query::{get_all_tags, get_procedure_state},
-  permission::get_check_permissions,
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  state::{action_states, procedure_state_cache},
+  state::{
+    action_states, all_resources_cache, procedure_state_cache,
+  },
 };
 
 use super::{ReadArgs, list_limit};
@@ -140,16 +141,13 @@ impl Resolve<ReadArgs> for GetProceduresSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetProceduresSummaryResponse> {
-    let procedures = resource::list_full_for_user::<Procedure>(
-      Default::default(),
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let procedures = cached_resources_for_user::<Procedure>(
+      &all,
       user,
       PermissionLevel::Read.into(),
-      &[],
     )
-    .await
-    .context("failed to get procedures from db")?;
+    .await?;
 
     let mut res = GetProceduresSummaryResponse::default();
 

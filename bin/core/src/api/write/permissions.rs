@@ -11,8 +11,21 @@ use database::mungos::{
 use komodo_client::{
   api::write::*,
   entities::{
-    ResourceTarget, ResourceTargetVariant, komodo_timestamp,
+    ResourceTarget, ResourceTargetVariant,
+    action::Action,
+    alerter::Alerter,
+    build::Build,
+    builder::Builder,
+    deployment::Deployment,
+    komodo_timestamp,
     permission::{UserTarget, UserTargetVariant},
+    procedure::Procedure,
+    repo::Repo,
+    server::Server,
+    stack::Stack,
+    swarm::Swarm,
+    sync::ResourceSync,
+    user::User,
   },
 };
 use mogh_error::{AddStatusCodeError as _, StatusCode};
@@ -20,10 +33,11 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::{
-    query::get_user,
+    query::{get_user, id_or_name_filter, id_or_username_filter},
     status::{NotFoundContext as _, request_object_id},
     user::lock_user,
   },
+  resource::{self, KomodoResource},
   state::db_client,
 };
 
@@ -39,6 +53,30 @@ use super::WriteArgs;
 /// until their next login there, which grants (and owns) it again.
 ///
 /// [UserExternalLogin::admin]: komodo_client::entities::user::UserExternalLogin::admin
+/// Whether a super admin may make `user` an admin (`admin`), or take
+/// it away. A disabled user can't be made one (enable it first), but
+/// can be demoted: the account of an admin suspected compromised is
+/// disabled first, then its admin taken away, without a window where
+/// it is enabled again.
+fn check_admin_change(
+  user: &User,
+  admin: bool,
+) -> mogh_error::Result<()> {
+  if admin && !user.enabled {
+    return Err(
+      anyhow!("User is disabled. Enable user first.")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if user.super_admin {
+    return Err(
+      anyhow!("Cannot update other super admins")
+        .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+  Ok(())
+}
+
 impl Resolve<WriteArgs> for UpdateUserAdmin {
   #[instrument(
     "UpdateUserAdmin",
@@ -69,19 +107,7 @@ impl Resolve<WriteArgs> for UpdateUserAdmin {
       .context("failed to query mongo for user")?
       .not_found_context("did not find user with given id")?;
 
-    if !user.enabled {
-      return Err(
-        anyhow!("User is disabled. Enable user first.")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    if user.super_admin {
-      return Err(
-        anyhow!("Cannot update other super admins")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
+    check_admin_change(&user, self.admin)?;
 
     if user.is_workload() {
       return Err(
@@ -394,19 +420,16 @@ impl Resolve<WriteArgs> for UpdatePermissionOnTarget {
   }
 }
 
-/// checks if inner id is actually a `name`, and replaces it with id if so.
+/// The id of the user / user group a permission is given to, named
+/// by id or (user)name (`404` when there is none).
 async fn extract_user_target_with_validation(
   user_target: &UserTarget,
-) -> mogh_error::Result<(UserTargetVariant, String)> {
+) -> anyhow::Result<(UserTargetVariant, String)> {
   match user_target {
     UserTarget::User(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "username": ident },
-      };
       let id = db_client()
         .users
-        .find_one(filter)
+        .find_one(id_or_username_filter(ident))
         .await
         .context("Failed to query db for users")?
         .not_found_context("No matching user found")?
@@ -414,13 +437,9 @@ async fn extract_user_target_with_validation(
       Ok((UserTargetVariant::User, id))
     }
     UserTarget::UserGroup(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
       let id = db_client()
         .user_groups
-        .find_one(filter)
+        .find_one(id_or_name_filter(ident))
         .await
         .context("Failed to query db for user_groups")?
         .not_found_context("No matching user_group found")?
@@ -430,168 +449,82 @@ async fn extract_user_target_with_validation(
   }
 }
 
-/// checks if inner id is actually a `name`, and replaces it with id if so.
+/// The id of the resource a permission is on, named by id or name
+/// (`404` when there is none).
 async fn extract_resource_target_with_validation(
   resource_target: &ResourceTarget,
-) -> mogh_error::Result<(ResourceTargetVariant, String)> {
-  match resource_target {
-    ResourceTarget::System(_) => {
-      let res = resource_target.extract_variant_id();
-      Ok((res.0, res.1.clone()))
+) -> anyhow::Result<(ResourceTargetVariant, String)> {
+  let (variant, ident) = resource_target.extract_variant_id();
+  let id = match variant {
+    ResourceTargetVariant::System => ident.clone(),
+    ResourceTargetVariant::Swarm => {
+      resolve_resource_id::<Swarm>(ident).await?
     }
-    ResourceTarget::Swarm(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .swarms
-        .find_one(filter)
-        .await
-        .context("Failed to query db for swarms")?
-        .not_found_context("No matching swarm found")?
-        .id;
-      Ok((ResourceTargetVariant::Swarm, id))
+    ResourceTargetVariant::Server => {
+      resolve_resource_id::<Server>(ident).await?
     }
-    ResourceTarget::Server(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .servers
-        .find_one(filter)
-        .await
-        .context("Failed to query db for servers")?
-        .not_found_context("No matching server found")?
-        .id;
-      Ok((ResourceTargetVariant::Server, id))
+    ResourceTargetVariant::Stack => {
+      resolve_resource_id::<Stack>(ident).await?
     }
-    ResourceTarget::Stack(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .stacks
-        .find_one(filter)
-        .await
-        .context("Failed to query db for stacks")?
-        .not_found_context("No matching stack found")?
-        .id;
-      Ok((ResourceTargetVariant::Stack, id))
+    ResourceTargetVariant::Deployment => {
+      resolve_resource_id::<Deployment>(ident).await?
     }
-    ResourceTarget::Deployment(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .deployments
-        .find_one(filter)
-        .await
-        .context("Failed to query db for deployments")?
-        .not_found_context("No matching deployment found")?
-        .id;
-      Ok((ResourceTargetVariant::Deployment, id))
+    ResourceTargetVariant::Build => {
+      resolve_resource_id::<Build>(ident).await?
     }
-    ResourceTarget::Build(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .builds
-        .find_one(filter)
-        .await
-        .context("Failed to query db for builds")?
-        .not_found_context("No matching build found")?
-        .id;
-      Ok((ResourceTargetVariant::Build, id))
+    ResourceTargetVariant::Repo => {
+      resolve_resource_id::<Repo>(ident).await?
     }
-    ResourceTarget::Repo(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .repos
-        .find_one(filter)
-        .await
-        .context("Failed to query db for repos")?
-        .not_found_context("No matching repo found")?
-        .id;
-      Ok((ResourceTargetVariant::Repo, id))
+    ResourceTargetVariant::Procedure => {
+      resolve_resource_id::<Procedure>(ident).await?
     }
-    ResourceTarget::Procedure(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .procedures
-        .find_one(filter)
-        .await
-        .context("Failed to query db for procedures")?
-        .not_found_context("No matching procedure found")?
-        .id;
-      Ok((ResourceTargetVariant::Procedure, id))
+    ResourceTargetVariant::Action => {
+      resolve_resource_id::<Action>(ident).await?
     }
-    ResourceTarget::Action(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .actions
-        .find_one(filter)
-        .await
-        .context("Failed to query db for actions")?
-        .not_found_context("No matching action found")?
-        .id;
-      Ok((ResourceTargetVariant::Action, id))
+    ResourceTargetVariant::ResourceSync => {
+      resolve_resource_id::<ResourceSync>(ident).await?
     }
-    ResourceTarget::ResourceSync(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .resource_syncs
-        .find_one(filter)
-        .await
-        .context("Failed to query db for resource syncs")?
-        .not_found_context("No matching resource sync found")?
-        .id;
-      Ok((ResourceTargetVariant::ResourceSync, id))
+    ResourceTargetVariant::Builder => {
+      resolve_resource_id::<Builder>(ident).await?
     }
-    ResourceTarget::Builder(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .builders
-        .find_one(filter)
-        .await
-        .context("Failed to query db for builders")?
-        .not_found_context("No matching builder found")?
-        .id;
-      Ok((ResourceTargetVariant::Builder, id))
+    ResourceTargetVariant::Alerter => {
+      resolve_resource_id::<Alerter>(ident).await?
     }
-    ResourceTarget::Alerter(ident) => {
-      let filter = match ObjectId::from_str(ident) {
-        Ok(id) => doc! { "_id": id },
-        Err(_) => doc! { "name": ident },
-      };
-      let id = db_client()
-        .alerters
-        .find_one(filter)
-        .await
-        .context("Failed to query db for alerters")?
-        .not_found_context("No matching alerter found")?
-        .id;
-      Ok((ResourceTargetVariant::Alerter, id))
+  };
+  Ok((variant, id))
+}
+
+async fn resolve_resource_id<T: KomodoResource>(
+  id_or_name: &str,
+) -> anyhow::Result<String> {
+  resource::get::<T>(id_or_name)
+    .await
+    .map(|resource| resource.id)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn user(enabled: bool, super_admin: bool) -> User {
+    User {
+      enabled,
+      admin: true,
+      super_admin,
+      ..Default::default()
     }
+  }
+
+  /// A disabled admin can be demoted (it couldn't: "Enable user
+  /// first"), not promoted; super admins are never changed here.
+  #[test]
+  fn disabled_users_are_demoted_not_promoted() {
+    check_admin_change(&user(false, false), false).unwrap();
+    let e =
+      check_admin_change(&user(false, false), true).unwrap_err();
+    assert_eq!(e.status, StatusCode::BAD_REQUEST);
+    check_admin_change(&user(true, false), true).unwrap();
+    let e = check_admin_change(&user(true, true), false).unwrap_err();
+    assert_eq!(e.status, StatusCode::FORBIDDEN);
   }
 }

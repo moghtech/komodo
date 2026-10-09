@@ -21,17 +21,12 @@ use komodo_client::{
     user::{action_user, procedure_user},
   },
 };
-use mogh_resolver::Resolve;
-use uuid::Uuid;
 
 use crate::{
   alert::send_alerts,
-  api::execute::{ExecuteArgs, ExecuteRequest},
+  api::execute::{ExecuteRequest, run_inline},
   config::core_config,
-  helpers::{
-    query::id_or_name_filter,
-    update::{handle_resolve_result, init_execution_update},
-  },
+  helpers::query::id_or_name_filter,
   resource::KomodoResource,
   state::db_client,
 };
@@ -97,49 +92,20 @@ pub fn spawn_schedule_executor() {
                     send_alerts(&[alert]).await
                   }
 
-                  let request =
-                    ExecuteRequest::RunAction(RunAction {
+                  // The Update is finalized inline, it is not
+                  // going through the /execute handler monitor.
+                  if let Err(e) = run_inline(
+                    RunAction {
                       action: id.clone(),
                       args: Default::default(),
-                    });
-                  let update = match init_execution_update(
-                    &request,
+                    },
+                    ExecuteRequest::RunAction,
                     action_user(),
                   )
                   .await
                   {
-                    Ok(update) => update,
-                    Err(e) => {
-                      error!(
-                        "Failed to make update for scheduled action run, action {id} is not being run | {e:#}"
-                      );
-                      return;
-                    }
-                  };
-
-                  let ExecuteRequest::RunAction(request) = request
-                  else {
-                    unreachable!()
-                  };
-
-                  let update_id = update.id.clone();
-                  // Finalize the update on Err, it is not
-                  // going through the /execute handler monitor.
-                  if let Err(e) = handle_resolve_result(
-                    request
-                      .resolve(&ExecuteArgs {
-                        user: action_user().to_owned(),
-                        update,
-                        task_id: Uuid::new_v4(),
-                      })
-                      .await
-                      .map_err(|e| e.error),
-                    &update_id,
-                  )
-                  .await
-                  {
                     warn!(
-                      "Scheduled action run on {id} failed | {e:?}"
+                      "Scheduled action run on {id} failed | {e:#}"
                     );
                   }
                 }
@@ -176,47 +142,19 @@ pub fn spawn_schedule_executor() {
                     send_alerts(&[alert]).await
                   }
 
-                  let request =
-                    ExecuteRequest::RunProcedure(RunProcedure {
+                  // The Update is finalized inline, it is not
+                  // going through the /execute handler monitor.
+                  if let Err(e) = run_inline(
+                    RunProcedure {
                       procedure: id.clone(),
-                    });
-                  let update = match init_execution_update(
-                    &request,
+                    },
+                    ExecuteRequest::RunProcedure,
                     procedure_user(),
                   )
                   .await
                   {
-                    Ok(update) => update,
-                    Err(e) => {
-                      error!(
-                        "Failed to make update for scheduled procedure run, procedure {id} is not being run | {e:#}"
-                      );
-                      return;
-                    }
-                  };
-
-                  let ExecuteRequest::RunProcedure(request) = request
-                  else {
-                    unreachable!()
-                  };
-                  let update_id = update.id.clone();
-                  // Finalize the update on Err, it is not
-                  // going through the /execute handler monitor.
-                  if let Err(e) = handle_resolve_result(
-                    request
-                      .resolve(&ExecuteArgs {
-                        user: procedure_user().to_owned(),
-                        update,
-                        task_id: Uuid::new_v4(),
-                      })
-                      .await
-                      .map_err(|e| e.error),
-                    &update_id,
-                  )
-                  .await
-                  {
                     warn!(
-                      "Scheduled procedure run on {id} failed | {e:?}"
+                      "Scheduled procedure run on {id} failed | {e:#}"
                     );
                   }
                 }

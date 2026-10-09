@@ -15,9 +15,8 @@ use database::mungos::{
 use komodo_client::{
   api::read::{GetUpdate, ListUpdates, ListUpdatesResponse},
   entities::{
-    Operation, ResourceTarget, Version,
     permission::PermissionLevel,
-    update::{Update, UpdateListItem, UpdateStatus},
+    update::{Update, UpdateListItem},
     user::User,
   },
 };
@@ -28,6 +27,7 @@ use crate::{
   helpers::{
     query::{user_query_error, user_query_max_time},
     status::{NotFoundContext as _, request_object_id},
+    update::UpdateListFields,
   },
   permission::{
     check_user_target_access, is_own_send_alert,
@@ -68,27 +68,6 @@ impl Resolve<ReadArgs> for ListUpdates {
 
     Ok(ListUpdatesResponse { updates, next_page })
   }
-}
-
-/// The fields of an [Update] its list item shows. Updates are
-/// listed without their logs and tomls, which can be megabytes.
-#[derive(Deserialize)]
-struct UpdateListFields {
-  #[serde(
-    rename = "_id",
-    with = "serde_helpers::hex_string_as_object_id"
-  )]
-  id: String,
-  operation: Operation,
-  start_ts: i64,
-  success: bool,
-  operator: String,
-  target: ResourceTarget,
-  status: UpdateStatus,
-  #[serde(default)]
-  version: Version,
-  #[serde(default)]
-  other_data: String,
 }
 
 /// Finds the Updates matching `filter` as list items, with the
@@ -155,26 +134,8 @@ pub async fn find_update_list_items(
   let updates = updates
     .into_iter()
     .map(|u| {
-      let username = if User::is_service_user(&u.operator) {
-        u.operator.clone()
-      } else {
-        usernames
-          .get(&u.operator)
-          .cloned()
-          .unwrap_or("unknown".to_string())
-      };
-      UpdateListItem {
-        username,
-        id: u.id,
-        operation: u.operation,
-        start_ts: u.start_ts,
-        success: u.success,
-        operator: u.operator,
-        target: u.target,
-        status: u.status,
-        version: u.version,
-        other_data: u.other_data,
-      }
+      let username = usernames.get(&u.operator).cloned();
+      u.into_list_item(username)
     })
     .collect();
 

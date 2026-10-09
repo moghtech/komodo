@@ -5,7 +5,7 @@ use aws_config::{BehaviorVersion, Region};
 use aws_sdk_ec2::{
   Client,
   types::{
-    BlockDeviceMapping, EbsBlockDevice,
+    BlockDeviceMapping, EbsBlockDevice, Instance,
     InstanceNetworkInterfaceSpecification, InstanceStateChange,
     InstanceStateName, InstanceStatus, InstanceType, ResourceType,
     Tag, TagSpecification,
@@ -67,7 +67,7 @@ async fn create_ec2_client(region: String) -> Client {
   Client::new(&config)
 }
 
-#[instrument("LaunchEc2Instance")]
+#[instrument("LaunchEc2Instance", skip(config))]
 pub async fn launch_ec2_instance(
   name: &str,
   config: &AwsBuilderConfig,
@@ -144,23 +144,82 @@ pub async fn launch_ec2_instance(
     .context("instance does not have instance_id")?
     .to_string();
 
+  let ip = terminate_on_err(
+    &instance_id,
+    wait_for_instance_ip(
+      &client,
+      instance,
+      &instance_id,
+      *use_public_ip,
+    ),
+    |instance_id| {
+      spawn_terminate_ec2_instance(region.clone(), instance_id)
+    },
+  )
+  .await?;
+
+  Ok(Ec2Instance { instance_id, ip })
+}
+
+/// Polls the launched instance until it is running,
+/// and returns the ip Core should reach Periphery on.
+async fn wait_for_instance_ip(
+  client: &Client,
+  instance: &Instance,
+  instance_id: &str,
+  use_public_ip: bool,
+) -> anyhow::Result<String> {
   for _ in 0..MAX_POLL_TRIES {
     let state_name =
-      get_ec2_instance_state_name(&client, &instance_id).await?;
+      get_ec2_instance_state_name(client, instance_id).await?;
     if state_name == Some(InstanceStateName::Running) {
-      let ip = if *use_public_ip {
-        get_ec2_instance_public_ip(&client, &instance_id).await?
+      let ip = if use_public_ip {
+        get_ec2_instance_public_ip(client, instance_id).await?
       } else {
         instance
           .private_ip_address()
           .ok_or(anyhow!("instance does not have private ip"))?
           .to_string()
       };
-      return Ok(Ec2Instance { instance_id, ip });
+      return Ok(ip);
     }
     tokio::time::sleep(Duration::from_secs(POLL_RATE_SECS)).await;
   }
   Err(anyhow!("instance not running after polling"))
+}
+
+/// Runs the steps which follow a successful launch. The instance
+/// exists (and bills) from the moment RunInstances answered, and an
+/// Err returned from here drops its id before the caller's build
+/// cleanup could see it, so on Err the instance is handed to
+/// `terminate` here, in one place, before the error is returned.
+pub async fn terminate_on_err<T>(
+  instance_id: &str,
+  steps: impl Future<Output = anyhow::Result<T>>,
+  terminate: impl FnOnce(String),
+) -> anyhow::Result<T> {
+  match steps.await {
+    Ok(res) => Ok(res),
+    Err(e) => {
+      terminate(instance_id.to_string());
+      Err(e.context(format!(
+        "Termination queued for builder instance {instance_id}"
+      )))
+    }
+  }
+}
+
+/// Terminates the instance in the background (with retries, and a
+/// Critical alert when every retry failed), so the build doesn't
+/// wait out the retry window.
+pub fn spawn_terminate_ec2_instance(
+  region: String,
+  instance_id: String,
+) {
+  tokio::spawn(async move {
+    let _ =
+      terminate_ec2_instance_with_retry(region, &instance_id).await;
+  });
 }
 
 const MAX_TERMINATION_TRIES: usize = 5;
@@ -332,5 +391,46 @@ fn handle_unknown_instance_type(
     Ok(instance_type)
   } else {
     Err(anyhow!("unknown InstanceType: {instance_type:?}"))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Mutex;
+
+  use super::*;
+
+  #[tokio::test]
+  async fn a_failed_step_after_launch_terminates_the_instance() {
+    let terminated = Mutex::new(Vec::new());
+    let res = terminate_on_err(
+      "i-0abc",
+      async {
+        anyhow::Result::<String>::Err(anyhow!(
+          "instance has no public ip"
+        ))
+      },
+      |instance_id| terminated.lock().unwrap().push(instance_id),
+    )
+    .await;
+    let e = res.unwrap_err();
+    assert_eq!(*terminated.lock().unwrap(), ["i-0abc"]);
+    let e = format!("{e:#}");
+    assert!(e.contains("instance has no public ip"), "{e}");
+    assert!(e.contains("i-0abc"), "{e}");
+  }
+
+  #[tokio::test]
+  async fn a_working_instance_is_not_terminated() {
+    let mut terminated = false;
+    let ip = terminate_on_err(
+      "i-0abc",
+      async { anyhow::Ok(String::from("10.0.0.5")) },
+      |_| terminated = true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ip, "10.0.0.5");
+    assert!(!terminated);
   }
 }

@@ -11,14 +11,19 @@ use database::mungos::{
 };
 use komodo_client::{
   api::write::*,
-  entities::{komodo_timestamp, user_group::UserGroup},
+  entities::{komodo_timestamp, user::User, user_group::UserGroup},
 };
 use mogh_error::AddStatusCodeError;
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
-  helpers::status::{NotFoundContext as _, request_object_id},
+  helpers::{
+    query::{id_or_name_filter, id_or_username_filter},
+    status::{
+      NotFoundContext as _, conflict_on_duplicate, request_object_id,
+    },
+  },
   state::db_client,
 };
 
@@ -54,8 +59,13 @@ impl Resolve<WriteArgs> for CreateUserGroup {
     let db = db_client();
     let id = db
       .user_groups
-      .insert_one(user_group)
+      .insert_one(&user_group)
       .await
+      .map_err(|e| {
+        conflict_on_duplicate(e, || {
+          format!("User group '{}' already exists", user_group.name)
+        })
+      })
       .context("failed to create UserGroup on db")?
       .inserted_id
       .as_object_id()
@@ -94,10 +104,15 @@ impl Resolve<WriteArgs> for RenameUserGroup {
     update_one_by_id(
       &db.user_groups,
       &self.id,
-      doc! { "$set": { "name": self.name } },
+      doc! { "$set": { "name": &self.name } },
       None,
     )
     .await
+    .map_err(|e| {
+      conflict_on_duplicate(e, || {
+        format!("User group '{}' already exists", self.name)
+      })
+    })
     .context("failed to rename UserGroup on db")?;
     let res = find_one_by_id(&db.user_groups, &self.id)
       .await
@@ -166,53 +181,13 @@ impl Resolve<WriteArgs> for AddUserToUserGroup {
     self,
     WriteArgs { user: admin }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
-    if !admin.admin {
-      return Err(
-        anyhow!("This call is admin only")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    let db = db_client();
-
-    let filter = match ObjectId::from_str(&self.user) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "username": &self.user },
-    };
-    let user = db
-      .users
-      .find_one(filter)
-      .await
-      .context("failed to query mongo for users")?
-      .not_found_context("no matching user found")?;
-
-    if user.is_workload() {
-      return Err(
-        anyhow!(
-          "The groups of a Workload user are defined by its trusted issuer rule."
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    let filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
-    db.user_groups
-      .update_one(
-        filter.clone(),
-        doc! { "$addToSet": { "users": &user.id } },
-      )
-      .await
-      .context("failed to add user to group on db")?;
-    let res = db
-      .user_groups
-      .find_one(filter)
-      .await
-      .context("failed to query db for UserGroups")?
-      .not_found_context("no user group with given id")?;
-    Ok(res)
+    change_membership(
+      admin,
+      &self.user_group,
+      &self.user,
+      Membership::Add,
+    )
+    .await
   }
 }
 
@@ -230,54 +205,79 @@ impl Resolve<WriteArgs> for RemoveUserFromUserGroup {
     self,
     WriteArgs { user: admin }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
-    if !admin.admin {
-      return Err(
-        anyhow!("This call is admin only")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    let db = db_client();
-
-    let filter = match ObjectId::from_str(&self.user) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "username": &self.user },
-    };
-    let user = db
-      .users
-      .find_one(filter)
-      .await
-      .context("failed to query mongo for users")?
-      .not_found_context("no matching user found")?;
-
-    if user.is_workload() {
-      return Err(
-        anyhow!(
-          "The groups of a Workload user are defined by its trusted issuer rule."
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    let filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
-    db.user_groups
-      .update_one(
-        filter.clone(),
-        doc! { "$pull": { "users": &user.id } },
-      )
-      .await
-      .context("failed to remove user from group on db")?;
-    let res = db
-      .user_groups
-      .find_one(filter)
-      .await
-      .context("failed to query db for UserGroups")?
-      .not_found_context("no user group with given id")?;
-    Ok(res)
+    change_membership(
+      admin,
+      &self.user_group,
+      &self.user,
+      Membership::Remove,
+    )
+    .await
   }
+}
+
+#[derive(Clone, Copy)]
+enum Membership {
+  Add,
+  Remove,
+}
+
+/// Add / RemoveUserFromUserGroup: the user (by id or username) joins
+/// or leaves the group (by id or name), which is returned. Admin
+/// only, and never a workload user, whose groups come from its
+/// trusted issuer rule.
+async fn change_membership(
+  admin: &User,
+  user_group: &str,
+  user: &str,
+  membership: Membership,
+) -> mogh_error::Result<UserGroup> {
+  if !admin.admin {
+    return Err(
+      anyhow!("This call is admin only")
+        .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+
+  let db = db_client();
+
+  let user = db
+    .users
+    .find_one(id_or_username_filter(user))
+    .await
+    .context("failed to query mongo for users")?
+    .not_found_context("no matching user found")?;
+
+  if user.is_workload() {
+    return Err(
+      anyhow!(
+        "The groups of a Workload user are defined by its trusted issuer rule."
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+
+  let (update, failed) = match membership {
+    Membership::Add => (
+      doc! { "$addToSet": { "users": &user.id } },
+      "failed to add user to group on db",
+    ),
+    Membership::Remove => (
+      doc! { "$pull": { "users": &user.id } },
+      "failed to remove user from group on db",
+    ),
+  };
+  let filter = id_or_name_filter(user_group);
+  db.user_groups
+    .update_one(filter.clone(), update)
+    .await
+    .context(failed)?;
+  let res = db
+    .user_groups
+    .find_one(filter)
+    .await
+    .context("failed to query db for UserGroups")?
+    .not_found_context("no user group with given id")?;
+  Ok(res)
 }
 
 impl Resolve<WriteArgs> for SetUsersInUserGroup {
@@ -316,10 +316,7 @@ impl Resolve<WriteArgs> for SetUsersInUserGroup {
       .map(|u| (u.username, u.id))
       .collect::<HashMap<_, _>>();
 
-    let filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
+    let filter = id_or_name_filter(&self.user_group);
 
     // Make sure all users are user ids.
     // Workload users memberships are defined by their
@@ -384,10 +381,7 @@ impl Resolve<WriteArgs> for SetEveryoneUserGroup {
 
     let db = db_client();
 
-    let filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
+    let filter = id_or_name_filter(&self.user_group);
     db.user_groups
       .update_one(
         filter.clone(),
@@ -402,5 +396,22 @@ impl Resolve<WriteArgs> for SetEveryoneUserGroup {
       .context("failed to query db for UserGroups")?
       .not_found_context("no user group with given id")?;
     Ok(res)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Refused before any lookup.
+  #[tokio::test]
+  async fn membership_changes_are_admin_only() {
+    let user = User::default();
+    for membership in [Membership::Add, Membership::Remove] {
+      let e = change_membership(&user, "group", "user", membership)
+        .await
+        .unwrap_err();
+      assert_eq!(e.status, StatusCode::FORBIDDEN);
+    }
   }
 }

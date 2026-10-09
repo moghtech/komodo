@@ -18,10 +18,8 @@ use komodo_client::{
     stack::StackState, swarm::SwarmState, update::Update,
   },
 };
-use mogh_error::AddStatusCodeError;
 use mogh_resolver::Resolve;
 use periphery_client::api;
-use reqwest::StatusCode;
 use tokio::sync::Mutex;
 
 use crate::{
@@ -34,10 +32,12 @@ use crate::{
   config::{core_config, core_keys},
   encryption::{self, KeptAt, RemainingValues, RotationReport},
   helpers::{
-    maintenance::key_rotation_lock, periphery_client,
-    query::find_swarm_or_server, update::update_update,
+    periphery_client, query::find_swarm_or_server,
+    update::update_update,
   },
-  resource::rotate_server_keys,
+  resource::{
+    ServerKeyRotation, key_rotation_lock, rotate_server_keys,
+  },
   state::{
     db_client, deployment_status_cache, server_status_cache,
     stack_status_cache, swarm_status_cache,
@@ -68,13 +68,6 @@ impl Resolve<ExecuteArgs> for ClearRepoCache {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if !user.admin {
-      return Err(
-        anyhow!("This method is admin only.")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
     let _lock = clear_repo_cache_lock()
       .try_lock()
       .context("Clear already in progress...")?;
@@ -151,13 +144,6 @@ impl Resolve<ExecuteArgs> for BackupCoreDatabase {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if !user.admin {
-      return Err(
-        anyhow!("This method is admin only.")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
     let _lock = backup_database_lock()
       .try_lock()
       .context("Backup already in progress...")?;
@@ -215,13 +201,6 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if !user.admin {
-      return Err(
-        anyhow!("This method is admin only.")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
     let _lock = global_update_lock()
       .try_lock()
       .context("Global update already in progress...")?;
@@ -251,8 +230,6 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
         .await
         .context("Failed to query for stacks from database")?;
 
-    let server_status_cache = server_status_cache();
-    let swarm_status_cache = swarm_status_cache();
     let stack_status_cache = stack_status_cache();
 
     // Will be edited later at update.logs[0]
@@ -276,34 +253,8 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
         &servers,
       )?;
 
-      // Ensure server / swarm is reachable
-      match &swarm_or_server {
-        SwarmOrServer::None => continue,
-        SwarmOrServer::Server(server) => {
-          if !server_status_cache
-            .get(&server.id)
-            .await
-            .map(|s| matches!(s.state, ServerState::Ok))
-            .unwrap_or_default()
-          {
-            continue;
-          }
-        }
-        SwarmOrServer::Swarm(swarm) => {
-          if !swarm_status_cache
-            .get(&swarm.id)
-            .await
-            .map(|s| {
-              matches!(
-                s.state,
-                SwarmState::Healthy | SwarmState::Unhealthy
-              )
-            })
-            .unwrap_or_default()
-          {
-            continue;
-          }
-        }
+      if !reachable(&swarm_or_server).await {
+        continue;
       }
 
       let check = check_stack_for_update_inner(
@@ -359,34 +310,8 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
         &servers,
       )?;
 
-      // Ensure server / swarm is reachable
-      match &swarm_or_server {
-        SwarmOrServer::None => continue,
-        SwarmOrServer::Server(server) => {
-          if !server_status_cache
-            .get(&server.id)
-            .await
-            .map(|s| matches!(s.state, ServerState::Ok))
-            .unwrap_or_default()
-          {
-            continue;
-          }
-        }
-        SwarmOrServer::Swarm(swarm) => {
-          if !swarm_status_cache
-            .get(&swarm.id)
-            .await
-            .map(|s| {
-              matches!(
-                s.state,
-                SwarmState::Healthy | SwarmState::Unhealthy
-              )
-            })
-            .unwrap_or_default()
-          {
-            continue;
-          }
-        }
+      if !reachable(&swarm_or_server).await {
+        continue;
       }
 
       let name = deployment.name.clone();
@@ -423,6 +348,27 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
   }
 }
 
+/// Whether GlobalAutoUpdate checks the Stacks / Deployments on the
+/// target: a Server which is Ok, or a Swarm which answers (Healthy
+/// or Unhealthy).
+async fn reachable(swarm_or_server: &SwarmOrServer) -> bool {
+  match swarm_or_server {
+    SwarmOrServer::None => false,
+    SwarmOrServer::Server(server) => server_status_cache()
+      .get(&server.id)
+      .await
+      .map(|s| matches!(s.state, ServerState::Ok))
+      .unwrap_or_default(),
+    SwarmOrServer::Swarm(swarm) => swarm_status_cache()
+      .get(&swarm.id)
+      .await
+      .map(|s| {
+        matches!(s.state, SwarmState::Healthy | SwarmState::Unhealthy)
+      })
+      .unwrap_or_default(),
+  }
+}
+
 fn auto_update_check_timed_out() -> anyhow::Error {
   anyhow!(
     "Still running after {AUTO_UPDATE_CHECK_TIMEOUT:?}, moved on without waiting for it"
@@ -449,13 +395,6 @@ impl Resolve<ExecuteArgs> for RotateAllServerKeys {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if !user.admin {
-      return Err(
-        anyhow!("This method is admin only.")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
     let _lock = key_rotation_lock()
       .try_lock()
       .context("Key rotation already in progress...")?;
@@ -519,10 +458,17 @@ impl Resolve<ExecuteArgs> for RotateAllServerKeys {
         _ => {}
       }
       match rotate_server_keys(&server).await {
-        Ok(_) => {
+        Ok(ServerKeyRotation::Rotated(_)) => {
           let _ = write!(
             &mut log,
             "\nRotated keys for {} ✅",
+            bold(&server.name)
+          );
+        }
+        Ok(ServerKeyRotation::NotRotatable) => {
+          let _ = write!(
+            &mut log,
+            "\nSkipping {}: Private Key Given Inline ⚙️",
             bold(&server.name)
           );
         }
@@ -568,13 +514,6 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if !user.admin {
-      return Err(
-        anyhow!("This method is admin only.")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
     let _lock = key_rotation_lock()
       .try_lock()
       .context("Key rotation already in progress...")?;
@@ -617,6 +556,9 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
       );
     }
 
+    // Sent along, so each Periphery rewrites the pin holding
+    // this Core's key, not another Core's.
+    let previous_public_key = core_keys.load().public.to_string();
     let public_key = core_keys.rotate().await?.into_inner();
 
     info!("New Public Key: {public_key}");
@@ -671,6 +613,7 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
       let res = periphery
         .request(api::keys::RotateCorePublicKey {
           public_key: public_key.clone(),
+          previous_public_key: Some(previous_public_key.clone()),
         })
         .await;
       match res {
@@ -724,13 +667,6 @@ impl Resolve<ExecuteArgs> for RotateEncryptionKey {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if !user.admin {
-      return Err(
-        anyhow!("This method is admin only.")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
     let mut update = update.clone();
 
     update_update(update.clone()).await?;
@@ -832,11 +768,6 @@ fn push_rotation_logs(update: &mut Update, report: &RotationReport) {
       old_key_file.display()
     );
   }
-  keys.push_str(
-    "\nIf other Core replicas share this key file, restart them now: \
-    they keep using the previous key until restarted, and can't \
-    decrypt values under the new one.",
-  );
   update.push_simple_log("Back Up Keys", keys);
 
   if let Some(error) = sweep_error {

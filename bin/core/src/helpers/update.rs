@@ -3,32 +3,18 @@ use std::time::Duration;
 use anyhow::Context;
 use database::mungos::{
   by_id::{find_one_by_id, update_one_by_id},
-  mongodb::bson::to_document,
+  mongodb::bson::{Document, doc, to_document},
 };
 use formatting::format_serror;
 use komodo_client::entities::{
-  Operation, ResourceTarget,
-  action::Action,
-  alerter::Alerter,
-  build::Build,
-  deployment::Deployment,
-  komodo_timestamp,
-  permission::PermissionLevel,
-  procedure::Procedure,
-  repo::Repo,
-  server::Server,
-  stack::Stack,
-  swarm::Swarm,
-  sync::ResourceSync,
+  Operation, ResourceTarget, Version, komodo_timestamp,
   update::{Log, Update, UpdateListItem, UpdateStatus},
   user::User,
 };
+use serde::Deserialize;
 
 use crate::{
-  api::execute::ExecuteRequest,
-  helpers::status::forbidden,
-  permission::get_check_permissions,
-  stack::mask::{SecretMasker, mask_stack_logs},
+  helpers::mask::{SecretMasker, mask_logs},
   state::db_client,
 };
 
@@ -63,8 +49,8 @@ pub async fn add_update(
     .context("inserted_id is not object id")?
     .to_string();
   let id = update.id.clone();
-  let update = update_list_item(update).await?;
-  let _ = send_update(update).await;
+  // The broadcast never fails the write it follows.
+  let _ = send_update(update_list_item(update).await).await;
   Ok(id)
 }
 
@@ -91,8 +77,8 @@ pub async fn update_update(mut update: Update) -> anyhow::Result<()> {
   update_one_by_id(&db_client().updates, &update.id, database::mungos::update::Update::Set(to_document(&update)?), None)
     .await
     .context("failed to update the update on db. the update build process was deleted")?;
-  let update = update_list_item(update).await?;
-  let _ = send_update(update).await;
+  // The broadcast never fails the write it follows.
+  let _ = send_update(update_list_item(update).await).await;
   Ok(())
 }
 
@@ -173,33 +159,138 @@ fn shorten_middle(output: &mut String, keep: usize) {
   );
 }
 
-async fn update_list_item(
-  update: Update,
-) -> anyhow::Result<UpdateListItem> {
+/// The list item an Update is broadcast as. Its operator is looked up
+/// for the username: one which is gone (eg. a workload user removed
+/// with its rule while its execution ran) is listed as "unknown", as
+/// ListUpdates does, rather than failing the write it follows.
+async fn update_list_item(update: Update) -> UpdateListItem {
   let username = if User::is_service_user(&update.operator) {
-    update.operator.clone()
+    None
   } else {
     find_one_by_id(&db_client().users, &update.operator)
       .await
-      .context("failed to query mongo for user")?
-      .with_context(|| {
-        format!("no user found with id {}", update.operator)
-      })?
-      .username
+      .inspect_err(|e| {
+        warn!(
+          "Failed to query the operator of Update {} | {e:#}",
+          update.id
+        )
+      })
+      .ok()
+      .flatten()
+      .map(|user| user.username)
   };
-  let update = UpdateListItem {
-    id: update.id,
-    operation: update.operation,
-    start_ts: update.start_ts,
-    success: update.success,
-    operator: update.operator,
-    target: update.target,
-    status: update.status,
-    version: update.version,
-    other_data: update.other_data,
-    username,
-  };
-  Ok(update)
+  UpdateListFields::from(update).into_list_item(username)
+}
+
+/// The fields of an [Update] its list item shows. Updates are
+/// listed without their logs and tomls, which can be megabytes.
+#[derive(Deserialize)]
+pub struct UpdateListFields {
+  #[serde(
+    rename = "_id",
+    with = "database::mungos::mongodb::bson::serde_helpers::hex_string_as_object_id"
+  )]
+  pub id: String,
+  pub operation: Operation,
+  pub start_ts: i64,
+  pub success: bool,
+  pub operator: String,
+  pub target: ResourceTarget,
+  pub status: UpdateStatus,
+  #[serde(default)]
+  pub version: Version,
+  #[serde(default)]
+  pub other_data: String,
+}
+
+impl From<Update> for UpdateListFields {
+  fn from(update: Update) -> Self {
+    UpdateListFields {
+      id: update.id,
+      operation: update.operation,
+      start_ts: update.start_ts,
+      success: update.success,
+      operator: update.operator,
+      target: update.target,
+      status: update.status,
+      version: update.version,
+      other_data: update.other_data,
+    }
+  }
+}
+
+impl UpdateListFields {
+  /// The list item, its operator listed as `username`: a service
+  /// user by its own name (the operator), a user which doesn't exist
+  /// anymore (`None`) as "unknown".
+  pub fn into_list_item(
+    self,
+    username: Option<String>,
+  ) -> UpdateListItem {
+    let username = if User::is_service_user(&self.operator) {
+      self.operator.clone()
+    } else {
+      username.unwrap_or_else(|| String::from("unknown"))
+    };
+    UpdateListItem {
+      id: self.id,
+      operation: self.operation,
+      start_ts: self.start_ts,
+      success: self.success,
+      operator: self.operator,
+      target: self.target,
+      status: self.status,
+      version: self.version,
+      other_data: self.other_data,
+      username,
+    }
+  }
+}
+
+/// What the lookups of a resource's latest runs read of an Update
+/// (the resource states, last run times, cancels): how and when the
+/// run went. Not its logs, which hold the run's output (a build's or
+/// an Action script's, up to [MAX_UPDATE_BYTES]), nor its tomls.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateRun {
+  #[serde(
+    rename = "_id",
+    with = "database::mungos::mongodb::bson::serde_helpers::hex_string_as_object_id"
+  )]
+  pub id: String,
+  pub operation: Operation,
+  pub start_ts: i64,
+  #[serde(default)]
+  pub end_ts: Option<i64>,
+  pub success: bool,
+  pub status: UpdateStatus,
+}
+
+impl UpdateRun {
+  /// The projection reading Updates as [UpdateRun]s.
+  pub fn projection() -> Document {
+    doc! {
+      "_id": 1,
+      "operation": 1,
+      "start_ts": 1,
+      "end_ts": 1,
+      "success": 1,
+      "status": 1,
+    }
+  }
+}
+
+impl From<&Update> for UpdateRun {
+  fn from(update: &Update) -> Self {
+    UpdateRun {
+      id: update.id.clone(),
+      operation: update.operation,
+      start_ts: update.start_ts,
+      end_ts: update.end_ts,
+      success: update.success,
+      status: update.status,
+    }
+  }
 }
 
 async fn send_update(update: UpdateListItem) -> anyhow::Result<()> {
@@ -207,249 +298,30 @@ async fn send_update(update: UpdateListItem) -> anyhow::Result<()> {
   Ok(())
 }
 
-pub async fn init_execution_update(
-  request: &ExecuteRequest,
-  user: &User,
-) -> anyhow::Result<Update> {
-  let target = check_execution_target(request, user).await?;
-  create_execution_update(target, user).await
-}
-
-/// The [Operation] and [ResourceTarget] of an execution, `None` for
-/// the batch executions (they have no Update of their own).
-///
-/// Checks the user may run it: `Execute` on the target resource
-/// (and `Terminal` for RunStackService), or admin for the
-/// maintenance executions. The execution checks this itself too,
-/// but only after its Update is created, and the caller of
-/// `/execute` only ever sees that Update. Checking first answers
-/// the caller with `403` and leaves no failed Update behind.
-pub async fn check_execution_target(
-  request: &ExecuteRequest,
-  user: &User,
-) -> anyhow::Result<Option<(Operation, ResourceTarget)>> {
-  macro_rules! init_execution_match {
-    (
-      resource: [$(($Variant:ident, $ResType:ident, $field:ident)),* $(,)?],
-      batch: [$($BatchVariant:ident),* $(,)?],
-      stack_service: [$(($StackVariant:ident, $ServiceOp:ident)),* $(,)?],
-      system: [$($SysVariant:ident),* $(,)?],
-      admin: [$($AdminVariant:ident),* $(,)?],
-    ) => {
-      match &request {
-        $(
-          ExecuteRequest::$Variant(data) => (
-            Operation::$Variant,
-            ResourceTarget::$ResType(
-              get_check_permissions::<$ResType>(
-                &data.$field,
-                user,
-                PermissionLevel::Execute.into(),
-              )
-              .await?
-              .id,
-            ),
-          ),
-        )*
-        $(
-          ExecuteRequest::$BatchVariant(_data) => {
-            return Ok(None);
-          }
-        )*
-        $(
-          ExecuteRequest::$StackVariant(data) => (
-            if !data.services.is_empty() {
-              Operation::$ServiceOp
-            } else {
-              Operation::$StackVariant
-            },
-            ResourceTarget::Stack(
-              get_check_permissions::<Stack>(
-                &data.stack,
-                user,
-                PermissionLevel::Execute.into(),
-              )
-              .await?
-              .id,
-            ),
-          ),
-        )*
-        // DeployStackIfChanged doesn't have a service variant
-        ExecuteRequest::DeployStackIfChanged(data) => (
-          Operation::DeployStack,
-          ResourceTarget::Stack(
-            get_check_permissions::<Stack>(
-              &data.stack,
-              user,
-              PermissionLevel::Execute.into(),
-            )
-            .await?
-            .id,
-          ),
-        ),
-        // RunStackService runs a command in the container,
-        // it needs Terminal too.
-        ExecuteRequest::RunStackService(data) => (
-          Operation::RunStackService,
-          ResourceTarget::Stack(
-            get_check_permissions::<Stack>(
-              &data.stack,
-              user,
-              PermissionLevel::Execute.terminal(),
-            )
-            .await?
-            .id,
-          ),
-        ),
-        $(
-          ExecuteRequest::$SysVariant(_data) => {
-            (Operation::$SysVariant, ResourceTarget::system())
-          }
-        )*
-        $(
-          ExecuteRequest::$AdminVariant(_data) => {
-            if !user.admin {
-              return Err(forbidden("This method is admin only."));
-            }
-            (Operation::$AdminVariant, ResourceTarget::system())
-          }
-        )*
-      }
-    };
-  }
-
-  let (operation, target) = init_execution_match!(
-    resource: [
-      // Swarm
-      (RemoveSwarmNodes, Swarm, swarm),
-      (UpdateSwarmNode, Swarm, swarm),
-      (RemoveSwarmStacks, Swarm, swarm),
-      (RemoveSwarmServices, Swarm, swarm),
-      (CreateSwarmConfig, Swarm, swarm),
-      (RotateSwarmConfig, Swarm, swarm),
-      (RemoveSwarmConfigs, Swarm, swarm),
-      (CreateSwarmSecret, Swarm, swarm),
-      (RotateSwarmSecret, Swarm, swarm),
-      (RemoveSwarmSecrets, Swarm, swarm),
-      // Server
-      (StartContainer, Server, server),
-      (RestartContainer, Server, server),
-      (PauseContainer, Server, server),
-      (UnpauseContainer, Server, server),
-      (StopContainer, Server, server),
-      (DestroyContainer, Server, server),
-      (StartAllContainers, Server, server),
-      (RestartAllContainers, Server, server),
-      (PauseAllContainers, Server, server),
-      (UnpauseAllContainers, Server, server),
-      (StopAllContainers, Server, server),
-      (PruneContainers, Server, server),
-      (DeleteNetwork, Server, server),
-      (PruneNetworks, Server, server),
-      (DeleteImage, Server, server),
-      (PruneImages, Server, server),
-      (DeleteVolume, Server, server),
-      (PruneVolumes, Server, server),
-      (PruneDockerBuilders, Server, server),
-      (PruneBuildx, Server, server),
-      (PruneSystem, Server, server),
-      // Deployment
-      (Deploy, Deployment, deployment),
-      (PullDeployment, Deployment, deployment),
-      (StartDeployment, Deployment, deployment),
-      (RestartDeployment, Deployment, deployment),
-      (PauseDeployment, Deployment, deployment),
-      (UnpauseDeployment, Deployment, deployment),
-      (StopDeployment, Deployment, deployment),
-      (DestroyDeployment, Deployment, deployment),
-      // Build
-      (RunBuild, Build, build),
-      (CancelBuild, Build, build),
-      // Repo
-      (CloneRepo, Repo, repo),
-      (PullRepo, Repo, repo),
-      (BuildRepo, Repo, repo),
-      (CancelRepoBuild, Repo, repo),
-      // Procedure
-      (RunProcedure, Procedure, procedure),
-      (CancelProcedure, Procedure, procedure),
-      // Action
-      (RunAction, Action, action),
-      (CancelAction, Action, action),
-      // Resource Sync
-      (RunSync, ResourceSync, sync),
-      // Alerter
-      (TestAlerter, Alerter, alerter),
-    ],
-    batch: [
-      BatchDeploy,
-      BatchDestroyDeployment,
-      BatchRunBuild,
-      BatchCloneRepo,
-      BatchPullRepo,
-      BatchBuildRepo,
-      BatchRunProcedure,
-      BatchRunAction,
-      BatchDeployStack,
-      BatchDeployStackIfChanged,
-      BatchPullStack,
-      BatchDestroyStack,
-    ],
-    stack_service: [
-      (DeployStack, DeployStackService),
-      (PullStack, PullStackService),
-      (StartStack, StartStackService),
-      (RestartStack, RestartStackService),
-      (PauseStack, PauseStackService),
-      (UnpauseStack, UnpauseStackService),
-      (StopStack, StopStackService),
-      (DestroyStack, DestroyStackService),
-    ],
-    // Checks its alerters itself, it may run with none.
-    system: [SendAlert],
-    admin: [
-      ClearRepoCache,
-      BackupCoreDatabase,
-      GlobalAutoUpdate,
-      RotateAllServerKeys,
-      RotateCoreKeys,
-      RotateEncryptionKey,
-    ],
-  );
-
-  Ok(Some((operation, target)))
-}
-
-/// Creates the in progress Update of an execution checked with
-/// [check_execution_target]. A default (empty) Update for the batch
-/// executions.
-pub async fn create_execution_update(
-  target: Option<(Operation, ResourceTarget)>,
-  user: &User,
-) -> anyhow::Result<Update> {
-  let Some((operation, target)) = target else {
-    return Ok(Default::default());
-  };
-
-  let mut update = make_update(target, operation, user);
-  update.in_progress();
-
-  // Don't actually send it here, let the handlers send it after they can set action state.
-  update.id = add_update_without_send(&update).await?;
-
-  Ok(update)
-}
-
+/// Waits for the Update to complete, then reads it. Each second's
+/// check reads its status alone: the run's log grows meanwhile (eg. a
+/// deploy's), and is read once, at the end.
 pub async fn poll_update_until_complete(
   update_id: &str,
 ) -> anyhow::Result<Update> {
+  #[derive(Deserialize)]
+  struct UpdateProgress {
+    status: UpdateStatus,
+  }
+  let id = super::status::request_object_id(update_id)?;
+  let updates =
+    db_client().updates.clone_with_type::<UpdateProgress>();
   loop {
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let update = find_one_by_id(&db_client().updates, update_id)
+    let progress = updates
+      .find_one(doc! { "_id": id })
+      .projection(doc! { "_id": 0, "status": 1 })
       .await?
       .context("No update found at given ID")?;
-    if matches!(update.status, UpdateStatus::Complete) {
-      return Ok(update);
+    if progress.status == UpdateStatus::Complete {
+      return find_one_by_id(&db_client().updates, update_id)
+        .await?
+        .context("No update found at given ID");
     }
   }
 }
@@ -494,7 +366,7 @@ pub(crate) async fn finalize_update_with_error(
 /// secret values in plaintext (eg. an error from Periphery about a
 /// config Core interpolated), and the Update is readable by every
 /// user with Read on its target. So the secrets Core knows are
-/// masked, as in the Stack logs (see [mask_stack_logs]), which also
+/// masked, as in the Stack logs (see [mask_logs]), which also
 /// adds a warning when they failed to load (`masker`).
 pub fn push_masked_error_log(
   update: &mut Update,
@@ -503,7 +375,7 @@ pub fn push_masked_error_log(
   error: String,
 ) {
   let mut logs = vec![Log::error(stage, error)];
-  mask_stack_logs(masker, &mut logs);
+  mask_logs(masker, &mut logs);
   update.logs.extend(logs);
 }
 
@@ -526,6 +398,24 @@ mod tests {
   use anyhow::anyhow;
 
   use super::*;
+
+  /// The broadcast list item and ListUpdates show an Update's
+  /// operator alike, a gone user as "unknown" rather than an error.
+  #[test]
+  fn list_items_name_the_operator() {
+    let item = |operator: &str, username: Option<&str>| {
+      UpdateListFields::from(Update {
+        operator: operator.to_string(),
+        ..Default::default()
+      })
+      .into_list_item(username.map(str::to_string))
+      .username
+    };
+    assert_eq!(item("65f0c0ffee65f0c0ffee65f0", Some("max")), "max");
+    assert_eq!(item("65f0c0ffee65f0c0ffee65f0", None), "unknown");
+    // A service user is listed by its own name.
+    assert_eq!(item("Procedure", None), "Procedure");
+  }
 
   /// An error quoting a config Core interpolated
   /// is stored with the secret values masked.
@@ -576,6 +466,41 @@ mod tests {
     assert_eq!(update.logs[0].stderr, "error");
     assert!(update.logs[1].stderr.contains("may show secret values"));
     assert_eq!(mask_secrets(&failed, "text"), "text");
+  }
+
+  /// The latest run lookups read Updates projected to the fields of
+  /// [UpdateRun], which reads them without the rest.
+  #[test]
+  fn runs_are_read_from_their_projection() {
+    let mut update = Update {
+      id: database::bson::oid::ObjectId::new().to_hex(),
+      operation: Operation::RunBuild,
+      start_ts: 5,
+      end_ts: Some(9),
+      success: false,
+      status: UpdateStatus::Complete,
+      logs: vec![Log::simple("Build", "x".repeat(4096))],
+      ..Default::default()
+    };
+    update.version.major = 1;
+    let projection = UpdateRun::projection();
+    let document: Document = to_document(&update)
+      .unwrap()
+      .into_iter()
+      .filter(|(field, _)| projection.contains_key(field))
+      .collect();
+    assert!(!document.contains_key("logs"));
+    let run: UpdateRun =
+      database::bson::from_document(document).unwrap();
+    let from_update = UpdateRun::from(&update);
+    assert_eq!(
+      (run.id, run.operation, run.start_ts, run.end_ts),
+      (from_update.id, Operation::RunBuild, 5, Some(9))
+    );
+    assert_eq!(
+      (run.success, run.status),
+      (false, UpdateStatus::Complete)
+    );
   }
 
   #[test]

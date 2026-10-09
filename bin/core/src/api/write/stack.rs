@@ -1,18 +1,19 @@
 use std::{
-  collections::HashMap, path::PathBuf, sync::OnceLock, time::Duration,
+  collections::HashMap, path::PathBuf, str::FromStr as _,
+  sync::OnceLock, time::Duration,
 };
 
 use anyhow::{Context, anyhow};
 use database::{
-  bson::to_bson,
-  mungos::{by_id::update_one_by_id, mongodb::bson::doc},
+  bson::{Document, from_bson, oid::ObjectId, to_bson},
+  mungos::mongodb::{Collection, bson::doc},
 };
 use formatting::format_serror;
 use futures_util::{StreamExt as _, stream::FuturesOrdered};
 use komodo_client::{
   api::{execute::DeployStack, write::*},
   entities::{
-    FileContents, NoData, Operation, RepoExecutionArgs,
+    ImageDigest, NoData, Operation, RepoExecutionArgs,
     ResourceTarget, SwarmOrServer,
     alert::{Alert, AlertData, SeverityLevel},
     all_logs_success,
@@ -22,8 +23,7 @@ use komodo_client::{
     repo::Repo,
     resource::ResourceQuery,
     stack::{
-      Stack, StackInfo, StackServiceNames, StackServiceWithUpdate,
-      StackState,
+      Stack, StackServiceNames, StackServiceWithUpdate, StackState,
     },
     update::Update,
     user::{auto_redeploy_user, stack_user, system_user},
@@ -32,30 +32,24 @@ use komodo_client::{
 use mogh_cache::SetCache;
 use mogh_error::{AddStatusCode as _, StatusCode};
 use mogh_resolver::Resolve;
-use periphery_client::api::compose::{
-  GetComposeContentsOnHost, GetComposeContentsOnHostResponse,
-  WriteComposeContentsToHost,
-};
+use periphery_client::api::compose::WriteComposeContentsToHost;
 
+use crate::helpers::mask::SecretMasker;
 use crate::{
   alert::send_alerts,
   api::execute::{self, ExecuteRequest, ExecutionResult},
   config::core_config,
   helpers::{
+    git_token_for,
     query::{get_all_tags, get_swarm_or_server},
-    stack_git_token, swarm_or_server_request,
+    swarm_or_server_request,
     update::{add_update, make_update, poll_update_until_complete},
     validations::contained_write_path,
   },
   permission::get_check_permissions,
   resource::{self, list_full_for_user_using_pattern},
   stack::{
-    mask::SecretMasker,
-    remote::{RemoteComposeContents, get_repo_compose_contents},
-    services::{
-      extract_services_from_stack, extract_services_into_res,
-    },
-    setup_stack_execution,
+    services::extract_services_from_stack, setup_stack_execution,
   },
   state::{db_client, image_digest_cache, stack_status_cache},
 };
@@ -373,7 +367,13 @@ async fn write_stack_file_contents_git(
   } else {
     None
   };
-  let git_token = stack_git_token(&mut stack, repo.as_mut()).await?;
+  let git_token = git_token_for(
+    &stack.config.git_provider,
+    &stack.config.git_account,
+    &mut stack.config.git_https,
+    repo.as_mut(),
+  )
+  .await?;
 
   let mut repo_args: RepoExecutionArgs = if let Some(repo) = &repo {
     repo.into()
@@ -395,16 +395,17 @@ async fn write_stack_file_contents_git(
   contained_write_path(&root, &file_path)
     .status_code(StatusCode::BAD_REQUEST)?;
 
+  // The token for the push, given to git per command.
+  let auth = git_token
+    .as_deref()
+    .map(|token| git::GitAuth::new(&repo_args, token))
+    .transpose()?;
+
   // Ensure the folder is initialized as git repo.
   // This allows a new file to be committed on a branch that may not exist.
   if !root.join(".git").exists() {
-    git::init_folder_as_repo(
-      &root,
-      &repo_args,
-      git_token.as_deref(),
-      &mut update.logs,
-    )
-    .await;
+    git::init_folder_as_repo(&root, &repo_args, &mut update.logs)
+      .await;
 
     if !all_logs_success(&update.logs) {
       update.finalize();
@@ -448,6 +449,7 @@ async fn write_stack_file_contents_git(
     &file_path,
     contents,
     &branch,
+    auth.as_ref(),
   )
   .await;
 
@@ -489,219 +491,10 @@ impl Resolve<WriteArgs> for RefreshStackCache {
       PermissionLevel::Execute.into(),
     )
     .await?;
-    let previous_info = stack.info.clone();
-
-    let repo = if !stack.config.files_on_host
-      && !stack.config.linked_repo.is_empty()
-    {
-      crate::resource::get_stored::<Repo>(&stack.config.linked_repo)
-        .await?
-        .into()
-    } else {
-      None
-    };
-
-    let file_contents_empty = stack.config.file_contents.is_empty();
-    let repo_empty =
-      stack.config.repo.is_empty() && repo.as_ref().is_none();
-
-    if !stack.config.files_on_host
-      && file_contents_empty
-      && repo_empty
-    {
-      // Nothing to do without one of these
-      return Ok(NoData {});
-    }
-
-    let mut missing_files = Vec::new();
-    let service_image_digests = stack
-      .info
-      .latest_services
-      .iter()
-      .filter_map(|s| {
-        let digest = s.image_digest.clone()?;
-        Some((s.service_name.clone(), digest))
-      })
-      .collect::<HashMap<_, _>>();
-
-    let (
-      latest_services,
-      remote_contents,
-      remote_errors,
-      latest_hash,
-      latest_message,
-    ) = if stack.config.files_on_host {
-      // =============
-      // FILES ON HOST
-      // =============
-      if let Ok(swarm_or_server) = get_swarm_or_server(
-        &stack.config.swarm_id,
-        &stack.config.server_id,
-      )
-      .await
-      {
-        let GetComposeContentsOnHostResponse { contents, errors } =
-          match swarm_or_server_request(
-            &swarm_or_server,
-            GetComposeContentsOnHost {
-              file_paths: stack.all_file_dependencies(),
-              name: stack.name.clone(),
-              run_directory: stack.config.run_directory.clone(),
-            },
-          )
-          .await
-          {
-            Ok(res) => res,
-            Err(e) => GetComposeContentsOnHostResponse {
-              contents: Default::default(),
-              errors: vec![FileContents {
-                path: stack.config.run_directory.clone(),
-                contents: format_serror(&e.into()),
-              }],
-            },
-          };
-        let project_name = stack.project_name(true);
-
-        let mut services = Vec::new();
-
-        for contents in &contents {
-          // Don't include additional files in service parsing
-          if !stack.is_compose_file(&contents.path) {
-            continue;
-          }
-          if let Err(e) = extract_services_into_res(
-            &project_name,
-            &contents.contents,
-            &service_image_digests,
-            &mut services,
-          ) {
-            warn!(
-              stack = stack.id,
-              stack_name = stack.name,
-              "Failed to extract stack services | {e:#}",
-            );
-          }
-        }
-
-        (services, Some(contents), Some(errors), None, None)
-      } else {
-        // This path is reached if the swarm / server is not available.
-        // It carries over the last successful poll.
-        (
-          stack.info.latest_services,
-          stack.info.remote_contents,
-          stack.info.remote_errors,
-          // Files on host can set hash / message back to None.
-          None,
-          None,
-        )
-      }
-    } else if !repo_empty {
-      // ================
-      // REPO BASED STACK
-      // ================
-      let RemoteComposeContents {
-        successful: remote_contents,
-        errored: remote_errors,
-        hash: latest_hash,
-        message: latest_message,
-        ..
-      } = get_repo_compose_contents(
-        &stack,
-        repo.as_ref(),
-        Some(&mut missing_files),
-      )
-      .await?;
-
-      let project_name = stack.project_name(true);
-
-      let mut services = Vec::new();
-
-      for contents in &remote_contents {
-        // Don't include additional files in service parsing
-        if !stack.is_compose_file(&contents.path) {
-          continue;
-        }
-        if let Err(e) = extract_services_into_res(
-          &project_name,
-          &contents.contents,
-          &service_image_digests,
-          &mut services,
-        ) {
-          warn!(
-            "failed to extract stack services, things won't works correctly. stack: {} | {e:#}",
-            stack.name
-          );
-        }
-      }
-
-      (
-        services,
-        Some(remote_contents),
-        Some(remote_errors),
-        latest_hash,
-        latest_message,
-      )
-    } else {
-      // =============
-      // UI BASED FILE
-      // =============
-      let mut services = Vec::new();
-      if let Err(e) = extract_services_into_res(
-        // this should latest (not deployed), so make the project name fresh.
-        &stack.project_name(true),
-        &stack.config.file_contents,
-        &service_image_digests,
-        &mut services,
-      ) {
-        warn!(
-          "Failed to extract Stack services for {}, things may not work correctly. | {e:#}",
-          stack.name
-        );
-        services.extend(stack.info.latest_services.clone());
-      };
-      (services, None, None, None, None)
-    };
-
-    let info = StackInfo {
-      missing_files,
-      deployed_services: stack.info.deployed_services.clone(),
-      deployed_project_name: stack.info.deployed_project_name.clone(),
-      deployed_contents: stack.info.deployed_contents.clone(),
-      deployed_config: stack.info.deployed_config.clone(),
-      deployed_hash: stack.info.deployed_hash.clone(),
-      deployed_message: stack.info.deployed_message.clone(),
-      latest_services,
-      remote_contents,
-      remote_errors,
-      latest_hash,
-      latest_message,
-    };
-
-    // Only the fields computed by this refresh are written.
-    // The `deployed_*` fields are owned by DeployStack, and a deploy
-    // may have finished while the remote contents were fetched above.
-    resource::update_changed_info_fields::<Stack>(
-      &stack.id,
-      &previous_info,
-      &info,
-      &[
-        "missing_files",
-        "latest_services",
-        "remote_contents",
-        "remote_errors",
-        "latest_hash",
-        "latest_message",
-      ],
-    )
-    .await
-    .context("failed to update stack info on db")?;
-
+    resource::refresh_stack_cache(stack).await?;
     Ok(NoData {})
   }
 }
-
-//
 
 impl Resolve<WriteArgs> for CheckStackForUpdate {
   #[instrument(
@@ -749,6 +542,118 @@ fn stack_alert_sent_cache() -> &'static SetCache<(String, String)> {
   static CACHE: OnceLock<SetCache<(String, String)>> =
     OnceLock::new();
   CACHE.get_or_init(Default::default)
+}
+
+/// By service name: the image whose latest digest was checked, and
+/// the digest (None when skipped, or when the check failed).
+type CheckedDigests = HashMap<String, (String, Option<ImageDigest>)>;
+
+/// The image a service's update check looks at: as deployed (after
+/// any interpolation), or else as declared in the compose file.
+fn image_to_check<'a>(
+  deployed_services: Option<&'a [StackServiceNames]>,
+  service: &'a StackServiceNames,
+) -> &'a str {
+  deployed_services
+    .and_then(|deployed| {
+      deployed.iter().find_map(|deployed| {
+        (deployed.service_name == service.service_name)
+          .then_some(deployed.image.as_str())
+      })
+    })
+    .unwrap_or(&service.image)
+}
+
+/// The `latest_services` with the `checked` digests, on the services
+/// whose image to check is still the one checked. The others keep
+/// theirs (eg. a service added, or its image changed, by a refresh
+/// meanwhile): the next check looks at them.
+fn with_checked_digests(
+  latest_services: &[StackServiceNames],
+  deployed_services: Option<&[StackServiceNames]>,
+  checked: &CheckedDigests,
+) -> Vec<StackServiceNames> {
+  latest_services
+    .iter()
+    .map(|service| {
+      let mut service = service.clone();
+      if let Some((image, digest)) =
+        checked.get(&service.service_name)
+        && image_to_check(deployed_services, &service) == image
+      {
+        service.image_digest = digest.clone();
+      }
+      service
+    })
+    .collect()
+}
+
+/// Stores the `checked` digests on the Stack's latest services as
+/// they are now: read after the registry queries, as a refresh may
+/// have replaced them meanwhile (eg. UpdateStack's, after a compose
+/// edit, whose new service would otherwise be dropped again). Written
+/// only when a digest changed, and only onto the very services read
+/// (a refresh in between leaves the digests to the next check).
+/// Returns the services with the digests.
+async fn save_checked_digests(
+  stacks: &Collection<Stack>,
+  stack_id: &str,
+  checked: &CheckedDigests,
+) -> anyhow::Result<Vec<StackServiceNames>> {
+  let id = ObjectId::from_str(stack_id)?;
+  let stored = stacks
+    .clone_with_type::<Document>()
+    .find_one(doc! { "_id": id })
+    .projection(doc! {
+      "info.latest_services": 1,
+      "info.deployed_services": 1,
+    })
+    .await
+    .context("Failed to read the Stack services")?
+    .context("Stack not found")?;
+  let info = stored.get_document("info").ok();
+  // As stored: the write is conditional on these exact services.
+  let stored_latest =
+    info.and_then(|info| info.get("latest_services"));
+  let latest = stored_latest
+    .map(|latest| from_bson::<Vec<StackServiceNames>>(latest.clone()))
+    .transpose()
+    .context("Failed to read the Stack latest services")?
+    .unwrap_or_default();
+  let deployed = info
+    .and_then(|info| info.get("deployed_services"))
+    .map(|deployed| {
+      from_bson::<Option<Vec<StackServiceNames>>>(deployed.clone())
+    })
+    .transpose()
+    .context("Failed to read the Stack deployed services")?
+    .flatten();
+  let updated =
+    with_checked_digests(&latest, deployed.as_deref(), checked);
+  let serialize = |services: &[StackServiceNames]| {
+    to_bson(services)
+      .context("Failed to serialize stack latest services to BSON")
+  };
+  let Some(stored_latest) = stored_latest else {
+    return Ok(updated);
+  };
+  let updated_bson = serialize(&updated)?;
+  if updated_bson == serialize(&latest)? {
+    return Ok(updated);
+  }
+  let res = stacks
+    .update_one(
+      doc! { "_id": id, "info.latest_services": stored_latest },
+      doc! { "$set": { "info.latest_services": updated_bson } },
+    )
+    .await
+    .context("Failed to save the Stack latest image digests")?;
+  if res.matched_count == 0 {
+    debug!(
+      "Stack {stack_id} services were replaced during the update check, the digests are left to the next check"
+    );
+  }
+  Ok(updated)
 }
 
 /// First refresh stack cache, then save
@@ -814,20 +719,15 @@ pub async fn check_stack_for_update_inner(
     }
   };
 
-  for service in &mut stack.info.latest_services {
-    // Prefer the image coming from deployed services
-    // so it will be after any interpolation.
-    let image = stack
-      .info
-      .deployed_services
-      .as_ref()
-      .and_then(|services| {
-        services.iter().find_map(|deployed| {
-          (deployed.service_name == service.service_name)
-            .then_some(&deployed.image)
-        })
-      })
-      .unwrap_or(&service.image);
+  // By service: the image checked, and its latest digest (None when
+  // skipped, or when the check failed).
+  let mut checked = CheckedDigests::new();
+  for service in &stack.info.latest_services {
+    let image = image_to_check(
+      stack.info.deployed_services.as_deref(),
+      service,
+    )
+    .to_string();
 
     if image.is_empty() ||
       // Images with a hardcoded digest can't have update.
@@ -839,12 +739,12 @@ pub async fn check_stack_for_update_inner(
           &service.service_name,
         ))
     {
-      service.image_digest = None;
+      checked.insert(service.service_name.clone(), (image, None));
       continue;
     }
     let (account, token) = match &registry_account {
       Some((account, token))
-        if extract_registry_domain(image).is_ok_and(|domain| {
+        if extract_registry_domain(&image).is_ok_and(|domain| {
           domain == stack.config.registry_provider
         }) =>
       {
@@ -852,29 +752,25 @@ pub async fn check_stack_for_update_inner(
       }
       _ => (None, None),
     };
-    match cache.get(swarm_or_server, image, account, token).await {
-      Ok(digest) => service.image_digest = Some(digest),
+    let digest = match cache
+      .get(swarm_or_server, &image, account, token)
+      .await
+    {
+      Ok(digest) => Some(digest),
       Err(e) => {
         warn!(
           "Failed to check for update | Stack: {} | Service: {} | Error: {e:#}",
           stack.name, service.service_name
         );
-        service.image_digest = None;
-        continue;
+        None
       }
     };
+    checked.insert(service.service_name.clone(), (image, digest));
   }
 
-  let latest_services = to_bson(&stack.info.latest_services)
-    .context("Failed to serialize stack latest services to BSON")?;
-
-  update_one_by_id(
-    &db_client().stacks,
-    &stack.id,
-    doc! { "$set": { "info.latest_services": latest_services } },
-    None,
-  )
-  .await?;
+  stack.info.latest_services =
+    save_checked_digests(&db_client().stacks, &stack.id, &checked)
+      .await?;
 
   let alert_cache = stack_alert_sent_cache();
 
@@ -1220,5 +1116,192 @@ impl Resolve<WriteArgs> for BatchCheckStackForUpdate {
       })
       .collect();
     Ok(res)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn service(
+    name: &str,
+    image: &str,
+    digest: Option<&str>,
+  ) -> StackServiceNames {
+    StackServiceNames {
+      service_name: name.to_string(),
+      container_name: format!("stack-{name}"),
+      image: image.to_string(),
+      image_digest: digest
+        .map(|digest| ImageDigest::new(image, digest)),
+    }
+  }
+
+  fn digests(services: &[StackServiceNames]) -> Vec<Option<String>> {
+    services
+      .iter()
+      .map(|service| {
+        service.image_digest.as_ref().map(|d| format!("{d:?}"))
+      })
+      .collect()
+  }
+
+  /// The digests checked go to the services as they are after the
+  /// registry queries: a service added meanwhile is kept (it was
+  /// dropped again), one whose image changed keeps its digest.
+  #[test]
+  fn checked_digests_go_to_the_services_as_they_are_now() {
+    let checked = CheckedDigests::from([
+      (
+        String::from("api"),
+        (
+          String::from("api:1"),
+          Some(ImageDigest::new("api:1", "new")),
+        ),
+      ),
+      (
+        String::from("db"),
+        (String::from("db:1"), Some(ImageDigest::new("db:1", "new"))),
+      ),
+      (String::from("skipped"), (String::from("x@sha"), None)),
+    ]);
+    let now = [
+      service("api", "api:1", Some("old")),
+      // Its compose image changed during the check.
+      service("db", "db:2", Some("old")),
+      // Added by a refresh during the check.
+      service("worker", "worker:1", None),
+      service("skipped", "x@sha", Some("stale")),
+    ];
+    let updated = with_checked_digests(&now, None, &checked);
+    assert_eq!(
+      updated
+        .iter()
+        .map(|s| s.service_name.as_str())
+        .collect::<Vec<_>>(),
+      ["api", "db", "worker", "skipped"]
+    );
+    assert_eq!(
+      digests(&updated),
+      digests(&[
+        service("api", "api:1", Some("new")),
+        service("db", "db:2", Some("old")),
+        service("worker", "worker:1", None),
+        service("skipped", "x@sha", None),
+      ])
+    );
+    // The deployed image is the one checked, when deployed.
+    let deployed = [service("db", "db:1", None)];
+    let updated =
+      with_checked_digests(&now, Some(&deployed), &checked);
+    assert_eq!(
+      digests(&updated[1..2]),
+      digests(&[service("db", "db:1", Some("new"))])
+    );
+  }
+
+  /// On a real MongoDB: the digests are written onto the services as
+  /// stored, also when they were stored in an older shape (the write
+  /// is conditional on the stored value itself), and not over services
+  /// replaced meanwhile.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn checked_digests_are_saved_on_mongodb() {
+    use komodo_client::entities::stack::StackInfo;
+    let db =
+      crate::helpers::index_use::live_database("checked_digests")
+        .await;
+    let client =
+      database::Client::from_database(db.clone()).await.unwrap();
+    let stack = Stack {
+      name: String::from("stack"),
+      info: StackInfo {
+        latest_services: vec![
+          service("api", "api:1", Some("old")),
+          service("worker", "worker:1", None),
+        ],
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let id = client
+      .stacks
+      .insert_one(&stack)
+      .await
+      .unwrap()
+      .inserted_id
+      .as_object_id()
+      .unwrap();
+    let stored = async || {
+      client
+        .stacks
+        .find_one(doc! { "_id": id })
+        .await
+        .unwrap()
+        .unwrap()
+        .info
+        .latest_services
+    };
+    let checked = CheckedDigests::from([(
+      String::from("api"),
+      (
+        String::from("api:1"),
+        Some(ImageDigest::new("api:1", "new")),
+      ),
+    )]);
+    let saved =
+      save_checked_digests(&client.stacks, &id.to_hex(), &checked)
+        .await
+        .unwrap();
+    let expected = digests(&[
+      service("api", "api:1", Some("new")),
+      service("worker", "worker:1", None),
+    ]);
+    assert_eq!(digests(&saved), expected);
+    assert_eq!(digests(&stored().await), expected);
+
+    // Stored in another shape than Komodo writes now (an explicit
+    // null, a field it no longer has): still written.
+    client
+      .stacks
+      .update_one(
+        doc! { "_id": id },
+        doc! { "$set": { "info.latest_services": [{
+          "service_name": "api",
+          "container_name": "stack-api",
+          "image": "api:1",
+          "image_digest": null,
+          "removed_field": 1,
+        }] } },
+      )
+      .await
+      .unwrap();
+    save_checked_digests(&client.stacks, &id.to_hex(), &checked)
+      .await
+      .unwrap();
+    assert_eq!(
+      digests(&stored().await),
+      digests(&[service("api", "api:1", Some("new"))])
+    );
+    db.drop().await.unwrap();
+  }
+
+  /// A check which finds the digests the services hold changes
+  /// nothing: no write.
+  #[test]
+  fn unchanged_digests_change_nothing() {
+    let now = [service("api", "api:1", Some("same"))];
+    let checked = CheckedDigests::from([(
+      String::from("api"),
+      (
+        String::from("api:1"),
+        Some(ImageDigest::new("api:1", "same")),
+      ),
+    )]);
+    let updated = with_checked_digests(&now, None, &checked);
+    assert_eq!(
+      to_bson(&updated).unwrap(),
+      to_bson(&now[..]).unwrap()
+    );
   }
 }

@@ -19,10 +19,9 @@ use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
-  config::core_config,
   helpers::{
-    query::{get_tag, get_tag_check_owner},
-    status::forbidden,
+    query::{create_tag, get_tag, get_tag_check_owner},
+    status::{conflict_on_duplicate, forbidden},
   },
   permission::list_resource_ids_for_user,
   resource::{self, KomodoResource},
@@ -45,38 +44,7 @@ impl Resolve<WriteArgs> for CreateTag {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<Tag> {
-    if core_config().disable_non_admin_create && !user.admin {
-      return Err(
-        anyhow!("Non admins cannot create tags")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    if ObjectId::from_str(&self.name).is_ok() {
-      return Err(
-        anyhow!("Tag name cannot be ObjectId")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    let mut tag = Tag {
-      id: Default::default(),
-      name: self.name,
-      color: self.color.unwrap_or_default(),
-      owner: user.id.clone(),
-    };
-
-    tag.id = db_client()
-      .tags
-      .insert_one(&tag)
-      .await
-      .context("failed to create tag on db")?
-      .inserted_id
-      .as_object_id()
-      .context("inserted_id is not ObjectId")?
-      .to_string();
-
-    Ok(tag)
+    Ok(create_tag(self.name, self.color, user).await?)
   }
 }
 
@@ -107,10 +75,15 @@ impl Resolve<WriteArgs> for RenameTag {
     update_one_by_id(
       &db_client().tags,
       &tag.id,
-      doc! { "$set": { "name": self.name } },
+      doc! { "$set": { "name": &self.name } },
       None,
     )
     .await
+    .map_err(|e| {
+      conflict_on_duplicate(e, || {
+        format!("Tag '{}' already exists", self.name)
+      })
+    })
     .context("failed to rename tag on db")?;
 
     Ok(get_tag(&tag.id).await?)
@@ -140,9 +113,10 @@ impl Resolve<WriteArgs> for UpdateTagColor {
       None,
     )
     .await
-    .context("failed to rename tag on db")?;
+    .context("failed to update tag color on db")?;
 
-    Ok(get_tag(&self.tag).await?)
+    // By the id checked above, not the name again.
+    Ok(get_tag(&tag.id).await?)
   }
 }
 
@@ -226,8 +200,6 @@ async fn tagged_beyond_write<T: KomodoResource>(
   let tagged = doc! { "tags": tag_id };
   let Some(writable) = list_resource_ids_for_user::<T>(
     Some(tagged.clone()),
-    None,
-    None,
     user,
     PermissionLevel::Write.into(),
   )

@@ -1,6 +1,6 @@
 use std::pin::Pin;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use axum::{Extension, Router, extract::Path, routing::post};
 use axum_extra::{TypedHeader, headers::ContentType};
 use database::mungos::by_id::find_one_by_id;
@@ -9,32 +9,39 @@ use futures_util::future::join_all;
 use komodo_client::{
   api::execute::*,
   entities::{
-    Operation, permission::PermissionLevel, resource::ResourceQuery,
-    update::Update, user::User,
+    Operation,
+    deployment::Deployment,
+    permission::PermissionLevel,
+    resource::ResourceQuery,
+    stack::Stack,
+    update::{Log, Update},
+    user::User,
   },
 };
-use mogh_error::Json;
 use mogh_error::JsonString;
-use mogh_error::{AddStatusCodeError, StatusCode};
+use mogh_error::StatusCode;
+use mogh_error::{Json, Variant};
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use strum::{Display, EnumDiscriminants};
 use typeshare::typeshare;
 use uuid::Uuid;
 
 use crate::{
   auth::authenticated,
+  helpers::mask::SecretMasker,
   helpers::{
+    builder::CancelRefusal,
     query::get_all_tags,
-    status::marked_status,
+    status::{bad_request, marked_status},
     update::{
-      check_execution_target, create_execution_update, mask_secrets,
-      push_masked_error_log, update_update,
+      handle_resolve_result, mask_secrets, push_masked_error_log,
+      update_update,
     },
   },
-  resource::{KomodoResource, list_full_for_user_using_pattern},
-  stack::mask::SecretMasker,
+  resource::{
+    self, KomodoResource, list_full_for_user_using_pattern,
+  },
   state::db_client,
 };
 
@@ -49,8 +56,29 @@ mod server;
 mod stack;
 mod swarm;
 mod sync;
+mod target;
 
-use super::Variant;
+pub use target::{
+  check_execution_target, create_execution_update,
+  init_execution_update,
+};
+
+/// The logs a Periphery response gives an Update.
+trait IntoLogs {
+  fn into_logs(self) -> Vec<Log>;
+}
+
+impl IntoLogs for Log {
+  fn into_logs(self) -> Vec<Log> {
+    vec![self]
+  }
+}
+
+impl IntoLogs for Vec<Log> {
+  fn into_logs(self) -> Vec<Log> {
+    self
+  }
+}
 
 pub struct ExecuteArgs {
   /// The task id.
@@ -189,23 +217,10 @@ async fn variant_handler(
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<(TypedHeader<ContentType>, String)> {
-  let req: ExecuteRequest = serde_json::from_value(json!({
-    "type": variant,
-    "params": params,
-  }))
-  .map_err(|e| {
-    // No such method: 404. Else its params don't parse: 400.
-    if serde_json::from_value::<ExecuteRequestMethod>(json!(variant))
-      .is_err()
-    {
-      anyhow!("Unknown execute method '{variant}'")
-        .status_code(StatusCode::NOT_FOUND)
-    } else {
-      anyhow::Error::new(e)
-        .context("Invalid request")
-        .status_code(StatusCode::BAD_REQUEST)
-    }
-  })?;
+  // An unknown method (or alias of one) or params which don't
+  // parse: 422, naming the field, never a value of the params.
+  let req: ExecuteRequest =
+    mogh_error::variant_request(&variant, params)?;
   handler(user, Json(req)).await
 }
 
@@ -215,13 +230,24 @@ async fn handler(
 ) -> mogh_error::Result<(TypedHeader<ContentType>, String)> {
   let res = match inner_handler(request, user)
     .await
-    .map_err(|e| marked_status(e.into()))?
+    .map_err(execute_error)?
   {
     ExecutionResult::Single(update) => serde_json::to_string(&update)
       .context("Failed to serialize Update")?,
     ExecutionResult::Batch(res) => res,
   };
   Ok((TypedHeader(ContentType::json()), res))
+}
+
+/// The status of a refused execution: the [marked_status] markers,
+/// and `409` for a cancel with nothing to cancel ([CancelRefusal]).
+fn execute_error(e: anyhow::Error) -> mogh_error::Error {
+  let cancel_refused = e.downcast_ref::<CancelRefusal>().is_some();
+  let mut e = marked_status(e.into());
+  if cancel_refused && e.status == StatusCode::INTERNAL_SERVER_ERROR {
+    e.status = StatusCode::CONFLICT;
+  }
+  e
 }
 
 #[typeshare(serialized_as = "Update")]
@@ -247,6 +273,10 @@ pub fn inner_handler(
 
     // Refuse the user before looking into, or recording, anything.
     let target = check_execution_target(&request, &user).await?;
+
+    // What the request itself makes impossible is refused before its
+    // Update is stored, so the caller gets the 4xx.
+    validate_request(&request, &user).await?;
 
     // Need to validate no cancel is active before any update is created.
     // This ensures no double update created if Cancel is called more than once for the same request.
@@ -385,6 +415,130 @@ async fn task(
   res
 }
 
+/// Runs an execution inline as `user`, outside the `/execute`
+/// handler: creates its Update (checking `user` may run it, see
+/// [init_execution_update]), resolves it, and finalizes the Update
+/// with the error should the execution return one, as the handler's
+/// monitor (which doesn't watch inline runs) does, so it is never
+/// left In Progress. `wrap` is the request's [ExecuteRequest]
+/// variant, eg. `run_inline(deploy, ExecuteRequest::Deploy, user)`.
+/// Returns the finished Update, a failed one included: Err only when
+/// no Update could be made, or the failed one not be finalized.
+pub async fn run_inline<R>(
+  request: R,
+  wrap: fn(R) -> ExecuteRequest,
+  user: &User,
+) -> anyhow::Result<Update>
+where
+  R: Resolve<ExecuteArgs, Response = Update, Error = mogh_error::Error>
+    + Clone,
+{
+  let update =
+    init_execution_update(&wrap(request.clone()), user).await?;
+  let update_id = update.id.clone();
+  let res = request
+    .resolve(&ExecuteArgs {
+      user: user.clone(),
+      update,
+      task_id: Uuid::new_v4(),
+    })
+    .await
+    .map_err(|e| e.error);
+  handle_resolve_result(res, &update_id).await
+}
+
+/// Refuses what the request itself makes impossible. Run before the
+/// execution's Update is stored ([inner_handler], and
+/// [init_execution_update] for the inline runs): a refusal from
+/// inside the resolver only fails the Update the caller already has,
+/// so its status never reaches the caller. The resolvers keep their
+/// own checks. Covers SendAlert without an Alerter to send to (`403` /
+/// `400`) and the executions which don't exist in Swarm mode (`400`).
+pub async fn validate_request(
+  request: &ExecuteRequest,
+  user: &User,
+) -> anyhow::Result<()> {
+  if let ExecuteRequest::SendAlert(request) = request {
+    alerter::send_alert_targets(request, user).await?;
+    return Ok(());
+  }
+  let Some((target, refusal)) = swarm_mode_refusal(request) else {
+    return Ok(());
+  };
+  let swarm_id = match target {
+    SwarmModeTarget::Stack(stack) => {
+      resource::get::<Stack>(stack).await?.config.swarm_id
+    }
+    SwarmModeTarget::Deployment(deployment) => {
+      resource::get::<Deployment>(deployment)
+        .await?
+        .config
+        .swarm_id
+    }
+  };
+  if swarm_id.is_empty() {
+    Ok(())
+  } else {
+    Err(bad_request(refusal))
+  }
+}
+
+enum SwarmModeTarget<'a> {
+  Stack(&'a str),
+  Deployment(&'a str),
+}
+
+/// The requests refused for a target in Swarm mode (a Swarm id set,
+/// which takes precedence over a Server), with the refusal.
+fn swarm_mode_refusal(
+  request: &ExecuteRequest,
+) -> Option<(SwarmModeTarget<'_>, String)> {
+  use ExecuteRequest as R;
+  use SwarmModeTarget::{Deployment, Stack};
+  let method = ExecuteRequestMethod::from(request);
+  let target = match request {
+    // `docker stack deploy` / `rm` always apply to the whole Stack.
+    R::DeployStack(req) if !req.services.is_empty() => {
+      return Some((
+        Stack(&req.stack),
+        String::from(
+          "Cannot deploy specific Stack services when in Swarm mode.",
+        ),
+      ));
+    }
+    R::DestroyStack(req) if !req.services.is_empty() => {
+      return Some((
+        Stack(&req.stack),
+        String::from(
+          "Cannot destroy specific Stack services when in Swarm mode.",
+        ),
+      ));
+    }
+    R::PullStack(req) => Stack(&req.stack),
+    R::StartStack(req) => Stack(&req.stack),
+    R::RestartStack(req) => Stack(&req.stack),
+    R::PauseStack(req) => Stack(&req.stack),
+    R::UnpauseStack(req) => Stack(&req.stack),
+    R::StopStack(req) => Stack(&req.stack),
+    R::RunStackService(req) => Stack(&req.stack),
+    R::PullDeployment(req) => Deployment(&req.deployment),
+    R::StartDeployment(req) => Deployment(&req.deployment),
+    R::RestartDeployment(req) => Deployment(&req.deployment),
+    R::PauseDeployment(req) => Deployment(&req.deployment),
+    R::UnpauseDeployment(req) => Deployment(&req.deployment),
+    R::StopDeployment(req) => Deployment(&req.deployment),
+    _ => return None,
+  };
+  let kind = match target {
+    Stack(_) => "Stack",
+    Deployment(_) => "Deployment",
+  };
+  Some((
+    target,
+    format!("{method} is not available for a {kind} in Swarm mode."),
+  ))
+}
+
 trait BatchExecute {
   type Resource: KomodoResource;
   /// Takes `&self` so the batch request can pass any
@@ -443,12 +597,15 @@ async fn batch_execute<E: BatchExecute>(
 
 #[cfg(test)]
 mod tests {
+  use anyhow::anyhow;
+  use serde_json::json;
+
   use super::*;
 
-  async fn variant_status(
+  async fn variant_error(
     variant: &str,
     params: serde_json::Value,
-  ) -> StatusCode {
+  ) -> mogh_error::Error {
     variant_handler(
       Extension(User::default()),
       Path(Variant {
@@ -458,14 +615,83 @@ mod tests {
     )
     .await
     .unwrap_err()
-    .status
   }
 
+  #[test]
+  fn refused_cancels_are_409() {
+    let e =
+      anyhow::Error::new(CancelRefusal::AlreadyCancelled("Build"))
+        .context("Failed to validate cancel");
+    assert_eq!(execute_error(e).status, StatusCode::CONFLICT);
+    let e = bad_request("Cannot deploy specific Stack services");
+    assert_eq!(execute_error(e).status, StatusCode::BAD_REQUEST);
+    let e = anyhow!("database down");
+    assert_eq!(
+      execute_error(e).status,
+      StatusCode::INTERNAL_SERVER_ERROR
+    );
+  }
+
+  #[test]
+  fn swarm_mode_refusals_are_checked_up_front() {
+    let refused = |request: ExecuteRequest| {
+      swarm_mode_refusal(&request).map(|(target, refusal)| {
+        let target = match target {
+          SwarmModeTarget::Stack(stack) => format!("stack {stack}"),
+          SwarmModeTarget::Deployment(deployment) => {
+            format!("deployment {deployment}")
+          }
+        };
+        format!("{target}: {refusal}")
+      })
+    };
+    let deploy = |services: &[&str]| {
+      ExecuteRequest::DeployStack(DeployStack {
+        stack: String::from("app"),
+        services: services.iter().map(|s| s.to_string()).collect(),
+        stop_time: None,
+        auto_pull: None,
+        force_recreate: None,
+        destroy_before_deploy: None,
+      })
+    };
+    // A whole Stack deploys in Swarm mode too.
+    assert_eq!(refused(deploy(&[])), None);
+    assert_eq!(
+      refused(deploy(&["web"])).as_deref(),
+      Some(
+        "stack app: Cannot deploy specific Stack services when in Swarm mode."
+      )
+    );
+    assert_eq!(
+      refused(ExecuteRequest::StopDeployment(StopDeployment {
+        deployment: String::from("api"),
+        signal: None,
+        time: None,
+      }))
+      .as_deref(),
+      Some(
+        "deployment api: StopDeployment is not available for a Deployment in Swarm mode."
+      )
+    );
+    assert_eq!(
+      refused(ExecuteRequest::Deploy(Deploy {
+        deployment: String::from("api"),
+        stop_signal: None,
+        stop_time: None,
+      })),
+      None
+    );
+  }
+
+  /// An unknown method and params which don't parse are both the
+  /// caller's error, 422 (mogh_error::variant_request): it was
+  /// 404 / 400 here.
   #[tokio::test]
-  async fn unknown_methods_are_404_invalid_params_400() {
-    let status = variant_status("RunNothing", json!({})).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let status = variant_status("RunAction", json!({})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+  async fn malformed_requests_are_422() {
+    let e = variant_error("RunNothing", json!({})).await;
+    assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let e = variant_error("RunAction", json!({})).await;
+    assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY);
   }
 }

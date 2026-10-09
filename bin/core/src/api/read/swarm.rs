@@ -13,10 +13,14 @@ use mogh_resolver::Resolve;
 use crate::{
   helpers::{query::get_all_tags, swarm::swarm_request},
   permission::{
-    get_check_permissions, get_user_permission_on_resource,
+    cached_resources_for_user, get_check_permissions,
+    get_user_permission_on_resource,
   },
   resource,
-  state::{action_states, server_status_cache, swarm_status_cache},
+  state::{
+    action_states, all_resources_cache, server_status_cache,
+    swarm_status_cache,
+  },
 };
 
 use super::{ReadArgs, deployment::MAX_LOG_LENGTH, list_limit};
@@ -130,16 +134,13 @@ impl Resolve<ReadArgs> for GetSwarmsSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetSwarmsSummaryResponse> {
-    let swarms = resource::list_full_for_user::<Swarm>(
-      Default::default(),
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let swarms = cached_resources_for_user::<Swarm>(
+      &all,
       user,
       PermissionLevel::Read.into(),
-      &[],
     )
-    .await
-    .context("failed to get swarms from db")?;
+    .await?;
 
     let mut res = GetSwarmsSummaryResponse::default();
 

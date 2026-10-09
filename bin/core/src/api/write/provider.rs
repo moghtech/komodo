@@ -1,30 +1,325 @@
+//! The git provider and image registry accounts: one Create / Update
+//! / Delete flow ([Account]), which differs only in the collection,
+//! the encrypted field, the operations and the wording.
+
 use anyhow::{Context, anyhow};
-use database::mungos::{
-  by_id::{delete_one_by_id, find_one_by_id, update_one_by_id},
-  mongodb::bson::{doc, oid::ObjectId, to_document},
+use database::{
+  encryption::FieldId,
+  mungos::{
+    by_id::{delete_one_by_id, find_one_by_id, update_one_by_id},
+    mongodb::{
+      Collection,
+      bson::{doc, oid::ObjectId, to_document},
+    },
+  },
 };
 use komodo_client::{
   api::write::*,
   entities::{
     Operation, ResourceTarget,
-    provider::{GitProviderAccount, ImageRegistryAccount},
+    provider::{
+      GitProviderAccount, ImageRegistryAccount,
+      PartialGitProviderAccount, PartialImageRegistryAccount,
+    },
+    user::User,
   },
 };
 use mogh_error::AddStatusCodeError;
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
   encryption::{self, GIT_ACCOUNT_TOKEN, REGISTRY_ACCOUNT_TOKEN},
   helpers::{
     open_git_account, open_registry_account,
-    status::{not_found, request_object_id},
+    status::{conflict_on_duplicate, not_found, request_object_id},
     update::{add_update, make_update},
   },
   state::db_client,
 };
 
 use super::WriteArgs;
+
+/// A kind of account (git provider, image registry): what its Create /
+/// Update / Delete handlers need to know of it.
+trait Account:
+  Serialize + DeserializeOwned + Send + Sync + Unpin + 'static
+{
+  type Partial: Serialize + Into<Self>;
+
+  /// Eg. "git provider account", for the messages and logs.
+  const KIND: &'static str;
+  /// The field the token is encrypted as.
+  const TOKEN: FieldId;
+  /// The operations the Updates record.
+  const CREATE: Operation;
+  const UPDATE: Operation;
+  const DELETE: Operation;
+
+  fn collection() -> &'static Collection<Self>;
+
+  fn id_mut(&mut self) -> &mut String;
+  fn token_mut(&mut self) -> &mut String;
+  fn domain(&self) -> &str;
+  fn username(&self) -> &str;
+  /// Decrypts the token of an account read from the database.
+  fn open(&mut self) -> anyhow::Result<()>;
+
+  /// The id, domain, username and token of a partial account.
+  fn partial_parts(partial: &mut Self::Partial) -> PartialParts<'_>;
+}
+
+/// The fields of a partial account the handlers check or change.
+struct PartialParts<'a> {
+  id: &'a mut Option<String>,
+  domain: Option<&'a str>,
+  username: Option<&'a str>,
+  token: Option<&'a mut String>,
+}
+
+impl Account for GitProviderAccount {
+  type Partial = PartialGitProviderAccount;
+  const KIND: &'static str = "git provider account";
+  const TOKEN: FieldId = GIT_ACCOUNT_TOKEN;
+  const CREATE: Operation = Operation::CreateGitProviderAccount;
+  const UPDATE: Operation = Operation::UpdateGitProviderAccount;
+  const DELETE: Operation = Operation::DeleteGitProviderAccount;
+
+  fn collection() -> &'static Collection<Self> {
+    &db_client().git_accounts
+  }
+  fn id_mut(&mut self) -> &mut String {
+    &mut self.id
+  }
+  fn token_mut(&mut self) -> &mut String {
+    &mut self.token
+  }
+  fn domain(&self) -> &str {
+    &self.domain
+  }
+  fn username(&self) -> &str {
+    &self.username
+  }
+  fn open(&mut self) -> anyhow::Result<()> {
+    open_git_account(self)
+  }
+  fn partial_parts(partial: &mut Self::Partial) -> PartialParts<'_> {
+    PartialParts {
+      id: &mut partial.id,
+      domain: partial.domain.as_deref(),
+      username: partial.username.as_deref(),
+      token: partial.token.as_mut(),
+    }
+  }
+}
+
+impl Account for ImageRegistryAccount {
+  type Partial = PartialImageRegistryAccount;
+  const KIND: &'static str = "image registry account";
+  const TOKEN: FieldId = REGISTRY_ACCOUNT_TOKEN;
+  const CREATE: Operation = Operation::CreateDockerRegistryAccount;
+  const UPDATE: Operation = Operation::UpdateDockerRegistryAccount;
+  const DELETE: Operation = Operation::DeleteDockerRegistryAccount;
+
+  fn collection() -> &'static Collection<Self> {
+    &db_client().registry_accounts
+  }
+  fn id_mut(&mut self) -> &mut String {
+    &mut self.id
+  }
+  fn token_mut(&mut self) -> &mut String {
+    &mut self.token
+  }
+  fn domain(&self) -> &str {
+    &self.domain
+  }
+  fn username(&self) -> &str {
+    &self.username
+  }
+  fn open(&mut self) -> anyhow::Result<()> {
+    open_registry_account(self)
+  }
+  fn partial_parts(partial: &mut Self::Partial) -> PartialParts<'_> {
+    PartialParts {
+      id: &mut partial.id,
+      domain: partial.domain.as_deref(),
+      username: partial.username.as_deref(),
+      token: partial.token.as_mut(),
+    }
+  }
+}
+
+fn admin_only<A: Account>(user: &User) -> mogh_error::Result<()> {
+  if user.admin {
+    Ok(())
+  } else {
+    Err(
+      anyhow!("Only admins can manage {}s", A::KIND)
+        .status_code(StatusCode::FORBIDDEN),
+    )
+  }
+}
+
+/// Records the change as a System Update. Logged when that fails:
+/// the change is made.
+async fn record<A: Account>(
+  user: &User,
+  operation: Operation,
+  stage: &str,
+  account: &A,
+) {
+  let mut update =
+    make_update(ResourceTarget::system(), operation, user);
+  update.push_simple_log(
+    stage,
+    format!(
+      "{stage} for {} with username {}",
+      account.domain(),
+      account.username()
+    ),
+  );
+  update.finalize();
+  if let Err(e) = add_update(update).await {
+    error!("Failed to add update for {operation} | {e:#}");
+  }
+}
+
+async fn create_account<A: Account>(
+  user: &User,
+  account: A::Partial,
+) -> mogh_error::Result<A> {
+  admin_only::<A>(user)?;
+  let mut account: A = account.into();
+  if account.domain().is_empty() {
+    return Err(
+      anyhow!("Domain cannot be empty string.")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if account.username().is_empty() {
+    return Err(
+      anyhow!("Username cannot be empty string.")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+
+  // The id is generated up front, the token
+  // is encrypted with it as associated data.
+  *account.id_mut() = ObjectId::new().to_hex();
+  let id = account.id_mut().clone();
+  let token = std::mem::take(account.token_mut());
+  *account.token_mut() = encryption::seal(&token, A::TOKEN, &id)?;
+
+  A::collection()
+    .insert_one(&account)
+    .await
+    .map_err(|e| {
+      conflict_on_duplicate(e, || {
+        format!(
+          "A {} for {} with username {} already exists",
+          A::KIND,
+          account.domain(),
+          account.username()
+        )
+      })
+    })
+    .with_context(|| format!("Failed to create {} on db", A::KIND))?;
+
+  *account.token_mut() = token;
+
+  record(user, A::CREATE, &format!("Created {}", A::KIND), &account)
+    .await;
+
+  Ok(account)
+}
+
+async fn update_account<A: Account>(
+  user: &User,
+  id: &str,
+  mut partial: A::Partial,
+) -> mogh_error::Result<A> {
+  admin_only::<A>(user)?;
+
+  // The token is sealed for the stored (lowercase hex) id.
+  let id = request_object_id(id)?.to_hex();
+
+  let parts = A::partial_parts(&mut partial);
+  if parts.domain.is_some_and(str::is_empty) {
+    return Err(
+      anyhow!("Cannot update {} with empty domain", A::KIND)
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if parts.username.is_some_and(str::is_empty) {
+    return Err(
+      anyhow!("Cannot update {} with empty username", A::KIND)
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  // Ensure update does not change id
+  *parts.id = None;
+  if let Some(token) = parts.token {
+    *token = encryption::seal(token, A::TOKEN, &id)?;
+  }
+
+  let set = to_document(&partial).with_context(|| {
+    format!("Failed to serialize partial {} to bson", A::KIND)
+  })?;
+  update_one_by_id(A::collection(), &id, doc! { "$set": set }, None)
+    .await
+    .map_err(|e| {
+      conflict_on_duplicate(e, || {
+        format!(
+          "Another {} with this domain and username already exists",
+          A::KIND
+        )
+      })
+    })
+    .with_context(|| format!("Failed to update {} on db", A::KIND))?;
+
+  let Some(mut account) =
+    find_one_by_id(A::collection(), &id).await.with_context(
+      || format!("Failed to query db for {}s", A::KIND),
+    )?
+  else {
+    return Err(not_found("No account found with given id").into());
+  };
+
+  record(user, A::UPDATE, &format!("Updated {}", A::KIND), &account)
+    .await;
+
+  account.open()?;
+  Ok(account)
+}
+
+async fn delete_account<A: Account>(
+  user: &User,
+  id: &str,
+) -> mogh_error::Result<A> {
+  admin_only::<A>(user)?;
+  request_object_id(id)?;
+
+  let Some(mut account) =
+    find_one_by_id(A::collection(), id).await.with_context(|| {
+      format!("Failed to query db for {}s", A::KIND)
+    })?
+  else {
+    return Err(
+      anyhow!("No account found with given id")
+        .status_code(StatusCode::NOT_FOUND),
+    );
+  };
+  delete_one_by_id(A::collection(), id, None)
+    .await
+    .with_context(|| format!("Failed to delete {} on db", A::KIND))?;
+
+  record(user, A::DELETE, &format!("Deleted {}", A::KIND), &account)
+    .await;
+
+  account.open()?;
+  Ok(account)
+}
 
 impl Resolve<WriteArgs> for CreateGitProviderAccount {
   #[instrument(
@@ -41,68 +336,7 @@ impl Resolve<WriteArgs> for CreateGitProviderAccount {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<CreateGitProviderAccountResponse> {
-    if !user.admin {
-      return Err(
-        anyhow!("Only admins can create git provider accounts")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    let mut account: GitProviderAccount = self.account.into();
-
-    if account.domain.is_empty() {
-      return Err(
-        anyhow!("Domain cannot be empty string.")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    if account.username.is_empty() {
-      return Err(
-        anyhow!("Username cannot be empty string.")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    let mut update = make_update(
-      ResourceTarget::system(),
-      Operation::CreateGitProviderAccount,
-      user,
-    );
-
-    // The id is generated up front, the token
-    // is encrypted with it as associated data.
-    account.id = ObjectId::new().to_hex();
-    let token = std::mem::take(&mut account.token);
-    account.token =
-      encryption::seal(&token, GIT_ACCOUNT_TOKEN, &account.id)?;
-
-    db_client()
-      .git_accounts
-      .insert_one(&account)
-      .await
-      .context("Failed to create git provider account on db")?;
-
-    account.token = token;
-
-    update.push_simple_log(
-      "Create git provider account",
-      format!(
-        "Created git provider account for {} with username {}",
-        account.domain, account.username
-      ),
-    );
-
-    update.finalize();
-
-    add_update(update)
-      .await
-      .inspect_err(|e| {
-        error!("Failed to add update for create git provider account | {e:#}")
-      })
-      .ok();
-
-    Ok(account)
+    create_account::<GitProviderAccount>(user, self.account).await
   }
 }
 
@@ -119,89 +353,11 @@ impl Resolve<WriteArgs> for UpdateGitProviderAccount {
     )
   )]
   async fn resolve(
-    mut self,
+    self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<UpdateGitProviderAccountResponse> {
-    if !user.admin {
-      return Err(
-        anyhow!("Only admins can update git provider accounts")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    // The token is sealed for the stored (lowercase hex) id.
-    self.id = request_object_id(&self.id)?.to_hex();
-
-    if let Some(domain) = &self.account.domain
-      && domain.is_empty()
-    {
-      return Err(
-        anyhow!("Cannot update git provider with empty domain")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    if let Some(username) = &self.account.username
-      && username.is_empty()
-    {
-      return Err(
-        anyhow!("Cannot update git provider with empty username")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    // Ensure update does not change id
-    self.account.id = None;
-
-    let mut update = make_update(
-      ResourceTarget::system(),
-      Operation::UpdateGitProviderAccount,
-      user,
-    );
-
-    if let Some(token) = &mut self.account.token {
-      *token = encryption::seal(token, GIT_ACCOUNT_TOKEN, &self.id)?;
-    }
-    let account = to_document(&self.account).context(
-      "Failed to serialize partial git provider account to bson",
-    )?;
-    let db = db_client();
-    update_one_by_id(
-      &db.git_accounts,
-      &self.id,
-      doc! { "$set": account },
-      None,
-    )
-    .await
-    .context("Failed to update git provider account on db")?;
-
-    let Some(mut account) =
-      find_one_by_id(&db.git_accounts, &self.id)
-        .await
-        .context("Failed to query db for git accounts")?
-    else {
-      return Err(not_found("No account found with given id").into());
-    };
-
-    update.push_simple_log(
-      "Update git provider account",
-      format!(
-        "Updated git provider account for {} with username {}",
-        account.domain, account.username
-      ),
-    );
-
-    update.finalize();
-
-    add_update(update)
+    update_account::<GitProviderAccount>(user, &self.id, self.account)
       .await
-      .inspect_err(|e| {
-        error!("Failed to add update for update git provider account | {e:#}")
-      })
-      .ok();
-
-    open_git_account(&mut account)?;
-    Ok(account)
   }
 }
 
@@ -218,55 +374,7 @@ impl Resolve<WriteArgs> for DeleteGitProviderAccount {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<DeleteGitProviderAccountResponse> {
-    if !user.admin {
-      return Err(
-        anyhow!("Only admins can delete git provider accounts")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    request_object_id(&self.id)?;
-
-    let mut update = make_update(
-      ResourceTarget::system(),
-      Operation::UpdateGitProviderAccount,
-      user,
-    );
-
-    let db = db_client();
-    let Some(mut account) =
-      find_one_by_id(&db.git_accounts, &self.id)
-        .await
-        .context("Failed to query db for git accounts")?
-    else {
-      return Err(
-        anyhow!("No account found with given id")
-          .status_code(StatusCode::NOT_FOUND),
-      );
-    };
-    delete_one_by_id(&db.git_accounts, &self.id, None)
-      .await
-      .context("failed to delete git account on db")?;
-
-    update.push_simple_log(
-      "Delete git provider account",
-      format!(
-        "Deleted git provider account for {} with username {}",
-        account.domain, account.username
-      ),
-    );
-
-    update.finalize();
-
-    add_update(update)
-      .await
-      .inspect_err(|e| {
-        error!("Failed to add update for delete git provider account | {e:#}")
-      })
-      .ok();
-
-    open_git_account(&mut account)?;
-    Ok(account)
+    delete_account::<GitProviderAccount>(user, &self.id).await
   }
 }
 
@@ -284,72 +392,7 @@ impl Resolve<WriteArgs> for CreateImageRegistryAccount {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<CreateImageRegistryAccountResponse> {
-    if !user.admin {
-      return Err(
-        anyhow!(
-          "Only admins can create docker registry account accounts"
-        )
-        .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    let mut account: ImageRegistryAccount = self.account.into();
-
-    if account.domain.is_empty() {
-      return Err(
-        anyhow!("Domain cannot be empty string.")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    if account.username.is_empty() {
-      return Err(
-        anyhow!("Username cannot be empty string.")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    let mut update = make_update(
-      ResourceTarget::system(),
-      Operation::CreateDockerRegistryAccount,
-      user,
-    );
-
-    // The id is generated up front, the token
-    // is encrypted with it as associated data.
-    account.id = ObjectId::new().to_hex();
-    let token = std::mem::take(&mut account.token);
-    account.token =
-      encryption::seal(&token, REGISTRY_ACCOUNT_TOKEN, &account.id)?;
-
-    db_client()
-      .registry_accounts
-      .insert_one(&account)
-      .await
-      .context(
-        "Failed to create docker registry account account on db",
-      )?;
-
-    account.token = token;
-
-    update.push_simple_log(
-      "Create docker registry account",
-      format!(
-        "Created docker registry account account for {} with username {}",
-        account.domain, account.username
-      ),
-    );
-
-    update.finalize();
-
-    add_update(update)
-      .await
-      .inspect_err(|e| {
-        error!("Failed to add update for create docker registry account | {e:#}")
-      })
-      .ok();
-
-    Ok(account)
+    create_account::<ImageRegistryAccount>(user, self.account).await
   }
 }
 
@@ -365,96 +408,15 @@ impl Resolve<WriteArgs> for UpdateImageRegistryAccount {
     )
   )]
   async fn resolve(
-    mut self,
+    self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<UpdateImageRegistryAccountResponse> {
-    if !user.admin {
-      return Err(
-        anyhow!("Only admins can update docker registry accounts")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    // The token is sealed for the stored (lowercase hex) id.
-    self.id = request_object_id(&self.id)?.to_hex();
-
-    if let Some(domain) = &self.account.domain
-      && domain.is_empty()
-    {
-      return Err(
-        anyhow!(
-          "Cannot update docker registry account with empty domain"
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    if let Some(username) = &self.account.username
-      && username.is_empty()
-    {
-      return Err(
-        anyhow!(
-          "Cannot update docker registry account with empty username"
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-
-    self.account.id = None;
-
-    let mut update = make_update(
-      ResourceTarget::system(),
-      Operation::UpdateDockerRegistryAccount,
+    update_account::<ImageRegistryAccount>(
       user,
-    );
-
-    if let Some(token) = &mut self.account.token {
-      *token =
-        encryption::seal(token, REGISTRY_ACCOUNT_TOKEN, &self.id)?;
-    }
-    let account = to_document(&self.account).context(
-      "Failed to serialize partial docker registry account account to bson",
-    )?;
-
-    let db = db_client();
-    update_one_by_id(
-      &db.registry_accounts,
       &self.id,
-      doc! { "$set": account },
-      None,
+      self.account,
     )
     .await
-    .context(
-      "Failed to update docker registry account account on db",
-    )?;
-
-    let Some(mut account) =
-      find_one_by_id(&db.registry_accounts, &self.id)
-        .await
-        .context("Failed to query db for registry accounts")?
-    else {
-      return Err(not_found("No account found with given id").into());
-    };
-
-    update.push_simple_log(
-      "Update docker registry account",
-      format!(
-        "Updated docker registry account account for {} with username {}",
-        account.domain, account.username
-      ),
-    );
-
-    update.finalize();
-
-    add_update(update)
-      .await
-      .inspect_err(|e| {
-        error!("Failed to add update for update docker registry account | {e:#}")
-      })
-      .ok();
-
-    open_registry_account(&mut account)?;
-    Ok(account)
   }
 }
 
@@ -471,54 +433,61 @@ impl Resolve<WriteArgs> for DeleteImageRegistryAccount {
     self,
     WriteArgs { user }: &WriteArgs,
   ) -> mogh_error::Result<DeleteImageRegistryAccountResponse> {
-    if !user.admin {
-      return Err(
-        anyhow!("Only admins can delete docker registry accounts")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
+    delete_account::<ImageRegistryAccount>(user, &self.id).await
+  }
+}
 
-    request_object_id(&self.id)?;
+#[cfg(test)]
+mod tests {
+  use super::*;
 
-    let mut update = make_update(
-      ResourceTarget::system(),
-      Operation::UpdateDockerRegistryAccount,
-      user,
+  /// A deletion is recorded as one (it was recorded as an update), for
+  /// both kinds.
+  #[test]
+  fn each_change_is_recorded_as_its_own_operation() {
+    assert_eq!(
+      [
+        GitProviderAccount::CREATE,
+        GitProviderAccount::UPDATE,
+        GitProviderAccount::DELETE,
+      ],
+      [
+        Operation::CreateGitProviderAccount,
+        Operation::UpdateGitProviderAccount,
+        Operation::DeleteGitProviderAccount,
+      ]
     );
-
-    let db = db_client();
-    let Some(mut account) =
-      find_one_by_id(&db.registry_accounts, &self.id)
-        .await
-        .context("Failed to query db for git accounts")?
-    else {
-      return Err(
-        anyhow!("No account found with given id")
-          .status_code(StatusCode::NOT_FOUND),
-      );
-    };
-    delete_one_by_id(&db.registry_accounts, &self.id, None)
-      .await
-      .context("Failed to delete registry account on db")?;
-
-    update.push_simple_log(
-      "Delete registry account",
-      format!(
-        "Deleted registry account for {} with username {}",
-        account.domain, account.username
-      ),
+    assert_eq!(
+      [
+        ImageRegistryAccount::CREATE,
+        ImageRegistryAccount::UPDATE,
+        ImageRegistryAccount::DELETE,
+      ],
+      [
+        Operation::CreateDockerRegistryAccount,
+        Operation::UpdateDockerRegistryAccount,
+        Operation::DeleteDockerRegistryAccount,
+      ]
     );
+  }
 
-    update.finalize();
-
-    add_update(update)
+  /// Non admins are refused before anything is read.
+  #[tokio::test]
+  async fn accounts_are_admin_only() {
+    let user = User::default();
+    let e = delete_account::<ImageRegistryAccount>(&user, "x")
       .await
-      .inspect_err(|e| {
-        error!("Failed to add update for delete docker registry account | {e:#}")
-      })
-      .ok();
-
-    open_registry_account(&mut account)?;
-    Ok(account)
+      .err()
+      .unwrap();
+    assert_eq!(e.status, StatusCode::FORBIDDEN);
+    let e = update_account::<GitProviderAccount>(
+      &user,
+      "x",
+      Default::default(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(e.status, StatusCode::FORBIDDEN);
   }
 }

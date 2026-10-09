@@ -6,7 +6,7 @@ use database::mungos::{
   mongodb::{
     bson::{Bson, Document, doc, oid::ObjectId},
     error::ErrorKind,
-    options::{FindOneOptions, FindOptions},
+    options::FindOptions,
   },
 };
 use komodo_client::{
@@ -18,36 +18,32 @@ use komodo_client::{
     build::Build,
     builder::Builder,
     deployment::{Deployment, DeploymentState},
-    docker::container::{
-      ContainerListItem, ContainerStateStatusEnum,
-    },
     permission::{PermissionLevel, PermissionLevelAndSpecifics},
     procedure::{Procedure, ProcedureState},
     repo::Repo,
     server::{Server, ServerState},
-    stack::{Stack, StackService, StackServiceNames, StackState},
-    swarm::{Swarm, SwarmState},
+    stack::{Stack, StackState},
+    swarm::Swarm,
     sync::ResourceSync,
-    tag::Tag,
-    update::Update,
+    tag::{Tag, TagColor},
+    update::UpdateStatus,
     user::{User, admin_service_user},
     user_group::UserGroup,
-    variable::Variable,
   },
 };
 
 use crate::{
   config::core_config,
-  encryption::{self, VARIABLE_VALUE},
   helpers::{
     status::{
-      NotFoundContext as _, bad_request, forbidden, unmark_not_found,
+      NotFoundContext as _, bad_request, conflict_on_duplicate,
+      forbidden, unmark_not_found,
     },
     swarm::swarm_request,
+    update::UpdateRun,
   },
   permission::get_user_permission_on_resource,
-  resource::{self, KomodoResource},
-  stack::compose_container_match_regex,
+  resource,
   state::{
     action_state_cache, action_states, db_client,
     deployment_status_cache, procedure_state_cache,
@@ -224,18 +220,7 @@ pub async fn get_cached_stack_state(stack: &Stack) -> StackState {
   {
     return StackState::Deploying;
   }
-  // Nothing updates the status cache without a target,
-  // so the last known state would stick around.
-  if stack.config.swarm_id.is_empty()
-    && stack.config.server_id.is_empty()
-  {
-    return StackState::Down;
-  }
-  stack_status_cache()
-    .get(&stack.id)
-    .await
-    .map(|status| status.curr.state)
-    .unwrap_or_default()
+  get_stack_state(stack).await
 }
 
 pub async fn get_deployment_state(
@@ -254,220 +239,94 @@ pub async fn get_deployment_state(
   {
     return Ok(DeploymentState::Deploying);
   }
-  // Nothing updates the status cache without a target,
-  // so the last known state would stick around.
+  Ok(get_cached_deployment_state(deployment).await)
+}
+
+/// The Deployment's state from its cached status, the deploy in
+/// progress aside (see [get_deployment_state]): NotDeployed without
+/// a Swarm / Server, as nothing updates the status without one, and
+/// the last known state would stick around. For the lists and the
+/// summary to count the same.
+pub async fn get_cached_deployment_state(
+  deployment: &Deployment,
+) -> DeploymentState {
   if deployment.config.swarm_id.is_empty()
     && deployment.config.server_id.is_empty()
   {
-    return Ok(DeploymentState::NotDeployed);
+    return DeploymentState::NotDeployed;
   }
-  let state = deployment_status_cache()
-    .get(id)
+  deployment_status_cache()
+    .get(&deployment.id)
     .await
     .unwrap_or_default()
     .curr
-    .state;
-  Ok(state)
+    .state
 }
 
-/// The states of a Stack, derived from its containers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StackStates {
-  /// The state considering healthcheck results.
-  /// A running container whose healthcheck reports `unhealthy`
-  /// makes the stack `Unhealthy`.
-  pub state: StackState,
-  /// The state derived from the container lifecycle states only,
-  /// ignoring healthcheck results. Used to decide whether
-  /// a redeploy / update would change anything.
-  pub lifecycle_state: StackState,
-}
-
-impl StackStates {
-  fn both(state: StackState) -> Self {
-    Self {
-      state,
-      lifecycle_state: state,
-    }
-  }
-}
-
-/// Can pass all the containers from the same server.
-/// Services in `ignore_services` are excluded.
-pub fn get_stack_state_from_containers(
-  ignore_services: &[String],
-  services: &[StackServiceNames],
-  containers: &[ContainerListItem],
-) -> StackStates {
-  // Collect the containers matching each service. A service can have
-  // multiple containers (replicas), so they can't just be counted.
-  let mut matched_containers = Vec::<&ContainerListItem>::new();
-  // A service with no containers isn't deployed.
-  let mut any_missing = false;
-  for StackServiceNames {
-    service_name,
-    container_name,
-    ..
-  } in services.iter().filter(|service| {
-    !ignore_services.contains(&service.service_name)
-  }) {
-    let regex = match compose_container_match_regex(container_name)
-      .with_context(|| format!("failed to construct container name matching regex for service {service_name}"))
-    {
-      Ok(regex) => regex,
-      Err(e) => {
-        warn!("{e:#}");
-        any_missing = true;
-        continue;
-      }
-    };
-    let before = matched_containers.len();
-    matched_containers.extend(
-      containers
-        .iter()
-        .filter(|container| regex.is_match(&container.name)),
-    );
-    if matched_containers.len() == before {
-      any_missing = true;
-    }
-  }
-  if matched_containers.is_empty() {
-    return StackStates::both(StackState::Down);
-  }
-  if any_missing {
-    // Some, but not all, of the services are deployed.
-    return StackStates::both(StackState::Unhealthy);
-  }
-  let lifecycle_state = stack_lifecycle_state(&matched_containers);
-  let state = if lifecycle_state == StackState::Running
-    && matched_containers
-      .iter()
-      .any(|container| container.is_unhealthy())
-  {
-    StackState::Unhealthy
-  } else {
-    lifecycle_state
-  };
-  StackStates {
-    state,
-    lifecycle_state,
-  }
-}
-
-/// The stack state from the container lifecycle states only.
-fn stack_lifecycle_state(
-  containers: &[&ContainerListItem],
-) -> StackState {
-  let all = |state: ContainerStateStatusEnum| {
-    containers.iter().all(|container| container.state == state)
-  };
-  if all(ContainerStateStatusEnum::Running) {
-    StackState::Running
-  } else if all(ContainerStateStatusEnum::Paused) {
-    StackState::Paused
-  } else if all(ContainerStateStatusEnum::Exited) {
-    StackState::Stopped
-  } else if all(ContainerStateStatusEnum::Restarting) {
-    StackState::Restarting
-  } else if all(ContainerStateStatusEnum::Dead) {
-    StackState::Dead
-  } else if all(ContainerStateStatusEnum::Removing) {
-    StackState::Removing
-  } else {
-    // Mix of states
-    StackState::Unhealthy
-  }
-}
-
-/// Pass the Stack services with their matched Swarm services attached.
-/// Services in `ignore_services` are excluded.
-///
-/// Mirrors Periphery's `state_from_services`, which computes the state of every
-/// service in the Stack's Swarm namespace, and so can't account for
-/// `ignore_services` (Core side config).
-pub fn get_stack_state_from_swarm_services(
-  ignore_services: &[String],
-  services: &[StackService],
-) -> StackStates {
-  let mut state = None::<SwarmState>;
-  // A declared service with no Swarm service isn't deployed.
-  let mut any_missing = false;
-  let mut unhealthy = false;
-  for service in services
-    .iter()
-    .filter(|service| !ignore_services.contains(&service.service))
-  {
-    let Some(swarm_service) = &service.swarm_service else {
-      any_missing = true;
-      continue;
-    };
-    if matches!(swarm_service.state, SwarmState::Unhealthy) {
-      unhealthy = true;
-    }
-    match state {
-      None => state = Some(swarm_service.state),
-      // Mix of states
-      Some(state) if state != swarm_service.state => unhealthy = true,
-      _ => {}
-    }
-  }
-  // None of the services are deployed, ie down.
-  let Some(swarm_state) = state else {
-    return StackStates::both(StackState::Down);
-  };
-  if any_missing {
-    // Some, but not all, of the services are deployed.
-    // A redeploy would fix it, so the lifecycle state is Unhealthy too.
-    return StackStates::both(StackState::Unhealthy);
-  }
-  let state = if unhealthy {
-    StackState::Unhealthy
-  } else {
-    match swarm_state {
-      SwarmState::Healthy => StackState::Running,
-      SwarmState::Unhealthy => StackState::Unhealthy,
-      // The services exist, but want no tasks (eg. scaled to 0, or jobs
-      // which completed). Still deployed, so not Down.
-      SwarmState::Down => StackState::Stopped,
-      SwarmState::Unknown => StackState::Unknown,
-    }
-  };
-  StackStates {
-    state,
-    // Unhealthy (tasks not matching desired state) is the Swarm
-    // equivalent of a failing healthcheck, so the lifecycle state is Running.
-    lifecycle_state: match state {
-      StackState::Unhealthy => StackState::Running,
-      state => state,
-    },
-  }
-}
-
-pub async fn get_stack_state(
-  stack: &Stack,
-) -> anyhow::Result<StackState> {
+/// The Stack's state from its cached status, the deploy in progress
+/// aside (see [get_cached_stack_state]): Down without a Swarm /
+/// Server, as nothing updates the status without one, and the last
+/// known state would stick around. For the lists and the summary to
+/// count the same.
+pub async fn get_stack_state(stack: &Stack) -> StackState {
   if stack.config.swarm_id.is_empty()
     && stack.config.server_id.is_empty()
   {
-    return Ok(StackState::Down);
+    return StackState::Down;
   }
-  let state = stack_status_cache()
+  stack_status_cache()
     .get(&stack.id)
     .await
     .unwrap_or_default()
     .curr
-    .state;
-  Ok(state)
+    .state
+}
+
+/// Creates a tag owned by `user`. Refused for a non admin while
+/// `disable_non_admin_create` is set (`403`), and for a name which
+/// is an ObjectId (`400`): tags are looked up by id or name.
+pub async fn create_tag(
+  name: String,
+  color: Option<TagColor>,
+  user: &User,
+) -> anyhow::Result<Tag> {
+  if core_config().disable_non_admin_create && !user.admin {
+    return Err(forbidden("Non admins cannot create tags"));
+  }
+
+  if ObjectId::from_str(&name).is_ok() {
+    return Err(bad_request("Tag name cannot be ObjectId"));
+  }
+
+  let mut tag = Tag {
+    id: Default::default(),
+    name,
+    color: color.unwrap_or_default(),
+    owner: user.id.clone(),
+  };
+
+  tag.id = db_client()
+    .tags
+    .insert_one(&tag)
+    .await
+    .map_err(|e| {
+      conflict_on_duplicate(e, || {
+        format!("Tag '{}' already exists", tag.name)
+      })
+    })
+    .context("failed to create tag on db")?
+    .inserted_id
+    .as_object_id()
+    .context("inserted_id is not ObjectId")?
+    .to_string();
+
+  Ok(tag)
 }
 
 pub async fn get_tag(id_or_name: &str) -> anyhow::Result<Tag> {
-  let query = match ObjectId::from_str(id_or_name) {
-    Ok(id) => doc! { "_id": id },
-    Err(_) => doc! { "name": id_or_name },
-  };
   db_client()
     .tags
-    .find_one(query)
+    .find_one(id_or_name_filter(id_or_name))
     .await
     .context("failed to query mongo for tag")?
     .with_not_found_context(|| {
@@ -504,6 +363,24 @@ pub async fn get_id_to_tags(
     .map(|tag| (tag.id.clone(), tag))
     .collect();
   Ok(res)
+}
+
+/// The UserGroups the user may list (ListUserGroups): every one for
+/// an admin, else the ones the user is in. Sorted by name.
+pub async fn list_user_groups_for(
+  user: &User,
+) -> anyhow::Result<Vec<UserGroup>> {
+  let mut filter = Document::new();
+  if !user.admin {
+    filter.insert("users", &user.id);
+  }
+  find_collect(
+    &db_client().user_groups,
+    filter,
+    FindOptions::builder().sort(doc! { "name": 1 }).build(),
+  )
+  .await
+  .context("failed to query db for UserGroups")
 }
 
 pub async fn get_user_user_groups(
@@ -606,170 +483,147 @@ pub fn id_or_username_filter(id_or_username: &str) -> Document {
   }
 }
 
-/// The variable as stored, with a secret value encrypted.
-pub async fn get_stored_variable(
-  name: &str,
-) -> anyhow::Result<Variable> {
-  db_client()
-    .variables
-    .find_one(doc! { "name": &name })
+/// The latest `limit` Updates of the `operations` on the resource,
+/// newest first, also matching `filter` (eg. a `status`), read as
+/// [UpdateRun]s: how and when each run went, without its logs. The
+/// callers (the resource states, last run times, cancels) need no
+/// more, and a run's logs hold its output: megabytes for a build.
+/// The `{target.type, target.id, operation, start_ts}` index serves
+/// it ([latest_runs_query]).
+pub async fn latest_runs(
+  target_type: ResourceTargetVariant,
+  id: &str,
+  operations: &[Operation],
+  filter: Document,
+  limit: i64,
+) -> anyhow::Result<Vec<UpdateRun>> {
+  let (filter, sort) =
+    latest_runs_query(target_type, id, operations, filter);
+  find_collect(
+    &db_client().updates.clone_with_type::<UpdateRun>(),
+    filter,
+    FindOptions::builder()
+      .sort(sort)
+      .limit(limit)
+      .projection(UpdateRun::projection())
+      .build(),
+  )
+  .await
+  .with_context(|| {
+    format!("Failed to query the latest runs of {target_type} {id}")
+  })
+}
+
+/// The latest Update of the `operation` on the resource matching
+/// `filter`, see [latest_runs].
+pub async fn latest_run(
+  target_type: ResourceTargetVariant,
+  id: &str,
+  operation: Operation,
+  filter: Document,
+) -> anyhow::Result<Option<UpdateRun>> {
+  latest_runs(target_type, id, &[operation], filter, 1)
     .await
-    .context("failed at call to db")?
-    .with_not_found_context(|| {
-      format!("no variable found with given name: {name}")
-    })
+    .map(|runs| runs.into_iter().next())
 }
 
-/// The variable with its value decrypted. A secret value which
-/// can't be decrypted is shown as the redacted placeholder
-/// (see [open_variable_or_redact]).
-pub async fn get_variable(name: &str) -> anyhow::Result<Variable> {
-  let mut variable = get_stored_variable(name).await?;
-  open_variable_or_redact(&mut variable);
-  Ok(variable)
+/// The filter and sort of [latest_runs].
+fn latest_runs_query(
+  target_type: ResourceTargetVariant,
+  id: &str,
+  operations: &[Operation],
+  filter: Document,
+) -> (Document, Document) {
+  let mut query = doc! {
+    "target.type": target_type.as_ref(),
+    "target.id": id,
+  };
+  match operations {
+    [operation] => query.insert("operation", operation.as_ref()),
+    operations => query.insert(
+      "operation",
+      doc! {
+        "$in": operations
+          .iter()
+          .map(|operation| operation.as_ref())
+          .collect::<Vec<_>>()
+      },
+    ),
+  };
+  query.extend(filter);
+  (query, doc! { "start_ts": -1 })
 }
 
-/// All variables with their values decrypted. Secret values which
-/// can't be decrypted are shown as the redacted placeholder
-/// (see [open_variable_or_redact]).
-pub async fn list_variables(
-  options: impl Into<Option<FindOptions>>,
-) -> anyhow::Result<Vec<Variable>> {
-  let mut variables =
-    find_collect(&db_client().variables, None, options)
-      .await
-      .context("Failed to query database for variables")?;
-  for variable in &mut variables {
-    open_variable_or_redact(variable);
+/// Which of a resource's Updates its state (or its last run time) is
+/// read from: the latest `latest` runs of the `operations` on it, of
+/// the completed ones only when `complete_only`. The state refreshes
+/// read them with [StateRuns::read], and Update pruning keeps them
+/// however old (`crate::resource::STATE_RUNS`), so that pruning never
+/// changes what a resource shows.
+#[derive(Debug, PartialEq)]
+pub struct StateRuns {
+  pub target: ResourceTargetVariant,
+  pub operations: &'static [Operation],
+  pub latest: i64,
+  pub complete_only: bool,
+}
+
+impl StateRuns {
+  /// These runs of the resource, newest first.
+  pub async fn read(
+    &self,
+    id: &str,
+  ) -> anyhow::Result<Vec<UpdateRun>> {
+    latest_runs(
+      self.target,
+      id,
+      self.operations,
+      self.filter(),
+      self.latest,
+    )
+    .await
   }
-  Ok(variables)
-}
 
-/// Decrypts the value of a variable read from the database.
-/// A secret value which can't be decrypted (corrupt, or edited
-/// directly on the database) is logged and replaced by the
-/// redacted placeholder, rather than failing every read of the
-/// variables with it. It can then be fixed by setting a new value.
-/// Returns whether the value was decrypted.
-pub fn open_variable_or_redact(variable: &mut Variable) -> bool {
-  match open_variable(variable) {
-    Ok(()) => true,
-    Err(e) => {
-      error!(
-        "Secret Variable '{}' can't be decrypted, set a new value for it | {e:#}",
-        variable.name
-      );
-      variable.value = database::encryption::REDACTED.to_string();
-      false
+  /// What [StateRuns::read] matches besides the resource and the
+  /// operations.
+  pub fn filter(&self) -> Document {
+    if self.complete_only {
+      doc! { "status": UpdateStatus::Complete.as_ref() }
+    } else {
+      Document::new()
     }
   }
 }
 
-/// Decrypts the value of a variable read from the database.
-pub fn open_variable(variable: &mut Variable) -> anyhow::Result<()> {
-  match encryption::open(
-    &variable.value,
-    VARIABLE_VALUE,
-    &variable.name,
-  ) {
-    Ok(value) => variable.value = value.to_string(),
-    Err(e) if variable.is_secret => return Err(e),
-    // A non secret value which only looks encrypted.
-    Err(_) => {}
-  }
-  Ok(())
-}
-
-/// The value of the variable as stored:
-/// encrypted if the variable is secret.
-pub fn stored_variable_value(
-  name: &str,
-  value: &str,
-  is_secret: bool,
-) -> anyhow::Result<String> {
-  if is_secret {
-    encryption::seal(value, VARIABLE_VALUE, name)
-  } else {
-    Ok(value.to_string())
+#[cfg(test)]
+impl StateRuns {
+  /// What [StateRuns::read] reads, of a resource's `updates` held in
+  /// memory (newest first).
+  pub fn read_from(&self, updates: &[UpdateRun]) -> Vec<UpdateRun> {
+    updates
+      .iter()
+      .filter(|update| {
+        self.operations.contains(&update.operation)
+          && (!self.complete_only
+            || update.status == UpdateStatus::Complete)
+      })
+      .take(self.latest as usize)
+      .cloned()
+      .collect()
   }
 }
 
-pub async fn get_latest_update(
-  resource_type: ResourceTargetVariant,
+/// When the Action / Procedure last ran, by its `last_runs` (the
+/// latest completed run, whatever its result): when it started.
+pub async fn get_last_run_at(
+  last_runs: &StateRuns,
   id: &str,
-  operation: Operation,
-) -> anyhow::Result<Option<Update>> {
-  db_client()
-    .updates
-    .find_one(doc! {
-      "target.type": resource_type.as_ref(),
-      "target.id": id,
-      "operation": operation.as_ref()
-    })
-    .with_options(
-      FindOneOptions::builder()
-        .sort(doc! { "start_ts": -1 })
-        .build(),
-    )
-    .await
-    .context("failed to query db for latest update")
-}
-
-pub struct VariablesAndSecrets {
-  pub variables: HashMap<String, String>,
-  pub secrets: HashMap<String, String>,
-}
-
-pub async fn get_variables_and_secrets()
--> anyhow::Result<VariablesAndSecrets> {
-  // A secret which can't be decrypted is left out, so it is never
-  // interpolated as the placeholder. Its '[[NAME]]' stays unresolved.
-  let variables = find_collect(&db_client().variables, None, None)
-    .await
-    .context("Failed to query database for variables")?
-    .into_iter()
-    .filter_map(|mut variable| {
-      open_variable_or_redact(&mut variable).then_some(variable)
-    })
-    .collect::<Vec<_>>();
-  let mut secrets = core_config().secrets.clone();
-
-  // extend secrets with secret variables
-  secrets.extend(
-    variables.iter().filter(|variable| variable.is_secret).map(
-      |variable| (variable.name.clone(), variable.value.clone()),
-    ),
-  );
-
-  // collect non secret variables
-  let variables = variables
-    .into_iter()
-    .filter(|variable| !variable.is_secret)
-    .map(|variable| (variable.name, variable.value))
-    .collect();
-
-  Ok(VariablesAndSecrets { variables, secrets })
-}
-
-/// Get last time procedure / action was run using Update query.
-/// Ignored whether run was successful.
-pub async fn get_last_run_at<R: KomodoResource>(
-  id: &String,
 ) -> anyhow::Result<Option<i64>> {
-  let resource_type = R::resource_type();
-  let res = db_client()
-    .updates
-    .find_one(doc! {
-      "target.type": resource_type.as_ref(),
-      "target.id": id,
-      "operation": format!("Run{resource_type}"),
-      "status": "Complete"
-    })
-    .sort(doc! { "start_ts": -1 })
+  let latest = last_runs
+    .read(id)
     .await
-    .context("Failed to query updates collection for last run time")?
-    .map(|u| u.start_ts);
-  Ok(res)
+    .context("Failed to query the last run time")?;
+  Ok(latest.first().map(|run| run.start_ts))
 }
 
 pub async fn get_action_state(id: &String) -> ActionState {
@@ -870,11 +724,122 @@ pub fn find_swarm_or_server(
 
 #[cfg(test)]
 mod tests {
-  use komodo_client::entities::docker::{
-    container::HealthStatusEnum, service::SwarmServiceListItem,
-  };
+  use komodo_client::entities::update::Update;
+
+  use crate::helpers::index_use;
 
   use super::*;
+
+  /// [latest_runs_are_read_along_an_index], by a real MongoDB's
+  /// query planner: along an index of the resource's Updates, no sort
+  /// in memory.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn latest_runs_use_the_run_index_on_mongodb() {
+    let db = index_use::live_updates("latest_runs").await;
+    let queries = [
+      latest_runs_query(
+        ResourceTargetVariant::Build,
+        "b2",
+        &[Operation::RunBuild],
+        doc! {},
+      ),
+      latest_runs_query(
+        ResourceTargetVariant::Build,
+        "b2",
+        &[Operation::CancelBuild],
+        doc! { "success": true },
+      ),
+      latest_runs_query(
+        ResourceTargetVariant::Repo,
+        "r3",
+        &[
+          Operation::CloneRepo,
+          Operation::PullRepo,
+          Operation::BuildRepo,
+        ],
+        doc! {},
+      ),
+      latest_runs_query(
+        ResourceTargetVariant::Action,
+        "a1",
+        &[Operation::RunAction],
+        doc! { "status": UpdateStatus::Complete.as_ref() },
+      ),
+    ];
+    for (filter, sort) in queries {
+      let index =
+        index_use::planned_index(&db, "Update", filter.clone(), sort)
+          .await;
+      // The run index, or (for several operations) the resource's
+      // Updates in order, the operations filtered while reading: no
+      // other resource's Updates read either way.
+      assert!(
+        [
+          index_use::RUN_INDEX,
+          "target.type_1_target.id_1_start_ts_-1"
+        ]
+        .contains(&index.as_deref().unwrap_or_default()),
+        "{filter} | {index:?}"
+      );
+    }
+    db.drop().await.unwrap();
+  }
+
+  /// The latest run lookups (of one operation or several, with or
+  /// without a status) are read along an index of the Updates.
+  #[test]
+  fn latest_runs_are_read_along_an_index() {
+    for (operations, filter) in [
+      (&[Operation::RunAction][..], doc! {}),
+      (
+        &[Operation::RunProcedure],
+        doc! { "status": UpdateStatus::Complete.as_ref() },
+      ),
+      (&[Operation::CancelBuild], doc! { "success": true }),
+      (
+        &[
+          Operation::CloneRepo,
+          Operation::PullRepo,
+          Operation::BuildRepo,
+        ],
+        doc! {},
+      ),
+    ] {
+      let (filter, sort) = latest_runs_query(
+        ResourceTargetVariant::Build,
+        "id",
+        operations,
+        filter,
+      );
+      assert!(
+        index_use::serves::<Update>(&filter, &sort),
+        "{filter}"
+      );
+    }
+  }
+
+  /// What every by id or name lookup (user groups, users,
+  /// permission targets, tags) filters with.
+  #[test]
+  fn ids_and_names_are_told_apart() {
+    let id = ObjectId::new();
+    assert_eq!(id_or_name_filter(&id.to_hex()), doc! { "_id": id });
+    assert_eq!(id_or_name_filter("group"), doc! { "name": "group" });
+    assert_eq!(
+      id_or_username_filter(&id.to_hex()),
+      doc! { "_id": id }
+    );
+    assert_eq!(
+      id_or_username_filter("admin"),
+      doc! { "username": "admin" }
+    );
+    // Not 24 hex digits: a name, whatever it looks like.
+    assert_eq!(
+      id_or_name_filter(&id.to_hex()[1..]),
+      doc! { "name": &id.to_hex()[1..] }
+    );
+  }
 
   #[test]
   fn user_queries_only_match_values() {
@@ -957,410 +922,51 @@ mod tests {
     );
   }
 
-  fn service(name: &str) -> StackServiceNames {
-    StackServiceNames {
-      service_name: name.to_string(),
-      container_name: format!("stack-{name}"),
+  #[tokio::test]
+  async fn states_without_a_target_are_down_and_not_deployed() {
+    use crate::state::{CachedStackStatus, History};
+    use komodo_client::entities::deployment::DeploymentConfig;
+
+    let stack = Stack {
+      id: String::from("detached-stack"),
       ..Default::default()
-    }
-  }
+    };
+    // The status left from before the Stack was detached.
+    stack_status_cache()
+      .insert(
+        stack.id.clone(),
+        History {
+          curr: CachedStackStatus {
+            id: stack.id.clone(),
+            state: StackState::Running,
+            ..Default::default()
+          },
+          prev: None,
+        }
+        .into(),
+      )
+      .await;
+    assert_eq!(get_stack_state(&stack).await, StackState::Down);
 
-  fn container(
-    name: &str,
-    state: ContainerStateStatusEnum,
-    health: HealthStatusEnum,
-  ) -> ContainerListItem {
-    ContainerListItem {
-      name: name.to_string(),
-      state,
-      health,
+    let deployment = Deployment {
+      id: String::from("detached-deployment"),
       ..Default::default()
-    }
-  }
-
-  fn states(
-    ignore_services: &[String],
-    services: &[StackServiceNames],
-    containers: &[ContainerListItem],
-  ) -> (StackState, StackState) {
-    let StackStates {
-      state,
-      lifecycle_state,
-    } = get_stack_state_from_containers(
-      ignore_services,
-      services,
-      containers,
-    );
-    (state, lifecycle_state)
-  }
-
-  #[test]
-  fn all_running_healthy_is_running() {
-    let services = [service("web"), service("db")];
-    let containers = [
-      container(
-        "stack-web-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Healthy,
-      ),
-      // No healthcheck configured
-      container(
-        "stack-db-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::None,
-      ),
-    ];
+    };
     assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Running, StackState::Running)
+      get_cached_deployment_state(&deployment).await,
+      DeploymentState::NotDeployed
     );
-  }
-
-  #[test]
-  fn running_unhealthy_container_is_unhealthy_but_lifecycle_running()
-  {
-    let services = [service("web"), service("db")];
-    let containers = [
-      container(
-        "stack-web-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Unhealthy,
-      ),
-      container(
-        "stack-db-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Healthy,
-      ),
-    ];
-    assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Unhealthy, StackState::Running)
-    );
-  }
-
-  #[test]
-  fn unhealthy_ignored_service_is_running() {
-    let ignore_services = [String::from("init")];
-    let services = [service("web"), service("init")];
-    let containers = [
-      container(
-        "stack-web-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Healthy,
-      ),
-      container(
-        "stack-init-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Unhealthy,
-      ),
-    ];
-    assert_eq!(
-      states(&ignore_services, &services, &containers),
-      (StackState::Running, StackState::Running)
-    );
-  }
-
-  /// Existing behavior: ignored services' container state is also excluded.
-  #[test]
-  fn exited_ignored_service_is_running() {
-    let ignore_services = [String::from("init")];
-    let services = [service("web"), service("init")];
-    let containers = [
-      container(
-        "stack-web-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Healthy,
-      ),
-      container(
-        "stack-init-1",
-        ContainerStateStatusEnum::Exited,
-        HealthStatusEnum::None,
-      ),
-    ];
-    assert_eq!(
-      states(&ignore_services, &services, &containers),
-      (StackState::Running, StackState::Running)
-    );
-  }
-
-  #[test]
-  fn starting_health_is_running() {
-    let services = [service("web")];
-    let containers = [container(
-      "stack-web-1",
-      ContainerStateStatusEnum::Running,
-      HealthStatusEnum::Starting,
-    )];
-    assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Running, StackState::Running)
-    );
-  }
-
-  #[test]
-  fn empty_health_from_older_periphery_is_running() {
-    let services = [service("web")];
-    let containers = [container(
-      "stack-web-1",
-      ContainerStateStatusEnum::Running,
-      HealthStatusEnum::Empty,
-    )];
-    assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Running, StackState::Running)
-    );
-  }
-
-  #[test]
-  fn missing_service_container_is_unhealthy() {
-    let services = [service("web"), service("db")];
-    let containers = [container(
-      "stack-web-1",
-      ContainerStateStatusEnum::Running,
-      HealthStatusEnum::Healthy,
-    )];
-    assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Unhealthy, StackState::Unhealthy)
-    );
-  }
-
-  #[test]
-  fn mixed_states_is_unhealthy_in_both() {
-    let services = [service("web"), service("db")];
-    let containers = [
-      container(
-        "stack-web-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Healthy,
-      ),
-      container(
-        "stack-db-1",
-        ContainerStateStatusEnum::Exited,
-        HealthStatusEnum::None,
-      ),
-    ];
-    assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Unhealthy, StackState::Unhealthy)
-    );
-  }
-
-  #[test]
-  fn all_exited_is_stopped() {
-    let services = [service("web"), service("db")];
-    let containers = [
-      container(
-        "stack-web-1",
-        ContainerStateStatusEnum::Exited,
-        HealthStatusEnum::None,
-      ),
-      container(
-        "stack-db-1",
-        ContainerStateStatusEnum::Exited,
-        HealthStatusEnum::None,
-      ),
-    ];
-    assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Stopped, StackState::Stopped)
-    );
-  }
-
-  /// The service container counts can't just be compared,
-  /// a scaled service has multiple containers.
-  #[test]
-  fn scaled_service_doesnt_mask_a_missing_service() {
-    let services = [service("web"), service("db")];
-    let containers = [
-      container(
-        "stack-web-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Healthy,
-      ),
-      container(
-        "stack-web-2",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Healthy,
-      ),
-    ];
-    assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Unhealthy, StackState::Unhealthy)
-    );
-  }
-
-  #[test]
-  fn all_scaled_service_containers_running_is_running() {
-    let services = [service("web")];
-    let containers = [
-      container(
-        "stack-web-1",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Healthy,
-      ),
-      container(
-        "stack-web-2",
-        ContainerStateStatusEnum::Running,
-        HealthStatusEnum::Healthy,
-      ),
-    ];
-    assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Running, StackState::Running)
-    );
-  }
-
-  /// Container names can contain regex special characters.
-  #[test]
-  fn container_name_special_characters_dont_match_other_containers() {
-    let services = [StackServiceNames {
-      service_name: String::from("web"),
-      container_name: String::from("my.app"),
-      ..Default::default()
-    }];
-    let containers = [container(
-      "myXapp-1",
-      ContainerStateStatusEnum::Running,
-      HealthStatusEnum::Healthy,
-    )];
-    assert_eq!(
-      states(&[], &services, &containers),
-      (StackState::Down, StackState::Down)
-    );
-  }
-
-  #[test]
-  fn no_containers_is_down() {
-    let services = [service("web")];
-    assert_eq!(
-      states(&[], &services, &[]),
-      (StackState::Down, StackState::Down)
-    );
-  }
-
-  fn swarm_service(name: &str, state: SwarmState) -> StackService {
-    StackService {
-      service: name.to_string(),
-      swarm_service: Some(SwarmServiceListItem {
-        name: Some(format!("stack_{name}")),
-        state,
+    // On a Server: the cached status, Unknown before the first poll.
+    let deployment = Deployment {
+      config: DeploymentConfig {
+        server_id: String::from("server-id"),
         ..Default::default()
-      }),
-      ..Default::default()
-    }
-  }
-
-  /// A declared service which isn't deployed to the Swarm.
-  fn missing_swarm_service(name: &str) -> StackService {
-    StackService {
-      service: name.to_string(),
-      swarm_service: None,
-      ..Default::default()
-    }
-  }
-
-  fn swarm_states(
-    ignore_services: &[String],
-    services: &[StackService],
-  ) -> (StackState, StackState) {
-    let StackStates {
-      state,
-      lifecycle_state,
-    } =
-      get_stack_state_from_swarm_services(ignore_services, services);
-    (state, lifecycle_state)
-  }
-
-  #[test]
-  fn all_swarm_services_healthy_is_running() {
-    let services = [
-      swarm_service("web", SwarmState::Healthy),
-      swarm_service("db", SwarmState::Healthy),
-    ];
+      },
+      ..deployment
+    };
     assert_eq!(
-      swarm_states(&[], &services),
-      (StackState::Running, StackState::Running)
-    );
-  }
-
-  #[test]
-  fn unhealthy_swarm_service_is_unhealthy_but_lifecycle_running() {
-    let services = [
-      swarm_service("web", SwarmState::Unhealthy),
-      swarm_service("db", SwarmState::Healthy),
-    ];
-    assert_eq!(
-      swarm_states(&[], &services),
-      (StackState::Unhealthy, StackState::Running)
-    );
-  }
-
-  #[test]
-  fn unhealthy_ignored_swarm_service_is_running() {
-    let ignore_services = [String::from("init")];
-    let services = [
-      swarm_service("web", SwarmState::Healthy),
-      swarm_service("init", SwarmState::Unhealthy),
-    ];
-    assert_eq!(
-      swarm_states(&ignore_services, &services),
-      (StackState::Running, StackState::Running)
-    );
-  }
-
-  /// An init service which ran to completion is removed from the Swarm.
-  #[test]
-  fn missing_ignored_swarm_service_is_running() {
-    let ignore_services = [String::from("init")];
-    let services = [
-      swarm_service("web", SwarmState::Healthy),
-      missing_swarm_service("init"),
-    ];
-    assert_eq!(
-      swarm_states(&ignore_services, &services),
-      (StackState::Running, StackState::Running)
-    );
-  }
-
-  /// A redeploy would fix it, so the lifecycle state is Unhealthy too.
-  #[test]
-  fn missing_swarm_service_is_unhealthy() {
-    let services = [
-      swarm_service("web", SwarmState::Healthy),
-      missing_swarm_service("db"),
-    ];
-    assert_eq!(
-      swarm_states(&[], &services),
-      (StackState::Unhealthy, StackState::Unhealthy)
-    );
-  }
-
-  #[test]
-  fn no_swarm_services_is_down() {
-    let services = [missing_swarm_service("web")];
-    assert_eq!(
-      swarm_states(&[], &services),
-      (StackState::Down, StackState::Down)
-    );
-    assert_eq!(
-      swarm_states(&[], &[]),
-      (StackState::Down, StackState::Down)
-    );
-  }
-
-  /// All the non-ignored services exist, but want no tasks (eg. scaled
-  /// to 0). The Stack is still deployed, so it's Stopped, not Down.
-  #[test]
-  fn down_swarm_services_with_ignored_service_is_stopped() {
-    let ignore_services = [String::from("init")];
-    let services = [
-      swarm_service("web", SwarmState::Down),
-      swarm_service("init", SwarmState::Unhealthy),
-    ];
-    assert_eq!(
-      swarm_states(&ignore_services, &services),
-      (StackState::Stopped, StackState::Stopped)
+      get_cached_deployment_state(&deployment).await,
+      DeploymentState::Unknown
     );
   }
 }

@@ -1,14 +1,73 @@
 use std::{str::FromStr, sync::Arc};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use database::{
   bson::{doc, oid::ObjectId},
   mungos::find::find_collect,
 };
-use komodo_client::entities::komodo_timestamp;
+use komodo_client::entities::{komodo_timestamp, user::User};
+use mogh_auth_server::AuthImpl as _;
 use mogh_cache::CloneCache;
+use mogh_error::{AddStatusCodeError as _, StatusCode};
 
-use crate::state::db_client;
+use crate::{auth::KomodoAuthImpl, state::db_client};
+
+/// Refuses (403) a workload user (the user of a trusted issuer rule,
+/// eg. a CI job's) the requests which make a credential: a service
+/// user, an api key for one, a local user, an onboarding key. Each
+/// would outlive the rule, as disabling or removing it only disables
+/// or deletes the workload user. A rule with `admin: true` makes its
+/// user pass the admin checks of these requests, so each calls this,
+/// as the auth server refuses workload users its whole management
+/// api.
+pub fn check_can_make_credentials(
+  user: &User,
+) -> mogh_error::Result<()> {
+  if user.is_workload() {
+    return Err(
+      anyhow!(
+        "Workload users can't create credentials, which would outlive their trusted issuer rule"
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+  Ok(())
+}
+
+/// The username of a user an admin creates (CreateLocalUser,
+/// CreateServiceUser): the auth server's rules for a new name, as at a
+/// sign up (`400`: [KomodoAuthImpl]'s `validate_username`, then its
+/// `validate_new_username`, which refuses the name of a built in user,
+/// `System`, `Procedure`, `Action`, as every lookup by name finds the
+/// built in user instead). Then not taken (`409`, see
+/// [username_taken]).
+pub async fn check_new_username(
+  username: &str,
+) -> mogh_error::Result<()> {
+  validate_new_username(username)?;
+  if db_client()
+    .users
+    .find_one(doc! { "username": username })
+    .await
+    .context("Failed to query for existing users")?
+    .is_some()
+  {
+    return Err(username_taken());
+  }
+  Ok(())
+}
+
+fn validate_new_username(username: &str) -> mogh_error::Result<()> {
+  KomodoAuthImpl.validate_username(username)?;
+  KomodoAuthImpl.validate_new_username(username)
+}
+
+/// A username another user has (`409`): found by
+/// [check_new_username], or taken meanwhile (the unique index refused
+/// the insert, `is_duplicate_key`).
+pub fn username_taken() -> mogh_error::Error {
+  anyhow!("Username already taken").status_code(StatusCode::CONFLICT)
+}
 
 /// Serializes the read-modify-write updates to a users
 /// external logins and group memberships (login syncs, links,
@@ -165,4 +224,47 @@ pub async fn delete_users_with_cleanup(
     warn!("Failed to clean up deleted users api keys | {e:?}");
   };
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::user::UserConfig;
+
+  use super::*;
+
+  /// An admin workload user (its rule has `admin: true`) is refused,
+  /// other admins aren't.
+  #[test]
+  fn workload_users_make_no_credentials() {
+    let workload = User {
+      admin: true,
+      config: UserConfig::Workload {
+        issuer_id: String::from("github"),
+        rule_id: String::from("deploy"),
+        subject: String::from("repo:org/app"),
+      },
+      ..Default::default()
+    };
+    let e = check_can_make_credentials(&workload).unwrap_err();
+    assert_eq!(e.status, StatusCode::FORBIDDEN);
+    let admin = User {
+      admin: true,
+      ..Default::default()
+    };
+    check_can_make_credentials(&admin).unwrap();
+  }
+
+  /// A user named like a built in one can't be found by name.
+  #[test]
+  fn built_in_usernames_are_refused() {
+    for name in ["System", "Procedure", "Action", "Git Webhook"] {
+      let e = validate_new_username(name).unwrap_err();
+      assert_eq!(e.status, StatusCode::BAD_REQUEST, "{name}");
+    }
+    // Only the exact names are found by the lookups.
+    for name in ["system", "action-runner", "admin"] {
+      validate_new_username(name).unwrap();
+    }
+    assert_eq!(username_taken().status, StatusCode::CONFLICT);
+  }
 }

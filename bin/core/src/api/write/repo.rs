@@ -5,9 +5,9 @@ use formatting::format_serror;
 use komodo_client::{
   api::write::*,
   entities::{
-    NoData, Operation, RepoExecutionArgs, komodo_timestamp,
+    NoData, Operation, komodo_timestamp,
     permission::PermissionLevel,
-    repo::{Repo, RepoInfo},
+    repo::Repo,
     server::Server,
     to_path_compatible_name,
     update::{Log, Update},
@@ -17,9 +17,8 @@ use mogh_resolver::Resolve;
 use periphery_client::api;
 
 use crate::{
-  config::core_config,
   helpers::{
-    git_token, periphery_client,
+    periphery_client,
     update::{add_update, make_update},
   },
   permission::get_check_permissions,
@@ -221,63 +220,7 @@ impl Resolve<WriteArgs> for RefreshRepoCache {
       PermissionLevel::Execute.into(),
     )
     .await?;
-    let previous_info = repo.info.clone();
-
-    if repo.config.git_provider.is_empty()
-      || repo.config.repo.is_empty()
-    {
-      // Nothing to do
-      return Ok(NoData {});
-    }
-
-    let mut clone_args: RepoExecutionArgs = (&repo).into();
-    let repo_path =
-      clone_args.unique_path(&core_config().repo_directory)?;
-    clone_args.destination = Some(repo_path.display().to_string());
-
-    let access_token = if let Some(username) = &clone_args.account {
-      git_token(&clone_args.provider, username, |https| {
-          clone_args.https = https
-        })
-        .await
-        .with_context(
-          || format!("Failed to get git token in call to db. Stopping run. | {} | {username}", clone_args.provider),
-        )?
-    } else {
-      None
-    };
-
-    let (res, _) = git::pull_or_clone(
-      clone_args,
-      &core_config().repo_directory,
-      access_token,
-    )
-    .await
-    .with_context(|| {
-      format!("Failed to update repo at {repo_path:?}")
-    })?;
-
-    let info = RepoInfo {
-      last_pulled_at: repo.info.last_pulled_at,
-      last_built_at: repo.info.last_built_at,
-      built_hash: repo.info.built_hash,
-      built_message: repo.info.built_message,
-      latest_hash: res.commit_hash,
-      latest_message: res.commit_message,
-    };
-
-    // Only the fields computed by this refresh are written.
-    // `last_pulled_at` / `built_*` are owned by the repo executions,
-    // which may have finished while the repo was pulled above.
-    resource::update_changed_info_fields::<Repo>(
-      &repo.id,
-      &previous_info,
-      &info,
-      &["latest_hash", "latest_message"],
-    )
-    .await
-    .context("failed to update repo info on db")?;
-
+    resource::refresh_repo_cache(repo).await?;
     Ok(NoData {})
   }
 }

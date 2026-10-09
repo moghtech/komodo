@@ -15,6 +15,7 @@ use komodo_client::{
     permission::PermissionLevel,
     procedure::{Procedure, ProcedureState},
     repo::{Repo, RepoState},
+    resource::ResourceQuery,
     server::Server,
     stack::{Stack, StackState},
     sync::ResourceSync,
@@ -23,11 +24,10 @@ use komodo_client::{
   },
 };
 use mogh_error::Response;
-use mogh_error::{AddStatusCodeError, Json};
+use mogh_error::{AddStatusCodeError, Json, Variant};
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use strum::{Display, EnumDiscriminants};
 use typeshare::typeshare;
 use uuid::Uuid;
@@ -35,12 +35,18 @@ use uuid::Uuid;
 use crate::{
   auth::authenticated,
   config::{core_config, core_keys},
-  helpers::{periphery_client, status::marked_status},
+  helpers::{
+    periphery_client,
+    query::{
+      get_action_state, get_all_tags, get_cached_stack_state,
+      get_deployment_state, get_procedure_state,
+    },
+    status::marked_status,
+  },
   permission::get_check_permissions,
-  resource::{self, KomodoResource},
+  resource::{self, KomodoResource, get_build_state, get_repo_state},
+  state::all_resources_cache,
 };
-
-use super::Variant;
 
 mod action;
 mod alert;
@@ -75,6 +81,46 @@ pub struct ReadArgs {
 /// configured `default_pagination_limit` when not provided.
 fn list_limit(limit: Option<u64>) -> u64 {
   limit.unwrap_or(core_config().default_pagination_limit)
+}
+
+/// The distinct values of a list `field` of the configs of the
+/// resources matching `query` the user can read, sorted
+/// (the `ListCommon*ExtraArgs` suggestions).
+async fn list_common_config_strings<T: KomodoResource>(
+  query: ResourceQuery<T::QuerySpecifics>,
+  user: &User,
+  field: impl Fn(T::Config) -> Vec<String>,
+) -> anyhow::Result<Vec<String>> {
+  let all_tags = if query.tags.is_empty() {
+    vec![]
+  } else {
+    get_all_tags(None).await?
+  };
+  let resources = resource::list_full_for_user::<T>(
+    query,
+    None,
+    None,
+    user,
+    PermissionLevel::Read.into(),
+    &all_tags,
+  )
+  .await
+  .context("Failed to get resources matching query")?;
+  Ok(common_strings(
+    resources.into_iter().map(|resource| field(resource.config)),
+  ))
+}
+
+/// Each string once, sorted.
+fn common_strings(
+  lists: impl IntoIterator<Item = Vec<String>>,
+) -> Vec<String> {
+  lists
+    .into_iter()
+    .flatten()
+    .collect::<std::collections::BTreeSet<_>>()
+    .into_iter()
+    .collect()
 }
 
 #[typeshare]
@@ -126,6 +172,7 @@ enum ReadRequest {
 
   // ==== SERVER ====
   GetServersSummary(GetServersSummary),
+  GetServerResourceCounts(GetServerResourceCounts),
   GetServer(GetServer),
   GetServerState(GetServerState),
   GetPeripheryInformation(GetPeripheryInformation),
@@ -326,24 +373,10 @@ async fn variant_handler(
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<axum::response::Response> {
-  let req: ReadRequest = serde_json::from_value(json!({
-    "type": variant,
-    "params": params,
-  }))
-  .map_err(|e| {
-    // No such method (nor alias of one, the discriminants mirror
-    // the serde aliases): 404. Else its params don't parse: 400.
-    if serde_json::from_value::<ReadRequestMethod>(json!(variant))
-      .is_err()
-    {
-      anyhow!("Unknown read method '{variant}'")
-        .status_code(StatusCode::NOT_FOUND)
-    } else {
-      anyhow::Error::new(e)
-        .context("Invalid request")
-        .status_code(StatusCode::BAD_REQUEST)
-    }
-  })?;
+  // An unknown method (or alias of one) or params which don't
+  // parse: 422, naming the field, never a value of the params.
+  let req: ReadRequest =
+    mogh_error::variant_request(&variant, params)?;
   handler(user, Json(req)).await
 }
 
@@ -694,34 +727,46 @@ impl Resolve<ReadArgs> for ListActiveResources {
       actions,
       global_auto_updates,
     ) = tokio::join!(
-      list_active_items::<Stack>(user, |stack| matches!(
-        stack.info.state,
-        StackState::Deploying
-          | StackState::Restarting
-          | StackState::Removing
-      )),
-      list_active_items::<Deployment>(user, |deployment| matches!(
-        deployment.info.state,
-        DeploymentState::Deploying
-          | DeploymentState::Restarting
-          | DeploymentState::Removing
-      )),
-      list_active_items::<Build>(user, |build| matches!(
-        build.info.state,
-        BuildState::Building
-      )),
-      list_active_items::<Repo>(user, |repo| matches!(
-        repo.info.state,
-        RepoState::Cloning | RepoState::Pulling | RepoState::Building
-      )),
-      list_active_items::<Procedure>(user, |procedure| matches!(
-        procedure.info.state,
-        ProcedureState::Running
-      )),
-      list_active_items::<Action>(user, |action| matches!(
-        action.info.state,
-        ActionState::Running
-      )),
+      list_active_items::<Stack>(
+        user,
+        async |stack| active_stack(
+          get_cached_stack_state(stack).await
+        ),
+        |stack| active_stack(stack.info.state),
+      ),
+      list_active_items::<Deployment>(
+        user,
+        async |deployment| {
+          get_deployment_state(deployment)
+            .await
+            .is_ok_and(active_deployment)
+        },
+        |deployment| active_deployment(deployment.info.state),
+      ),
+      list_active_items::<Build>(
+        user,
+        async |build| active_build(get_build_state(&build.id).await),
+        |build| active_build(build.info.state),
+      ),
+      list_active_items::<Repo>(
+        user,
+        async |repo| active_repo(get_repo_state(&repo.id).await),
+        |repo| active_repo(repo.info.state),
+      ),
+      list_active_items::<Procedure>(
+        user,
+        async |procedure| {
+          active_procedure(get_procedure_state(&procedure.id).await)
+        },
+        |procedure| active_procedure(procedure.info.state),
+      ),
+      list_active_items::<Action>(
+        user,
+        async |action| {
+          active_action(get_action_state(&action.id).await)
+        },
+        |action| active_action(action.info.state),
+      ),
       list_active_global_auto_updates(user),
     );
     Ok(ListActiveResourcesResponse {
@@ -736,18 +781,74 @@ impl Resolve<ReadArgs> for ListActiveResources {
   }
 }
 
-/// List all of the given resource type readable by the user,
-/// keeping only the items passing `filter` (the active states).
+fn active_stack(state: StackState) -> bool {
+  matches!(
+    state,
+    StackState::Deploying
+      | StackState::Restarting
+      | StackState::Removing
+  )
+}
+
+fn active_deployment(state: DeploymentState) -> bool {
+  matches!(
+    state,
+    DeploymentState::Deploying
+      | DeploymentState::Restarting
+      | DeploymentState::Removing
+  )
+}
+
+fn active_build(state: BuildState) -> bool {
+  matches!(state, BuildState::Building)
+}
+
+fn active_repo(state: RepoState) -> bool {
+  matches!(
+    state,
+    RepoState::Cloning | RepoState::Pulling | RepoState::Building
+  )
+}
+
+fn active_procedure(state: ProcedureState) -> bool {
+  matches!(state, ProcedureState::Running)
+}
+
+fn active_action(state: ActionState) -> bool {
+  matches!(state, ActionState::Running)
+}
+
+/// The resources of the given type which are `active` (their state,
+/// from the in-memory caches the list items read), readable by the
+/// user, as list items still passing `filter` (the active states
+/// again, as the item was built).
+///
+/// The dashboard polls this every 10 s, and refetches it on every
+/// update its socket gets: listing every resource of the six types
+/// (whole documents, and an Updates query per Action and Procedure
+/// for its last run) to keep the handful in progress was the bulk of
+/// it. The active ones are found on the all resources cache, and only
+/// those (usually none) are listed.
 ///
 /// Best effort: a failure listing this type is logged
 /// and returns an empty list, so the other types in
 /// [ListActiveResources] still come through.
 async fn list_active_items<T: KomodoResource>(
   user: &User,
+  active: impl AsyncFn(&resource::CachedResource<T>) -> bool,
   filter: impl Fn(&T::ListItem) -> bool,
 ) -> Vec<T::ListItem> {
+  let all = all_resources_cache().load_full();
+  let ids = active_ids::<T>(T::cached(&all), active).await;
+  if ids.is_empty() {
+    return Vec::new();
+  }
   resource::list_items_for_user::<T>(
-    Default::default(),
+    // By id (`names` matches ids too).
+    ResourceQuery {
+      names: ids,
+      ..Default::default()
+    },
     resource::ListItemsQueryOptions {
       // Unlimited
       limit: 0,
@@ -769,6 +870,23 @@ async fn list_active_items<T: KomodoResource>(
     )
   })
   .unwrap_or_default()
+}
+
+/// The ids of the `resources` which are `active`.
+async fn active_ids<T: KomodoResource>(
+  resources: &std::collections::HashMap<
+    String,
+    resource::CachedResource<T>,
+  >,
+  active: impl AsyncFn(&resource::CachedResource<T>) -> bool,
+) -> Vec<String> {
+  let mut ids = Vec::new();
+  for resource in resources.values() {
+    if active(resource).await {
+      ids.push(resource.id.clone());
+    }
+  }
+  ids
 }
 
 /// `GlobalAutoUpdate` targets `System`, which only admins
@@ -883,12 +1001,67 @@ fn merge_image_registries(
 
 #[cfg(test)]
 mod tests {
+  use serde_json::json;
+
   use super::*;
 
-  async fn variant_status(
+  /// The `ListCommon*ExtraArgs` answers.
+  #[test]
+  fn common_strings_are_distinct_and_sorted() {
+    let lists = [
+      vec![String::from("--pull"), String::from("--build")],
+      vec![],
+      vec![String::from("--build"), String::from("--attach")],
+    ];
+    assert_eq!(
+      common_strings(lists),
+      ["--attach", "--build", "--pull"]
+    );
+  }
+
+  /// The active resources are found on the cached ones, by their
+  /// in-memory state.
+  #[tokio::test]
+  async fn active_resources_are_found_on_the_cache() {
+    let stacks = std::collections::HashMap::from(
+      ["deploying", "running"].map(|id| {
+        (
+          id.to_string(),
+          Stack {
+            id: id.to_string(),
+            ..Default::default()
+          },
+        )
+      }),
+    );
+    let ids = active_ids::<Stack>(&stacks, async |stack| {
+      stack.id == "deploying"
+    })
+    .await;
+    assert_eq!(ids, ["deploying"]);
+    assert!(
+      active_ids::<Stack>(&stacks, async |_| false)
+        .await
+        .is_empty()
+    );
+  }
+
+  /// With nothing in progress the dashboard's poll reads nothing:
+  /// the database (not set up in tests, its client exits the process)
+  /// isn't touched.
+  #[tokio::test]
+  async fn nothing_active_reads_nothing() {
+    let user = User::default();
+    let stacks =
+      list_active_items::<Stack>(&user, async |_| true, |_| true)
+        .await;
+    assert!(stacks.is_empty());
+  }
+
+  async fn variant_error(
     variant: &str,
     params: serde_json::Value,
-  ) -> StatusCode {
+  ) -> mogh_error::Error {
     variant_handler(
       Extension(User::default()),
       Path(Variant {
@@ -898,18 +1071,19 @@ mod tests {
     )
     .await
     .unwrap_err()
-    .status
   }
 
+  /// An unknown method and params which don't parse are both the
+  /// caller's error, 422 (mogh_error::variant_request): it was
+  /// 404 / 400 here.
   #[tokio::test]
-  async fn unknown_methods_are_404_invalid_params_400() {
-    let status = variant_status("GetNothing", json!({})).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let status = variant_status("GetUpdate", json!({})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+  async fn malformed_requests_are_422() {
+    let e = variant_error("GetNothing", json!({})).await;
+    assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let e = variant_error("GetUpdate", json!({})).await;
+    assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY);
     // Aliases are methods too.
-    let status =
-      variant_status("ListDockerContainers", json!({})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let e = variant_error("ListDockerContainers", json!({})).await;
+    assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY);
   }
 }

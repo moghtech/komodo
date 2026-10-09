@@ -1,14 +1,11 @@
-use std::{collections::VecDeque, str::FromStr};
+use std::collections::VecDeque;
 
 use anyhow::{Context, anyhow};
 use async_timing_util::unix_timestamp_ms;
 use database::{
   bson::to_bson,
   end_sessions_set, hash_password,
-  mungos::{
-    by_id::update_one_by_id,
-    mongodb::bson::{doc, oid::ObjectId},
-  },
+  mungos::{by_id::update_one_by_id, mongodb::bson::doc},
 };
 use komodo_client::{
   api::write::*,
@@ -17,16 +14,21 @@ use komodo_client::{
     user::{NewUserParams, User, UserConfig},
   },
 };
+use mogh_auth_server::AuthImpl;
 use mogh_error::{AddStatusCode as _, AddStatusCodeError};
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
+  auth::KomodoAuthImpl,
   helpers::{
-    query::{find_user, get_user},
-    status::not_found,
-    user::delete_users_with_cleanup,
-    validations::{validate_password, validate_username},
+    query::{find_user, get_user, id_or_username_filter},
+    status::{is_duplicate_key, not_found},
+    user::{
+      check_can_make_credentials, check_new_username,
+      delete_users_with_cleanup, username_taken,
+    },
+    validations::validate_password,
   },
   state::db_client,
 };
@@ -136,23 +138,11 @@ impl Resolve<WriteArgs> for CreateLocalUser {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
+    check_can_make_credentials(admin)?;
 
-    validate_username(&self.username)
-      .status_code(StatusCode::BAD_REQUEST)?;
+    check_new_username(&self.username).await?;
     validate_password(&self.password)
       .status_code(StatusCode::BAD_REQUEST)?;
-
-    let db = db_client();
-
-    if db
-      .users
-      .find_one(doc! { "username": &self.username })
-      .await
-      .context("Failed to query for existing users")?
-      .is_some()
-    {
-      return Err(anyhow!("Username already taken.").into());
-    }
 
     let ts = unix_timestamp_ms() as i64;
     // bcrypt takes tens of milliseconds of CPU,
@@ -178,7 +168,15 @@ impl Resolve<WriteArgs> for CreateLocalUser {
       .users
       .insert_one(&user)
       .await
-      .context("failed to create user")?
+      .map_err(|e| {
+        if is_duplicate_key(&e) {
+          username_taken()
+        } else {
+          anyhow::Error::from(e)
+            .context("failed to create user")
+            .into()
+        }
+      })?
       .inserted_id
       .as_object_id()
       .context("inserted_id is not ObjectId")?
@@ -206,6 +204,7 @@ impl Resolve<WriteArgs> for EndUserSessions {
       || self.user == user.id
       || self.user == user.username;
     let target_id = if own {
+      check_can_end_own_sessions(&KomodoAuthImpl, user)?;
       user.id.clone()
     } else {
       if !user.admin {
@@ -242,6 +241,26 @@ impl Resolve<WriteArgs> for EndUserSessions {
   }
 }
 
+/// A user whose login credentials are locked
+/// (`lock_login_credentials_for`, eg. the demo user many people share)
+/// can't end the account's sessions: one of them would log everybody
+/// using it out, over and over. An admin can, on purpose.
+fn check_can_end_own_sessions(
+  auth: &impl AuthImpl,
+  user: &User,
+) -> mogh_error::Result<()> {
+  if user.admin || auth.check_username_locked(&user.username).is_ok()
+  {
+    return Ok(());
+  }
+  Err(
+    anyhow!(
+      "Login credentials are locked for this user, which can't end its sessions"
+    )
+    .status_code(StatusCode::FORBIDDEN),
+  )
+}
+
 impl Resolve<WriteArgs> for DeleteUser {
   #[instrument(
     "DeleteUser",
@@ -269,11 +288,7 @@ impl Resolve<WriteArgs> for DeleteUser {
       );
     }
 
-    let query = if let Ok(id) = ObjectId::from_str(&self.user) {
-      doc! { "_id": id }
-    } else {
-      doc! { "username": self.user }
-    };
+    let query = id_or_username_filter(&self.user);
 
     let db = db_client();
 
@@ -307,5 +322,70 @@ impl Resolve<WriteArgs> for DeleteUser {
     user.sanitize();
 
     Ok(user)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use mogh_auth_server::{
+    DynFuture, RequestAuthentication, provider::jwt::JwtProvider,
+    user::BoxAuthUser,
+  };
+
+  use super::*;
+
+  /// Locks the credentials of `demo`, like
+  /// `lock_login_credentials_for = ["demo"]`.
+  struct DemoLocked;
+
+  impl AuthImpl for DemoLocked {
+    fn new() -> Self {
+      DemoLocked
+    }
+    fn get_user(
+      &self,
+      _user_id: String,
+    ) -> DynFuture<mogh_error::Result<BoxAuthUser>> {
+      unimplemented!()
+    }
+    fn handle_request_authentication(
+      &self,
+      _auth: RequestAuthentication,
+      _ip: std::net::IpAddr,
+      _require_user_enabled: bool,
+      _req: axum::extract::Request,
+    ) -> DynFuture<mogh_error::Result<axum::extract::Request>> {
+      unimplemented!()
+    }
+    fn jwt_provider(&self) -> &JwtProvider {
+      unimplemented!()
+    }
+    fn locked_usernames(&self) -> &'static [String] {
+      static LOCKED: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| vec![String::from("demo")]);
+      &LOCKED
+    }
+  }
+
+  fn user(username: &str, admin: bool) -> User {
+    User {
+      username: username.to_string(),
+      admin,
+      ..Default::default()
+    }
+  }
+
+  /// One visitor of a shared demo account can't log everybody else
+  /// out; other users, and an admin on purpose, can.
+  #[test]
+  fn locked_accounts_keep_their_sessions() {
+    let e =
+      check_can_end_own_sessions(&DemoLocked, &user("demo", false))
+        .unwrap_err();
+    assert_eq!(e.status, StatusCode::FORBIDDEN);
+    check_can_end_own_sessions(&DemoLocked, &user("alice", false))
+      .unwrap();
+    check_can_end_own_sessions(&DemoLocked, &user("demo", true))
+      .unwrap();
   }
 }

@@ -1,35 +1,44 @@
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, anyhow};
-use database::mungos::mongodb::bson::oid::ObjectId;
+use database::mungos::mongodb::bson::{doc, oid::ObjectId};
 use formatting::muted;
 use futures_util::{StreamExt, stream::FuturesOrdered};
 use komodo_client::entities::{
-  Version,
+  Operation, ResourceTarget, Version,
+  alert::{Alert, AlertData, SeverityLevel},
   builder::{AwsBuilderConfig, Builder, BuilderConfig},
   komodo_timestamp,
   server::{Server, ServerState},
-  update::{Log, Update},
+  update::{Log, Update, UpdateStatus},
 };
 use periphery_client::api::{self, GetVersionResponse};
-use tokio::sync::Mutex;
+use tokio::sync::{
+  Mutex,
+  broadcast::{self, error::RecvError},
+};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
+  alert::send_alerts,
   cloud::{
     BuildCleanupData,
     aws::ec2::{
-      Ec2Instance, launch_ec2_instance,
-      terminate_ec2_instance_with_retry,
+      Ec2Instance, launch_ec2_instance, spawn_terminate_ec2_instance,
+      terminate_on_err,
     },
   },
   connection::{PeripheryConnectionArgs, url_builder_passkey},
-  helpers::update::update_update,
+  helpers::{
+    query::latest_run,
+    update::{UpdateRun, update_update},
+  },
   periphery::PeripheryClient,
-  resource,
+  resource::{self, set_build_state, set_repo_state},
   state::{builder_usage_cache, server_status_cache},
 };
 
-use super::periphery_client;
+use super::{channel::BroadcastChannel, periphery_client};
 
 const BUILDER_POLL_RATE_SECS: u64 = 2;
 const BUILDER_POLL_MAX_TRIES: usize = 60;
@@ -170,27 +179,64 @@ async fn get_aws_builder(
   resource_name: &str,
   version: Option<Version>,
   config: AwsBuilderConfig,
-  mut update: Option<&mut Update>,
+  update: Option<&mut Update>,
 ) -> anyhow::Result<(PeripheryClient, BuildCleanupData)> {
   let start_create_ts = komodo_timestamp();
 
   let version = version.map(|v| format!("-v{v}")).unwrap_or_default();
   let instance_name = format!("BUILDER-{resource_name}{version}");
+  // Terminates the instance itself when it fails after the launch.
   let Ec2Instance { instance_id, ip } =
     launch_ec2_instance(&instance_name, &config).await?;
 
-  let log = Log {
-    stage: "Start Build Instance".to_string(),
-    success: true,
-    stdout: start_aws_builder_log(&instance_id, &ip, &config),
-    start_ts: start_create_ts,
-    end_ts: komodo_timestamp(),
-    ..Default::default()
-  };
+  // Every step from here runs with the instance up. On any error it
+  // is terminated before returning, since the caller only gets the
+  // cleanup data (with the instance id) on success.
+  let region = config.region.clone();
+  let periphery = terminate_on_err(
+    &instance_id,
+    connect_aws_builder_periphery(
+      &instance_id,
+      &ip,
+      &config,
+      start_create_ts,
+      update,
+    ),
+    |instance_id| spawn_terminate_ec2_instance(region, instance_id),
+  )
+  .await
+  .context("Failed to start a usable builder")?;
 
-  if let Some(update) = &mut update {
-    update.logs.push(log);
-    update_update((*update).clone()).await?;
+  Ok((
+    periphery,
+    BuildCleanupData::Aws {
+      instance_id,
+      region: config.region,
+    },
+  ))
+}
+
+/// Records the launched instance on the Update and waits for
+/// Periphery on it to answer. The Update writes only report
+/// progress, so they warn instead of failing the build (which would
+/// terminate a working instance).
+async fn connect_aws_builder_periphery(
+  instance_id: &str,
+  ip: &str,
+  config: &AwsBuilderConfig,
+  start_create_ts: i64,
+  mut update: Option<&mut Update>,
+) -> anyhow::Result<PeripheryClient> {
+  if let Some(update) = update.as_deref_mut() {
+    update.logs.push(Log {
+      stage: "Start Build Instance".to_string(),
+      success: true,
+      stdout: start_aws_builder_log(instance_id, ip, config),
+      start_ts: start_create_ts,
+      end_ts: komodo_timestamp(),
+      ..Default::default()
+    });
+    write_progress(update).await;
   }
 
   let protocol = if config.use_https { "wss" } else { "ws" };
@@ -201,45 +247,35 @@ async fn get_aws_builder(
     PeripheryConnectionArgs::from_aws_builder(
       &ObjectId::new().to_hex(),
       &periphery_address,
-      &config,
+      config,
     ),
     config.insecure_tls,
   )
   .await?;
 
   let start_connect_ts = komodo_timestamp();
-  let mut res = Ok(GetVersionResponse {
-    version: String::new(),
-  });
+  let mut last_error =
+    anyhow!("Periphery on the builder never answered");
   for _ in 0..BUILDER_POLL_MAX_TRIES {
-    let version = periphery
-      .request(api::GetVersion {})
-      .await
-      .context("failed to reach periphery client on builder");
-    if let Ok(GetVersionResponse { version }) = &version {
-      let connect_log = Log {
-        stage: "Build instance connected".to_string(),
-        success: true,
-        stdout: format!(
-          "established contact with periphery on builder\nperiphery version: v{version}"
-        ),
-        start_ts: start_connect_ts,
-        end_ts: komodo_timestamp(),
-        ..Default::default()
-      };
-      if let Some(update) = update {
-        update.logs.push(connect_log);
-        update_update(update.clone()).await?;
+    match periphery.request(api::GetVersion {}).await {
+      Ok(GetVersionResponse { version }) => {
+        if let Some(update) = update.as_deref_mut() {
+          update.logs.push(Log {
+            stage: "Build instance connected".to_string(),
+            success: true,
+            stdout: format!(
+              "established contact with periphery on builder\nperiphery version: v{version}"
+            ),
+            start_ts: start_connect_ts,
+            end_ts: komodo_timestamp(),
+            ..Default::default()
+          });
+          write_progress(update).await;
+        }
+        return Ok(periphery);
       }
-      return Ok((
-        periphery,
-        BuildCleanupData::Aws {
-          instance_id,
-          region: config.region,
-        },
-      ));
+      Err(e) => last_error = e,
     }
-    res = version;
     tokio::time::sleep(Duration::from_secs(BUILDER_POLL_RATE_SECS))
       .await;
   }
@@ -247,19 +283,18 @@ async fn get_aws_builder(
   // Clean up the periphery connection loop for the unusable builder.
   periphery.cleanup().await;
 
-  // Spawn terminate task in failure case (if loop is passed without return)
-  tokio::spawn(async move {
-    let _ =
-      terminate_ec2_instance_with_retry(config.region, &instance_id)
-        .await;
-  });
-
-  // Unwrap is safe, only way to get here is after check Ok / early return, so it must be err
   Err(
-    res.err().unwrap().context(
-      "failed to start usable builder. terminating instance.",
-    ),
+    last_error.context("failed to reach periphery client on builder"),
   )
+}
+
+async fn write_progress(update: &Update) {
+  if let Err(e) = update_update(update.clone()).await {
+    warn!(
+      "Failed to write builder progress to Update {} | {e:#}",
+      update.id
+    );
+  }
 }
 
 #[instrument(
@@ -292,12 +327,7 @@ pub async fn cleanup_builder_instance(
       region,
     } => {
       periphery.cleanup().await;
-      let _instance_id = instance_id.clone();
-      tokio::spawn(async move {
-        let _ =
-          terminate_ec2_instance_with_retry(region, &_instance_id)
-            .await;
-      });
+      spawn_terminate_ec2_instance(region, instance_id.clone());
       update.push_simple_log(
         "terminate instance",
         format!("termination queued for instance id {instance_id}"),
@@ -340,6 +370,196 @@ pub fn start_aws_builder_log(
   .join("\n")
 }
 
+/// What RunBuild and BuildRepo share around their builder: the
+/// listener for their cancel, and racing each step against it.
+/// Dropping it (on any return) stops the listener.
+pub struct BuilderRun {
+  receiver: Option<broadcast::Receiver<(String, Update)>>,
+  /// Set once a cancel of the run was acknowledged.
+  cancelled: CancellationToken,
+  /// Set when the run ends, stopping the listener.
+  done: CancellationToken,
+}
+
+impl BuilderRun {
+  /// Subscribes to the run's cancel channel. Called before the
+  /// target is marked busy: a cancel request goes by that mark, and
+  /// a broadcast receiver only gets what is sent after it subscribed,
+  /// so a cancel sent in between would be lost.
+  pub fn subscribe(
+    channel: &BroadcastChannel<(String, Update)>,
+  ) -> BuilderRun {
+    BuilderRun {
+      receiver: Some(channel.receiver.resubscribe()),
+      cancelled: CancellationToken::new(),
+      done: CancellationToken::new(),
+    }
+  }
+
+  /// Spawns the listener for the cancels of `target_id`, until the
+  /// run ends. `acknowledge` records a cancel on the cancel's Update
+  /// and says whether it cancels the run.
+  pub fn listen(
+    &mut self,
+    target_id: String,
+    acknowledge: fn(&mut Update) -> bool,
+  ) {
+    let Some(mut receiver) = self.receiver.take() else {
+      return;
+    };
+    let cancelled = self.cancelled.clone();
+    let done = self.done.clone();
+    tokio::spawn(async move {
+      loop {
+        let (id, mut update) = tokio::select! {
+          _ = done.cancelled() => return,
+          res = receiver.recv() => match res {
+            Ok(cancel) => cancel,
+            // Missed messages can't be read again, but the
+            // cancels sent after them still can.
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+          },
+        };
+        if id != target_id {
+          continue;
+        }
+        let cancel = acknowledge(&mut update);
+        update.finalize();
+        let update_id = update.id.clone();
+        if let Err(e) = update_update(update).await {
+          warn!("Failed to modify Update {update_id} on db | {e:#}");
+        }
+        if cancel {
+          cancelled.cancel();
+          return;
+        }
+      }
+    });
+  }
+
+  /// Runs `step`, unless the run is cancelled first (`None`).
+  pub async fn race<T>(
+    &self,
+    step: impl Future<Output = T>,
+  ) -> Option<T> {
+    tokio::select! {
+      res = step => Some(res),
+      _ = self.cancelled.cancelled() => None,
+    }
+  }
+}
+
+impl Drop for BuilderRun {
+  fn drop(&mut self) {
+    self.done.cancel();
+  }
+}
+
+/// Ends a builder run (RunBuild / BuildRepo): finalizes its Update,
+/// records the state of its `target` and writes the Update. A failed
+/// run which wasn't `cancelled` raises `failure_alert`. The builder is
+/// cleaned up before, by the caller.
+pub async fn end_builder_run(
+  mut update: Update,
+  target: &ResourceTarget,
+  cancelled: bool,
+  failure_alert: AlertData,
+) -> anyhow::Result<Update> {
+  update.finalize();
+  // Before the final broadcast, which clients requery the state on.
+  match target {
+    ResourceTarget::Build(id) => {
+      set_build_state(id, &update, cancelled).await
+    }
+    ResourceTarget::Repo(id) => {
+      set_repo_state(id, &update, cancelled).await
+    }
+    _ => {}
+  }
+  update_update(update.clone()).await?;
+  if !update.success && !cancelled {
+    let alert = Alert {
+      id: Default::default(),
+      target: update.target.clone(),
+      ts: komodo_timestamp(),
+      resolved_ts: Some(komodo_timestamp()),
+      resolved: true,
+      level: SeverityLevel::Warning,
+      data: failure_alert,
+    };
+    tokio::spawn(async move { send_alerts(&[alert]).await });
+  }
+  Ok(update)
+}
+
+/// Refuses a CancelBuild / CancelRepoBuild before its Update is
+/// stored, when there is nothing to cancel: the latest `run` of the
+/// `target` isn't in progress, or a newer `cancel` of it which didn't
+/// fail exists already. A failed cancel (eg. one sent while nothing
+/// was building) cancelled nothing, so it doesn't count.
+/// `noun` names the run in the messages ("Build", "Repo build").
+pub async fn validate_cancel_run(
+  target: &ResourceTarget,
+  run: Operation,
+  cancel: Operation,
+  noun: &'static str,
+) -> anyhow::Result<()> {
+  let (variant, id) = target.extract_variant_id();
+  let (run, cancel) = tokio::try_join!(
+    latest_run(variant, id, run, doc! {}),
+    latest_run(variant, id, cancel, doc! { "success": true }),
+  )
+  .context("Failed to query the latest run and cancel")?;
+  match cancel_refusal(noun, run.as_ref(), cancel.as_ref()) {
+    None => Ok(()),
+    Some(refusal) => Err(refusal.into()),
+  }
+}
+
+/// Why a cancel has nothing to do. The request conflicts with the
+/// state of the run: the execute API answers it with `409`.
+#[derive(Debug, PartialEq)]
+pub enum CancelRefusal {
+  NothingInProgress(&'static str),
+  AlreadyCancelled(&'static str),
+}
+
+impl std::fmt::Display for CancelRefusal {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      CancelRefusal::NothingInProgress(noun) => {
+        write!(f, "No {} in progress", noun.to_lowercase())
+      }
+      CancelRefusal::AlreadyCancelled(noun) => {
+        write!(f, "{noun} has already been cancelled")
+      }
+    }
+  }
+}
+
+impl std::error::Error for CancelRefusal {}
+
+/// Why a cancel has nothing to do, from the latest run and the
+/// latest cancel which didn't fail.
+fn cancel_refusal(
+  noun: &'static str,
+  latest_run: Option<&UpdateRun>,
+  latest_cancel: Option<&UpdateRun>,
+) -> Option<CancelRefusal> {
+  let Some(run) =
+    latest_run.filter(|run| run.status == UpdateStatus::InProgress)
+  else {
+    return Some(CancelRefusal::NothingInProgress(noun));
+  };
+  match latest_cancel {
+    Some(cancel) if cancel.start_ts > run.start_ts => {
+      Some(CancelRefusal::AlreadyCancelled(noun))
+    }
+    _ => None,
+  }
+}
+
 #[derive(Default)]
 pub struct BuilderUsage(Mutex<HashMap<String, usize>>);
 
@@ -363,5 +583,80 @@ impl BuilderUsage {
     {
       *count -= 1;
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn update(start_ts: i64, status: UpdateStatus) -> UpdateRun {
+    UpdateRun {
+      start_ts,
+      status,
+      success: true,
+      ..Default::default()
+    }
+  }
+
+  /// The receiver exists from `subscribe`, before the target is
+  /// marked busy, so a cancel sent before the listener is spawned
+  /// still reaches it.
+  #[tokio::test]
+  async fn a_cancel_sent_before_listening_is_kept() {
+    let channel = BroadcastChannel::new(10);
+    let mut run = BuilderRun::subscribe(&channel);
+    channel
+      .sender
+      .lock()
+      .await
+      .send((String::from("build-1"), Update::default()))
+      .unwrap();
+    let receiver = run.receiver.as_mut().unwrap();
+    assert_eq!(receiver.try_recv().unwrap().0, "build-1");
+  }
+
+  #[tokio::test]
+  async fn a_cancel_ends_the_race_and_the_end_stops_listening() {
+    let channel = BroadcastChannel::new(10);
+    let run = BuilderRun::subscribe(&channel);
+    assert_eq!(run.race(async { 1 }).await, Some(1));
+    run.cancelled.cancel();
+    assert_eq!(run.race(std::future::pending::<u8>()).await, None);
+    let done = run.done.clone();
+    assert!(!done.is_cancelled());
+    drop(run);
+    assert!(done.is_cancelled());
+  }
+
+  #[test]
+  fn only_a_newer_cancel_of_a_running_build_refuses() {
+    let running = update(2, UpdateStatus::InProgress);
+    let finished = update(2, UpdateStatus::Complete);
+    let older_cancel = update(1, UpdateStatus::Complete);
+    let newer_cancel = update(3, UpdateStatus::Complete);
+    let refusal = |run, cancel| cancel_refusal("Build", run, cancel);
+    let nothing = Some(CancelRefusal::NothingInProgress("Build"));
+    assert_eq!(refusal(None, None), nothing);
+    assert_eq!(refusal(Some(&finished), None), nothing);
+    assert_eq!(refusal(Some(&running), None), None);
+    assert_eq!(refusal(Some(&running), Some(&older_cancel)), None);
+    assert_eq!(
+      refusal(Some(&running), Some(&newer_cancel)),
+      Some(CancelRefusal::AlreadyCancelled("Build"))
+    );
+    // A finished build is not cancellable, cancelled or not.
+    assert_eq!(
+      refusal(Some(&finished), Some(&newer_cancel)),
+      nothing
+    );
+    assert_eq!(
+      CancelRefusal::NothingInProgress("Repo build").to_string(),
+      "No repo build in progress"
+    );
+    assert_eq!(
+      CancelRefusal::AlreadyCancelled("Build").to_string(),
+      "Build has already been cancelled"
+    );
   }
 }

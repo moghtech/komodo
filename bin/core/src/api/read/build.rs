@@ -1,16 +1,19 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::Context;
 use async_timing_util::unix_timestamp_ms;
 use database::mungos::{
   find::find_collect,
-  mongodb::{bson::doc, options::FindOptions},
+  mongodb::{
+    bson::{Document, doc},
+    options::FindOptions,
+  },
 };
 use futures_util::TryStreamExt;
 use komodo_client::{
   api::read::*,
   entities::{
-    Operation,
+    Operation, Version,
     build::{
       Build, BuildActionState, BuildListItem, BuildSortBy, BuildState,
     },
@@ -19,12 +22,18 @@ use komodo_client::{
   },
 };
 use mogh_resolver::Resolve;
+use serde::Deserialize;
 
 use crate::{
-  helpers::query::get_all_tags,
-  permission::{get_check_permissions, list_resource_ids_for_user},
+  helpers::{query::get_all_tags, update::UpdateRun},
+  permission::{
+    cached_resources_for_user, get_check_permissions,
+    list_resource_ids_for_user,
+  },
   resource,
-  state::{action_states, build_state_cache, db_client},
+  state::{
+    action_states, all_resources_cache, build_state_cache, db_client,
+  },
 };
 
 use super::{ReadArgs, list_limit};
@@ -172,16 +181,13 @@ impl Resolve<ReadArgs> for GetBuildsSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetBuildsSummaryResponse> {
-    let builds = resource::list_full_for_user::<Build>(
-      Default::default(),
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let builds = cached_resources_for_user::<Build>(
+      &all,
       user,
       PermissionLevel::Read.into(),
-      &[],
     )
-    .await
-    .context("failed to get all builds")?;
+    .await?;
 
     let mut res = GetBuildsSummaryResponse::default();
 
@@ -240,8 +246,6 @@ impl Resolve<ReadArgs> for GetBuildMonthlyStats {
     // `None` means the user can read all builds.
     if let Some(build_ids) = list_resource_ids_for_user::<Build>(
       None,
-      None,
-      None,
       user,
       PermissionLevel::Read.into(),
     )
@@ -251,9 +255,12 @@ impl Resolve<ReadArgs> for GetBuildMonthlyStats {
       filter.insert("target.id", doc! { "$in": build_ids });
     }
 
+    // Only when each build ran: not their logs (the build output).
     let mut build_updates = db_client()
       .updates
+      .clone_with_type::<UpdateRun>()
       .find(filter)
+      .projection(UpdateRun::projection())
       .await
       .context("failed to get updates cursor")?;
 
@@ -309,42 +316,74 @@ impl Resolve<ReadArgs> for ListBuildVersions {
     )
     .await?;
 
-    let mut filter = doc! {
-      "target": {
-        "type": "Build",
-        "id": build.id
-      },
-      "operation": Operation::RunBuild.to_string(),
-      "status": UpdateStatus::Complete.to_string(),
-      "success": true
-    };
-    if let Some(major) = major {
-      filter.insert("version.major", major);
-    }
-    if let Some(minor) = minor {
-      filter.insert("version.minor", minor);
-    }
-    if let Some(patch) = patch {
-      filter.insert("version.patch", patch);
-    }
-
     let versions = find_collect(
-      &db_client().updates,
-      filter,
+      &db_client().updates.clone_with_type::<BuildVersionRun>(),
+      build_versions_filter(&build.id, major, minor, patch),
       FindOptions::builder()
-        .sort(doc! { "_id": -1 })
+        .sort(build_versions_sort())
         .limit(limit)
+        .projection(doc! { "_id": 0, "version": 1, "start_ts": 1 })
         .build(),
     )
     .await
     .context("failed to pull versions from mongo")?
     .into_iter()
-    .map(|u| (u.version, u.start_ts))
-    .filter(|(v, _)| !v.is_none())
-    .map(|(version, ts)| BuildVersionResponseItem { version, ts })
+    .filter(|run| !run.version.is_none())
+    .map(|run| BuildVersionResponseItem {
+      version: run.version,
+      ts: run.start_ts,
+    })
     .collect();
     Ok(versions)
   }
+}
+
+/// What ListBuildVersions reads of a RunBuild Update: its version and
+/// start. Not its logs, which hold the build output (megabytes).
+#[derive(Deserialize)]
+struct BuildVersionRun {
+  #[serde(default)]
+  version: Version,
+  start_ts: i64,
+}
+
+/// The successful RunBuilds of the Build with a version (matching
+/// the version parts given). The target is matched on its dotted
+/// fields: the Updates' `{target.type, target.id, operation,
+/// start_ts}` index serves them, sorted by [build_versions_sort],
+/// where a match of the embedded `target` document as a whole can
+/// use no index (and scanned the Updates, logs and all).
+fn build_versions_filter(
+  build_id: &str,
+  major: Option<i32>,
+  minor: Option<i32>,
+  patch: Option<i32>,
+) -> Document {
+  let mut filter = doc! {
+    "target.type": "Build",
+    "target.id": build_id,
+    "operation": Operation::RunBuild.as_ref(),
+    "status": UpdateStatus::Complete.as_ref(),
+    "success": true,
+    // Version 0.0.0 (none) isn't stored. Filtered in the query, so
+    // the limit counts only versions.
+    "version": { "$exists": true },
+  };
+  if let Some(major) = major {
+    filter.insert("version.major", major);
+  }
+  if let Some(minor) = minor {
+    filter.insert("version.minor", minor);
+  }
+  if let Some(patch) = patch {
+    filter.insert("version.patch", patch);
+  }
+  filter
+}
+
+/// Latest first, along the index.
+fn build_versions_sort() -> Document {
+  doc! { "start_ts": -1 }
 }
 
 impl Resolve<ReadArgs> for ListCommonBuildExtraArgs {
@@ -352,33 +391,98 @@ impl Resolve<ReadArgs> for ListCommonBuildExtraArgs {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListCommonBuildExtraArgsResponse> {
-    let all_tags = if self.query.tags.is_empty() {
-      vec![]
-    } else {
-      get_all_tags(None).await?
-    };
-    let builds = resource::list_full_for_user::<Build>(
-      self.query,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-      &all_tags,
+    Ok(
+      super::list_common_config_strings::<Build>(
+        self.query,
+        user,
+        |config| config.extra_args,
+      )
+      .await?,
     )
-    .await
-    .context("failed to get resources matching query")?;
+  }
+}
 
-    // first collect with guaranteed uniqueness
-    let mut res = HashSet::<String>::new();
+#[cfg(test)]
+mod tests {
+  use database::bson;
+  use komodo_client::entities::update::Update;
 
-    for build in builds {
-      for extra_arg in build.config.extra_args {
-        res.insert(extra_arg);
-      }
-    }
+  use crate::helpers::index_use;
 
-    let mut res = res.into_iter().collect::<Vec<_>>();
-    res.sort();
-    Ok(res)
+  use super::*;
+
+  /// The versions are read along an index of the Updates.
+  #[test]
+  fn build_versions_are_read_along_an_index() {
+    let filter =
+      build_versions_filter("build-id", Some(1), None, None);
+    assert!(index_use::serves::<Update>(
+      &filter,
+      &build_versions_sort()
+    ));
+    assert!(!filter.contains_key("target"));
+    assert_eq!(filter.get_str("target.id"), Ok("build-id"));
+    assert_eq!(filter.get_i32("version.major"), Ok(1));
+    assert!(!filter.contains_key("version.minor"));
+  }
+
+  /// By a real MongoDB's query planner: ListBuildVersions reads
+  /// along the run index, no sort in memory, where the shape it had
+  /// (the embedded `target`, by `_id`) had no index serving it.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn build_versions_use_the_run_index_on_mongodb() {
+    let db = index_use::live_updates("build_versions").await;
+    let planned = async |filter, sort| {
+      index_use::planned_index(&db, "Update", filter, sort).await
+    };
+    assert_eq!(
+      planned(
+        build_versions_filter("b2", Some(1), Some(2), None),
+        build_versions_sort()
+      )
+      .await
+      .as_deref(),
+      Some(index_use::RUN_INDEX)
+    );
+    assert_eq!(
+      planned(
+        doc! {
+          "target": { "type": "Build", "id": "b2" },
+          "operation": "RunBuild",
+          "status": "Complete",
+          "success": true,
+        },
+        doc! { "_id": -1 },
+      )
+      .await,
+      None
+    );
+    db.drop().await.unwrap();
+  }
+
+  /// A projected RunBuild (version and start only) is read, and one
+  /// without a version stored reads as none.
+  #[test]
+  fn build_versions_are_read_without_the_logs() {
+    let run: BuildVersionRun = bson::from_document(doc! {
+      "version": { "major": 1, "minor": 2, "patch": 3 },
+      "start_ts": 7_i64,
+    })
+    .unwrap();
+    assert_eq!(
+      (run.version, run.start_ts),
+      (
+        Version {
+          major: 1,
+          minor: 2,
+          patch: 3
+        },
+        7
+      )
+    );
+    let run: BuildVersionRun =
+      bson::from_document(doc! { "start_ts": 8_i64 }).unwrap();
+    assert!(run.version.is_none());
   }
 }

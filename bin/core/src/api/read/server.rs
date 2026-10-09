@@ -15,12 +15,17 @@ use database::mungos::{
 use komodo_client::{
   api::read::*,
   entities::{
+    I64,
+    deployment::Deployment,
     permission::PermissionLevel,
+    repo::Repo,
     server::{
       Server, ServerActionState, ServerListItem, ServerSortBy,
       ServerState,
     },
+    stack::Stack,
     stats::{MinimalSystemStats, SystemInformation, SystemProcess},
+    user::User,
   },
 };
 use mogh_error::AddStatusCode;
@@ -31,12 +36,16 @@ use tokio::sync::Mutex;
 
 use crate::{
   helpers::{
+    all_resources::AllResourcesById,
     periphery_client,
     query::{get_all_tags, get_cached_server_state},
   },
-  permission::get_check_permissions,
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  state::{action_states, db_client, server_status_cache},
+  state::{
+    action_states, all_resources_cache, db_client,
+    server_status_cache,
+  },
 };
 
 use super::{ReadArgs, list_limit};
@@ -46,43 +55,122 @@ impl Resolve<ReadArgs> for GetServersSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetServersSummaryResponse> {
-    let servers = resource::list_for_user::<Server>(
-      Default::default(),
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-      &[],
+    Ok(
+      servers_summary(&all_resources_cache().load_full(), user)
+        .await?,
     )
-    .await?;
+  }
+}
 
-    let core_version = env!("CARGO_PKG_VERSION");
-    let mut res = GetServersSummaryResponse::default();
+/// The user's Servers counted by state, from the all resources cache
+/// and the status cache (where the list items read the state and the
+/// version too): the dashboard polls this every 10 s.
+async fn servers_summary(
+  all: &AllResourcesById,
+  user: &User,
+) -> anyhow::Result<GetServersSummaryResponse> {
+  let servers = cached_resources_for_user::<Server>(
+    all,
+    user,
+    PermissionLevel::Read.into(),
+  )
+  .await?;
 
-    for server in servers {
-      res.total += 1;
-      match server.info.state {
-        ServerState::Ok => {
-          // Check for version mismatch
-          if matches!(&server.info.version, Some(version) if version != core_version)
-          {
-            res.warning += 1;
-          } else {
-            res.healthy += 1;
-          }
+  let core_version = env!("CARGO_PKG_VERSION");
+  let mut res = GetServersSummaryResponse::default();
+
+  for server in servers {
+    res.total += 1;
+    let status = server_status_cache().get(&server.id).await;
+    let state = status.as_ref().map(|s| s.state).unwrap_or_default();
+    let version = status
+      .as_ref()
+      .and_then(|s| s.periphery_info.as_ref())
+      .map(|info| info.version.as_str());
+    match state {
+      ServerState::Ok => {
+        // Check for version mismatch
+        if matches!(version, Some(version) if version != core_version)
+        {
+          res.warning += 1;
+        } else {
+          res.healthy += 1;
         }
-        ServerState::NotOk => {
-          res.unhealthy += 1;
-        }
-        ServerState::Disabled => {
-          if !server.template {
-            res.disabled += 1;
-          }
+      }
+      ServerState::NotOk => {
+        res.unhealthy += 1;
+      }
+      ServerState::Disabled => {
+        if !server.template {
+          res.disabled += 1;
         }
       }
     }
-    Ok(res)
   }
+  Ok(res)
+}
+
+impl Resolve<ReadArgs> for GetServerResourceCounts {
+  async fn resolve(
+    self,
+    ReadArgs { user }: &ReadArgs,
+  ) -> mogh_error::Result<GetServerResourceCountsResponse> {
+    Ok(
+      server_resource_counts(
+        &all_resources_cache().load_full(),
+        user,
+        self.server_ids,
+      )
+      .await?,
+    )
+  }
+}
+
+/// The user's Stacks, Deployments and Repos counted by their
+/// `server_id`, for each of `server_ids` (in order), from the all
+/// resources cache: the Servers table shows the counts, which it
+/// read by listing every one of them.
+async fn server_resource_counts(
+  all: &AllResourcesById,
+  user: &User,
+  server_ids: Vec<String>,
+) -> anyhow::Result<Vec<ServerResourceCounts>> {
+  let read = || PermissionLevel::Read.into();
+  let stacks =
+    cached_resources_for_user::<Stack>(all, user, read()).await?;
+  let deployments =
+    cached_resources_for_user::<Deployment>(all, user, read())
+      .await?;
+  let repos =
+    cached_resources_for_user::<Repo>(all, user, read()).await?;
+  // [stacks, deployments, repos] by server id.
+  let mut counts = HashMap::<&str, [I64; 3]>::new();
+  let on_servers = stacks
+    .iter()
+    .map(|stack| (0, &stack.config.server_id))
+    .chain(deployments.iter().map(|d| (1, &d.config.server_id)))
+    .chain(repos.iter().map(|repo| (2, &repo.config.server_id)));
+  for (kind, server_id) in on_servers {
+    // Not on a Server (eg. a Swarm Stack).
+    if !server_id.is_empty() {
+      counts.entry(server_id).or_default()[kind] += 1;
+    }
+  }
+  Ok(
+    server_ids
+      .into_iter()
+      .map(|server_id| {
+        let [stacks, deployments, repos] =
+          counts.get(server_id.as_str()).copied().unwrap_or_default();
+        ServerResourceCounts {
+          server_id,
+          stacks,
+          deployments,
+          repos,
+        }
+      })
+      .collect(),
+  )
 }
 
 impl Resolve<ReadArgs> for GetServer {
@@ -359,11 +447,42 @@ impl Resolve<ReadArgs> for GetSystemStats {
 
 // This protects the peripheries from spam requests
 const PROCESSES_EXPIRY: u128 = FIFTEEN_SECONDS_MS;
-type ProcessesCache =
-  Mutex<HashMap<String, Arc<(Vec<SystemProcess>, u128)>>>;
-fn processes_cache() -> &'static ProcessesCache {
-  static PROCESSES_CACHE: OnceLock<ProcessesCache> = OnceLock::new();
-  PROCESSES_CACHE.get_or_init(Default::default)
+
+/// A Server's processes, with when they expire.
+type CachedProcesses = Mutex<Option<(Vec<SystemProcess>, u128)>>;
+
+/// The cached processes of each Server, each behind its own lock: a
+/// request waits only for the fetch of the same Server (and then
+/// shares its result), not for the other Servers'.
+fn server_processes(server_id: &str) -> Arc<CachedProcesses> {
+  static PROCESSES_CACHE: OnceLock<
+    std::sync::Mutex<HashMap<String, Arc<CachedProcesses>>>,
+  > = OnceLock::new();
+  PROCESSES_CACHE
+    .get_or_init(Default::default)
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .entry(server_id.to_string())
+    .or_default()
+    .clone()
+}
+
+/// The cached processes, or the ones `fetch` gets (cached for
+/// [PROCESSES_EXPIRY]) once they expired.
+async fn processes_or_fetch(
+  cached: &CachedProcesses,
+  fetch: impl Future<Output = anyhow::Result<Vec<SystemProcess>>>,
+) -> anyhow::Result<Vec<SystemProcess>> {
+  let mut cached = cached.lock().await;
+  if let Some((processes, expiry)) = &*cached
+    && *expiry > unix_timestamp_ms()
+  {
+    return Ok(processes.clone());
+  }
+  let processes = fetch.await?;
+  *cached =
+    Some((processes.clone(), unix_timestamp_ms() + PROCESSES_EXPIRY));
+  Ok(processes)
 }
 
 impl Resolve<ReadArgs> for ListSystemProcesses {
@@ -377,25 +496,15 @@ impl Resolve<ReadArgs> for ListSystemProcesses {
       PermissionLevel::Read.processes(),
     )
     .await?;
-    let mut lock = processes_cache().lock().await;
-    let res = match lock.get(&server.id) {
-      Some(cached) if cached.1 > unix_timestamp_ms() => {
-        cached.0.clone()
-      }
-      _ => {
-        let stats = periphery_client(&server)
+    let processes =
+      processes_or_fetch(&server_processes(&server.id), async {
+        periphery_client(&server)
           .await?
           .request(periphery::stats::GetSystemProcesses {})
-          .await?;
-        lock.insert(
-          server.id,
-          (stats.clone(), unix_timestamp_ms() + PROCESSES_EXPIRY)
-            .into(),
-        );
-        stats
-      }
-    };
-    Ok(res)
+          .await
+      })
+      .await?;
+    Ok(processes)
   }
 }
 
@@ -450,5 +559,195 @@ impl Resolve<ReadArgs> for GetHistoricalServerStats {
     };
     let res = GetHistoricalServerStatsResponse { stats, next_page };
     Ok(res)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+  };
+
+  use komodo_client::entities::server::{
+    PeripheryInformation, ServerConfig,
+  };
+
+  use crate::state::CachedServerStatus;
+
+  use super::*;
+
+  /// The summary counts the Servers the user can read from the
+  /// caches (there is no database in the tests), as the list items
+  /// show their state and version.
+  #[tokio::test]
+  async fn servers_are_counted_from_the_caches() {
+    let server = |id: &str, template: bool| {
+      let server = Server {
+        id: format!("servers-summary-{id}"),
+        template,
+        config: ServerConfig::default(),
+        ..Default::default()
+      };
+      (server.id.clone(), server)
+    };
+    let all = AllResourcesById {
+      servers: HashMap::from([
+        server("ok", false),
+        server("old", false),
+        server("down", false),
+        server("disabled", false),
+        server("template", true),
+        server("unpolled", false),
+      ]),
+      ..Default::default()
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    for (id, state, version) in [
+      ("ok", ServerState::Ok, current),
+      ("old", ServerState::Ok, "0.0.1"),
+      ("down", ServerState::NotOk, current),
+      ("disabled", ServerState::Disabled, current),
+      ("template", ServerState::Disabled, current),
+    ] {
+      let id = format!("servers-summary-{id}");
+      server_status_cache()
+        .insert(
+          id.clone(),
+          CachedServerStatus {
+            id,
+            state,
+            periphery_info: Some(PeripheryInformation {
+              version: version.to_string(),
+              ..Default::default()
+            }),
+            ..Default::default()
+          }
+          .into(),
+        )
+        .await;
+    }
+    let admin = User {
+      admin: true,
+      ..Default::default()
+    };
+    let res = servers_summary(&all, &admin).await.unwrap();
+    assert_eq!(res.total, 6);
+    assert_eq!(res.healthy, 1);
+    assert_eq!(res.warning, 1);
+    // Not polled yet: as the list shows it.
+    assert_eq!(
+      res.unhealthy,
+      1 + i64::from(ServerState::default() == ServerState::NotOk)
+    );
+    // Templates are no disabled Servers.
+    assert_eq!(
+      res.disabled,
+      1 + i64::from(ServerState::default() == ServerState::Disabled)
+    );
+  }
+
+  /// The Stacks, Deployments and Repos on each given Server, in the
+  /// given order: unknown ids count nothing, resources on no Server
+  /// (eg. on a Swarm) count for none.
+  #[tokio::test]
+  async fn resources_are_counted_per_server() {
+    let stack = |id: &str, server_id: &str| {
+      let mut stack = Stack {
+        id: id.to_string(),
+        ..Default::default()
+      };
+      stack.config.server_id = server_id.to_string();
+      (stack.id.clone(), stack)
+    };
+    let deployment = |id: &str, server_id: &str| {
+      let mut deployment = Deployment {
+        id: id.to_string(),
+        ..Default::default()
+      };
+      deployment.config.server_id = server_id.to_string();
+      (deployment.id.clone(), deployment)
+    };
+    let repo = |id: &str, server_id: &str| {
+      let mut repo = Repo {
+        id: id.to_string(),
+        ..Default::default()
+      };
+      repo.config.server_id = server_id.to_string();
+      (repo.id.clone(), repo)
+    };
+    let all = AllResourcesById {
+      stacks: HashMap::from([
+        stack("s1", "a"),
+        stack("s2", "a"),
+        stack("s3", "b"),
+        stack("swarm", ""),
+      ]),
+      deployments: HashMap::from([deployment("d1", "a")]),
+      repos: HashMap::from([repo("r1", "b"), repo("r2", "")]),
+      ..Default::default()
+    };
+    let admin = User {
+      admin: true,
+      ..Default::default()
+    };
+    let ids = ["b", "unknown", "a", ""].map(String::from).to_vec();
+    let counts =
+      server_resource_counts(&all, &admin, ids).await.unwrap();
+    let counts = counts
+      .into_iter()
+      .map(|c| (c.server_id, c.stacks, c.deployments, c.repos))
+      .collect::<Vec<_>>();
+    assert_eq!(
+      counts,
+      [
+        (String::from("b"), 1, 0, 1),
+        (String::from("unknown"), 0, 0, 0),
+        (String::from("a"), 2, 1, 0),
+        (String::new(), 0, 0, 0),
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn process_fetches_are_per_server_and_shared() {
+    let fetches = &AtomicUsize::new(0);
+    let slow = |delay: u64| async move {
+      fetches.fetch_add(1, Ordering::SeqCst);
+      tokio::time::sleep(Duration::from_millis(delay)).await;
+      anyhow::Ok(vec![SystemProcess {
+        pid: 1,
+        name: String::from("init"),
+        exe: String::new(),
+        cmd: Vec::new(),
+        start_time: 0.0,
+        cpu_perc: 0.0,
+        mem_mb: 0.0,
+        disk_read_kb: 0.0,
+        disk_write_kb: 0.0,
+      }])
+    };
+    let slow_server = server_processes("slow-server");
+    let other_server = server_processes("other-server");
+
+    let started = std::time::Instant::now();
+    let (a, b, other) = tokio::join!(
+      processes_or_fetch(&slow_server, slow(300)),
+      processes_or_fetch(&slow_server, slow(300)),
+      async {
+        // While the slow Server is being fetched.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let res = processes_or_fetch(&other_server, slow(0)).await;
+        (res, started.elapsed())
+      },
+    );
+    assert_eq!(a.unwrap().len(), 1);
+    assert_eq!(b.unwrap().len(), 1);
+    // The other Server didn't wait for the slow one.
+    let (other, elapsed) = other;
+    assert_eq!(other.unwrap().len(), 1);
+    assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+    // The two requests for the slow Server shared one fetch.
+    assert_eq!(fetches.load(Ordering::SeqCst), 2);
   }
 }

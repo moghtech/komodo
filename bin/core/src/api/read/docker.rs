@@ -28,9 +28,10 @@ use periphery_client::api as periphery;
 use crate::{
   api::read::{ReadArgs, list_limit},
   helpers::{periphery_client, query::get_all_tags},
-  permission::{get_check_permissions, list_resources_for_user},
+  monitor::read_hosted_stacks,
+  permission::{get_check_permissions, load_list_permits},
   resource,
-  stack::compose_container_match_regex,
+  stack::state::compose_container_matches,
   state::{db_client, server_status_cache},
 };
 
@@ -291,42 +292,31 @@ impl Resolve<ReadArgs> for GetResourceMatchingContainer {
       });
     }
 
-    // then check stacks
-    let stacks = list_resources_for_user::<Stack>(
-      doc! { "config.server_id": &server.id },
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?;
-
-    // check matching stack
+    // Then check the services of the Stacks on the Server, read
+    // without their contents (a container page polls this).
+    let mut permits =
+      load_list_permits::<Stack>(user, PermissionLevel::Read.into())
+        .await?;
+    let stacks =
+      read_hosted_stacks(doc! { "config.server_id": &server.id })
+        .await?;
     for stack in stacks {
-      for StackServiceNames {
-        service_name,
-        container_name,
-        ..
-      } in stack
+      if !permits.permitted::<Stack>(&stack).await? {
+        continue;
+      }
+      let is_match = stack
         .info
         .deployed_services
-        .unwrap_or(stack.info.latest_services)
-      {
-        let is_match = match compose_container_match_regex(&container_name)
-          .with_context(|| format!("failed to construct container name matching regex for service {service_name}")) 
-        {
-          Ok(regex) => regex,
-          Err(e) => {
-            warn!("{e:#}");
-            continue;
-          }
-        }.is_match(&self.container);
-
-        if is_match {
-          return Ok(GetResourceMatchingContainerResponse {
-            resource: ResourceTarget::Stack(stack.id).into(),
-          });
-        }
+        .as_ref()
+        .unwrap_or(&stack.info.latest_services)
+        .iter()
+        .any(|StackServiceNames { container_name, .. }| {
+          compose_container_matches(container_name, &self.container)
+        });
+      if is_match {
+        return Ok(GetResourceMatchingContainerResponse {
+          resource: ResourceTarget::Stack(stack.id).into(),
+        });
       }
     }
 

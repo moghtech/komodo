@@ -1,4 +1,4 @@
-use std::{cmp, collections::HashSet};
+use std::cmp;
 
 use anyhow::{Context, anyhow};
 use komodo_client::{
@@ -26,13 +26,16 @@ use reqwest::StatusCode;
 use crate::{
   helpers::{
     periphery_client,
-    query::{get_all_tags, get_deployment_state},
+    query::{
+      get_all_tags, get_cached_deployment_state, get_deployment_state,
+    },
     swarm::swarm_request,
   },
-  permission::get_check_permissions,
+  permission::{cached_resources_for_user, get_check_permissions},
   resource::{self, setup_deployment_execution},
   state::{
-    action_states, deployment_status_cache, server_status_cache,
+    action_states, all_resources_cache, deployment_status_cache,
+    server_status_cache,
   },
 };
 
@@ -442,23 +445,19 @@ impl Resolve<ReadArgs> for GetDeploymentsSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetDeploymentsSummaryResponse> {
-    let deployments = resource::list_full_for_user::<Deployment>(
-      Default::default(),
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let deployments = cached_resources_for_user::<Deployment>(
+      &all,
       user,
       PermissionLevel::Read.into(),
-      &[],
     )
-    .await
-    .context("failed to get deployments from db")?;
+    .await?;
     let mut res = GetDeploymentsSummaryResponse::default();
-    let status_cache = deployment_status_cache();
     for deployment in deployments {
       res.total += 1;
-      let status =
-        status_cache.get(&deployment.id).await.unwrap_or_default();
-      match status.curr.state {
+      // As the list items show it (without the deploy in progress,
+      // which has no count of its own).
+      match get_cached_deployment_state(deployment).await {
         DeploymentState::Running => {
           res.running += 1;
         }
@@ -487,33 +486,13 @@ impl Resolve<ReadArgs> for ListCommonDeploymentExtraArgs {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListCommonDeploymentExtraArgsResponse> {
-    let all_tags = if self.query.tags.is_empty() {
-      vec![]
-    } else {
-      get_all_tags(None).await?
-    };
-    let deployments = resource::list_full_for_user::<Deployment>(
-      self.query,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-      &all_tags,
+    Ok(
+      super::list_common_config_strings::<Deployment>(
+        self.query,
+        user,
+        |config| config.extra_args,
+      )
+      .await?,
     )
-    .await
-    .context("failed to get resources matching query")?;
-
-    // first collect with guaranteed uniqueness
-    let mut res = HashSet::<String>::new();
-
-    for deployment in deployments {
-      for extra_arg in deployment.config.extra_args {
-        res.insert(extra_arg);
-      }
-    }
-
-    let mut res = res.into_iter().collect::<Vec<_>>();
-    res.sort();
-    Ok(res)
   }
 }

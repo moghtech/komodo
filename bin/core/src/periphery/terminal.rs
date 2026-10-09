@@ -1,6 +1,5 @@
 use std::{
   pin::Pin,
-  sync::Arc,
   task::{self, Poll},
 };
 
@@ -9,7 +8,6 @@ use futures_util::Stream;
 use komodo_client::entities::terminal::{
   TerminalStdinMessageVariant, TerminalTarget,
 };
-use mogh_cache::CloneCache;
 use periphery_client::{
   api::terminal::{ConnectTerminal, END_OF_OUTPUT, ExecuteTerminal},
   transport::EncodedTransportMessage,
@@ -18,7 +16,8 @@ use transport::channel::{Receiver, Sender};
 use uuid::Uuid;
 
 use crate::{
-  periphery::PeripheryClient, state::periphery_connections,
+  periphery::{PeripheryClient, RegisteredChannel},
+  state::periphery_connections,
 };
 
 pub struct ConnectTerminalResponse {
@@ -51,16 +50,20 @@ impl PeripheryClient {
     let (sender, receiver) = transport::channel::channel();
     connection.terminals.insert(channel, sender).await;
 
-    connection
+    // From here, the terminal's forwarder removes its channel.
+    if let Err(e) = connection
       .sender
       .send_terminal(
         channel,
         Ok(vec![TerminalStdinMessageVariant::Begin.as_byte()]),
       )
       .await
-      .context(
+    {
+      connection.terminals.remove(&channel).await;
+      return Err(e.context(
         "Failed to send TerminalMessage Begin byte to begin forwarding.",
-      )?;
+      ));
+    }
 
     Ok(ConnectTerminalResponse {
       channel,
@@ -111,7 +114,12 @@ impl PeripheryClient {
 
     let (terminal_sender, terminal_receiver) =
       transport::channel::channel();
-    connection.terminals.insert(channel, terminal_sender).await;
+    let registered = RegisteredChannel::register(
+      connection.terminals.clone(),
+      channel,
+      terminal_sender,
+    )
+    .await;
 
     connection
       .sender
@@ -125,17 +133,18 @@ impl PeripheryClient {
       )?;
 
     Ok(ReceiverStream {
-      channel,
       receiver: terminal_receiver,
-      channels: connection.terminals.clone(),
+      _registered: registered,
     })
   }
 }
 
+/// The output of an execute terminal. Its channel is taken out of
+/// the connection's terminal map when the stream is dropped: at the
+/// end of the output, or when its client goes away mid-stream.
 pub struct ReceiverStream {
-  channel: Uuid,
-  channels: Arc<CloneCache<Uuid, Sender<anyhow::Result<Vec<u8>>>>>,
   receiver: Receiver<anyhow::Result<Vec<u8>>>,
+  _registered: RegisteredChannel<Sender<anyhow::Result<Vec<u8>>>>,
 }
 
 impl Stream for ReceiverStream {
@@ -148,27 +157,12 @@ impl Stream for ReceiverStream {
       Poll::Ready(Some(Ok(bytes)))
         if bytes == END_OF_OUTPUT.as_bytes() =>
       {
-        self.cleanup();
         Poll::Ready(None)
       }
       Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes))),
       Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-      Poll::Ready(None) => {
-        self.cleanup();
-        Poll::Ready(None)
-      }
+      Poll::Ready(None) => Poll::Ready(None),
       Poll::Pending => Poll::Pending,
     }
-  }
-}
-
-impl ReceiverStream {
-  fn cleanup(&self) {
-    // Not the prettiest but it should be fine
-    let channels = self.channels.clone();
-    let channel = self.channel;
-    tokio::spawn(async move {
-      channels.remove(&channel).await;
-    });
   }
 }

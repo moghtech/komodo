@@ -7,14 +7,12 @@ use indexmap::IndexSet;
 use komodo_client::entities::SwarmOrServer;
 use komodo_client::entities::{
   ResourceTarget,
-  build::Build,
   permission::{
     Permission, PermissionLevel, SpecificPermission, UserTarget,
   },
   provider::{GitProviderAccount, ImageRegistryAccount},
   repo::Repo,
   server::Server,
-  stack::Stack,
   user::User,
 };
 use mogh_resolver::HasResponse;
@@ -35,12 +33,13 @@ pub mod all_resources;
 pub mod builder;
 pub mod channel;
 pub mod image_digest;
+#[cfg(test)]
+pub mod index_use;
 pub mod maintenance;
+pub mod mask;
 pub mod matcher;
-pub mod procedure;
 pub mod prune;
 pub mod query;
-pub mod redact_contents;
 pub mod status;
 pub mod swarm;
 pub mod terminal;
@@ -120,68 +119,31 @@ pub async fn git_token(
   )
 }
 
-pub async fn stack_git_token(
-  stack: &mut Stack,
+/// [git_token] for a Stack or Build source: the linked Repo's provider
+/// and account when there is one (`repo`), else the resource's own
+/// (`provider`, `account`). Sets the `git_https` of the source used
+/// (`https`, or the Repo's) to the provider's setting.
+pub async fn git_token_for(
+  provider: &str,
+  account: &str,
+  https: &mut bool,
   repo: Option<&mut Repo>,
 ) -> anyhow::Result<Option<String>> {
-  if let Some(repo) = repo {
-    return git_token(
-      &repo.config.git_provider,
-      &repo.config.git_account,
-      |https| repo.config.git_https = https,
-    )
+  let (provider, account, https) = match repo {
+    Some(repo) => (
+      repo.config.git_provider.as_str(),
+      repo.config.git_account.as_str(),
+      &mut repo.config.git_https,
+    ),
+    None => (provider, account, https),
+  };
+  git_token(provider, account, |found| *https = found)
     .await
     .with_context(|| {
       format!(
-        "Failed to get git token. Stopping run. | {} | {}",
-        repo.config.git_provider, repo.config.git_account
+        "Failed to get git token. Stopping run. | {provider} | {account}"
       )
-    });
-  }
-  git_token(
-    &stack.config.git_provider,
-    &stack.config.git_account,
-    |https| stack.config.git_https = https,
-  )
-  .await
-  .with_context(|| {
-    format!(
-      "Failed to get git token. Stopping run. | {} | {}",
-      stack.config.git_provider, stack.config.git_account
-    )
-  })
-}
-
-pub async fn build_git_token(
-  build: &mut Build,
-  repo: Option<&mut Repo>,
-) -> anyhow::Result<Option<String>> {
-  if let Some(repo) = repo {
-    return git_token(
-      &repo.config.git_provider,
-      &repo.config.git_account,
-      |https| repo.config.git_https = https,
-    )
-    .await
-    .with_context(|| {
-      format!(
-        "Failed to get git token. Stopping run. | {} | {}",
-        repo.config.git_provider, repo.config.git_account
-      )
-    });
-  }
-  git_token(
-    &build.config.git_provider,
-    &build.config.git_account,
-    |https| build.config.git_https = https,
-  )
-  .await
-  .with_context(|| {
-    format!(
-      "Failed to get git token. Stopping run. | {} | {}",
-      build.config.git_provider, build.config.git_account
-    )
-  })
+    })
 }
 
 /// First checks db for token, then checks core config.

@@ -4,8 +4,8 @@ use komodo_client::api::read::*;
 use mogh_resolver::Resolve;
 
 use crate::{
-  helpers::query::{get_variable, list_variables},
-  sync::variables::mask_variable_value,
+  helpers::mask::mask_variable_value,
+  variables::{get_variable, list_variables},
 };
 
 use super::ReadArgs;

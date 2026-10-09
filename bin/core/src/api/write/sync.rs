@@ -1,7 +1,4 @@
-use std::{
-  collections::HashMap,
-  path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
 use database::mungos::{by_id::update_one_by_id, mongodb::bson::doc};
@@ -9,22 +6,10 @@ use formatting::format_serror;
 use komodo_client::{
   api::{read::ExportAllResourcesToToml, write::*},
   entities::{
-    self, Operation, RepoExecutionArgs, ResourceTarget,
-    action::Action,
-    alert::{Alert, AlertData, SeverityLevel},
-    alerter::Alerter,
-    all_logs_success,
-    build::Build,
-    builder::Builder,
-    deployment::Deployment,
-    komodo_timestamp,
+    self, Operation, RepoExecutionArgs, all_logs_success,
     permission::PermissionLevel,
-    procedure::Procedure,
     repo::Repo,
-    server::Server,
-    stack::Stack,
-    swarm::Swarm,
-    sync::{ResourceSync, ResourceSyncInfo},
+    sync::ResourceSync,
     to_path_compatible_name,
     update::{Log, Update},
     user::sync_user,
@@ -35,28 +20,22 @@ use mogh_resolver::Resolve;
 use tracing::Instrument;
 
 use crate::{
-  alert::send_alerts,
-  api::read::toml::{
-    ExportSecrets, export_all_resources, redact_resources_toml,
-    serialize_resources_toml,
-  },
   config::core_config,
   helpers::{
-    all_resources::AllResourcesById,
     git_token,
-    query::get_id_to_tags,
-    redact_contents::{
-      open_or_mask_sync_for_user, sync_contents_mask,
-    },
     update::{add_update, make_update, update_update},
     validations::contained_write_path,
   },
   permission::get_check_permissions,
   resource,
+  resource::toml_export::{
+    ExportSecrets, export_all_resources, redact_resources_toml,
+    serialize_resources_toml,
+  },
   state::db_client,
   sync::{
-    deploy::SyncDeployParams, remote::RemoteResources,
-    view::push_updates_for_view,
+    mask::{open_or_mask_sync_for_user, sync_contents_mask},
+    remote::RemoteResources,
   },
 };
 
@@ -361,16 +340,17 @@ async fn write_sync_file_contents_git(
   contained_write_path(&root, &file_path)
     .status_code(StatusCode::BAD_REQUEST)?;
 
+  // The token for the push, given to git per command.
+  let auth = git_token
+    .as_deref()
+    .map(|token| git::GitAuth::new(&repo_args, token))
+    .transpose()?;
+
   // Ensure the folder is initialized as git repo.
   // This allows a new file to be committed on a branch that may not exist.
   if !root.join(".git").exists() {
-    git::init_folder_as_repo(
-      &root,
-      &repo_args,
-      git_token.as_deref(),
-      &mut update.logs,
-    )
-    .await;
+    git::init_folder_as_repo(&root, &repo_args, &mut update.logs)
+      .await;
 
     if !all_logs_success(&update.logs) {
       update.finalize();
@@ -414,6 +394,7 @@ async fn write_sync_file_contents_git(
     &file_path,
     &contents,
     &branch,
+    auth.as_ref(),
   )
   .await;
 
@@ -686,6 +667,12 @@ async fn commit_git_sync(
     None
   };
 
+  // The token for the push, given to git per command.
+  let auth = access_token
+    .as_deref()
+    .map(|token| git::GitAuth::new(&args, token))
+    .transpose()?;
+
   let (pull_res, _) = git::pull_or_clone(
     args.clone(),
     &core_config().repo_directory,
@@ -706,6 +693,7 @@ async fn commit_git_sync(
     resource_path,
     toml,
     &args.branch,
+    auth.as_ref(),
   )
   .await;
   update.logs.extend(res.logs);
@@ -720,319 +708,15 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
   ) -> mogh_error::Result<ResourceSync> {
     // Even though this is a write request, this doesn't change any config. Anyone that can execute the
     // sync should be able to do this.
-    let mut sync =
-      get_check_permissions::<entities::sync::ResourceSync>(
-        &self.sync,
-        user,
-        PermissionLevel::Execute.into(),
-      )
-      .await?;
-    let previous_info = sync.info.clone();
-
-    let repo = if !sync.config.files_on_host
-      && !sync.config.linked_repo.is_empty()
-    {
-      crate::resource::get_stored::<Repo>(&sync.config.linked_repo)
-        .await?
-        .into()
-    } else {
-      None
-    };
-
-    if !sync.config.managed
-      && !sync.config.files_on_host
-      && sync.config.file_contents.is_empty()
-      && sync.config.repo.is_empty()
-      && sync.config.linked_repo.is_empty()
-    {
-      // Sync not configured, nothing to refresh.
-      // Masked for users without Write, as below.
-      open_or_mask_sync_for_user(&mut sync, user).await?;
-      return Ok(sync);
-    }
-
-    let res = async {
-      let RemoteResources {
-        resources,
-        files,
-        file_errors,
-        hash,
-        message,
-        ..
-      } = crate::sync::remote::get_remote_resources(
-        &sync,
-        repo.as_ref(),
-      )
-      .await
-      .context("failed to get remote resources")?;
-
-      sync.info.remote_contents = files;
-      sync.info.remote_errors = file_errors;
-      sync.info.pending_hash = hash;
-      sync.info.pending_message = message;
-
-      if !sync.info.remote_errors.is_empty() {
-        return Err(anyhow!(
-          "Remote resources have errors. Cannot compute diffs."
-        ));
-      }
-
-      let resources = resources?;
-      let delete = sync.config.managed || sync.config.delete;
-      let all_resources = AllResourcesById::load().await?;
-
-      let (resource_updates, deploy_updates) =
-        if sync.config.include_resources {
-          let id_to_tags = get_id_to_tags(None).await?;
-
-          let deployments_by_name = all_resources
-            .deployments
-            .values()
-            .map(|deployment| {
-              (deployment.name.clone(), deployment.clone())
-            })
-            .collect::<HashMap<_, _>>();
-          let stacks_by_name = all_resources
-            .stacks
-            .values()
-            .map(|stack| (stack.name.clone(), stack.clone()))
-            .collect::<HashMap<_, _>>();
-
-          let deploy_updates =
-            crate::sync::deploy::get_updates_for_view(
-              SyncDeployParams {
-                deployments: &resources.deployments,
-                deployment_map: &deployments_by_name,
-                stacks: &resources.stacks,
-                stack_map: &stacks_by_name,
-              },
-            )
-            .await;
-
-          let mut diffs = Vec::new();
-
-          macro_rules! push_updates {
-            ($(($Type:ident, $field:ident)),* $(,)?) => {
-              $(
-                push_updates_for_view::<$Type>(
-                  resources.$field,
-                  delete,
-                  None,
-                  None,
-                  &id_to_tags,
-                  &sync.config.match_tags,
-                  &mut diffs,
-                )
-                .await?;
-              )*
-            };
-          }
-          // New resource types need to be added here manually.
-          push_updates!(
-            (Server, servers),
-            (Swarm, swarms),
-            (Stack, stacks),
-            (Deployment, deployments),
-            (Build, builds),
-            (Repo, repos),
-            (Procedure, procedures),
-            (Action, actions),
-            (Builder, builders),
-            (Alerter, alerters),
-            (ResourceSync, resource_syncs),
-          );
-
-          (diffs, deploy_updates)
-        } else {
-          Default::default()
-        };
-
-      let variable_updates = if sync.config.include_variables {
-        crate::sync::variables::get_updates_for_view(
-          &resources.variables,
-          delete,
-        )
-        .await?
-      } else {
-        Default::default()
-      };
-
-      let user_group_updates = if sync.config.include_user_groups {
-        crate::sync::user_groups::get_updates_for_view(
-          resources.user_groups,
-          delete,
-        )
-        .await?
-      } else {
-        Default::default()
-      };
-
-      anyhow::Ok((
-        resource_updates,
-        deploy_updates,
-        variable_updates,
-        user_group_updates,
-      ))
-    }
-    .await;
-
-    let (
-      resource_updates,
-      (pending_deploys, pending_deploy_error),
-      variable_updates,
-      user_group_updates,
-      pending_error,
-    ) = match res {
-      Ok(res) => (res.0, res.1, res.2, res.3, None),
-      Err(e) => (
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Some(format_serror(&e.into())),
-      ),
-    };
-
-    let has_updates = !resource_updates.is_empty()
-      || !pending_deploys.is_empty()
-      || !variable_updates.is_empty()
-      || !user_group_updates.is_empty();
-
-    let info = ResourceSyncInfo {
-      last_sync_ts: sync.info.last_sync_ts,
-      last_sync_hash: sync.info.last_sync_hash,
-      last_sync_message: sync.info.last_sync_message,
-      remote_contents: sync.info.remote_contents,
-      remote_errors: sync.info.remote_errors,
-      pending_hash: sync.info.pending_hash,
-      pending_message: sync.info.pending_message,
-      pending_deploys,
-      pending_deploy_error,
-      resource_updates,
-      variable_updates,
-      user_group_updates,
-      pending_error,
-    };
-
-    // Only the fields computed by this refresh are written.
-    // The `last_sync_*` fields are owned by RunSync, which may have
-    // finished while the remote resources were fetched above.
-    resource::update_changed_info_fields::<ResourceSync>(
-      &sync.id,
-      &previous_info,
-      &info,
-      &[
-        "remote_contents",
-        "remote_errors",
-        "pending_hash",
-        "pending_message",
-        "pending_deploys",
-        "pending_deploy_error",
-        "resource_updates",
-        "variable_updates",
-        "user_group_updates",
-        "pending_error",
-      ],
+    let sync = get_check_permissions::<entities::sync::ResourceSync>(
+      &self.sync,
+      user,
+      PermissionLevel::Execute.into(),
     )
-    .await
-    .context("failed to update resource sync info on db")?;
-
-    // check to update alert
-    let id = sync.id.clone();
-    let name = sync.name.clone();
-    tokio::task::spawn(async move {
-      // Two refreshes of the sync at once (eg. the poll and a
-      // webhook) could otherwise both find no alert and open one.
-      let lock =
-        pending_alert_locks().get_or_insert_default(&id).await;
-      let _lock = lock.lock().await;
-      let db = db_client();
-      let Some(existing) = db_client()
-        .alerts
-        .find_one(doc! {
-          "resolved": false,
-          "target.type": "ResourceSync",
-          "target.id": &id,
-        })
-        .await
-        .context("failed to query db for alert")
-        .inspect_err(|e| warn!("{e:#}"))
-        .ok()
-      else {
-        return;
-      };
-      match (existing, has_updates) {
-        // OPEN A NEW ALERT
-        (None, true) => {
-          let alert = Alert {
-            id: Default::default(),
-            ts: komodo_timestamp(),
-            resolved: false,
-            level: SeverityLevel::Ok,
-            target: ResourceTarget::ResourceSync(id.clone()),
-            data: AlertData::ResourceSyncPendingUpdates { id, name },
-            resolved_ts: None,
-          };
-          let opened = db
-            .alerts
-            .insert_one(&alert)
-            .await
-            .context(
-              "failed to open pending resource sync updates alert",
-            )
-            .inspect_err(|e| warn!("{e:#}"))
-            .is_ok();
-          // Only an alert which was opened is sent.
-          if opened && sync.config.pending_alert {
-            send_alerts(&[alert]).await;
-          }
-        }
-        // CLOSE ALERT
-        (Some(_), false) => {
-          // Every open one, should an earlier race have left two.
-          db.alerts
-            .update_many(
-              doc! {
-                "resolved": false,
-                "target.type": "ResourceSync",
-                "target.id": &id,
-              },
-              doc! {
-                "$set": {
-                  "resolved": true,
-                  "resolved_ts": komodo_timestamp()
-                }
-              },
-            )
-            .await
-            .context("failed to close existing pending resource sync updates alert")
-            .inspect_err(|e| warn!("{e:#}"))
-            .ok();
-        }
-        // NOTHING TO DO
-        _ => {}
-      }
-    });
-
-    let mut sync =
-      crate::resource::get::<ResourceSync>(&sync.id).await?;
+    .await?;
+    let mut sync = resource::refresh_sync_pending(sync).await?;
     // Stored as computed, masked for users without Write.
     open_or_mask_sync_for_user(&mut sync, user).await?;
     Ok(sync)
   }
-}
-
-/// Serializes the pending updates alert check of each sync,
-/// see [RefreshResourceSyncPending].
-fn pending_alert_locks() -> &'static mogh_cache::CloneCache<
-  String,
-  std::sync::Arc<tokio::sync::Mutex<()>>,
-> {
-  static LOCKS: std::sync::OnceLock<
-    mogh_cache::CloneCache<
-      String,
-      std::sync::Arc<tokio::sync::Mutex<()>>,
-    >,
-  > = std::sync::OnceLock::new();
-  LOCKS.get_or_init(Default::default)
 }

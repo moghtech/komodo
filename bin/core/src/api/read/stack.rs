@@ -1,4 +1,4 @@
-use std::{cmp, collections::HashSet};
+use std::cmp;
 
 use anyhow::{Context, anyhow};
 use komodo_client::{
@@ -13,6 +13,7 @@ use komodo_client::{
       Stack, StackActionState, StackListItem, StackQuery,
       StackService, StackSortBy, StackState,
     },
+    user::User,
   },
 };
 use mogh_error::AddStatusCodeError as _;
@@ -25,17 +26,18 @@ use reqwest::StatusCode;
 
 use crate::{
   helpers::{
+    all_resources::AllResourcesById,
     periphery_client,
-    query::{get_all_tags, get_cached_stack_state},
+    query::{get_all_tags, get_cached_stack_state, get_stack_state},
     status::{NotFoundContext as _, not_found},
     swarm::swarm_request,
   },
-  permission::get_check_permissions,
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
   stack::{
     services::extract_services_from_stack, setup_stack_execution,
   },
-  state::{action_states, stack_status_cache},
+  state::{action_states, all_resources_cache, stack_status_cache},
 };
 
 use super::{ReadArgs, deployment::MAX_LOG_LENGTH, list_limit};
@@ -565,34 +567,14 @@ impl Resolve<ReadArgs> for ListCommonStackExtraArgs {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListCommonStackExtraArgsResponse> {
-    let all_tags = if self.query.tags.is_empty() {
-      vec![]
-    } else {
-      get_all_tags(None).await?
-    };
-    let stacks = resource::list_full_for_user::<Stack>(
-      self.query,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-      &all_tags,
+    Ok(
+      super::list_common_config_strings::<Stack>(
+        self.query,
+        user,
+        |config| config.extra_args,
+      )
+      .await?,
     )
-    .await
-    .context("Failed to get resources matching query")?;
-
-    // first collect with guaranteed uniqueness
-    let mut res = HashSet::<String>::new();
-
-    for stack in stacks {
-      for extra_arg in stack.config.extra_args {
-        res.insert(extra_arg);
-      }
-    }
-
-    let mut res = res.into_iter().collect::<Vec<_>>();
-    res.sort();
-    Ok(res)
   }
 }
 
@@ -601,34 +583,14 @@ impl Resolve<ReadArgs> for ListCommonStackBuildExtraArgs {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListCommonStackBuildExtraArgsResponse> {
-    let all_tags = if self.query.tags.is_empty() {
-      vec![]
-    } else {
-      get_all_tags(None).await?
-    };
-    let stacks = resource::list_full_for_user::<Stack>(
-      self.query,
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-      &all_tags,
+    Ok(
+      super::list_common_config_strings::<Stack>(
+        self.query,
+        user,
+        |config| config.build_extra_args,
+      )
+      .await?,
     )
-    .await
-    .context("Failed to get resources matching query")?;
-
-    // first collect with guaranteed uniqueness
-    let mut res = HashSet::<String>::new();
-
-    for stack in stacks {
-      for extra_arg in stack.config.build_extra_args {
-        res.insert(extra_arg);
-      }
-    }
-
-    let mut res = res.into_iter().collect::<Vec<_>>();
-    res.sort();
-    Ok(res)
   }
 }
 
@@ -658,37 +620,115 @@ impl Resolve<ReadArgs> for GetStacksSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetStacksSummaryResponse> {
-    let stacks = resource::list_full_for_user::<Stack>(
-      Default::default(),
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-      &[],
+    Ok(
+      stacks_summary(&all_resources_cache().load_full(), user)
+        .await?,
     )
-    .await
-    .context("Failed to get stacks from database")?;
+  }
+}
 
-    let mut res = GetStacksSummaryResponse::default();
-
-    let cache = stack_status_cache();
-
-    for stack in stacks {
-      res.total += 1;
-      match cache.get(&stack.id).await.unwrap_or_default().curr.state
-      {
-        StackState::Running => res.running += 1,
-        StackState::Stopped | StackState::Paused => res.stopped += 1,
-        StackState::Down => res.down += 1,
-        StackState::Unknown => {
-          if !stack.template {
-            res.unknown += 1
-          }
+/// The user's Stacks counted by state, from the all resources cache
+/// and the status cache: the dashboard polls this every 10 s.
+async fn stacks_summary(
+  all: &AllResourcesById,
+  user: &User,
+) -> anyhow::Result<GetStacksSummaryResponse> {
+  let mut res = GetStacksSummaryResponse::default();
+  for stack in cached_resources_for_user::<Stack>(
+    all,
+    user,
+    PermissionLevel::Read.into(),
+  )
+  .await?
+  {
+    res.total += 1;
+    // As the list items show it (without the deploy in progress,
+    // which has no count of its own).
+    match get_stack_state(stack).await {
+      StackState::Running => res.running += 1,
+      StackState::Stopped | StackState::Paused => res.stopped += 1,
+      StackState::Down => res.down += 1,
+      StackState::Unknown => {
+        if !stack.template {
+          res.unknown += 1
         }
-        _ => res.unhealthy += 1,
       }
+      _ => res.unhealthy += 1,
     }
+  }
+  Ok(res)
+}
 
-    Ok(res)
+#[cfg(test)]
+mod tests {
+  use std::collections::HashMap;
+
+  use komodo_client::entities::stack::StackConfig;
+
+  use crate::state::{CachedStackStatus, History};
+
+  use super::*;
+
+  /// The summary counts the Stacks the user can read from the caches
+  /// (there is no database in the tests), as the list items show them.
+  #[tokio::test]
+  async fn stacks_are_counted_from_the_caches() {
+    let stack = |id: &str, server_id: &str, template: bool| {
+      let stack = Stack {
+        id: format!("stacks-summary-{id}"),
+        template,
+        config: StackConfig {
+          server_id: server_id.to_string(),
+          ..Default::default()
+        },
+        ..Default::default()
+      };
+      (stack.id.clone(), stack)
+    };
+    let all = AllResourcesById {
+      stacks: HashMap::from([
+        stack("running", "server", false),
+        stack("unhealthy", "server", false),
+        stack("unknown", "server", false),
+        stack("template", "server", true),
+        // Detached: Down whatever its last status.
+        stack("detached", "", false),
+      ]),
+      ..Default::default()
+    };
+    for (id, state) in [
+      ("running", StackState::Running),
+      ("unhealthy", StackState::Unhealthy),
+      ("unknown", StackState::Unknown),
+      ("template", StackState::Unknown),
+      ("detached", StackState::Running),
+    ] {
+      let id = format!("stacks-summary-{id}");
+      stack_status_cache()
+        .insert(
+          id.clone(),
+          History {
+            curr: CachedStackStatus {
+              id,
+              state,
+              ..Default::default()
+            },
+            prev: None,
+          }
+          .into(),
+        )
+        .await;
+    }
+    let admin = User {
+      admin: true,
+      ..Default::default()
+    };
+    let res = stacks_summary(&all, &admin).await.unwrap();
+    assert_eq!(res.total, 5);
+    assert_eq!(res.running, 1);
+    assert_eq!(res.unhealthy, 1);
+    assert_eq!(res.down, 1);
+    // A template's unknown state isn't counted.
+    assert_eq!(res.unknown, 1);
   }
 }

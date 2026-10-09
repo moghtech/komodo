@@ -5,31 +5,22 @@ use formatting::format_serror;
 use komodo_client::{
   api::write::*,
   entities::{
-    FileContents, NoData, Operation, RepoExecutionArgs,
-    all_logs_success,
-    build::{Build, BuildInfo},
-    builder::{Builder, BuilderConfig},
-    permission::PermissionLevel,
-    repo::Repo,
+    NoData, Operation, RepoExecutionArgs, all_logs_success,
+    build::Build, permission::PermissionLevel, repo::Repo,
     update::Update,
   },
 };
 use mogh_error::{AddStatusCode as _, StatusCode};
 use mogh_resolver::Resolve;
-use periphery_client::api::build::{
-  GetDockerfileContentsOnHost, WriteDockerfileContentsToHost,
-};
-use tokio::fs;
+use periphery_client::api::build::WriteDockerfileContentsToHost;
 
-use crate::helpers::builder::connect_builder_periphery;
 use crate::{
   config::core_config,
   helpers::{
     git_token,
     update::{add_update, make_update},
-    validations::{contained_path, contained_write_path},
+    validations::contained_write_path,
   },
-  periphery::PeripheryClient,
   permission::get_check_permissions,
   resource,
 };
@@ -182,7 +173,7 @@ impl Resolve<WriteArgs> for WriteBuildFileContents {
     update.push_simple_log("Dockerfile to write", &self.contents);
 
     if build.config.files_on_host {
-      match get_on_host_periphery(&build)
+      match resource::get_on_host_periphery(&build)
         .await?
         .request(WriteDockerfileContentsToHost {
           name: build.name,
@@ -280,16 +271,17 @@ async fn write_dockerfile_contents_git(
     None
   };
 
+  // The token for the push, given to git per command.
+  let auth = access_token
+    .as_deref()
+    .map(|token| git::GitAuth::new(&repo_args, token))
+    .transpose()?;
+
   // Ensure the folder is initialized as git repo.
   // This allows a new file to be committed on a branch that may not exist.
   if !root.join(".git").exists() {
-    git::init_folder_as_repo(
-      &root,
-      &repo_args,
-      access_token.as_deref(),
-      &mut update.logs,
-    )
-    .await;
+    git::init_folder_as_repo(&root, &repo_args, &mut update.logs)
+      .await;
 
     if !all_logs_success(&update.logs) {
       update.finalize();
@@ -335,6 +327,7 @@ async fn write_dockerfile_contents_git(
     &file_path,
     &contents,
     &branch,
+    auth.as_ref(),
   )
   .await;
 
@@ -369,213 +362,7 @@ impl Resolve<WriteArgs> for RefreshBuildCache {
       PermissionLevel::Execute.into(),
     )
     .await?;
-    let previous_info = build.info.clone();
-
-    let repo = if !build.config.files_on_host
-      && !build.config.linked_repo.is_empty()
-    {
-      crate::resource::get_stored::<Repo>(&build.config.linked_repo)
-        .await?
-        .into()
-    } else {
-      None
-    };
-
-    let RemoteDockerfileContents {
-      path,
-      contents,
-      error,
-      hash,
-      message,
-    } = if build.config.files_on_host {
-      // =============
-      // FILES ON HOST
-      // =============
-      match get_on_host_dockerfile(&build).await {
-        Ok(FileContents { path, contents }) => {
-          RemoteDockerfileContents {
-            path: Some(path),
-            contents: Some(contents),
-            ..Default::default()
-          }
-        }
-        Err(e) => RemoteDockerfileContents {
-          error: Some(format_serror(&e.into())),
-          ..Default::default()
-        },
-      }
-    } else if let Some(repo) = &repo {
-      let Some(res) = get_git_remote(&build, repo.into()).await?
-      else {
-        // Nothing to do here
-        return Ok(NoData {});
-      };
-      res
-    } else if !build.config.repo.is_empty() {
-      let Some(res) = get_git_remote(&build, (&build).into()).await?
-      else {
-        // Nothing to do here
-        return Ok(NoData {});
-      };
-      res
-    } else {
-      // =============
-      // UI BASED FILE
-      // =============
-      RemoteDockerfileContents::default()
-    };
-
-    let info = BuildInfo {
-      last_built_at: build.info.last_built_at,
-      built_hash: build.info.built_hash,
-      built_message: build.info.built_message,
-      built_contents: build.info.built_contents,
-      remote_path: path,
-      remote_contents: contents,
-      remote_error: error,
-      latest_hash: hash,
-      latest_message: message,
-    };
-
-    // Only the fields computed by this refresh are written.
-    // The `built_*` fields are owned by RunBuild, and a build
-    // may have finished while the remote contents were fetched above.
-    resource::update_changed_info_fields::<Build>(
-      &build.id,
-      &previous_info,
-      &info,
-      &[
-        "remote_path",
-        "remote_contents",
-        "remote_error",
-        "latest_hash",
-        "latest_message",
-      ],
-    )
-    .await
-    .context("failed to update build info on db")?;
-
+    resource::refresh_build_cache(build).await?;
     Ok(NoData {})
   }
-}
-
-async fn get_on_host_periphery(
-  build: &Build,
-) -> anyhow::Result<PeripheryClient> {
-  if build.config.builder_id.is_empty() {
-    return Err(anyhow!("No builder associated with build"));
-  }
-
-  let builder =
-    resource::get_stored::<Builder>(&build.config.builder_id)
-      .await
-      .context("Failed to get builder")?;
-
-  if let BuilderConfig::Aws(_) = builder.config {
-    return Err(anyhow!(
-      "Files on host doesn't work with AWS builder"
-    ));
-  }
-
-  connect_builder_periphery(build.name.clone(), None, builder, None)
-    .await
-    .map(|(periphery, _)| periphery)
-}
-
-/// The successful case will be included as Some(remote_contents).
-/// The error case will be included as Some(remote_error)
-async fn get_on_host_dockerfile(
-  build: &Build,
-) -> anyhow::Result<FileContents> {
-  get_on_host_periphery(build)
-    .await?
-    .request(GetDockerfileContentsOnHost {
-      name: build.name.clone(),
-      build_path: build.config.build_path.clone(),
-      dockerfile_path: build.config.dockerfile_path.clone(),
-    })
-    .await
-}
-
-async fn get_git_remote(
-  build: &Build,
-  mut clone_args: RepoExecutionArgs,
-) -> anyhow::Result<Option<RemoteDockerfileContents>> {
-  if clone_args.provider.is_empty() {
-    // Nothing to do here
-    return Ok(None);
-  }
-  let config = core_config();
-  let repo_path = clone_args.unique_path(&config.repo_directory)?;
-  clone_args.destination = Some(repo_path.display().to_string());
-
-  let access_token = if let Some(username) = &clone_args.account {
-    git_token(&clone_args.provider, username, |https| {
-          clone_args.https = https
-        })
-        .await
-        .with_context(
-          || format!("Failed to get git token in call to db. Stopping run. | {} | {username}", clone_args.provider),
-        )?
-  } else {
-    None
-  };
-
-  let (res, _) = git::pull_or_clone(
-    clone_args,
-    &config.repo_directory,
-    access_token,
-  )
-  .await
-  .context("Failed to clone Build repo")?;
-
-  // Ensure clone / pull successful,
-  // propogate error log -> 'errored' and return.
-  if let Some(failure) = res.logs.iter().find(|log| !log.success) {
-    return Ok(Some(RemoteDockerfileContents {
-      path: Some(format!("Failed at: {}", failure.stage)),
-      error: Some(failure.combined()),
-      ..Default::default()
-    }));
-  }
-
-  let relative_path = PathBuf::from(&build.config.build_path)
-    .join(&build.config.dockerfile_path);
-
-  let (contents, error) = match async {
-    let full_path = contained_path(&repo_path, &relative_path)?;
-    // Only regular files are read. 'contained_path' resolved
-    // any symlink, so this is the file it points to.
-    let metadata =
-      fs::metadata(&full_path).await.with_context(|| {
-        format!("Failed to read dockerfile contents at {full_path:?}")
-      })?;
-    if !metadata.is_file() {
-      return Err(anyhow!("{full_path:?} is not a file"));
-    }
-    fs::read_to_string(&full_path).await.with_context(|| {
-      format!("Failed to read dockerfile contents at {full_path:?}")
-    })
-  }
-  .await
-  {
-    Ok(contents) => (Some(contents), None),
-    Err(e) => (None, Some(format_serror(&e.into()))),
-  };
-  Ok(Some(RemoteDockerfileContents {
-    path: Some(relative_path.display().to_string()),
-    contents,
-    error,
-    hash: res.commit_hash,
-    message: res.commit_message,
-  }))
-}
-
-#[derive(Default)]
-pub struct RemoteDockerfileContents {
-  pub path: Option<String>,
-  pub contents: Option<String>,
-  pub error: Option<String>,
-  pub hash: Option<String>,
-  pub message: Option<String>,
 }

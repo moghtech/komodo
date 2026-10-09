@@ -16,7 +16,11 @@ use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
-  api::write::WriteArgs, helpers::query::get_all_tags,
+  api::write::WriteArgs,
+  helpers::{
+    query::get_all_tags, status::conflict_on_duplicate,
+    user::check_can_make_credentials,
+  },
   state::db_client,
 };
 
@@ -45,6 +49,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
+    check_can_make_credentials(admin)?;
     let private_key = if let Some(private_key) = self.private_key {
       private_key
     } else {
@@ -88,6 +93,14 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     db.onboarding_keys
       .insert_one(&onboarding_key)
       .await
+      .map_err(|e| {
+        // A private key given twice.
+        conflict_on_duplicate(e, || {
+          String::from(
+            "An onboarding key with this public key already exists",
+          )
+        })
+      })
       .context(
         "Failed to create Server onboarding key on database",
       )?;

@@ -1,4 +1,6 @@
-use anyhow::Context;
+use std::str::FromStr as _;
+
+use anyhow::{Context, anyhow};
 use async_timing_util::{
   ONE_DAY_MS, Timelength, unix_timestamp_ms, wait_until_timelength,
 };
@@ -10,9 +12,12 @@ use database::mungos::{
   },
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use komodo_client::entities::ResourceTargetVariant;
 use periphery_client::api::docker::PruneImages;
 
-use crate::{config::core_config, state::db_client};
+use crate::{
+  config::core_config, resource::STATE_RUNS, state::db_client,
+};
 
 use super::periphery_client;
 
@@ -172,8 +177,10 @@ async fn prune_updates() -> anyhow::Result<()> {
 }
 
 /// The latest Updates which resource states and last run times are
-/// derived from (eg. a Build whose last run failed). These are kept
-/// however old, so pruning doesn't change what a resource shows.
+/// read from (eg. a Build whose last run failed, or a Repo whose last
+/// build was cancelled after a pull): every resource's [STATE_RUNS],
+/// the very runs the state refreshes read. These are kept however
+/// old, so pruning doesn't change what a resource shows.
 async fn latest_state_updates() -> anyhow::Result<Vec<ObjectId>> {
   let db = db_client();
   let (builds, repos, actions, procedures) = tokio::try_join!(
@@ -182,36 +189,25 @@ async fn latest_state_updates() -> anyhow::Result<Vec<ObjectId>> {
     resource_ids(&db.actions),
     resource_ids(&db.procedures),
   )?;
-  // (target type, ids, operations, how many to keep per resource).
-  // Build state compares the last two runs with the last cancel.
-  let targets: [(&str, &[ObjectId], &[&str], i64); 5] = [
-    ("Build", &builds, &["RunBuild"], 2),
-    ("Build", &builds, &["CancelBuild"], 1),
-    ("Repo", &repos, &["CloneRepo", "PullRepo", "BuildRepo"], 1),
-    ("Action", &actions, &["RunAction"], 1),
-    ("Procedure", &procedures, &["RunProcedure"], 1),
-  ];
-  let updates = db.updates.clone_with_type::<Document>();
   let mut keep = Vec::new();
-  for (target_type, ids, operations, limit) in targets {
+  for runs in STATE_RUNS {
+    let ids = match runs.target {
+      ResourceTargetVariant::Build => &builds,
+      ResourceTargetVariant::Repo => &repos,
+      ResourceTargetVariant::Action => &actions,
+      ResourceTargetVariant::Procedure => &procedures,
+      target => {
+        return Err(anyhow!(
+          "No resource ids loaded for the {target} state runs"
+        ));
+      }
+    };
     for id in ids {
-      let mut latest = updates
-        .find(doc! {
-          "target.type": target_type,
-          "target.id": id.to_hex(),
-          "operation": { "$in": operations },
-        })
-        .sort(doc! { "start_ts": -1 })
-        .limit(limit)
-        .projection(doc! { "_id": 1 })
-        .await
-        .context("failed to query db for latest updates")?;
-      while let Some(update) = latest.next().await {
-        let update =
-          update.context("failed to read latest update from db")?;
-        if let Ok(id) = update.get_object_id("_id") {
-          keep.push(id);
-        }
+      for run in runs.read(&id.to_hex()).await? {
+        keep.push(
+          ObjectId::from_str(&run.id)
+            .context("Update id is not ObjectId")?,
+        );
       }
     }
   }

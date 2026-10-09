@@ -1,9 +1,6 @@
 use std::pin::Pin;
 
 use anyhow::Context as _;
-use database::mungos::{
-  by_id::update_one_by_id, mongodb::bson::to_document,
-};
 use formatting::{Color, bold, colored, format_serror, muted};
 use komodo_client::{
   api::execute::{
@@ -25,13 +22,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
   alert::send_alerts,
-  helpers::{procedure::execute_procedure, update::update_update},
+  helpers::update::update_update,
   permission::get_check_permissions,
-  resource::refresh_procedure_state_cache,
-  state::{action_states, db_client, procedure_cancel_cache},
+  resource::set_procedure_state,
+  state::{action_states, procedure_cancel_cache},
 };
 
 use super::{ExecuteArgs, ExecuteRequest};
+
+mod engine;
+
+use engine::execute_procedure;
 
 impl super::BatchExecute for BatchRunProcedure {
   type Resource = Procedure;
@@ -160,20 +161,8 @@ fn resolve_inner(
     // clients to requery action state
     drop(action_guard);
 
-    // Need to manually update the update before cache refresh,
-    // and before broadcast with add_update.
-    // The Err case of to_document should be unreachable,
-    // but will fail to update cache in that case.
-    if let Ok(update_doc) = to_document(&update) {
-      let _ = update_one_by_id(
-        &db_client().updates,
-        &update.id,
-        database::mungos::update::Update::Set(update_doc),
-        None,
-      )
-      .await;
-      refresh_procedure_state_cache().await;
-    }
+    // Before the final broadcast, which clients requery the state on.
+    set_procedure_state(&procedure.id, &update).await;
 
     update_update(update.clone()).await?;
 
@@ -235,7 +224,7 @@ impl Resolve<ExecuteArgs> for CancelProcedure {
     let mut update = update.clone();
     update.push_simple_log(
       "Cancel Triggered",
-      "Procedure cancel has been triggered. The procedure will exit after the currently running stage is complete.",
+      "Procedure cancel has been triggered. The procedure stops now: a Sleep stops at once, the executions already running go on to their end with their own Updates.",
     );
     update.finalize();
     update_update(update.clone()).await?;

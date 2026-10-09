@@ -1,18 +1,13 @@
-use std::str::FromStr;
-
 use anyhow::Context;
-use database::mungos::{
-  find::find_collect,
-  mongodb::{
-    bson::{Document, doc, oid::ObjectId},
-    options::FindOptions,
-  },
-};
 use komodo_client::api::read::*;
 use mogh_resolver::Resolve;
 
 use crate::{
-  helpers::status::NotFoundContext as _, state::db_client,
+  helpers::{
+    query::{id_or_name_filter, list_user_groups_for},
+    status::NotFoundContext as _,
+  },
+  state::db_client,
 };
 
 use super::ReadArgs;
@@ -22,10 +17,7 @@ impl Resolve<ReadArgs> for GetUserGroup {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetUserGroupResponse> {
-    let mut filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
+    let mut filter = id_or_name_filter(&self.user_group);
     // Don't allow non admin users to get UserGroups they aren't a part of.
     if !user.admin {
       // Filter for only UserGroups which contain the users id
@@ -48,17 +40,6 @@ impl Resolve<ReadArgs> for ListUserGroups {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListUserGroupsResponse> {
-    let mut filter = Document::new();
-    if !user.admin {
-      filter.insert("users", &user.id);
-    }
-    let res = find_collect(
-      &db_client().user_groups,
-      filter,
-      FindOptions::builder().sort(doc! { "name": 1 }).build(),
-    )
-    .await
-    .context("failed to query db for UserGroups")?;
-    Ok(res)
+    Ok(list_user_groups_for(user).await?)
   }
 }

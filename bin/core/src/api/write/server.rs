@@ -18,12 +18,14 @@ use reqwest::StatusCode;
 
 use crate::{
   helpers::{
-    maintenance::key_rotation_lock,
     periphery_client,
     update::{add_update, make_update, update_update},
   },
   permission::get_check_permissions,
-  resource::{self, update_server_public_key},
+  resource::{
+    self, ServerKeyRotation, key_rotation_lock, rotate_server_keys,
+    update_server_public_key,
+  },
 };
 
 use super::WriteArgs;
@@ -298,20 +300,29 @@ impl Resolve<WriteArgs> for RotateServerKeys {
       .try_lock()
       .context("Key rotation already in progress...")?;
 
-    let periphery = periphery_client(&server).await?;
+    let rotation = rotate_server_keys(&server).await?;
 
-    let public_key = periphery
-      .request(api::keys::RotatePrivateKey {})
-      .await
-      .context("Failed to rotate Periphery private key")?
-      .public_key;
-
-    UpdateServerPublicKey {
-      server: server.id,
-      public_key,
+    let mut update =
+      make_update(&server, Operation::UpdateServerKey, &args.user);
+    match rotation {
+      ServerKeyRotation::Rotated(public_key) => {
+        update.push_simple_log(
+          "Rotate Server Keys",
+          format!(
+            "Periphery switched to a new key pair, public key {}",
+            bold(&public_key)
+          ),
+        )
+      }
+      ServerKeyRotation::NotRotatable => update.push_simple_log(
+        "Rotate Server Keys",
+        "Periphery's private key is given inline (not a key file), so it isn't rotated. The public key is unchanged.",
+      ),
     }
-    .resolve(args)
-    .await
+    update.finalize();
+    update.id = add_update(update.clone()).await?;
+
+    Ok(update)
   }
 }
 

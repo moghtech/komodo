@@ -27,30 +27,27 @@ use periphery_client::api::{
   DeployStackResponse, compose::*, swarm::DeploySwarmStack,
 };
 use reqwest::StatusCode;
-use uuid::Uuid;
 
 use crate::{
   api::write::WriteArgs,
   helpers::{
+    mask::{SecretMasker, mask_logs},
     periphery_client,
-    query::{VariablesAndSecrets, get_variables_and_secrets},
-    stack_git_token,
     swarm::swarm_request,
-    update::{
-      handle_resolve_result, init_execution_update, update_update,
-    },
+    update::update_update,
   },
   monitor::{refresh_server_cache, refresh_swarm_cache},
   permission::get_check_permissions,
   resource,
   stack::{
+    StackRun,
     execute::{
       execute_compose, execute_compose_with_stack_and_server,
     },
-    mask::{SecretMasker, mask_stack_logs},
-    setup_stack_execution,
+    prepare_stack_run, setup_stack_execution,
   },
   state::{action_states, db_client},
+  variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
 
 use super::{ExecuteArgs, ExecuteRequest};
@@ -198,42 +195,18 @@ impl Resolve<ExecuteArgs> for DeployStack {
       ))
     }
 
-    let git_token =
-      stack_git_token(&mut stack, repo.as_mut()).await?;
-
-    let registry_token = crate::helpers::registry_token(
-      &stack.config.registry_provider,
-      &stack.config.registry_account,
-    ).await.with_context(
-      || format!("Failed to get registry token in call to db. Stopping run. | {} | {}", stack.config.registry_provider, stack.config.registry_account),
-    )?;
-
-    // interpolate variables / secrets, returning the sanitizing replacers to send to
-    // periphery so it may sanitize the final command for safe logging (avoids exposing secret values).
-    // The masker for the logs periphery returns reuses the secrets loaded to interpolate.
-    let (secret_replacers, masker) =
-      if !stack.config.skip_secret_interp {
-        let VariablesAndSecrets { variables, secrets } =
-          get_variables_and_secrets().await?;
-
-        let mut interpolator =
-          Interpolator::new(Some(&variables), &secrets);
-
-        interpolator.interpolate_stack(&mut stack)?;
-        if let Some(repo) = repo.as_mut()
-          && !repo.config.skip_secret_interp
-        {
-          interpolator.interpolate_repo(repo)?;
-        }
-        interpolator.push_logs(&mut update.logs);
-
-        (
-          interpolator.secret_replacers,
-          Ok(SecretMasker::new(&secrets)),
-        )
-      } else {
-        (Default::default(), SecretMasker::load().await)
-      };
+    let StackRun {
+      git_token,
+      registry_token,
+      replacers,
+      secrets,
+    } = prepare_stack_run(
+      &mut stack,
+      repo.as_mut(),
+      Some(&mut update.logs),
+    )
+    .await?;
+    let masker = secrets.map(|secrets| SecretMasker::new(&secrets));
 
     let DeployStackResponse {
       mut logs,
@@ -255,7 +228,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
             repo,
             git_token,
             registry_token,
-            replacers: secret_replacers.into_iter().collect(),
+            replacers,
           },
         )
         .await?
@@ -269,7 +242,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
             repo,
             git_token,
             registry_token,
-            replacers: secret_replacers.into_iter().collect(),
+            replacers,
           })
           .await?
       }
@@ -277,7 +250,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
     // The 'Compose Config' log is the whole resolved compose config,
     // which (like the compose output) can hold any secret in plaintext.
-    mask_stack_logs(&masker, &mut logs);
+    mask_logs(&masker, &mut logs);
     update.logs.extend(logs);
 
     // The file contents and the resolved compose config can hold
@@ -486,34 +459,13 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
 
     let stack = resource::get::<Stack>(&stack.id).await?;
 
-    let action = match (
-      &stack.info.deployed_contents,
-      &stack.info.remote_contents,
-    ) {
-      (Some(deployed_contents), Some(latest_contents)) => {
-        let services = stack
-          .info
-          .latest_services
-          .iter()
-          .map(|s| s.service_name.clone())
-          .collect::<Vec<_>>();
-        resolve_deploy_if_changed_action(
-          &stack,
-          deployed_contents,
-          latest_contents,
-          &services,
-        )
-      }
-      // Nothing deployed yet, so there is nothing to force recreate.
-      (None, _) => DeployIfChangedAction::FullDeploy {
-        force_recreate: false,
-      },
-      _ => DeployIfChangedAction::Services {
-        deploy: Vec::new(),
-        restart: Vec::new(),
-        force_recreate: false,
-      },
-    };
+    let latest_contents = latest_stack_contents(&stack).await?;
+
+    let action = deploy_if_changed_action(
+      &stack,
+      stack.info.deployed_contents.as_deref(),
+      latest_contents.as_deref(),
+    );
 
     let action = if stack.config.swarm_id.is_empty() {
       action
@@ -560,26 +512,14 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
           return finalize_failed_pull(update, e).await;
         }
 
-        let restart_update =
-          restart_services(stack.name, Vec::new(), user).await?;
-        push_execution_log(
+        restart_and_record(
+          &stack,
+          Vec::new(),
+          user,
           &mut update,
-          "Execute Restarts",
-          "Restart",
-          &[],
-          &restart_update,
-        );
-
-        if restart_update.success {
-          // Need to update 'info.deployed_contents' with the
-          // latest contents so next check doesn't read the same diff.
-          update_deployed_contents_with_latest(
-            &stack.id,
-            stack.info.remote_contents,
-            &mut update,
-          )
-          .await;
-        }
+          latest_contents,
+        )
+        .await?;
 
         update.finalize();
         update_update(update.clone()).await?;
@@ -615,27 +555,14 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
               return finalize_failed_pull(update, e).await;
             }
 
-            let restart_update =
-              restart_services(stack.name, restart.clone(), user)
-                .await?;
-            push_execution_log(
+            restart_and_record(
+              &stack,
+              restart,
+              user,
               &mut update,
-              "Execute Restarts",
-              "Restart",
-              &restart,
-              &restart_update,
-            );
-
-            if restart_update.success {
-              // Need to update 'info.deployed_contents' with the
-              // latest contents so next check doesn't read the same diff.
-              update_deployed_contents_with_latest(
-                &stack.id,
-                stack.info.remote_contents,
-                &mut update,
-              )
-              .await;
-            }
+              latest_contents,
+            )
+            .await?;
           }
           // Only deploy
           (false, true) => {
@@ -661,7 +588,7 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
               // (a partial deploy doesn't record them itself).
               update_deployed_contents_with_latest(
                 &stack.id,
-                stack.info.remote_contents,
+                latest_contents,
                 &mut update,
               )
               .await;
@@ -688,26 +615,17 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
             );
 
             if deploy_update.success {
-              let restart_update =
-                restart_services(stack.name, restart.clone(), user)
-                  .await?;
-              push_execution_log(
+              // The services of every changed file are deployed or
+              // restarted once the restarts succeed too, then the
+              // latest contents are the deployed contents.
+              restart_and_record(
+                &stack,
+                restart,
+                user,
                 &mut update,
-                "Execute Restarts",
-                "Restart",
-                &restart,
-                &restart_update,
-              );
-              if restart_update.success {
-                // The services of every changed file were deployed or
-                // restarted, so the latest contents are the deployed contents.
-                update_deployed_contents_with_latest(
-                  &stack.id,
-                  stack.info.remote_contents,
-                  &mut update,
-                )
-                .await;
-              }
+                latest_contents,
+              )
+              .await?;
             }
           }
         }
@@ -718,6 +636,38 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
       }
     }
   }
+}
+
+/// Restarts `services` of the Stack (every one when empty) with an
+/// Update of its own, records it on the DeployStackIfChanged
+/// `update`, and once it succeeded takes `latest_contents` as the
+/// deployed contents, so the next check doesn't find the same diff.
+async fn restart_and_record(
+  stack: &Stack,
+  services: Vec<String>,
+  user: &User,
+  update: &mut Update,
+  latest_contents: Option<Vec<StackRemoteFileContents>>,
+) -> mogh_error::Result<()> {
+  let restart_update =
+    restart_services(stack.name.clone(), services.clone(), user)
+      .await?;
+  push_execution_log(
+    update,
+    "Execute Restarts",
+    "Restart",
+    &services,
+    &restart_update,
+  );
+  if restart_update.success {
+    update_deployed_contents_with_latest(
+      &stack.id,
+      latest_contents,
+      update,
+    )
+    .await;
+  }
+  Ok(())
 }
 
 /// Records a deploy / restart which [DeployStackIfChanged] ran with
@@ -770,30 +720,18 @@ async fn deploy_services(
 ) -> mogh_error::Result<Update> {
   // The DeployStackIfChanged Update records the result,
   // the deploy itself runs with an Update of its own.
-  let req = ExecuteRequest::DeployStack(DeployStack {
-    stack,
-    services,
-    stop_time: origin.stop_time,
-    auto_pull: origin.auto_pull,
-    force_recreate,
-    destroy_before_deploy: origin.destroy_before_deploy,
-  });
-  let update = init_execution_update(&req, user).await?;
-  let update_id = update.id.clone();
-  let ExecuteRequest::DeployStack(req) = req else {
-    unreachable!()
-  };
   Ok(
-    handle_resolve_result(
-      req
-        .resolve(&ExecuteArgs {
-          user: user.clone(),
-          update,
-          task_id: Uuid::new_v4(),
-        })
-        .await
-        .map_err(|e| e.error),
-      &update_id,
+    super::run_inline(
+      DeployStack {
+        stack,
+        services,
+        stop_time: origin.stop_time,
+        auto_pull: origin.auto_pull,
+        force_recreate,
+        destroy_before_deploy: origin.destroy_before_deploy,
+      },
+      ExecuteRequest::DeployStack,
+      user,
     )
     .await?,
   )
@@ -814,24 +752,11 @@ async fn restart_services(
 ) -> mogh_error::Result<Update> {
   // The DeployStackIfChanged Update records the result,
   // the restart itself runs with an Update of its own.
-  let req =
-    ExecuteRequest::RestartStack(RestartStack { stack, services });
-  let update = init_execution_update(&req, user).await?;
-  let update_id = update.id.clone();
-  let ExecuteRequest::RestartStack(req) = req else {
-    unreachable!()
-  };
   Ok(
-    handle_resolve_result(
-      req
-        .resolve(&ExecuteArgs {
-          user: user.clone(),
-          update,
-          task_id: Uuid::new_v4(),
-        })
-        .await
-        .map_err(|e| e.error),
-      &update_id,
+    super::run_inline(
+      RestartStack { stack, services },
+      ExecuteRequest::RestartStack,
+      user,
     )
     .await?,
   )
@@ -960,6 +885,87 @@ impl DeployIfChangedAction {
         }
       }
     }
+  }
+}
+
+/// Whether Periphery writes this Stack's compose file from
+/// `config.file_contents`. Mirrors the order Periphery's
+/// `write_stack` and RefreshStackCache pick the source in: files on
+/// host, then a linked or inline repo, then the UI defined contents.
+fn is_ui_defined(stack: &Stack) -> bool {
+  !stack.config.files_on_host
+    && stack.config.linked_repo.is_empty()
+    && stack.config.repo.is_empty()
+}
+
+/// The contents a deploy would write now, to diff with the deployed
+/// contents. For a repo / files on host Stack these are the remote
+/// contents RefreshStackCache just read. A UI defined Stack has
+/// none: Periphery writes its compose file from `config.file_contents`
+/// after the interpolation DeployStack applies, and reads that back
+/// as the deployed contents. So its latest contents are the
+/// config's, interpolated the same way.
+async fn latest_stack_contents(
+  stack: &Stack,
+) -> anyhow::Result<Option<Vec<StackRemoteFileContents>>> {
+  if !is_ui_defined(stack) {
+    return Ok(stack.info.remote_contents.clone());
+  }
+  let mut stack = stack.clone();
+  if !stack.config.skip_secret_interp {
+    let VariablesAndSecrets { variables, secrets } =
+      get_variables_and_secrets().await?;
+    Interpolator::new(Some(&variables), &secrets)
+      .interpolate_stack(&mut stack)?;
+  }
+  Ok(Some(ui_defined_contents(&stack)))
+}
+
+/// The one file Periphery writes for a UI defined Stack: the
+/// (interpolated) `config.file_contents`, at the first compose file
+/// path. Any change to it needs a full deploy.
+fn ui_defined_contents(
+  stack: &Stack,
+) -> Vec<StackRemoteFileContents> {
+  vec![StackRemoteFileContents {
+    path: stack
+      .compose_file_paths()
+      .first()
+      .cloned()
+      .unwrap_or_default(),
+    contents: stack.config.file_contents.clone(),
+    services: Vec::new(),
+    requires: StackFileRequires::Redeploy,
+  }]
+}
+
+fn deploy_if_changed_action(
+  stack: &Stack,
+  deployed_contents: Option<&[FileContents]>,
+  latest_contents: Option<&[StackRemoteFileContents]>,
+) -> DeployIfChangedAction {
+  match (deployed_contents, latest_contents) {
+    (Some(deployed_contents), Some(latest_contents)) => {
+      let services = stack
+        .info
+        .latest_services
+        .iter()
+        .map(|s| s.service_name.clone())
+        .collect::<Vec<_>>();
+      resolve_deploy_if_changed_action(
+        stack,
+        deployed_contents,
+        latest_contents,
+        &services,
+      )
+    }
+    // Nothing deployed yet, so there is nothing to force recreate.
+    // Or the latest contents are unknown (eg. a files on host Stack
+    // whose Server was never reached): what changed can't be told,
+    // and taking it as "no changes" would never deploy it.
+    _ => DeployIfChangedAction::FullDeploy {
+      force_recreate: false,
+    },
   }
 }
 
@@ -1140,7 +1146,7 @@ async fn maybe_pull_stack(
     services = format!("{services:?}"),
   )
 )]
-pub async fn pull_stack_inner(
+async fn pull_stack_inner(
   mut stack: Stack,
   services: Vec<String>,
   server: &Server,
@@ -1159,41 +1165,18 @@ pub async fn pull_stack_inner(
     ))
   }
 
-  let git_token = stack_git_token(&mut stack, repo.as_mut()).await?;
-
-  let registry_token = crate::helpers::registry_token(
-      &stack.config.registry_provider,
-      &stack.config.registry_account,
-    ).await.with_context(
-      || format!("Failed to get registry token in call to db. Stopping run. | {} | {}", stack.config.registry_provider, stack.config.registry_account),
-    )?;
-
-  // interpolate variables / secrets.
-  // The masker for the logs periphery returns reuses the secrets loaded to interpolate.
-  let (secret_replacers, masker) = if !stack.config.skip_secret_interp
-  {
-    let VariablesAndSecrets { variables, secrets } =
-      get_variables_and_secrets().await?;
-
-    let mut interpolator =
-      Interpolator::new(Some(&variables), &secrets);
-
-    interpolator.interpolate_stack(&mut stack)?;
-    if let Some(repo) = repo.as_mut()
-      && !repo.config.skip_secret_interp
-    {
-      interpolator.interpolate_repo(repo)?;
-    }
-    if let Some(update) = update {
-      interpolator.push_logs(&mut update.logs);
-    }
-    (
-      interpolator.secret_replacers,
-      Ok(SecretMasker::new(&secrets)),
-    )
-  } else {
-    (Default::default(), SecretMasker::load().await)
-  };
+  let StackRun {
+    git_token,
+    registry_token,
+    replacers,
+    secrets,
+  } = prepare_stack_run(
+    &mut stack,
+    repo.as_mut(),
+    update.map(|update| &mut update.logs),
+  )
+  .await?;
+  let masker = secrets.map(|secrets| SecretMasker::new(&secrets));
 
   let mut res = periphery_client(server)
     .await?
@@ -1203,13 +1186,13 @@ pub async fn pull_stack_inner(
       repo,
       git_token,
       registry_token,
-      replacers: secret_replacers.into_iter().collect(),
+      replacers,
     })
     .await?;
 
   // Compose pull output (and a compose error quoting the files)
   // can hold secrets in plaintext.
-  mask_stack_logs(&masker, &mut res.logs);
+  mask_logs(&masker, &mut res.logs);
 
   // Ensure cached stack state up to date by updating server cache
   refresh_server_cache(server, true).await;
@@ -1649,59 +1632,45 @@ impl Resolve<ExecuteArgs> for RunStackService {
     let action_state =
       action_states().stack.get_or_insert_default(&stack.id).await;
 
-    let action_guard =
-      action_state.update(|state| state.deploying = true)?;
+    // Counted, not exclusive: a run lasts as long as its command (a
+    // server process never ends), and must not hold the Stack busy,
+    // so Deploy / Stop / Destroy (which also removes the run
+    // container) stay possible meanwhile.
+    let action_guard = action_state.update_custom(
+      |state| state.running_services += 1,
+      |state| {
+        state.running_services =
+          state.running_services.saturating_sub(1)
+      },
+      false,
+    )?;
 
     let mut update = update.clone();
     update_update(update.clone()).await?;
 
-    let git_token =
-      stack_git_token(&mut stack, repo.as_mut()).await?;
-
-    let registry_token = crate::helpers::registry_token(
-      &stack.config.registry_provider,
-      &stack.config.registry_account,
-    ).await.with_context(
-      || format!("Failed to get registry token in call to db. Stopping run. | {} | {}", stack.config.registry_provider, stack.config.registry_account),
-    )?;
-
-    // The masker for the logs periphery returns reuses the secrets loaded to interpolate.
     // The run env is not interpolated: its values come with the
     // request, so interpolating them would let the caller read any
     // secret out of the run.
-    let (secret_replacers, secrets) =
-      if !stack.config.skip_secret_interp {
-        let VariablesAndSecrets { variables, secrets } =
-          get_variables_and_secrets().await?;
-
-        let mut interpolator =
-          Interpolator::new(Some(&variables), &secrets);
-
-        interpolator.interpolate_stack(&mut stack)?;
-        if let Some(repo) = repo.as_mut()
-          && !repo.config.skip_secret_interp
-        {
-          interpolator.interpolate_repo(repo)?;
-        }
-        interpolator.push_logs(&mut update.logs);
-
-        (interpolator.secret_replacers, Ok(secrets))
-      } else {
-        (
-          Default::default(),
-          get_variables_and_secrets().await.map(|vs| vs.secrets),
-        )
-      };
-    // The run env values are masked like the secrets: the logs are
-    // shown to every user with Read on the Stack, and the values
-    // may well be secrets the caller passed in plain text. They are
-    // masked even when the secrets failed to load.
-    let run_env_masker = SecretMasker::new(&with_run_env(
-      Default::default(),
-      self.env.as_ref(),
-    ));
+    let StackRun {
+      git_token,
+      registry_token,
+      replacers,
+      secrets,
+    } = prepare_stack_run(
+      &mut stack,
+      repo.as_mut(),
+      Some(&mut update.logs),
+    )
+    .await?;
+    // The run env values are masked too: the logs are shown to
+    // every user with Read on the Stack, and the values may well be
+    // secrets the caller passed in plain text. They are masked even
+    // when the secrets failed to load (see [RunEnvMask]).
+    let run_env = RunEnvMask::new(self.env.as_ref());
+    let run_env_masker =
+      SecretMasker::new(&run_env.with_secrets(Default::default()));
     let masker = secrets.map(|secrets| {
-      SecretMasker::new(&with_run_env(secrets, self.env.as_ref()))
+      SecretMasker::new(&run_env.with_secrets(secrets))
     });
 
     let log = periphery_client(&server)
@@ -1711,7 +1680,7 @@ impl Resolve<ExecuteArgs> for RunStackService {
         repo,
         git_token,
         registry_token,
-        replacers: secret_replacers.into_iter().collect(),
+        replacers,
         service: self.service,
         command: self.command,
         no_tty: self.no_tty,
@@ -1729,10 +1698,11 @@ impl Resolve<ExecuteArgs> for RunStackService {
     // The run output (and the compose pull / errors before it)
     // can hold secrets in plaintext.
     let mut logs = vec![log];
-    mask_stack_logs(&masker, &mut logs);
+    mask_logs(&masker, &mut logs);
     if masker.is_err() {
       run_env_masker.mask_logs(&mut logs);
     }
+    run_env.mask_tokens_in_logs(&mut logs);
     update.logs.extend(logs);
     update.finalize();
 
@@ -1745,51 +1715,162 @@ impl Resolve<ExecuteArgs> for RunStackService {
   }
 }
 
-/// The secrets to mask in the logs of a RunStackService, with the
-/// run env values added under their keys. A run env value under the
-/// name of a secret with another value gets a name of its own, so
-/// both stay masked.
-fn with_run_env(
-  mut secrets: HashMap<String, String>,
-  env: Option<&HashMap<String, String>>,
-) -> HashMap<String, String> {
-  for (key, value) in env.into_iter().flatten() {
-    match secrets.get(key) {
-      Some(secret) if secret == value => {}
-      Some(_) => {
-        secrets.insert(format!("{key} (run env)"), value.clone());
+/// Run env values of at least this many chars are masked anywhere,
+/// like the secrets. Shorter ones only where they stand as a whole
+/// token: masked anywhere, a value like `1`, `80` or `dev` would be
+/// replaced inside every number and word of the output.
+const RUN_ENV_ANYWHERE_LEN: usize = 8;
+
+/// How the run env values of a RunStackService are masked in its logs.
+struct RunEnvMask {
+  /// (key, value) of the values masked anywhere.
+  anywhere: Vec<(String, String)>,
+  /// (value, placeholder) of the values masked as whole tokens,
+  /// longest first.
+  tokens: Vec<(String, String)>,
+}
+
+impl RunEnvMask {
+  fn new(env: Option<&HashMap<String, String>>) -> RunEnvMask {
+    let mut anywhere = Vec::new();
+    let mut tokens = Vec::new();
+    for (key, value) in env.into_iter().flatten() {
+      if value.is_empty() {
+        continue;
       }
-      None => {
-        secrets.insert(key.clone(), value.clone());
+      if value.chars().count() >= RUN_ENV_ANYWHERE_LEN {
+        anywhere.push((key.clone(), value.clone()));
+      } else {
+        tokens.push((value.clone(), format!("<{key}>")));
       }
     }
+    // Longest first, ties by value, never depending on the map order.
+    tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.cmp(b)));
+    RunEnvMask { anywhere, tokens }
   }
-  secrets
+
+  /// The secrets to mask with, and the run env values masked
+  /// anywhere under their keys. A run env value under the name of a
+  /// secret with another value gets a name of its own, so both stay
+  /// masked.
+  fn with_secrets(
+    &self,
+    mut secrets: HashMap<String, String>,
+  ) -> HashMap<String, String> {
+    for (key, value) in &self.anywhere {
+      match secrets.get(key) {
+        Some(secret) if secret == value => {}
+        Some(_) => {
+          secrets.insert(format!("{key} (run env)"), value.clone());
+        }
+        None => {
+          secrets.insert(key.clone(), value.clone());
+        }
+      }
+    }
+    secrets
+  }
+
+  /// Masks the short values where they stand as whole tokens.
+  fn mask_tokens_in_logs(&self, logs: &mut [Log]) {
+    if self.tokens.is_empty() {
+      return;
+    }
+    for log in logs {
+      log.command = mask_whole_tokens(&log.command, &self.tokens);
+      log.stdout = mask_whole_tokens(&log.stdout, &self.tokens);
+      log.stderr = mask_whole_tokens(&log.stderr, &self.tokens);
+    }
+  }
+}
+
+/// Replaces each value of `tokens` (value, placeholder), longest
+/// first, where it stands as a whole token: no word char (alphanumeric
+/// or `_`) right before or after it (where the value itself begins /
+/// ends with one), eg. `PORT=80` or `:80 ` but not `8080`.
+fn mask_whole_tokens(
+  text: &str,
+  tokens: &[(String, String)],
+) -> String {
+  let is_word = |c: char| c.is_alphanumeric() || c == '_';
+  let mut res = String::with_capacity(text.len());
+  let mut i = 0;
+  'text: while i < text.len() {
+    let before = text[..i].chars().next_back();
+    for (value, placeholder) in tokens {
+      if !text[i..].starts_with(value.as_str()) {
+        continue;
+      }
+      let first = value.chars().next();
+      let last = value.chars().next_back();
+      let after = text[i + value.len()..].chars().next();
+      let starts =
+        !first.is_some_and(is_word) || !before.is_some_and(is_word);
+      let ends =
+        !last.is_some_and(is_word) || !after.is_some_and(is_word);
+      if starts && ends {
+        res.push_str(placeholder);
+        i += value.len();
+        continue 'text;
+      }
+    }
+    let c = text[i..].chars().next().unwrap_or_default();
+    res.push(c);
+    i += c.len_utf8().max(1);
+  }
+  res
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
 
+  /// Long run env values are masked anywhere, like the secrets
+  /// (updated on purpose: every run env value was masked anywhere).
   #[test]
-  fn run_env_values_are_masked() {
+  fn long_run_env_values_are_masked_anywhere() {
     let secrets = HashMap::from([
-      (String::from("DB_PASSWORD"), String::from("s3cret")),
+      (String::from("DB_PASSWORD"), String::from("s3cret-db-pw")),
       (String::from("API_KEY"), String::from("k3y")),
     ]);
     let env = HashMap::from([
       // Same value as the secret of the same name.
-      (String::from("DB_PASSWORD"), String::from("s3cret")),
+      (String::from("DB_PASSWORD"), String::from("s3cret-db-pw")),
       // Another value under the name of a secret.
-      (String::from("API_KEY"), String::from("0th3r-k3y")),
-      (String::from("TOKEN"), String::from("t0k3n")),
+      (String::from("API_KEY"), String::from("0th3r-k3y-value")),
+      (String::from("TOKEN"), String::from("t0k3n-abcdef")),
     ]);
-    let masker =
-      SecretMasker::new(&with_run_env(secrets, Some(&env)));
+    let run_env = RunEnvMask::new(Some(&env));
+    let masker = SecretMasker::new(&run_env.with_secrets(secrets));
     assert_eq!(
-      masker.mask("s3cret k3y 0th3r-k3y t0k3n"),
-      "<DB_PASSWORD> <API_KEY> <API_KEY (run env)> <TOKEN>"
+      masker.mask("s3cret-db-pw k3y 0th3r-k3y-value xt0k3n-abcdefx"),
+      "<DB_PASSWORD> <API_KEY> <API_KEY (run env)> x<TOKEN>x"
     );
+  }
+
+  /// Short run env values only where they stand as a whole token,
+  /// so `DEBUG=1` doesn't rewrite every `1` of the output.
+  #[test]
+  fn short_run_env_values_are_masked_as_whole_tokens() {
+    let env = HashMap::from([
+      (String::from("DEBUG"), String::from("1")),
+      (String::from("PORT"), String::from("80")),
+      (String::from("MODE"), String::from("dev")),
+    ]);
+    let run_env = RunEnvMask::new(Some(&env));
+    let mut logs = vec![Log::simple(
+      "Run",
+      String::from(
+        "DEBUG=1 listening on :80 (8080 is busy), mode dev, development build 12 took 1.5s",
+      ),
+    )];
+    run_env.mask_tokens_in_logs(&mut logs);
+    assert_eq!(
+      logs[0].stdout,
+      "DEBUG=<DEBUG> listening on :<PORT> (8080 is busy), mode <MODE>, development build 12 took <DEBUG>.5s"
+    );
+    // The long values aren't token masked, the masker has them.
+    assert!(run_env.tokens.iter().all(|(value, _)| value.len() < 8));
   }
 
   fn services(
@@ -1802,6 +1883,80 @@ mod tests {
       restart: restart.iter().map(|s| s.to_string()).collect(),
       force_recreate,
     }
+  }
+
+  fn is_full_deploy(action: &DeployIfChangedAction) -> bool {
+    matches!(action, DeployIfChangedAction::FullDeploy { .. })
+  }
+
+  fn is_no_change(action: &DeployIfChangedAction) -> bool {
+    matches!(
+      action,
+      DeployIfChangedAction::Services { deploy, restart, .. }
+        if deploy.is_empty() && restart.is_empty()
+    )
+  }
+
+  /// A UI defined Stack has no remote contents. Its latest contents
+  /// are its (interpolated) config contents, which Periphery writes to
+  /// the first compose file path and reads back as deployed.
+  #[test]
+  fn ui_defined_stack_deploys_if_its_contents_changed() {
+    let deployed = [FileContents {
+      path: String::from("compose.yaml"),
+      contents: String::from(
+        "services:\n  web:\n    image: nginx:1.27\n",
+      ),
+    }];
+
+    let mut stack = Stack::default();
+    stack.config.file_contents = deployed[0].contents.clone();
+    assert!(is_ui_defined(&stack));
+    let latest = ui_defined_contents(&stack);
+    assert!(is_no_change(&deploy_if_changed_action(
+      &stack,
+      Some(&deployed),
+      Some(&latest),
+    )));
+
+    stack.config.file_contents =
+      deployed[0].contents.replace("1.27", "1.28");
+    let latest = ui_defined_contents(&stack);
+    assert!(is_full_deploy(&deploy_if_changed_action(
+      &stack,
+      Some(&deployed),
+      Some(&latest),
+    )));
+
+    // Periphery writes the contents to the first compose file path.
+    stack.config.file_paths =
+      vec![String::from("docker-compose.yml"), String::from("b.yml")];
+    assert_eq!(
+      ui_defined_contents(&stack)[0].path,
+      "docker-compose.yml"
+    );
+
+    stack.config.repo = String::from("mbecker20/stacks");
+    assert!(!is_ui_defined(&stack));
+  }
+
+  /// Without latest contents (eg. never read) the changes can't be
+  /// told, which must not be taken as "nothing changed".
+  #[test]
+  fn unknown_latest_contents_is_a_full_deploy() {
+    let stack = Stack::default();
+    let deployed = [FileContents {
+      path: String::from("compose.yaml"),
+      contents: String::from("services: {}"),
+    }];
+    assert!(is_full_deploy(&deploy_if_changed_action(
+      &stack,
+      Some(&deployed),
+      None,
+    )));
+    assert!(is_full_deploy(&deploy_if_changed_action(
+      &stack, None, None,
+    )));
   }
 
   /// Swarm mode only deploys whole Stacks, restarting the

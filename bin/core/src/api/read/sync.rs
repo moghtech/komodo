@@ -1,4 +1,3 @@
-use anyhow::Context;
 use komodo_client::{
   api::read::*,
   entities::{
@@ -12,15 +11,11 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  helpers::{
-    query::get_all_tags,
-    redact_contents::{
-      mask_sync_list_for_user, open_or_mask_sync_for_user,
-    },
-  },
-  permission::get_check_permissions,
+  helpers::query::get_all_tags,
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  state::action_states,
+  state::{action_states, all_resources_cache},
+  sync::mask::{mask_sync_list_for_user, open_or_mask_sync_for_user},
 };
 
 use super::{ReadArgs, list_limit};
@@ -161,17 +156,16 @@ impl Resolve<ReadArgs> for GetResourceSyncsSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetResourceSyncsSummaryResponse> {
-    let resource_syncs =
-      resource::list_full_for_user::<ResourceSync>(
-        Default::default(),
-        None,
-        None,
-        user,
-        PermissionLevel::Read.into(),
-        &[],
-      )
-      .await
-      .context("failed to get resource_syncs from db")?;
+    // The pending changes are read from the all resources cache, so
+    // a refresh of them (eg. after a RunSync) shows here once it is
+    // reloaded: within 15 s.
+    let all = all_resources_cache().load_full();
+    let resource_syncs = cached_resources_for_user::<ResourceSync>(
+      &all,
+      user,
+      PermissionLevel::Read.into(),
+    )
+    .await?;
 
     let mut res = GetResourceSyncsSummaryResponse::default();
 
