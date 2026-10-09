@@ -1,7 +1,4 @@
-import { useEffect } from "react";
-import { ChevronsUpDown } from "lucide-react";
 import {
-  ActionIcon,
   Button,
   ButtonProps,
   Combobox,
@@ -11,10 +8,15 @@ import {
 } from "@mantine/core";
 import { Types } from "komodo_client";
 import { useRead } from "@/lib/hooks";
-import { ICONS } from "@/lib/icons";
-import { filterBySplit } from "mogh_ui";
+import {
+  SearchPicker,
+  filterBySplit,
+  pickerTargetProps,
+  usePickFirst,
+  useSearchCombobox,
+} from "mogh_ui";
 import { DOCKER_LINK_ICONS } from "@/components/docker/link";
-import { useSearchCombobox } from "mogh_ui";
+import { sortByName } from "@/lib/utils";
 
 export interface ContainerSelectorProps extends ComboboxProps {
   serverId: string;
@@ -27,6 +29,7 @@ export interface ContainerSelectorProps extends ComboboxProps {
   clearable?: boolean;
 }
 
+/** Picks a container of a Server by name. */
 export default function ContainerSelector({
   serverId,
   selected,
@@ -34,7 +37,6 @@ export default function ContainerSelector({
   disabled,
   placeholder,
   state,
-  position = "bottom-start",
   onOptionSubmit,
   targetProps,
   clearable,
@@ -44,105 +46,57 @@ export default function ContainerSelector({
     server: serverId,
   }).data?.filter((container) => !state || container.state === state);
 
-  const firstContainer = containers?.[0]?.name;
-  // Selects the first container once the list loads (or it changes).
-  useEffect(() => {
-    !clearable && firstContainer && !selected && onSelect?.(firstContainer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the first container changes, reading selected / onSelect (an inline callback) at that time
-  }, [firstContainer]);
+  usePickFirst(containers?.[0]?.name, selected, onSelect, clearable);
 
   const name = containers?.find((r) => r.name === selected)?.name;
 
-  const { search, setSearch, combobox } = useSearchCombobox();
-
-  const filtered = filterBySplit(containers, search, (item) => item.name).sort(
-    (a, b) => {
-      if (a.name > b.name) {
-        return 1;
-      } else if (a.name < b.name) {
-        return -1;
-      } else {
-        return 0;
-      }
-    },
+  const picker = useSearchCombobox();
+  const filtered = sortByName(
+    filterBySplit(containers, picker.search, (item) => item.name),
+    (container) => container.name,
   );
 
   return (
-    <Combobox
-      store={combobox}
-      width={300}
+    <SearchPicker
+      picker={picker}
       onOptionSubmit={(name, props) => {
         onSelect?.(name);
         onOptionSubmit?.(name, props);
-        combobox.closeDropdown();
+        picker.combobox.closeDropdown();
       }}
-      position={position}
-      {...comboboxProps}
-    >
-      <Combobox.Target>
+      onClear={clearable ? () => onSelect?.("") : undefined}
+      canClear={!!selected}
+      clearLabel="Clear the container"
+      disabled={disabled}
+      empty={filtered.length === 0}
+      target={
         <Button
           maw={350}
-          justify="space-between"
+          {...pickerTargetProps(picker.combobox)}
           disabled={disabled}
-          rightSection={
-            <Group gap="xs" ml="sm" wrap="nowrap">
-              {clearable && (
-                <ActionIcon
-                  component="div"
-                  size="sm"
-                  variant="filled"
-                  color="red"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelect?.("");
-                  }}
-                  data-disabled={disabled || !selected || undefined}
-                  style={
-                    disabled || !selected
-                      ? { pointerEvents: "none" }
-                      : undefined
-                  }
-                >
-                  <ICONS.Clear size="0.8rem" />
-                </ActionIcon>
-              )}
-              <ChevronsUpDown size="1rem" />
-            </Group>
-          }
-          onClick={() => combobox.toggleDropdown()}
           {...targetProps}
         >
           <Group gap="xs" wrap="nowrap">
             <DOCKER_LINK_ICONS.Container serverId={serverId} name={selected} />
-            <Text>{name || (placeholder ?? "Select container")}</Text>
+            <Text className="text-ellipsis">
+              {name || (placeholder ?? "Select container")}
+            </Text>
           </Group>
         </Button>
-      </Combobox.Target>
-
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" style={{ marginRight: 6 }} />}
-          placeholder="Search"
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((container) => (
-            <Combobox.Option key={container.name} value={container.name}>
-              <Group gap="xs">
-                <DOCKER_LINK_ICONS.Container
-                  serverId={container.server_id!}
-                  name={container.name}
-                />
-                <Text>{container.name}</Text>
-              </Group>
-            </Combobox.Option>
-          ))}
-          {filtered.length === 0 && (
-            <Combobox.Empty>No results.</Combobox.Empty>
-          )}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+      {...comboboxProps}
+    >
+      {filtered.map((container) => (
+        <Combobox.Option key={container.name} value={container.name}>
+          <Group gap="xs">
+            <DOCKER_LINK_ICONS.Container
+              serverId={container.server_id!}
+              name={container.name}
+            />
+            <Text>{container.name}</Text>
+          </Group>
+        </Combobox.Option>
+      ))}
+    </SearchPicker>
   );
 }

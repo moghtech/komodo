@@ -27,6 +27,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
+import type { WebhookIdOrName } from "@/lib/webhook";
 import { atom, PrimitiveAtom, useAtom } from "jotai";
 import { atomFamily } from "jotai-family";
 import { atomWithHash } from "jotai-location";
@@ -41,11 +42,16 @@ import {
 } from "@/lib/utils";
 import { notifications } from "@mantine/notifications";
 import { useLocalStorage } from "@mantine/hooks";
-import { useDebounce } from "mogh_ui";
+import {
+  handleReauthenticationRequired,
+  useCurrentUserId,
+  useDebounce,
+} from "mogh_ui";
+import { handleWriteError } from "@/lib/write-error";
 import { DockerResourceType } from "@/components/docker";
 
 /** A client sending `jwt`, by default this tab's current token. */
-export function komodo_client(jwt = MoghAuth.LOGIN_TOKENS!.jwt()) {
+export function komodo_client(jwt = MoghAuth.LOGIN_TOKENS.jwt()) {
   return KomodoClient(KOMODO_BASE_URL, {
     type: "jwt",
     params: { jwt },
@@ -58,74 +64,20 @@ export function komodo_client(jwt = MoghAuth.LOGIN_TOKENS!.jwt()) {
  * This tab's login token, `""` when signed out. Re-renders on every
  * change of the login tokens, in this tab or in another one: the
  * tokens are shared by the tabs, and signing a user out in one tab
- * signs out every tab showing that user.
+ * signs out every tab showing that user. Also re-renders when Core
+ * refuses the token (`LOGIN_TOKENS.refuse`).
  */
 export function useJwt() {
-  const tokens = MoghAuth.LOGIN_TOKENS!;
+  const tokens = MoghAuth.LOGIN_TOKENS;
   return useSyncExternalStore(tokens.subscribe, tokens.jwt);
-}
-
-/**
- * The signed in users, this tab's current one first. Re-renders on
- * sign ins / outs, in this tab or in another one.
- */
-export function useAccounts() {
-  const tokens = MoghAuth.LOGIN_TOKENS!;
-  // `accounts()` gives a new array per call, which can't be a
-  // `useSyncExternalStore` snapshot: its content can.
-  const snapshot = useSyncExternalStore(tokens.subscribe, () =>
-    JSON.stringify(tokens.accounts()),
-  );
-  return useMemo(
-    () => JSON.parse(snapshot) as MoghAuth.LoginToken[],
-    [snapshot],
-  );
-}
-
-/** The user id of this tab's login token, if signed in. */
-function useCurrentUserId() {
-  const jwt = useJwt();
-  return useMemo(() => {
-    if (!jwt) return undefined;
-    try {
-      return MoghAuth.extractUserIdFromJwt(jwt);
-    } catch {
-      return undefined;
-    }
-  }, [jwt]);
-}
-
-/**
- * Drops the cached queries (and the variables of past writes) when
- * this tab's user changes: signed out, here or in another tab, or
- * signed in as another user. They hold the previous user's data,
- * which must not outlive the session nor show for the next user
- * until the refetch. Resetting `GetUser` also closes the update
- * websocket (see `WebsocketProvider`).
- *
- * Call it once, at the top of the app (inside the query client provider).
- */
-export function useResetOnUserChange() {
-  const qc = useQueryClient();
-  const userId = useCurrentUserId();
-  const previous = useRef(userId);
-  useEffect(() => {
-    if (previous.current === userId) return;
-    const signedIn = previous.current !== undefined;
-    previous.current = userId;
-    // Nothing is cached for a user while signed out.
-    if (!signedIn) return;
-    qc.getMutationCache().clear();
-    // Refetches what is still mounted, with the new token.
-    qc.resetQueries();
-  }, [qc, userId]);
 }
 
 /**
  * `useLocalStorage` for an unsaved draft (a config update, file edits),
  * stored under the current user ([userDraftKey]): another user of the
  * browser never sees it, also when the user changed without going
- * through the user menu (which clears the drafts, [clearLocalDrafts]).
+ * through the user menu (which clears the drafts of the users it signs
+ * out, [clearLocalDrafts]).
  */
 export function useLocalDraft<T>(options: { key: string; defaultValue: T }) {
   const userId = useCurrentUserId();
@@ -140,33 +92,29 @@ export function useLocalDraft<T>(options: { key: string; defaultValue: T }) {
 const USER_QUERY_KEY = ["GetUser"];
 
 /**
- * A token Core has already refused (401 / 403). Core counts every
- * request which fails auth against a per IP rate limit (5 attempts /
- * 15 seconds by default), which logging in shares, so once a token is
- * refused the app has to stop sending it, otherwise a user can end up
- * rate limited out of the login. mogh_ui does the same for its auth
- * queries. Logging in clears this by storing a different token.
+ * Whether there is a token, and Core hasn't refused it yet. Core counts
+ * every request which fails auth against a per IP rate limit (5
+ * attempts / 15 seconds by default), which logging in shares, so once
+ * a token is refused nothing sends it again (`LOGIN_TOKENS.refuse`):
+ * not the app, nor mogh_ui's auth queries, which share the store.
+ * Otherwise a user could end up rate limited out of the login. Logging
+ * in stores a different token, which is sent.
  */
-let rejectedJwt: string | undefined = undefined;
-
-/** Whether there is a token, and Core hasn't refused it yet. */
 export function sendableJwt(jwt: string | undefined): jwt is string {
-  return !!jwt && jwt !== rejectedJwt;
+  return !!jwt && !MoghAuth.LOGIN_TOKENS.isRefused(jwt);
 }
 
 /**
- * Whether a failed request (a [RequestError]) is Core refusing the
- * token (401 / 403, with Core's own error body): expired, invalidated,
- * or its user deleted. Only then does the user have to log in again.
- * Any other failure (Core restarting behind a proxy: 502 / 503 / 504,
- * a proxy's error page, also a 401 / 403 of an auth gateway in front
- * of Core, the network, the auth rate limit: 429) says nothing about
- * the token.
+ * Whether a failed `GetUser` (a [RequestError]) is Core refusing the
+ * token (401 / 403, with Core's own error body, `isTokenRefusal`):
+ * expired, invalidated, or its user deleted. Only then does the user
+ * have to log in again. Any other failure (Core restarting behind a
+ * proxy: 502 / 503 / 504, a proxy's error page, also a 401 / 403 of an
+ * auth gateway in front of Core, the network, the auth rate limit:
+ * 429) says nothing about the token.
  */
 export function isRefusedToken(e: unknown): boolean {
-  if (e === NOT_SENT) return true;
-  const { status, core } = (e ?? {}) as Partial<RequestError>;
-  return (status === 401 || status === 403) && core === true;
+  return e === NOT_SENT || MoghAuth.isTokenRefusal(e, [401, 403]);
 }
 
 /** Rejects `GetUser` without sending anything: no token to send. */
@@ -175,16 +123,39 @@ const NOT_SENT: RequestError = {
   result: { error: "No token to send", trace: [] },
 };
 
+/**
+ * Core's refusal (`403`) of the other requests of a disabled user,
+ * whose token stays valid: `GetUser` still answers, with the user
+ * (bin/core/src/auth/middleware.rs `user_not_enabled`).
+ */
+const USER_NOT_ENABLED = "User is not enabled";
+
+/**
+ * Whether a read, write or execute failed for its token: Core refused
+ * it (`401`, `isTokenRefusal`), or its user is disabled (Core's `403`
+ * [USER_NOT_ENABLED]). Any other `403` is a missing permission, which
+ * says nothing about the token.
+ */
+function isRefusedSession(e: unknown) {
+  return (
+    MoghAuth.isTokenRefusal(e) ||
+    (MoghAuth.isTokenRefusal(e, [403]) &&
+      (e as RequestError).result?.error === USER_NOT_ENABLED)
+  );
+}
+
 // ============== DOUBTED TOKENS ==============
 
 /**
- * A token a read, write or execute came back `401` for ([sendWithToken]):
- * Core refuses it, or only its user is disabled (Core refuses the other
- * requests of a disabled user, not `GetUser`). Until `GetUser` tells
- * which ([useUser] refetches it), the other queries hold off
- * ([useIsAuthenticated]): each would count against Core's per IP auth
- * rate limit, and `GetUser` getting its `429` would put off the logout.
- * Cleared once `GetUser` loads the user, enabled, with the token.
+ * A token a read, write or execute came back refused for
+ * ([sendWithToken], [isRefusedSession]): Core refuses it, or only its
+ * user is disabled (Core refuses the other requests of a disabled
+ * user, not `GetUser`). Until `GetUser` tells which ([useUser]
+ * refetches it), the other queries hold off ([useIsAuthenticated]):
+ * each would count against Core's per IP auth rate limit (a disabled
+ * user's refusals don't, a refused token's do), and `GetUser` getting
+ * its `429` would put off the logout. Cleared once `GetUser` loads the
+ * user, enabled, with the token.
  */
 const doubts = {
   jwt: undefined as string | undefined,
@@ -209,7 +180,7 @@ const getDoubtedJwt = () => doubts.jwt;
 /** Also re-renders on a change of this tab's token. */
 function subscribeDoubtsAndTokens(listener: () => void) {
   const unsubscribeDoubts = subscribeDoubts(listener);
-  const unsubscribeTokens = MoghAuth.LOGIN_TOKENS!.subscribe(listener);
+  const unsubscribeTokens = MoghAuth.LOGIN_TOKENS.subscribe(listener);
   return () => {
     unsubscribeDoubts();
     unsubscribeTokens();
@@ -218,7 +189,7 @@ function subscribeDoubtsAndTokens(listener: () => void) {
 
 /** Whether this tab's token is doubted. Reads it only while one is. */
 const isTokenDoubted = () =>
-  doubts.jwt !== undefined && doubts.jwt === MoghAuth.LOGIN_TOKENS!.jwt();
+  doubts.jwt !== undefined && doubts.jwt === MoghAuth.LOGIN_TOKENS.jwt();
 
 function useTokenDoubted() {
   return useSyncExternalStore(subscribeDoubtsAndTokens, isTokenDoubted);
@@ -226,15 +197,14 @@ function useTokenDoubted() {
 
 /**
  * Sends a request with this tab's token, and doubts the token when
- * Core answers `401` (see [doubts]).
+ * Core refuses it for the session ([isRefusedSession], see [doubts]).
  */
 function sendWithToken<T>(
   send: (client: ReturnType<typeof komodo_client>) => Promise<T>,
 ): Promise<T> {
-  const jwt = MoghAuth.LOGIN_TOKENS!.jwt();
+  const jwt = MoghAuth.LOGIN_TOKENS.jwt();
   return send(komodo_client(jwt)).catch((e) => {
-    const { status, core } = (e ?? {}) as Partial<RequestError>;
-    if (status === 401 && core === true && sendableJwt(jwt)) {
+    if (isRefusedSession(e) && sendableJwt(jwt)) {
       setDoubtedJwt(jwt);
     }
     throw e;
@@ -275,7 +245,7 @@ const USER_QUERY = {
   queryFn: (): Promise<Types.User> => {
     // The token actually sent, which is the one to latch. Read on
     // every try: a retry may run after a sign out (eg. in another tab).
-    const jwt = MoghAuth.LOGIN_TOKENS!.jwt();
+    const jwt = MoghAuth.LOGIN_TOKENS.jwt();
     if (!sendableJwt(jwt)) return Promise.reject(NOT_SENT);
     return komodo_client(jwt)
       .getUser()
@@ -286,8 +256,9 @@ const USER_QUERY = {
       })
       .catch((e) => {
         // Latch before the error reaches the observer, so the
-        // re-render it triggers already sees the query disabled.
-        if (isRefusedToken(e)) rejectedJwt = jwt;
+        // re-render it triggers already sees the query disabled. The
+        // store's latch also stops mogh_ui's queries sending it.
+        if (isRefusedToken(e)) MoghAuth.LOGIN_TOKENS.refuse(jwt);
         throw e;
       });
   },
@@ -387,13 +358,49 @@ export function useRead<
   >,
 >(type: T, params: P, config?: C) {
   const authenticated = useIsAuthenticated();
-  return useQuery({
+  return useQuery(
+    readQueryOptions<T, R, P, C>(type, params, authenticated, config),
+  );
+}
+
+/**
+ * A read sent like [useRead]'s ([sendWithToken]), for a query fetching
+ * several reads at once.
+ */
+export function sendRead<
+  T extends Types.ReadRequest["type"],
+  R extends Extract<Types.ReadRequest, { type: T }>,
+>(type: T, params: R["params"]) {
+  return sendWithToken((client) => client.read<T, R>(type, params));
+}
+
+/**
+ * The query options of a read, as [useRead] makes them: sent through
+ * [sendWithToken] (a refused token is doubted, so the other reads hold
+ * off until `GetUser` rechecks it), and only while [useIsAuthenticated].
+ * For a list of reads (`useQueries`), so each gets the same guard.
+ */
+export function readQueryOptions<
+  T extends Types.ReadRequest["type"],
+  R extends Extract<Types.ReadRequest, { type: T }>,
+  P extends R["params"],
+  C extends Omit<
+    UseQueryOptions<
+      ReadResponses[R["type"]],
+      unknown,
+      ReadResponses[R["type"]],
+      (T | P)[]
+    >,
+    "queryFn" | "queryKey"
+  >,
+>(type: T, params: P, authenticated: boolean, config?: C) {
+  return {
     ...config,
-    queryKey: [type, params],
+    queryKey: [type, params] as (T | P)[],
     queryFn: () => sendWithToken((client) => client.read<T, R>(type, params)),
     // Always apply the auth guard, even if config passes `enabled`.
     enabled: authenticated && config?.enabled !== false,
-  });
+  };
 }
 
 /**
@@ -578,7 +585,12 @@ export function useWrite<
       return resync;
     },
     onError: (e: RequestError, ...args) => {
-      showRequestError("Write", type, e);
+      // A write which needs a recent login (Core's 403) sends the
+      // user to log in again, rather than showing as failed.
+      handleWriteError(e, {
+        reauthenticate: handleReauthenticationRequired,
+        showFailure: (e) => showRequestError("Write", type, e),
+      });
       config?.onError && config.onError(e, ...args);
     },
   });
@@ -727,9 +739,6 @@ export function useResourceParamType() {
  */
 const LIST_ITEM_BATCH_MS = 10;
 
-/** Matches the server side ObjectId parse used to split `query.names` into ids / names. */
-const OBJECT_ID_REGEX = /^[0-9a-f]{24}$/i;
-
 type ListItemBatch = {
   names: Set<string>;
   promise: Promise<Map<string, Types.ResourceListItem<unknown>>>;
@@ -741,10 +750,9 @@ function batchedListItemFetch(
   type: UsableResource,
   name: string,
 ): Promise<Types.ResourceListItem<unknown>[]> {
-  // The server ANDs the id filter / name filter it extracts from
-  // `query.names`, so id lookups must be batched separately from
-  // name lookups to avoid empty intersections.
-  const bucket = `${type}:${OBJECT_ID_REGEX.test(name) ? "id" : "name"}`;
+  // `query.names` takes ids and names alike: a resource matches when
+  // its id or its name is listed.
+  const bucket = type;
   let batch = listItemBatches.get(bucket);
   if (!batch) {
     const names = new Set<string>();
@@ -831,146 +839,75 @@ export function useAllResources(
   refetchInterval?: number,
   enabled?: boolean,
 ): ResourceMap {
-  return {
-    Swarm: useRead(
-      "ListSwarms",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("swarms", term),
-          ),
-        },
-        limit,
-      },
-      {
-        refetchInterval,
-        enabled,
-        // Keep the previous results visible while fetching after a search
-        // change to prevent resource flashing.
-        placeholderData: keepPreviousData,
-      },
-    ).data,
-    Server: useRead(
-      "ListServers",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("servers", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
-    Stack: useRead(
-      "ListStacks",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("stacks", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
-    Deployment: useRead(
-      "ListDeployments",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("deployments", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
-    Build: useRead(
-      "ListBuilds",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("builds", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
-    Repo: useRead(
-      "ListRepos",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("repos", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
-    Procedure: useRead(
-      "ListProcedures",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("procedures", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
-    Action: useRead(
-      "ListActions",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("actions", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
-    Builder: useRead(
-      "ListBuilders",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("builders", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
-    Alerter: useRead(
-      "ListAlerters",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("alerters", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
-    ResourceSync: useRead(
-      "ListResourceSyncs",
-      {
-        query: {
-          terms: terms?.filter(
-            (term) => !termMatchesTypeKeyword("syncs", term),
-          ),
-        },
-        limit,
-      },
-      { refetchInterval, enabled, placeholderData: keepPreviousData },
-    ).data,
+  const options = {
+    refetchInterval,
+    enabled,
+    // Keep the previous results visible while fetching after a search
+    // change to prevent resource flashing.
+    placeholderData: keepPreviousData,
   };
+  // A term naming the type ('stacks', ...) scopes the search to it,
+  // it isn't part of the names searched.
+  const params = (keyword: string) => ({
+    query: {
+      terms: terms?.filter((term) => !termMatchesTypeKeyword(keyword, term)),
+    },
+    limit,
+  });
+  const Swarm = useRead("ListSwarms", params("swarms"), options).data;
+  const Server = useRead("ListServers", params("servers"), options).data;
+  const Stack = useRead("ListStacks", params("stacks"), options).data;
+  const Deployment = useRead(
+    "ListDeployments",
+    params("deployments"),
+    options,
+  ).data;
+  const Build = useRead("ListBuilds", params("builds"), options).data;
+  const Repo = useRead("ListRepos", params("repos"), options).data;
+  const Procedure = useRead(
+    "ListProcedures",
+    params("procedures"),
+    options,
+  ).data;
+  const Action = useRead("ListActions", params("actions"), options).data;
+  const Builder = useRead("ListBuilders", params("builders"), options).data;
+  const Alerter = useRead("ListAlerters", params("alerters"), options).data;
+  const ResourceSync = useRead(
+    "ListResourceSyncs",
+    params("syncs"),
+    options,
+  ).data;
+  // A new map only when a list changes, not on every render: users
+  // depend on it (eg. the omni search selects its first result
+  // whenever its results change).
+  return useMemo(
+    () => ({
+      Swarm,
+      Server,
+      Stack,
+      Deployment,
+      Build,
+      Repo,
+      Procedure,
+      Action,
+      Builder,
+      Alerter,
+      ResourceSync,
+    }),
+    [
+      Swarm,
+      Server,
+      Stack,
+      Deployment,
+      Build,
+      Repo,
+      Procedure,
+      Action,
+      Builder,
+      Alerter,
+      ResourceSync,
+    ],
+  );
 }
 
 // Returns true if Komodo has no resources.
@@ -1072,7 +1009,7 @@ export function useWebhookIntegrations() {
   };
 }
 
-export type WebhookIdOrName = "Id" | "Name";
+export type { WebhookIdOrName };
 
 const WEBHOOK_ID_OR_NAME_ATOM = atomWithStorage<WebhookIdOrName>(
   "webhook-id-or-name-v1",
@@ -1170,7 +1107,10 @@ export function usePermissions({ type, id }: Types.ResourceTarget) {
   if (user?.admin) {
     return {
       level: Types.PermissionLevel.Write,
-      canWrite: true,
+      // `ui_write_disabled` locks editing in the UI for admins too: the
+      // file editors, rename, tags, description and delete (each
+      // gated by `canWrite`), not only the config forms.
+      canWrite: !ui_write_disabled,
       canExecute: true,
       canCreate: true,
       specific: Object.values(Types.SpecificPermission),

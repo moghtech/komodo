@@ -1,9 +1,18 @@
 import { fmtVersion } from "@/lib/formatting";
 import { useRead } from "@/lib/hooks";
-import { useWebsocketMessages } from "@/lib/socket";
-import { updateLogToHtml, versionIsNone } from "@/lib/utils";
+import { versionIsNone } from "@/lib/utils";
+import UpdateLog from "@/components/update-log";
 import { ResourceComponents, UsableResource } from "@/resources";
-import { ActionIcon, Code, Drawer, Group, Stack, Text } from "@mantine/core";
+import {
+  ActionIcon,
+  Button,
+  Code,
+  Drawer,
+  Group,
+  Stack,
+  Text,
+} from "@mantine/core";
+import ErrorBoundary from "@/components/error-boundary";
 import UserAvatar from "@/components/user-avatar";
 import { ICONS } from "@/lib/icons";
 import { Clock, Link2, SquarePen } from "lucide-react";
@@ -57,14 +66,26 @@ export default function UpdateDetails({
       }}
       withCloseButton={false}
     >
+      {/* The drawer is mounted outside the page's boundary: an
+          update failing to render must not unmount the app. */}
       {updateId && (
-        <UpdateDetailsContent
-          id={updateId}
-          close={onClose}
-          // On the standalone page the link navigates on its own,
-          // in drawer mode the drawer must be dismissed as well.
-          onNavigate={__updateId ? undefined : close}
-        />
+        <ErrorBoundary
+          label="this update"
+          resetKey={updateId}
+          actions={
+            <Button variant="outline" onClick={onClose}>
+              Close
+            </Button>
+          }
+        >
+          <UpdateDetailsContent
+            id={updateId}
+            close={onClose}
+            // On the standalone page the link navigates on its own,
+            // in drawer mode the drawer must be dismissed as well.
+            onNavigate={__updateId ? undefined : close}
+          />
+        </ErrorBoundary>
       )}
     </Drawer>
   );
@@ -81,11 +102,8 @@ export function UpdateDetailsContent({
 }) {
   const { close: _close } = useUpdateDetails();
   const close = __close ?? _close;
-  const { data: update, refetch } = useRead("GetUpdate", { id });
-  // Listen for updates on the update id and refetch
-  useWebsocketMessages("update-details", (update) => {
-    if (update.id === id) refetch();
-  });
+  // Each message about this Update invalidates it (lib/socket.tsx).
+  const { data: update } = useRead("GetUpdate", { id });
 
   const enableFancyToml = useRead("GetCoreInfo", {}).data?.enable_fancy_toml;
 
@@ -214,29 +232,13 @@ export function UpdateDetailsContent({
             {log.stdout && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stdout</Text>
-                <Code
-                  component="pre"
-                  fz="sm"
-                  mah={500}
-                  dangerouslySetInnerHTML={{
-                    __html: updateLogToHtml(log.stdout),
-                  }}
-                  style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-                />
+                <UpdateLog log={log.stdout} />
               </Stack>
             )}
             {log.stderr && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stderr</Text>
-                <Code
-                  component="pre"
-                  fz="sm"
-                  mah={500}
-                  dangerouslySetInnerHTML={{
-                    __html: updateLogToHtml(log.stderr),
-                  }}
-                  style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-                />
+                <UpdateLog log={log.stderr} />
               </Stack>
             )}
           </Section>

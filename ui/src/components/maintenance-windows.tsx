@@ -16,6 +16,7 @@ import { DataTable, SortableHeader } from "mogh_ui";
 import { Calendar, CalendarDays, Clock } from "lucide-react";
 import { fmtMaintenanceWindowTime } from "@/lib/formatting";
 import { ICONS } from "@/lib/icons";
+import { fmtTimeOfDay, localDate, parseTimeOfDay } from "@/lib/timezone";
 import TimezoneSelector from "./timezone-selector";
 
 export interface ConfigMaintenanceWindowsProps {
@@ -239,6 +240,13 @@ function MaintenanceWindowForm({
     },
   );
 
+  // The start time as typed: the input reports "" while one of its
+  // segments is empty (eg. the hour being retyped), which is kept here
+  // and only read into hour / minute once complete.
+  const [time, setTime] = useState(
+    fmtTimeOfDay(formData.hour ?? 0, formData.minute ?? 0),
+  );
+
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   const validate = (): boolean => {
@@ -248,12 +256,8 @@ function MaintenanceWindowForm({
       newErrors.name = "Name is required";
     }
 
-    if (formData.hour! < 0 || formData.hour! > 23) {
-      newErrors.hour = "Hour must be between 0 and 23";
-    }
-
-    if (formData.minute! < 0 || formData.minute! > 59) {
-      newErrors.minute = "Minute must be between 0 and 59";
+    if (!parseTimeOfDay(time)) {
+      newErrors.time = "Enter a start time";
     }
 
     if (formData.duration_minutes <= 0) {
@@ -283,9 +287,11 @@ function MaintenanceWindowForm({
       schedule_type,
       day_of_week:
         schedule_type === Types.MaintenanceScheduleType.Weekly ? "Monday" : "",
+      // Today where the user is (the UTC day is another one for part
+      // of every day, west and east of UTC).
       date:
         schedule_type === Types.MaintenanceScheduleType.OneTime
-          ? new Date().toISOString().split("T")[0]
+          ? localDate()
           : "",
     }));
   };
@@ -330,7 +336,7 @@ function MaintenanceWindowForm({
         <TextInput
           label="Date"
           type="date"
-          value={formData.date || new Date().toISOString().split("T")[0]}
+          value={formData.date ?? ""}
           onChange={(e) =>
             setFormData({
               ...formData,
@@ -345,18 +351,14 @@ function MaintenanceWindowForm({
         <TextInput
           label="Start Time"
           type="time"
-          value={`${formData.hour!.toString().padStart(2, "0")}:${formData.minute!.toString().padStart(2, "0")}`}
+          value={time}
           onChange={(e) => {
-            const [hour, minute] = e.target.value
-              .split(":")
-              .map((n) => parseInt(n) || 0);
-            setFormData({
-              ...formData,
-              hour,
-              minute,
-            });
+            const value = e.target.value;
+            setTime(value);
+            const parsed = parseTimeOfDay(value);
+            if (parsed) setFormData((data) => ({ ...data, ...parsed }));
           }}
-          error={errors.hour || errors.minute}
+          error={errors.time}
           w="100%"
         />
         <TimezoneSelector

@@ -1,6 +1,6 @@
 import { atom, useAtom } from "jotai";
-import { ReactNode, useCallback, useEffect, useRef } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { ReactNode, useCallback, useEffect, useMemo, useRef } from "react";
+import { QueryKey, useQueryClient } from "@tanstack/react-query";
 import { Types } from "komodo_client";
 import {
   useInvalidate,
@@ -10,6 +10,14 @@ import {
   useUser,
   useUserRecheck,
 } from "@/lib/hooks";
+import {
+  coalescedInvalidator,
+  updateListItemChanged,
+} from "@/lib/socket-batching";
+import {
+  changesServerResourceCounts,
+  SERVER_RESOURCE_COUNTS_KEY,
+} from "@/lib/server-resource-counts";
 import { ResourceComponents, UsableResource } from "@/resources";
 import { notifications } from "@mantine/notifications";
 import { Badge, Group, Text } from "@mantine/core";
@@ -58,30 +66,6 @@ export function useWebsocketReconnect() {
   };
 }
 
-const onMessageHandlers: {
-  [key: string]: (update: Types.UpdateListItem) => void;
-} = {};
-
-export function useWebsocketMessages(
-  key: string,
-  handler: (update: Types.UpdateListItem) => void,
-) {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
-  useEffect(() => {
-    const wrapped = (update: Types.UpdateListItem) =>
-      handlerRef.current(update);
-    onMessageHandlers[key] = wrapped;
-    return () => {
-      // Only clean up this component's own registration -
-      // another mount may have since taken over the key.
-      if (onMessageHandlers[key] === wrapped) {
-        delete onMessageHandlers[key];
-      }
-    };
-  }, [key]);
-}
-
 export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
   // Only connect while the token is good and the user enabled: Core
   // refuses the socket's login otherwise, and each refusal (one per
@@ -99,7 +83,9 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
   // once Core answers.
   const userFailing = failureCount > 0;
   const qc = useQueryClient();
-  const invalidate = useInvalidate();
+  // Messages invalidate through one batcher per query client: a burst
+  // refetches each query once right away and once at its end.
+  const invalidate = useMemo(() => coalescedInvalidator(qc), [qc]);
   const userRecheck = useUserRecheck();
   const [ws, setWs] = useAtom(wsAtom);
   const countRef = useRef<number>(ws.count);
@@ -286,8 +272,13 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
   return <>{children}</>;
 };
 
+type Invalidate = ReturnType<typeof useInvalidate>;
+
 // Prevents multiple redundant in progress notifications
 const IN_PROGRESS_UPDATES: Set<string> = new Set();
+
+// What the lists last showed of the Updates in progress.
+const LISTED_UPDATES = new Map<string, string>();
 
 /**
  * The Swarm reads a Stack / Deployment Update changes, when it targets
@@ -305,8 +296,10 @@ const SWARM_WORKLOAD_READS: Array<[Types.ReadRequest["type"]]> = [
 
 function onUpdate(
   update: Types.UpdateListItem,
-  invalidate: ReturnType<typeof useInvalidate>,
+  invalidateKeys: (...keys: QueryKey[]) => void,
 ) {
+  // The reads, type checked.
+  const invalidate: Invalidate = invalidateKeys;
   if (!update?.target) return;
   const RC = ResourceComponents[update.target.type as UsableResource];
   const [state, color] =
@@ -346,9 +339,7 @@ function onUpdate(
     notify();
   }
 
-  // Invalidate these every time
-  invalidate(["ListUpdates"]);
-  invalidate(["ListActiveResources"]);
+  // The open Update (its logs) and the resource's busy state
   invalidate(["GetUpdate", { id: update.id }]);
   if (update.target.type === "Swarm") {
     invalidate(["GetSwarmActionState", { swarm: update.target.id }]);
@@ -370,30 +361,39 @@ function onUpdate(
     invalidate(["GetResourceSyncActionState", { sync: update.target.id }]);
   }
 
-  // Invalidate lists for execution updates - this updates status
-  if (update.operation === Types.Operation.RunBuild) {
-    invalidate(["ListBuilds"]);
-  } else if (
-    [
-      Types.Operation.CloneRepo,
-      Types.Operation.PullRepo,
-      Types.Operation.BuildRepo,
-    ].includes(update.operation)
-  ) {
-    invalidate(["ListRepos"]);
-  } else if (update.operation === Types.Operation.RunProcedure) {
-    invalidate(["ListProcedures"]);
-  } else if (update.operation === Types.Operation.RunAction) {
-    invalidate(["ListActions"]);
-  } else if (update.operation === Types.Operation.Deploy) {
-    invalidate(["ListDeployments"]);
-  } else if (update.operation === Types.Operation.DeployStack) {
-    invalidate(["ListStacks"]);
+  // The lists show an Update's status and its resource's state (eg.
+  // building), which change when it starts, fails or completes, not
+  // with each log message in between.
+  if (updateListItemChanged(LISTED_UPDATES, update)) {
+    invalidate(["ListUpdates"], ["ListActiveResources"]);
+    if (update.operation === Types.Operation.RunBuild) {
+      invalidate(["ListBuilds"]);
+    } else if (
+      [
+        Types.Operation.CloneRepo,
+        Types.Operation.PullRepo,
+        Types.Operation.BuildRepo,
+      ].includes(update.operation)
+    ) {
+      invalidate(["ListRepos"]);
+    } else if (update.operation === Types.Operation.RunProcedure) {
+      invalidate(["ListProcedures"]);
+    } else if (update.operation === Types.Operation.RunAction) {
+      invalidate(["ListActions"]);
+    } else if (update.operation === Types.Operation.Deploy) {
+      invalidate(["ListDeployments"]);
+    } else if (update.operation === Types.Operation.DeployStack) {
+      invalidate(["ListStacks"]);
+    }
   }
 
   // Do invalidations of these only if update is completed
   if (update.status === Types.UpdateStatus.Complete) {
     invalidate(["ListAlerts"]);
+
+    if (changesServerResourceCounts(update.operation)) {
+      invalidateKeys(SERVER_RESOURCE_COUNTS_KEY);
+    }
 
     // Invalidate docker infos
     if (["Server", "Deployment", "Stack"].includes(update.target.type)) {
@@ -556,7 +556,4 @@ function onUpdate(
       invalidate(["ListVariables"], ["GetVariable"]);
     }
   }
-
-  // Run any attached handlers
-  Object.values(onMessageHandlers).forEach((handler) => handler(update));
 }

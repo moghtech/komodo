@@ -1,6 +1,6 @@
 import { useRead, useWrite } from "@/lib/hooks";
 import { Section, SectionProps } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
+import { useSessionStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { useState } from "react";
 import { ActionIcon, Box, Button, Group, Stack, Text } from "@mantine/core";
@@ -37,10 +37,12 @@ export default function TerminalSection({
       notifications.show({ message: "Terminal deleted.", color: "green" }),
   });
 
-  const [_selected, setSelected] = useLocalStorage<{
+  // Per browser tab session, under the target: a localStorage key per
+  // target (container, service, ...) ever opened stayed forever.
+  const [_selected, setSelected] = useSessionStorage<{
     selected: string | undefined;
   }>({
-    key: `${JSON.stringify(target)}-selected-terminal-v1`,
+    key: `${JSON.stringify(target)}-selected-terminal-v2`,
     defaultValue: { selected: undefined },
   });
 

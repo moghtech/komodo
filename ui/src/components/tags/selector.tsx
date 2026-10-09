@@ -1,3 +1,4 @@
+import { SearchPicker } from "mogh_ui";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { filterBySplit } from "mogh_ui";
@@ -35,7 +36,8 @@ export default function TagSelector({
   canCreate,
   ...comboboxProps
 }: TagSelectorProps) {
-  const { search, setSearch, combobox } = useSearchCombobox();
+  const picker = useSearchCombobox();
+  const { search, setSearch, combobox } = picker;
   const filtered = filterBySplit(tags, search, (item) => item.name);
 
   useShiftKeyListener(
@@ -65,8 +67,8 @@ export default function TagSelector({
   const allTagNames = allTags.map((tag) => tag.name);
 
   return (
-    <Combobox
-      store={combobox}
+    <SearchPicker
+      picker={picker}
       width={260}
       onOptionSubmit={(tag) => {
         if (tag === "__CREATE__" && search) {
@@ -78,8 +80,8 @@ export default function TagSelector({
       }}
       disabled={disabled}
       {...comboboxProps}
-    >
-      <Combobox.Target>
+      empty={!canCreate && filtered.length === 0}
+      target={
         <Button
           variant="filled"
           color="accent.1"
@@ -107,52 +109,34 @@ export default function TagSelector({
         >
           {title}
         </Button>
-      </Combobox.Target>
-
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" />}
-          placeholder="Search"
-          styles={{
-            section: {
-              marginRight: 4,
-            },
-          }}
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((tag) => {
-            const value = useName ? tag.name : tag._id?.$oid;
-            if (value === undefined) return null;
-            return (
-              <Combobox.Option key={tag._id?.$oid} value={value}>
-                <Group justify="space-between">
-                  <Text>{tag.name}</Text>
-                  <Box w={25} h={25} bg={`Tag${tag.color}.9`} bdrs="md" />
-                </Group>
-              </Combobox.Option>
-            );
-          })}
-          {!canCreate && filtered.length === 0 && (
-            <Combobox.Empty>No results.</Combobox.Empty>
-          )}
-          {canCreate && (
-            <>
-              <Divider />
-              <Combobox.Option
-                value="__CREATE__"
-                disabled={!search || allTagNames.includes(search)}
-              >
-                <Center>
-                  <ICONS.Create size="1rem" />
-                  Create Tag
-                </Center>
-              </Combobox.Option>
-            </>
-          )}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+    >
+      {filtered.map((tag) => {
+        const value = useName ? tag.name : tag._id?.$oid;
+        if (value === undefined) return null;
+        return (
+          <Combobox.Option key={tag._id?.$oid} value={value}>
+            <Group justify="space-between">
+              <Text>{tag.name}</Text>
+              <Box w={25} h={25} bg={`Tag${tag.color}.9`} bdrs="md" />
+            </Group>
+          </Combobox.Option>
+        );
+      })}
+      {canCreate && (
+        <>
+          <Divider />
+          <Combobox.Option
+            value="__CREATE__"
+            disabled={!search || allTagNames.includes(search)}
+          >
+            <Center>
+              <ICONS.Create size="1rem" />
+              Create Tag
+            </Center>
+          </Combobox.Option>
+        </>
+      )}
+    </SearchPicker>
   );
 }

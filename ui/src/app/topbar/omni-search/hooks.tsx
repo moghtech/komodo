@@ -6,11 +6,8 @@ import {
   useUser,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  terminalLink,
-  termMatchesTypeKeyword,
-  usableResourcePath,
-} from "@/lib/utils";
+import { termMatchesTypeKeyword, usableResourcePath } from "@/lib/utils";
+import { containerLink, stackServiceLink, terminalLink } from "@/lib/links";
 import { RESOURCE_TARGETS, ResourceComponents } from "@/resources";
 import {
   createSpotlight,
@@ -29,7 +26,7 @@ import { keepPreviousData } from "@tanstack/react-query";
 const ITEM_LIMIT = 7;
 
 // Use a dedicated store to allow selection control below.
-const [spotlightStore, spotlight] = createSpotlight();
+export const [spotlightStore, spotlight] = createSpotlight();
 
 export function useOmniSearch(opened: boolean) {
   const navigate = useNavigate();
@@ -267,7 +264,7 @@ export function useOmniSearch(opened: boolean) {
               label: service.service,
               description: "Stack: " + service.stack_name,
               onClick: () =>
-                nav(`/stacks/${service.stack_id}/service/${service.service}`),
+                nav(stackServiceLink(service.stack_id, service.service)),
               leftSection: <ICONS.Service size="1.3rem" color={color} />,
             };
           }) ?? [],
@@ -281,9 +278,7 @@ export function useOmniSearch(opened: boolean) {
             label: container.name,
             description: "Server: " + container.server_name,
             onClick: () =>
-              nav(
-                `/servers/${container.server_id}/container/${container.name}`,
-              ),
+              nav(containerLink(container.server_id ?? "", container.name)),
             leftSection: (
               <DOCKER_LINK_ICONS.Container
                 serverId={container.server_id!}
@@ -364,8 +359,6 @@ export function useOmniSearch(opened: boolean) {
     search,
     setSearch,
     actions,
-    spotlight,
-    spotlightStore,
   };
 }
 

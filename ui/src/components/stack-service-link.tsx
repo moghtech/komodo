@@ -6,6 +6,7 @@ import { Group, Text } from "@mantine/core";
 import { Types } from "komodo_client";
 import { ColorIntention, hexColorByIntention } from "mogh_ui";
 import { Link } from "react-router-dom";
+import { stackServiceLink } from "@/lib/links";
 
 export interface StackServiceLinkProps {
   id: string;
@@ -37,7 +38,7 @@ export default function StackServiceLink({
   return (
     <Group
       renderRoot={(props) => (
-        <Link to={`/stacks/${id}/service/${_service}`} {...props} />
+        <Link to={stackServiceLink(id, _service)} {...props} />
       )}
       onClick={(e) => e.stopPropagation()}
       wrap="nowrap"

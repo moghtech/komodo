@@ -1,14 +1,18 @@
+import { SearchPicker } from "mogh_ui";
 import { useSettingsView } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { filterBySplit } from "mogh_ui";
 import { Button, Combobox, ComboboxProps } from "@mantine/core";
-import { notifications } from "@mantine/notifications";
-import { useSearchCombobox } from "mogh_ui";
+import { copyToClipboard, useSearchCombobox } from "mogh_ui";
 import { useNavigate } from "react-router-dom";
 
 export interface SecretSelectorProps extends ComboboxProps {
   keys: string[];
-  type: "Variable" | "Secret";
+  /**
+   * What the keys are, the button's label. "Run Value": the values
+   * Core gives each run of an Action (no settings page to show).
+   */
+  type: "Variable" | "Secret" | "Run Value";
 }
 
 export default function SecretSelector({
@@ -19,9 +23,10 @@ export default function SecretSelector({
 }: SecretSelectorProps) {
   const nav = useNavigate();
   const [, setSettingsView] = useSettingsView();
-  const { search, setSearch, combobox } = useSearchCombobox({
+  const picker = useSearchCombobox({
     disableSelectFirst: true,
   });
+  const { search, combobox } = picker;
 
   const filtered = filterBySplit(keys, search, (item) => item).sort((a, b) => {
     if (a > b) {
@@ -34,22 +39,22 @@ export default function SecretSelector({
   });
 
   return (
-    <Combobox
-      store={combobox}
+    <SearchPicker
+      picker={picker}
       disabled={disabled}
       onOptionSubmit={(variable) => {
         if (variable == "Show All") {
           setSettingsView("Variables");
           nav("/settings");
         } else if (variable) {
-          navigator.clipboard.writeText("[[" + variable + "]]");
-          notifications.show({ message: "Copied secret key" });
+          // mogh_ui's copy: it says so where the clipboard can't be
+          // written (plain http), where this failed silently.
+          copyToClipboard("[[" + variable + "]]", "the secret key");
         }
       }}
       width={300}
       {...comboboxProps}
-    >
-      <Combobox.Target>
+      target={
         <Button
           leftSection={<ICONS.Search size="1rem" />}
           disabled={disabled}
@@ -57,29 +62,16 @@ export default function SecretSelector({
         >
           {type}s
         </Button>
-      </Combobox.Target>
-
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" />}
-          placeholder="Search"
-          styles={{
-            section: {
-              marginRight: 4,
-            },
-          }}
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((key) => (
-            <Combobox.Option key={key} value={key}>
-              {key}
-            </Combobox.Option>
-          ))}
-          <Combobox.Option value="Show All">Show All</Combobox.Option>
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+    >
+      {filtered.map((key) => (
+        <Combobox.Option key={key} value={key}>
+          {key}
+        </Combobox.Option>
+      ))}
+      {type !== "Run Value" && (
+        <Combobox.Option value="Show All">Show All</Combobox.Option>
+      )}
+    </SearchPicker>
   );
 }

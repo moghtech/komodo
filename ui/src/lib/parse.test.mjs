@@ -1,4 +1,4 @@
-// Run with: `node --test src/lib/parse.test.mjs` (in `ui/`).
+// Run with: `npm test` (in `ui/`), or `node --test src/lib/parse.test.mjs`.
 // Plain JS: the UI typechecks without Node's types. Node strips the
 // types of `parse.ts` itself.
 

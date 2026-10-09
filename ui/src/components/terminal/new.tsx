@@ -1,3 +1,4 @@
+import { SearchPicker } from "mogh_ui";
 import { useWrite } from "@/lib/hooks";
 import { filterBySplit } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
@@ -15,6 +16,7 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "komodo_client";
 import { useState } from "react";
 import { useSearchCombobox } from "mogh_ui";
+import { nextTerminalName } from "@/lib/links";
 
 export interface NewTerminalProps extends ComboboxProps {
   target: Types.TerminalTarget;
@@ -43,7 +45,8 @@ export default function NewTerminal({
       notifications.show({ message: "Terminal created.", color: "green" }),
   });
 
-  const { search, setSearch, combobox } = useSearchCombobox();
+  const picker = useSearchCombobox();
+  const { search, combobox } = picker;
 
   const create = async (command: string | undefined, isServer: boolean) => {
     if (!existingTerminals) return;
@@ -78,9 +81,8 @@ export default function NewTerminal({
   const filtered = filterBySplit(commands, search, (item) => item);
 
   return (
-    <Combobox
-      store={combobox}
-      width={300}
+    <SearchPicker
+      picker={picker}
       position={position}
       onOptionSubmit={(command) => {
         if (!!services && !service) {
@@ -100,9 +102,11 @@ export default function NewTerminal({
         }
       }}
       onClose={() => setService(undefined)}
+      searchPlaceholder={
+        !!services && !service ? "Select Service" : "Select Command"
+      }
       {...comboboxProps}
-    >
-      <Combobox.Target>
+      target={
         <Button
           leftSection={<ICONS.Create size="1rem" />}
           onClick={() => combobox.toggleDropdown()}
@@ -110,67 +114,40 @@ export default function NewTerminal({
         >
           New
         </Button>
-      </Combobox.Target>
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" style={{ marginRight: 6 }} />}
-          placeholder={
-            !!services && !service ? "Select Service" : "Select Command"
-          }
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {!!services &&
-            !service &&
-            services.map((service) => (
-              <Combobox.Option key={service} value={service}>
-                <Text>{service}</Text>
-              </Combobox.Option>
-            ))}
-          {(!services || !!service) && (
-            <>
-              {isServer && !search && (
-                <Combobox.Option value="Default">Default</Combobox.Option>
-              )}
-              {filtered.map((command) => (
-                <Combobox.Option key={command} value={command}>
-                  <Text>{command}</Text>
-                </Combobox.Option>
-              ))}
-
-              <Divider />
-
-              <Combobox.Option
-                value="Custom"
-                disabled={!search || commands.includes(search)}
-                onSelect={() => setCommands((c) => [...c, search])}
-              >
-                <Group justify="center" gap="xs">
-                  <ICONS.Create size="1rem" />
-                  Custom
-                </Group>
-              </Combobox.Option>
-            </>
+      }
+    >
+      {!!services &&
+        !service &&
+        services.map((service) => (
+          <Combobox.Option key={service} value={service}>
+            <Text>{service}</Text>
+          </Combobox.Option>
+        ))}
+      {(!services || !!service) && (
+        <>
+          {isServer && !search && (
+            <Combobox.Option value="Default">Default</Combobox.Option>
           )}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
-  );
-}
+          {filtered.map((command) => (
+            <Combobox.Option key={command} value={command}>
+              <Text>{command}</Text>
+            </Combobox.Option>
+          ))}
 
-function nextTerminalName(
-  __command: string | undefined,
-  service: string | undefined,
-  existingTerminals: string[],
-) {
-  const _command = !__command ? "attach" : __command.split(" ")[0];
-  const command = `${service ? service + " " : ""}${_command}`;
-  for (let i = 1; i <= existingTerminals.length + 1; i++) {
-    const name = i > 1 ? `${command} ${i}` : command;
-    if (!existingTerminals.includes(name)) {
-      return name;
-    }
-  }
-  return command;
+          <Divider />
+
+          <Combobox.Option
+            value="Custom"
+            disabled={!search || commands.includes(search)}
+            onSelect={() => setCommands((c) => [...c, search])}
+          >
+            <Group justify="center" gap="xs">
+              <ICONS.Create size="1rem" />
+              Custom
+            </Group>
+          </Combobox.Option>
+        </>
+      )}
+    </SearchPicker>
+  );
 }

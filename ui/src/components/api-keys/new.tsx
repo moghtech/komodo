@@ -1,21 +1,12 @@
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  Button,
-  Group,
-  Modal,
-  Select,
-  Stack,
-  Text,
-  TextInput,
-} from "@mantine/core";
+import { Button, Group, Modal, Stack, Text, TextInput } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { useState } from "react";
-import { CopyText, useManageAuth } from "mogh_ui";
-
-const ONE_DAY_MS = 1000 * 60 * 60 * 24;
-type ExpiresOptions = "90 days" | "180 days" | "1 year" | "Never";
+import { RevealOnce, useManageAuth } from "mogh_ui";
+import ExpirySelect from "@/components/expiry-select";
+import { API_KEY_EXPIRY_DAYS, ExpiryDays, expiresAt } from "@/lib/expiry";
 
 export interface NewApiKeyProps {
   /** For service user api keys */
@@ -25,7 +16,7 @@ export interface NewApiKeyProps {
 export default function NewApiKey({ userId }: { userId?: string }) {
   const [opened, { open, close: _close }] = useDisclosure();
   const [name, setName] = useState("");
-  const [expires, setExpires] = useState<ExpiresOptions>("90 days");
+  const [expires, setExpires] = useState<ExpiryDays>(90);
   const [created, setCreated] = useState<Types.CreateApiKeyResponse>();
   const invalidate = useInvalidate();
   const { mutate: regularCreate, isPending: regularPending } = useManageAuth(
@@ -46,17 +37,10 @@ export default function NewApiKey({ userId }: { userId?: string }) {
       },
     },
   );
-  const now = Date.now();
-  const expiresOptions: Record<ExpiresOptions, number> = {
-    "90 days": now + ONE_DAY_MS * 90,
-    "180 days": now + ONE_DAY_MS * 180,
-    "1 year": now + ONE_DAY_MS * 365,
-    Never: 0,
-  };
   const create = () => {
     const data = {
       name,
-      expires: expiresOptions[expires],
+      expires: expiresAt(expires),
     };
     if (userId) {
       serviceCreate({
@@ -70,7 +54,7 @@ export default function NewApiKey({ userId }: { userId?: string }) {
 
   const close = () => {
     setName("");
-    setExpires("90 days");
+    setExpires(90);
     setCreated(undefined);
     _close();
   };
@@ -100,17 +84,11 @@ export default function NewApiKey({ userId }: { userId?: string }) {
                 />
               </Group>
 
-              <Group justify="space-between">
-                <Text>Expiry</Text>
-                <Select
-                  value={expires}
-                  onChange={(expires) =>
-                    expires && setExpires(expires as ExpiresOptions)
-                  }
-                  data={Object.keys(expiresOptions)}
-                  w={{ base: 200, lg: 300 }}
-                />
-              </Group>
+              <ExpirySelect
+                options={API_KEY_EXPIRY_DAYS}
+                value={expires}
+                onChange={setExpires}
+              />
 
               <Group justify="end">
                 <Button
@@ -127,34 +105,23 @@ export default function NewApiKey({ userId }: { userId?: string }) {
           )}
 
           {created && (
-            <>
-              <Text>
-                Copy the API key and secret.{" "}
-                <b>The secret will not be shown again.</b>
-              </Text>
-
-              <Group justify="space-between" wrap="nowrap">
-                <Text>Key</Text>
-                <CopyText
-                  content={created.key}
-                  label="API key"
-                  w={{ base: 200, lg: 250 }}
-                />
-              </Group>
-
-              <Group justify="space-between" wrap="nowrap">
-                <Text>Secret</Text>
-                <CopyText
-                  content={created.secret}
-                  label="API secret"
-                  w={{ base: 200, lg: 250 }}
-                />
-              </Group>
-
-              <Group justify="end" onClick={close}>
-                <Button leftSection={<ICONS.Clear />}>Close</Button>
-              </Group>
-            </>
+            <RevealOnce
+              message={
+                <>
+                  Copy the API key and secret.{" "}
+                  <b>The secret will not be shown again.</b>
+                </>
+              }
+              values={[
+                { label: "API key", value: created.key, monospace: true },
+                {
+                  label: "API secret",
+                  value: created.secret,
+                  monospace: true,
+                },
+              ]}
+              onDone={close}
+            />
           )}
         </Stack>
       </Modal>

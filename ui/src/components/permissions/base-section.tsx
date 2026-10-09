@@ -99,6 +99,7 @@ export default function BasePermissionsSection({
       <DataTable
         tableKey="base-permissions-v1"
         data={filtered}
+        getRowId={(p) => p.type}
         columns={[
           {
             accessorKey: "type",

@@ -1,7 +1,5 @@
 import { UsableResource } from "@/resources";
 import { Types } from "komodo_client";
-import sanitizeHtml from "sanitize-html";
-import ConvertAnsiToHtml from "ansi-to-html";
 import { RowSelectionState } from "@tanstack/react-table";
 import { Crumb } from "mogh_ui";
 import { CSSProperties, ReactNode } from "react";
@@ -106,27 +104,6 @@ export function usableResourceGetParams(
   }
 }
 
-export function sanitizeOnlySpan(log: string) {
-  return sanitizeHtml(log, {
-    allowedTags: ["span"],
-    allowedAttributes: {
-      span: ["style"],
-    },
-  });
-}
-
-const convert_ansi = new ConvertAnsiToHtml();
-
-/**
- * Converts the ansi colors in an Update log to html.
- * sanitizes incoming log first for any eg. script tags.
- * @param log incoming log string
- */
-export function updateLogToHtml(log: string) {
-  if (!log) return "No log.";
-  return convert_ansi.toHtml(sanitizeOnlySpan(log));
-}
-
 export function getUpdateQuery(target: Types.ResourceTarget, buildId?: string) {
   if (buildId) {
     return {
@@ -171,17 +148,6 @@ export function extractRegistryDomain(image_name: string) {
   }
 }
 
-/** Checks file contents empty, not including whitespace / comments */
-export function fileContentsEmpty(contents?: string) {
-  if (!contents) return true;
-  return (
-    contents
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length !== 0 && !line.startsWith("#")).length === 0
-  );
-}
-
 export function resourceTargetFromTerminalTarget(
   target: Types.TerminalTarget,
 ): Types.ResourceTarget {
@@ -194,25 +160,6 @@ export function resourceTargetFromTerminalTarget(
       return { type: "Stack", id: target.params.stack };
     case "Deployment":
       return { type: "Deployment", id: target.params.deployment };
-  }
-}
-
-export function terminalLink({
-  target,
-  name,
-}: {
-  target: Types.TerminalTarget;
-  name: string;
-}) {
-  switch (target.type) {
-    case "Server":
-      return `/servers/${target.params.server}/terminal/${name}`;
-    case "Container":
-      return `/servers/${target.params.server}/container/${target.params.container}/terminal/${name}`;
-    case "Stack":
-      return `/stacks/${target.params.stack}/service/${target.params.service}/terminal/${name}`;
-    case "Deployment":
-      return `/deployments/${target.params.deployment}/terminal/${name}`;
   }
 }
 
@@ -290,13 +237,22 @@ export function userDraftKey(userId: string | undefined, key: string) {
 
 /**
  * Unsaved config drafts / file edits are kept in localStorage under
- * resource keyed names. Clear them on logout / account switch so they
- * never carry over to another user of the same browser.
+ * resource keyed names. Clear them on logout so they never carry over
+ * to another user of the same browser.
  *
- * `unscopedOnly` clears only the drafts stored by earlier versions, under
- * keys which don't tell whose they are.
+ * `userIds` clears only the drafts of these users (stored under them,
+ * [userDraftKey]), and those stored while signed out: eg. the users
+ * signed out in the account menu. The other signed in users keep
+ * theirs. `unscopedOnly` clears only the drafts stored by earlier
+ * versions, under keys which don't tell whose they are. Without
+ * either, every draft is cleared.
  */
-export function clearLocalDrafts({ unscopedOnly = false } = {}) {
+export function clearLocalDrafts({
+  unscopedOnly = false,
+  userIds,
+}: { unscopedOnly?: boolean; userIds?: string[] } = {}) {
+  const prefixes = userIds?.map((id) => userDraftKey(id, ""));
+  prefixes?.push(userDraftKey(undefined, ""));
   try {
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
@@ -304,7 +260,8 @@ export function clearLocalDrafts({ unscopedOnly = false } = {}) {
       if (
         key &&
         DRAFT_KEY.test(key) &&
-        !(unscopedOnly && key.startsWith(USER_DRAFT_PREFIX))
+        !(unscopedOnly && key.startsWith(USER_DRAFT_PREFIX)) &&
+        (!prefixes || prefixes.some((prefix) => key.startsWith(prefix)))
       ) {
         keys.push(key);
       }
@@ -388,4 +345,9 @@ export function multiSelectStyles(
  */
 export function renderOnlyFields(fields: { [name: string]: () => ReactNode }) {
   return fields;
+}
+
+/** Sorts by a string key. */
+export function sortByName<T>(items: T[], name: (item: T) => string) {
+  return [...items].sort((a, b) => name(a).localeCompare(name(b)));
 }
