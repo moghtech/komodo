@@ -36,9 +36,11 @@ use mungos::{
   mongodb::{
     Collection, Database, IndexModel,
     bson::{doc, oid::ObjectId, to_bson},
+    error::ErrorKind,
     options::IndexOptions,
   },
 };
+use tracing::{info, warn};
 
 pub use mongo_indexed;
 pub use mungos;
@@ -438,11 +440,27 @@ async fn indexed_collection<T: Indexed>(
   indexed_collection_with_name(db, T::default_collection_name()).await
 }
 
+/// Creates the collection with the indexes declared on `T`
+/// ([declared_indexes]), and drops the ones it no longer declares
+/// ([dropped_indexes]).
 async fn indexed_collection_with_name<T: Indexed>(
   db: &Database,
   collection_name: &str,
 ) -> anyhow::Result<Collection<T>> {
   let coll = db.collection::<T>(collection_name);
+  create_indexes(&coll, declared_indexes::<T>()).await?;
+  drop_indexes(&coll, dropped_indexes(collection_name)).await;
+  Ok(coll)
+}
+
+/// The indexes `T` declares with `#[derive(MongoIndexed)]`.
+///
+/// Each one is paid on every write: an insert or update of a
+/// document writes its entry in every index, and on FerretDB /
+/// DocumentDB (Postgres) every update of a document writes a new
+/// row version with an entry in every index. So only indexes which
+/// a query uses are declared.
+fn declared_indexes<T: Indexed>() -> Vec<IndexModel> {
   let field_indexes = [
     (T::indexes(), false, false),
     (T::unique_indexes(), true, false),
@@ -467,9 +485,85 @@ async fn indexed_collection_with_name<T: Indexed>(
       .into_iter()
       .map(move |keys| index_model(keys, unique, sparse))
   });
-  create_indexes(&coll, field_indexes.chain(doc_indexes).collect())
-    .await?;
-  Ok(coll)
+  field_indexes.chain(doc_indexes).collect()
+}
+
+/// The indexes earlier versions declared on the collection which no
+/// query uses (each one only costs writes, see [declared_indexes]),
+/// by name. Removing a declaration leaves the index on existing
+/// databases, so they are dropped on startup.
+/// - Update: `target.type` and `target.id` alone are served by the
+///   prefix of the `{target.type, target.id, ..}` compounds, and no
+///   query filters by `success` or `operator` first.
+/// - Stats `sid`, Permission `{user_target.type, user_target.id}` and
+///   the accounts' `domain`: prefixes of a compound index.
+/// - Alert `level`, LoginRecord `kind.type`, User `enabled`,
+///   OnboardingKey `enabled` / `expires` and Tag `owner`: queried by
+///   nothing.
+fn dropped_indexes(collection: &str) -> &'static [&'static str] {
+  match collection {
+    "Update" => {
+      &["target.type_1", "target.id_1", "success_1", "operator_1"]
+    }
+    "Stats" => &["sid_1"],
+    "Permission" => &["user_target.type_1_user_target.id_1"],
+    "GitProviderAccount"
+    | "ImageRegistryAccount"
+    | "DockerRegistryAccount" => &["domain_1"],
+    "Alert" => &["level_1"],
+    "LoginRecord" => &["kind.type_1"],
+    "User" => &["enabled_1"],
+    "OnboardingKey" => &["enabled_1", "expires_1"],
+    "Tag" => &["owner_1"],
+    _ => &[],
+  }
+}
+
+/// Drops those of the indexes (by name) the collection has. An
+/// unused index costs writes but breaks nothing, so a failure is
+/// logged rather than stopping the startup.
+async fn drop_indexes<T: Send + Sync>(
+  coll: &Collection<T>,
+  indexes: &[&str],
+) {
+  if indexes.is_empty() {
+    return;
+  }
+  let existing = match coll.list_index_names().await {
+    Ok(existing) => existing,
+    Err(e) => {
+      warn!(
+        "Failed to list the indexes of collection {} to drop the unused ones | {e:#}",
+        coll.name()
+      );
+      return;
+    }
+  };
+  for index in indexes {
+    if !existing.iter().any(|existing| existing == index) {
+      continue;
+    }
+    match coll.drop_index(*index).await {
+      Ok(()) => info!(
+        "Dropped the unused index {index} of collection {}",
+        coll.name()
+      ),
+      // Dropped meanwhile, eg. by another Core starting up.
+      Err(e) if is_index_not_found(&e) => {}
+      Err(e) => warn!(
+        "Failed to drop the unused index {index} of collection {} | {e:#}",
+        coll.name()
+      ),
+    }
+  }
+}
+
+/// IndexNotFound (27), or NamespaceNotFound (26).
+fn is_index_not_found(e: &mungos::mongodb::error::Error) -> bool {
+  matches!(
+    e.kind.as_ref(),
+    ErrorKind::Command(e) if e.code == 27 || e.code == 26
+  )
 }
 
 async fn resource_collection<T: Send + Sync>(
@@ -477,20 +571,21 @@ async fn resource_collection<T: Send + Sync>(
   collection_name: &str,
 ) -> anyhow::Result<Collection<T>> {
   let coll = db.collection::<T>(collection_name);
-  create_indexes(
-    &coll,
-    vec![
-      index_model(doc! { "name": 1 }, true, false),
-      index_model(doc! { "tags": 1 }, false, false),
-      // The monitor queries Stacks / Deployments / Repos by server
-      // (and swarm) on every tick, index adds efficiency.
-      // Harmless for resource types without these fields.
-      index_model(doc! { "config.server_id": 1 }, false, false),
-      index_model(doc! { "config.swarm_id": 1 }, false, false),
-    ],
-  )
-  .await?;
+  create_indexes(&coll, resource_indexes()).await?;
   Ok(coll)
+}
+
+/// The indexes of every resource collection.
+fn resource_indexes() -> Vec<IndexModel> {
+  vec![
+    index_model(doc! { "name": 1 }, true, false),
+    index_model(doc! { "tags": 1 }, false, false),
+    // The status refresh of one Server / Swarm (eg. forced after a
+    // deploy) reads its Stacks / Deployments / Repos by these.
+    // Harmless for resource types without these fields.
+    index_model(doc! { "config.server_id": 1 }, false, false),
+    index_model(doc! { "config.swarm_id": 1 }, false, false),
+  ]
 }
 
 /// Creates all the indexes in a single `createIndexes` command,
@@ -525,6 +620,18 @@ fn index_model(
 }
 
 const BCRYPT_COST: u32 = 10;
+
+/// The random characters of an api key and of its secret
+/// (`K_<random>_K`, `S_<random>_S`). Core's auth server makes the keys
+/// of its api with this length (KomodoAuthImpl's
+/// `api_key_secret_length`), and `km create api-key` the ones it
+/// writes to the database directly.
+pub const API_KEY_SECRET_LENGTH: usize = 40;
+
+/// The bcrypt cost of the stored hash of an api key's secret, see
+/// [API_KEY_SECRET_LENGTH] (KomodoAuthImpl's `api_secret_bcrypt_cost`).
+pub const API_KEY_BCRYPT_COST: u32 = 10;
+
 pub fn hash_password<P>(password: P) -> anyhow::Result<String>
 where
   P: AsRef<[u8]>,
@@ -565,4 +672,294 @@ async fn registry_accounts_collection(
   };
 
   indexed_collection_with_name(db, name).await
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The index as created: its name (the driver names it by its
+  /// keys, like MongoDB) and the options set.
+  fn spec(index: &IndexModel) -> String {
+    let name = index
+      .keys
+      .iter()
+      .map(|(key, direction)| format!("{key}_{direction}"))
+      .collect::<Vec<_>>()
+      .join("_");
+    let options = index.options.as_ref();
+    let unique = options.and_then(|o| o.unique).unwrap_or_default();
+    let sparse = options.and_then(|o| o.sparse).unwrap_or_default();
+    match (unique, sparse) {
+      (false, false) => name,
+      (true, false) => format!("{name} unique"),
+      (false, true) => format!("{name} sparse"),
+      (true, true) => format!("{name} unique sparse"),
+    }
+  }
+
+  fn specs(indexes: Vec<IndexModel>) -> Vec<String> {
+    indexes.iter().map(spec).collect()
+  }
+
+  /// Every collection's indexes, as `Client::from_database` creates
+  /// them on startup. FerretDB / DocumentDB build indexes on a
+  /// background tick and pay each one on every write: an index added
+  /// or changed here (keys, order, options) is a deliberate change of
+  /// what every installation builds, and its query must use it (see
+  /// the Core tests on index use).
+  #[test]
+  fn declared_indexes_are_stable() {
+    let expected: [(&str, Vec<String>, &[&str]); 16] = [
+      (
+        "User",
+        specs(declared_indexes::<User>()),
+        &[
+          "username_1 unique",
+          "config.type_1",
+          "external_logins.provider_id_1_external_logins.external_id_1",
+          "config.data.issuer_id_1_config.data.rule_id_1 sparse",
+        ],
+      ),
+      (
+        "UserGroup",
+        specs(declared_indexes::<UserGroup>()),
+        &["everyone_1", "users_1", "name_1 unique"],
+      ),
+      (
+        "Permission",
+        specs(declared_indexes::<Permission>()),
+        &[
+          "resource_target.type_1_resource_target.id_1",
+          "user_target.type_1_user_target.id_1_resource_target.type_1_resource_target.id_1 unique",
+        ],
+      ),
+      (
+        "ApiKey",
+        specs(declared_indexes::<ApiKey>()),
+        &["user_id_1", "key_1 unique"],
+      ),
+      (
+        "OnboardingKey",
+        specs(declared_indexes::<OnboardingKey>()),
+        &["public_key_1 unique"],
+      ),
+      ("Tag", specs(declared_indexes::<Tag>()), &["name_1 unique"]),
+      (
+        "Variable",
+        specs(declared_indexes::<Variable>()),
+        &["name_1 unique"],
+      ),
+      (
+        "GitProviderAccount",
+        specs(declared_indexes::<GitProviderAccount>()),
+        &["username_1", "domain_1_username_1 unique"],
+      ),
+      (
+        "ImageRegistryAccount",
+        specs(declared_indexes::<ImageRegistryAccount>()),
+        &["username_1", "domain_1_username_1 unique"],
+      ),
+      (
+        "Update",
+        specs(declared_indexes::<Update>()),
+        &[
+          "operation_1",
+          "start_ts_1",
+          "status_1",
+          "target.type_1_target.id_1_operation_1_start_ts_-1",
+          "target.type_1_target.id_1_start_ts_-1",
+        ],
+      ),
+      (
+        "Alert",
+        specs(declared_indexes::<Alert>()),
+        &[
+          "ts_1",
+          "resolved_1",
+          "data.type_1",
+          "target.type_1",
+          "target.id_1",
+        ],
+      ),
+      (
+        "Stats",
+        specs(declared_indexes::<SystemStatsRecord>()),
+        &["ts_1", "sid_1_ts_-1"],
+      ),
+      (
+        "LoginProvider",
+        specs(declared_indexes::<LoginProvider>()),
+        &["provider_id_1 unique", "slug_1 unique"],
+      ),
+      (
+        "TrustedIssuerRecord",
+        specs(declared_indexes::<TrustedIssuerRecord>()),
+        &["issuer_id_1 unique"],
+      ),
+      (
+        "LoginRecord",
+        specs(declared_indexes::<LoginRecord>()),
+        &[
+          "user_id_1",
+          "ts_1",
+          "kind.data.provider_id_1 sparse",
+          "kind.data.issuer_id_1 sparse",
+        ],
+      ),
+      (
+        "Swarm, Server, Stack, ... (every resource)",
+        specs(resource_indexes()),
+        &[
+          "name_1 unique",
+          "tags_1",
+          "config.server_id_1",
+          "config.swarm_id_1",
+        ],
+      ),
+    ];
+    for (collection, declared, expected) in expected {
+      assert_eq!(declared, expected, "{collection}");
+    }
+  }
+
+  /// An index dropped on startup can't be one declared: it would be
+  /// built again by the next startup, and dropped again.
+  #[test]
+  fn dropped_indexes_are_not_declared() {
+    let declared = [
+      ("User", specs(declared_indexes::<User>())),
+      ("Permission", specs(declared_indexes::<Permission>())),
+      ("OnboardingKey", specs(declared_indexes::<OnboardingKey>())),
+      ("Tag", specs(declared_indexes::<Tag>())),
+      (
+        "GitProviderAccount",
+        specs(declared_indexes::<GitProviderAccount>()),
+      ),
+      (
+        "ImageRegistryAccount",
+        specs(declared_indexes::<ImageRegistryAccount>()),
+      ),
+      (
+        "DockerRegistryAccount",
+        specs(declared_indexes::<ImageRegistryAccount>()),
+      ),
+      ("Update", specs(declared_indexes::<Update>())),
+      ("Alert", specs(declared_indexes::<Alert>())),
+      ("Stats", specs(declared_indexes::<SystemStatsRecord>())),
+      ("LoginRecord", specs(declared_indexes::<LoginRecord>())),
+    ];
+    let mut dropping = 0;
+    for (collection, declared) in declared {
+      for dropped in dropped_indexes(collection) {
+        dropping += 1;
+        assert!(
+          !declared.iter().any(|declared| {
+            declared.split(' ').next() == Some(*dropped)
+          }),
+          "{collection} drops its declared index {dropped}"
+        );
+      }
+    }
+    // Each collection named in dropped_indexes is checked above.
+    assert_eq!(dropping, 15);
+    assert!(dropped_indexes("Build").is_empty());
+  }
+
+  /// On a real MongoDB (a throwaway one at `KOMODO_TEST_MONGO_URI`):
+  /// the startup drops the indexes an older Komodo created and no
+  /// longer declares, keeps the declared ones, and starts again with
+  /// nothing left to drop.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn startup_drops_the_removed_indexes_on_mongodb() {
+    let uri = std::env::var("KOMODO_TEST_MONGO_URI").expect(
+      "KOMODO_TEST_MONGO_URI: the throwaway MongoDB the ignored tests run against",
+    );
+    let db = mungos::mongodb::Client::with_uri_str(&uri)
+      .await
+      .unwrap()
+      .database("komodo_test_startup_indexes");
+    db.drop().await.unwrap();
+    // As an older Komodo left them.
+    for (collection, keys, sparse) in [
+      ("Update", doc! { "target.type": 1 }, false),
+      ("Update", doc! { "target.id": 1 }, true),
+      ("Update", doc! { "success": 1 }, false),
+      ("Update", doc! { "operator": 1 }, false),
+      ("Stats", doc! { "sid": 1 }, false),
+      (
+        "Permission",
+        doc! { "user_target.type": 1, "user_target.id": 1 },
+        false,
+      ),
+      ("GitProviderAccount", doc! { "domain": 1 }, false),
+      ("ImageRegistryAccount", doc! { "domain": 1 }, false),
+      ("Alert", doc! { "level": 1 }, false),
+      ("LoginRecord", doc! { "kind.type": 1 }, false),
+      ("User", doc! { "enabled": 1 }, false),
+      ("OnboardingKey", doc! { "enabled": 1 }, false),
+      ("OnboardingKey", doc! { "expires": 1 }, false),
+      ("Tag", doc! { "owner": 1 }, false),
+    ] {
+      db.collection::<Document>(collection)
+        .create_index(index_model(keys, false, sparse))
+        .await
+        .unwrap();
+    }
+    for _ in 0..2 {
+      Client::from_database(db.clone()).await.unwrap();
+      for (collection, declared) in [
+        ("Update", specs(declared_indexes::<Update>())),
+        ("Stats", specs(declared_indexes::<SystemStatsRecord>())),
+        ("Permission", specs(declared_indexes::<Permission>())),
+        (
+          "GitProviderAccount",
+          specs(declared_indexes::<GitProviderAccount>()),
+        ),
+        (
+          "ImageRegistryAccount",
+          specs(declared_indexes::<ImageRegistryAccount>()),
+        ),
+        ("Alert", specs(declared_indexes::<Alert>())),
+        ("LoginRecord", specs(declared_indexes::<LoginRecord>())),
+        ("User", specs(declared_indexes::<User>())),
+        ("OnboardingKey", specs(declared_indexes::<OnboardingKey>())),
+        ("Tag", specs(declared_indexes::<Tag>())),
+      ] {
+        let mut names = db
+          .collection::<Document>(collection)
+          .list_index_names()
+          .await
+          .unwrap();
+        names.retain(|name| name != "_id_");
+        names.sort();
+        let mut expected = declared
+          .iter()
+          .map(|spec| spec.split(' ').next().unwrap().to_string())
+          .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(names, expected, "{collection}");
+      }
+    }
+    db.drop().await.unwrap();
+  }
+
+  #[test]
+  fn missing_indexes_are_no_failure() {
+    use mungos::mongodb::error::{CommandError, Error};
+    let command = |code| {
+      Error::from(ErrorKind::Command(
+        serde_json::from_value::<CommandError>(serde_json::json!({
+          "code": code,
+          "codeName": "",
+          "errmsg": "",
+        }))
+        .unwrap(),
+      ))
+    };
+    assert!(is_index_not_found(&command(27)));
+    assert!(is_index_not_found(&command(26)));
+    assert!(!is_index_not_found(&command(13)));
+  }
 }

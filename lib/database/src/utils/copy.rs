@@ -6,14 +6,11 @@ use futures_util::{
 };
 use mungos::{
   bulk_update::{BulkUpdate, bulk_update_retry_too_big},
-  mongodb::{
-    Database,
-    bson::{Document, doc},
-  },
+  mongodb::{Database, bson::Document},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
-use super::restore::check_bulk_write_result;
+use super::{bulk::check_bulk_write_result, restore::upsert_by_id};
 
 pub async fn copy(
   source_db: &Database,
@@ -38,6 +35,7 @@ pub async fn copy(
             10_000
           };
           let mut count = 0;
+          let mut without_id = 0;
           let mut cursor = source
             .find(Document::new())
             .await
@@ -47,11 +45,12 @@ pub async fn copy(
             .await
             .context("Failed to get next document")?
           {
-            let Some(id) = document.get("_id").and_then(|id| id.as_object_id()) else {
+            let Some(upsert) = upsert_by_id(document) else {
+              without_id += 1;
               continue;
             };
             count += 1;
-            buffer.push(BulkUpdate { query: doc! { "_id": id }, update: doc! { "$set": document } });
+            buffer.push(upsert);
             if buffer.len() >= max_buffer {
               if let Err(e) = bulk_update_retry_too_big(&target_db, &collection, &buffer, true).await.and_then(|res| check_bulk_write_result(&res)).context("Failed to flush documents")
               {
@@ -66,6 +65,9 @@ pub async fn copy(
               .await
               .and_then(|res| check_bulk_write_result(&res))
               .context("Failed to flush documents")?;
+          }
+          if without_id > 0 {
+            warn!("[{collection}]: Skipped {without_id} documents without an _id");
           }
           anyhow::Ok(count)
         }

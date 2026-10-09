@@ -19,6 +19,13 @@ use tokio::io::BufReader;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{error, info, warn};
 
+use super::{
+  bulk::check_bulk_write_result,
+  folders::{COMPLETE_MARKER, backup_folders},
+};
+
+/// Restores the backup in `restore_folder` (relative to
+/// `backups_folder`), or without it, the newest complete one.
 pub async fn restore(
   db: &Database,
   backups_folder: &Path,
@@ -26,12 +33,22 @@ pub async fn restore(
 ) -> anyhow::Result<()> {
   // Get the specific dated folder to restore contents of
   let restore_folder = if let Some(restore_folder) = restore_folder {
-    backups_folder.join(restore_folder)
+    let restore_folder = backups_folder
+      .join(restore_folder)
+      .components()
+      .collect::<PathBuf>();
+    if !tokio::fs::try_exists(restore_folder.join(COMPLETE_MARKER))
+      .await
+      .unwrap_or(false)
+    {
+      warn!(
+        "{restore_folder:?} isn't marked complete: its backup may have failed part way (or been made before v2.4). Restoring the collections it has."
+      );
+    }
+    restore_folder
   } else {
     latest_restore_folder(backups_folder).await?
-  }
-  .components()
-  .collect::<PathBuf>();
+  };
 
   info!("Restore folder: {restore_folder:?}");
 
@@ -60,6 +77,7 @@ pub async fn restore(
                 10_000
               };
               let mut count = 0;
+              let mut without_id = 0;
 
               let file = tokio::fs::File::open(&restore_file)
                 .await
@@ -86,11 +104,12 @@ pub async fn restore(
                     continue;
                   }
                 };
-                let Some(id) = document.get("_id").and_then(|id| id.as_object_id()) else {
+                let Some(upsert) = upsert_by_id(document) else {
+                  without_id += 1;
                   continue;
                 };
                 count += 1;
-                buffer.push(BulkUpdate { query: doc! { "_id": id }, update: doc! { "$set": document } });
+                buffer.push(upsert);
                 if buffer.len() >= max_buffer {
                   if let Err(e) = bulk_update_retry_too_big(&db, &collection, &buffer, true).await.and_then(|res| check_bulk_write_result(&res)).context("Failed to flush documents")
                   {
@@ -102,6 +121,9 @@ pub async fn restore(
               }
               if !buffer.is_empty() {
                 bulk_update_retry_too_big(&db, &collection, &buffer, true).await.and_then(|res| check_bulk_write_result(&res)).context("Failed to flush documents")?;
+              }
+              if without_id > 0 {
+                warn!("[{collection}]: Skipped {without_id} documents without an _id");
               }
               anyhow::Ok(count)
             }.await;
@@ -141,35 +163,37 @@ pub async fn restore(
   }
 }
 
+/// The newest complete backup folder (see [COMPLETE_MARKER]). A
+/// failed backup leaves a dated folder with only some collections:
+/// picked as "the latest", it restored a partial database.
 async fn latest_restore_folder(
   backups_folder: &Path,
 ) -> anyhow::Result<PathBuf> {
-  let mut max = PathBuf::new();
-  let mut backups_dir = tokio::fs::read_dir(backups_folder)
-    .await
-    .context("Failed to read backup directory")?;
-  loop {
-    match backups_dir
-      .next_entry()
-      .await
-      .context("Failed to read backup dir entry")
-    {
-      Ok(Some(entry)) => {
-        let path = entry.path();
-        if path.is_dir() && path > max {
-          max = path;
-        }
-      }
-      Ok(None) => break,
-      Err(e) => {
-        // A persistent read_dir error cannot make progress,
-        // break instead of looping forever.
-        warn!("{e:#}");
-        break;
-      }
+  let folders = backup_folders(backups_folder).await?;
+  if let Some(latest) = folders.iter().rev().find(|f| f.complete) {
+    return Ok(latest.path.clone());
+  }
+  match folders.last() {
+    Some(newest) => Err(anyhow!(
+      "No backup in {backups_folder:?} is marked complete (backups made before v2.4 aren't). Pass the folder to restore with --restore-folder (-r), eg. the newest: {:?}",
+      newest.path.file_name().unwrap_or_default()
+    )),
+    None => {
+      Err(anyhow!("No backup folders found in {backups_folder:?}"))
     }
   }
-  Ok(max.components().collect())
+}
+
+/// The upsert of a backed up / copied document by its `_id`, whatever
+/// its type: an ObjectId for most, a string for some (the organization
+/// branding is `_id: "branding"`), which were skipped before. None
+/// without an `_id`, the caller counts those.
+pub(crate) fn upsert_by_id(document: Document) -> Option<BulkUpdate> {
+  let id = document.get("_id")?.clone();
+  Some(BulkUpdate {
+    query: doc! { "_id": id },
+    update: doc! { "$set": document },
+  })
 }
 
 async fn get_restore_files(
@@ -230,122 +254,55 @@ async fn get_restore_files(
   Ok(restore_files)
 }
 
-/// The bulk `update` command returns `ok: 1` even when individual
-/// documents failed to write (eg. a duplicate key on a unique index),
-/// reporting them in `writeErrors`. Surface those as an error.
-///
-/// A batch the server refused as too large is sent again in halves
-/// ([bulk_update_retry_too_big]), whose results come back under
-/// `res1` and `res2`: their errors count too.
-pub(crate) fn check_bulk_write_result(
-  res: &Document,
-) -> anyhow::Result<()> {
-  let mut errors = Vec::new();
-  collect_write_errors(res, &mut errors);
-  if errors.is_empty() {
-    Ok(())
-  } else {
-    Err(anyhow!(
-      "{} document write error(s) | {}",
-      errors.len(),
-      errors.join(" | ")
-    ))
-  }
-}
-
-fn collect_write_errors(res: &Document, errors: &mut Vec<String>) {
-  if let Ok(write_errors) = res.get_array("writeErrors") {
-    for error in write_errors {
-      if let Some(error) = error.as_document() {
-        errors.push(
-          error
-            .get_str("errmsg")
-            .unwrap_or("unknown write error")
-            .to_string(),
-        );
-      }
-    }
-  }
-  if let Ok(error) = res.get_document("writeConcernError") {
-    errors.push(
-      error
-        .get_str("errmsg")
-        .unwrap_or("write concern error")
-        .to_string(),
-    );
-  }
-  for half in ["res1", "res2"] {
-    if let Ok(half) = res.get_document(half) {
-      collect_write_errors(half, errors);
-    }
-  }
-}
-
 #[cfg(test)]
 mod tests {
+  use mungos::mongodb::bson::{Bson, oid::ObjectId};
+
   use super::*;
 
-  fn duplicate_key(index: i32, name: &str) -> Document {
-    doc! {
-      "index": index,
-      "code": 11000,
-      "errmsg": format!("E11000 duplicate key error dup key: {{ name: \"{name}\" }}"),
+  /// Documents are upserted by their `_id` whatever its type (the
+  /// organization branding is `_id: "branding"`).
+  #[test]
+  fn documents_are_upserted_by_any_id() {
+    let oid = ObjectId::new();
+    let ids: [Bson; 3] = [oid.into(), "branding".into(), 7.into()];
+    for id in ids {
+      let document = doc! { "_id": id.clone(), "name": "document" };
+      let upsert = upsert_by_id(document.clone()).unwrap();
+      assert_eq!(upsert.query, doc! { "_id": id });
+      assert_eq!(upsert.update, doc! { "$set": document });
     }
+    assert!(upsert_by_id(doc! { "name": "no id" }).is_none());
   }
 
-  #[test]
-  fn write_errors_fail_the_batch() {
-    assert!(
-      check_bulk_write_result(&doc! { "n": 3, "ok": 1 }).is_ok()
-    );
-    let e = check_bulk_write_result(&doc! {
-      "n": 2,
-      "ok": 1,
-      "writeErrors": [duplicate_key(1, "a")],
-    })
-    .unwrap_err();
-    assert!(e.to_string().starts_with("1 document write error(s)"));
-    assert!(
-      check_bulk_write_result(&doc! {
-        "ok": 1,
-        "writeConcernError": { "code": 64, "errmsg": "waiting for replication timed out" },
-      })
-      .is_err()
-    );
-  }
+  /// The newest complete backup is restored by default, never a
+  /// newer one which failed part way.
+  #[tokio::test]
+  async fn the_latest_restore_folder_is_complete() {
+    let dir = std::env::temp_dir()
+      .join(format!("komodo-restore-latest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(latest_restore_folder(&dir).await.is_err());
 
-  /// The result of a batch sent again in halves, after the server
-  /// refused it as too large.
-  #[test]
-  fn write_errors_in_split_batches_fail_the_batch() {
-    assert!(
-      check_bulk_write_result(&doc! {
-        "res1": { "n": 500, "ok": 1 },
-        "res2": { "n": 500, "ok": 1 },
-      })
-      .is_ok()
+    for name in ["2026-10-01_01-00-00", "2026-10-02_01-00-00"] {
+      std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    // Only backups before the marker: restore says to pick one.
+    let e = latest_restore_folder(&dir).await.unwrap_err();
+    assert!(e.to_string().contains("2026-10-02_01-00-00"), "{e}");
+
+    super::super::folders::mark_complete(
+      &dir.join("2026-10-01_01-00-00"),
+      &[],
+    )
+    .await
+    .unwrap();
+    std::fs::create_dir_all(dir.join("lost+found")).unwrap();
+    assert_eq!(
+      latest_restore_folder(&dir).await.unwrap(),
+      dir.join("2026-10-01_01-00-00")
     );
-    let e = check_bulk_write_result(&doc! {
-      "res1": { "n": 500, "ok": 1 },
-      "res2": {
-        "n": 498,
-        "ok": 1,
-        "writeErrors": [duplicate_key(3, "a"), duplicate_key(7, "b")],
-      },
-    })
-    .unwrap_err()
-    .to_string();
-    assert!(e.starts_with("2 document write error(s)"), "{e}");
-    assert!(e.contains("name: \"b\""), "{e}");
-    let e = check_bulk_write_result(&doc! {
-      "res1": {
-        "res1": { "n": 250, "ok": 1, "writeErrors": [duplicate_key(0, "c")] },
-        "res2": { "n": 250, "ok": 1 },
-      },
-      "res2": { "n": 499, "ok": 1, "writeErrors": [duplicate_key(1, "d")] },
-    })
-    .unwrap_err()
-    .to_string();
-    assert!(e.starts_with("2 document write error(s)"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

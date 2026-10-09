@@ -2,9 +2,7 @@ use std::{fmt, str::FromStr, sync::Arc};
 
 use anyhow::{Context as _, anyhow};
 use hmac::{Hmac, KeyInit as _, Mac as _};
-use mogh_encryption::{
-  BASE64URL, Cipher, EnvelopeEncryptedData, Key, aead,
-};
+use mogh_encryption::{Cipher, EnvelopeEncryptedData, Key, aead};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -71,45 +69,6 @@ pub fn key_id(key: &Key) -> KeyId {
   let mut id = [0u8; 8];
   id.copy_from_slice(&digest[..8]);
   KeyId(id)
-}
-
-/// Decode a configured key: base64url or standard base64
-/// (`openssl rand -base64 32`), padded or not, surrounding
-/// whitespace ignored. Must decode to exactly 32 bytes.
-/// Errors never include the input.
-pub fn decode_key(encoded: &str) -> anyhow::Result<Key> {
-  let encoded = encoded.trim().trim_end_matches('=');
-  if encoded.is_empty() {
-    return Err(anyhow!("Encryption key is empty"));
-  }
-  // Sized up front: a reallocation would leave an unwiped copy.
-  let mut normalized =
-    Zeroizing::new(String::with_capacity(encoded.len() + 3));
-  normalized.extend(encoded.chars().map(|c| match c {
-    '+' => '-',
-    '/' => '_',
-    c => c,
-  }));
-  while !normalized.len().is_multiple_of(4) {
-    normalized.push('=');
-  }
-  let decoded =
-    Zeroizing::new(BASE64URL.decode(normalized.as_bytes()).map_err(
-      |_| anyhow!("Encryption key is not valid base64 / base64url"),
-    )?);
-  Key::from_slice(&decoded).ok_or_else(|| {
-    anyhow!(
-      "Encryption key must decode to {} bytes, got {}. Generate one with `openssl rand -base64 32`",
-      Key::LEN,
-      decoded.len()
-    )
-  })
-}
-
-/// The base64url (padded) text form of a key, which
-/// [decode_key] reads back. Wiped on drop.
-pub fn encode_key(key: &Key) -> Zeroizing<String> {
-  key.to_base64url()
 }
 
 /// A key with its [KeyId], computed once. Cloning shares the key
@@ -272,24 +231,14 @@ impl EncryptionKeys {
     }
     let previous =
       self.previous_key(kid).ok_or_else(|| unknown_key(kid))?;
-    let data_key = aead::decrypt(&envelope.key, previous, &aad)
-      .with_context(|| auth_failed(kid))?;
-    let data_key = Key::from_slice(&data_key).with_context(|| {
-      format!("{} | data key is not 32 bytes", auth_failed(kid))
-    })?;
-    aead::decrypt(&envelope.data, &data_key, &aad)
-      .with_context(|| auth_failed(kid))?;
-    let key = aead::encrypt(
-      data_key.as_bytes(),
+    let envelope = aead::envelope_rewrap(
+      &envelope,
+      previous,
       &self.current.key,
       &aad,
       CIPHER,
     )
-    .context("Failed to encrypt data key")?;
-    let envelope = EnvelopeEncryptedData {
-      key,
-      data: envelope.data,
-    };
+    .with_context(|| auth_failed(kid))?;
     Ok(sealed_text(self.current.id, &envelope))
   }
 
@@ -315,13 +264,10 @@ impl EncryptionKeys {
     aad: &str,
   ) -> anyhow::Result<Zeroizing<String>> {
     let key = self.key(kid).ok_or_else(|| unknown_key(kid))?;
-    let bytes = aead::envelope_decrypt(envelope, key, &aad)
-      .with_context(|| auth_failed(kid))?;
-    // Checked in place: `String::from_utf8` would hand the bytes
-    // to an error value which is never wiped.
-    let text = std::str::from_utf8(&bytes)
-      .map_err(|_| anyhow!("Decrypted value is not valid UTF-8"))?;
-    Ok(Zeroizing::new(text.to_string()))
+    // Wiped on drop, like the decrypted bytes, and checked as
+    // UTF-8 in place (the error holds no plaintext).
+    aead::envelope_decrypt_string(envelope, key, &aad)
+      .with_context(|| auth_failed(kid))
   }
 }
 
@@ -447,46 +393,6 @@ mod tests {
     }
     let key = Key::from_bytes(&mut bytes);
     assert_eq!(key_id(&key).to_string(), "0ba90de0fa0f6c11");
-  }
-
-  #[test]
-  fn decode_key_accepts_the_common_encodings() {
-    let original = key(0xfb);
-    let url_padded = encode_key(&original);
-    assert!(url_padded.ends_with('='));
-    let url_unpadded = url_padded.trim_end_matches('=').to_string();
-    let standard = url_padded.replace('-', "+").replace('_', "/");
-    assert!(standard.contains('+') || standard.contains('/'));
-    for encoded in [
-      url_padded.to_string(),
-      url_unpadded.clone(),
-      standard.clone(),
-      standard.trim_end_matches('=').to_string(),
-      format!("  {}\n", *url_padded),
-      format!("\t{url_unpadded} "),
-    ] {
-      assert_eq!(
-        decode_key(&encoded).unwrap(),
-        original,
-        "{encoded}"
-      );
-    }
-  }
-
-  #[test]
-  fn decode_key_errors_do_not_include_input() {
-    let short = BASE64URL.encode(&[0x5au8; 31]);
-    let long = BASE64URL.encode(&[0x5au8; 33]);
-    for input in [short.as_str(), long.as_str(), "not base64 !!", ""]
-    {
-      let err = format!("{:#}", decode_key(input).unwrap_err());
-      if !input.is_empty() {
-        assert!(!err.contains(input), "{err}");
-      }
-      assert!(!err.contains("Wlpa"), "{err}");
-    }
-    let err = decode_key(&short).unwrap_err().to_string();
-    assert!(err.contains("got 31"), "{err}");
   }
 
   #[test]

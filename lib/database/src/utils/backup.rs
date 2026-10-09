@@ -14,6 +14,8 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::codec::{FramedWrite, LinesCodec};
 use tracing::{error, info, warn};
 
+use super::folders::{BACKUP_FOLDER_FORMAT, mark_complete};
+
 /// The backups hold everything which isn't encrypted at rest (user
 /// documents with password hashes, resource configs, update logs),
 /// so they are only readable by the user running the backup.
@@ -30,7 +32,7 @@ pub async fn backup(
     .context("Failed to list collections on source db")?;
 
   let now_backups_folder = backups_folder
-    .join(Local::now().format("%Y-%m-%d_%H-%M-%S").to_string());
+    .join(Local::now().format(BACKUP_FOLDER_FORMAT).to_string());
 
   tokio::fs::DirBuilder::new()
     .recursive(true)
@@ -59,6 +61,7 @@ pub async fn backup(
     .collect::<FuturesUnordered<_>>();
 
   let mut has_error = false;
+  let mut counts = Vec::new();
   while let Some((collection, file_path, res)) = handles.next().await
   {
     match res {
@@ -66,6 +69,7 @@ pub async fn backup(
         if count > 0 {
           info!("[{collection}]: Backed up {count} items");
         }
+        counts.push((collection, count));
       }
       Ok(Err(e)) => {
         error!("[{collection}]: {e:#}");
@@ -81,11 +85,19 @@ pub async fn backup(
   }
 
   if has_error {
-    Err(anyhow!("Finished backing up database with errors 🚨"))
-  } else {
-    info!("Finished backing up database ✅");
-    Ok(())
+    // No completion marker: the folder holds only some collections,
+    // restore doesn't pick it by default.
+    return Err(anyhow!(
+      "Finished backing up database with errors 🚨 {now_backups_folder:?} is incomplete"
+    ));
   }
+
+  counts.sort();
+  mark_complete(&now_backups_folder, &counts).await.context(
+    "Backed up every collection, but failed to mark the backup complete",
+  )?;
+  info!("Finished backing up database ✅");
+  Ok(())
 }
 
 async fn backup_collection(
