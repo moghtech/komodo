@@ -103,6 +103,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -982,6 +997,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "brotli"
+version = "9.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8b851b75c23ca7873623d612fe49bd1989aeb03d08fb9432187eb253d3d4c6b"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "941cd9bd4ddab83cb46fa5a2d428f1c857b24ac78cb876cf7beb710840934bd7"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1167,10 +1203,10 @@ dependencies = [
  "chrono",
  "futures-util",
  "http 1.5.0",
- "mogh_auth_client",
- "mogh_error",
- "mogh_pki",
- "mogh_resolver",
+ "mogh_auth_client 7.0.0",
+ "mogh_error 1.1.0",
+ "mogh_pki 3.0.0",
+ "mogh_resolver 1.0.1",
  "rand 0.10.3",
  "reqwest 0.13.5",
  "rustls 0.23.45",
@@ -1331,6 +1367,7 @@ version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98fc98460ba0ad5317075d3632b8dfc45d0be8c4a49347c2a38272019717614a"
 dependencies = [
+ "brotli",
  "compression-core",
  "flate2",
  "memchr",
@@ -2034,7 +2071,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytes",
- "mogh_error",
+ "mogh_error 2.0.0",
  "serde",
  "serde_json",
  "uuid",
@@ -2070,7 +2107,7 @@ dependencies = [
  "anyhow",
  "formatting",
  "komodo_client",
- "mogh_secret_file",
+ "mogh_secret_file 2.0.0",
 ]
 
 [[package]]
@@ -2197,7 +2234,7 @@ dependencies = [
 name = "formatting"
 version = "0.0.0"
 dependencies = [
- "mogh_error",
+ "mogh_error 2.0.0",
 ]
 
 [[package]]
@@ -2388,10 +2425,11 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "command",
+ "data-encoding",
  "formatting",
  "komodo_client",
  "mogh_cache",
- "mogh_secret_file",
+ "mogh_secret_file 2.0.0",
  "tokio",
  "urlencoding",
 ]
@@ -2787,19 +2825,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyper-timeout"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
-dependencies = [
- "hyper 1.12.0",
- "hyper-util",
- "pin-project-lite",
- "tokio",
- "tower-service",
-]
-
-[[package]]
 name = "hyper-util"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3061,15 +3086,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ipnetwork"
-version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3257,11 +3273,13 @@ dependencies = [
  "envy",
  "futures-util",
  "komodo_client",
+ "mogh_auth_server",
  "mogh_config",
  "mogh_encryption",
  "mogh_logger",
- "mogh_pki",
- "mogh_secret_file",
+ "mogh_pki 4.0.0",
+ "mogh_secret_file 2.0.0",
+ "rustix",
  "rustls 0.23.45",
  "serde",
  "serde_json",
@@ -3270,6 +3288,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "wildcard",
+ "zeroize",
 ]
 
 [[package]]
@@ -3286,12 +3305,12 @@ dependencies = [
  "envy",
  "futures-util",
  "indexmap 2.14.2",
- "ipnetwork",
- "mogh_auth_client",
- "mogh_error",
+ "mogh_auth_client 8.0.0",
+ "mogh_error 2.0.0",
  "mogh_logger",
- "mogh_pki",
- "mogh_resolver",
+ "mogh_pki 4.0.0",
+ "mogh_request_ip",
+ "mogh_resolver 2.0.0",
  "mogh_server",
  "mongo_indexed",
  "partial_derive2",
@@ -3337,7 +3356,6 @@ dependencies = [
  "dotenvy",
  "encoding",
  "english-to-cron",
- "envy",
  "formatting",
  "futures-util",
  "git",
@@ -3347,17 +3365,17 @@ dependencies = [
  "interpolate",
  "komodo_client",
  "libc",
- "mogh_auth_client",
+ "mogh_auth_client 8.0.0",
  "mogh_auth_server",
  "mogh_cache",
  "mogh_config",
  "mogh_encryption",
- "mogh_error",
+ "mogh_error 2.0.0",
  "mogh_logger",
- "mogh_pki",
+ "mogh_pki 4.0.0",
  "mogh_rate_limit",
- "mogh_resolver",
- "mogh_secret_file",
+ "mogh_resolver 2.0.0",
+ "mogh_secret_file 2.0.0",
  "mogh_server",
  "mogh_supporter",
  "mogh_validations",
@@ -3375,6 +3393,7 @@ dependencies = [
  "slack_client_rs",
  "strum 0.28.0",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "toml",
  "toml_pretty",
@@ -3406,7 +3425,6 @@ dependencies = [
  "dotenvy",
  "encoding",
  "environment",
- "envy",
  "formatting",
  "futures-util",
  "git",
@@ -3414,13 +3432,15 @@ dependencies = [
  "hickory-resolver",
  "interpolate",
  "komodo_client",
+ "libc",
  "mogh_cache",
  "mogh_config",
- "mogh_error",
+ "mogh_error 2.0.0",
  "mogh_logger",
- "mogh_pki",
- "mogh_resolver",
- "mogh_secret_file",
+ "mogh_pki 4.0.0",
+ "mogh_rate_limit",
+ "mogh_resolver 2.0.0",
+ "mogh_secret_file 2.0.0",
  "mogh_server",
  "periphery_client",
  "portable-pty",
@@ -3633,9 +3653,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7524e9980fea974a71d811fb826029b564bf6738e64af81c674bf3dcd3030196"
 dependencies = [
  "anyhow",
- "mogh_error",
- "mogh_pki",
- "mogh_resolver",
+ "mogh_error 1.1.0",
+ "mogh_pki 3.0.0",
+ "mogh_resolver 1.0.1",
  "rand 0.10.3",
  "reqwest 0.13.5",
  "serde",
@@ -3643,16 +3663,35 @@ dependencies = [
  "sha2 0.11.0",
  "strum 0.28.0",
  "typeshare",
- "utoipa",
  "webauthn-rs",
  "zeroize",
 ]
 
 [[package]]
-name = "mogh_auth_server"
-version = "7.0.0"
+name = "mogh_auth_client"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da4eeb4946d5545de44748a4382994dce8ca8e7e3998610affb7f07005d2bf67"
+checksum = "4dbaa0ac739016a28ed6d8f9be869d67f9af1ce480ae7d949aa44b04581bf870"
+dependencies = [
+ "anyhow",
+ "mogh_error 2.0.0",
+ "mogh_resolver 2.0.0",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "strum 0.28.0",
+ "typeshare",
+ "utoipa",
+ "webauthn-rs-proto",
+ "zeroize",
+]
+
+[[package]]
+name = "mogh_auth_server"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "611df76ea0d9f7053010f03c54db8ceb7449c555778d4ed37d9797fa00b0b4d2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3660,12 +3699,13 @@ dependencies = [
  "data-encoding",
  "http-body-util",
  "jsonwebtoken",
- "mogh_auth_client",
- "mogh_error",
- "mogh_pki",
+ "mogh_auth_client 8.0.0",
+ "mogh_error 2.0.0",
+ "mogh_logger",
+ "mogh_pki 4.0.0",
  "mogh_rate_limit",
  "mogh_request_ip",
- "mogh_resolver",
+ "mogh_resolver 2.0.0",
  "mogh_validations",
  "openidconnect",
  "rand 0.10.3",
@@ -3688,9 +3728,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_cache"
-version = "1.2.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6107e0c1492e526a6afa0498f8a36273abee094a128de6fc3ac425d1c780bc8"
+checksum = "590eb1b9e9960ffae1868e3d6305144ba0a1da8bb873644e7988b4d31b494354"
 dependencies = [
  "anyhow",
  "tokio",
@@ -3698,9 +3738,7 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "3.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3840d231354a268ca51693a28ef853ff7952c84859122e77ba43f7f3df86340d"
+version = "4.0.0"
 dependencies = [
  "cicada_loader",
  "colored",
@@ -3717,9 +3755,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_encryption"
-version = "2.1.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80dd3bc592c807e8dde4afd06a6cafb2fc887fcabbf178b9f99e393c2596d58e"
+checksum = "988ebff541a204cda2cca7ec198e3f50c82c7abaff4ee5ce93088b621820be75"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -3740,16 +3778,32 @@ dependencies = [
  "axum",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mogh_error"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae652d4eb989a7fe541044419c83e6aea15be3c6166a83c372b12ddecd411483"
+dependencies = [
+ "anyhow",
+ "axum",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tower",
+ "tracing",
  "utoipa",
 ]
 
 [[package]]
 name = "mogh_logger"
-version = "1.5.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edd815ddf4dfe02c0fcbaa0e332f915123f67387ba9c6043dc14646bff909b4b"
+checksum = "f8dfdcfa68920cca39f0fcdd10aff79bd14e1d2531a117dbc23f8b23cfcb1cb4"
 dependencies = [
  "anyhow",
+ "data-encoding",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry-semantic-conventions",
@@ -3758,6 +3812,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -3768,12 +3823,34 @@ checksum = "639a337029e4fa7aecf654effa199f1b453543df541854e73f14aa14cda096b1"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "data-encoding",
+ "der",
+ "ed25519-dalek",
+ "mogh_secret_file 1.3.0",
+ "pem-rfc7468 1.0.0",
+ "pkcs8",
+ "rand 0.10.3",
+ "snow",
+ "spki",
+ "subtle",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "mogh_pki"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce22c652fae80f52955bcbf2ee797aa65e5cec23d57da915b4c85cfd98a6224"
+dependencies = [
+ "anyhow",
+ "arc-swap",
  "clap",
  "colored",
  "data-encoding",
  "der",
  "ed25519-dalek",
- "mogh_secret_file",
+ "mogh_secret_file 2.0.0",
  "pem-rfc7468 1.0.0",
  "pkcs8",
  "rand 0.10.3",
@@ -3789,27 +3866,27 @@ dependencies = [
 
 [[package]]
 name = "mogh_rate_limit"
-version = "2.2.1"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ee5e12a8053fe3de6ccaf6e4aa3c1bd500143f0f9cdaf9a5fa74e48fbac47ea"
+checksum = "5724b36bb488650984f15f90108fe2cf8592e495d87ca2dc9835d4312011b9f3"
 dependencies = [
  "anyhow",
  "axum",
- "mogh_error",
- "mogh_request_ip",
+ "mogh_error 2.0.0",
  "tokio",
 ]
 
 [[package]]
 name = "mogh_request_ip"
-version = "2.1.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "498637350f3699cc27f8dc5d086bc817f58e21bf415544a1c43dc36d6400922a"
+checksum = "1082379ae6d9b932e4a90541aab82daba5999d7be20b7a27b528edd43ae74f63"
 dependencies = [
  "anyhow",
  "axum",
  "ipnet",
- "mogh_error",
+ "mogh_error 2.0.0",
+ "tracing",
 ]
 
 [[package]]
@@ -3818,7 +3895,16 @@ version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51e73b6196514f32cd0fee3265970473dfd9332cd08c1cd251d45e3af2c157db"
 dependencies = [
- "mogh_resolver_derive",
+ "mogh_resolver_derive 1.0.1",
+]
+
+[[package]]
+name = "mogh_resolver"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f7ef1feed7f9867d62eef038f250bf581141fe41b44f5565ae3feef41bab79"
+dependencies = [
+ "mogh_resolver_derive 2.0.0",
 ]
 
 [[package]]
@@ -3826,6 +3912,17 @@ name = "mogh_resolver_derive"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf4677945f0a95640faf1953b7aeb9fbb3ef53aa6a312404a79d7fffa0082198"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "mogh_resolver_derive"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55e7d21fbc0c428ea9b9fddf947abe2dcf6ca104387b2828a330e39e92880f3b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3844,10 +3941,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "mogh_server"
-version = "2.2.0"
+name = "mogh_secret_file"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9317dc82905ba2bdda73be3ed4df7857f67c8f63320ad161a7c0484bdfeb2027"
+checksum = "504e7527b9c448fb48ac106425b48734eff9eb0ceace199eec45489e63f8e642"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "mogh_server"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7622f56a857208ee9f608ac52d516d0fdd51f6c400bdb46e67a5e6f1c504a08"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3855,6 +3963,7 @@ dependencies = [
  "axum-server",
  "data-encoding",
  "flate2",
+ "http-body 1.1.0",
  "hyper-util",
  "mogh_request_ip",
  "rustls 0.23.45",
@@ -3870,9 +3979,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_supporter"
-version = "1.0.1"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45d5cc4fbf9fa6b2c45e6e80fc7686adb365dc27cf0edbc0c9a79bc7819b2fd3"
+checksum = "047626f816bbeb148a959d1fac7357dd7cff2827c135a3c39ccdbe51d45f0351"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3880,11 +3989,9 @@ dependencies = [
  "data-encoding",
  "ed25519-dalek",
  "mogh_auth_server",
- "mogh_error",
- "mogh_rate_limit",
+ "mogh_error 2.0.0",
  "mogh_request_ip",
- "mogh_resolver",
- "reqwest 0.13.5",
+ "mogh_resolver 2.0.0",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -3898,13 +4005,12 @@ dependencies = [
 
 [[package]]
 name = "mogh_validations"
-version = "1.0.3"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6344dc9fe6ba2a15d546471b8f1b4c5a699a3e0c0abc598f1a42d31eab80d794"
+checksum = "bf391e7b400318669cc7ca20c671dbe355fb99397cd3d16d9724369ea0ac8676"
 dependencies = [
  "anyhow",
  "regex",
- "url",
 ]
 
 [[package]]
@@ -4345,9 +4451,9 @@ dependencies = [
 
 [[package]]
 name = "opentelemetry"
-version = "0.33.0"
+version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cdb0b1b267eb9db3331b434ed9ddab10d50e280a9adf9d13e5233e2002b61b5"
+checksum = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee"
 dependencies = [
  "futures-core",
  "futures-sink",
@@ -4385,7 +4491,6 @@ dependencies = [
  "prost",
  "reqwest 0.13.5",
  "thiserror 2.0.21",
- "tonic",
 ]
 
 [[package]]
@@ -4401,15 +4506,15 @@ dependencies = [
 
 [[package]]
 name = "opentelemetry-semantic-conventions"
-version = "0.33.0"
+version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d288b1e1bc3590052fbb8f0f635ef248dd9022cf1fbaeb6582b7ad6081a17b87"
+checksum = "7a3cf639fefd3e852869114f9925b578da6dd8e99281a2089bb0e773ead46962"
 
 [[package]]
 name = "opentelemetry_sdk"
-version = "0.33.0"
+version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb39533d9d1c912123efd7d41d7e0c29d16917b60ce15b4c8d87cb1af7f67520"
+checksum = "372a912db2974d1990207006fd0e3aa0ef3fd4ad3be43c65cfaadf2206866061"
 dependencies = [
  "futures-channel",
  "futures-executor",
@@ -4419,8 +4524,6 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
 ]
 
 [[package]]
@@ -4571,8 +4674,8 @@ dependencies = [
  "anyhow",
  "encoding",
  "komodo_client",
- "mogh_pki",
- "mogh_resolver",
+ "mogh_pki 4.0.0",
+ "mogh_resolver 2.0.0",
  "serde",
  "strum 0.28.0",
  "uuid",
@@ -4594,26 +4697,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
 dependencies = [
  "siphasher",
-]
-
-[[package]]
-name = "pin-project"
-version = "1.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2466b2336ed02bcdca6b294417127b90ec92038d1d5c4fbeac971a922e0e0924"
-dependencies = [
- "pin-project-internal",
-]
-
-[[package]]
-name = "pin-project-internal"
-version = "1.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c96395f0a926bc13b1c17622aaddda1ecb55d49c8f1bf9777e4d877800a43f8b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -6317,9 +6400,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-util"
-version = "0.7.19"
+version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "494815d09bf52b5548659851081238f0ca39ff638363907596da739561c62c52"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
@@ -6333,9 +6416,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.1.7+spec-1.1.0"
+version = "1.1.8+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7874cd34dd99040fc24e30923aa64a60a81ff3ddfe2b8129ccc84ba24949deed"
+checksum = "20489e00e4d8741d6be680764cc12e270655e375a20d1011e844a9c3379e678d"
 dependencies = [
  "indexmap 2.14.2",
  "serde_core",
@@ -6357,9 +6440,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.4+spec-1.1.0"
+version = "1.1.5+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bed810ee007d8e7f9cf20b4774e7198142fa27186e0f805871da7f3c39eaf333"
+checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
 dependencies = [
  "winnow",
 ]
@@ -6381,33 +6464,6 @@ name = "toml_writer"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
-
-[[package]]
-name = "tonic"
-version = "0.14.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac2a5518c70fa84342385732db33fb3f44bc4cc748936eb5833d2df34d6445ef"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "http 1.5.0",
- "http-body 1.1.0",
- "http-body-util",
- "hyper 1.12.0",
- "hyper-timeout",
- "hyper-util",
- "percent-encoding",
- "pin-project",
- "rustls-native-certs",
- "sync_wrapper",
- "tokio",
- "tokio-rustls 0.26.6",
- "tokio-stream",
- "tower",
- "tower-layer",
- "tower-service",
- "tracing",
-]
 
 [[package]]
 name = "totp-rs"
@@ -6436,12 +6492,9 @@ checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
 dependencies = [
  "futures-core",
  "futures-util",
- "indexmap 2.14.2",
  "pin-project-lite",
- "slab",
  "sync_wrapper",
  "tokio",
- "tokio-util",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -6487,6 +6540,7 @@ version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
 dependencies = [
+ "async-compression",
  "bitflags 2.13.2",
  "bytes",
  "futures-core",
@@ -6666,8 +6720,8 @@ dependencies = [
  "data-encoding",
  "encoding",
  "futures-util",
- "mogh_error",
- "mogh_pki",
+ "mogh_error 2.0.0",
+ "mogh_pki 4.0.0",
  "periphery_client",
  "pin-project-lite",
  "rand 0.10.3",
@@ -7476,6 +7530,7 @@ dependencies = [
  "clap",
  "komodo_client",
  "schemars 1.2.2",
+ "serde_json",
 ]
 
 [[package]]
