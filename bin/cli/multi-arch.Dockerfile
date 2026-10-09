@@ -9,16 +9,20 @@ ARG AARCH64_BINARIES=${BINARIES_IMAGE}-aarch64
 FROM ${X86_64_BINARIES} AS x86_64
 FROM ${AARCH64_BINARIES} AS aarch64
 
-FROM debian:trixie-slim
-
-WORKDIR /app
-
-## Copy both binaries initially, but only keep appropriate one for the TARGETPLATFORM.
-COPY --from=x86_64 /km /app/arch/linux/amd64
-COPY --from=aarch64 /km /app/arch/linux/arm64
-
+## Picks the binary for the TARGETPLATFORM. Done in its own stage,
+## as the distroless image below has no shell to run `mv`.
+FROM debian:trixie-slim AS select
+COPY --from=x86_64 /km /arch/linux/amd64
+COPY --from=aarch64 /km /arch/linux/arm64
 ARG TARGETPLATFORM
-RUN mv /app/arch/${TARGETPLATFORM} /usr/local/bin/km && rm -r /app/arch
+RUN mv /arch/${TARGETPLATFORM} /km
+
+# Debian 13 (glibc 2.41), like the single-arch and aio images. The binaries are built
+# on bookworm (glibc 2.36), which runs on it. Unlike debian slim, it ships the
+# CA certificates `km` needs to verify an https Core.
+FROM gcr.io/distroless/cc-debian13
+
+COPY --from=select /km /usr/local/bin/km
 
 ENV KOMODO_CLI_CONFIG_PATHS="/config"
 

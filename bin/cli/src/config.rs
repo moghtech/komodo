@@ -1,15 +1,16 @@
 use std::{path::PathBuf, sync::OnceLock};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use clap::Parser;
 use colored::Colorize;
 use komodo_client::entities::{
   config::{
-    DatabaseConfig,
+    DatabaseConfig, ShadowedEnvAlias,
     cli::{
       CliConfig, Env,
       args::{CliArgs, Command, Execute, database::DatabaseCommand},
     },
+    drop_shadowed_env_aliases,
   },
   logger::LogConfig,
 };
@@ -21,9 +22,20 @@ pub fn cli_args() -> &'static CliArgs {
 }
 
 pub fn cli_env() -> &'static Env {
-  static CLI_ARGS: OnceLock<Env> = OnceLock::new();
-  CLI_ARGS.get_or_init(|| {
-    match envy::from_env()
+  static CLI_ENV: OnceLock<Env> = OnceLock::new();
+  CLI_ENV.get_or_init(|| {
+    // Like Core: an old variable name set together with its current
+    // one gives way, with a warning. Core runs `km database backup`
+    // with its own environment, which may hold both.
+    let (vars, dropped) =
+      drop_shadowed_env_aliases(std::env::vars(), Env::ALIASES);
+    for ShadowedEnvAlias { current, old } in dropped {
+      eprintln!(
+        "{}: {old} is ignored, as {current} is set too. Remove {old}, the old name of {current}.",
+        "WARN".yellow(),
+      );
+    }
+    match envy::from_iter(vars)
       .context("Failed to parse Komodo CLI environment")
     {
       Ok(env) => env,
@@ -32,6 +44,48 @@ pub fn cli_env() -> &'static Env {
       }
     }
   })
+}
+
+/// Parses a config, with errors naming the field and never its value
+/// (eg. a secret, [mogh_config::deserialize_final]).
+fn parse_config(
+  config: &serde_json::Map<String, serde_json::Value>,
+) -> anyhow::Result<CliConfig> {
+  Ok(mogh_config::deserialize_final(&serde_json::Value::Object(
+    config.clone(),
+  ))?)
+}
+
+/// Removes the `profile` list from `config`, and gives the profile
+/// named (or aliased) `name`. A profile which doesn't parse is an
+/// error naming it: skipping it would take a profile of the same name
+/// further down the list, or fail with "no profile matching".
+fn take_profile(
+  config: &mut serde_json::Map<String, serde_json::Value>,
+  name: &str,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+  let Some(profiles) = config.remove("profile") else {
+    return Err(anyhow!(
+      "Profile '{name}' was asked for, but the config has no profiles"
+    ));
+  };
+  let serde_json::Value::Array(profiles) = profiles else {
+    return Err(anyhow!("`profile` in the config is not a list"));
+  };
+  for (index, profile) in profiles.into_iter().enumerate() {
+    let serde_json::Value::Object(profile) = profile else {
+      return Err(anyhow!("Profile {} is not a table", index + 1));
+    };
+    let parsed = parse_config(&profile).with_context(|| {
+      format!("Failed to parse profile {}", index + 1)
+    })?;
+    if parsed.config_profile == name
+      || parsed.config_aliases.iter().any(|alias| alias == name)
+    {
+      return Ok(profile);
+    }
+  }
+  Err(anyhow!("No profile matching '{name}' was found."))
 }
 
 pub fn cli_config() -> &'static CliConfig {
@@ -87,17 +141,18 @@ pub fn cli_config() -> &'static CliConfig {
     })
     .load::<serde_json::Map<String, serde_json::Value>>()
     .expect("failed at parsing config from paths");
-    let init_parsed_config = serde_json::from_value::<CliConfig>(
-      serde_json::Value::Object(unparsed_config.clone()),
-    )
-    .context("Failed to parse config")
-    .unwrap();
+    let init_parsed_config = parse_config(&unparsed_config)
+      .context("Failed to parse config")
+      .unwrap_or_else(|e| panic!("{e:#}"));
 
-    let (host, key, secret) = match &args.command {
-      Command::Execute(Execute {
-        host, key, secret, ..
-      }) => (host.clone(), key.clone(), secret.clone()),
-      _ => (None, None, None),
+    // `--secret` is read when the client is created
+    // ([crate::command::komodo_client]), not here: it says where to
+    // read the secret from, and reading it can fail.
+    let (host, key) = match &args.command {
+      Command::Execute(Execute { host, key, .. }) => {
+        (host.clone(), key.clone())
+      }
+      _ => (None, None),
     };
 
     let backups_folder = match &args.command {
@@ -107,33 +162,31 @@ pub fn cli_config() -> &'static CliConfig {
       Command::Database {
         command: DatabaseCommand::Restore { backups_folder, .. },
       } => backups_folder.clone(),
+      Command::Database {
+        command: DatabaseCommand::Prune { backups_folder, .. },
+      } => backups_folder.clone(),
       _ => None,
     };
-    let (uri, address, username, password, db_name) =
-      match &args.command {
-        Command::Database {
-          command:
-            DatabaseCommand::Copy {
-              uri,
-              address,
-              username,
-              password,
-              db_name,
-              ..
-            },
-        } => (
-          uri.clone(),
-          address.clone(),
-          username.clone(),
-          password.clone(),
-          db_name.clone(),
-        ),
-        _ => (None, None, None, None, None),
-      };
+    // `--uri` / `--password` are read by `km database copy` itself
+    // (they say where to read a secret from, which can fail).
+    let (address, username, db_name) = match &args.command {
+      Command::Database {
+        command:
+          DatabaseCommand::Copy {
+            address,
+            username,
+            db_name,
+            ..
+          },
+      } => (address.clone(), username.clone(), db_name.clone()),
+      _ => (None, None, None),
+    };
 
+    // `-p`, else KOMODO_CLI_DEFAULT_PROFILE, else the config file.
     let profile = args
       .profile
       .as_ref()
+      .or(env.komodo_cli_default_profile.as_ref())
       .or(init_parsed_config.default_profile.as_ref());
 
     let unparsed_config = if let Some(profile) = profile
@@ -141,31 +194,9 @@ pub fn cli_config() -> &'static CliConfig {
     {
       // Find the profile config,
       // then merge it with the Default config.
-      let serde_json::Value::Array(profiles) = unparsed_config
-        .remove("profile")
-        .context("Config has no profiles, but a profile is required")
-        .unwrap()
-      else {
-        panic!("`config.profile` is not array");
-      };
-      let Some(profile_config) = profiles.into_iter().find(|p| {
-        let Ok(parsed) =
-          serde_json::from_value::<CliConfig>(p.clone())
-        else {
-          return false;
-        };
-        &parsed.config_profile == profile
-          || parsed
-            .config_aliases
-            .iter()
-            .any(|alias| alias == profile)
-      }) else {
-        panic!("No profile matching '{profile}' was found.");
-      };
-      let serde_json::Value::Object(profile_config) = profile_config
-      else {
-        panic!("Profile config is not Object type.");
-      };
+      let profile_config =
+        take_profile(&mut unparsed_config, profile)
+          .unwrap_or_else(|e| panic!("{e:#}"));
       mogh_config::merge_config(
         unparsed_config,
         profile_config.clone(),
@@ -176,11 +207,9 @@ pub fn cli_config() -> &'static CliConfig {
     } else {
       unparsed_config
     };
-    let config = serde_json::from_value::<CliConfig>(
-      serde_json::Value::Object(unparsed_config),
-    )
-    .context("Failed to parse final config")
-    .unwrap();
+    let config = parse_config(&unparsed_config)
+      .context("Failed to parse final config")
+      .unwrap_or_else(|e| panic!("{e:#}"));
     let config_profile = if config.config_profile.is_empty() {
       String::from("None")
     } else {
@@ -199,9 +228,11 @@ pub fn cli_config() -> &'static CliConfig {
         .or(env.komodo_host)
         .unwrap_or(config.host),
       cli_key: key.or(env.komodo_cli_key).or(config.cli_key),
-      cli_secret: secret
-        .or(env.komodo_cli_secret)
-        .or(config.cli_secret),
+      cli_secret: maybe_read_item_from_file(
+        env.komodo_cli_secret_file,
+        env.komodo_cli_secret,
+      )
+      .or(config.cli_secret),
       backups_folder: backups_folder
         .or(env.komodo_cli_backups_folder)
         .unwrap_or(config.backups_folder),
@@ -209,18 +240,22 @@ pub fn cli_config() -> &'static CliConfig {
         .komodo_cli_max_backups
         .unwrap_or(config.max_backups),
       database_target: DatabaseConfig {
-        uri: uri
-          .or(env.komodo_cli_database_target_uri)
-          .unwrap_or(config.database_target.uri),
+        uri: maybe_read_item_from_file(
+          env.komodo_cli_database_target_uri_file,
+          env.komodo_cli_database_target_uri,
+        )
+        .unwrap_or(config.database_target.uri),
         address: address
           .or(env.komodo_cli_database_target_address)
           .unwrap_or(config.database_target.address),
         username: username
           .or(env.komodo_cli_database_target_username)
           .unwrap_or(config.database_target.username),
-        password: password
-          .or(env.komodo_cli_database_target_password)
-          .unwrap_or(config.database_target.password),
+        password: maybe_read_item_from_file(
+          env.komodo_cli_database_target_password_file,
+          env.komodo_cli_database_target_password,
+        )
+        .unwrap_or(config.database_target.password),
         db_name: db_name
           .or(env.komodo_cli_database_target_db_name)
           .unwrap_or(config.database_target.db_name),
@@ -280,4 +315,127 @@ pub fn cli_config() -> &'static CliConfig {
       profile: config.profile,
     }
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use clap::CommandFactory as _;
+  use komodo_client::entities::config::cli::args::update::{
+    UpdateCommand, UpdateUserCommand,
+  };
+
+  use super::*;
+
+  /// clap checks the argument definitions (eg. two arguments sharing
+  /// a short flag) only when they are used: check all of them.
+  #[test]
+  fn cli_args_are_valid() {
+    CliArgs::command().debug_assert();
+  }
+
+  fn profiles(
+    profiles: serde_json::Value,
+  ) -> serde_json::Map<String, serde_json::Value> {
+    let serde_json::Value::Object(config) = serde_json::json!({ "host": "https://default", "profile": profiles })
+    else {
+      unreachable!()
+    };
+    config
+  }
+
+  #[test]
+  fn profiles_are_found_by_name_or_alias() {
+    let list = serde_json::json!([
+      { "name": "prod", "host": "https://prod" },
+      { "name": "staging", "aliases": ["s", "stg"], "host": "https://staging" },
+    ]);
+    for name in ["staging", "stg"] {
+      let mut config = profiles(list.clone());
+      let profile = take_profile(&mut config, name).unwrap();
+      assert_eq!(profile["host"], "https://staging");
+      // The list is taken out, the rest stays to merge with.
+      assert!(!config.contains_key("profile"));
+      assert_eq!(config["host"], "https://default");
+    }
+    let e = take_profile(&mut profiles(list), "dev").unwrap_err();
+    assert!(
+      e.to_string().contains("No profile matching 'dev'"),
+      "{e}"
+    );
+  }
+
+  /// A profile which doesn't parse is an error naming it, without
+  /// its values, rather than being skipped.
+  #[test]
+  fn broken_profiles_are_errors() {
+    let mut config = profiles(serde_json::json!([
+      { "name": "staging", "max_backups": "hunter2" },
+      { "name": "staging", "host": "https://other" },
+    ]));
+    let e = format!(
+      "{:#}",
+      take_profile(&mut config, "staging").unwrap_err()
+    );
+    assert!(e.contains("profile 1"), "{e}");
+    assert!(e.contains("max_backups"), "{e}");
+    assert!(!e.contains("hunter2"), "{e}");
+  }
+
+  /// `km ls` and `km ls <type>` take the same filters, with
+  /// the same flags: `-p` is the page, `-i` in progress.
+  #[test]
+  fn list_filters_are_the_same_for_every_type() {
+    use komodo_client::entities::config::cli::args::list::ListCommand;
+    let list = |args: &[&str]| {
+      let args = CliArgs::try_parse_from(
+        ["km", "ls"].iter().chain(args).copied(),
+      )?;
+      let Command::List(list) = args.command else {
+        panic!("not a list: {:?}", args.command);
+      };
+      Ok::<_, clap::Error>(list)
+    };
+    let all = list(&["-p", "2", "-i"]).unwrap();
+    assert!(all.command.is_none());
+    assert_eq!(all.filters.page, 2);
+    assert!(all.filters.in_progress);
+    let stacks = list(&["stacks", "-p", "3", "-i"]).unwrap();
+    let Some(ListCommand::Stacks(filters)) = stacks.command else {
+      panic!("not stacks: {:?}", stacks.command);
+    };
+    assert_eq!(filters.page, 3);
+    assert!(filters.in_progress);
+    // The filters go with the type, not before it.
+    assert!(list(&["-d", "stacks"]).is_err());
+  }
+
+  /// Secrets left out of the command line are read from stdin.
+  #[test]
+  fn secret_arguments_default_to_stdin() {
+    let args = CliArgs::try_parse_from([
+      "km", "set", "user", "admin", "password",
+    ])
+    .unwrap();
+    let Command::Update {
+      command:
+        UpdateCommand::User {
+          command: UpdateUserCommand::Password { password, .. },
+          ..
+        },
+    } = args.command
+    else {
+      panic!("not a password update: {:?}", args.command);
+    };
+    assert_eq!(password, "-");
+    let args =
+      CliArgs::try_parse_from(["km", "set", "var", "DB_PASSWORD"])
+        .unwrap();
+    let Command::Update {
+      command: UpdateCommand::Variable { value, .. },
+    } = args.command
+    else {
+      panic!("not a variable update: {:?}", args.command);
+    };
+    assert_eq!(value, "-");
+  }
 }

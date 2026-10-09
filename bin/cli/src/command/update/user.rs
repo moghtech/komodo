@@ -1,27 +1,20 @@
 use anyhow::{Context, anyhow};
 use colored::Colorize;
 use database::mungos::mongodb::bson::doc;
-use komodo_client::entities::{
-  config::{
-    cli::args::{CliEnabled, update::UpdateUserCommand},
-    empty_or_redacted,
-  },
-  optional_string,
+use komodo_client::entities::config::{
+  cli::args::{CliEnabled, update::UpdateUserCommand},
+  empty_or_redacted,
 };
 
-use crate::{command::sanitize_uri, config::cli_config};
+use crate::config::cli_config;
 
 pub async fn update(
   username: &str,
   command: &UpdateUserCommand,
 ) -> anyhow::Result<()> {
   match command {
-    UpdateUserCommand::Password {
-      password,
-      unsanitized,
-      yes,
-    } => {
-      update_password(username, password, *unsanitized, *yes).await
+    UpdateUserCommand::Password { password, yes } => {
+      update_password(username, password, *yes).await
     }
     UpdateUserCommand::SuperAdmin { enabled, yes } => {
       update_super_admin(username, *enabled, *yes).await
@@ -34,21 +27,25 @@ pub async fn update(
 
 async fn update_password(
   username: &str,
-  password: &str,
-  unsanitized: bool,
+  password_source: &str,
   yes: bool,
 ) -> anyhow::Result<()> {
   println!("\n{}: Update Password\n", "Mode".dimmed());
   println!(" - {}: {username}", "Username".dimmed());
-  if unsanitized {
-    println!(" - {}: {password}", "Password".dimmed());
-  } else {
-    println!(
-      " - {}: {}",
-      "Password".dimmed(),
-      empty_or_redacted(password)
-    );
+
+  let password = crate::secret::read_secret(
+    password_source,
+    "new password",
+    true,
+  )?;
+  if password.is_empty() {
+    return Err(anyhow!("The new password is empty"));
   }
+  println!(
+    " - {}: {}",
+    "Password".dimmed(),
+    empty_or_redacted(&password)
+  );
 
   crate::command::wait_for_enter("update password", yes)?;
 
@@ -56,7 +53,8 @@ async fn update_password(
 
   let db = database::Client::new(&cli_config().database).await?;
 
-  db.set_user_password_by_username(username, password).await?;
+  db.set_user_password_by_username(username, &password)
+    .await?;
 
   info!("Password updated ✅");
 
@@ -82,20 +80,7 @@ async fn update_super_admin(
   }
   println!();
 
-  if let Some(uri) = optional_string(&config.database.uri) {
-    println!("{}: {}", " - Source URI".dimmed(), sanitize_uri(&uri));
-  }
-  if let Some(address) = optional_string(&config.database.address) {
-    println!("{}: {address}", " - Source Address".dimmed());
-  }
-  if let Some(username) = optional_string(&config.database.username) {
-    println!("{}: {username}", " - Source Username".dimmed());
-  }
-  println!(
-    "{}: {}",
-    " - Source Db Name".dimmed(),
-    config.database.db_name,
-  );
+  crate::command::print_database_config("Source", &config.database);
 
   crate::command::wait_for_enter("update super admin", yes)?;
 

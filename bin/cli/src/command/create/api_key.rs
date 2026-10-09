@@ -70,22 +70,13 @@ pub async fn create(
       ));
     }
 
-    let key = format!("K_{}_K", random_string(40));
-    let secret = format!("S_{}_S", random_string(40));
-    let hashed_secret = bcrypt::hash(&secret, 10)
-      .context("Failed at hashing secret string")?;
-
-    db.api_keys
-      .insert_one(&ApiKey {
-        name: name.clone().unwrap_or_default(),
-        user_id,
-        key: key.clone(),
-        secret: hashed_secret.clone(),
-        created_at: komodo_timestamp(),
-        expires,
-        cidr_whitelist: Default::default(),
-      })
-      .await?;
+    let (api_key, secret) = new_api_key(
+      name.clone().unwrap_or_default(),
+      user_id,
+      expires,
+    )?;
+    let key = api_key.key.clone();
+    db.api_keys.insert_one(&api_key).await?;
 
     println!(
       "{}",
@@ -97,4 +88,151 @@ pub async fn create(
   }
 
   Ok(())
+}
+
+/// A new api key of `user_id` to write to the database, and its
+/// secret (shown once: only its hash is stored), made as Core's auth
+/// server makes the keys of its api ([generate_api_key_parts]), with a
+/// name its rules allow ([validate_api_key_name]).
+fn new_api_key(
+  name: String,
+  user_id: String,
+  expires: i64,
+) -> anyhow::Result<(ApiKey, String)> {
+  validate_api_key_name(&name)?;
+  let ApiKeyParts {
+    key,
+    secret,
+    hashed_secret,
+  } = generate_api_key_parts()?;
+  let api_key = ApiKey {
+    name,
+    user_id,
+    key,
+    secret: hashed_secret,
+    created_at: komodo_timestamp(),
+    expires,
+    cidr_whitelist: Default::default(),
+  };
+  Ok((api_key, secret))
+}
+
+/// The most characters of an api key's name: mogh_auth_server's
+/// `MAX_API_KEY_NAME_LENGTH`, which its `CreateApiKey` enforces.
+const MAX_API_KEY_NAME_LENGTH: usize = 200;
+
+/// The rule of mogh_auth_server's `validate_api_key_name`, which
+/// `CreateApiKey` runs (the tests compare them).
+fn validate_api_key_name(name: &str) -> anyhow::Result<()> {
+  let length = name.chars().count();
+  if length > MAX_API_KEY_NAME_LENGTH {
+    return Err(anyhow!(
+      "The api key name is {length} characters, more than the {MAX_API_KEY_NAME_LENGTH} allowed"
+    ));
+  }
+  Ok(())
+}
+
+struct ApiKeyParts {
+  key: String,
+  secret: String,
+  hashed_secret: String,
+}
+
+/// mogh_auth_server's `api_key::generate_api_key_parts` with Core's
+/// parameters ([database::API_KEY_SECRET_LENGTH],
+/// [database::API_KEY_BCRYPT_COST]), as Core's `CreateApiKey` runs it:
+/// a key and a secret of random alphanumeric characters, and the
+/// bcrypt hash of the secret, which is stored. A copy rather than the
+/// export, so km doesn't depend on the auth server (axum, tower, the
+/// login providers): the tests compare the two.
+fn generate_api_key_parts() -> anyhow::Result<ApiKeyParts> {
+  let key =
+    format!("K_{}_K", random_string(database::API_KEY_SECRET_LENGTH));
+  let secret =
+    format!("S_{}_S", random_string(database::API_KEY_SECRET_LENGTH));
+  let hashed_secret =
+    bcrypt::hash(&secret, database::API_KEY_BCRYPT_COST)
+      .context("Failed at hashing secret string")?;
+  Ok(ApiKeyParts {
+    key,
+    secret,
+    hashed_secret,
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The bcrypt cost a hash was made with (`$2b$10$...`).
+  fn bcrypt_cost(hash: &str) -> &str {
+    hash.split('$').nth(2).unwrap()
+  }
+
+  /// km's keys are made like the auth server's (mogh_auth_server's
+  /// `generate_api_key_parts` with Core's parameters, as Core's
+  /// `CreateApiKey` makes them): the key and the secret have the same
+  /// shape, and the stored hash verifies the secret (Core
+  /// authenticates the key with bcrypt against it) at the same cost.
+  /// Fails as soon as either drifts.
+  #[test]
+  fn keys_are_made_like_the_auth_servers() {
+    let km = generate_api_key_parts().unwrap();
+    let lib = mogh_auth_server::api_key::generate_api_key_parts(
+      database::API_KEY_SECRET_LENGTH,
+      database::API_KEY_BCRYPT_COST,
+    )
+    .unwrap();
+    for (km, lib) in [(&km.key, &lib.key), (&km.secret, &lib.secret)]
+    {
+      assert_eq!(km.len(), lib.len(), "{km}");
+      assert_eq!(km[..2], lib[..2]);
+      assert_eq!(km[km.len() - 2..], lib[lib.len() - 2..]);
+      let random = &km[2..km.len() - 2];
+      assert!(random.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+    assert!(bcrypt::verify(&km.secret, &km.hashed_secret).unwrap());
+    assert!(!bcrypt::verify(&lib.secret, &km.hashed_secret).unwrap());
+    assert_eq!(
+      bcrypt_cost(&km.hashed_secret),
+      bcrypt_cost(&lib.hashed_secret)
+    );
+  }
+
+  /// The api key record km writes: the hash, never the secret.
+  #[test]
+  fn new_keys_store_the_hash() {
+    let (api_key, secret) =
+      new_api_key(String::from("ci"), String::from("user-id"), 0)
+        .unwrap();
+    assert_eq!(api_key.name, "ci");
+    assert_eq!(api_key.user_id, "user-id");
+    assert_ne!(api_key.secret, secret);
+    assert!(bcrypt::verify(&secret, &api_key.secret).unwrap());
+  }
+
+  /// Names are refused like the auth server's `CreateApiKey` refuses
+  /// them (over 200 characters).
+  #[test]
+  fn names_are_validated_like_the_auth_servers() {
+    let max = mogh_auth_server::validations::MAX_API_KEY_NAME_LENGTH;
+    assert_eq!(MAX_API_KEY_NAME_LENGTH, max);
+    for name in [
+      String::new(),
+      String::from("ci"),
+      "x".repeat(max),
+      "x".repeat(max + 1),
+      "é".repeat(max),
+      "é".repeat(max + 1),
+    ] {
+      assert_eq!(
+        new_api_key(name.clone(), String::from("user-id"), 0).is_ok(),
+        mogh_auth_server::validations::validate_api_key_name(&name)
+          .is_ok(),
+        "{} characters",
+        name.chars().count()
+      );
+    }
+  }
 }

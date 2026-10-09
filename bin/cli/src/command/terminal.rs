@@ -239,6 +239,7 @@ async fn handle_terminal_forwarding<
   let forward_stdin = async {
     let mut stdin = tokio::io::stdin();
     let mut buf = [0u8; 8192];
+    let mut detached = false;
     while let Some(Ok(n)) =
       future_or_cancel(stdin.read(&mut buf), &cancel).await
     {
@@ -246,21 +247,23 @@ async fn handle_terminal_forwarding<
       if n == 0 {
         break;
       }
-      let bytes = &buf[..n];
-      // Check for disconnect sequence (alt + q)
-      if bytes == [197, 147] {
-        break;
-      }
+      let (bytes, detach) = split_detach(&buf[..n]);
       // Forward bytes
-      if write_tx
-        .send(TerminalStdinMessage::Forward(bytes.to_vec()))
-        .await
-        .is_err()
+      if !bytes.is_empty()
+        && write_tx
+          .send(TerminalStdinMessage::Forward(bytes.to_vec()))
+          .await
+          .is_err()
       {
         break;
       };
+      if detach {
+        detached = true;
+        break;
+      }
     }
     cancel.cancel();
+    detached
   };
 
   // =====================
@@ -321,7 +324,7 @@ async fn handle_terminal_forwarding<
 
   let guard = RawModeGuard::enable_raw_mode()?;
 
-  let (_, _, write_error, read_error) = tokio::join!(
+  let (_, detached, write_error, read_error) = tokio::join!(
     forward_resize,
     forward_stdin,
     forward_write,
@@ -329,6 +332,8 @@ async fn handle_terminal_forwarding<
   );
 
   drop(guard);
+
+  let failed = write_error.is_some() || read_error.is_some();
 
   if let Some(e) = write_error {
     eprintln!("\nFailed to forward stdin | {e:#}");
@@ -338,10 +343,38 @@ async fn handle_terminal_forwarding<
     eprintln!("\nFailed to forward stdout | {e:#}");
   }
 
-  println!("\n\n{} {}", "connection".bold(), "closed".red().bold());
+  if detached {
+    println!(
+      "\n\n{}: the terminal keeps running, connect again to resume it",
+      "detached".bold()
+    );
+  } else {
+    println!("\n\n{} {}", "connection".bold(), "closed".red().bold());
+  }
 
-  // It doesn't seem to exit by itself after the raw mode stuff.
-  std::process::exit(0)
+  // Exits right away: the read of stdin runs on a blocking thread,
+  // which the runtime would wait for until the next key press.
+  std::process::exit(if failed { 1 } else { 0 })
+}
+
+/// What terminals send for the detach shortcut, Alt+Q: `ESC q` when
+/// Alt (Option on macOS) acts as Meta (Linux and Windows terminals,
+/// tmux, iTerm2 / Terminal.app with "Option as Meta"), and `œ` from
+/// macOS's default Option key.
+const DETACH_SEQUENCES: [&[u8]; 2] = [b"\x1bq", "œ".as_bytes()];
+
+/// The bytes of a stdin read to forward, and whether the read ends
+/// with the detach shortcut (which is not forwarded). Only at the
+/// end: the shortcut arrives as the last bytes of a read, also when
+/// typed right after other keys, while the same bytes in the middle
+/// of a read are part of something else (eg. pasted text).
+fn split_detach(bytes: &[u8]) -> (&[u8], bool) {
+  for sequence in DETACH_SEQUENCES {
+    if let Some(rest) = bytes.strip_suffix(sequence) {
+      return (rest, true);
+    }
+  }
+  (bytes, false)
 }
 
 async fn write_connection_message(
@@ -420,6 +453,20 @@ mod tests {
         ..Default::default()
       })
       .collect()
+  }
+
+  #[test]
+  fn alt_q_detaches_as_esc_q_or_the_macos_character() {
+    // Linux / Windows (Alt as Meta), and macOS's default Option layer.
+    assert_eq!(split_detach(b"\x1bq"), (&b""[..], true));
+    assert_eq!(split_detach("œ".as_bytes()), (&b""[..], true));
+    // Typed right after other keys, in the same read.
+    assert_eq!(split_detach(b"ls\x1bq"), (&b"ls"[..], true));
+    // Anything else is forwarded as is.
+    assert_eq!(split_detach(b"q"), (&b"q"[..], false));
+    assert_eq!(split_detach(b"\x1b"), (&b"\x1b"[..], false));
+    assert_eq!(split_detach(b"\x1bQ"), (&b"\x1bQ"[..], false));
+    assert_eq!(split_detach(b"\x1bqx"), (&b"\x1bqx"[..], false));
   }
 
   #[test]

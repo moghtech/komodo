@@ -21,8 +21,8 @@ use komodo_client::{
 
 use crate::{
   command::{
-    PrintTable, clamp_sha, matches_wildcards, parse_wildcards,
-    print_items,
+    Page, PrintTable, clamp_sha, exact_names, matches_wildcards,
+    parse_wildcards, print_items,
   },
   config::cli_config,
 };
@@ -42,7 +42,7 @@ async fn list_containers(
     down,
     links,
     reverse,
-    containers: terms,
+    containers: names,
     images,
     networks,
     servers,
@@ -52,21 +52,27 @@ async fn list_containers(
   }: &Container,
 ) -> anyhow::Result<()> {
   let client = super::komodo_client().await?;
+  // Every matching container: the filters Core has are given to it,
+  // the others are applied here, and the page after them.
   // Containers carry `server_name` inline, no Server lookup needed.
   let containers = client
     .read(ListAllContainers {
-      servers: Default::default(),
+      servers: exact_names(servers),
       tags: Default::default(),
-      terms: terms.clone(),
-      state: Default::default(),
-      limit: Some(100),
-      // Page is more naturally given starting as 1, 2, 3.
-      page: if *page == 0 { 0 } else { *page - 1 },
+      terms: Default::default(),
+      state: if *all || *down {
+        Vec::new()
+      } else {
+        vec![ContainerStateStatusEnum::Running]
+      },
+      limit: Some(0),
+      page: 0,
       sort_by: ContainerSortBy::Server,
       sort_desc: false,
     })
     .await?;
 
+  let names = parse_wildcards(names);
   let servers = parse_wildcards(servers);
   let images = parse_wildcards(images);
   let networks = parse_wildcards(networks);
@@ -93,6 +99,7 @@ async fn list_containers(
       );
       state_check
         && network_check
+        && matches_wildcards(&names, &[c.name.as_str()])
         && matches_wildcards(
           &servers,
           &c.server_name
@@ -117,9 +124,19 @@ async fn list_containers(
   if *reverse {
     containers.reverse();
   }
-  print_items(containers, *format, *links)?;
+  let page = Page::of(containers, *page, CONTAINER_PAGE_SIZE);
+  let hint = page.hint("Containers");
+  if !page.items.is_empty() {
+    print_items(page.items, *format, *links)?;
+  }
+  if let Some(hint) = hint {
+    eprintln!("{hint}");
+  }
   Ok(())
 }
+
+/// Containers are listed this many per page.
+const CONTAINER_PAGE_SIZE: usize = 100;
 
 pub async fn inspect_container(
   inspect: &InspectContainer,

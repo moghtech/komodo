@@ -21,6 +21,13 @@ pub async fn create(
     0
   };
 
+  let private_key = private_key
+    .as_deref()
+    .map(|source| {
+      crate::secret::read_secret(source, "private key", false)
+    })
+    .transpose()?;
+
   // USE API
   let client = crate::command::komodo_client().await?;
 
@@ -28,7 +35,7 @@ pub async fn create(
     .write(komodo_client::api::write::CreateOnboardingKey {
       name: name.clone().unwrap_or_default(),
       expires,
-      private_key: private_key.clone(),
+      private_key,
       tags: tags.clone(),
       privileged: *privileged,
       copy_server: copy_server.clone().unwrap_or_default(),

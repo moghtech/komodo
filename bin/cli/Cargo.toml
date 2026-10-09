@@ -19,7 +19,7 @@ mogh_encryption.workspace = true
 mogh_pki.workspace = true
 database.workspace = true
 mogh_config.workspace = true
-mogh_logger.workspace = true
+mogh_logger = { workspace = true, features = ["init"] }
 # external
 futures-util.workspace = true
 comfy-table.workspace = true
@@ -27,6 +27,8 @@ tokio-util.workspace = true
 serde_json.workspace = true
 crossterm.workspace = true
 serde_qs.workspace = true
+rustix.workspace = true
+zeroize.workspace = true
 wildcard.workspace = true
 tracing.workspace = true
 colored.workspace = true
@@ -39,3 +41,9 @@ tokio.workspace = true
 serde.workspace = true
 clap.workspace = true
 envy.workspace = true
+
+[dev-dependencies]
+# Only for the tests which compare km's api key minting with the auth
+# server's (km writes keys to the database itself, and doesn't ship the
+# auth server's dependencies).
+mogh_auth_server.workspace = true

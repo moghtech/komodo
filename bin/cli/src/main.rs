@@ -3,19 +3,21 @@ extern crate tracing;
 
 use anyhow::Context;
 use colored::Colorize;
-use komodo_client::entities::config::cli::args;
+use komodo_client::entities::{config::cli::args, logger::LOG_APP};
 
 use crate::config::cli_config;
 
 mod command;
 mod config;
+mod secret;
 
 async fn app() -> anyhow::Result<()> {
-  dotenvy::dotenv().ok();
   rustls::crypto::aws_lc_rs::default_provider()
     .install_default()
     .expect("Failed to install default crypto provider");
-  mogh_logger::init(&config::cli_config().cli_logging)?;
+  mogh_logger::init(
+    config::cli_config().cli_logging.with_app(LOG_APP),
+  )?;
   let args = config::cli_args();
   let env = config::cli_env();
   let debug_load =
@@ -83,11 +85,22 @@ async fn app() -> anyhow::Result<()> {
   }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-  let mut term_signal = tokio::signal::unix::signal(
-    tokio::signal::unix::SignalKind::terminate(),
-  )?;
+fn main() -> anyhow::Result<()> {
+  dotenvy::dotenv().ok();
+  // The config loads with blocking I/O (a `cicada:` source fetches it
+  // with a blocking http client), which must not run on the async
+  // runtime: loaded here, before it starts.
+  let _ = config::cli_config();
+  tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .build()?
+    .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
+  use tokio::signal::unix::{SignalKind, signal};
+  let mut term_signal = signal(SignalKind::terminate())?;
+  let mut interrupt_signal = signal(SignalKind::interrupt())?;
   tokio::select! {
     res = tokio::spawn(app()) => match res {
       Ok(Err(e)) => {
@@ -102,10 +115,45 @@ async fn main() -> anyhow::Result<()> {
       },
       Ok(_) => {}
     },
-    _ = term_signal.recv() => {},
+    _ = term_signal.recv() => stopped_by("SIGTERM", 15).await,
+    _ = interrupt_signal.recv() => stopped_by("SIGINT", 2).await,
   }
   flush_traces().await;
   Ok(())
+}
+
+/// What km leaves unfinished when it is stopped now, see [unfinished].
+static UNFINISHED: std::sync::Mutex<Option<&'static str>> =
+  std::sync::Mutex::new(None);
+
+/// Tells what stopping km from now on leaves unfinished, for the
+/// message when a signal stops it.
+pub fn unfinished(note: &'static str) {
+  *UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+}
+
+/// km was stopped by a signal before it finished (eg. `docker stop`,
+/// a CI job cancelled, a Kubernetes node drained, Ctrl-C): it exits
+/// with the shell's code for it (128 + the signal), so whatever runs
+/// km doesn't take the stop for a success, and says what it left
+/// unfinished.
+async fn stopped_by(signal: &str, number: i32) -> ! {
+  // A hidden prompt or a terminal session may be in the middle of
+  // changing the terminal settings. Both only restore what they
+  // changed (nothing otherwise).
+  secret::restore_terminal();
+  let _ = crossterm::terminal::disable_raw_mode();
+  let unfinished =
+    *UNFINISHED.lock().unwrap_or_else(|e| e.into_inner());
+  eprintln!(
+    "\n{}: Stopped by {signal} before finishing.{}",
+    "ERROR".red(),
+    unfinished
+      .map(|note| format!(" {note}"))
+      .unwrap_or_default()
+  );
+  flush_traces().await;
+  std::process::exit(128 + number)
 }
 
 /// Exports the spans still queued for the OTLP endpoint before the
