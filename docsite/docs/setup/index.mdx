@@ -4,6 +4,16 @@ To run Komodo, you will need Docker. See [the docker install docs](https://docs.
 
 ### Deploy with Docker Compose
 
+:::info
+Run **one Komodo Core per database**. Core keeps the state of running executions in its own memory:
+which resources are busy, the cancels of running Builds, Actions and Procedures, and every schedule fires in each Core.
+On startup it also marks the executions still in progress on the database as failed. Several Core processes on one database
+would run the same execution twice at once, miss each other's cancels, run each scheduled Procedure / Action once per Core,
+and fail each other's running executions on a restart.
+When replacing Core (eg. an upgrade), stop the old one before the new one starts, as `docker compose up` does
+(on Kubernetes, use the `Recreate` deployment strategy rather than a rolling update).
+:::
+
 - [**Using MongoDB**](./mongo.mdx)
 - [**Using DocumentDB** (Postgres)](./documentdb.mdx)
 - [**Using FerretDB** (Postgres)](./ferretdb.mdx)

@@ -30,21 +30,26 @@ Periphery skips such a provider with a warning.
 
 ## Git Providers
 
-Komodo supports cloning repos over HTTP/S from any provider that supports 
+Komodo supports cloning repos over HTTP/S from any provider that accepts the token with HTTP Basic auth,
+the same credentials as
+
+```shell
+git clone https://token:<Token>@<domain>/<Owner>/<Repo>
+```
+
+or, with the account's token written as `<Username>:<Token>`,
 
 ```shell
 git clone https://<Username>:<Token>@<domain>/<Owner>/<Repo>
 ```
 
-or 
-
-```shell
-git clone https://<Token>@<domain>/<Owner>/<Repo>
-```
-
 This includes GitHub, GitLab,
 [Bitbucket](https://github.com/moghtech/komodo/issues/387#issuecomment-3240726344),
 Forgejo, Gitea, and many other git providers.
+
+Komodo doesn't put the token in the url: git gets it as an `Authorization` header in the environment of each command
+which reaches the remote, so it isn't saved in the clone (see [Encryption limitations](../setup/encryption.md#limitations)).
+This needs git 2.23 or newer on the host.
 
 ### Fields
 

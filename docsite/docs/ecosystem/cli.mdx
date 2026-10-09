@@ -13,32 +13,60 @@ This way, it inherits the Core database config in order to easily perform backup
 ### Examples
 
   - `km --help`
+  - `km ls stacks -d` lists the Stacks which are down, `km ps -s 'prod-*'` the running containers on the matching Servers.
+    The filters apply to every resource, and the matches are listed 50 (containers 100) per `--page`.
   - `km deploy stack my-stack`
   - `km run action my-action -y`
   - `km database backup`
   - `km db restore`
   - `km set var MY_VAR my_value -y`
+  - `km set var MY_SECRET --secret true` asks for the value (hidden), `... --secret true -y < value.txt` reads it from stdin
   - `km update build my-build "version=1.19.0&branch=release"`
   - `km x commit my-sync`
   - `km set user mbecks super-admin true`
-  - `km set user mbecks password "temp-password"`
+  - `km set user mbecks password` asks for the new password (hidden, twice)
   - `km ssh my-server`
   - `km connect my-server bash -n my-session`
   - `km exec my-container bash`
   - `km attach my-container -s my-server`
   - `km encryption-key generate --out encryption.key` ([Encryption](../setup/encryption.md))
-  - `km encryption-key id file:/config/keys/encryption.key`
+  - `km encryption-key id file:/config/keys/encryption.key`, or `km encryption-key id` to type / pipe in the key
   - `km x rotate-encryption-key` ([Rotate while Core runs](../setup/encryption.md#rotate-while-core-runs))
   - `km key gen` generates a Core / Periphery private key and shows its public key.
   - `km key compute file:/config/keys/core.key` shows the public key of a private key file.
     Without an argument (or with `-`) it reads the private key from stdin, eg. `km key compute < core.key`,
     so the key doesn't show in the process list or shell history. `periphery key compute` works the same.
 
+### Secrets
+
+`km` never takes a secret as the value of a command line argument: while it runs, every user of the host can read its
+arguments (`ps`, `/proc/<pid>/cmdline`), and the shell keeps them in its history. This covers the api secret
+(`km x ... --secret`), user passwords, the values of secret Variables, swarm secret data, the target database
+password / uri of `km database copy`, onboarding private keys and encryption keys. Their arguments say where to read
+the secret from instead:
+
+- `-`: from stdin. On a terminal, `km` asks for it without showing what is typed (a new password or secret twice).
+  Otherwise it reads what is piped in, eg. `km set user admin password -y < password.txt`.
+- `file:/path/to/file`: from a file.
+
+One trailing line ending (as `echo` and editors add) is dropped. Leaving out a password, a Variable value,
+swarm secret data or an encryption key reads it from stdin as well. A secret given as the argument itself is refused
+(a Variable value only for a secret Variable, a database uri only with credentials).
+
+The api secret can also come from `KOMODO_CLI_SECRET_FILE` (or `KOMODO_CLI_SECRET` / `secret` in the config file),
+and the `km database copy` target from `KOMODO_CLI_DATABASE_TARGET_PASSWORD_FILE` / `KOMODO_CLI_DATABASE_TARGET_URI_FILE`.
+Without an api secret anywhere, `km` asks for it on a terminal.
+
+`km update <resource> <name> <update>` takes `-` as the update to read it from stdin, for an update which holds a secret
+(eg. `webhook_secret`), and only prints the names of the fields it changes before asking to continue.
+
 ### Terminals
 
-All terminal commands share the same disconnect shortcut: press **Alt+Q** to end the session.
+All terminal commands share the same disconnect shortcut: press **Alt+Q** to leave the session.
 The session itself stays running and will keep the history if you connect again, or connect from a
-different device.
+different device. Terminals send Alt+Q as `Esc q` (Linux and Windows terminals, tmux, and macOS terminals with
+"Use Option as Meta key"), or as `œ` with the default Option key on macOS: `km` detaches on either, when it is the last
+thing typed. `km` exits with `1` when the connection fails rather than being closed.
 
 #### SSH / Connect
 
@@ -119,6 +147,9 @@ You can alias a docker run command:
 alias km='docker run --rm -v $HOME/.config/komodo:/config ghcr.io/moghtech/komodo-cli:2 km'
 km config
 ```
+
+The image is distroless (Debian 13), with its CA certificates to verify an https Core. For a Core with a certificate
+from a private CA, mount a PEM bundle holding it (and any other CAs `km` needs) and point `SSL_CERT_FILE` at it.
 
 ### Configure
 

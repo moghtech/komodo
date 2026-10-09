@@ -50,8 +50,10 @@ Due to its larger size and relative unimportance, the `Stats` collection (contai
 is not included in dated backups. Just latest Stats are maintained at the top level of the backup folder.
 
 In order to prevent unbounded growth, the backup process implements a pruning feature which will ensure
-only the most recent 14 backup folders are kept. To change this number, set `max_backups` (`KOMODO_CLI_MAX_BACKUPS`)
+only the most recent 14 complete backup folders are kept (see below). To change this number, set `max_backups` (`KOMODO_CLI_MAX_BACKUPS`)
 in `core.config.toml`, `komodo.cli.toml`, or in the Core container environment.
+Prune only touches the dated backup folders (named like `2025-08-12_03-00-01`): anything else in the backups folder,
+like the `.stfolder` of a sync tool or the `lost+found` of a dedicated disk, is left alone.
 
 Each collection is written to `<Collection>.gz.tmp` first, and renamed to `<Collection>.gz` once complete.
 A backup which fails to write, compress or sync a file:
@@ -60,8 +62,19 @@ A backup which fails to write, compress or sync a file:
 - doesn't prune old backups,
 - never truncates an existing file, like the `Stats.gz` of the previous backup.
 
-A failed backup can leave its dated folder with only the collections which finished.
-`km database restore` without `--restore-folder` restores the newest folder, so check it before restoring.
+Once every collection is backed up, the backup marks its dated folder complete: it writes a `COMPLETE` file
+(listing the documents backed up per collection) last. A failed backup leaves its folder with only the collections
+which finished, and without the mark:
+
+- `km database restore` without `--restore-folder` restores the newest complete backup (and logs which).
+  An incomplete folder is only restored when given with `--restore-folder`, with a warning.
+- Pruning keeps the newest `max_backups` complete backups, and removes the folders older than them.
+  Incomplete folders don't count towards `max_backups`, and the ones newer than the oldest kept backup stay, to look into.
+- Only folders named like a backup (eg. `2025-08-12_03-00-01`) count. Other files and directories in the backups
+  folder (eg. `lost+found`, a `.stfolder` or `.git`) are left alone.
+
+Backups made before v2.4 have no mark: restore one of them with `--restore-folder`.
+Pruning removes them once `max_backups` marked backups exist.
 
 ```
 # Folder structure
@@ -70,6 +83,7 @@ A failed backup can leave its dated folder with only the collections which finis
 | | Action.gz
 | | Alerter.gz
 | | ...
+| | COMPLETE
 | 2025-08-13_03-00-01
 | 2025-08-14_03-00-01
 | ...
@@ -122,7 +136,7 @@ services:
   cli:
     image: ghcr.io/moghtech/komodo-cli
     ## Optionally specify a specific folder with `--restore-folder`,
-    ## otherwise restores the most recent backup.
+    ## otherwise restores the most recent complete backup.
     command: km database restore -y # --restore-folder 2025-08-14_03-00-01
     volumes:
       # Same mount to backup files as above

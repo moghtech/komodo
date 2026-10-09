@@ -38,6 +38,8 @@ All resources which depend on git repos / docker registries are able to use thes
 
 - Put scripts in git repos, and run them on a Server, or using a Builder.
 - Can build binaries, perform automation, really whatever you can think of.
+- Can be linked by Stacks, Builds and Resource Syncs as their source. **Write on a Repo which a Resource Sync links is equivalent
+  to Write on that Sync** (and so to Admin), see [Permissioning](configuration/permissioning.md).
 
 ## [Build](build)
 

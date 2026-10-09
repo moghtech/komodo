@@ -93,11 +93,25 @@ The Typescript client is also [published on NPM](https://www.npmjs.com/package/k
 ### Arguments
 
 The script gets its arguments as `ARGS`: the Action's configured `arguments`, with the arguments of the run request
-merged over them. A run triggered by a [webhook](webhooks.md) passes `WEBHOOK_BRANCH` and `WEBHOOK_BODY` (the webhook payload).
+merged over them. A run triggered by a [webhook](webhooks.md) passes `WEBHOOK_BRANCH` (the branch pushed to; with `__ANY__`, the
+whole ref of a push which isn't to a branch, eg. `refs/tags/v1`) and `WEBHOOK_BODY` (the webhook payload).
 
 [Variables and secrets](../configuration/variables.md) (`[[VARIABLE]]`) are interpolated into the Action's configured `arguments`
 and its script only. The arguments of a run request, and those a webhook passes, reach the script exactly as sent:
 a `[[SECRET]]` in them, eg. in a commit message, stays as written.
+
+### How Actions reach Core
+
+Each run's `komodo` client authenticates as the built in Action user (an admin), with a credential Core holds in memory for
+the length of the run. The client reaches Core on its **Action listener**: a second listener, on a loopback address only
+(`action_listen_address`, default `127.0.0.1` on a free port), which serves the Komodo API to Action runs and accepts
+nothing but these credentials. Core's public port refuses them, so a reverse proxy in front of Core can't pass them on,
+and a credential which leaks (eg. printed by the script) is of no use from another host. Core also adds the listener's ip
+to `NO_PROXY` for the script, so a proxy set for Core's own requests (`HTTP_PROXY`) never gets them.
+
+Code calling the API itself, rather than through `komodo`, gets the listener's url and the run's credential as
+`[[ACTION_API_URL]]`, `[[ACTION_API_KEY]]` and `[[ACTION_API_SECRET]]`. A client made with any other api key calls Core
+at its usual url.
 
 ### Action examples
 

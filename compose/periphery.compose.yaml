@@ -47,7 +47,7 @@ services:
       - keys:/config/keys
       ## Mount external docker socket
       - /var/run/docker.sock:/var/run/docker.sock
-      ## Allow Periphery to see processes outside of container
+      ## Allow Periphery to see processes and the host's network traffic outside of container
       - /proc:/proc
       ## Specify the Periphery agent root directory.
       ## Must be the same inside and outside the container,

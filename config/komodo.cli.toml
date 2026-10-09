@@ -33,7 +33,8 @@ aliases = ["d"] # Use `km -p d ...`
 host = "https://komodo.example.com"
 # Env: KOMODO_CLI_KEY
 key = "K-..."
-# Env: KOMODO_CLI_SECRET
+# Env: KOMODO_CLI_SECRET or KOMODO_CLI_SECRET_FILE
+# `km x ... --secret` takes `-` (stdin) or `file:/path`, never the secret itself.
 secret = "S-..."
 #
 # Env: KOMODO_CLI_BACKUPS_FOLDER
@@ -59,7 +60,7 @@ database.db_name = "komodo"
 #
 # DATABASE USED TO RESTORE / COPY TO
 # 
-## Env: KOMODO_CLI_DATABASE_TARGET_URI
+## Env: KOMODO_CLI_DATABASE_TARGET_URI or KOMODO_CLI_DATABASE_TARGET_URI_FILE
 database_target.uri = ""
 ## ==== * OR * ==== ##
 # Construct the address as mongodb://{username}:{password}@{address}
@@ -67,7 +68,7 @@ database_target.uri = ""
 database_target.address = "localhost:27017"
 ## Env: KOMODO_CLI_DATABASE_TARGET_USERNAME
 database_target.username = ""
-## Env: KOMODO_CLI_DATABASE_TARGET_PASSWORD
+## Env: KOMODO_CLI_DATABASE_TARGET_PASSWORD or KOMODO_CLI_DATABASE_TARGET_PASSWORD_FILE
 database_target.password = ""
 ## Env: KOMODO_CLI_DATABASE_TARGET_DB_NAME
 ## Default: komodo.

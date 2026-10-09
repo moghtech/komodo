@@ -75,13 +75,19 @@ services:
     restart: unless-stopped
     depends_on:
       - core
-    env_file: ./compose.env
+    ## Its own env file: compose.env holds Core's secrets, which would be readable
+    ## in Server terminals and Stack / Repo commands on this host.
+    env_file: ./periphery.env
+    environment:
+      ## From compose.env, which also uses them in this file.
+      PERIPHERY_ROOT_DIRECTORY: ${PERIPHERY_ROOT_DIRECTORY:-/etc/komodo}
+      TZ: ${TZ:-Etc/UTC}
     volumes:
       ## Attach the Core / Periphery communication keys
       - keys:/config/keys
       ## Mount external docker socket
       - /var/run/docker.sock:/var/run/docker.sock
-      ## Allow Periphery to see processes outside of container
+      ## Allow Periphery to see processes and the host's network traffic outside of container
       - /proc:/proc
       ## Specify the Periphery agent root directory.
       ## All your configs / repos must be children of this directory for Periphery to be able to see it.

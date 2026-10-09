@@ -172,6 +172,11 @@ Sessions older than `reauthentication_window_seconds` (default `900`, 15 minutes
 so a leaked session token is not enough to take over an account. `0` disables the check.
 Api keys have no login, so they can never make these changes to their own user's account, whatever the window.
 
+Admins minting **lasting credentials** with a login token need a recent login too: `CreateServiceUser`,
+`CreateApiKeyForServiceUser`, `CreateLocalUser` and `CreateOnboardingKey` answer an older session with
+`403 Reauthentication required`, so a stolen or forgotten admin session can't mint a credential which outlives it.
+Api keys and Action runs, which have no login, make them as before.
+
 A token from [token exchange](#token-exchange) (`/auth/token`, or `ExchangeExternalForJwt` without 2FA) counts as a login
 **when the provider authenticated the user**: the provider token's `auth_time`, else its `iat`, not the time of the exchange.
 Exchanging an old ID token again doesn't make a recent login. Identity providers with single sign-on can issue fresh tokens
@@ -227,7 +232,7 @@ Your reverse proxy should set `X-FORWARDED-HOST` header to your Komodo Core doma
 
 ## Trusted Proxies
 
-Komodo Core uses the real client ip for auth rate limiting and for api key / user CIDR whitelists.
+Komodo Core uses the real client ip for auth rate limiting and for api key CIDR whitelists.
 The `X-Forwarded-For` / `X-Real-IP` headers set by your reverse proxy are only trusted when the
 connecting peer is a trusted proxy. By default this is loopback and private ranges (RFC 1918 / ULA),
 which covers a reverse proxy on the same host or container network.
@@ -373,8 +378,8 @@ Configuration can still be passed in environment variables, and will take preced
 :::
 
 :::warning
-The bundled compose files pass `compose.env` to Core, and every variable set there, **even to an empty value**,
-replaces the same setting in the config file. Comment out the lines in `compose.env` of the settings you move into the config file.
+The bundled compose files pass `compose.env` to Core, and every variable set there replaces the same setting in the config file.
+Comment out the lines in `compose.env` of the settings you move into the config file. (A variable left empty counts as not set.)
 :::
 
 ### Config Files
@@ -396,10 +401,20 @@ replaces the same setting in the config file. Comment out the lines in `compose.
 - **Older names.** Some fields have an older name which still works, eg. `[mongo]` for `[database]`, and `id` / `secret` for
   `github_oauth.client_id` / `client_secret`. Use one name per field across your files: a field given by both names fails to parse.
 
-Environment variables override the config files. A list in a variable is comma separated, and the entries are trimmed,
-with empty ones dropped: `KOMODO_LOCK_LOGIN_CREDENTIALS_FOR="demo, admin"` locks `demo` and `admin`.
-When both the old and the current name of a variable are set, eg. `KOMODO_MONGO_ADDRESS` and `KOMODO_DATABASE_ADDRESS`,
-the old one is ignored with a warning.
+Environment variables override the config files. Each field's variable is named on its `Env:` line in the
+[config file](https://github.com/moghtech/komodo/blob/main/config/core.config.toml): `KOMODO_` and the field's path in uppercase.
+
+- **Lists** are comma separated, and the entries are trimmed, with empty ones dropped:
+  `KOMODO_LOCK_LOGIN_CREDENTIALS_FOR="demo, admin"` locks `demo` and `admin`.
+- **Files.** Every variable can be given as a file holding its value instead (eg. a docker secret), with `_FILE` appended to its name:
+  `KOMODO_DATABASE_PASSWORD_FILE=/run/secrets/db_password`. The file's contents are trimmed, and it wins over the variable.
+  `KOMODO_ENCRYPTION_KEY_FILE` / `KOMODO_LAST_ENCRYPTION_KEY_FILE` name the key file Core reads (and creates) itself, as `file:<path>`.
+- **Blank is unset.** A variable set to nothing but spaces or commas (eg. `KOMODO_TITLE=`, a compose file's `${TITLE:-}`) counts as not set,
+  so the config file's value stays. The security header variables (`KOMODO_X_FRAME_OPTIONS`, ...) are the exception: set empty, the header is left out.
+- **Values** are read like the config files': booleans and numbers trimmed, booleans in any case (`TRUE`). A value which doesn't parse
+  stops Core, with an error naming the variable, never the value.
+- **Older names.** When both the old and the current name of a variable are set, eg. `KOMODO_MONGO_ADDRESS` and `KOMODO_DATABASE_ADDRESS`,
+  the old one is ignored with a warning. `TZ` sets the timezone while `KOMODO_TIMEZONE` isn't set.
 
 Periphery loads its config files the same way, see [Passing config files](./connect-servers.mdx#passing-config-files).
 

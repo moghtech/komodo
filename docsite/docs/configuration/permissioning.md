@@ -33,6 +33,13 @@ An `Action` executes its user-provided code with an API key for the built-in `Ac
 
 Only admins can create these two resource types, and only admins can grant Write on them, so both gates are already in admin hands. Just treat granting Write here as promoting the user, rather than as scoped access to a single resource.
 
+**Write on a `Repo` which a `Resource Sync` links is equivalent to Write on that Sync**, so to Admin as well.
+The Sync reads its files from wherever the Repo points: its git provider, account, repository, branch and commit,
+which Write on the Repo changes. Linking the Repo needs Read and `Attach` on it, checked for the user saving the Sync,
+but later changes to the Repo are not checked against the Sync. Grant Write on a Repo a Sync links only to users you would
+give Write on the Sync, or set the repository on the Sync itself instead of linking a shared Repo.
+Builds and Stacks linking a Repo follow it the same way, at lower stakes: they build or deploy what the Repo points to.
+
 **Execute** permission is narrower. It only runs whatever an admin has already configured.
 :::
 

@@ -196,6 +196,9 @@ While that file doesn't exist, Periphery **trusts the first Core to log in**, an
 Cores with another key are refused from then on. To trust another Core, put its public key in that file
 (or set `core_public_keys`), and restart Periphery.
 
+`core_public_keys` set but empty (`PERIPHERY_CORE_PUBLIC_KEYS=`, eg. from an undefined compose variable, or
+`core_public_keys = ""`) stops Periphery at startup: remove it to use the default, or set Core's key.
+
 :::warning
 For a Periphery which accepts inbound connections (installed without `--core-address`, or an [AWS Builder](../build.md#aws-ec2-builder)),
 the first client to reach port `8120` is trusted as Core. Give Periphery Core's public key up front
@@ -212,7 +215,10 @@ Core's public key is on the Komodo **Settings** page, and Core logs it on startu
 | Periphery | Container      | `/config/keys/periphery.key`           |
 | Periphery | Systemd        | `${root_directory}/keys/periphery.key` |
 
-Keys can also be specified inline in config instead of as file paths.
+Keys can also be specified inline in config instead of as file paths. An inline key (also the contents of a
+`KOMODO_PRIVATE_KEY_FILE` / `PERIPHERY_PRIVATE_KEY_FILE`) must be PKCS#8, PEM or base64 DER as `km key gen`,
+`periphery key gen` and `openssl genpkey -algorithm X25519` write it, or exactly 32 raw bytes:
+a shorter value would make a guessable key, and stops Core / Periphery at startup.
 In the Periphery container, set its key with `PERIPHERY_PRIVATE_KEY` (or `PERIPHERY_PRIVATE_KEY_FILE`) on the container,
 as the image's environment overrides `private_key` in a config file.
 
@@ -224,8 +230,12 @@ Unlike the key pairs, it can't be regenerated without losing those secrets. See 
 ### Automatic key rotation
 
 Komodo supports automatic rotation of the Periphery key pairs.
-When triggered, already connected Periphery agents generate a new key pair and send the public key to Komodo Core,
-which updates its expected public key for that server.
+When triggered, already connected Periphery agents generate a new key pair (kept beside the key file, as `<key file>.next`)
+and send its public key to Komodo Core, which accepts it next to the current one. Only then Periphery switches to the new key,
+and Core drops the previous one once Periphery confirmed (or logged in with the new key). So a rotation which fails midway
+(a lost response, a database error, Core or Periphery restarting) leaves the Server reachable, and the next rotation completes it.
+The private key never leaves Periphery. A Periphery whose private key is given inline (not a key file) isn't rotated.
+Core and Periphery rotate keys only when both run v2.4 or newer: otherwise the rotation fails, changing nothing.
 
 Each Server has an `auto_rotate_keys` setting (default: `true`) that controls whether it participates in the bulk `RotateAllServerKeys` operation.
 You can also rotate keys for individual servers at any time through the API or UI.
@@ -302,8 +312,11 @@ Before v2.4, these were skipped with a warning, which could leave Periphery with
 Blank files and files with only comments are fine.
 :::
 
-Environment variables override the config files. A list in a variable is comma separated, and the entries are trimmed,
-with empty ones dropped, eg. `PERIPHERY_ALLOWED_IPS="10.0.0.1, 10.0.10.0/24"`.
+Environment variables override the config files, by the same rules as [Core's](./advanced.mdx#config-files):
+a list in a variable is comma separated, and the entries are trimmed, with empty ones dropped, eg. `PERIPHERY_ALLOWED_IPS="10.0.0.1, 10.0.10.0/24"`.
+Every variable can be given as a file holding its value with `_FILE` appended to its name (eg. `PERIPHERY_PASSKEYS_FILE`).
+A variable set to nothing but spaces or commas counts as not set, except `PERIPHERY_HEALTH_FILE` (empty disables the health file)
+and `PERIPHERY_CORE_PUBLIC_KEYS` (blank stops Periphery, see [Core's public key](#cores-public-key)).
 When both the old and the current name of a variable are set, eg. `PERIPHERY_DISABLE_CONTAINER_EXEC` and
 `PERIPHERY_DISABLE_CONTAINER_TERMINALS`, the old one is ignored with a warning.
 `[secrets]`, `[[git_provider]]` and `[[image_registry]]` can only be set in config files.

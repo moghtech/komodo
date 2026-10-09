@@ -98,8 +98,8 @@ and only generates a missing file when nothing on the database is encrypted yet 
 
 :::warning
 Set a raw key (`KOMODO_ENCRYPTION_KEY` / `KOMODO_LAST_ENCRYPTION_KEY`) only in the Core service's `environment:`, or pass it as a
-[compose secret](#docker-compose-secret). **Never put it in `compose.env`**: the bundled compose files pass `compose.env` to Periphery as well,
-where it can be read from the container environment, including from Server terminals.
+[compose secret](#docker-compose-secret). **Never put it in `compose.env` or `periphery.env`**: the compose files before v2.4 passed `compose.env`
+to Periphery as well (now Periphery gets `periphery.env`), where it can be read from the container environment, including from Server terminals.
 :::
 
 On startup, Core logs the id of the key it is using: `Encryption key id: 5f3c...`.
@@ -232,11 +232,15 @@ After switching an existing install, check that the `Encryption key id` didn't c
 
 Some secrets stay readable outside of Core by design. Keep them in mind when giving out permissions:
 
-- **Git provider tokens are saved in every clone.** Core (in its `repo_directory`, default `/repo-cache`) and Periphery
-  clone repos with the git provider token in the remote url, so it is saved in plaintext in each clone's `.git/config`.
-  Anyone who can read the files of a clone can read the token, such as users with `Terminal` access on the Server,
-  the commands Stacks, Repos and Builds run there, and containers which mount the clone directory.
-  Core doesn't read or write files inside `.git` for users, but Periphery doesn't check.
+- **Git provider tokens are handed to git, not saved in clones.** Core (in its `repo_directory`, default `/repo-cache`) and Periphery
+  give git the token as an `Authorization` header in the environment of each command which reaches the remote (clone, fetch, pull, push),
+  scoped to the repo's url. It is not written to the clone's `.git/config` (where a Docker build whose context is the clone
+  would ship it into the image), nor put on the git command line (which every local user can read in `ps`).
+  While such a git command runs, its environment is readable by the same OS user (Periphery's) and root, eg. from a `Terminal` on the Server.
+  Clones made before v2.4 keep the token in their remote url until Komodo pulls them next, which rewrites the url without it.
+  For clones Komodo no longer pulls, re-clone them or run `git remote set-url origin <url without the token>` in them.
+  The commands run in a clone (On Clone / On Pull, Terminals) don't get the token: a `git pull` or `git submodule update`
+  of a private repo there needs credentials of its own.
   Use tokens with only the access Komodo needs, such as fine grained tokens scoped to the repos.
 - **Periphery doesn't restrict file paths.** Periphery writes, reads and deploys the files of every Stack and Build,
   repo based ones included, at the configured paths (`run_directory` / `file_paths`, env and config files, `build_path` / `dockerfile_path`),
@@ -259,8 +263,8 @@ Some secrets stay readable outside of Core by design. Keep them in mind when giv
 Before touching any encrypted value, Core checks that it has the keys the database needs.
 
 - If a `<key file>.next` exists, a [rotation while Core runs](#rotate-while-core-runs) was interrupted. Core completes it before loading the keys:
-  it keeps the key file's key at `<key file>.old` and renames `.next` onto the key file. If another Core process sharing the key files is rotating
-  the key right now, Core waits for it to finish instead. Core refuses to start if one of these files can't be read,
+  it keeps the key file's key at `<key file>.old` and renames `.next` onto the key file. If another process sharing the key files is rotating
+  the key right now (eg. the Core container being replaced, which hasn't stopped yet), Core waits for it to finish instead. Core refuses to start if one of these files can't be read,
   or if `<key file>.old` holds a key that values on the database still need. In that case, move that file elsewhere and configure it as `last_encryption_key`.
   If completing the rotation replaced the key kept at `<key file>.old`, the startup warning names it, so you can make sure a copy is kept with older database backups.
 - If the database holds values encrypted with a key which is not `encryption_key`, `last_encryption_key`,
@@ -301,7 +305,7 @@ With the default `encryption_key = "file:/config/keys/encryption.key"`, the rota
 
 1. Brings every value under the current key first, as the startup sweep does. If a value would still need a previous key after this,
    for example because it failed to decrypt, the rotation is refused, since step 3 may replace the only copy of that key.
-2. Locks `encryption.key.lock`, so no other Core process sharing the key files changes them at the same time, and checks that `encryption.key`
+2. Locks `encryption.key.lock`, so no other process sharing the key files (eg. a Core starting up) changes them at the same time, and checks that `encryption.key`
    still holds the key Core is using and can be replaced. Then generates a new key, and writes it to `encryption.key.next`.
 3. Keeps the current key at `encryption.key.old`, replacing the key an earlier rotation kept there.
 4. Renames `encryption.key.next` onto `encryption.key`. From here Core encrypts with the new key, and still decrypts values under the old one.
@@ -350,16 +354,14 @@ After the rotation:
   so keep a copy with those backups. On startup, Core loads it as a previous key, and logs whether any values still need it.
   Only delete it once those backups are no longer needed, and a Core restart has logged `No values remain encrypted with the previous encryption key`.
   **The next rotation replaces it**, so copy it off before rotating again. The rotation Update says when it replaced a key.
-- **Restart the other Core replicas** that share the key file, right away and before any further rotation. They keep the old key in memory until they restart,
-  so they can't decrypt values under the new key, and keep encrypting with the old one.
 
 The rotation is refused, and the key stays the same, when:
 
 - `encryption_key` is a key given directly, not a `file:` path (or `KOMODO_ENCRYPTION_KEY_FILE`). Rotate [through the config](#rotate-through-the-config) instead.
 - The database holds values under a key Core doesn't know, or values still need a previous key after step 1. The error names the key ids and fields.
-- Another rotation is already running, in this Core or in another Core process sharing the key files.
+- Another rotation is already running, in this Core or in another process sharing the key files (eg. a Core starting up).
 - `encryption.key.next` is left from an interrupted rotation. Restart Core to complete it.
-- The key file no longer holds the key Core is using, for example because another replica rotated it. Restart Core first.
+- The key file no longer holds the key Core is using, for example because it was replaced outside Core. Restart Core first.
 - The key file is mounted on its own, see below.
 - The key file is a symlink. Replacing the link would leave the file it points to with the previous key: set `encryption_key` to the real path (the error names it) and restart Core first.
   A key file managed outside Core, such as a Kubernetes Secret (mounted as symlinks), is rotated [through the config](#rotate-through-the-config) instead.

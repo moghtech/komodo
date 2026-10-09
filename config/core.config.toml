@@ -17,12 +17,16 @@
 ## out here, so a mounted file can use either name. A field given by both of its
 ## names in the merged config fails to parse.)
 
-## Most fields can also be configured using environment variables.
-## Environment variables will override values set in this file.
-## A variable which is set, even to an empty value, overrides the field. With the
-## bundled compose files, this includes every variable left in `compose.env`.
+## Most fields can also be configured using environment variables, named on the field's
+## `Env:` line. Environment variables will override values set in this file.
+## Every variable can also be given as a file holding its value (eg. a docker secret):
+## KOMODO_TITLE_FILE=/run/secrets/title for KOMODO_TITLE. The file wins over the variable.
+## A blank variable (empty, or only spaces or commas) counts as not set: the value of
+## the config file stays. Only the security header variables (KOMODO_X_FRAME_OPTIONS, ...)
+## can be set empty, which leaves the header out.
 ## Lists are comma separated, eg. KOMODO_OIDC_ALLOWED_GROUPS="users, admins".
 ## Spaces around the entries are trimmed, and empty entries dropped.
+## A value which doesn't parse stops Core, with an error naming the variable (never the value).
 
 ## Values in config files can read environment variables with `${VARIABLE}`.
 
@@ -65,7 +69,7 @@ bind_ip = "[::]"
 
 ## Which connecting peers are trusted to set the real client ip through
 ## the `X-Forwarded-For` / `X-Real-IP` headers, ie the reverse proxies in front of Core.
-## The client ip is used for auth rate limiting and api key / user CIDR whitelists.
+## The client ip is used for auth rate limiting and api key CIDR whitelists.
 ## Every trusted proxy must append to (or overwrite) X-Forwarded-For, not only set
 ## X-Real-IP (only read without X-Forwarded-For): otherwise clients can choose their ip.
 ##  - Empty (default): trust loopback and private ranges (RFC 1918 / ULA),
@@ -84,6 +88,9 @@ trusted_proxies = []
 ## Default private key to use with Noise handshake to authenticate with Periphery agents.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Core will generate and write new key to the path.
+## A key given inline (also the contents of KOMODO_PRIVATE_KEY_FILE) must be PKCS#8,
+## PEM or base64 DER as `km key gen` / `openssl genpkey -algorithm X25519` write it,
+## or exactly 32 raw bytes: a shorter value would make a guessable key, and stops Core.
 ## Env: KOMODO_PRIVATE_KEY or KOMODO_PRIVATE_KEY_FILE
 ## Default: file:/config/keys/core.key
 private_key = "file:/config/keys/core.key"
@@ -119,7 +126,7 @@ encryption_key = "file:/config/keys/encryption.key"
 ## Default: None
 # last_encryption_key = "file:/config/keys/encryption.old.key"
 
-## Default accepted public key to allow Periphery to connect.
+## Default accepted public keys to allow Periphery to connect.
 ## If not provided, Periphery -> Core connected Servers must
 ## configure accepted public keys individually.
 ##
@@ -127,9 +134,9 @@ encryption_key = "file:/config/keys/encryption.key"
 ##
 ## Note: If used, the public key can still be overridden on individual Servers / Builders
 ##
-## Env: KOMODO_PERIPHERY_PUBLIC_KEY
+## Env: KOMODO_PERIPHERY_PUBLIC_KEYS (comma separated; the older KOMODO_PERIPHERY_PUBLIC_KEY works too)
 ## Default: None
-# periphery_public_key = "file:/config/keys/periphery.pub"
+# periphery_public_keys = ["file:/config/keys/periphery.pub"]
 
 ## Deprecated, no longer used. Servers which Periphery asks for the legacy
 ## passkey login use their own passkey (Server config), there is no global fallback.
@@ -205,6 +212,17 @@ repo_directory = "/repo-cache"
 ## Default: /action-cache
 action_directory = "/action-cache"
 
+## The address of Core's Action listener: a second listener, on a loopback
+## address only, which serves the Komodo API to the scripts of Action runs.
+## The credential Core hands each run is only accepted there, never on the
+## public `port`, so a reverse proxy in front of Core can't pass it on, and one
+## which leaks is of no use from another host. Port 0 picks a free port each
+## time Core starts. Core refuses to start with an address which isn't loopback.
+## Docs: https://komo.do/docs/automate/procedures#how-actions-reach-core
+## Env: KOMODO_ACTION_LISTEN_ADDRESS
+## Default: 127.0.0.1:0
+action_listen_address = "127.0.0.1:0"
+
 ## The directory of the built UI which Core serves (inside the container).
 ## There shouldn't be a need to change this.
 ## Env: KOMODO_UI_PATH
@@ -241,10 +259,9 @@ internet_interface = ""
 ## The password will be hashed and stored in the db for login comparison.
 ##
 ## NOTE:
-## Komodo has no API to recover account logins, but if this happens you can doctor the database using Mongo Compass.
-## Create a new Komodo user (Sign Up button), login to the database with Compass, note down your old users username and _id.
-## Then delete the old user, and update the new user to have the same username and _id. 
-## Make sure to set `enabled: true` and maybe `admin: true` on the new user as well, while using Compass.
+## To recover a login, run `km` with the database config (eg. `docker exec -it komodo-core km ...` in the Core container):
+## `km set user <username> password` sets a new password (asked for, hidden), `km set user <username> clear2fa`
+## removes the user's 2FA methods, and `km set user <username> super-admin` makes them a super admin.
 ##
 ## Env: KOMODO_LOCAL_AUTH
 ## Default: false
@@ -312,6 +329,8 @@ disable_non_admin_create = false
 
 ## Normally users can update their username / password using the API.
 ## This will disable this ability for specific users or all users.
+## A locked user can't end the account's sessions either (an admin can):
+## on a shared account (eg. a demo), it would log everyone using it out.
 ## Example:
 ##  - `lock_login_credentials_for = []` will allow all users to update username / password.
 ##  - `lock_login_credentials_for = ["demo"]` will block the demo user from doing so.
@@ -324,7 +343,8 @@ lock_login_credentials_for = []
 ## Passing nothing or an empty string will cause one to be generated on every startup.
 ## This means users will have to log in again if Komodo restarts.
 ## Use a random secret of at least 32 bytes, eg. `openssl rand -hex 32`:
-## anyone who knows it can issue tokens for any user.
+## anyone who knows it can issue tokens for any user. Core refuses to start
+## with a shorter one.
 ## Env: KOMODO_JWT_SECRET or KOMODO_JWT_SECRET_FILE
 ## Default: empty string, meaning a random secret will be generated at startup.
 jwt_secret = ""
@@ -342,6 +362,9 @@ jwt_ttl = "1-day"
 ## so a leaked session token is not enough to take over an account.
 ## 0 disables the check. API keys, having no login, can never make
 ## changes to their own user's logins, whatever this is set to.
+## Admin writes minting lasting credentials (CreateServiceUser,
+## CreateApiKeyForServiceUser, CreateLocalUser, CreateOnboardingKey) need the
+## same recent login when made with a login token. API keys and Actions make them as before.
 ## A token from token exchange (`/auth/token`, `ExchangeExternalForJwt`) counts
 ## from when the provider authenticated the user (its `auth_time`, else its `iat`),
 ## not from the exchange. Providers with single sign-on can issue fresh tokens for
@@ -562,6 +585,10 @@ github_oauth.enabled = false
 ##   is shared with every other service trusting the platform.
 ## - Prefer claims which can't be renamed or reused, eg. Github's `repository_id`
 ##   over `repository`, and keep wildcards narrow.
+## - Every rule must match a claim besides the ones every accepted token has
+##   (iss, aud, exp, iat, nbf, jti), with a pattern other than `*`: matching the
+##   audience alone accepts everybody's tokens on a public platform. Core refuses to
+##   start with an issuer the Login settings would refuse.
 ## - `keys`: `{ source = "Discovery", params = {} }` (default), `{ source = "JwksUri", params = "https://..." }`,
 ##   or `{ source = "Static", params = "<jwks json>" }` for issuers Core can't reach.
 ##
@@ -606,6 +633,9 @@ github_oauth.enabled = false
 ## mitigating brute force attacks.
 ## Passwords, 2FA codes, passkeys and webhook secrets are limited strictly:
 ## a burst of concurrent attempts can't go past the limit either.
+## Failed webhooks count apart, per client IP and resource: a stale or
+## misconfigured webhook from a git host blocks only its own resource's
+## webhooks, not the host's others (nor the logins behind the same IP).
 ## Failed token exchanges (`/auth/token`) count too. Hosted CI runners
 ## share ips, so keep the limit generous if workloads come from them.
 ## Separately, after 10 wrong TOTP / recovery codes within 15 minutes,
@@ -633,7 +663,7 @@ auth_rate_limit_window_seconds = 15
 ## Starting a login needs no credentials but holds a login session
 ## (see 'max_sessions'), so this keeps a flood of login starts from
 ## pushing out the logins of other users.
-## Refused starts get 429, browsers are sent back to the login page.
+## A refused start is sent back to the login page with the error.
 ## Logged in users beginning a link or a passkey / TOTP enrollment
 ## (which also hold a login session) are limited per user instead:
 ## 10 at once, refilling over the same window.
@@ -724,8 +754,11 @@ referrer_policy = "strict-origin-when-cross-origin"
 ## Env: KOMODO_CONTENT_SECURITY_POLICY
 ## Default: ""
 ##
-## Example:
-## `default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'`
+## A policy the UI works under (mogh_ui's README explains each source):
+## `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'`
+## Mantine and the editor set inline styles, the TOTP QR code is a `data:` image,
+## provider avatars and supporter branding icons are https images, the editor
+## runs `blob:` workers. A stricter `default-src 'self'` alone renders the UI unstyled.
 content_security_policy = ""
 
 ##################

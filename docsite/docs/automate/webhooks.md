@@ -30,7 +30,7 @@ https://<HOST>/listener/<AUTH_TYPE>/<RESOURCE_TYPE>/<ID_OR_NAME>/<EXECUTION>
 | Repo | `/pull`, `/clone`, `/build` |
 | Stack | `/deploy`, `/refresh` |
 | Resource Sync | `/sync`, `/refresh` |
-| Procedure / Action | Branch name to listen for (e.g. `/main`), or `/__ANY__` for all branches. |
+| Procedure / Action | Branch name to listen for (e.g. `/main`), or `/__ANY__` for every push (tags included). A branch with `/` works both as the copied URL encodes it (`/release%2F2.4`) and as is (`/release/2.4`), eg. behind a proxy which decodes `%2F`. |
 
 ## Setting Up a Webhook
 

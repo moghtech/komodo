@@ -4,13 +4,16 @@
 now bundled with its own MongoDB wire protocol gateway, so Komodo can connect to it directly in a single container without a separate FerretDB service.
 It can also be run on some systems which [do not support MongoDB](https://github.com/moghtech/komodo/issues/59).
 
-1. Copy `komodo/documentdb.compose.yaml` and `komodo/compose.env` to your host:
+1. Copy `komodo/documentdb.compose.yaml`, `komodo/compose.env` and `komodo/periphery.env` to your host:
 ```bash
 wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/documentdb.compose.yaml && \
-  wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/compose.env
+  wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/compose.env && \
+  wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/periphery.env
 ```
 2. Edit the variables in `komodo/compose.env`. Before the first start, change the database credentials and
    `KOMODO_INIT_ADMIN_PASSWORD`, and set `KOMODO_HOST`. To use [webhooks](../automate/webhooks.md), set `KOMODO_WEBHOOK_SECRET`.
+   `compose.env` is Core's environment, `komodo/periphery.env` the Periphery container's: keep Core's secrets out of it,
+   as Server terminals and Stack / Repo commands on this host run with Periphery's environment.
 3. Deploy using command:
 
 ```bash

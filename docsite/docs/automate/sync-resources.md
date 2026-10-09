@@ -16,10 +16,34 @@ The UI will display the computed sync actions and only execute them upon manual 
 Or the sync execution git webhook may be configured on the git repo to
 automatically execute syncs upon pushes to the configured branch.
 
+:::warning
+A Sync which links a Komodo **Repo** reads its files from wherever that Repo points (its git provider, account, repository,
+branch and commit), which anyone with **Write on the Repo** can change. So Write on a linked Repo is equivalent to Write on the Sync,
+which is equivalent to Admin (see [Permissioning](../configuration/permissioning.md)). Give Write on such a Repo only to users
+you would give Write on the Sync, or set the repository on the Sync itself.
+:::
+
 ## Commit to Syncs
 
 If the Sync is pointing to just a single file, you can enable "Managed Mode" to allow Core to write the updates you made in UI _back to the file_.
 This works no matter where the files are located, and will create a commit to your git repository for repo based files.
+
+## Delete mode
+
+With `delete` (always on in managed mode), running the Sync also deletes the resources it includes which its files no longer declare,
+and with `include_variables` / `include_user_groups` the Variables / User Groups. Deleting a Deployment or Stack destroys its containers first.
+The deletes run after every create and update, in reverse dependency order, before the deploys.
+
+- **Files which declare nothing don't delete everything.** When the files declare nothing the Sync manages (an empty file,
+  a file renamed or moved away from the `resource_path`, an empty directory, or UI contents left empty), a delete pass would delete
+  everything the Sync includes. The run refuses the delete pass instead and logs why, whether it was started from the UI, a webhook,
+  a schedule, a Procedure, an Action or `km`, and the pending view shows the same error. Set `allow_empty_delete` on the Sync
+  to let it delete everything it includes.
+- A Sync with its files in a repo or on the Core host needs a `resource_path`: without one it reads nothing, which is a file error.
+- **Deletes and deploys wait for a run without failures.** When a create or update fails, the run holds the deletes
+  and the deploys back, and logs it as an error ("deletes held back: 1 create / update failure"). A renamed or moved resource is
+  "declare the new one, drop the old one": when the new one fails to create, the old one (and its containers) stays.
+  Fix the failure and run the Sync again to apply them.
 
 ## Secrets in sync files
 

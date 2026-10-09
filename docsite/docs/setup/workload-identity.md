@@ -92,7 +92,7 @@ of issuers removed from the config file.
 
 The tokens of a workload user are also checked against its rule on every request: they are refused (`401`) once the rule
 or its issuer is removed or disabled, or no longer makes an admin user an admin, even before the user itself is updated
-(eg. when that failed, or the change was made on another Core replica, which this Core sees within 30 seconds).
+(eg. when that failed, or the change was made directly on the database, which Core sees within 30 seconds).
 
 If updating the users of an issuer fails (eg. the database is unreachable on startup, or while the issuer is saved),
 Core keeps running, but refuses the tokens and token exchanges of that issuer's workload users with `503`
@@ -103,9 +103,6 @@ until its users are updated, so an update whose request is cut short is complete
 
 - These `503`s don't count against the [auth rate limit](advanced.mdx#auth-rate-limiting) of the client's ip,
   except for token exchanges, whose failures always count.
-- The `503` refusal only applies on the Core replica where updating the users failed. Other replicas still refuse the tokens
-  of removed or disabled rules, and admin users of rules which no longer make them admins (within 30 seconds, see above),
-  but go on accepting the others with the UserGroups they had until that Core's retry (or the rule's next token exchange) updates them.
 
 ## GitHub Actions
 

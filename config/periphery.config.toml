@@ -13,11 +13,17 @@
 ## file will be located either in `/etc/komodo/periphery.config.toml`,
 ## or for user installs, `$HOME/.config/komodo/periphery.config.toml`.
 
-## Most fields can also be configured using environment variables.
-## Environment variables will override values set in this file.
-## A variable which is set, even to an empty value, overrides the field.
+## Most fields can also be configured using environment variables, named on the field's
+## `Env:` line. Environment variables will override values set in this file,
+## and command line arguments override both.
+## Every variable can also be given as a file holding its value (eg. a docker secret):
+## PERIPHERY_PASSKEYS_FILE=/run/secrets/passkeys for PERIPHERY_PASSKEYS. The file wins.
+## A blank variable (empty, or only spaces or commas) counts as not set: the value of
+## the config file stays. PERIPHERY_HEALTH_FILE set empty disables the health file,
+## and PERIPHERY_CORE_PUBLIC_KEYS set blank stops Periphery (see `core_public_keys`).
 ## Lists are comma separated, eg. PERIPHERY_ALLOWED_IPS="10.0.0.1, 10.0.10.0/24".
 ## Spaces around the entries are trimmed, and empty entries dropped.
+## A value which doesn't parse stops Periphery, with an error naming the variable (never the value).
 ## The Periphery image sets PERIPHERY_PRIVATE_KEY and PERIPHERY_HEALTH_FILE,
 ## so `private_key` and `health_file` in a config file don't apply in the container.
 
@@ -89,6 +95,11 @@ disable_terminals = false
 disable_container_terminals = false
 
 ## How often Periphery polls the host for system stats, like CPU / memory usage.
+## Network ingress / egress count the host's physical interfaces only (not loopback,
+## bridges, container / VM links, tunnels, bonds or VLANs, told apart by name), read from
+## the network namespace of the host's init: in the Periphery container, this needs the
+## host's /proc mounted (`/proc:/proc`, as in the bundled compose file), without it the
+## numbers are the Periphery container's own traffic.
 ## To effectively disable polling, set this to something like 1-hr.
 ## Env: PERIPHERY_STATS_POLLING_RATE
 ## Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html
@@ -136,6 +147,9 @@ exclude_disk_mounts = []
 ## The private key used with the Noise handshake.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Periphery will generate and write new key to the path.
+## A key given inline (also the contents of PERIPHERY_PRIVATE_KEY_FILE) must be PKCS#8,
+## PEM or base64 DER as `periphery key gen` / `openssl genpkey -algorithm X25519` write it,
+## or exactly 32 raw bytes: a shorter value would make a guessable key, and stops Periphery.
 ## Env: PERIPHERY_PRIVATE_KEY or PERIPHERY_PRIVATE_KEY_FILE
 ## Default: "file:${root_directory}/keys/periphery.key"
 ## The Periphery image sets PERIPHERY_PRIVATE_KEY="file:/config/keys/periphery.key" (matching
@@ -155,6 +169,8 @@ exclude_disk_mounts = []
 ## With the inbound server on, whoever reaches it first is trusted as that first Core:
 ## set Core's key here, or let only Core reach the port until it has connected.
 ## (With the inbound server on, a `file:` key set here must exist, or Periphery doesn't start.)
+## Set but empty (`core_public_keys = ""`, or `PERIPHERY_CORE_PUBLIC_KEYS=` from an undefined
+## compose variable) stops Periphery at startup: remove it to use the default.
 # core_public_keys = "MCowBQYDK2VuAyEATZgrjGHeF0KJUe0+n77+qAWOg3YzEzXOmQWaRgO3OGQ=, file:/path/to/key2.pub"
 
 ## Deprecated. Legacy v1 compatibility.

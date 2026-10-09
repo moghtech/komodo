@@ -24,6 +24,13 @@ export default function ComposeAndEnv({
           language="bash"
         />
       </TabItem>
+      <TabItem value="periphery.env">
+        <RemoteCodeFile
+          title="https://github.com/moghtech/komodo/blob/main/compose/periphery.env"
+          url="https://raw.githubusercontent.com/moghtech/komodo/main/compose/periphery.env"
+          language="bash"
+        />
+      </TabItem>
     </Tabs>
   );
 }
