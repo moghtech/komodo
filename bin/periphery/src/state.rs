@@ -88,8 +88,9 @@ impl CorePublicKeys {
     // Pins the key of the first Core which connects,
     // while no key is pinned yet.
     self.maybe_write(public_key).await;
-    let keys = self.keys.load();
-    keys.is_empty() || keys.iter().any(|pk| pk.as_str() == public_key)
+    // Fails closed: with no key pinned (eg. the first Core's key
+    // didn't parse, so nothing was pinned), no Core is accepted.
+    self.keys.load().iter().any(|pk| pk.as_str() == public_key)
   }
 
   async fn maybe_write(&self, public_key: &str) {
@@ -120,7 +121,11 @@ impl CorePublicKeys {
       self.refresh();
       return;
     }
-    match public_key.write_pem_async(path).await {
+    let written = match resolve_pin_path(path) {
+      Ok(resolved) => public_key.write_pem_async(resolved).await,
+      Err(e) => Err(e),
+    };
+    match written {
       Ok(()) => {
         self.refresh();
         let message = format!(
@@ -148,6 +153,21 @@ impl CorePublicKeys {
     }
   }
 
+  /// Writes `public_key` to the pin file `path` (where it points,
+  /// see [resolve_pin_path]), holding the pin lock (a first Core
+  /// pinned meanwhile can't be overwritten unseen), and reloads the
+  /// keys.
+  pub async fn write_pin(
+    &self,
+    path: &Path,
+    public_key: &SpkiPublicKey,
+  ) -> anyhow::Result<()> {
+    let _pin = self.pin_lock.lock().await;
+    public_key.write_pem_async(resolve_pin_path(path)?).await?;
+    self.refresh();
+    Ok(())
+  }
+
   pub fn refresh(&self) {
     let config = periphery_config();
     let Some(core_public_keys_spec) = config.core_public_keys_spec()
@@ -158,11 +178,20 @@ impl CorePublicKeys {
     let core_public_keys = core_public_keys_spec
       .iter()
       .flat_map(|public_key| {
-        if let Some(path) = public_key.strip_prefix("file:") {
+        // pki's own `file:` rule, which `SpkiPublicKey::from_spec`
+        // reads specs with: the path trimmed.
+        let path = mogh_pki::key_spec_path(public_key)
+          .inspect_err(|e| {
+            error!("{e:#}");
+            std::process::exit(1)
+          })
+          .ok()
+          .flatten();
+        if let Some(path) = path {
           match SpkiPublicKey::from_file(PkiKind::Mutual, path) {
             Ok(public_key) => Some(public_key),
             Err(e) => {
-              if pins_first_core(config, Path::new(path)) {
+              if pins_first_core(config, path) {
                 // Written when the first Core connects.
                 warn!(
                   "No Core public key is pinned at {path:?} yet: the first Core to log in (in either direction) is trusted, and its key pinned there. To pin Core's key up front, write it there, or set 'core_public_keys' (PERIPHERY_CORE_PUBLIC_KEYS) | {e:#}"
@@ -189,6 +218,89 @@ impl CorePublicKeys {
       .collect::<Vec<_>>();
     self.keys.store(Arc::new(core_public_keys));
     self.to_write.store(Arc::new(to_write));
+  }
+}
+
+/// The pin file a Core key rotation writes the new key of the Core
+/// whose key was `previous` to: the `file:` entry of `spec` (the
+/// `core_public_keys` in use) holding `previous`. A Periphery trusting
+/// several Cores (a pin file each) keeps the other Cores' pins. Only
+/// when no file holds it (eg. Core was pinned in memory as the file
+/// couldn't be written), the first `file:` entry which doesn't exist
+/// yet: the pin of a first Core.
+///
+/// Without `previous` (Cores before v2.4 don't send it), only a single
+/// pin file is unambiguous.
+pub fn rotation_pin(
+  spec: &[String],
+  previous: Option<&SpkiPublicKey>,
+) -> anyhow::Result<PathBuf> {
+  let files = spec
+    .iter()
+    .filter_map(|entry| mogh_pki::key_spec_path(entry).ok().flatten())
+    .map(PathBuf::from)
+    .collect::<Vec<_>>();
+  let in_config = || {
+    anyhow!(
+      "The Core public key of this Periphery is set in its config ('core_public_keys'), not in a file it can update: add the new key there"
+    )
+  };
+  let Some(previous) = previous else {
+    return match files.as_slice() {
+      [file] => Ok(file.clone()),
+      [] => Err(in_config()),
+      _ => Err(anyhow!(
+        "Core didn't send the key it replaces (Core before v2.4), and this Periphery pins Core keys in several files ({files:?}): upgrade Core, or add the new key to the file of this Core"
+      )),
+    };
+  };
+  if let Some(file) = files.iter().find(|file| {
+    SpkiPublicKey::from_file(PkiKind::Mutual, file)
+      .is_ok_and(|pinned| pinned == *previous)
+  }) {
+    return Ok(file.clone());
+  }
+  let pinned_inline = spec
+    .iter()
+    .filter(|entry| {
+      mogh_pki::key_spec_path(entry).is_ok_and(|path| path.is_none())
+    })
+    .any(|entry| {
+      SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, entry)
+        .is_ok_and(|pinned| pinned == *previous)
+    });
+  if pinned_inline {
+    return Err(in_config());
+  }
+  files.into_iter().find(|file| !file.exists()).ok_or_else(|| {
+    anyhow!(
+      "None of the Core public key files of this Periphery holds the key of the Core rotating it: add the new key to the file of this Core"
+    )
+  })
+}
+
+/// Where the pin file `path` is written: `path` itself while nothing
+/// is there (the first Core's pin), else the file it resolves to,
+/// absolute and with every symlink followed (mogh_pki's rule for key
+/// files). A pin is written through a temporary file renamed over
+/// the path, which over a symlink (eg. from the config directory into
+/// a volume) would replace the link with a file of its own and leave
+/// the previous Core key where the link points: a Periphery set up
+/// again with the link would trust the previous key. A link to a file
+/// which doesn't exist is an error.
+fn resolve_pin_path(path: &Path) -> anyhow::Result<PathBuf> {
+  match std::fs::symlink_metadata(path) {
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      Ok(path.to_path_buf())
+    }
+    Err(e) => Err(e).with_context(|| {
+      format!("Failed to read the Core public key pin {path:?}")
+    }),
+    Ok(_) => std::fs::canonicalize(path).with_context(|| {
+      format!(
+        "Failed to resolve the Core public key pin {path:?}: a symlink must point to an existing file"
+      )
+    }),
   }
 }
 
@@ -407,7 +519,32 @@ pub fn build_cancel_cache() -> &'static CancelCache {
 
 #[cfg(test)]
 mod tests {
+  use mogh_pki::EncodedKeyPair;
+
   use super::*;
+
+  fn core_public_keys_with(
+    keys: Vec<SpkiPublicKey>,
+  ) -> CorePublicKeys {
+    CorePublicKeys {
+      keys: ArcSwap::new(Arc::new(keys)),
+      to_write: Default::default(),
+      pin_lock: Default::default(),
+    }
+  }
+
+  /// No pinned key is no Core accepted, not any.
+  #[tokio::test]
+  async fn an_empty_pinned_list_accepts_no_core() {
+    let core = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let other = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let none = core_public_keys_with(Vec::new());
+    assert!(!none.is_valid(core.public.as_str()).await);
+    assert!(!none.is_valid("").await);
+    let pinned = core_public_keys_with(vec![core.public.clone()]);
+    assert!(pinned.is_valid(core.public.as_str()).await);
+    assert!(!pinned.is_valid(other.public.as_str()).await);
+  }
 
   #[test]
   fn which_missing_core_public_keys_pin_the_first_core() {
@@ -457,6 +594,74 @@ mod tests {
       ..Default::default()
     };
     assert!(!pins_first_core(&inbound_configured, &missing));
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// A pin file which is a symlink (eg. from the config directory into
+  /// a volume) is written where it points: the link stays, so a
+  /// Periphery set up again with it reads the new Core key, not the
+  /// one the link would still point to.
+  #[tokio::test]
+  async fn a_symlinked_pin_is_written_where_it_points() {
+    let dir = std::env::temp_dir().join(format!(
+      "komodo_periphery_symlinked_pin_test_{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (volume, config) = (dir.join("volume"), dir.join("config"));
+    std::fs::create_dir_all(&volume).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let key =
+      || EncodedKeyPair::generate(PkiKind::Mutual).unwrap().public;
+    let (old, new) = (key(), key());
+    let target = volume.join("core.pub");
+    old.write_pem_sync(&target).unwrap();
+    let link = config.join("core.pub");
+    std::os::unix::fs::symlink("../volume/core.pub", &link).unwrap();
+
+    core_public_keys_with(vec![old.clone()])
+      .write_pin(&link, &new)
+      .await
+      .unwrap();
+    assert_eq!(
+      std::fs::read_link(&link).unwrap(),
+      Path::new("../volume/core.pub")
+    );
+    assert_eq!(
+      SpkiPublicKey::from_file(PkiKind::Mutual, &target).unwrap(),
+      new
+    );
+    // Nothing was written beside the link.
+    assert_eq!(std::fs::read_dir(&config).unwrap().count(), 1);
+
+    // A link to a file which doesn't exist is an error, and stays.
+    let dangling = config.join("dangling.pub");
+    std::os::unix::fs::symlink("../volume/missing.pub", &dangling)
+      .unwrap();
+    assert!(
+      core_public_keys_with(Vec::new())
+        .write_pin(&dangling, &new)
+        .await
+        .is_err()
+    );
+    assert!(
+      std::fs::symlink_metadata(&dangling)
+        .unwrap()
+        .file_type()
+        .is_symlink()
+    );
+
+    // Nothing there yet (the first Core's pin): written as given.
+    let first = config.join("first.pub");
+    core_public_keys_with(Vec::new())
+      .write_pin(&first, &new)
+      .await
+      .unwrap();
+    assert_eq!(
+      SpkiPublicKey::from_file(PkiKind::Mutual, &first).unwrap(),
+      new
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
   }

@@ -11,18 +11,13 @@ use command::{
 };
 use environment::read_env_files;
 use formatting::format_serror;
-use interpolate::Interpolator;
-use komodo_client::{
-  entities::{
-    all_logs_success,
-    docker::stack::SwarmStack,
-    stack::{
-      AdditionalEnvFile, ComposeFile, ComposeService,
-      StackServiceNames,
-    },
-    update::Log,
+use komodo_client::entities::{
+  all_logs_success,
+  docker::stack::SwarmStack,
+  stack::{
+    AdditionalEnvFile, ComposeFile, ComposeService, StackServiceNames,
   },
-  parsers::parse_multiline_command,
+  update::Log,
 };
 use mogh_resolver::Resolve;
 use periphery_client::api::{
@@ -33,11 +28,10 @@ use shell_escape::unix::escape;
 use tracing::Instrument as _;
 
 use crate::{
-  config::periphery_config,
   helpers::push_extra_args,
   stack::{
-    maybe_login_registry, maybe_wrap_command, validate_files,
-    wrapper_include, write::write_stack,
+    ComposeWrapper, StackRun, maybe_login_registry, prepare_stack,
+    run_deploy_hook, validate_files,
   },
   state::docker_client,
 };
@@ -117,52 +111,26 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
 
     let mut res = DeployStackResponse::default();
 
-    let mut interpolator =
-      Interpolator::new(None, &periphery_config().secrets);
-    // Only interpolate Stack. Repo interpolation will be handled
-    // by the CloneRepo / PullOrCloneRepo call.
-    interpolator
-      .interpolate_stack(&mut stack)?
-      .push_logs(&mut res.logs);
-    replacers.extend(interpolator.secret_replacers);
-
-    let (run_directory, env_file_path) = match write_stack(
-      &stack,
+    let Some(StackRun {
+      run_directory,
+      env_file_path,
+    }) = prepare_stack(
+      &mut stack,
       repo.as_ref(),
       git_token,
-      replacers.clone(),
+      &mut replacers,
       &mut res,
       args,
     )
-    .await
-    {
-      Ok(res) => res,
-      Err(e) => {
-        res
-          .logs
-          .push(Log::error("Write Stack", format_serror(&e.into())));
-        return Ok(res);
-      }
+    .await?
+    else {
+      return Ok(res);
     };
 
     // From here on, as things have run on the host (the stack files
     // written, the pre deploy hook, the stack taken down), a failure
     // goes in the logs rather than returning Err, which would only
     // carry its message and lose the logs of what ran.
-
-    // Canonicalize the path to ensure it exists, and is the cleanest path to the run directory.
-    let run_directory = match run_directory.canonicalize().context(
-      "Failed to validate run directory on host after stack write (canonicalize error)",
-    ) {
-      Ok(run_directory) => run_directory,
-      Err(e) => {
-        res.logs.push(Log::error(
-          "Validate Run Directory",
-          format_serror(&e.into()),
-        ));
-        return Ok(res);
-      }
-    };
 
     validate_files(&stack, &run_directory, &mut res).await;
     if !all_logs_success(&res.logs) {
@@ -183,17 +151,10 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
     let last_project_name = stack.project_name(false);
     let project_name = stack.project_name(true);
 
-    // Parse wrapper configuration once for reuse
-    let compose_cmd_wrapper =
-      parse_multiline_command(&stack.config.compose_cmd_wrapper);
-    let wrapper_include = wrapper_include(
-      &stack.config.compose_cmd_wrapper_include,
-      &compose_cmd_wrapper,
-      "deploy",
-    );
+    let wrapper = ComposeWrapper::new(&stack, "deploy");
 
     let untracked_env_files = untracked_env_files(
-      env_file_path,
+      env_file_path.as_deref(),
       &stack.config.additional_env_files,
     );
     // Periphery's own values of the docker CLI variables, to put
@@ -217,10 +178,8 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
 
     // The commands are put together before the pre deploy hook,
     // so a configuration which can't work fails before anything runs.
-    let (config_command, config_in_shell) = match maybe_wrap_command(
+    let (config_command, config_in_shell) = match wrapper.wrap(
       format!("{source_env_files}docker stack config -c {file_args}"),
-      &compose_cmd_wrapper,
-      &wrapper_include,
       "config",
     ) {
       Ok((command, wrapped)) => {
@@ -248,12 +207,8 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       }
     };
     // Apply compose cmd wrapper if configured
-    let deploy_command = match maybe_wrap_command(
-      deploy_command,
-      &compose_cmd_wrapper,
-      &wrapper_include,
-      "deploy",
-    ) {
+    let deploy_command = match wrapper.wrap(deploy_command, "deploy")
+    {
       Ok((command, _)) => command,
       Err(log) => {
         res.logs.push(log);
@@ -261,30 +216,18 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       }
     };
 
-    // Pre deploy
-    if !stack.config.pre_deploy.is_none() {
-      let pre_deploy_path =
-        run_directory.join(&stack.config.pre_deploy.path);
-      let span = info_span!("ExecutePreDeploy");
-      if let Some(log) = run_komodo_command_with_sanitization(
-        "Pre Deploy",
-        &stack.config.pre_deploy.command,
-        CommandOptions::default().path(pre_deploy_path.as_path()),
-        if stack.config.pre_deploy.shell_mode {
-          KomodoCommandMode::Shell
-        } else {
-          KomodoCommandMode::Multiline
-        },
-        &replacers,
-      )
-      .instrument(span)
-      .await
-      {
-        res.logs.push(log);
-        if !all_logs_success(&res.logs) {
-          return Ok(res);
-        }
-      };
+    if let Some(log) = run_deploy_hook(
+      "Pre Deploy",
+      &stack.config.pre_deploy,
+      &run_directory,
+      &replacers,
+    )
+    .await
+    {
+      res.logs.push(log);
+      if !all_logs_success(&res.logs) {
+        return Ok(res);
+      }
     }
 
     // `docker stack deploy` has no `--env-file`, it interpolates the
@@ -294,7 +237,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
     // Read after the pre deploy hook, which may write them.
     let env = match read_env_files(&env_file_paths(
       &run_directory,
-      env_file_path,
+      env_file_path.as_deref(),
       &stack.config.additional_env_files,
     )) {
       Ok(env) => env,
@@ -446,26 +389,16 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       }
     }
 
-    if res.deployed && !stack.config.post_deploy.is_none() {
-      let post_deploy_path =
-        run_directory.join(&stack.config.post_deploy.path);
-      let span = info_span!("ExecutePostDeploy");
-      if let Some(log) = run_komodo_command_with_sanitization(
+    if res.deployed
+      && let Some(log) = run_deploy_hook(
         "Post Deploy",
-        &stack.config.post_deploy.command,
-        CommandOptions::default().path(post_deploy_path.as_path()),
-        if stack.config.post_deploy.shell_mode {
-          KomodoCommandMode::Shell
-        } else {
-          KomodoCommandMode::Multiline
-        },
+        &stack.config.post_deploy,
+        &run_directory,
         &replacers,
       )
-      .instrument(span)
       .await
-      {
-        res.logs.push(log);
-      };
+    {
+      res.logs.push(log);
     }
 
     Ok(res)
@@ -624,7 +557,42 @@ async fn remove_stack(
 
 #[cfg(test)]
 mod tests {
+  use komodo_client::entities::stack::{Stack, StackConfig};
+  use uuid::Uuid;
+
   use super::*;
+
+  /// The Swarm deploy shares the preparation with ComposeUp: a run
+  /// directory missing after the write is the same logged failure.
+  #[tokio::test]
+  async fn a_missing_run_directory_is_logged() {
+    let stack = Stack {
+      name: String::from("komodo-k5-4-swarm-missing-run-directory"),
+      config: StackConfig {
+        files_on_host: true,
+        run_directory: String::from("missing"),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let args = crate::api::Args {
+      core: String::from("test"),
+      id: Uuid::new_v4(),
+    };
+    let res = DeploySwarmStack {
+      stack,
+      repo: None,
+      git_token: None,
+      registry_token: None,
+      replacers: Vec::new(),
+    }
+    .resolve(&args)
+    .await
+    .unwrap();
+    let last = res.logs.last().unwrap();
+    assert_eq!(last.stage, "Validate Run Directory");
+    assert!(!res.deployed);
+  }
 
   fn env_file(path: &str, track: bool) -> AdditionalEnvFile {
     AdditionalEnvFile {

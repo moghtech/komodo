@@ -1,5 +1,7 @@
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use komodo_client::entities::config::periphery::Command;
+use komodo_client::entities::{
+  config::periphery::Command, logger::LOG_APP,
+};
 use tracing::Instrument;
 
 use crate::{
@@ -22,9 +24,8 @@ mod stats;
 mod terminal;
 
 async fn app() -> anyhow::Result<()> {
-  dotenvy::dotenv().ok();
   let config = config::periphery_config();
-  mogh_logger::init(&config.logging)?;
+  mogh_logger::init(config.logging.with_app(LOG_APP))?;
 
   let startup_span = info_span!("PeripheryStartup");
 
@@ -101,15 +102,27 @@ async fn app() -> anyhow::Result<()> {
   Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+  dotenvy::dotenv().ok();
+  let runtime = tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .build()?;
   // Handle `periphery key gen` and `periphery key compute [file:<path> | -]`
   // (compute reads the private key from stdin by default).
   if let Some(Command::Key { command }) = &periphery_args().command {
-    return mogh_pki::cli::handle(command, mogh_pki::PkiKind::Mutual)
-      .await;
+    return runtime.block_on(mogh_pki::cli::handle(
+      command,
+      mogh_pki::PkiKind::Mutual,
+    ));
   }
+  // The config loads with blocking I/O (a `cicada:` source fetches it
+  // with a blocking http client), which must not run on the async
+  // runtime: loaded here, outside of it.
+  let _ = config::periphery_config();
+  runtime.block_on(run())
+}
 
+async fn run() -> anyhow::Result<()> {
   let mut term_signal = tokio::signal::unix::signal(
     tokio::signal::unix::SignalKind::terminate(),
   )?;

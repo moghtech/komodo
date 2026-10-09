@@ -13,6 +13,7 @@ use shell_escape::unix::escape;
 pub mod compose;
 pub mod config;
 pub mod image;
+pub mod rotation;
 pub mod secret;
 pub mod stack;
 pub mod stats;

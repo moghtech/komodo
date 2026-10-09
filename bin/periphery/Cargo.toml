@@ -25,9 +25,10 @@ transport.workspace = true
 encoding.workspace = true
 command.workspace = true
 mogh_config.workspace = true
-mogh_logger.workspace = true
+mogh_logger = { workspace = true, features = ["init"] }
 mogh_cache.workspace = true
 mogh_pki.workspace = true
+mogh_rate_limit.workspace = true
 git.workspace = true
 # mogh
 mogh_error = { workspace = true, features = ["axum"] }
@@ -49,6 +50,7 @@ colored.workspace = true
 tracing.workspace = true
 bollard.workspace = true
 sysinfo.workspace = true
+libc.workspace = true
 dotenvy.workspace = true
 anyhow.workspace = true
 rustls.workspace = true
@@ -59,7 +61,6 @@ strum.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap.workspace = true
-envy.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 hex.workspace = true

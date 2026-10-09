@@ -1,9 +1,7 @@
 use std::time::Duration;
 
 use anyhow::anyhow;
-use encoding::{
-  CastBytes as _, Decode as _, Encode as _, WithChannel,
-};
+use encoding::{CastBytes as _, Decode as _, Encode as _};
 use mogh_resolver::Resolve;
 use periphery_client::transport::{
   EncodedRequestMessage, EncodedTransportMessage, RequestMessage,
@@ -173,21 +171,75 @@ fn answer_undelivered(
   }
 }
 
+/// Why this Periphery can't read a request: the request type, and
+/// whether this version doesn't know it, or can't read its params.
+/// Never the parse error's text when it quotes a value ("invalid type:
+/// string \"...\""): requests carry tokens and secrets.
+fn unreadable_request(
+  json: &[u8],
+  e: &serde_json::Error,
+) -> anyhow::Error {
+  #[derive(serde::Deserialize)]
+  struct RequestType {
+    #[serde(rename = "type")]
+    kind: String,
+  }
+  let version = env!("CARGO_PKG_VERSION");
+  let Ok(RequestType { kind }) = serde_json::from_slice(json) else {
+    return anyhow!(
+      "Periphery v{version} can't read the request: it isn't a Periphery request"
+    );
+  };
+  let error = e.to_string();
+  if error.starts_with(&format!("unknown variant `{kind}`")) {
+    return anyhow!(
+      "Periphery v{version} doesn't know the {kind} request: upgrade Periphery to the version of Core"
+    );
+  }
+  let detail = if error.starts_with("invalid type")
+    || error.starts_with("invalid value")
+  {
+    format!(
+      "a value of the wrong type at line {} column {}",
+      e.line(),
+      e.column()
+    )
+  } else {
+    error
+  };
+  anyhow!(
+    "Periphery v{version} can't read the {kind} request ({detail}): Core and Periphery versions may differ, upgrade Periphery to the version of Core"
+  )
+}
+
 fn handle_request(
   core: String,
   sender: Sender<EncodedTransportMessage>,
   message: EncodedRequestMessage,
 ) {
   tokio::spawn(async move {
-    let WithChannel {
-      channel,
-      data: request,
-    }: WithChannel<PeripheryRequest> =
-      match message.decode().and_then(RequestMessage::map_decode) {
-        Ok(res) => res,
+    let (channel, json) = match message.decode() {
+      Ok(message) => RequestMessage::into_parts(message),
+      // Without the channel, there is nobody to answer.
+      Err(e) => {
+        warn!("Failed to parse Request bytes | {e:#}");
+        return;
+      }
+    };
+    // Answered on its channel when it doesn't parse (eg. a request
+    // type added after this Periphery's version), rather than left for
+    // Core to time out on.
+    let request =
+      match serde_json::from_slice::<PeripheryRequest>(&json) {
+        Ok(request) => request,
         Err(e) => {
-          // TODO: handle:
-          warn!("Failed to parse Request bytes | {e:#}");
+          let e = unreadable_request(&json, &e);
+          warn!("{e:#}");
+          if let Err(e) =
+            sender.send_response(channel, (&e).encode()).await
+          {
+            error!("Failed to send response over channel | {e:#}");
+          }
           return;
         }
       };
@@ -217,4 +269,72 @@ fn handle_request(
       _ = ping_in_progress => {},
     }
   });
+}
+
+#[cfg(test)]
+mod tests {
+  use encoding::EncodedJsonMessage;
+  use uuid::Uuid;
+
+  use super::*;
+
+  fn error(json: &str) -> String {
+    let e =
+      serde_json::from_str::<PeripheryRequest>(json).unwrap_err();
+    unreadable_request(json.as_bytes(), &e).to_string()
+  }
+
+  #[test]
+  fn unreadable_requests_say_why_without_their_values() {
+    let e = error(r#"{"type":"PollSwarmStatusV9","params":{}}"#);
+    assert!(
+      e.contains("doesn't know the PollSwarmStatusV9 request"),
+      "{e}"
+    );
+    // A known request whose params changed type: never quoted.
+    let e = error(
+      r#"{"type":"CloneRepo","params":{"args":"hunter2-token","git_token":5}}"#,
+    );
+    assert!(e.contains("can't read the CloneRepo request"), "{e}");
+    assert!(!e.contains("hunter2"), "{e}");
+    assert!(error("[1, 2]").contains("isn't a Periphery request"));
+  }
+
+  /// The channel of a request which doesn't parse gets the error, so
+  /// Core doesn't wait for a response until it times out.
+  #[tokio::test]
+  async fn an_unreadable_request_is_answered_on_its_channel() {
+    let channel = Uuid::new_v4();
+    let message = RequestMessage::new(
+      channel,
+      EncodedJsonMessage::from_vec(
+        br#"{"type":"PollSwarmStatusV9","params":{}}"#.to_vec(),
+      ),
+    )
+    .encode();
+    let TransportMessage::Request(message) =
+      message.decode().unwrap()
+    else {
+      panic!("not a request");
+    };
+    let (sender, mut receiver) = transport::channel::channel();
+    handle_request(String::from("core"), sender, message);
+    let response =
+      tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let TransportMessage::Response(response) =
+      response.decode().unwrap()
+    else {
+      panic!("not a response");
+    };
+    let response = response.decode().unwrap().into_inner();
+    assert_eq!(response.channel, channel);
+    let e = response.data.decode().unwrap_err();
+    assert!(
+      format!("{e:#}").contains("doesn't know the PollSwarmStatusV9"),
+      "{e:#}"
+    );
+  }
 }

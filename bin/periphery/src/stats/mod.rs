@@ -10,6 +10,7 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use crate::{config::periphery_config, state::stats_client};
 
 mod mem;
+mod net;
 
 /// This should be called before starting the server in main.rs.
 /// Keeps the cached stats up to date
@@ -40,7 +41,7 @@ pub struct StatsClient {
   // the handles used to get the stats
   system: sysinfo::System,
   disks: sysinfo::Disks,
-  networks: sysinfo::Networks,
+  network: net::NetworkTraffic,
 }
 
 const BYTES_PER_GB: f64 = 1073741824.0;
@@ -51,7 +52,6 @@ impl Default for StatsClient {
   fn default() -> Self {
     let system = sysinfo::System::new_all();
     let disks = sysinfo::Disks::new_with_refreshed_list();
-    let networks = sysinfo::Networks::new_with_refreshed_list();
     let stats = SystemStats {
       polling_rate: periphery_config().stats_polling_rate,
       ..Default::default()
@@ -60,7 +60,7 @@ impl Default for StatsClient {
       info: get_system_information(&system),
       system,
       disks,
-      networks,
+      network: Default::default(),
       stats,
     }
   }
@@ -76,19 +76,14 @@ impl StatsClient {
       ProcessRefreshKind::everything().without_tasks(),
     );
     self.disks.refresh(true);
-    self.networks.refresh(true);
+    self.network.refresh();
   }
 
   pub fn get_system_stats(&self) -> SystemStats {
     let memory = mem::read(&self.system);
 
-    let mut network_ingress_bytes: u64 = 0;
-    let mut network_egress_bytes: u64 = 0;
-
-    for network in self.networks.values() {
-      network_ingress_bytes += network.received();
-      network_egress_bytes += network.transmitted();
-    }
+    let (network_ingress_bytes, network_egress_bytes) =
+      self.network.traffic();
 
     let load_avg = System::load_average();
 

@@ -1,38 +1,22 @@
-use std::path::PathBuf;
-
-use anyhow::Context;
-use komodo_client::entities::{
-  NoData, config::periphery::PeripheryConfig,
-};
-use mogh_pki::{PkiKind, SpkiPublicKey};
+use anyhow::{Context, anyhow};
+use komodo_client::entities::NoData;
+use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
 use mogh_resolver::Resolve;
 use periphery_client::api::keys::{
-  RotateCorePublicKey, RotatePrivateKey, RotatePrivateKeyResponse,
+  BeginPrivateKeyRotation, BeginPrivateKeyRotationResponse,
+  CommitPrivateKeyRotation, RotateCorePublicKey,
 };
 
 use crate::{
   config::periphery_config,
-  state::{core_public_keys, periphery_keys},
+  state::{core_public_keys, periphery_keys, rotation_pin},
 };
-
-/// The file the Core public key is pinned in, which a Core key
-/// rotation rewrites: the first `file:` entry of the spec in use.
-/// That includes the default pin of a Periphery -> Core connection
-/// (`keys/core.pub`): left out, such a Periphery kept the old key
-/// pinned and refused Core from then on.
-fn core_public_key_pin(config: &PeripheryConfig) -> Option<PathBuf> {
-  config
-    .core_public_keys_spec()?
-    .iter()
-    .find_map(|public_key| public_key.strip_prefix("file:"))
-    .map(PathBuf::from)
-}
 
 //
 
-impl Resolve<crate::api::Args> for RotatePrivateKey {
+impl Resolve<crate::api::Args> for BeginPrivateKeyRotation {
   #[instrument(
-    "RotatePrivateKey",
+    "BeginPrivateKeyRotation",
     skip_all,
     fields(
       id = args.id.to_string(),
@@ -42,11 +26,107 @@ impl Resolve<crate::api::Args> for RotatePrivateKey {
   async fn resolve(
     self,
     args: &crate::api::Args,
-  ) -> anyhow::Result<RotatePrivateKeyResponse> {
-    let public_key = periphery_keys().rotate().await?.into_inner();
-    info!("New Public Key: {public_key}");
-    Ok(RotatePrivateKeyResponse { public_key })
+  ) -> anyhow::Result<BeginPrivateKeyRotationResponse> {
+    let response = begin_rotation(periphery_keys())?;
+    info!(
+      "Began a key rotation, the next public key: {}",
+      response.next_public_key
+    );
+    Ok(response)
   }
+}
+
+impl Resolve<crate::api::Args> for CommitPrivateKeyRotation {
+  #[instrument(
+    "CommitPrivateKeyRotation",
+    skip_all,
+    fields(
+      id = args.id.to_string(),
+      core = args.core,
+      public_key = self.public_key,
+    )
+  )]
+  async fn resolve(
+    self,
+    args: &crate::api::Args,
+  ) -> anyhow::Result<NoData> {
+    commit_rotation(periphery_keys(), &self.public_key)?;
+    info!("New Public Key: {}", self.public_key);
+    Ok(NoData {})
+  }
+}
+
+/// [BeginPrivateKeyRotation] of `keys`: the next key pair is written
+/// beside the key file (`<key file>.next`, mogh_pki's two phase
+/// rotation), or the one a rotation which wasn't committed left there
+/// is resumed (its begin's response may not have reached Core). The
+/// key file, and the key in use, stay the current ones: a restart
+/// before the commit logs in with the key Core has.
+fn begin_rotation(
+  keys: &RotatableKeyPair,
+) -> anyhow::Result<BeginPrivateKeyRotationResponse> {
+  if !keys.rotatable() {
+    // A key given inline, which can't be rotated: its commit is
+    // the key in use, which changes nothing.
+    let public_key = keys.load().public.as_str().to_owned();
+    return Ok(BeginPrivateKeyRotationResponse {
+      next_public_key: public_key.clone(),
+      public_key,
+    });
+  }
+  finish_previous_rotation(keys)?;
+  let rotation = keys.begin_rotation()?;
+  Ok(BeginPrivateKeyRotationResponse {
+    public_key: rotation.previous().public.as_str().to_owned(),
+    next_public_key: rotation.candidate().public.as_str().to_owned(),
+  })
+  // Dropped uncommitted, the rotation leaves its next key in place
+  // for the commit (or the next begin) to resume.
+}
+
+/// [CommitPrivateKeyRotation] of `public_key` for `keys`: switches to
+/// the rotation's next key (the live key file is replaced, the key in
+/// use from then on), when `public_key` is that key. Committing the
+/// key in use is done already (a commit whose response didn't reach
+/// Core); any other key is refused, changing nothing.
+fn commit_rotation(
+  keys: &RotatableKeyPair,
+  public_key: &str,
+) -> anyhow::Result<()> {
+  let public_key =
+    SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, public_key)
+      .context("Invalid public key to commit")?;
+  if keys.load().public != public_key {
+    finish_previous_rotation(keys)?;
+    let rotation = keys.begin_rotation()?;
+    if rotation.candidate().public != public_key {
+      return Err(anyhow!(
+        "{public_key} is not the next key of this Periphery's key rotation, {}: begin the rotation again",
+        rotation.candidate().public
+      ));
+    }
+    rotation.commit()?;
+  }
+  // The previous key (`<key file>.old`) needs revoking nowhere: Core
+  // stored the new key before the commit, and accepts it from here.
+  // One which can't be removed now is by the next rotation.
+  if let Err(e) = keys.finish_rotation() {
+    warn!(
+      "Switched to the new key, but failed to remove the previous one | {e:#}"
+    );
+  }
+  Ok(())
+}
+
+/// Removes the previous key a commit left (it couldn't remove it):
+/// mogh_pki starts no rotation while one is waiting there.
+fn finish_previous_rotation(
+  keys: &RotatableKeyPair,
+) -> anyhow::Result<()> {
+  if keys.retired()?.is_some() {
+    keys.finish_rotation()?;
+  }
+  Ok(())
 }
 
 //
@@ -72,23 +152,31 @@ impl Resolve<crate::api::Args> for RotateCorePublicKey {
       &self.public_key,
     )
     .context("Invalid Core public key")?;
+    let previous = self
+      .previous_public_key
+      .as_deref()
+      .map(|previous| {
+        SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, previous)
+          .context("Invalid previous Core public key")
+      })
+      .transpose()?;
 
-    if let Some(path) = core_public_key_pin(periphery_config()) {
-      // Check equality at path before trying to rewrite.
-      match SpkiPublicKey::from_file(PkiKind::Mutual, &path) {
-        Ok(existing) if existing == public_key => {}
-        _ => public_key.write_pem_async(&path).await?,
-      }
-      core_public_keys().refresh();
+    // Already pinned, eg. a retried rotation.
+    if core_public_keys().load().contains(&public_key) {
+      return Ok(NoData {});
     }
 
-    // Keys pinned in the config itself can't be rewritten from
-    // here. Core is told, rather than answered as if its next login
-    // would be accepted.
-    let pinned = core_public_keys().load();
-    if !pinned.is_empty() && !pinned.contains(&public_key) {
+    let spec = periphery_config()
+      .core_public_keys_spec()
+      .unwrap_or_default();
+    let path = rotation_pin(&spec, previous.as_ref())?;
+    core_public_keys().write_pin(&path, &public_key).await?;
+
+    // Core is told if its next login wouldn't be accepted,
+    // rather than answered as if it would.
+    if !core_public_keys().load().contains(&public_key) {
       return Err(anyhow::anyhow!(
-        "The Core public keys of this Periphery are set in its config ('core_public_keys'), not in a file it can update: add the new key there"
+        "Wrote the new Core public key to {path:?}, but it isn't pinned after reloading the Core public keys"
       ));
     }
 
@@ -98,50 +186,179 @@ impl Resolve<crate::api::Args> for RotateCorePublicKey {
 
 #[cfg(test)]
 mod tests {
+  use std::path::{Path, PathBuf};
+
+  use komodo_client::entities::config::periphery::PeripheryConfig;
+  use mogh_pki::EncodedKeyPair;
+
   use super::*;
 
-  /// The pin a Core key rotation rewrites is the one the login
-  /// checks, also when it is the default of an outbound Periphery.
+  /// A key pair in a key file of its own, as Periphery's default.
+  fn key_file(name: &str) -> (PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!(
+      "komodo-periphery-key-rotation-{}-{name}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec =
+      format!("file:{}", dir.join("periphery.key").display());
+    (dir, spec)
+  }
+
+  fn load(spec: &str) -> RotatableKeyPair {
+    RotatableKeyPair::from_private_key_spec(PkiKind::Mutual, spec)
+      .unwrap()
+  }
+
+  /// Periphery keeps its key until the commit: a begin whose response
+  /// is lost, or a Core which never commits (its database write
+  /// failed), leave it logging in with the key Core has, also after
+  /// a restart. The commit switches, in memory and in the key file.
   #[test]
-  fn the_core_public_key_pin_follows_the_spec_in_use() {
-    // Periphery -> Core, no keys configured: the default pin.
+  fn the_key_changes_only_on_the_commit() {
+    let (dir, spec) = key_file("commit");
+    let keys = load(&spec);
+    let current = keys.load().public.clone();
+
+    let begun = begin_rotation(&keys).unwrap();
+    assert_eq!(begun.public_key, current.as_str());
+    assert_ne!(begun.next_public_key, begun.public_key);
+    assert_eq!(keys.load().public, current);
+    assert_eq!(load(&spec).load().public, current);
+    // Begun again (the response didn't arrive): the same next key.
+    assert_eq!(
+      begin_rotation(&keys).unwrap().next_public_key,
+      begun.next_public_key
+    );
+
+    // Another key isn't committed.
+    let other = key();
+    assert!(commit_rotation(&keys, other.as_str()).is_err());
+    assert_eq!(keys.load().public, current);
+
+    commit_rotation(&keys, &begun.next_public_key).unwrap();
+    assert_eq!(keys.load().public.as_str(), begun.next_public_key);
+    assert_eq!(
+      load(&spec).load().public.as_str(),
+      begun.next_public_key
+    );
+    assert!(!keys.rotation_pending());
+    // Committed again (the response didn't arrive): done already.
+    commit_rotation(&keys, &begun.next_public_key).unwrap();
+    assert_eq!(keys.load().public.as_str(), begun.next_public_key);
+
+    // The next rotation starts from the new key.
+    let next = begin_rotation(&keys).unwrap();
+    assert_eq!(next.public_key, begun.next_public_key);
+    assert_ne!(next.next_public_key, begun.next_public_key);
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// A Periphery restarted between the phases still holds the next
+  /// key Core stored, and commits it.
+  #[test]
+  fn a_restart_between_the_phases_keeps_the_next_key() {
+    let (dir, spec) = key_file("restart");
+    let begun = begin_rotation(&load(&spec)).unwrap();
+    let restarted = load(&spec);
+    assert_eq!(restarted.load().public.as_str(), begun.public_key);
+    commit_rotation(&restarted, &begun.next_public_key).unwrap();
+    assert_eq!(
+      load(&spec).load().public.as_str(),
+      begun.next_public_key
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// A private key given inline can't be rotated: its next key is
+  /// itself, whose commit changes nothing.
+  #[test]
+  fn an_inline_key_is_not_rotated() {
+    let pair = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let keys = load(pair.private());
+    let begun = begin_rotation(&keys).unwrap();
+    assert_eq!(begun.public_key, pair.public());
+    assert_eq!(begun.next_public_key, pair.public());
+    commit_rotation(&keys, pair.public()).unwrap();
+    assert!(commit_rotation(&keys, key().as_str()).is_err());
+    assert_eq!(keys.load().public.as_str(), pair.public());
+  }
+
+  fn key() -> SpkiPublicKey {
+    EncodedKeyPair::generate(PkiKind::Mutual).unwrap().public
+  }
+
+  fn file(path: &Path) -> String {
+    format!("file:{}", path.display())
+  }
+
+  /// The pin files are read with pki's spec rule: whitespace around
+  /// the spec or its path (a stray space in the env) is no part of
+  /// the path.
+  #[test]
+  fn pin_files_are_read_like_pki_specs() {
+    let spec = [String::from(" file: /config/keys/core.pub ")];
+    assert_eq!(
+      rotation_pin(&spec, None).unwrap(),
+      PathBuf::from("/config/keys/core.pub")
+    );
+  }
+
+  /// A Periphery trusting two Cores (a pin file each): a rotation
+  /// rewrites the pin of the Core rotating, never the other one.
+  #[test]
+  fn a_rotation_rewrites_the_pin_of_the_rotating_core() {
+    let dir = std::env::temp_dir()
+      .join(format!("komodo-rotation-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (core_a, core_b) = (key(), key());
+    let (pin_a, pin_b) =
+      (dir.join("core-a.pub"), dir.join("core-b.pub"));
+    core_a.write_pem_sync(&pin_a).unwrap();
+    core_b.write_pem_sync(&pin_b).unwrap();
+    let spec = [file(&pin_a), file(&pin_b)];
+
+    assert_eq!(rotation_pin(&spec, Some(&core_b)).unwrap(), pin_b);
+    assert_eq!(rotation_pin(&spec, Some(&core_a)).unwrap(), pin_a);
+    // An older Core, which doesn't say which key it replaces.
+    assert!(rotation_pin(&spec, None).is_err());
+    assert_eq!(rotation_pin(&[file(&pin_a)], None).unwrap(), pin_a);
+    // A key no pin holds, with every pin file in place.
+    assert!(rotation_pin(&spec, Some(&key())).is_err());
+
+    // A Core pinned inline: its pin is the config's.
+    let inline = [core_a.to_string(), file(&pin_b)];
+    assert!(rotation_pin(&inline, Some(&core_a)).is_err());
+    assert_eq!(rotation_pin(&inline, Some(&core_b)).unwrap(), pin_b);
+
+    // No file holds it, and a pin file doesn't exist yet (the first
+    // Core's pin, eg. kept in memory as it couldn't be written).
+    let pending = dir.join("core.pub");
+    let spec = [file(&pin_a), file(&pending)];
+    assert_eq!(rotation_pin(&spec, Some(&core_b)).unwrap(), pending);
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// The default pin, of a Periphery without 'core_public_keys'.
+  #[test]
+  fn the_default_pin_is_rotated() {
     let outbound = PeripheryConfig {
       core_addresses: vec![String::from("wss://komodo.example.com")],
-      root_directory: PathBuf::from("/etc/komodo"),
+      root_directory: PathBuf::from("/nonexistent/komodo"),
       ..Default::default()
     };
-    assert!(!outbound.server_enabled());
+    let spec = outbound.core_public_keys_spec().unwrap();
     assert_eq!(
-      core_public_key_pin(&outbound),
-      Some(PathBuf::from("/etc/komodo/keys/core.pub"))
+      rotation_pin(&spec, Some(&key())).unwrap(),
+      PathBuf::from("/nonexistent/komodo/keys/core.pub")
     );
-
-    // Configured keys: the first file among them.
-    let configured = PeripheryConfig {
-      core_public_keys: Some(vec![
-        String::from("MCowBQYDK2VuAyEA"),
-        String::from("file:/keys/a.pub"),
-        String::from("file:/keys/b.pub"),
-      ]),
-      ..outbound.clone()
-    };
     assert_eq!(
-      core_public_key_pin(&configured),
-      Some(PathBuf::from("/keys/a.pub"))
-    );
-    // Only inline keys: nothing to rewrite.
-    let inline = PeripheryConfig {
-      core_public_keys: Some(vec![String::from("MCowBQYDK2VuAyEA")]),
-      ..outbound
-    };
-    assert_eq!(core_public_key_pin(&inline), None);
-
-    // A Periphery server without keys has the default pin too.
-    let server = PeripheryConfig::default();
-    assert!(server.server_enabled());
-    assert_eq!(
-      core_public_key_pin(&server),
-      Some(PathBuf::from("/etc/komodo/keys/core.pub"))
+      rotation_pin(&spec, None).unwrap(),
+      PathBuf::from("/nonexistent/komodo/keys/core.pub")
     );
   }
 }

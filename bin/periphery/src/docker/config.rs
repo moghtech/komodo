@@ -3,19 +3,15 @@ use std::{fmt::Write, time::Duration};
 use anyhow::{Context, anyhow};
 use command::{CommandOptions, run_komodo_standard_command};
 use data_encoding::{BASE64, BASE64URL};
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use komodo_client::entities::{
-  all_logs_success,
-  docker::{
-    config::{SwarmConfigDetails, SwarmConfigListItem},
-    service::{SwarmService, SwarmServiceListItem},
-  },
+use komodo_client::entities::docker::{
+  config::{SwarmConfigDetails, SwarmConfigListItem},
+  service::SwarmServiceListItem,
 };
 use periphery_client::api::swarm::CreateSwarmConfig;
 use shell_escape::unix::escape;
 
 use super::{
-  secret::{rotation_tmp_name, switch_service_references},
+  rotation::{SwarmObject, rotate_swarm_object, service_files},
   *,
 };
 
@@ -186,30 +182,33 @@ pub async fn remove_swarm_configs(
   .await
 }
 
-pub async fn recreate_swarm_config(
-  config: &CreateSwarmConfig,
-  logs: &mut Vec<Log>,
-) -> anyhow::Result<()> {
-  let remove =
-    remove_swarm_configs([config.name.as_str()].into_iter()).await;
-  let success = remove.success;
-  logs.push(remove);
-  if !success {
-    return Ok(());
-  }
-  let log = create_swarm_config(config).await?;
-  logs.push(log);
-  Ok(())
-}
+impl SwarmObject for CreateSwarmConfig {
+  const KIND: &'static str = "config";
+  const SWITCH_STAGE: &'static str = "Switch Service Config";
 
-struct ServiceConfigFiles {
-  /// Service name
-  service: String,
-  /// Every file the service mounts the config as.
-  files: Vec<TaskSpecContainerSpecFile>,
+  fn name(&self) -> &str {
+    &self.name
+  }
+
+  fn renamed(&self, name: String) -> Self {
+    CreateSwarmConfig {
+      name,
+      ..self.clone()
+    }
+  }
+
+  async fn create(&self) -> anyhow::Result<Log> {
+    create_swarm_config(self).await
+  }
+
+  async fn remove(name: &str) -> Log {
+    remove_swarm_configs([name].into_iter()).await
+  }
 }
 
 impl DockerClient {
+  /// Replaces the config's data without taking down the services
+  /// using it, see [rotate_swarm_object].
   pub async fn rotate_swarm_config(
     &self,
     config: &str,
@@ -234,132 +233,29 @@ impl DockerClient {
     let template_driver =
       spec.templating.map(|templating| templating.name);
 
-    let create_config = CreateSwarmConfig {
+    let services = self
+      .filter_map_swarm_services(|service| {
+        let spec = service.spec?;
+        let references = spec
+          .task_template?
+          .container_spec?
+          .configs?
+          .into_iter()
+          .map(|config| (config.config_id, config.file));
+        service_files::<CreateSwarmConfig>(
+          spec.name, references, &config_id,
+        )
+      })
+      .await?
+      .into_iter()
+      .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let config = CreateSwarmConfig {
       name,
       data,
       labels,
       template_driver,
     };
-
-    let services = self
-      .filter_map_swarm_services(|service| {
-        extract_from_service(service, &config_id)
-      })
-      .await?
-      .into_iter()
-      .collect::<anyhow::Result<Vec<_>>>()?;
-    if services.is_empty() {
-      return recreate_swarm_config(&create_config, logs).await;
-    }
-
-    // Create a tmp config for rotation
-    let tmp_create_config = CreateSwarmConfig {
-      name: rotation_tmp_name(&create_config.name),
-      data: create_config.data.clone(),
-      labels: create_config.labels.clone(),
-      template_driver: create_config.template_driver.clone(),
-    };
-    let log = create_swarm_config(&tmp_create_config).await?;
-    logs.push(log);
-    if !all_logs_success(logs) {
-      return Ok(());
-    }
-
-    // Update services to tmp
-    switch_services_config(
-      &services,
-      &create_config.name,
-      &tmp_create_config.name,
-      logs,
-    )
-    .await;
-    if !all_logs_success(logs) {
-      return Ok(());
-    }
-
-    // Recreate actual config
-    recreate_swarm_config(&create_config, logs).await?;
-    if !all_logs_success(logs) {
-      return Ok(());
-    }
-
-    // Update back to original
-    switch_services_config(
-      &services,
-      &tmp_create_config.name,
-      &create_config.name,
-      logs,
-    )
-    .await;
-    if !all_logs_success(logs) {
-      return Ok(());
-    }
-
-    // Remove tmp config
-    let log = remove_swarm_configs(
-      [tmp_create_config.name.as_str()].into_iter(),
-    )
-    .await;
-    logs.push(log);
-
-    Ok(())
+    rotate_swarm_object(config, services, logs).await
   }
-}
-
-async fn switch_services_config(
-  services: &[ServiceConfigFiles],
-  from: &str,
-  to: &str,
-  logs: &mut Vec<Log>,
-) {
-  let res = services
-    .iter()
-    .map(|service| {
-      switch_service_references(
-        "config",
-        "Switch Service Config",
-        &service.service,
-        from,
-        to,
-        &service.files,
-      )
-    })
-    .collect::<FuturesUnordered<_>>()
-    .collect::<Vec<_>>()
-    .await;
-  logs.extend(res);
-}
-
-/// The files the service mounts the config as, when it uses the
-/// config. A service can mount the same config more than once, eg. at
-/// different targets. A reference without a file (a credential spec,
-/// on Windows) can't be added back with `docker service update`, so
-/// it fails the rotation before anything is changed.
-fn extract_from_service(
-  service: SwarmService,
-  config_id: &str,
-) -> Option<anyhow::Result<ServiceConfigFiles>> {
-  let spec = service.spec?;
-  let references = spec
-    .task_template?
-    .container_spec?
-    .configs?
-    .into_iter()
-    .filter(|config| config.config_id.as_deref() == Some(config_id))
-    .collect::<Vec<_>>();
-  if references.is_empty() {
-    return None;
-  }
-  let service = spec.name?;
-  let files = references
-    .into_iter()
-    .map(|config| {
-      config.file.with_context(|| {
-        format!(
-          "Service {service} uses the config without a file target (a credential spec), which a rotation can't switch over"
-        )
-      })
-    })
-    .collect::<anyhow::Result<Vec<_>>>();
-  Some(files.map(|files| ServiceConfigFiles { service, files }))
 }

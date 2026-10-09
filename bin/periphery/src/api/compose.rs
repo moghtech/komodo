@@ -5,20 +5,15 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use command::{
-  CommandOptions, KomodoCommandMode,
-  run_komodo_command_with_sanitization, run_komodo_shell_command,
+  CommandOptions, run_komodo_shell_command,
   run_komodo_standard_command,
 };
 use formatting::format_serror;
-use interpolate::Interpolator;
-use komodo_client::{
-  entities::{
-    FileContents, all_logs_success, random_string,
-    stack::{AdditionalEnvFile, StackRemoteFileContents},
-    to_path_compatible_name,
-    update::Log,
-  },
-  parsers::parse_multiline_command,
+use komodo_client::entities::{
+  FileContents, all_logs_success, random_string,
+  stack::{AdditionalEnvFile, StackRemoteFileContents},
+  to_path_compatible_name,
+  update::Log,
 };
 use mogh_resolver::Resolve;
 use periphery_client::api::{DeployStackResponse, compose::*};
@@ -32,8 +27,9 @@ use crate::{
   },
   helpers::{format_extra_args, format_log_grep},
   stack::{
-    log_missing_files, maybe_login_registry, maybe_wrap_command,
-    validate_files, wrapper_include, write::write_stack,
+    ComposeWrapper, StackRun, log_missing_files,
+    maybe_login_registry, prepare_stack, run_compose_step,
+    run_deploy_hook, validate_files,
   },
 };
 
@@ -139,13 +135,12 @@ impl Resolve<crate::api::Args> for GetComposeContentsOnHost {
         .join(&file.path)
         .components()
         .collect::<PathBuf>();
-      match tokio::fs::read_to_string(&full_path).await.with_context(
-        || {
-          format!(
-            "Failed to read compose file contents at {full_path:?}"
-          )
-        },
-      ) {
+      // Only a regular file up to 1 MiB is read: Core keeps the
+      // contents on the Stack.
+      match git::read_capped_file(&full_path)
+        .await
+        .context("Failed to read compose file contents")
+      {
         Ok(contents) => {
           // The path we store here has to be the same as incoming file path in the array,
           // in order for WriteComposeContentsToHost to write to the correct path.
@@ -242,38 +237,21 @@ impl Resolve<crate::api::Args> for ComposePull {
 
     let mut res = ComposePullResponse::default();
 
-    let mut interpolator =
-      Interpolator::new(None, &periphery_config().secrets);
-    // Only interpolate Stack. Repo interpolation will be handled
-    // by the CloneRepo / PullOrCloneRepo call.
-    interpolator
-      .interpolate_stack(&mut stack)?
-      .push_logs(&mut res.logs);
-    replacers.extend(interpolator.secret_replacers);
-
-    let (run_directory, env_file_path) = match write_stack(
-      &stack,
+    let Some(StackRun {
+      run_directory,
+      env_file_path,
+    }) = prepare_stack(
+      &mut stack,
       repo.as_ref(),
       git_token,
-      replacers.clone(),
+      &mut replacers,
       &mut res,
       args,
     )
-    .await
-    {
-      Ok(res) => res,
-      Err(e) => {
-        res
-          .logs
-          .push(Log::error("Write Stack", format_serror(&e.into())));
-        return Ok(res);
-      }
+    .await?
+    else {
+      return Ok(res);
     };
-
-    // Canonicalize the path to ensure it exists, and is the cleanest path to the run directory.
-    let run_directory = run_directory.canonicalize().with_context(||
-      format!("Failed to validate run directory on host after stack write (canonicalize error), path={}", run_directory.to_string_lossy()),
-    )?;
 
     let file_paths = stack
       .all_tracked_file_paths()
@@ -314,59 +292,29 @@ impl Resolve<crate::api::Args> for ComposePull {
     let file_args = stack.compose_file_paths().join(" -f ");
 
     let env_file_args = env_file_args(
-      env_file_path,
+      env_file_path.as_deref(),
       &stack.config.additional_env_files,
-    )?;
+    );
 
     let project_name = stack.project_name(false);
 
-    // Parse wrapper configuration
-    let compose_cmd_wrapper =
-      parse_multiline_command(&stack.config.compose_cmd_wrapper);
-    let wrapper_include = wrapper_include(
-      &stack.config.compose_cmd_wrapper_include,
-      &compose_cmd_wrapper,
-      "up",
-    );
+    let wrapper = ComposeWrapper::new(&stack, "up");
 
     let ignore_buildable = ignore_buildable();
     let pull_command = format!(
       "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull{ignore_buildable}{service_args}",
     );
-    let (pull_command, wrapped) = match maybe_wrap_command(
-      pull_command,
-      &compose_cmd_wrapper,
-      &wrapper_include,
-      "pull",
-    ) {
-      Ok(result) => result,
-      Err(log) => {
-        res.logs.push(log);
-        return Ok(res);
-      }
-    };
-
-    let span = info_span!("RunComposePull");
-    let mode = if wrapped {
-      KomodoCommandMode::Shell
-    } else {
-      KomodoCommandMode::Standard
-    };
-    let Some(log) = run_komodo_command_with_sanitization(
+    let log = run_compose_step(
       "Compose Pull",
+      "pull",
       pull_command,
-      CommandOptions::default().path(run_directory.as_path()),
-      mode,
+      &wrapper,
+      false,
+      &run_directory,
       &replacers,
     )
-    .instrument(span)
     .await
-    else {
-      // Only reachable if command is empty,
-      // not the case since it is provided above.
-      unreachable!()
-    };
-
+    .unwrap_or_else(|log| log);
     res.logs.push(log);
 
     Ok(res)
@@ -402,38 +350,26 @@ impl Resolve<crate::api::Args> for ComposeUp {
 
     let mut res = DeployStackResponse::default();
 
-    let mut interpolator =
-      Interpolator::new(None, &periphery_config().secrets);
-    // Only interpolate Stack. Repo interpolation will be handled
-    // by the CloneRepo / PullOrCloneRepo call.
-    interpolator
-      .interpolate_stack(&mut stack)?
-      .push_logs(&mut res.logs);
-    replacers.extend(interpolator.secret_replacers);
-
-    let (run_directory, env_file_path) = match write_stack(
-      &stack,
+    let Some(StackRun {
+      run_directory,
+      env_file_path,
+    }) = prepare_stack(
+      &mut stack,
       repo.as_ref(),
       git_token,
-      replacers.clone(),
+      &mut replacers,
       &mut res,
       args,
     )
-    .await
-    {
-      Ok(res) => res,
-      Err(e) => {
-        res
-          .logs
-          .push(Log::error("Write Stack", format_serror(&e.into())));
-        return Ok(res);
-      }
+    .await?
+    else {
+      return Ok(res);
     };
 
-    // Canonicalize the path to ensure it exists, and is the cleanest path to the run directory.
-    let run_directory = run_directory.canonicalize().with_context(||
-      format!("Failed to validate run directory on host after stack write (canonicalize error), path={}", run_directory.to_string_lossy()),
-    )?;
+    // From here on, as things have run on the host (the stack files
+    // written, the pre deploy hook, the stack taken down), a failure
+    // goes in the logs rather than returning Err, which would only
+    // carry its message and lose the logs of what ran.
 
     validate_files(&stack, &run_directory, &mut res).await;
     if !all_logs_success(&res.logs) {
@@ -445,30 +381,18 @@ impl Resolve<crate::api::Args> for ComposeUp {
       return Ok(res);
     }
 
-    // Pre deploy
-    if !stack.config.pre_deploy.is_none() {
-      let pre_deploy_path =
-        run_directory.join(&stack.config.pre_deploy.path);
-      let span = info_span!("ExecutePreDeploy");
-      if let Some(log) = run_komodo_command_with_sanitization(
-        "Pre Deploy",
-        &stack.config.pre_deploy.command,
-        CommandOptions::default().path(pre_deploy_path.as_path()),
-        if stack.config.pre_deploy.shell_mode {
-          KomodoCommandMode::Shell
-        } else {
-          KomodoCommandMode::Multiline
-        },
-        &replacers,
-      )
-      .instrument(span)
-      .await
-      {
-        res.logs.push(log);
-        if !all_logs_success(&res.logs) {
-          return Ok(res);
-        }
-      };
+    if let Some(log) = run_deploy_hook(
+      "Pre Deploy",
+      &stack.config.pre_deploy,
+      &run_directory,
+      &replacers,
+    )
+    .await
+    {
+      res.logs.push(log);
+      if !all_logs_success(&res.logs) {
+        return Ok(res);
+      }
     }
 
     let docker_compose = docker_compose();
@@ -507,18 +431,11 @@ impl Resolve<crate::api::Args> for ComposeUp {
     };
 
     let env_file_args = env_file_args(
-      env_file_path,
+      env_file_path.as_deref(),
       &stack.config.additional_env_files,
-    )?;
-
-    // Parse wrapper configuration once for reuse
-    let compose_cmd_wrapper =
-      parse_multiline_command(&stack.config.compose_cmd_wrapper);
-    let wrapper_include = wrapper_include(
-      &stack.config.compose_cmd_wrapper_include,
-      &compose_cmd_wrapper,
-      "up",
     );
+
+    let wrapper = ComposeWrapper::new(&stack, "up");
 
     // Uses 'docker compose config' command to extract services (including image)
     // after performing interpolation
@@ -526,12 +443,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       let command = format!(
         "{docker_compose} -p {project_name} -f {file_args}{env_file_args} config",
       );
-      let (command, wrapped) = match maybe_wrap_command(
-        command,
-        &compose_cmd_wrapper,
-        &wrapper_include,
-        "config",
-      ) {
+      let (command, wrapped) = match wrapper.wrap(command, "config") {
         Ok(result) => result,
         Err(log) => {
           res.logs.push(log);
@@ -596,36 +508,17 @@ impl Resolve<crate::api::Args> for ComposeUp {
       let command = format!(
         "{docker_compose} -p {project_name} -f {file_args}{env_file_args} build{build_extra_args}{service_args}",
       );
-      let (command, wrapped) = match maybe_wrap_command(
-        command,
-        &compose_cmd_wrapper,
-        &wrapper_include,
-        "build",
-      ) {
-        Ok(result) => result,
-        Err(log) => {
-          res.logs.push(log);
-          return Ok(res);
-        }
-      };
-      let mode = if wrapped {
-        KomodoCommandMode::Shell
-      } else {
-        KomodoCommandMode::Standard
-      };
-      let span = info_span!("ExecuteComposeBuild");
-      let Some(log) = run_komodo_command_with_sanitization(
+      let log = run_compose_step(
         "Compose Build",
+        "build",
         command,
-        CommandOptions::default().path(run_directory.as_path()),
-        mode,
+        &wrapper,
+        false,
+        &run_directory,
         &replacers,
       )
-      .instrument(span)
       .await
-      else {
-        unreachable!()
-      };
+      .unwrap_or_else(|log| log);
       res.logs.push(log);
       if !all_logs_success(&res.logs) {
         return Ok(res);
@@ -640,36 +533,17 @@ impl Resolve<crate::api::Args> for ComposeUp {
       let command = format!(
         "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull{ignore_buildable}{service_args}",
       );
-      let (command, wrapped) = match maybe_wrap_command(
-        command,
-        &compose_cmd_wrapper,
-        &wrapper_include,
-        "pull",
-      ) {
-        Ok(result) => result,
-        Err(log) => {
-          res.logs.push(log);
-          return Ok(res);
-        }
-      };
-      let mode = if wrapped {
-        KomodoCommandMode::Shell
-      } else {
-        KomodoCommandMode::Standard
-      };
-      let span = info_span!("RunComposePull");
-      let Some(log) = run_komodo_command_with_sanitization(
+      let log = run_compose_step(
         "Compose Pull",
+        "pull",
         command,
-        CommandOptions::default().path(run_directory.as_path()),
-        mode,
+        &wrapper,
+        false,
+        &run_directory,
         &replacers,
       )
-      .instrument(span)
       .await
-      else {
-        unreachable!()
-      };
+      .unwrap_or_else(|log| log);
       res.logs.push(log);
       if !all_logs_success(&res.logs) {
         return Ok(res);
@@ -685,9 +559,10 @@ impl Resolve<crate::api::Args> for ComposeUp {
       // to ensure the right stack is taken down.
       // A partial deploy only takes down the services it deploys again
       // (on a rename the filter was cleared above).
-      compose_down(&last_project_name, &services, &mut res)
-        .await
-        .context("Failed to take down existing compose stack")?;
+      if !compose_down(&last_project_name, &services, &mut res).await
+      {
+        return Ok(res);
+      }
     }
 
     // Run compose up
@@ -700,56 +575,32 @@ impl Resolve<crate::api::Args> for ComposeUp {
     let command = format!(
       "{docker_compose} -p {project_name} -f {file_args}{env_file_args} up -d{force_recreate}{extra_args}{service_args}",
     );
-    let (command, _) = match maybe_wrap_command(
-      command,
-      &compose_cmd_wrapper,
-      &wrapper_include,
-      "up",
-    ) {
-      Ok(result) => result,
-      Err(log) => {
-        res.logs.push(log);
-        return Ok(res);
-      }
-    };
-
-    let span = info_span!("ExecuteComposeUp");
-    let Some(log) = run_komodo_command_with_sanitization(
+    // In a shell, wrapped or not.
+    let log = run_compose_step(
       "Compose Up",
+      "up",
       command,
-      CommandOptions::default().path(run_directory.as_path()),
-      KomodoCommandMode::Shell,
+      &wrapper,
+      true,
+      &run_directory,
       &replacers,
     )
-    .instrument(span)
     .await
-    else {
-      unreachable!()
-    };
+    .unwrap_or_else(|log| log);
 
     res.deployed = log.success;
     res.logs.push(log);
 
-    if res.deployed && !stack.config.post_deploy.is_none() {
-      let post_deploy_path =
-        run_directory.join(&stack.config.post_deploy.path);
-      let span = info_span!("ExecutePostDeploy");
-      if let Some(log) = run_komodo_command_with_sanitization(
+    if res.deployed
+      && let Some(log) = run_deploy_hook(
         "Post Deploy",
-        &stack.config.post_deploy.command,
-        CommandOptions::default().path(post_deploy_path.as_path()),
-        if stack.config.post_deploy.shell_mode {
-          KomodoCommandMode::Shell
-        } else {
-          KomodoCommandMode::Multiline
-        },
+        &stack.config.post_deploy,
+        &run_directory,
         &replacers,
       )
-      .instrument(span)
       .await
-      {
-        res.logs.push(log);
-      };
+    {
+      res.logs.push(log);
     }
 
     Ok(res)
@@ -822,35 +673,23 @@ impl Resolve<crate::api::Args> for ComposeRun {
       pull,
     } = self;
 
-    let mut interpolator =
-      Interpolator::new(None, &periphery_config().secrets);
-    interpolator
-      .interpolate_stack(&mut stack)?
-      .push_logs(&mut Vec::new());
-    replacers.extend(interpolator.secret_replacers);
-
     let mut res = ComposeRunResponse::default();
-    let (run_directory, env_file_path) = match write_stack(
-      &stack,
+    let run = prepare_stack(
+      &mut stack,
       repo.as_ref(),
       git_token,
-      replacers.clone(),
+      &mut replacers,
       &mut res,
       args,
     )
-    .await
-    {
-      Ok(res) => res,
-      Err(e) => {
-        return Ok(Log::error(
-          "Write Stack",
-          format_serror(&e.into()),
-        ));
-      }
-    };
+    .await?;
 
     // Eg. the repo pull failed. Never run against a stale checkout.
-    if !all_logs_success(&res.logs) {
+    let Some(StackRun {
+      run_directory,
+      env_file_path,
+    }) = run.filter(|_| all_logs_success(&res.logs))
+    else {
       let failed = res
         .logs
         .iter()
@@ -864,27 +703,19 @@ impl Resolve<crate::api::Args> for ComposeRun {
           "Failed to write Stack before compose run. The command was not run.\n\n{failed}"
         ),
       ));
-    }
-
-    let run_directory = run_directory.canonicalize().with_context(||
-      format!("Failed to validate run directory on host after stack write (canonicalize error), path={}", run_directory.to_string_lossy())
-    )?;
+    };
 
     maybe_login_registry(&stack, registry_token, &mut Vec::new())
       .await;
 
     let docker_compose = docker_compose();
 
-    let file_args = if stack.config.file_paths.is_empty() {
-      String::from("compose.yaml")
-    } else {
-      stack.config.file_paths.join(" -f ")
-    };
+    let file_args = stack.compose_file_paths().join(" -f ");
 
     let env_file_args = env_file_args(
-      env_file_path,
+      env_file_path.as_deref(),
       &stack.config.additional_env_files,
-    )?;
+    );
 
     let project_name = stack.project_name(true);
 
@@ -892,44 +723,23 @@ impl Resolve<crate::api::Args> for ComposeRun {
     // command string which is handed to `bash -c`, so must be escaped.
     let service = escape(Cow::Borrowed(&service));
 
-    // Parse wrapper configuration
-    let compose_cmd_wrapper =
-      parse_multiline_command(&stack.config.compose_cmd_wrapper);
-    let wrapper_include = wrapper_include(
-      &stack.config.compose_cmd_wrapper_include,
-      &compose_cmd_wrapper,
-      "up",
-    );
+    let wrapper = ComposeWrapper::new(&stack, "up");
 
     if pull.unwrap_or_default() {
       let pull_command = format!(
         "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull -- {service}",
       );
-      let (pull_command, wrapped) = match maybe_wrap_command(
-        pull_command,
-        &compose_cmd_wrapper,
-        &wrapper_include,
-        "pull",
-      ) {
-        Ok(result) => result,
-        Err(log) => return Ok(log),
-      };
-      let mode = if wrapped {
-        KomodoCommandMode::Shell
-      } else {
-        KomodoCommandMode::Standard
-      };
-      let Some(pull_log) = run_komodo_command_with_sanitization(
+      let pull_log = run_compose_step(
         "Compose Pull",
+        "pull",
         pull_command,
-        CommandOptions::default().path(run_directory.as_path()),
-        mode,
+        &wrapper,
+        false,
+        &run_directory,
         &replacers,
       )
       .await
-      else {
-        unreachable!()
-      };
+      .unwrap_or_else(|log| log);
       if !pull_log.success {
         return Ok(pull_log);
       }
@@ -1006,30 +816,18 @@ impl Resolve<crate::api::Args> for ComposeRun {
     let run_command = format!(
       "{docker_compose} -p {project_name} -f {file_args}{env_file_args} run{run_flags} -- {service}{command_args}",
     );
-    let mut log = match maybe_wrap_command(
-      run_command,
-      &compose_cmd_wrapper,
-      &wrapper_include,
+    // In a shell, wrapped or not.
+    let mut log = run_compose_step(
+      "Compose Run",
       "run",
-    ) {
-      Ok((run_command, _)) => {
-        let span = info_span!("RunComposeRun", run_command);
-        let Some(log) = run_komodo_command_with_sanitization(
-          "Compose Run",
-          run_command,
-          CommandOptions::default().path(run_directory.as_path()),
-          KomodoCommandMode::Shell,
-          &replacers,
-        )
-        .instrument(span)
-        .await
-        else {
-          unreachable!()
-        };
-        log
-      }
-      Err(log) => log,
-    };
+      run_command,
+      &wrapper,
+      true,
+      &run_directory,
+      &replacers,
+    )
+    .await
+    .unwrap_or_else(|log| log);
 
     // Compose has read the run env by the time it returns,
     // also with `--detach`.
@@ -1150,7 +948,7 @@ fn run_env_file_contents(
 fn env_file_args(
   env_file_path: Option<&str>,
   additional_env_files: &[AdditionalEnvFile],
-) -> anyhow::Result<String> {
+) -> String {
   let mut res = String::new();
 
   // Add additional env files (except komodo's own, which comes last)
@@ -1158,23 +956,21 @@ fn env_file_args(
     .iter()
     .filter(|f| env_file_path != Some(f.path.as_str()))
   {
-    let path = &file.path;
-    write!(res, " --env-file {path}").with_context(|| {
-      format!("Failed to write --env-file arg for {path}")
-    })?;
+    // Writing to a String doesn't fail.
+    let _ = write!(res, " --env-file {}", file.path);
   }
 
   // Add komodo's env file last for highest priority
   if let Some(file) = env_file_path {
-    write!(res, " --env-file {file}").with_context(|| {
-      format!("Failed to write --env-file arg for {file}")
-    })?;
+    let _ = write!(res, " --env-file {file}");
   }
 
-  Ok(res)
+  res
 }
 
 /// Takes down the currently deployed container(s) before `compose up`.
+/// Returns whether it succeeded, its log goes in `res` (like the
+/// Swarm deploy's `remove_stack`).
 ///
 /// A full deploy uses `compose down`, taking the project network with it.
 /// A partial (per service) deploy uses `compose rm -sf` instead, because
@@ -1188,7 +984,7 @@ async fn compose_down(
   project: &str,
   services: &[String],
   res: &mut DeployStackResponse,
-) -> anyhow::Result<()> {
+) -> bool {
   let docker_compose = docker_compose();
   let (stage, command) = if services.is_empty() {
     (
@@ -1213,13 +1009,7 @@ async fn compose_down(
   .await;
   let success = log.success;
   res.logs.push(log);
-  if !success {
-    return Err(anyhow!(
-      "Failed to bring down existing container(s). Stopping run."
-    ));
-  }
-
-  Ok(())
+  success
 }
 
 /// Shell escape each service name. Services come straight off the
@@ -1235,7 +1025,105 @@ fn escaped_services(services: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+  use komodo_client::entities::stack::{
+    Stack, StackConfig, StackFileDependency,
+  };
+  use uuid::Uuid;
+
   use super::*;
+
+  /// A failed `compose down` is a failed log in the response, not an
+  /// Err which would drop the logs of what ran before (here, docker
+  /// refuses the project name; without docker, the command fails).
+  #[tokio::test]
+  async fn a_failed_compose_down_keeps_its_log() {
+    let mut res = DeployStackResponse::default();
+    res
+      .logs
+      .push(Log::simple("Pre Deploy", String::from("ran")));
+    assert!(
+      !compose_down("Not A Valid Project!", &[], &mut res).await
+    );
+    assert_eq!(res.logs.len(), 2);
+    assert!(res.logs[0].success);
+    assert!(!res.logs[1].success, "{:?}", res.logs[1]);
+  }
+
+  /// A run directory which isn't there after the stack write is a
+  /// "Validate Run Directory" error log, the response kept.
+  #[tokio::test]
+  async fn a_missing_run_directory_is_logged() {
+    let stack = Stack {
+      name: String::from("komodo-k5-3-missing-run-directory"),
+      config: StackConfig {
+        files_on_host: true,
+        run_directory: String::from("missing"),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let args = crate::api::Args {
+      core: String::from("test"),
+      id: Uuid::new_v4(),
+    };
+    let res = ComposeUp {
+      stack,
+      repo: None,
+      services: Vec::new(),
+      git_token: None,
+      registry_token: None,
+      replacers: Vec::new(),
+    }
+    .resolve(&args)
+    .await
+    .unwrap();
+    let last = res.logs.last().unwrap();
+    assert_eq!(last.stage, "Validate Run Directory");
+    assert!(!last.success);
+    assert!(!res.deployed);
+  }
+
+  /// ComposeRun shares the preparation: the same failure is the
+  /// run's log, and nothing runs.
+  #[tokio::test]
+  async fn compose_run_refuses_a_failed_preparation() {
+    let stack = Stack {
+      name: String::from("komodo-k5-4-compose-run"),
+      config: StackConfig {
+        files_on_host: true,
+        run_directory: String::from("missing"),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let args = crate::api::Args {
+      core: String::from("test"),
+      id: Uuid::new_v4(),
+    };
+    let log = ComposeRun {
+      stack,
+      repo: None,
+      git_token: None,
+      registry_token: None,
+      replacers: Vec::new(),
+      service: String::from("app"),
+      command: None,
+      no_tty: None,
+      no_deps: None,
+      detach: None,
+      service_ports: None,
+      env: None,
+      workdir: None,
+      user: None,
+      entrypoint: None,
+      pull: None,
+    }
+    .resolve(&args)
+    .await
+    .unwrap();
+    assert!(!log.success);
+    assert!(log.stderr.contains("Validate Run Directory"), "{log:?}");
+  }
 
   #[test]
   fn run_env_file_keeps_values_as_given() {
@@ -1269,5 +1157,51 @@ mod tests {
       let env = HashMap::from([(key.to_string(), String::from("x"))]);
       assert!(run_env_file_contents(env).is_err(), "{key:?}");
     }
+  }
+
+  /// A file over the 1 MiB cap is an error naming the file and its
+  /// size, not contents sent to Core (which keeps them on the Stack).
+  /// The Stack's other files are still read.
+  #[tokio::test]
+  async fn compose_files_over_the_cap_are_not_read() {
+    let dir = std::env::temp_dir()
+      .join(format!("komodo-capped-compose-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("compose.yaml"), "services: {}\n")
+      .unwrap();
+    std::fs::write(
+      dir.join("big.yaml"),
+      vec![b'#'; git::MAX_READ_FILE_BYTES as usize + 1],
+    )
+    .unwrap();
+    let args = crate::api::Args {
+      core: String::from("test"),
+      id: Uuid::new_v4(),
+    };
+    let res = GetComposeContentsOnHost {
+      name: String::from("komodo-capped-compose"),
+      // Absolute, so it replaces the stack directory.
+      run_directory: dir.display().to_string(),
+      file_paths: ["compose.yaml", "big.yaml"]
+        .map(|path| StackFileDependency::full_redeploy(path.into()))
+        .to_vec(),
+    }
+    .resolve(&args)
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let read = res
+      .contents
+      .iter()
+      .map(|c| c.path.as_str())
+      .collect::<Vec<_>>();
+    assert_eq!(read, ["compose.yaml"]);
+    assert_eq!(res.errors.len(), 1, "{:?}", res.errors);
+    assert_eq!(res.errors[0].path, "big.yaml");
+    let error = &res.errors[0].contents;
+    assert!(error.contains("big.yaml"), "{error}");
+    assert!(error.contains("is 1048577 bytes"), "{error}");
   }
 }

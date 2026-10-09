@@ -51,32 +51,63 @@ pub fn parse_build_args(build_args: &[EnvironmentVar]) -> String {
     .collect::<String>()
 }
 
+/// The private directory a build's secret files are written to,
+/// removed when dropped: after the build, and on every early return
+/// (eg. labels or image tags which don't parse after the secrets were
+/// written, or the build request dropped), so no secret is left
+/// behind on the builder.
+pub struct BuildSecretsDir(PathBuf);
+
+impl BuildSecretsDir {
+  pub fn path(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl Drop for BuildSecretsDir {
+  fn drop(&mut self) {
+    // Synchronous: a few small files, and a drop can't await.
+    match std::fs::remove_dir_all(&self.0) {
+      Ok(()) => {}
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+      Err(e) => warn!(
+        "Failed to clean up build secrets directory {:?} | {e:?}",
+        self.0
+      ),
+    }
+  }
+}
+
 /// <https://docs.docker.com/build/building/secrets/#using-build-secrets>
 ///
 /// The secret files are written to a private temporary directory
 /// OUTSIDE the build context, so they are never sent to the docker
 /// daemon as part of the context, and can be deleted after the build.
-/// Returns the `--secret` args and the directory to delete afterwards.
+/// Returns the `--secret` args and the directory, removed once the
+/// returned guard is dropped.
 pub async fn parse_secret_args(
   secret_args: &[EnvironmentVar],
-) -> anyhow::Result<(String, Option<PathBuf>)> {
+) -> anyhow::Result<(String, Option<BuildSecretsDir>)> {
   if secret_args.is_empty() {
     return Ok((String::new(), None));
   }
-  let secrets_dir = std::env::temp_dir()
-    .join(format!("komodo-build-secrets-{}", random_string(16)));
-  tokio::fs::create_dir_all(&secrets_dir).await.with_context(
-    || {
+  let secrets_dir = BuildSecretsDir(
+    std::env::temp_dir()
+      .join(format!("komodo-build-secrets-{}", random_string(16))),
+  );
+  tokio::fs::create_dir_all(secrets_dir.path())
+    .await
+    .with_context(|| {
       format!(
-        "Failed to create build secrets directory {secrets_dir:?}"
+        "Failed to create build secrets directory {:?}",
+        secrets_dir.path()
       )
-    },
-  )?;
+    })?;
   #[cfg(unix)]
   {
     use std::os::unix::fs::PermissionsExt;
     tokio::fs::set_permissions(
-      &secrets_dir,
+      secrets_dir.path(),
       std::fs::Permissions::from_mode(0o700),
     )
     .await
@@ -99,7 +130,7 @@ pub async fn parse_secret_args(
         ));
       }
       // Write the value to file to mount
-      let path = secrets_dir.join(variable);
+      let path = secrets_dir.path().join(variable);
       mogh_secret_file::write_async(&path, value)
         .await
         .with_context(|| {
@@ -123,11 +154,6 @@ pub async fn parse_secret_args(
     anyhow::Ok(res)
   }
   .await;
-  match res {
-    Ok(res) => Ok((res, Some(secrets_dir))),
-    Err(e) => {
-      let _ = tokio::fs::remove_dir_all(&secrets_dir).await;
-      Err(e)
-    }
-  }
+  // On an error, the guard removes the directory.
+  res.map(|res| (res, Some(secrets_dir)))
 }

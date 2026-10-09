@@ -1,4 +1,11 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+  collections::VecDeque,
+  fs::File,
+  io::{Read as _, Write as _},
+  os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
+  sync::Arc,
+  time::Duration,
+};
 
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
@@ -11,8 +18,13 @@ use komodo_client::entities::{
   },
 };
 use periphery_client::transport::EncodedTerminalMessage;
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use tokio::sync::{broadcast, mpsc};
+use portable_pty::{
+  Child, CommandBuilder, MasterPty, PtySize, native_pty_system,
+};
+use tokio::{
+  io::unix::AsyncFd,
+  sync::{broadcast, mpsc},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -88,6 +100,12 @@ pub async fn create_terminal(
   trace!(
     "CreateTerminal: {name} | command: {command} | recreate: {recreate:?}"
   );
+  // Find, spawn and insert as one step per terminal: two concurrent
+  // creates of a terminal (eg. two browser tabs opening the same
+  // container terminal) both spawned a shell, and the second insert
+  // cancelled the terminal the first caller got. Now the second one
+  // finds the first one's terminal.
+  let _creating = creation_lock(&target, &name).await;
   let terminals = terminals();
   use TerminalRecreateMode::*;
   if matches!(recreate, Never | DifferentCommand)
@@ -127,6 +145,86 @@ pub async fn create_terminal(
     prev.cancel();
   }
   Ok(terminal)
+}
+
+/// The terminals on this Periphery are told apart by name and target,
+/// as [TerminalTarget::matches_on_server] compares targets.
+#[derive(PartialEq, Eq, Hash)]
+enum TerminalKey {
+  Server(String),
+  Container(String, String),
+  Stack(String, String),
+  Deployment(String, String),
+}
+
+impl TerminalKey {
+  fn new(target: &TerminalTarget, name: &str) -> TerminalKey {
+    let name = name.to_string();
+    match target {
+      TerminalTarget::Server { .. } => TerminalKey::Server(name),
+      TerminalTarget::Container { container, .. } => {
+        TerminalKey::Container(container.clone(), name)
+      }
+      TerminalTarget::Stack { stack, .. } => {
+        TerminalKey::Stack(stack.clone(), name)
+      }
+      TerminalTarget::Deployment { deployment } => {
+        TerminalKey::Deployment(deployment.clone(), name)
+      }
+    }
+  }
+}
+
+/// Holds the creation of the terminal `name` on `target` (see
+/// [create_terminal]). Each key's lock is dropped from the map
+/// once nobody holds it.
+async fn creation_lock(
+  target: &TerminalTarget,
+  name: &str,
+) -> CreationGuard {
+  let key = Arc::new(TerminalKey::new(target, name));
+  let lock = creation_locks()
+    .lock()
+    .unwrap()
+    .entry(key.clone())
+    .or_default()
+    .clone();
+  CreationGuard {
+    _guard: Some(lock.lock_owned().await),
+    key,
+  }
+}
+
+type CreationLocks = std::sync::Mutex<
+  std::collections::HashMap<
+    Arc<TerminalKey>,
+    Arc<tokio::sync::Mutex<()>>,
+  >,
+>;
+
+fn creation_locks() -> &'static CreationLocks {
+  static CREATION_LOCKS: std::sync::OnceLock<CreationLocks> =
+    std::sync::OnceLock::new();
+  CREATION_LOCKS.get_or_init(Default::default)
+}
+
+struct CreationGuard {
+  _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+  key: Arc<TerminalKey>,
+}
+
+impl Drop for CreationGuard {
+  fn drop(&mut self) {
+    // Released first, so an unused lock is held by the map only.
+    self._guard.take();
+    let mut locks = creation_locks().lock().unwrap();
+    if locks
+      .get(&self.key)
+      .is_some_and(|lock| Arc::strong_count(lock) == 1)
+    {
+      locks.remove(&self.key);
+    }
+  }
 }
 
 #[instrument("DeleteTerminalInner")]
@@ -225,8 +323,9 @@ pub async fn delete_all_terminals() {
       false
     })
     .await;
-  // The terminals poll cancel every 500 millis, need to wait for them
-  // to finish cancelling.
+  // Each terminal's child task kills its shell once cancelled (a
+  // SIGHUP, and a SIGKILL 250 ms on). Periphery may be shutting down:
+  // give them the time to.
   tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
@@ -247,8 +346,27 @@ pub struct PeripheryTerminal {
   pub stdin: StdinSender,
   pub stdout: StdoutReceiver,
   pub history: Arc<History>,
+  /// Executions on the terminal run one at a time: a command is only
+  /// sent to the shell once the one before it ended, so it starts right
+  /// away, and is never left queued in the shell (to run later with
+  /// nobody watching) by a request which gave up waiting for it.
+  pub executions: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// A terminal is three async tasks, none of which holds a thread:
+/// - the child task polls the shell's exit (`try_wait`, every 500 ms),
+///   and kills it once the terminal is cancelled,
+/// - the input task writes what Core sends to the PTY,
+/// - the output task reads the PTY, into the history and the stdout
+///   broadcast.
+///
+/// The PTY is read and written through a non-blocking copy of its
+/// master fd, registered with tokio's reactor ([AsyncPty]). Before,
+/// the three loops ran as `spawn_blocking` tasks for the terminal's
+/// whole life: each terminal pinned three of the 512 threads of
+/// tokio's blocking pool, and once ~170 terminals were open, every
+/// `tokio::fs` call in Periphery (which runs on that pool) waited
+/// forever. Only the kill at the end takes a blocking thread, briefly.
 impl PeripheryTerminal {
   async fn new(
     name: String,
@@ -281,6 +399,10 @@ impl PeripheryTerminal {
       .spawn_command(cmd)
       .context("Failed to spawn child command")?;
 
+    // The shell has its own copies. Without Periphery's, reading the
+    // PTY fails once the shell (and whatever it started) exited.
+    drop(terminal.slave);
+
     // Check the child didn't stop immediately (after a little wait) with error
     tokio::time::sleep(Duration::from_millis(100)).await;
     if let Some(status) = child
@@ -293,123 +415,38 @@ impl PeripheryTerminal {
       ));
     }
 
-    let mut terminal_write = terminal
-      .master
-      .take_writer()
-      .context("Failed to take terminal writer")?;
-    let mut terminal_read = terminal
-      .master
-      .try_clone_reader()
-      .context("Failed to clone terminal reader")?;
+    let pty = match AsyncPty::new(terminal.master.as_ref()) {
+      Ok(pty) => Arc::new(pty),
+      Err(e) => {
+        kill_child(child).await;
+        return Err(e);
+      }
+    };
 
     let cancel = CancellationToken::new();
 
-    // CHILD WAIT TASK
-    let _cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || {
-      loop {
-        if _cancel.is_cancelled() {
-          trace!("child wait handle cancelled from outside");
-          if let Err(e) = child.kill() {
-            debug!("Failed to kill child | {e:?}");
-          }
-          break;
-        }
-        match child.try_wait() {
-          Ok(None) => {
-            // Continue
-            std::thread::sleep(Duration::from_millis(500));
-          }
-          Ok(Some(code)) => {
-            debug!("child exited with code {code}");
-            break;
-          }
-          Err(e) => {
-            debug!("failed to wait for child | {e:?}");
-            break;
-          }
-        }
-      }
-      // Cancel if loop broken
-      _cancel.cancel();
-    });
+    tokio::spawn(wait_child(child, cancel.clone()));
 
-    // WS (channel) -> STDIN TASK
+    // WS (channel) -> STDIN
     // Theres only one consumer here, so use mpsc
-    let (stdin, mut stdin_read) = tokio::sync::mpsc::channel(8192);
-    let _cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || {
-      loop {
-        if _cancel.is_cancelled() {
-          trace!("terminal write: cancelled from outside");
-          break;
-        }
-        match stdin_read.blocking_recv() {
-          // Handled in self::handle_message
-          Some(TerminalStdinMessage::Begin) => {}
-          Some(TerminalStdinMessage::Forward(bytes)) => {
-            if let Err(e) = terminal_write.write_all(&bytes) {
-              debug!("Failed to write to PTY: {e:?}");
-              break;
-            }
-          }
-          Some(TerminalStdinMessage::Resize(dimensions)) => {
-            if let Err(e) = terminal.master.resize(PtySize {
-              cols: dimensions.cols,
-              rows: dimensions.rows,
-              pixel_width: 0,
-              pixel_height: 0,
-            }) {
-              debug!("Failed to resize | {e:?}");
-              break;
-            };
-          }
-          None => {
-            debug!("WS -> PTY channel read error: Disconnected");
-            break;
-          }
-        }
-      }
-      // Cancel if loop broken
-      _cancel.cancel();
-    });
+    let (stdin, stdin_read) = mpsc::channel(8192);
+    tokio::spawn(write_input(
+      terminal.master,
+      pty.clone(),
+      stdin_read,
+      cancel.clone(),
+    ));
 
-    let history = Arc::new(History::default());
-
-    // PTY -> WS (channel) TASK
+    // PTY -> WS (channel)
     // Uses broadcast to output to multiple client simultaneously
-    let (write_stdout, stdout) =
-      tokio::sync::broadcast::channel::<Bytes>(8192);
-    let _cancel = cancel.clone();
-    let _history = history.clone();
-    tokio::task::spawn_blocking(move || {
-      let mut buf = [0u8; 8192];
-      loop {
-        if _cancel.is_cancelled() {
-          trace!("terminal read: cancelled from outside");
-          break;
-        }
-        match terminal_read.read(&mut buf) {
-          Ok(0) => break, // EOF
-          Ok(n) => {
-            let slice = &buf[..n];
-            _history.push(slice);
-            if let Err(e) =
-              write_stdout.send(Bytes::copy_from_slice(slice))
-            {
-              debug!("PTY -> WS channel send error: {e:?}");
-              break;
-            }
-          }
-          Err(e) => {
-            debug!("Failed to read for PTY: {e:?}");
-            break;
-          }
-        }
-      }
-      // Cancel if loop broken
-      _cancel.cancel();
-    });
+    let (write_stdout, stdout) = broadcast::channel::<Bytes>(8192);
+    let history = Arc::new(History::default());
+    tokio::spawn(read_output(
+      pty,
+      write_stdout,
+      history.clone(),
+      cancel.clone(),
+    ));
 
     trace!("terminal tasks spawned");
 
@@ -421,6 +458,7 @@ impl PeripheryTerminal {
       stdin,
       stdout,
       history,
+      executions: Default::default(),
       created_at: komodo_timestamp(),
     })
   }
@@ -429,6 +467,208 @@ impl PeripheryTerminal {
     trace!("Cancel called");
     self.cancel.cancel();
   }
+}
+
+/// Polls the shell's exit, and kills it once the terminal is cancelled.
+async fn wait_child(
+  mut child: Box<dyn Child + Send + Sync>,
+  cancel: CancellationToken,
+) {
+  let mut poll = tokio::time::interval(Duration::from_millis(500));
+  loop {
+    tokio::select! {
+      _ = cancel.cancelled() => {
+        trace!("child wait handle cancelled from outside");
+        kill_child(child).await;
+        return;
+      }
+      _ = poll.tick() => match child.try_wait() {
+        Ok(None) => {}
+        Ok(Some(code)) => {
+          debug!("child exited with code {code}");
+          break;
+        }
+        Err(e) => {
+          debug!("failed to wait for child | {e:?}");
+          break;
+        }
+      }
+    }
+  }
+  cancel.cancel();
+}
+
+/// portable_pty's kill sends SIGHUP, waits up to 250 ms (blocking) for
+/// the shell to exit, then sends SIGKILL. Then the exit status is
+/// reaped, so no zombie is left. A short blocking task.
+async fn kill_child(mut child: Box<dyn Child + Send + Sync>) {
+  let killed = tokio::task::spawn_blocking(move || {
+    if let Err(e) = child.kill() {
+      debug!("Failed to kill child | {e:?}");
+    }
+    let _ = child.wait();
+  })
+  .await;
+  if let Err(e) = killed {
+    debug!("Failed to kill child | {e:?}");
+  }
+}
+
+/// Writes what Core sends to the PTY, and resizes it.
+async fn write_input(
+  master: Box<dyn MasterPty + Send>,
+  pty: Arc<AsyncPty>,
+  mut input: mpsc::Receiver<TerminalStdinMessage>,
+  cancel: CancellationToken,
+) {
+  loop {
+    let message = tokio::select! {
+      message = input.recv() => message,
+      _ = cancel.cancelled() => {
+        trace!("terminal write: cancelled from outside");
+        break;
+      }
+    };
+    match message {
+      // Handled in self::handle_message
+      Some(TerminalStdinMessage::Begin) => {}
+      Some(TerminalStdinMessage::Forward(bytes)) => {
+        // A shell which doesn't read its input fills the PTY
+        // buffer, so the write may wait: until cancelled at most.
+        let written = tokio::select! {
+          written = pty.write_all(&bytes) => written,
+          _ = cancel.cancelled() => break,
+        };
+        if let Err(e) = written {
+          debug!("Failed to write to PTY: {e:?}");
+          break;
+        }
+      }
+      Some(TerminalStdinMessage::Resize(dimensions)) => {
+        if let Err(e) = master.resize(PtySize {
+          cols: dimensions.cols,
+          rows: dimensions.rows,
+          pixel_width: 0,
+          pixel_height: 0,
+        }) {
+          debug!("Failed to resize | {e:?}");
+          break;
+        };
+      }
+      None => {
+        debug!("WS -> PTY channel read error: Disconnected");
+        break;
+      }
+    }
+  }
+  // Cancel if loop broken
+  cancel.cancel();
+}
+
+/// Reads the PTY into the history and the stdout broadcast.
+async fn read_output(
+  pty: Arc<AsyncPty>,
+  stdout: broadcast::Sender<Bytes>,
+  history: Arc<History>,
+  cancel: CancellationToken,
+) {
+  let mut buf = vec![0u8; 8192];
+  loop {
+    let read = tokio::select! {
+      read = pty.read(&mut buf) => read,
+      _ = cancel.cancelled() => {
+        trace!("terminal read: cancelled from outside");
+        break;
+      }
+    };
+    match read {
+      Ok(0) => break, // EOF
+      Ok(n) => {
+        let slice = &buf[..n];
+        history.push(slice);
+        if let Err(e) = stdout.send(Bytes::copy_from_slice(slice)) {
+          debug!("PTY -> WS channel send error: {e:?}");
+          break;
+        }
+      }
+      // EIO: nothing has the terminal open any more, the shell exited.
+      Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+      Err(e) => {
+        debug!("Failed to read for PTY: {e:?}");
+        break;
+      }
+    }
+  }
+  // Cancel if loop broken
+  cancel.cancel();
+}
+
+/// The master side of a PTY, read and written without blocking a
+/// thread: a copy of its fd, non-blocking, polled by tokio's reactor.
+struct AsyncPty(AsyncFd<File>);
+
+impl AsyncPty {
+  fn new(master: &dyn MasterPty) -> anyhow::Result<AsyncPty> {
+    let fd = master
+      .as_raw_fd()
+      .context("The PTY has no file descriptor")?;
+    // SAFETY: the fd is the master's, open while `master` lives,
+    // which it does for this call.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) }
+      .try_clone_to_owned()
+      .context("Failed to duplicate the PTY file descriptor")?;
+    set_nonblocking(&fd).context(
+      "Failed to make the PTY file descriptor non blocking",
+    )?;
+    let fd = AsyncFd::new(File::from(fd))
+      .context("Failed to register the PTY with the runtime")?;
+    Ok(AsyncPty(fd))
+  }
+
+  async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+      let mut ready = self.0.readable().await?;
+      if let Ok(read) = ready.try_io(|pty| pty.get_ref().read(buf)) {
+        return read;
+      }
+    }
+  }
+
+  async fn write_all(&self, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+      let mut ready = self.0.writable().await?;
+      match ready.try_io(|pty| pty.get_ref().write(bytes)) {
+        Ok(Ok(0)) => {
+          return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        Ok(Ok(written)) => bytes = &bytes[written..],
+        Ok(Err(e)) => return Err(e),
+        // Not writable after all, wait again.
+        Err(_) => {}
+      }
+    }
+    Ok(())
+  }
+}
+
+fn set_nonblocking(fd: &OwnedFd) -> std::io::Result<()> {
+  // SAFETY: fcntl on an open fd, reading and setting its flags.
+  let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+  if flags == -1 {
+    return Err(std::io::Error::last_os_error());
+  }
+  // SAFETY: as above.
+  let res = unsafe {
+    libc::fcntl(
+      fd.as_raw_fd(),
+      libc::F_SETFL,
+      flags | libc::O_NONBLOCK,
+    )
+  };
+  if res == -1 {
+    return Err(std::io::Error::last_os_error());
+  }
+  Ok(())
 }
 
 /// 1 MiB rolling max history size per terminal
@@ -466,5 +706,86 @@ impl History {
 
   pub fn size_kb(&self) -> f64 {
     self.buf.read().unwrap().len() as f64 / 1024.0
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Open terminals hold no thread of tokio's blocking pool: with a
+  /// pool of two, three open terminals leave it to `tokio::fs`. Each
+  /// terminal still runs commands, and ends when its shell exits.
+  #[test]
+  fn terminals_leave_the_blocking_pool_free() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+      .worker_threads(2)
+      .max_blocking_threads(2)
+      .enable_all()
+      .build()
+      .unwrap();
+    runtime.block_on(async {
+      let target = TerminalTarget::Server { server: None };
+      let mut terminals = Vec::new();
+      for i in 0..3 {
+        terminals.push(
+          create_terminal(
+            format!("k5-6-{i}"),
+            target.clone(),
+            Some(String::from("sh")),
+            TerminalRecreateMode::Always,
+          )
+          .await
+          .unwrap(),
+        );
+      }
+
+      tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::fs::metadata("/"),
+      )
+      .await
+      .expect("the blocking pool is held by the terminals")
+      .unwrap();
+
+      for (i, terminal) in terminals.iter().enumerate() {
+        let mut output = terminal.stdout.resubscribe();
+        // The echo of the input shows `$((40 + i))`, not the result.
+        terminal
+          .stdin
+          .send(TerminalStdinMessage::forward(
+            format!("echo k5-6-out-$((40 + {i}))\n").into(),
+          ))
+          .await
+          .unwrap();
+        let expected = format!("k5-6-out-{}", 40 + i);
+        let mut seen = String::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+          while !seen.contains(&expected) {
+            let bytes = output.recv().await.unwrap();
+            seen.push_str(&String::from_utf8_lossy(&bytes));
+          }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no output | {seen}"));
+      }
+
+      terminals[0]
+        .stdin
+        .send(TerminalStdinMessage::forward("exit\n".into()))
+        .await
+        .unwrap();
+      tokio::time::timeout(
+        Duration::from_secs(10),
+        terminals[0].cancel.cancelled(),
+      )
+      .await
+      .expect("the terminal outlived its shell");
+
+      for i in 0..3 {
+        delete_terminal(&target, &format!("k5-6-{i}")).await;
+      }
+    });
+    runtime.shutdown_timeout(Duration::from_secs(5));
   }
 }

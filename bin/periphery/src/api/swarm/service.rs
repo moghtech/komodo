@@ -20,8 +20,7 @@ use komodo_client::entities::{
 use mogh_resolver::Resolve;
 use periphery_client::api::swarm::{
   CreateSwarmService, GetSwarmServiceLog, GetSwarmServiceLogSearch,
-  InspectSwarmService, RemoveSwarmServices, RollbackSwarmService,
-  UpdateSwarmService,
+  InspectSwarmService, RemoveSwarmServices,
 };
 use shell_escape::unix::escape;
 use tracing::Instrument;
@@ -174,34 +173,6 @@ impl Resolve<crate::api::Args> for RemoveSwarmServices {
       run_komodo_standard_command(
         "Remove Swarm Services",
         command,
-        CommandOptions::default(),
-      )
-      .await,
-    )
-  }
-}
-
-impl Resolve<crate::api::Args> for RollbackSwarmService {
-  #[instrument(
-    "RollbackSwarmService",
-    skip_all,
-    fields(
-      id = args.id.to_string(),
-      core = args.core,
-      service = self.service,
-    )
-  )]
-  async fn resolve(
-    self,
-    args: &crate::api::Args,
-  ) -> anyhow::Result<Log> {
-    Ok(
-      run_komodo_standard_command(
-        "Rollback Swarm Service",
-        format!(
-          "docker service rollback -- {}",
-          escape(self.service.into())
-        ),
         CommandOptions::default(),
       )
       .await,
@@ -390,88 +361,6 @@ fn docker_service_create_command(
   }
 
   Ok(res)
-}
-
-impl Resolve<crate::api::Args> for UpdateSwarmService {
-  #[instrument(
-    "UpdateSwarmService",
-    skip_all,
-    fields(
-      id = args.id.to_string(),
-      core = args.core,
-      service = self.service,
-      update = serde_json::to_string(&self).unwrap_or_else(|e| e.to_string()),
-    )
-  )]
-  async fn resolve(
-    self,
-    args: &crate::api::Args,
-  ) -> Result<Self::Response, Self::Error> {
-    let UpdateSwarmService {
-      service,
-      registry_account,
-      registry_token,
-      image,
-      replicas,
-      rollback,
-      extra_args,
-    } = self;
-
-    let mut command = String::from("docker service update");
-
-    if let Some(image) = image {
-      write!(
-        &mut command,
-        " --image {}",
-        escape(image.as_str().into())
-      )?;
-
-      match docker_login(
-        &extract_registry_domain(&image)?,
-        &registry_account.unwrap_or_default(),
-        registry_token.as_deref(),
-      )
-      .await
-      {
-        Ok(res) if res => {
-          write!(&mut command, " --with-registry-auth")?;
-        }
-        Ok(_) => {}
-        Err(e) => {
-          return Ok(Log::error(
-            "Docker Login",
-            format_serror(
-              &e.context("Failed to login to docker registry").into(),
-            ),
-          ));
-        }
-      };
-    }
-
-    if let Some(replicas) = replicas {
-      write!(&mut command, " --replicas={replicas}")?;
-    }
-
-    if rollback {
-      write!(&mut command, " --rollback")?;
-    }
-
-    push_extra_args(&mut command, &extra_args)?;
-
-    // `--` so a name beginning with `-` is not parsed as a flag.
-    write!(&mut command, " -- {}", escape(service.into()))?;
-
-    let span = info_span!("ExecuteDockerServiceUpdate");
-    let log = run_komodo_standard_command(
-      "Docker Service Update",
-      command,
-      CommandOptions::default(),
-    )
-    .instrument(span)
-    .await;
-
-    Ok(log)
-  }
 }
 
 /// Whether the extra args set `--replicas`,

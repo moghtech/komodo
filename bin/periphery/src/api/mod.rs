@@ -89,8 +89,6 @@ pub enum PeripheryRequest {
   GetContainerLog(GetContainerLog),
   GetContainerLogSearch(GetContainerLogSearch),
   GetContainerStats(GetContainerStats),
-  GetContainerStatsList(GetContainerStatsList),
-  GetFullContainerStats(GetFullContainerStats),
 
   // Container (Write)
   RunContainer(RunContainer),
@@ -153,8 +151,6 @@ pub enum PeripheryRequest {
   DeploySwarmStack(DeploySwarmStack),
   RemoveSwarmStacks(RemoveSwarmStacks),
   CreateSwarmService(CreateSwarmService),
-  UpdateSwarmService(UpdateSwarmService),
-  RollbackSwarmService(RollbackSwarmService),
   RemoveSwarmServices(RemoveSwarmServices),
   CreateSwarmConfig(CreateSwarmConfig),
   RotateSwarmConfig(RotateSwarmConfig),
@@ -175,7 +171,8 @@ pub enum PeripheryRequest {
   ExecuteTerminal(ExecuteTerminal),
 
   // Keys
-  RotatePrivateKey(RotatePrivateKey),
+  BeginPrivateKeyRotation(BeginPrivateKeyRotation),
+  CommitPrivateKeyRotation(CommitPrivateKeyRotation),
   RotateCorePublicKey(RotateCorePublicKey),
 }
 
@@ -221,7 +218,7 @@ impl Resolve<Args> for ListGitProviders {
     self,
     _: &Args,
   ) -> anyhow::Result<Vec<GitProvider>> {
-    Ok(periphery_config().git_providers.0.clone())
+    Ok(periphery_config().git_providers.clone())
   }
 }
 
@@ -230,7 +227,7 @@ impl Resolve<Args> for ListImageRegistries {
     self,
     _: &Args,
   ) -> anyhow::Result<Vec<ImageRegistry>> {
-    Ok(periphery_config().image_registries.0.clone())
+    Ok(periphery_config().image_registries.clone())
   }
 }
 

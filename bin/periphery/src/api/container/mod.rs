@@ -7,10 +7,7 @@ use command::{
 };
 use futures_util::future::join_all;
 use komodo_client::entities::{
-  docker::{
-    container::{Container, ContainerListItem, ContainerStats},
-    stats::FullContainerStats,
-  },
+  docker::container::{Container, ContainerListItem, ContainerStats},
   update::Log,
 };
 use mogh_resolver::Resolve;
@@ -126,31 +123,6 @@ impl Resolve<crate::api::Args> for GetContainerStats {
 }
 
 //
-
-impl Resolve<crate::api::Args> for GetFullContainerStats {
-  async fn resolve(
-    self,
-    _: &crate::api::Args,
-  ) -> anyhow::Result<FullContainerStats> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    client.full_container_stats(&self.name).await
-  }
-}
-
-//
-
-impl Resolve<crate::api::Args> for GetContainerStatsList {
-  async fn resolve(
-    self,
-    _: &crate::api::Args,
-  ) -> anyhow::Result<Vec<ContainerStats>> {
-    get_container_stats(None).await
-  }
-}
 
 // =========
 //  ACTIONS

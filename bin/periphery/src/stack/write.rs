@@ -23,7 +23,7 @@ pub trait WriteStackRes {
   fn set_commit_message(&mut self, _message: Option<String>) {}
 }
 
-impl WriteStackRes for &mut DeployStackResponse {
+impl WriteStackRes for DeployStackResponse {
   fn logs(&mut self) -> &mut Vec<Log> {
     &mut self.logs
   }
@@ -38,7 +38,7 @@ impl WriteStackRes for &mut DeployStackResponse {
   }
 }
 
-impl WriteStackRes for &mut ComposePullResponse {
+impl WriteStackRes for ComposePullResponse {
   fn logs(&mut self) -> &mut Vec<Log> {
     &mut self.logs
   }
@@ -47,7 +47,7 @@ impl WriteStackRes for &mut ComposePullResponse {
   }
 }
 
-impl WriteStackRes for &mut ComposeRunResponse {
+impl WriteStackRes for ComposeRunResponse {
   fn logs(&mut self) -> &mut Vec<Log> {
     &mut self.logs
   }
@@ -69,7 +69,7 @@ pub async fn write_stack<'a>(
   repo: Option<&Repo>,
   git_token: Option<String>,
   replacers: Vec<(String, String)>,
-  res: impl WriteStackRes,
+  res: &mut impl WriteStackRes,
   req_args: &Args,
 ) -> anyhow::Result<(
   // run_directory
@@ -92,14 +92,14 @@ pub async fn write_stack<'a>(
 }
 
 #[instrument("WriteStackFilesOnHost", skip_all)]
-async fn write_stack_files_on_host(
-  stack: &Stack,
-  mut res: impl WriteStackRes,
+async fn write_stack_files_on_host<'a>(
+  stack: &'a Stack,
+  res: &mut impl WriteStackRes,
 ) -> anyhow::Result<(
   // run_directory
   PathBuf,
   // env_file_path
-  Option<&str>,
+  Option<&'a str>,
 )> {
   let run_directory = periphery_config()
     .stack_dir()
@@ -136,7 +136,7 @@ async fn write_stack_linked_repo<'a>(
   repo: &Repo,
   git_token: Option<String>,
   replacers: Vec<(String, String)>,
-  mut res: impl WriteStackRes,
+  res: &mut impl WriteStackRes,
   req_args: &Args,
 ) -> anyhow::Result<(
   // run_directory
@@ -155,7 +155,7 @@ async fn write_stack_linked_repo<'a>(
   // Set the clone destination to the one created for this run
   args.destination = Some(root.display().to_string());
 
-  let git_token = stack_git_token(git_token, &args, &mut res)?;
+  let git_token = stack_git_token(git_token, &args, res)?;
 
   let env_file_path = root
     .join(&repo.config.env_file_path)
@@ -249,7 +249,7 @@ async fn write_stack_linked_repo<'a>(
 async fn write_stack_inline_repo<'a>(
   stack: &'a Stack,
   git_token: Option<String>,
-  mut res: impl WriteStackRes,
+  res: &mut impl WriteStackRes,
   req_args: &Args,
 ) -> anyhow::Result<(
   // run_directory
@@ -268,7 +268,7 @@ async fn write_stack_inline_repo<'a>(
   // Set the clone destination to the one created for this run
   args.destination = Some(root.display().to_string());
 
-  let git_token = stack_git_token(git_token, &args, &mut res)?;
+  let git_token = stack_git_token(git_token, &args, res)?;
 
   let clone_res = if stack.config.reclone {
     CloneRepo {
@@ -332,14 +332,14 @@ async fn write_stack_inline_repo<'a>(
 }
 
 #[instrument("WriteStackUiDefined", skip_all)]
-async fn write_stack_ui_defined(
-  stack: &Stack,
-  mut res: impl WriteStackRes,
+async fn write_stack_ui_defined<'a>(
+  stack: &'a Stack,
+  res: &mut impl WriteStackRes,
 ) -> anyhow::Result<(
   // run_directory
   PathBuf,
   // env_file_path
-  Option<&str>,
+  Option<&'a str>,
 )> {
   if stack.config.file_contents.trim().is_empty() {
     return Err(anyhow!(

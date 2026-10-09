@@ -1,6 +1,8 @@
 use futures_util::FutureExt;
 use komodo_client::entities::{
-  docker::DockerLists, server::PeripheryInformation,
+  docker::DockerLists,
+  server::PeripheryInformation,
+  stats::{SystemInformation, SystemStats},
 };
 use mogh_resolver::Resolve;
 use periphery_client::api::poll::{PollStatus, PollStatusResponse};
@@ -18,32 +20,49 @@ impl Resolve<crate::api::Args> for PollStatus {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<PollStatusResponse> {
-    let stats_client = stats_client().read().await;
-
-    let system_stats = if self.include_stats {
-      Some(stats_client.stats.clone())
-    } else {
-      None
-    };
-
-    let docker = if self.include_docker {
+    let PollStatus {
+      include_stats,
+      include_docker,
+    } = self;
+    let docker = async {
       let client = docker_client().load();
-      if let Some(client) = client.iter().next() {
-        Some(docker_lists(client).await)
-      } else {
-        None
+      match client.iter().next() {
+        Some(client) => Some(docker_lists(client).await),
+        None => None,
       }
-    } else {
-      None
     };
-
+    let (system_stats, system_info, docker) =
+      poll_host(include_stats, include_docker, docker).await;
     Ok(PollStatusResponse {
       periphery_info: periphery_information().await,
-      system_info: stats_client.info.clone(),
+      system_info,
       system_stats,
       docker,
     })
   }
+}
+
+/// The host's stats and info, then (if asked) `docker`, the docker
+/// lists. The stats are copied out and their lock released first: held
+/// across the docker calls, a slow or hung docker daemon froze the
+/// stats too (the refresh loop's write lock queued behind this read,
+/// every later poll behind that write), so CPU / memory / disk, which
+/// don't depend on docker, came once per docker call (up to bollard's
+/// 120 s timeout), exactly while the host was in trouble.
+async fn poll_host(
+  include_stats: bool,
+  include_docker: bool,
+  docker: impl Future<Output = Option<DockerLists>>,
+) -> (Option<SystemStats>, SystemInformation, Option<DockerLists>) {
+  let (system_stats, system_info) = {
+    let stats_client = stats_client().read().await;
+    (
+      include_stats.then(|| stats_client.stats.clone()),
+      stats_client.info.clone(),
+    )
+  };
+  let docker = if include_docker { docker.await } else { None };
+  (system_stats, system_info, docker)
 }
 
 async fn periphery_information() -> PeripheryInformation {
@@ -79,5 +98,26 @@ async fn docker_lists(client: &DockerClient) -> DockerLists {
     images,
     volumes,
     projects,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The docker lists are read without the stats lock: the stats
+  /// refresh loop's write lock is free meanwhile.
+  #[tokio::test]
+  async fn the_stats_lock_is_free_while_docker_is_listed() {
+    let (stats, _, docker) = poll_host(true, true, async {
+      assert!(stats_client().try_write().is_ok());
+      Some(DockerLists::default())
+    })
+    .await;
+    assert!(stats.is_some());
+    assert!(docker.is_some());
+    let (stats, _, docker) =
+      poll_host(false, false, async { unreachable!() }).await;
+    assert!(stats.is_none() && docker.is_none());
   }
 }

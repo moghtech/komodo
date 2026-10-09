@@ -1,9 +1,10 @@
 use std::{
   net::{IpAddr, SocketAddr},
   sync::{
-    OnceLock,
+    Arc, OnceLock,
     atomic::{self, AtomicBool},
   },
+  time::Duration,
 };
 
 use anyhow::{Context, anyhow};
@@ -17,6 +18,7 @@ use axum::{
   routing::get,
 };
 use mogh_error::{AddStatusCode, AddStatusCodeError};
+use mogh_rate_limit::{RateLimiter, WithFailureRateLimit as _};
 use periphery_client::{
   api::CoreConnectionQuery, transport::LoginMessage,
 };
@@ -55,16 +57,61 @@ pub async fn run()
   Ok(handle)
 }
 
-fn already_logged_login_error() -> &'static AtomicBool {
-  static ALREADY_LOGGED: OnceLock<AtomicBool> = OnceLock::new();
-  ALREADY_LOGGED.get_or_init(|| AtomicBool::new(false))
+/// Failed Core logins allowed from one peer (an IPv4 address, or an
+/// IPv6 /64) within [LOGIN_FAILURE_WINDOW]. Past it, the peer's logins
+/// are refused before any credential is checked until failures leave
+/// the window: a passkey (v1 login) can't be guessed online at network
+/// speed. A Core with the wrong key is refused anyway, and gets in
+/// within the window of its key being fixed.
+const MAX_LOGIN_FAILURES: usize = 10;
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+fn login_limiter() -> &'static RateLimiter {
+  static LOGIN_LIMITER: OnceLock<Arc<RateLimiter>> = OnceLock::new();
+  LOGIN_LIMITER.get_or_init(|| {
+    RateLimiter::new(false, MAX_LOGIN_FAILURES, LOGIN_FAILURE_WINDOW)
+  })
+}
+
+/// Refuses a peer whose failed logins used up its budget, with 429,
+/// before the upgrade: checked by an attempt which can't fail.
+async fn check_login_budget(peer: &IpAddr) -> mogh_error::Result<()> {
+  async { mogh_error::Result::Ok(()) }
+    .with_failure_rate_limit_using_ip(login_limiter(), peer)
+    .await
+}
+
+/// Runs the login, a failure counting against the peer's budget.
+/// Refused (not run) while the budget is used up.
+///
+/// Every failure is a `401`: the limiter doesn't count server errors
+/// (mogh_rate_limit 3), which the login's own errors would be.
+async fn limited_login(
+  peer: &IpAddr,
+  login: impl Future<Output = anyhow::Result<()>>,
+) -> mogh_error::Result<()> {
+  async { login.await.status_code(StatusCode::UNAUTHORIZED) }
+    .with_strict_failure_rate_limit_using_ip(login_limiter(), peer)
+    .await
+}
+
+/// Whether the passkey (v1) login warning was logged.
+fn warned_about_passkeys() -> &'static AtomicBool {
+  static WARNED: AtomicBool = AtomicBool::new(false);
+  &WARNED
 }
 
 async fn handler(
   Query(CoreConnectionQuery { core }): Query<CoreConnectionQuery>,
+  ConnectInfo(peer): ConnectInfo<SocketAddr>,
   mut headers: HeaderMap,
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<Response> {
+  let peer = peer.ip();
+  check_login_budget(&peer).await.inspect_err(|e| {
+    debug!("Refused Core login from {peer} | {:#}", e.error)
+  })?;
+
   let identifiers = HeaderConnectionIdentifiers::extract(
     &mut headers,
     periphery_config().ssl_enabled,
@@ -86,7 +133,7 @@ async fn handler(
       .inspect_err(|e| warn!("{e:#}"))?,
   );
 
-  Ok(ws.on_upgrade(|socket| async move {
+  Ok(ws.on_upgrade(move |socket| async move {
     let mut socket = AxumWebsocket(socket);
 
     // Make sure receiver locked over the login.
@@ -120,21 +167,18 @@ async fn handler(
       "[CORE AUTH] Zero trust identifiers"
     );
 
-    if let Err(e) =
-      handle_login(&mut socket, identifiers.build(query.as_bytes()))
-        .await
-    {
-      let already_logged = already_logged_login_error();
-      if !already_logged.load(atomic::Ordering::Relaxed) {
-        warn!("Core failed to login to connection | {e:#}");
-        already_logged.store(true, atomic::Ordering::Relaxed);
-      }
+    // Every failure counts against the peer's budget, and is logged
+    // with the peer: bounded by the limiter, so it can't flood.
+    let login = limited_login(
+      &peer,
+      handle_login(&mut socket, identifiers.build(query.as_bytes())),
+    )
+    .await;
+    if let Err(e) = login {
+      warn!("Core login from {peer} failed | {:#}", e.error);
       // End the connection
       return;
     }
-
-    already_logged_login_error()
-      .store(false, atomic::Ordering::Relaxed);
 
     super::handle_socket(
       socket,
@@ -182,7 +226,7 @@ async fn handle_passkey_login(
   socket: &mut AxumWebsocket,
   passkeys: &[String],
 ) -> anyhow::Result<()> {
-  if !already_logged_login_error().load(atomic::Ordering::Relaxed) {
+  if !warned_about_passkeys().swap(true, atomic::Ordering::Relaxed) {
     warn!(
       "Authenticating using Passkeys. Set 'core_public_key' (PERIPHERY_CORE_PUBLIC_KEY) instead to enhance security."
     );
@@ -259,17 +303,8 @@ async fn guard_request_by_ip(
     .status_code(StatusCode::UNAUTHORIZED)?;
   let ip = socket_addr.ip();
 
-  let ip_match = periphery_config().allowed_ips.iter().any(|net| {
-    net.contains(ip)
-      || match ip {
-        IpAddr::V4(ipv4) => {
-          net.contains(IpAddr::V6(ipv4.to_ipv6_mapped()))
-        }
-        IpAddr::V6(_) => net.contains(ip.to_canonical()),
-      }
-  });
-
-  if ip_match {
+  // IPv4 clients over IPv6 (`::ffff:a.b.c.d`) match in IPv4 form.
+  if periphery_config().allowed_ips.contains(ip) {
     Ok(next.run(req).await)
   } else {
     Err(
@@ -287,4 +322,42 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
   }
   let diff = a.iter().zip(b).fold(0u8, |diff, (a, b)| diff | (a ^ b));
   std::hint::black_box(diff) == 0
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A peer's failed logins are limited: past the budget, it is
+  /// refused (429) before any credential is checked, while another
+  /// peer logs in.
+  #[tokio::test]
+  async fn failed_logins_are_limited_per_peer() {
+    // Addresses no other test uses (the limiter is process wide).
+    let peer: IpAddr = "192.0.2.10".parse().unwrap();
+    let other: IpAddr = "192.0.2.11".parse().unwrap();
+    for _ in 0..MAX_LOGIN_FAILURES {
+      check_login_budget(&peer).await.unwrap();
+      let e = limited_login(&peer, async {
+        Err(anyhow!("Invalid passkey"))
+      })
+      .await
+      .unwrap_err();
+      assert!(format!("{:#}", e.error).contains("Invalid passkey"));
+    }
+    let e = check_login_budget(&peer).await.unwrap_err();
+    assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+    let checked = AtomicBool::new(false);
+    let e = limited_login(&peer, async {
+      checked.store(true, atomic::Ordering::Relaxed);
+      Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(!checked.load(atomic::Ordering::Relaxed));
+
+    check_login_budget(&other).await.unwrap();
+    limited_login(&other, async { Ok(()) }).await.unwrap();
+  }
 }

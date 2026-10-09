@@ -155,6 +155,17 @@ pub async fn handle_post_repo_execution(
     replacers.extend(interpolotor.secret_replacers);
   }
 
+  // A failed git step (clone, fetch, checkout, pull, or the reset to
+  // the pinned commit) leaves the checkout at another commit than
+  // asked, or none: the hooks would deploy that (eg. a "Repo deploys
+  // itself" On Pull running `docker compose up --build`).
+  if !all_logs_success(&res.logs) {
+    return Ok(PeripheryRepoExecutionResponse {
+      res,
+      env_file_path: None,
+    });
+  }
+
   let env_file_path = write_env_file(
     &environment,
     &res.path,
@@ -166,6 +177,11 @@ pub async fn handle_post_repo_execution(
   .await;
 
   let mut res = PeripheryRepoExecutionResponse { res, env_file_path };
+
+  // Nor do they run without the environment they may read.
+  if !all_logs_success(&res.res.logs) {
+    return Ok(res);
+  }
 
   if let Some(on_clone) = on_clone
     && !on_clone.is_none()
@@ -368,5 +384,90 @@ async fn generate_self_signed_ssl_certs() {
       "🚨 Failed to generate SSL Certs | stdout: {} | stderr: {}",
       log.stdout, log.stderr
     );
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::update::Log;
+
+  use super::*;
+
+  /// The hooks don't run after a failed git step, here a pinned
+  /// commit which isn't there, nor after a failed env file write.
+  #[tokio::test]
+  async fn hooks_run_only_after_the_git_step_succeeded() {
+    let dir = std::env::temp_dir()
+      .join(format!("komodo-post-repo-hooks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hook = |name: &str| {
+      Some(SystemCommand {
+        path: String::new(),
+        command: format!("touch {name}"),
+        shell_mode: true,
+      })
+    };
+    let response = |logs: Vec<Log>| RepoExecutionResponse {
+      logs,
+      path: dir.clone(),
+      commit_hash: None,
+      commit_message: None,
+    };
+    let run = |res: RepoExecutionResponse,
+               environment: Vec<EnvironmentVar>,
+               env_file_path: &'static str| {
+      handle_post_repo_execution(
+        res,
+        environment,
+        env_file_path,
+        hook("on-clone"),
+        hook("on-pull"),
+        // No config read: the test has no Periphery config.
+        true,
+        Vec::new(),
+      )
+    };
+
+    // The pinned commit isn't there.
+    let failed = response(vec![
+      Log::simple("Clone Repo", String::new()),
+      Log::error("Set commit", String::from("unknown revision")),
+    ]);
+    let res = run(failed, Vec::new(), ".env").await.unwrap();
+    assert!(!all_logs_success(&res.res.logs));
+    assert_eq!(res.res.logs.len(), 2, "{:#?}", res.res.logs);
+    assert!(!dir.join("on-clone").exists());
+    assert!(!dir.join("on-pull").exists());
+
+    // The env file can't be written (its path is a directory).
+    std::fs::create_dir_all(dir.join("env-dir")).unwrap();
+    let environment = vec![EnvironmentVar {
+      variable: String::from("KEY"),
+      value: String::from("value"),
+    }];
+    let res = run(
+      response(vec![Log::simple("Clone Repo", String::new())]),
+      environment.clone(),
+      "env-dir",
+    )
+    .await
+    .unwrap();
+    assert!(!all_logs_success(&res.res.logs));
+    assert!(!dir.join("on-clone").exists());
+
+    // Success: both run.
+    let res = run(
+      response(vec![Log::simple("Clone Repo", String::new())]),
+      environment,
+      ".env",
+    )
+    .await
+    .unwrap();
+    assert!(all_logs_success(&res.res.logs), "{:#?}", res.res.logs);
+    assert!(dir.join("on-clone").exists());
+    assert!(dir.join("on-pull").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

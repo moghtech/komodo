@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Duration};
 
 use anyhow::Context;
 use command::{CommandOptions, run_komodo_standard_command};
@@ -9,7 +9,6 @@ use komodo_client::entities::{
     network::Network,
     volume::Volume,
   },
-  komodo_timestamp,
   update::Log,
 };
 use mogh_cache::TimeoutCache;
@@ -81,12 +80,13 @@ impl Resolve<crate::api::Args> for GetLatestImageDigest {
 //
 
 /// Wait this long after a pull to allow another pull through
-const PULL_TIMEOUT: i64 = 5_000;
+const PULL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The cache prunes the entries of images no longer pulled itself.
 fn pull_cache() -> &'static TimeoutCache<String, Log> {
   static PULL_CACHE: OnceLock<TimeoutCache<String, Log>> =
     OnceLock::new();
-  PULL_CACHE.get_or_init(Default::default)
+  PULL_CACHE.get_or_init(|| TimeoutCache::new(PULL_TIMEOUT))
 }
 
 impl Resolve<crate::api::Args> for PullImage {
@@ -118,8 +118,8 @@ impl Resolve<crate::api::Args> for PullImage {
     let mut locked = lock.lock().await;
 
     // Early return from cache if lasted pulled with PULL_TIMEOUT
-    if locked.last_ts + PULL_TIMEOUT > komodo_timestamp() {
-      return locked.clone_res();
+    if let Some(res) = locked.fresh_res() {
+      return res;
     }
 
     let res = async {
@@ -142,7 +142,7 @@ impl Resolve<crate::api::Args> for PullImage {
 
     // Set the cache with results. Any other calls waiting on the lock will
     // then immediately also use this same result.
-    locked.set(&res, komodo_timestamp());
+    locked.set(&res);
 
     res
   }
