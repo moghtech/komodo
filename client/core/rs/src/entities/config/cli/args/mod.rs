@@ -137,9 +137,11 @@ pub enum EncryptionKeyCommand {
   },
   /// Print the id of an encryption key, as used in Core logs
   /// and errors to tell keys apart.
-  /// Pass the key itself, or `file:/path/to/key`.
   Id {
-    /// The key, or `file:/path/to/key`.
+    /// Where to read the key from: `file:/path/to/key`, or `-`
+    /// (the default) to type it (hidden) or pipe it in. Never the key
+    /// itself, which the process list and shell history would show.
+    #[arg(default_value = "-")]
     key: String,
   },
 }
@@ -156,8 +158,11 @@ pub struct Execute {
   /// Top priority api key.
   #[arg(long, short = 'k')]
   pub key: Option<String>,
-  /// Top priority api secret.
-  #[arg(long, short = 's')]
+  /// Top priority api secret, read from `-` (typed hidden, or piped
+  /// in) or `file:/path/to/secret`. Never the secret itself, which
+  /// the process list and shell history would show: it can also
+  /// come from `KOMODO_CLI_SECRET(_FILE)` or the config file.
+  #[arg(long, short = 's', value_name = "SOURCE")]
   pub secret: Option<String>,
   /// Always continue on user confirmation prompts.
   #[arg(long, short = 'y', default_value_t = false)]

@@ -20,7 +20,8 @@ use crate::{
 };
 
 use super::{
-  SystemCommand, Version,
+  SystemCommand, Version, default_branch, default_git_https,
+  default_git_provider, default_webhook_enabled,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
@@ -737,28 +738,12 @@ fn default_include_tag() -> bool {
   true
 }
 
-fn default_git_provider() -> String {
-  String::from("github.com")
-}
-
-fn default_git_https() -> bool {
-  true
-}
-
-fn default_branch() -> String {
-  String::from("main")
-}
-
 fn default_build_path() -> String {
   String::from(".")
 }
 
 fn default_dockerfile_path() -> String {
   String::from("Dockerfile")
-}
-
-fn default_webhook_enabled() -> bool {
-  true
 }
 
 #[cfg(feature = "schemars")]

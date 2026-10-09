@@ -22,13 +22,13 @@ pub struct OnboardingKey {
   pub public_key: String,
 
   /// Disable the onboarding key when not in use.
-  #[cfg_attr(feature = "mongo", index)]
+  // Checked on the key found by `public_key`, not queried.
   #[serde(default)]
   pub enabled: bool,
 
   /// Expiry of key, or 0 if never expires
+  // Checked on the key found by `public_key`, not queried.
   #[serde(default)]
-  #[cfg_attr(feature = "mongo", index)]
   pub expires: I64,
 
   /// Name associated with the api key for management

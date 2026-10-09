@@ -50,7 +50,7 @@ pub struct ListTerminals {
 
   /// Set the limit for number of terminals per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///

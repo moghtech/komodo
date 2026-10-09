@@ -9,7 +9,7 @@ use typeshare::typeshare;
 use crate::api::execute::Execution;
 
 use super::{
-  I64, ScheduleFormat,
+  I64, ScheduleFormat, default_webhook_enabled,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
@@ -181,10 +181,6 @@ fn default_schedule_alert() -> bool {
 }
 
 fn default_failure_alert() -> bool {
-  true
-}
-
-fn default_webhook_enabled() -> bool {
   true
 }
 

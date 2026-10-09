@@ -57,6 +57,8 @@ impl Busy for DeploymentActionState {
 }
 
 impl Busy for StackActionState {
+  /// `running_services` is left out on purpose,
+  /// see [StackActionState::running_services].
   fn busy(&self) -> bool {
     self.pulling
       || self.deploying
@@ -107,13 +109,14 @@ mod tests {
   use super::*;
 
   /// Sets each field of the action state on its own (`true`, or `1`
-  /// for a counter), and checks it makes the state busy. Reads the
-  /// fields off the serialized state, so a field added later is
-  /// checked too.
+  /// for a counter), and checks it makes the state busy, but for the
+  /// `not_busy` ones, which must not. Reads the fields off the
+  /// serialized state, so a field added later is checked too.
   fn assert_every_field_busy<
     S: Busy + Default + Serialize + DeserializeOwned,
   >(
     name: &str,
+    not_busy: &[&str],
   ) {
     assert!(!S::default().busy(), "{name}: default state is busy");
     let Value::Object(fields) =
@@ -131,22 +134,34 @@ mod tests {
       state.insert(field.clone(), set);
       let state: S =
         serde_json::from_value(Value::Object(state)).unwrap();
-      assert!(state.busy(), "{name}.{field} doesn't make it busy");
+      if not_busy.contains(&field.as_str()) {
+        assert!(!state.busy(), "{name}.{field} makes it busy");
+      } else {
+        assert!(state.busy(), "{name}.{field} doesn't make it busy");
+      }
     }
   }
 
   #[test]
   fn every_action_state_field_makes_busy() {
-    assert_every_field_busy::<SwarmActionState>("Swarm");
-    assert_every_field_busy::<ServerActionState>("Server");
-    assert_every_field_busy::<DeploymentActionState>("Deployment");
-    assert_every_field_busy::<StackActionState>("Stack");
-    assert_every_field_busy::<BuildActionState>("Build");
-    assert_every_field_busy::<RepoActionState>("Repo");
-    assert_every_field_busy::<ProcedureActionState>("Procedure");
-    assert_every_field_busy::<ActionActionState>("Action");
+    assert_every_field_busy::<SwarmActionState>("Swarm", &[]);
+    assert_every_field_busy::<ServerActionState>("Server", &[]);
+    assert_every_field_busy::<DeploymentActionState>(
+      "Deployment",
+      &[],
+    );
+    // A RunStackService leaves the Stack free for Stop / Destroy.
+    assert_every_field_busy::<StackActionState>(
+      "Stack",
+      &["running_services"],
+    );
+    assert_every_field_busy::<BuildActionState>("Build", &[]);
+    assert_every_field_busy::<RepoActionState>("Repo", &[]);
+    assert_every_field_busy::<ProcedureActionState>("Procedure", &[]);
+    assert_every_field_busy::<ActionActionState>("Action", &[]);
     assert_every_field_busy::<ResourceSyncActionState>(
       "ResourceSync",
+      &[],
     );
   }
 }

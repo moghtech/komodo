@@ -43,7 +43,6 @@ pub struct Alert {
   pub resolved: bool,
 
   /// The severity of the alert
-  #[cfg_attr(feature = "mongo", index)]
   pub level: SeverityLevel,
 
   /// The target of the alert

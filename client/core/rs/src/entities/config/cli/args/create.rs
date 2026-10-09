@@ -36,8 +36,10 @@ pub struct CreateOnboardingKey {
   /// Pass onboarding key expiry in number of days. Default: Unlimited.
   #[arg(long, short = 'e')]
   pub expires: Option<i64>,
-  /// Pass an existing private key, otherwise one will be generated. (alias: `pk`)
-  #[arg(long, alias = "pk", short = 'k')]
+  /// Use an existing private key, otherwise one will be generated.
+  /// Read from `-` (typed hidden, or piped in) or
+  /// `file:/path/to/key`, never the key itself. (alias: `pk`)
+  #[arg(long, alias = "pk", short = 'k', value_name = "SOURCE")]
   pub private_key: Option<String>,
   /// Add creation tags to onboarding key.
   /// Can be specified multiple times. (alias `t`)

@@ -59,36 +59,57 @@ impl KomodoClient {
       secret: self.secret.clone(),
     }
     .to_json_string()?;
-    let (mut ws, _) = tokio_tungstenite::connect_async(&endpoint)
+    // A Core (or proxy) which takes the connection and never
+    // answers fails the connection, rather than hanging it.
+    tokio::time::timeout(
+      self.request_timeout,
+      connect_and_log_in(&endpoint, login_msg),
+    )
+    .await
+    .unwrap_or_else(|_| {
+      Err(anyhow!(
+        "Timed out after {:?} connecting and logging in to the Komodo websocket at {endpoint}",
+        self.request_timeout
+      ))
+    })
+  }
+}
+
+/// Connects to the websocket at `endpoint`, and logs in with
+/// `login_msg`.
+async fn connect_and_log_in(
+  endpoint: &str,
+  login_msg: String,
+) -> anyhow::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+  let (mut ws, _) = tokio_tungstenite::connect_async(endpoint)
+    .await
+    .with_context(|| {
+      format!("failed to connect to Komodo websocket at {endpoint}")
+    })?;
+  ws.send(tungstenite::Message::Text(login_msg.into()))
+    .await
+    .context("Failed to send websocket login message")?;
+  loop {
+    match ws
+      .try_next()
       .await
-      .with_context(|| {
-        format!("failed to connect to Komodo websocket at {endpoint}")
-      })?;
-    ws.send(tungstenite::Message::Text(login_msg.into()))
-      .await
-      .context("Failed to send websocket login message")?;
-    loop {
-      match ws
-        .try_next()
-        .await
-        .context("Failed to receive websocket login response")?
-      {
-        Some(tungstenite::Message::Text(msg)) => {
-          if msg == "LOGGED_IN" {
-            return Ok(ws);
-          } else {
-            let _ = ws.close(None).await;
-            return Err(LoginRefused::from_reply(&msg).into());
-          }
-        }
-        Some(tungstenite::Message::Close(_)) | None => {
+      .context("Failed to receive websocket login response")?
+    {
+      Some(tungstenite::Message::Text(msg)) => {
+        if msg == "LOGGED_IN" {
+          return Ok(ws);
+        } else {
           let _ = ws.close(None).await;
-          return Err(anyhow!("Socket closed before login"));
+          return Err(LoginRefused::from_reply(&msg).into());
         }
-        // Keep looping on other message types
-        Some(_) => {}
-      };
-    }
+      }
+      Some(tungstenite::Message::Close(_)) | None => {
+        let _ = ws.close(None).await;
+        return Err(anyhow!("Socket closed before login"));
+      }
+      // Keep looping on other message types
+      Some(_) => {}
+    };
   }
 }
 

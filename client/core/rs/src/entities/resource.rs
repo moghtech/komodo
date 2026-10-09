@@ -174,7 +174,8 @@ pub struct ResourceQuery<T: Default> {
   /// all terms to match.
   #[serde(default, deserialize_with = "string_list_deserializer")]
   pub terms: Vec<String>,
-  /// List of exact names to return
+  /// The resources to return, each given by its exact name or its
+  /// id: a resource matches when its name or its id is in the list.
   #[serde(default, deserialize_with = "string_list_deserializer")]
   pub names: Vec<String>,
   /// Pass Vec of tag ids or tag names
@@ -232,17 +233,25 @@ impl AddFilters for () {}
 
 impl<T: AddFilters + Default> AddFilters for ResourceQuery<T> {
   fn add_filters(&self, filters: &mut Document) {
-    // Seperate _id query
-    let (ids, names) = split_names(&self.names);
-    if !ids.is_empty() {
-      filters.insert("_id", doc! { "$in": ids });
-    }
-
     // Name queries using $and doc array.
     let mut name_queries = Vec::<Document>::new();
 
-    if !names.is_empty() {
-      name_queries.push(doc! { "name": { "$in": names } });
+    // Each entry selects a resource by its id or its name (an entry
+    // which looks like an id may still be a name), so a list mixing
+    // ids and names matches the resources of both. Inside the `$and`:
+    // the top level `$or` is the one of the tags.
+    if !self.names.is_empty() {
+      let ids = object_ids(&self.names);
+      if ids.is_empty() {
+        name_queries.push(doc! { "name": { "$in": &self.names } });
+      } else {
+        name_queries.push(doc! {
+          "$or": [
+            { "_id": { "$in": ids } },
+            { "name": { "$in": &self.names } },
+          ]
+        });
+      }
     }
 
     for term in &self.terms {
@@ -295,17 +304,70 @@ impl<T: AddFilters + Default> AddFilters for ResourceQuery<T> {
   }
 }
 
-/// Returns (ids, names)
-fn split_names(
-  names_or_ids: &[String],
-) -> (Vec<ObjectId>, Vec<&String>) {
-  let mut ids = Vec::new();
-  let mut names = Vec::new();
-  for name in names_or_ids {
-    match ObjectId::from_str(name) {
-      Ok(id) => ids.push(id),
-      Err(_) => names.push(name),
-    }
+/// The entries which are object ids.
+fn object_ids(names_or_ids: &[String]) -> Vec<ObjectId> {
+  names_or_ids
+    .iter()
+    .filter_map(|name| ObjectId::from_str(name).ok())
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn filters(query: ResourceQuery<()>) -> Document {
+    let mut filters = Document::new();
+    query.add_filters(&mut filters);
+    filters
   }
-  (ids, names)
+
+  /// A list mixing an id and a name selects both resources, rather
+  /// than only one whose id and name are both listed.
+  #[test]
+  fn names_match_by_id_or_name() {
+    let id = ObjectId::new();
+    let names = vec![id.to_hex(), String::from("server-b")];
+    assert_eq!(
+      filters(ResourceQuery {
+        names: names.clone(),
+        ..Default::default()
+      }),
+      doc! {
+        "$and": [{
+          "$or": [
+            { "_id": { "$in": [id] } },
+            { "name": { "$in": &names } },
+          ]
+        }]
+      }
+    );
+    // Names only.
+    assert_eq!(
+      filters(ResourceQuery {
+        names: vec![String::from("a"), String::from("b")],
+        terms: vec![String::from("x")],
+        ..Default::default()
+      }),
+      doc! {
+        "$and": [
+          { "name": { "$in": ["a", "b"] } },
+          { "name": { "$regex": "x", "$options": "i" } },
+        ]
+      }
+    );
+    // The tags `Any` filter keeps its top level `$or`.
+    let filters = filters(ResourceQuery {
+      names: vec![id.to_hex()],
+      tags: vec![String::from("t1"), String::from("t2")],
+      tag_behavior: TagQueryBehavior::Any,
+      ..Default::default()
+    });
+    assert_eq!(
+      filters.get_array("$or").unwrap().len(),
+      2,
+      "{filters:?}"
+    );
+    assert!(filters.get("_id").is_none(), "{filters:?}");
+  }
 }

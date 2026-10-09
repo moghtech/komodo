@@ -47,6 +47,7 @@ use crate::api::read;
     read::get_server,
     read::get_server_action_state,
     read::get_servers_summary,
+    read::get_server_resource_counts,
     read::get_server_state,
     read::get_periphery_information,
     read::get_system_information,

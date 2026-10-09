@@ -16,7 +16,9 @@ use crate::{
 };
 
 use super::{
-  EnvironmentVar, SystemCommand, environment_vars_from_str,
+  EnvironmentVar, SystemCommand, default_branch, default_git_https,
+  default_git_provider, default_webhook_enabled,
+  environment_vars_from_str,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
@@ -280,24 +282,8 @@ impl RepoConfig {
   }
 }
 
-fn default_git_provider() -> String {
-  String::from("github.com")
-}
-
-fn default_git_https() -> bool {
-  true
-}
-
-fn default_branch() -> String {
-  String::from("main")
-}
-
 fn default_env_file_path() -> String {
   String::from(".env")
-}
-
-fn default_webhook_enabled() -> bool {
-  true
 }
 
 impl Default for RepoConfig {

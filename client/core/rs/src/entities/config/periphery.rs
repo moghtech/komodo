@@ -2,7 +2,12 @@
 //!
 //! The periphery configuration is passed in three ways:
 //! 1. Command line args ([CliArgs])
-//! 2. Environment Variables ([Env])
+//! 2. Environment Variables: `PERIPHERY_` and the field's path in
+//!    uppercase (`PERIPHERY_LOGGING_LEVEL` for `logging.level`), each
+//!    also as `<NAME>_FILE` holding the value in a file. The
+//!    [example file](https://github.com/moghtech/komodo/blob/main/config/periphery.config.toml)
+//!    names the variable of each field. A blank variable counts as
+//!    unset.
 //! 3. Configuration File ([PeripheryConfig])
 //!
 //! The final configuration is built by combining parameters
@@ -13,18 +18,17 @@
 //!
 
 use clap::Parser;
-use ipnetwork::IpNetwork;
+use mogh_request_ip::cidr::{CidrSet, parse_cidr};
 use serde::Deserialize;
 use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
 
 use crate::{
   deserializers::{
-    ForgivingVec, option_string_list_deserializer,
-    string_list_deserializer,
+    option_string_list_deserializer, string_list_deserializer,
   },
   entities::{
     Timelength,
-    logger::{LogConfig, LogLevel, StdioLogMode},
+    logger::{self, LogConfig},
   },
 };
 
@@ -99,156 +103,6 @@ pub enum Command {
   },
 }
 
-/// # Periphery Environment Variables
-///
-/// The variables should be passed in the traditional `UPPER_SNAKE_CASE` format,
-/// although the lower case format can still be parsed. If equivalent paramater is passed
-/// in [CliArgs], the value passed to the environment will be ignored in favor of the cli arg.
-#[derive(Deserialize)]
-pub struct Env {
-  /// Specify the config paths (files or folders) used to build up the
-  /// final [PeripheryConfig].
-  /// If not provided, will use Default config.
-  ///
-  /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
-  #[serde(
-    default,
-    alias = "periphery_config_path",
-    deserialize_with = "super::env_list"
-  )]
-  pub periphery_config_paths: Vec<PathBuf>,
-  /// Which files in the config folders are loaded into the final
-  /// [PeripheryConfig]: those whose whole file name matches one of
-  /// these wildcard patterns (`*` matches any sequence, `?` one
-  /// character).
-  /// Default: `*config.*`, which matches eg. `config.toml` and
-  /// `periphery.config.yaml`, but not `config_a.toml`.
-  ///
-  /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
-  #[serde(
-    default = "super::default_config_keywords",
-    alias = "periphery_config_keyword",
-    deserialize_with = "super::env_list"
-  )]
-  pub periphery_config_keywords: Vec<String>,
-
-  /// Will merge nested config object (eg. secrets, providers) across multiple
-  /// config files. Default: `true`
-  ///
-  /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
-  #[serde(default = "super::default_merge_nested_config")]
-  pub periphery_merge_nested_config: bool,
-
-  /// Will extend config arrays (eg. `allowed_ips`, `passkeys`) across multiple config files.
-  /// Default: `true`
-  ///
-  /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
-  #[serde(default = "super::default_extend_config_arrays")]
-  pub periphery_extend_config_arrays: bool,
-
-  /// Override `private_key`
-  pub periphery_private_key: Option<String>,
-  /// Override `private_key` from file
-  pub periphery_private_key_file: Option<PathBuf>,
-  /// Override `onboarding_key`
-  pub periphery_onboarding_key: Option<String>,
-  /// Override `onboarding_key` from file
-  pub periphery_onboarding_key_file: Option<PathBuf>,
-  /// Override `core_public_keys`
-  #[serde(
-    default,
-    alias = "periphery_core_public_key",
-    deserialize_with = "super::option_env_list"
-  )]
-  pub periphery_core_public_keys: Option<Vec<String>>,
-  /// Override `passkeys`
-  #[serde(default, deserialize_with = "super::option_env_list")]
-  pub periphery_passkeys: Option<Vec<String>>,
-  /// Override `passkeys` from file
-  pub periphery_passkeys_file: Option<PathBuf>,
-  /// Override `core_addresses`
-  #[serde(
-    default,
-    alias = "periphery_core_address",
-    deserialize_with = "super::option_env_list"
-  )]
-  pub periphery_core_addresses: Option<Vec<String>>,
-  /// Override `core_tls_insecure_skip_verify`
-  pub periphery_core_tls_insecure_skip_verify: Option<bool>,
-  /// Override `connect_as`
-  pub periphery_connect_as: Option<String>,
-  /// Override `server_enabled`
-  pub periphery_server_enabled: Option<bool>,
-  /// Override `port`
-  pub periphery_port: Option<u16>,
-  /// Override `bind_ip`
-  pub periphery_bind_ip: Option<String>,
-  /// Override `root_directory`
-  pub periphery_root_directory: Option<PathBuf>,
-  /// Override `repo_dir`
-  pub periphery_repo_dir: Option<PathBuf>,
-  /// Override `stack_dir`
-  pub periphery_stack_dir: Option<PathBuf>,
-  /// Override `build_dir`
-  pub periphery_build_dir: Option<PathBuf>,
-  /// Override `default_terminal_command`
-  pub periphery_default_terminal_command: Option<String>,
-  /// Override `disable_terminals`
-  pub periphery_disable_terminals: Option<bool>,
-  /// Override `disable_container_terminals`
-  #[serde(alias = "periphery_disable_container_exec")]
-  pub periphery_disable_container_terminals: Option<bool>,
-  /// Override `stats_polling_rate`
-  pub periphery_stats_polling_rate: Option<Timelength>,
-  /// Override `container_stats_polling_rate`
-  pub periphery_container_stats_polling_rate: Option<Timelength>,
-  /// Override `legacy_compose_cli`
-  pub periphery_legacy_compose_cli: Option<bool>,
-  /// Override `health_file`
-  pub periphery_health_file: Option<PathBuf>,
-
-  // LOGGING
-  /// Override `logging.level`
-  pub periphery_logging_level: Option<LogLevel>,
-  /// Override `logging.stdio`
-  pub periphery_logging_stdio: Option<StdioLogMode>,
-  /// Override `logging.pretty`
-  pub periphery_logging_pretty: Option<bool>,
-  /// Override `logging.location`
-  pub periphery_logging_location: Option<bool>,
-  /// Override `logging.ansi`
-  pub periphery_logging_ansi: Option<bool>,
-  /// Override `logging.timestamps`
-  pub periphery_logging_timestamps: Option<bool>,
-  /// Override `logging.otlp_endpoint`
-  pub periphery_logging_otlp_endpoint: Option<String>,
-  /// Override `logging.opentelemetry_service_name`
-  pub periphery_logging_opentelemetry_service_name: Option<String>,
-  /// Override `logging.opentelemetry_scope_name`
-  pub periphery_logging_opentelemetry_scope_name: Option<String>,
-  /// Override `pretty_startup_config`
-  pub periphery_pretty_startup_config: Option<bool>,
-
-  /// Override `allowed_ips`
-  #[serde(default, deserialize_with = "option_allowed_ips")]
-  pub periphery_allowed_ips: Option<Vec<IpNetwork>>,
-  /// Override `include_disk_mounts`
-  #[serde(default, deserialize_with = "super::option_env_list")]
-  pub periphery_include_disk_mounts: Option<Vec<PathBuf>>,
-  /// Override `exclude_disk_mounts`
-  #[serde(default, deserialize_with = "super::option_env_list")]
-  pub periphery_exclude_disk_mounts: Option<Vec<PathBuf>>,
-
-  /// Override `ssl_enabled`
-  pub periphery_ssl_enabled: Option<bool>,
-  /// Override `http_header_read_timeout_seconds`
-  pub periphery_http_header_read_timeout_seconds: Option<u64>,
-  /// Override `ssl_key_file`
-  pub periphery_ssl_key_file: Option<String>,
-  /// Override `ssl_cert_file`
-  pub periphery_ssl_cert_file: Option<String>,
-}
-
 /// # Periphery Configuration File
 ///
 /// Refer to the [example file](https://github.com/moghtech/komodo/blob/main/config/periphery.config.toml) for a full example.
@@ -258,6 +112,10 @@ pub struct PeripheryConfig {
   ///
   /// Supports openssl generated pem file, `openssl genpkey -algorithm X25519 -out private.key`.
   /// To load from file, use `private_key = "file:/path/to/private.key"`
+  ///
+  /// A key given inline must be PKCS#8 (pem, or base64 der as
+  /// `periphery key gen` prints it) or exactly 32 raw bytes: a shorter
+  /// value would make a guessable key, and stops Periphery at startup.
   ///
   /// If a file is specified and does not exist, will try to generate one at the path
   /// and use it going forward.
@@ -286,6 +144,13 @@ pub struct PeripheryConfig {
   /// file exists, the first Core which connects (in either direction)
   /// is trusted, and its public key is written there (pinned). To
   /// trust another Core later, update the file and restart Periphery.
+  /// A Core key rotation rewrites the pin file of that Core; a pin
+  /// file which is a symlink is written where it points (the link
+  /// stays).
+  ///
+  /// Set but without a key (`""`, `[]`, an empty
+  /// `PERIPHERY_CORE_PUBLIC_KEYS`) stops Periphery at startup: leave it
+  /// out for the default pin.
   #[serde(
     default,
     alias = "core_public_key",
@@ -342,11 +207,13 @@ pub struct PeripheryConfig {
   /// ip addresses or subnets (CIDR), eg. `10.0.0.1`, `10.0.0.0/24`.
   /// An entry which is neither keeps Periphery from starting, as
   /// leaving it out could leave the list empty, which allows all.
+  /// IPv4 clients connecting over IPv6 (`::ffff:10.0.0.1`) match
+  /// their IPv4 entries, and the other way around.
   /// Default: none
   ///
   /// Note: this should be configured to increase security.
   #[serde(default, deserialize_with = "allowed_ips")]
-  pub allowed_ips: Vec<IpNetwork>,
+  pub allowed_ips: CidrSet,
 
   /// Whether to enable ssl.
   /// Default: true
@@ -469,11 +336,11 @@ pub struct PeripheryConfig {
 
   /// If non-empty, only includes specific mount paths in the disk report.
   #[serde(default)]
-  pub include_disk_mounts: ForgivingVec<PathBuf>,
+  pub include_disk_mounts: Vec<PathBuf>,
 
   /// Exclude specific mount paths in the disk report.
   #[serde(default)]
-  pub exclude_disk_mounts: ForgivingVec<PathBuf>,
+  pub exclude_disk_mounts: Vec<PathBuf>,
 
   /// Mapping on local periphery secrets. These can be interpolated into eg. Deployment environment variables.
   /// Default: none
@@ -481,11 +348,14 @@ pub struct PeripheryConfig {
   pub secrets: HashMap<String, String>,
 
   /// Configure git credentials used to clone private repos.
-  /// Supports any git provider.
+  /// Supports any git provider. An entry which doesn't parse stops
+  /// Periphery, with the error naming it (never its values).
   #[serde(default, alias = "git_provider")]
-  pub git_providers: ForgivingVec<GitProvider>,
+  pub git_providers: Vec<GitProvider>,
 
   /// Configure image registry credentials used to push / pull images.
+  /// An entry which doesn't parse stops Periphery, with the error
+  /// naming it (never its values).
   ///
   /// Pre v2.3.0, called `docker_registries`
   #[serde(
@@ -494,7 +364,7 @@ pub struct PeripheryConfig {
     alias = "docker_registry",
     alias = "docker_registries"
   )]
-  pub image_registries: ForgivingVec<ImageRegistry>,
+  pub image_registries: Vec<ImageRegistry>,
 }
 
 fn default_periphery_port() -> u16 {
@@ -532,30 +402,19 @@ fn default_http_header_read_timeout_seconds() -> u64 {
 /// `allowed_ips`, trimmed entries (empty ones dropped), each an ip
 /// address or subnet. One which isn't is an error naming it: left
 /// out, the list could end up empty, which allows every ip.
-fn allowed_ips<'de, D>(
-  deserializer: D,
-) -> Result<Vec<IpNetwork>, D::Error>
+fn allowed_ips<'de, D>(deserializer: D) -> Result<CidrSet, D::Error>
 where
   D: serde::Deserializer<'de>,
 {
   parse_allowed_ips(Vec::<String>::deserialize(deserializer)?)
 }
 
-/// [allowed_ips] for the environment.
-fn option_allowed_ips<'de, D>(
-  deserializer: D,
-) -> Result<Option<Vec<IpNetwork>>, D::Error>
-where
-  D: serde::Deserializer<'de>,
-{
-  Option::<Vec<String>>::deserialize(deserializer)?
-    .map(parse_allowed_ips)
-    .transpose()
-}
-
+/// The entries as mogh_request_ip's [CidrSet], which the request
+/// guard matches the client ip against (IPv4-mapped IPv6 entries
+/// and ips in their IPv4 form).
 fn parse_allowed_ips<E: serde::de::Error>(
   entries: Vec<String>,
-) -> Result<Vec<IpNetwork>, E> {
+) -> Result<CidrSet, E> {
   entries
     .iter()
     .map(|entry| entry.trim())
@@ -563,28 +422,13 @@ fn parse_allowed_ips<E: serde::de::Error>(
     .map(|entry| {
       // No double quotes: the config loader would redact
       // the entry as a possible secret.
-      entry.parse().map_err(|e| {
+      parse_cidr(entry).map_err(|_| {
         E::custom(format!(
-          "Invalid 'allowed_ips' entry '{entry}' ({e}). Entries are ip addresses or subnets (CIDR), eg. 10.0.0.1 or 10.0.0.0/24"
+          "Invalid 'allowed_ips' entry '{entry}'. Entries are ip addresses or subnets (CIDR), eg. 10.0.0.1 or 10.0.0.0/24"
         ))
       })
     })
     .collect()
-}
-
-impl Env {
-  /// The old names of variables, kept working for older installs,
-  /// as `(current, old)`. See [super::drop_shadowed_env_aliases].
-  pub const ALIASES: &[(&str, &str)] = &[
-    ("periphery_config_paths", "periphery_config_path"),
-    ("periphery_config_keywords", "periphery_config_keyword"),
-    ("periphery_core_public_keys", "periphery_core_public_key"),
-    ("periphery_core_addresses", "periphery_core_address"),
-    (
-      "periphery_disable_container_terminals",
-      "periphery_disable_container_exec",
-    ),
-  ];
 }
 
 impl Default for PeripheryConfig {
@@ -665,7 +509,7 @@ impl PeripheryConfig {
       container_stats_polling_rate: self.container_stats_polling_rate,
       legacy_compose_cli: self.legacy_compose_cli,
       health_file: self.health_file.clone(),
-      logging: self.logging.clone(),
+      logging: logger::sanitized(&self.logging),
       pretty_startup_config: self.pretty_startup_config,
       allowed_ips: self.allowed_ips.clone(),
       include_disk_mounts: self.include_disk_mounts.clone(),
@@ -827,6 +671,56 @@ mod tests {
 
   use super::*;
 
+  /// A provider entry which doesn't parse fails the config (which
+  /// mogh_config reports by path, without values): it was printed
+  /// whole, tokens included, and skipped.
+  #[test]
+  fn broken_provider_entries_fail_the_config() {
+    let config = serde_json::json!({
+      // `[[git_provider]]` + `[git_provider.account]` in toml: a table
+      // where a list of accounts is expected.
+      "git_provider": [{
+        "domain": "git.example.com",
+        "account": { "username": "ci", "token": "glpat-hunter2" },
+      }],
+    });
+    let e = serde_json::from_value::<PeripheryConfig>(config)
+      .unwrap_err()
+      .to_string();
+    assert!(e.contains("expected a sequence"), "{e}");
+    let ok = serde_json::from_value::<PeripheryConfig>(
+      serde_json::json!({
+        "git_provider": [{
+          "domain": "git.example.com",
+          "accounts": [{ "username": "ci", "token": "glpat-hunter2" }],
+        }],
+        "include_disk_mounts": ["/etc/hostname"],
+      }),
+    )
+    .unwrap();
+    assert_eq!(ok.git_providers[0].accounts[0].username, "ci");
+    assert_eq!(
+      ok.include_disk_mounts,
+      [PathBuf::from("/etc/hostname")]
+    );
+  }
+
+  /// The startup log never shows the OTLP collector credentials.
+  #[test]
+  fn sanitized_config_redacts_the_otlp_credentials() {
+    let config = PeripheryConfig {
+      logging: LogConfig {
+        otlp_endpoint: String::from(
+          "https://123456:hunter2@otlp-gateway.grafana.net/otlp",
+        ),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let sanitized = config.sanitized();
+    assert!(!format!("{sanitized:?}").contains("hunter2"));
+  }
+
   #[test]
   fn header_read_timeout_defaults_to_30_seconds() {
     let config: PeripheryConfig =
@@ -853,23 +747,6 @@ mod tests {
       config.sanitized().http_header_read_timeout_seconds,
       0
     );
-    let env: Env = envy::from_iter([(
-      String::from("PERIPHERY_HTTP_HEADER_READ_TIMEOUT_SECONDS"),
-      String::from("90"),
-    )])
-    .unwrap();
-    assert_eq!(
-      env.periphery_http_header_read_timeout_seconds,
-      Some(90)
-    );
-  }
-
-  fn env(vars: &[(&str, &str)]) -> Result<Env, envy::Error> {
-    envy::from_iter(
-      vars
-        .iter()
-        .map(|(var, value)| (var.to_string(), value.to_string())),
-    )
   }
 
   /// An entry which isn't an ip or subnet stops Periphery, rather
@@ -883,11 +760,7 @@ mod tests {
       .unwrap();
     assert_eq!(
       config.allowed_ips,
-      [
-        "10.0.0.1".parse::<IpNetwork>().unwrap(),
-        "10.0.0.0/24".parse().unwrap(),
-        "::1".parse().unwrap(),
-      ]
+      CidrSet::parse(["10.0.0.1", "10.0.0.0/24", "::1"]).unwrap()
     );
     for invalid in ["192.168.1.*", "10.0.0.0/33", "localhost"] {
       let e = serde_json::from_value::<PeripheryConfig>(
@@ -896,75 +769,28 @@ mod tests {
       .unwrap_err();
       assert!(e.to_string().contains(&format!("'{invalid}'")), "{e}");
     }
+  }
 
-    // The env list form, spaces after the commas included.
-    let allowed =
-      env(&[("PERIPHERY_ALLOWED_IPS", "10.0.0.1, 10.0.0.2")])
-        .unwrap();
-    assert_eq!(allowed.periphery_allowed_ips.unwrap().len(), 2);
-    let e = env(&[("PERIPHERY_ALLOWED_IPS", "10.0.0.1,localhost")])
-      .err()
+  /// A client is matched in its IPv4 form, the entries too: an IPv4
+  /// client connecting over IPv6 matches its IPv4 entry, an
+  /// IPv4-mapped entry matches IPv4 clients.
+  #[test]
+  fn allowed_ips_match_ipv4_clients_in_either_form() {
+    let config: PeripheryConfig =
+      serde_json::from_value(serde_json::json!({
+        "allowed_ips": ["10.0.0.1", "::ffff:192.168.0.0/112", "fd00::/8"],
+      }))
       .unwrap();
-    assert!(e.to_string().contains("'localhost'"), "{e}");
-    assert_eq!(env(&[]).unwrap().periphery_allowed_ips, None);
-  }
-
-  #[test]
-  fn env_list_entries_are_trimmed() {
-    let env = env(&[
-      (
-        "PERIPHERY_CORE_PUBLIC_KEYS",
-        "file:/config/keys/a.pub, file:/config/keys/b.pub",
-      ),
-      ("PERIPHERY_CORE_ADDRESSES", " wss://komodo.example.com"),
-      ("PERIPHERY_INCLUDE_DISK_MOUNTS", "/etc/hostname, /mnt/data"),
-    ])
-    .unwrap();
-    assert_eq!(
-      env.periphery_core_public_keys.unwrap(),
-      ["file:/config/keys/a.pub", "file:/config/keys/b.pub"]
-    );
-    assert_eq!(
-      env.periphery_core_addresses.unwrap(),
-      ["wss://komodo.example.com"]
-    );
-    assert_eq!(
-      env.periphery_include_disk_mounts.unwrap(),
-      [PathBuf::from("/etc/hostname"), PathBuf::from("/mnt/data")]
-    );
-  }
-
-  /// Each listed alias is one of the field (both set fail as a
-  /// duplicate field), and the current name wins.
-  #[test]
-  fn env_aliases_give_way_to_the_current_name() {
-    for (current, old) in Env::ALIASES {
-      let vars = [
-        (current.to_uppercase(), String::from("true")),
-        (old.to_uppercase(), String::from("false")),
-      ];
-      let e = envy::from_iter::<_, Env>(vars.clone()).err().unwrap();
-      assert!(
-        e.to_string().contains("duplicate field"),
-        "{current} | {old} | {e}"
-      );
-      let (vars, dropped) =
-        super::super::drop_shadowed_env_aliases(vars, Env::ALIASES);
-      assert_eq!(
-        dropped,
-        [super::super::ShadowedEnvAlias {
-          current: current.to_uppercase(),
-          old: old.to_uppercase()
-        }]
-      );
-      let env = envy::from_iter::<_, Env>(vars).unwrap();
-      if *current == "periphery_disable_container_terminals" {
-        assert_eq!(
-          env.periphery_disable_container_terminals,
-          Some(true)
-        );
-      }
-    }
+    let allowed =
+      |ip: &str| config.allowed_ips.contains(ip.parse().unwrap());
+    assert!(allowed("10.0.0.1"));
+    assert!(allowed("::ffff:10.0.0.1"));
+    assert!(allowed("192.168.3.4"));
+    assert!(allowed("::ffff:192.168.3.4"));
+    assert!(allowed("fd00::1"));
+    assert!(!allowed("10.0.0.2"));
+    assert!(!allowed("::ffff:10.0.0.2"));
+    assert!(!allowed("fe80::1"));
   }
 
   /// Without 'core_public_keys', Core's key is pinned at the default

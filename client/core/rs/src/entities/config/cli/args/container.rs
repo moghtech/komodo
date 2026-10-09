@@ -22,8 +22,8 @@ pub struct Container {
   /// Can be specified multiple times. (alias `s`)
   #[arg(name = "server", long, short = 's')]
   pub servers: Vec<String>,
-  /// Filter containers by a name. Supports wildcard syntax.
-  /// Can be specified multiple times. (alias `c`)
+  /// Filter containers by name. Supports wildcard syntax.
+  /// Can be specified multiple times, to match any of them. (alias `c`)
   #[arg(name = "container", long, short = 'c')]
   pub containers: Vec<String>,
   /// Filter containers by image. Supports wildcard syntax.
@@ -37,7 +37,7 @@ pub struct Container {
   /// Specify the format of the output.
   #[arg(long, short = 'f', default_value_t = super::CliFormat::Table)]
   pub format: super::CliFormat,
-  /// Specify page for container list, starting at 1.
+  /// The page of the matching containers to list, starting at 1.
   #[arg(long, short = 'p', default_value_t = 1)]
   pub page: u64,
 }

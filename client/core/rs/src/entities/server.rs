@@ -101,6 +101,15 @@ pub struct ServerInfo {
   /// private key of the periphery agent.
   #[serde(default)]
   pub public_key: String,
+  /// The next public key of a Periphery key rotation in progress
+  /// (RotateServerKeys, RotateAllServerKeys), accepted as well as
+  /// `public_key`: Periphery switches to it after Core stored it, so
+  /// a step of the rotation failing midway leaves the Server
+  /// reachable. It becomes the `public_key` when the rotation
+  /// completes, or Periphery logs in with it. Empty without a
+  /// rotation in progress.
+  #[serde(default)]
+  pub pending_public_key: String,
 }
 
 #[typeshare(serialized_as = "Partial<ServerConfig>")]
@@ -162,9 +171,10 @@ pub struct ServerConfig {
   pub auto_rotate_keys: bool,
 
   /// Deprecated. Use private / public keys instead.
-  /// An optional override passkey to use
-  /// to authenticate with periphery agent.
-  /// If this is empty, will use passkey in core config.
+  /// The passkey Core sends when this Server's Periphery asks for the
+  /// legacy passkey login (Periphery v1). There is no fallback: the
+  /// Core config `passkey` is no longer used. Encrypted on the
+  /// database with Core's encryption key.
   #[serde(default)]
   #[builder(default)]
   pub passkey: String,

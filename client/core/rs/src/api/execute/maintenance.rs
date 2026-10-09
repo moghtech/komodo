@@ -199,9 +199,6 @@ pub fn rotate_encryption_key() {}
 /// A key given directly in the config is rotated through the
 /// config instead: set `last_encryption_key` to the current key and
 /// `encryption_key` to the new one, then restart Core.
-///
-/// Other Core replicas sharing the key file must be restarted
-/// after the rotation.
 #[typeshare]
 #[derive(
   Debug, Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,

@@ -39,7 +39,8 @@ pub mod config;
 pub mod deployment;
 /// Networks, Images, Containers.
 pub mod docker;
-/// Subtypes of [LogConfig][logger::LogConfig].
+/// The logging config ([LogConfig][logger::LogConfig], mogh_logger's)
+/// and what Komodo logs ([LOG_APP][logger::LOG_APP]).
 pub mod logger;
 /// Subtypes of [LoginProvider][login_provider::LoginProvider].
 pub mod login_provider;
@@ -125,19 +126,32 @@ pub fn random_string(length: usize) -> String {
     .collect()
 }
 
-pub fn random_bytes(length: usize) -> Vec<u8> {
-  rand::rng()
-    .sample_iter(&rand::distr::Alphanumeric)
-    .take(length)
-    .collect()
-}
-
 pub fn all_logs_success(logs: &[update::Log]) -> bool {
   for log in logs {
     if !log.success {
       return false;
     }
   }
+  true
+}
+
+/// The default git provider of the Stack, Build, Repo and
+/// ResourceSync configs (and the Core / Periphery git providers), one
+/// place for all of them, with [default_git_https], [default_branch]
+/// and [default_webhook_enabled], so they can't drift apart.
+pub(crate) fn default_git_provider() -> String {
+  String::from("github.com")
+}
+
+pub(crate) fn default_git_https() -> bool {
+  true
+}
+
+pub(crate) fn default_branch() -> String {
+  String::from("main")
+}
+
+pub(crate) fn default_webhook_enabled() -> bool {
   true
 }
 
@@ -730,75 +744,116 @@ impl RepoExecutionArgs {
   }
 }
 
+/// The git source fields of a resource config
+/// (Stack / Build / Repo / ResourceSync), as configured.
+pub struct GitSource<'a> {
+  pub provider: &'a str,
+  pub https: bool,
+  pub account: &'a str,
+  pub repo: &'a str,
+  pub branch: &'a str,
+  pub commit: &'a str,
+}
+
+impl RepoExecutionArgs {
+  /// The args to clone / pull a resource's repo: the fields of `git`
+  /// left empty are unset, or their defaults (provider `github.com`,
+  /// branch `main`). `destination` empty: the default folder.
+  pub fn new(
+    name: &str,
+    git: GitSource<'_>,
+    destination: &str,
+    default_folder: DefaultRepoFolder,
+  ) -> RepoExecutionArgs {
+    RepoExecutionArgs {
+      name: name.to_string(),
+      provider: optional_string(git.provider)
+        .unwrap_or_else(default_git_provider),
+      https: git.https,
+      account: optional_string(git.account),
+      repo: optional_string(git.repo),
+      branch: optional_string(git.branch)
+        .unwrap_or_else(default_branch),
+      commit: optional_string(git.commit),
+      destination: optional_string(destination),
+      default_folder,
+    }
+  }
+}
+
 impl From<&self::stack::Stack> for RepoExecutionArgs {
   fn from(stack: &self::stack::Stack) -> Self {
-    RepoExecutionArgs {
-      name: stack.name.clone(),
-      provider: optional_string(&stack.config.git_provider)
-        .unwrap_or_else(|| String::from("github.com")),
-      https: stack.config.git_https,
-      account: optional_string(&stack.config.git_account),
-      repo: optional_string(&stack.config.repo),
-      branch: optional_string(&stack.config.branch)
-        .unwrap_or_else(|| String::from("main")),
-      commit: optional_string(&stack.config.commit),
-      destination: optional_string(&stack.config.clone_path),
-      default_folder: DefaultRepoFolder::Stacks,
-    }
+    let config = &stack.config;
+    RepoExecutionArgs::new(
+      &stack.name,
+      GitSource {
+        provider: &config.git_provider,
+        https: config.git_https,
+        account: &config.git_account,
+        repo: &config.repo,
+        branch: &config.branch,
+        commit: &config.commit,
+      },
+      &config.clone_path,
+      DefaultRepoFolder::Stacks,
+    )
   }
 }
 
 impl From<&self::build::Build> for RepoExecutionArgs {
   fn from(build: &self::build::Build) -> RepoExecutionArgs {
-    RepoExecutionArgs {
-      name: build.name.clone(),
-      provider: optional_string(&build.config.git_provider)
-        .unwrap_or_else(|| String::from("github.com")),
-      https: build.config.git_https,
-      account: optional_string(&build.config.git_account),
-      repo: optional_string(&build.config.repo),
-      branch: optional_string(&build.config.branch)
-        .unwrap_or_else(|| String::from("main")),
-      commit: optional_string(&build.config.commit),
-      destination: None,
-      default_folder: DefaultRepoFolder::Builds,
-    }
+    let config = &build.config;
+    RepoExecutionArgs::new(
+      &build.name,
+      GitSource {
+        provider: &config.git_provider,
+        https: config.git_https,
+        account: &config.git_account,
+        repo: &config.repo,
+        branch: &config.branch,
+        commit: &config.commit,
+      },
+      "",
+      DefaultRepoFolder::Builds,
+    )
   }
 }
 
 impl From<&self::repo::Repo> for RepoExecutionArgs {
   fn from(repo: &self::repo::Repo) -> RepoExecutionArgs {
-    RepoExecutionArgs {
-      name: repo.name.clone(),
-      provider: optional_string(&repo.config.git_provider)
-        .unwrap_or_else(|| String::from("github.com")),
-      https: repo.config.git_https,
-      account: optional_string(&repo.config.git_account),
-      repo: optional_string(&repo.config.repo),
-      branch: optional_string(&repo.config.branch)
-        .unwrap_or_else(|| String::from("main")),
-      commit: optional_string(&repo.config.commit),
-      destination: optional_string(&repo.config.path),
-      default_folder: DefaultRepoFolder::Repos,
-    }
+    let config = &repo.config;
+    RepoExecutionArgs::new(
+      &repo.name,
+      GitSource {
+        provider: &config.git_provider,
+        https: config.git_https,
+        account: &config.git_account,
+        repo: &config.repo,
+        branch: &config.branch,
+        commit: &config.commit,
+      },
+      &config.path,
+      DefaultRepoFolder::Repos,
+    )
   }
 }
 
 impl From<&self::sync::ResourceSync> for RepoExecutionArgs {
   fn from(sync: &self::sync::ResourceSync) -> Self {
-    RepoExecutionArgs {
-      name: sync.name.clone(),
-      provider: optional_string(&sync.config.git_provider)
-        .unwrap_or_else(|| String::from("github.com")),
-      https: sync.config.git_https,
-      account: optional_string(&sync.config.git_account),
-      repo: optional_string(&sync.config.repo),
-      branch: optional_string(&sync.config.branch)
-        .unwrap_or_else(|| String::from("main")),
-      commit: optional_string(&sync.config.commit),
-      destination: None,
-      default_folder: DefaultRepoFolder::NotApplicable,
-    }
+    let config = &sync.config;
+    RepoExecutionArgs::new(
+      &sync.name,
+      GitSource {
+        provider: &config.git_provider,
+        https: config.git_https,
+        account: &config.git_account,
+        repo: &config.repo,
+        branch: &config.branch,
+        commit: &config.commit,
+      },
+      "",
+      DefaultRepoFolder::NotApplicable,
+    )
   }
 }
 
@@ -839,11 +894,11 @@ pub enum Timelength {
   #[serde(rename = "1-sec")]
   #[strum(serialize = "1-sec")]
   OneSecond,
-  /// `1-sec`
+  /// `2-sec`
   #[serde(rename = "2-sec")]
   #[strum(serialize = "2-sec")]
   TwoSeconds,
-  /// `1-sec`
+  /// `3-sec`
   #[serde(rename = "3-sec")]
   #[strum(serialize = "3-sec")]
   ThreeSeconds,
@@ -993,12 +1048,20 @@ pub enum DayOfWeek {
     serialize = "wed"
   )]
   Wednesday,
-  #[serde(alias = "thursday", alias = "Thurs", alias = "thurs")]
+  #[serde(
+    alias = "thursday",
+    alias = "Thurs",
+    alias = "thurs",
+    alias = "Thu",
+    alias = "thu"
+  )]
   #[strum(
     serialize = "Thursday",
     serialize = "thursday",
     serialize = "Thurs",
-    serialize = "thurs"
+    serialize = "thurs",
+    serialize = "Thu",
+    serialize = "thu"
   )]
   Thursday,
   #[serde(alias = "friday", alias = "Fri", alias = "fri")]
@@ -1742,13 +1805,15 @@ pub enum FileFormat {
 /// Used with ExecuteTerminal to capture the exit code
 pub const KOMODO_EXIT_CODE: &str = "__KOMODO_EXIT_CODE:";
 
+/// The UI link to a resource on `host`.
 pub fn resource_link(
   host: &str,
   resource_type: ResourceTargetVariant,
   id: &str,
 ) -> String {
   let path = match resource_type {
-    ResourceTargetVariant::System => unreachable!(),
+    // System has no page of its own: its Updates are listed there.
+    ResourceTargetVariant::System => String::from("/updates"),
     ResourceTargetVariant::Swarm => format!("/swarms/{id}"),
     ResourceTargetVariant::Server => {
       format!("/servers/{id}")
@@ -1833,6 +1898,63 @@ mod tests {
   use super::{DayOfWeek, to_path_compatible_name};
   use std::path::Path;
 
+  /// The four resources with a repo fill the clone args alike,
+  /// empty fields left unset or at their default.
+  #[test]
+  fn repo_execution_args_fill_the_defaults() {
+    use super::*;
+    let mut stack = stack::Stack {
+      name: String::from("app"),
+      ..Default::default()
+    };
+    stack.config.repo = String::from("team/app");
+    stack.config.git_provider = String::new();
+    stack.config.branch = String::new();
+    stack.config.clone_path = String::from("/srv/app");
+    let args = RepoExecutionArgs::from(&stack);
+    assert_eq!(args.name, "app");
+    assert_eq!(args.provider, "github.com");
+    assert_eq!(args.branch, "main");
+    assert_eq!(args.repo.as_deref(), Some("team/app"));
+    assert_eq!(args.account, None);
+    assert_eq!(args.commit, None);
+    assert_eq!(args.destination.as_deref(), Some("/srv/app"));
+    assert!(matches!(args.default_folder, DefaultRepoFolder::Stacks));
+    let mut build = build::Build::default();
+    build.config.git_provider = String::from("git.example.com");
+    build.config.branch = String::from("dev");
+    let args = RepoExecutionArgs::from(&build);
+    assert_eq!(args.provider, "git.example.com");
+    assert_eq!(args.branch, "dev");
+    assert_eq!(args.destination, None);
+    // The config defaults are the ones the args fall back to.
+    let repo = repo::RepoConfig::default();
+    assert_eq!(repo.git_provider, default_git_provider());
+    assert_eq!(repo.branch, default_branch());
+  }
+
+  /// Every target has a link, System included (it panicked).
+  #[test]
+  fn resource_links_cover_every_target() {
+    use super::{ResourceTargetVariant, resource_link};
+    assert_eq!(
+      resource_link(
+        "https://komodo",
+        ResourceTargetVariant::System,
+        ""
+      ),
+      "https://komodo/updates"
+    );
+    assert_eq!(
+      resource_link(
+        "https://komodo",
+        ResourceTargetVariant::Stack,
+        "id"
+      ),
+      "https://komodo/stacks/id"
+    );
+  }
+
   /// The UI and the serialized form use the full day names.
   #[test]
   fn day_of_week_parses_full_names() {
@@ -1848,8 +1970,17 @@ mod tests {
       ("tuesday", DayOfWeek::Tuesday),
       ("Tue", DayOfWeek::Tuesday),
       ("thurs", DayOfWeek::Thursday),
+      // chrono's and the common abbreviation.
+      ("Thu", DayOfWeek::Thursday),
+      ("thu", DayOfWeek::Thursday),
     ] {
       assert_eq!(DayOfWeek::from_str(input).unwrap(), day, "{input}");
+      assert_eq!(
+        serde_json::from_value::<DayOfWeek>(serde_json::json!(input))
+          .unwrap(),
+        day,
+        "{input}"
+      );
     }
   }
 

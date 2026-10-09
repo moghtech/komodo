@@ -32,7 +32,8 @@ use crate::{
 };
 
 use super::{
-  FileContents, SystemCommand,
+  FileContents, SystemCommand, default_branch, default_git_https,
+  default_git_provider, default_webhook_enabled,
   docker::container::ContainerListItem,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
@@ -756,22 +757,6 @@ fn default_auto_pull() -> bool {
   true
 }
 
-fn default_git_provider() -> String {
-  String::from("github.com")
-}
-
-fn default_git_https() -> bool {
-  true
-}
-
-fn default_branch() -> String {
-  String::from("main")
-}
-
-fn default_webhook_enabled() -> bool {
-  true
-}
-
 fn default_send_alerts() -> bool {
   true
 }
@@ -1016,6 +1001,11 @@ pub struct StackActionState {
   pub unpausing: bool,
   pub stopping: bool,
   pub destroying: bool,
+  /// The RunStackService runs in progress. They don't make the Stack
+  /// busy: a run may last as long as its command, and Stop / Destroy
+  /// must still be able to end it.
+  #[serde(default)]
+  pub running_services: u32,
 }
 
 #[typeshare]

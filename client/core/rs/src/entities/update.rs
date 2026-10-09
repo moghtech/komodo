@@ -17,8 +17,12 @@ use super::{ResourceTarget, Version};
   feature = "mongo",
   derive(mongo_indexed::derive::MongoIndexed)
 )]
-#[cfg_attr(feature = "mongo", doc_index({ "target.type": 1 }))]
-#[cfg_attr(feature = "mongo", sparse_doc_index({ "target.id": 1 }))]
+// Every index is paid on each write of an Update (several per run),
+// and on FerretDB / DocumentDB on every rewrite of one: a query on
+// `target.type` (or `target.type` and `target.id`) alone is served by
+// these compounds' prefix, and none filters by `success` or
+// `operator` first. `database::Client` drops the indexes declared on
+// them before 2.4.
 // The dominant query: latest update of an operation on a resource.
 #[cfg_attr(feature = "mongo", doc_index({ "target.type": 1, "target.id": 1, "operation": 1, "start_ts": -1 }))]
 // The updates of a resource, latest first (its page in the UI).
@@ -44,7 +48,6 @@ pub struct Update {
   pub start_ts: I64,
 
   /// Whether the operation was successful
-  #[cfg_attr(feature = "mongo", index)]
   pub success: bool,
 
   /// The user id that triggered the update.
@@ -53,7 +56,6 @@ pub struct Update {
   /// - `Procedure`: The operation was triggered as part of a procedure run
   /// - `Github`: The operation was triggered by a github webhook
   /// - `Auto Redeploy`: The operation (always `Deploy`) was triggered by an attached build finishing.
-  #[cfg_attr(feature = "mongo", index)]
   pub operator: String,
 
   /// The target resource to which this update refers

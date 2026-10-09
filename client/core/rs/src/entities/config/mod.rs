@@ -3,26 +3,27 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
+use super::{default_git_https, default_git_provider};
+
 #[cfg(feature = "cli")]
 pub mod cli;
 #[cfg(feature = "core")]
 pub mod core;
-#[cfg(any(feature = "core", feature = "periphery"))]
-pub mod files;
 #[cfg(feature = "periphery")]
 pub mod periphery;
 
-#[cfg(any(feature = "core", feature = "periphery"))]
-fn default_config_keywords() -> Vec<String> {
-  vec![String::from("*config.*")]
-}
+// km reads its environment with envy into its own `Env`
+// ([cli::Env]): its overrides apply after the profile is merged in,
+// outside of mogh_config's loader, which Core and Periphery read
+// their environment with (as a config source, see their `config`
+// modules). These helpers are km's.
 
-#[cfg(any(feature = "cli", feature = "core", feature = "periphery"))]
+#[cfg(feature = "cli")]
 fn default_merge_nested_config() -> bool {
   true
 }
 
-#[cfg(any(feature = "cli", feature = "core", feature = "periphery"))]
+#[cfg(feature = "cli")]
 fn default_extend_config_arrays() -> bool {
   true
 }
@@ -30,9 +31,9 @@ fn default_extend_config_arrays() -> bool {
 /// Deserializes a list from the environment (`A,B,C`) with the
 /// entries trimmed, and empty ones dropped. envy splits the value
 /// on commas and takes the entries as written: with
-/// `KOMODO_LOCK_LOGIN_CREDENTIALS_FOR=demo, admin`, the second entry
-/// would be " admin", which locks no user.
-#[cfg(any(feature = "core", feature = "periphery"))]
+/// `KOMODO_CLI_CONFIG_KEYWORDS=a, b`, the second entry would be
+/// " b", which matches no file.
+#[cfg(feature = "cli")]
 fn env_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
   D: serde::Deserializer<'de>,
@@ -42,22 +43,7 @@ where
   parse_env_list(Vec::<String>::deserialize(deserializer)?)
 }
 
-/// [env_list] for an optional list.
-#[cfg(any(feature = "core", feature = "periphery"))]
-fn option_env_list<'de, D, T>(
-  deserializer: D,
-) -> Result<Option<Vec<T>>, D::Error>
-where
-  D: serde::Deserializer<'de>,
-  T: std::str::FromStr,
-  T::Err: std::fmt::Display,
-{
-  Option::<Vec<String>>::deserialize(deserializer)?
-    .map(parse_env_list)
-    .transpose()
-}
-
-#[cfg(any(feature = "core", feature = "periphery"))]
+#[cfg(feature = "cli")]
 fn parse_env_list<T, E>(list: Vec<String>) -> Result<Vec<T>, E>
 where
   T: std::str::FromStr,
@@ -73,11 +59,11 @@ where
 }
 
 /// The environment variables, as `(name, value)`.
-#[cfg(any(feature = "core", feature = "periphery"))]
+#[cfg(feature = "cli")]
 pub type EnvVars = Vec<(String, String)>;
 
 /// An old variable name dropped by [drop_shadowed_env_aliases].
-#[cfg(any(feature = "core", feature = "periphery"))]
+#[cfg(feature = "cli")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowedEnvAlias {
   /// The current name, which is set too.
@@ -89,11 +75,12 @@ pub struct ShadowedEnvAlias {
 /// The environment variables, without the old names (aliases) of
 /// variables which are set by their current name as well. serde
 /// can't take a field given twice ("duplicate field"), so setting
-/// both would keep Core / Periphery from starting: the current name
-/// wins. `aliases`: `(current, old)` names, lowercase.
+/// both would keep km from starting: the current name wins (as in
+/// Core and Periphery, whose environment source does the same).
+/// `aliases`: `(current, old)` names, lowercase.
 ///
 /// Returns the variables, and the dropped ones to warn about.
-#[cfg(any(feature = "core", feature = "periphery"))]
+#[cfg(feature = "cli")]
 pub fn drop_shadowed_env_aliases(
   vars: impl IntoIterator<Item = (String, String)>,
   aliases: &[(&str, &str)],
@@ -239,14 +226,6 @@ pub struct GitProvider {
   pub accounts: Vec<ProviderAccount>,
 }
 
-fn default_git_provider() -> String {
-  String::from("github.com")
-}
-
-fn default_git_https() -> bool {
-  true
-}
-
 #[typeshare]
 #[derive(
   Debug,
@@ -309,7 +288,7 @@ pub fn empty_or_redacted(src: &str) -> String {
   }
 }
 
-#[cfg(all(test, any(feature = "core", feature = "periphery")))]
+#[cfg(all(test, feature = "cli"))]
 mod tests {
   use super::*;
 

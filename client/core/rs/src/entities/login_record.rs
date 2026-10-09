@@ -11,7 +11,6 @@ use super::{I64, MongoId};
   feature = "mongo",
   derive(mongo_indexed::derive::MongoIndexed)
 )]
-#[cfg_attr(feature = "mongo", doc_index({ "kind.type": 1 }))]
 #[cfg_attr(feature = "mongo", sparse_doc_index({ "kind.data.provider_id": 1 }))]
 #[cfg_attr(feature = "mongo", sparse_doc_index({ "kind.data.issuer_id": 1 }))]
 pub struct LoginRecord {

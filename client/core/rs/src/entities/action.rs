@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::{
-  ScheduleFormat,
+  ScheduleFormat, default_webhook_enabled,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
@@ -207,10 +207,6 @@ fn default_failure_alert() -> bool {
 
 fn default_run_at_startup() -> bool {
   false
-}
-
-fn default_webhook_enabled() -> bool {
-  true
 }
 
 impl ActionConfig {

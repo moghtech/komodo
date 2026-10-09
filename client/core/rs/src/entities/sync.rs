@@ -12,7 +12,8 @@ use crate::deserializers::{
 };
 
 use super::{
-  I64, ResourceTarget,
+  I64, ResourceTarget, default_branch, default_git_https,
+  default_git_provider, default_webhook_enabled,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
@@ -202,6 +203,8 @@ pub type _PartialResourceSyncConfig = PartialResourceSyncConfig;
 #[partial(skip_serializing_none, from, diff)]
 pub struct ResourceSyncConfig {
   /// Choose a Komodo Repo (Resource) to source the sync files.
+  /// The sync then follows wherever the Repo points, so Write on
+  /// the Repo is equivalent to Write on this sync (and so to Admin).
   #[serde(default)]
   #[builder(default)]
   pub linked_repo: String,
@@ -267,6 +270,7 @@ pub struct ResourceSyncConfig {
   ///  - If Files on Host, this is relative to the configured `sync_directory` in core config.
   ///  - If Git Repo based, this is relative to the root of the repo.
   /// Can be a specific file, or a directory containing multiple files / folders.
+  /// Required for both: without a path nothing is read, which is a file error.
   /// See [https://komo.do/docs/sync-resources](https://komo.do/docs/sync-resources) for more information.
   #[serde(default, deserialize_with = "string_list_deserializer")]
   #[partial_attr(serde(
@@ -290,6 +294,18 @@ pub struct ResourceSyncConfig {
   #[serde(default)]
   #[builder(default)]
   pub delete: bool,
+
+  /// Lets a `delete` / `managed` sync whose files declare nothing it
+  /// manages (no resources, nor Variables / User Groups when it
+  /// includes those) run its delete pass anyway, deleting every
+  /// resource, Variable and User Group it includes. Without it such a
+  /// run refuses the delete pass, and the pending view shows why: an
+  /// empty file, a file renamed or moved away from the resource path,
+  /// or an empty directory reads as nothing declared.
+  /// Default: false
+  #[serde(default)]
+  #[builder(default)]
+  pub allow_empty_delete: bool,
 
   /// Whether sync should include resources.
   /// Default: true
@@ -352,22 +368,6 @@ impl ResourceSyncConfig {
   }
 }
 
-fn default_git_provider() -> String {
-  String::from("github.com")
-}
-
-fn default_git_https() -> bool {
-  true
-}
-
-fn default_branch() -> String {
-  String::from("main")
-}
-
-fn default_webhook_enabled() -> bool {
-  true
-}
-
 fn default_include_resources() -> bool {
   true
 }
@@ -395,6 +395,7 @@ impl Default for ResourceSyncConfig {
       include_variables: Default::default(),
       include_user_groups: Default::default(),
       delete: Default::default(),
+      allow_empty_delete: Default::default(),
       webhook_enabled: default_webhook_enabled(),
       webhook_secret: Default::default(),
       pending_alert: default_pending_alert(),

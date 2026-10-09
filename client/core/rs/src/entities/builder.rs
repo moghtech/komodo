@@ -401,9 +401,10 @@ pub struct UrlBuilderConfig {
   #[partial_default(default_insecure_tls())]
   pub insecure_tls: bool,
   /// Deprecated. Use private / public keys instead.
-  /// An optional override passkey to use
-  /// to authenticate with periphery agent.
-  /// If this is empty, will use passkey in core config.
+  /// The passkey Core sends when this Builder's Periphery asks for the
+  /// legacy passkey login (Periphery v1). There is no fallback: the
+  /// Core config `passkey` is no longer used. Encrypted on the
+  /// database with Core's encryption key.
   #[serde(default)]
   #[builder(default)]
   pub passkey: String,
