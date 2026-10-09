@@ -4,7 +4,10 @@ use komodo_client::{
   entities::{komodo_timestamp, update::Log},
   parsers::parse_multiline_command,
 };
-use tokio::process::Command;
+use tokio::{
+  io::{AsyncRead, AsyncReadExt as _},
+  process::Command,
+};
 
 mod options;
 mod output;
@@ -206,9 +209,8 @@ pub async fn run_shell_command(
   run_command(cmd, options).await
 }
 
-/// Runs the command to completion, returning its output.
-///
-/// With an empty `options`, this is just `cmd.output()`.
+/// Runs the command to completion, returning its output, each stream
+/// capped to its start and end (see [Capture]).
 ///
 /// With a `timeout` and/or `cancel` token, the child is spawned in its own
 /// process group (via `process_group(0)`, so the child's pid is also its
@@ -248,14 +250,7 @@ async fn run_command(
     Stdio::null()
   });
 
-  // Fast path: nothing to write, and nothing to wait
-  // on besides the command itself.
-  if timeout.is_none() && cancel.is_none() && stdin.is_none() {
-    return CommandOutput::from(cmd.output().await);
-  }
-
-  // `output()` configures stdout/stderr automatically, but since
-  // we spawn manually we set them here too.
+  // The output is read as the command runs, into a bounded [Capture].
   cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
   // Place the child in a new process group so the whole group can be
@@ -286,9 +281,20 @@ async fn run_command(
   // Because of `process_group(0)`, the child's pid equals its pgid.
   let pid = child.id();
 
+  let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+  let output = async {
+    // Read both while waiting: a full pipe would block the child.
+    let (status, stdout, stderr) =
+      tokio::join!(child.wait(), capture(stdout), capture(stderr));
+    match status {
+      Ok(status) => CommandOutput::captured(status, stdout, stderr),
+      Err(e) => CommandOutput::from_err(e),
+    }
+  };
+
   // Nothing to signal on, so just wait for it to finish.
   if timeout.is_none() && cancel.is_none() {
-    return CommandOutput::from(child.wait_with_output().await);
+    return output.await;
   }
 
   // Resolve to `()` only when the relevant control fires; otherwise stay
@@ -307,8 +313,8 @@ async fn run_command(
   };
 
   let killed_reason = tokio::select! {
-    output = child.wait_with_output() => {
-      return CommandOutput::from(output);
+    output = output => {
+      return output;
     }
     _ = on_timeout => format!(
       "Command timed out after {:.1}s (process group killed)",
@@ -322,6 +328,22 @@ async fn run_command(
 
   kill_process_group(pid);
   CommandOutput::from_err_message(killed_reason)
+}
+
+/// Reads the pipe to its end into a [Capture]. A read error ends
+/// the capture with what was read.
+async fn capture(pipe: Option<impl AsyncRead + Unpin>) -> Capture {
+  let mut capture = Capture::default();
+  let Some(mut pipe) = pipe else {
+    return capture;
+  };
+  let mut buf = vec![0u8; 64 * 1024];
+  loop {
+    match pipe.read(&mut buf).await {
+      Ok(0) | Err(_) => return capture,
+      Ok(n) => capture.push(&buf[..n]),
+    }
+  }
 }
 
 /// Sends `SIGKILL` to the entire process group led by `pid`.
@@ -449,19 +471,19 @@ mod tests {
     );
   }
 
-  /// Neither runner configures stdout/stderr itself — the fast path relies
-  /// on `output()` doing it, and the spawn path on [run_command]. Both must
-  /// still capture, rather than leaking output to the parent.
+  /// Neither runner configures stdout/stderr itself, [run_command]
+  /// does. Output must be captured with and without a timeout, rather
+  /// than leaking to the parent.
   #[tokio::test]
   async fn output_is_captured_on_both_spawn_paths() {
-    // Fast path: no stdin, timeout or cancel, so `cmd.output()`.
+    // No stdin, timeout or cancel.
     let fast =
       run_standard_command("echo out", CommandOptions::default())
         .await;
     assert!(fast.success(), "{fast:?}");
     assert_eq!(fast.stdout.trim(), "out");
 
-    // Spawn path, reached here by setting a timeout.
+    // With a timeout.
     let spawned = run_shell_command(
       "echo out; echo err >&2",
       CommandOptions::default().timeout(Duration::from_secs(10)),
@@ -470,6 +492,72 @@ mod tests {
     assert!(spawned.success(), "{spawned:?}");
     assert_eq!(spawned.stdout.trim(), "out");
     assert_eq!(spawned.stderr.trim(), "err");
+  }
+
+  /// A command printing more than a response can carry keeps the
+  /// start and the end of each stream, saying how much was left out,
+  /// with and without a timeout.
+  #[tokio::test]
+  async fn large_output_keeps_its_start_and_end() {
+    // 5 MiB of 'a' between a start and an end marker, on both streams.
+    let command = "echo START; head -c 5242880 /dev/zero | tr '\\0' a; echo; echo END; echo START >&2; head -c 5242880 /dev/zero | tr '\\0' b >&2; echo >&2; echo END >&2";
+    for options in [
+      CommandOptions::default(),
+      CommandOptions::default().timeout(Duration::from_secs(60)),
+    ] {
+      let out = run_shell_command(command, options).await;
+      assert!(out.success(), "{}", out.stderr.len());
+      for stream in [&out.stdout, &out.stderr] {
+        assert!(stream.starts_with("START\n"));
+        assert!(stream.ends_with("\nEND\n"));
+        let omitted = 6 + 5242880 + 1 + 4
+          - CAPTURE_HEAD_BYTES
+          - CAPTURE_TAIL_BYTES;
+        assert!(
+          stream.contains(&format!(
+            "... {omitted} bytes of output omitted"
+          )),
+          "{}",
+          &stream[CAPTURE_HEAD_BYTES..CAPTURE_HEAD_BYTES + 100]
+        );
+        assert!(
+          stream.len()
+            < CAPTURE_HEAD_BYTES + CAPTURE_TAIL_BYTES + 200
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn captures_keep_start_and_end() {
+    // Small: as is, across pushes.
+    let mut capture = Capture::default();
+    capture.push(b"hello ");
+    capture.push(b"world");
+    assert_eq!(capture.into_string(), "hello world");
+
+    // Large, in pieces of every size.
+    let total = CAPTURE_HEAD_BYTES + CAPTURE_TAIL_BYTES + 1000;
+    let bytes = (0..total)
+      .map(|i| b'a' + (i % 26) as u8)
+      .collect::<Vec<_>>();
+    for piece in [1, 7, 4096, CAPTURE_TAIL_BYTES + 5, total] {
+      let mut capture = Capture::default();
+      for chunk in bytes.chunks(piece) {
+        capture.push(chunk);
+      }
+      let text = capture.into_string();
+      let head =
+        String::from_utf8_lossy(&bytes[..CAPTURE_HEAD_BYTES]);
+      let tail =
+        String::from_utf8_lossy(&bytes[total - CAPTURE_TAIL_BYTES..]);
+      assert!(text.starts_with(head.as_ref()), "{piece}");
+      assert!(text.ends_with(tail.as_ref()), "{piece}");
+      assert!(
+        text.contains("... 1000 bytes of output omitted"),
+        "{piece}"
+      );
+    }
   }
 
   /// Data set as [CommandOptions::stdin] must reach the child on its

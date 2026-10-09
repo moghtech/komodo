@@ -78,11 +78,36 @@ impl<T> Sender<T> {
   }
 
   /// Sends without waiting for space in the channel. For the loop
-  /// draining the channel itself, which waiting would block forever.
-  pub fn try_send(&self, data: T) -> anyhow::Result<()> {
-    self.0.try_send(data).map_err(|e| anyhow!("{e}"))
+  /// draining the channel itself, which waiting would block forever,
+  /// and for a loop serving many channels, which waiting on one
+  /// would hold up all the others.
+  pub fn try_send(&self, data: T) -> Result<(), TrySendError> {
+    self.0.try_send(data).map_err(|e| match e {
+      mpsc::error::TrySendError::Full(_) => TrySendError::Full,
+      mpsc::error::TrySendError::Closed(_) => TrySendError::Closed,
+    })
   }
 }
+
+/// Why [Sender::try_send] didn't send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrySendError {
+  /// The channel is full: its receiver doesn't keep up.
+  Full,
+  /// The receiver is gone.
+  Closed,
+}
+
+impl std::fmt::Display for TrySendError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      TrySendError::Full => f.write_str("The channel is full"),
+      TrySendError::Closed => f.write_str("The channel is closed"),
+    }
+  }
+}
+
+impl std::error::Error for TrySendError {}
 
 /// A message over [MAX_MESSAGE_SIZE], which the peer refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,6 +432,17 @@ mod tests {
   use periphery_client::transport::LoginMessage;
 
   use super::*;
+
+  #[tokio::test]
+  async fn try_send_tells_full_from_closed() {
+    let (sender, receiver) = channel::<u8>();
+    for _ in 0..RESPONSE_BUFFER_MAX_LEN {
+      sender.try_send(1).unwrap();
+    }
+    assert_eq!(sender.try_send(1), Err(TrySendError::Full));
+    drop(receiver);
+    assert_eq!(sender.try_send(1), Err(TrySendError::Closed));
+  }
 
   #[test]
   fn messages_over_the_limit_are_not_encoded() {
