@@ -143,6 +143,3 @@ regex = "1.13.1"
 
 [profile.release]
 strip = "debuginfo"
-
-[patch.crates-io]
-mogh_config = { path = "../lib/crates/config" }
