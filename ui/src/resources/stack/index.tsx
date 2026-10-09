@@ -202,7 +202,8 @@ export const StackComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Text>
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Text tabIndex={0}>
               <b>{info?.services.length}</b> Service
               {(info?.services.length ?? 0) !== 1 ? "s" : ""}
             </Text>
@@ -216,7 +217,12 @@ export const StackComponents: RequiredResourceComponents<
                     <Text c="dimmed">-</Text>
                     <Text c="dimmed">{service.image}</Text>
                     {service.update_available && (
-                      <ActionIcon color="cyan" size="xs">
+                      <ActionIcon
+                        color="cyan"
+                        size="xs"
+                        aria-label="Update available"
+                        title="Update available"
+                      >
                         <ArrowUp size="0.9rem" />
                       </ActionIcon>
                     )}
@@ -365,7 +371,11 @@ export const StackComponents: RequiredResourceComponents<
         return null;
 
       return (
-        <ActionIcon onClick={() => mutate({ stack: id })} loading={isPending}>
+        <ActionIcon
+          aria-label="Refresh"
+          onClick={() => mutate({ stack: id })}
+          loading={isPending}
+        >
           <ICONS.Refresh size="1rem" />
         </ActionIcon>
       );

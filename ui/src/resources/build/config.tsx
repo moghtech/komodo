@@ -1,6 +1,8 @@
+import { linksGroup } from "@/components/config/links";
+import { WEBHOOK_SECRET_FIELD } from "@/components/webhook/secret";
+import { webhookPath } from "@/lib/webhook";
 import {
   usePermissions,
-  useRead,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
@@ -12,7 +14,6 @@ import {
   ConfigProps,
   ConfigInput,
   ConfigItem,
-  ConfigList,
 } from "mogh_ui";
 import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
@@ -78,8 +79,6 @@ export default function BuildConfig({
   const build = useFullBuild(id);
   const config = build?.config;
   const name = build?.name;
-  const globalDisabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const [update, setUpdate] = useLocalDraft<Partial<Types.BuildConfig>>({
     key: `build-${id}-update-v1`,
     defaultValue: {},
@@ -90,7 +89,8 @@ export default function BuildConfig({
 
   if (!config) return null;
 
-  const disabled = globalDisabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
 
   const gitProvider = update.git_provider ?? config.git_provider;
   const webhookIntegration = getIntegration(gitProvider);
@@ -302,24 +302,7 @@ export default function BuildConfig({
         },
       },
     },
-    {
-      label: "Links",
-      labelHidden: true,
-      fields: {
-        links: (values, set) => (
-          <ConfigList
-            label="Links"
-            addLabel="Add Link"
-            description="Add quick links in the resource header"
-            field="links"
-            values={values ?? []}
-            set={set}
-            disabled={disabled}
-            placeholder="Input link"
-          />
-        ),
-      },
-    },
+    linksGroup<Types.BuildConfig>(disabled),
   ];
 
   const advanced: ConfigGroupArgs<Types.BuildConfig>[] = [
@@ -595,16 +578,12 @@ export default function BuildConfig({
                   <CopyWebhookUrl
                     label="Webhook URL - Build"
                     integration={webhookIntegration}
-                    path={`/build/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}`}
+                    path={webhookPath("build", { idOrName, id, name })}
                   />
                 ),
             }),
             webhook_enabled: true,
-            webhook_secret: {
-              description:
-                "Provide a custom webhook secret for this resource, or use the global default.",
-              placeholder: "Input custom secret",
-            },
+            webhook_secret: WEBHOOK_SECRET_FIELD,
           },
         },
       ],

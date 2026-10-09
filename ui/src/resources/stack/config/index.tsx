@@ -1,3 +1,7 @@
+import { deployTargetGroups } from "@/components/config/deploy-target";
+import { linksGroup } from "@/components/config/links";
+import { WEBHOOK_SECRET_FIELD } from "@/components/webhook/secret";
+import { webhookPath } from "@/lib/webhook";
 import {
   usePermissions,
   useRead,
@@ -28,8 +32,6 @@ import {
 } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
-import ResourceLink from "@/resources/link";
-import ResourceSelector from "@/resources/selector";
 import { ShowHideButton } from "mogh_ui";
 import SecretsSearch from "@/components/config/secrets-search";
 import { MonacoEditor } from "mogh_ui";
@@ -87,8 +89,6 @@ export default function StackConfig({
     ) ?? [];
   const config = stack?.config;
   const name = stack?.name;
-  const global_disabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const swarmsExist = useRead("ListSwarms", {}).data?.length ? true : false;
   const [update, setUpdate] = useLocalDraft<Partial<Types.StackConfig>>({
     key: `stack-${id}-update-v1`,
@@ -100,7 +100,8 @@ export default function StackConfig({
 
   if (!config) return null;
 
-  const disabled = global_disabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
 
   const runBuild = update.run_build ?? config.run_build;
   const autoOrPollUpdates =
@@ -146,82 +147,12 @@ export default function StackConfig({
   const currSwarmId = update.swarm_id ?? config.swarm_id;
   const currServerId = update.server_id ?? config.server_id;
 
-  const swarmServerGroup: ConfigGroupArgs<Types.StackConfig>[] = [
-    {
-      label: "Swarm",
-      labelHidden: true,
-      hidden: !swarmsExist || !!currServerId,
-      fields: {
-        swarm_id: (swarm_id, set) => {
-          return (
-            <ConfigItem
-              label={
-                swarm_id ? (
-                  <Group fz="h3" fw="bold">
-                    Swarm:
-                    <ResourceLink
-                      type="Swarm"
-                      id={swarm_id}
-                      fz="h3"
-                      iconSize="1.2rem"
-                    />
-                  </Group>
-                ) : (
-                  "Select Swarm"
-                )
-              }
-              description="Select the Swarm to deploy on."
-            >
-              <ResourceSelector
-                type="Swarm"
-                selected={swarm_id}
-                onSelect={(swarm_id) => set({ swarm_id, server_id: "" })}
-                disabled={disabled}
-                clearable
-              />
-            </ConfigItem>
-          );
-        },
-      },
-    },
-    {
-      label: "Server",
-      labelHidden: true,
-      hidden: swarmsExist && !!currSwarmId,
-      fields: {
-        server_id: (server_id, set) => {
-          return (
-            <ConfigItem
-              label={
-                server_id ? (
-                  <Group fz="h3" fw="bold">
-                    Server:
-                    <ResourceLink
-                      type="Server"
-                      id={server_id}
-                      fz="h3"
-                      iconSize="1.2rem"
-                    />
-                  </Group>
-                ) : (
-                  "Select Server"
-                )
-              }
-              description="Select the Server to deploy on."
-            >
-              <ResourceSelector
-                type="Server"
-                selected={server_id}
-                onSelect={(server_id) => set({ server_id, swarm_id: "" })}
-                disabled={disabled}
-                clearable
-              />
-            </ConfigItem>
-          );
-        },
-      },
-    },
-  ];
+  const swarmServerGroup = deployTargetGroups<Types.StackConfig>({
+    disabled,
+    swarmsExist,
+    swarmId: currSwarmId,
+    serverId: currServerId,
+  });
 
   const chooseMode: ConfigGroupArgs<Types.StackConfig> = {
     label: "Choose Mode",
@@ -323,6 +254,7 @@ export default function StackConfig({
                     </Group>
                     {!disabled && (
                       <ActionIcon
+                        aria-label="Remove env file"
                         color="red"
                         onClick={() => {
                           set({
@@ -464,24 +396,7 @@ export default function StackConfig({
         },
       },
     },
-    {
-      label: "Links",
-      labelHidden: true,
-      fields: {
-        links: (values, set) => (
-          <ConfigList
-            label="Links"
-            addLabel="Add Link"
-            description="Add quick links in the resource header"
-            field="links"
-            values={values ?? []}
-            set={set}
-            disabled={disabled}
-            placeholder="Input link"
-          />
-        ),
-      },
-    },
+    linksGroup<Types.StackConfig>(disabled),
   ];
 
   const advanced: ConfigGroupArgs<Types.StackConfig>[] = [
@@ -947,7 +862,11 @@ export default function StackConfig({
                   <CopyWebhookUrl
                     label="Webhook URL - Deploy"
                     integration={webhookIntegration}
-                    path={`/stack/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/deploy`}
+                    path={webhookPath(
+                      "stack",
+                      { idOrName, id, name },
+                      "deploy",
+                    )}
                   />
                 ),
             }),
@@ -956,11 +875,7 @@ export default function StackConfig({
                 "Usually the Stack won't deploy unless there are changes to the files. Use this to force deploy.",
             },
             webhook_enabled: true,
-            webhook_secret: {
-              description:
-                "Provide a custom webhook secret for this resource, or use the global default.",
-              placeholder: "Input custom secret",
-            },
+            webhook_secret: WEBHOOK_SECRET_FIELD,
           },
         },
       ],

@@ -1,3 +1,4 @@
+import { fmtDeploymentImage } from "@/lib/docker-image";
 import { deploymentStateIntention } from "@/lib/color";
 import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
@@ -188,14 +189,12 @@ export const DeploymentComponents: RequiredResourceComponents<
         <Group gap="xs">
           <ICONS.Image size="1rem" />
           <Text>
-            {info?.image.startsWith("sha256:")
-              ? (
-                  config?.image as Extract<
-                    Types.DeploymentImage,
-                    { type: "Image" }
-                  >
-                )?.params.image
-              : info?.image.split("@")[0] || "N/A"}
+            {fmtDeploymentImage(
+              info?.image,
+              config?.image?.type === "Image"
+                ? config.image.params.image
+                : undefined,
+            ) ?? "N/A"}
           </Text>
         </Group>
       );

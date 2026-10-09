@@ -27,12 +27,14 @@ export default function ResourceLink({
 }: ResourceLinkProps) {
   const RC = ResourceComponents[type];
   const resource = RC.useListItem(id, useName);
+  // The resource page shows its resource by id: link to the id also
+  // when given the name (a name in the url showed "Not Found"; the page
+  // now redirects one, see pages/resource.tsx).
+  const to = `/${usableResourcePath(type)}/${useName ? (resource?.id ?? id) : id}`;
   return (
     <Group
       title={`${type} - ${resource?.name}`}
-      renderRoot={(props) => (
-        <Link to={`/${usableResourcePath(type)}/${id}`} {...props} />
-      )}
+      renderRoot={(props) => <Link to={to} {...props} />}
       onClick={(e) => {
         e.stopPropagation();
         onClick?.();

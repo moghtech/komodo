@@ -131,7 +131,7 @@ export const BuilderComponents: RequiredResourceComponents<
                 ?.split(",")
                 .slice(0, 3)
                 .map((id) => (
-                  <ResourceLink type="Server" id={id.trim()} />
+                  <ResourceLink key={id} type="Server" id={id.trim()} />
                 ))}
             </Group>
           ) : undefined

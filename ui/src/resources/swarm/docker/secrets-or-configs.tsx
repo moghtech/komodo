@@ -7,38 +7,79 @@ import { Badge, Group } from "@mantine/core";
 import { DataTable, SortableHeader } from "mogh_ui";
 import SwarmResourceLink from "@/components/swarm/link";
 import { SearchInput } from "mogh_ui";
-import NewSwarmSecret from "@/resources/swarm/new/secret";
+import NewSwarmSecretOrConfig from "@/resources/swarm/new/secret-or-config";
 
-export default function SwarmSecrets({
-  id,
-  titleOther,
-}: {
+/** What the secrets and configs tables show of a list item. */
+interface SecretOrConfig {
+  ID?: string;
+  Name?: string;
+  InUse?: boolean;
+  CreatedAt?: string;
+  UpdatedAt?: string;
+  Driver?: string;
+  Templating?: string;
+}
+
+interface SectionProps {
   id: string;
   titleOther: ReactNode;
+}
+
+export function SwarmSecrets(props: SectionProps) {
+  const secrets = useRead(
+    "ListSwarmSecrets",
+    { swarm: props.id },
+    { refetchInterval: 10_000 },
+  ).data;
+  return <SwarmSecretsOrConfigs kind="Secret" items={secrets} {...props} />;
+}
+
+export function SwarmConfigs(props: SectionProps) {
+  const configs = useRead(
+    "ListSwarmConfigs",
+    { swarm: props.id },
+    { refetchInterval: 10_000 },
+  ).data;
+  return <SwarmSecretsOrConfigs kind="Config" items={configs} {...props} />;
+}
+
+const fmtTime = (time: string | undefined) =>
+  time ? new Date(time).toLocaleString() : "Unknown";
+
+/**
+ * The secrets or the configs of a Swarm, one table for both kinds (two
+ * copies before, which had drifted: the configs printed their dates
+ * raw). A secret also shows its driver and templating.
+ */
+function SwarmSecretsOrConfigs({
+  kind,
+  items,
+  id,
+  titleOther,
+}: SectionProps & {
+  kind: "Secret" | "Config";
+  items: SecretOrConfig[] | undefined;
 }) {
   const [search, setSearch] = useSwarmDockerSearch();
-  const secrets =
-    useRead("ListSwarmSecrets", { swarm: id }, { refetchInterval: 10_000 })
-      .data ?? [];
-
   const filtered = filterBySplit(
-    secrets,
+    items ?? [],
     search,
-    (secret) => secret.Name ?? secret.ID ?? "Unknown",
+    (item) => item.Name ?? item.ID ?? "Unknown",
   );
+  const none = <div className="text-muted-foreground">None</div>;
 
   return (
     <Section
       titleOther={titleOther}
       actions={
         <Group>
-          <NewSwarmSecret id={id} />
+          <NewSwarmSecretOrConfig kind={kind} id={id} />
           <SearchInput value={search} onSearch={setSearch} />
         </Group>
       }
     >
       <DataTable
-        tableKey="swarm-secrets"
+        tableKey={kind === "Secret" ? "swarm-secrets" : "swarm-configs"}
         data={filtered}
         columns={[
           {
@@ -48,7 +89,7 @@ export default function SwarmSecrets({
             ),
             cell: ({ row }) => (
               <SwarmResourceLink
-                type="Secret"
+                type={kind}
                 swarmId={id}
                 resourceId={row.original.Name}
                 name={row.original.Name}
@@ -69,45 +110,33 @@ export default function SwarmSecrets({
             ),
             cell: ({ row }) => row.original.ID ?? "Unknown",
           },
-          {
+          kind === "Secret" && {
             accessorKey: "Driver",
             header: ({ column }) => (
               <SortableHeader column={column} title="Driver" />
             ),
-            cell: ({ row }) =>
-              row.original.Driver ?? (
-                <div className="text-muted-foreground">None</div>
-              ),
+            cell: ({ row }) => row.original.Driver ?? none,
           },
-          {
+          kind === "Secret" && {
             accessorKey: "Templating",
             header: ({ column }) => (
               <SortableHeader column={column} title="Templating" />
             ),
-            cell: ({ row }) =>
-              row.original.Templating ?? (
-                <div className="text-muted-foreground">None</div>
-              ),
+            cell: ({ row }) => row.original.Templating ?? none,
           },
           {
             accessorKey: "UpdatedAt",
             header: ({ column }) => (
               <SortableHeader column={column} title="Updated" />
             ),
-            cell: ({ row }) =>
-              row.original.UpdatedAt
-                ? new Date(row.original.UpdatedAt).toLocaleString()
-                : "Unknown",
+            cell: ({ row }) => fmtTime(row.original.UpdatedAt),
           },
           {
             accessorKey: "CreatedAt",
             header: ({ column }) => (
               <SortableHeader column={column} title="Created" />
             ),
-            cell: ({ row }) =>
-              row.original.CreatedAt
-                ? new Date(row.original.CreatedAt).toLocaleString()
-                : "Unknown",
+            cell: ({ row }) => fmtTime(row.original.CreatedAt),
           },
         ]}
       />

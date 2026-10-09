@@ -18,7 +18,7 @@ import { DividedChildren, EntityPage } from "mogh_ui";
 import { Section, PageBreadcrumbs } from "mogh_ui";
 import { Group, Stack, Text } from "@mantine/core";
 import { Types } from "komodo_client";
-import { Link, useParams } from "react-router-dom";
+import { Link, Navigate, useParams } from "react-router-dom";
 import { resourceTypeCrumb, usableResourcePath } from "@/lib/utils";
 import ResourceDescription from "@/resources/description";
 import ResourceNotFound from "@/resources/not-found";
@@ -48,6 +48,14 @@ function ResourceInner({ type, id }: { type: UsableResource; id: string }) {
   if (!type || !id) return null;
 
   if (!resource) {
+    // A url naming the resource (a link built from a name, or typed):
+    // the lookup above also matches names, show it under its id.
+    const named = resources?.find((item) => item.name === id);
+    if (named) {
+      return (
+        <Navigate to={`/${usableResourcePath(type)}/${named.id}`} replace />
+      );
+    }
     if (resources) return <ResourceNotFound type={type} />;
     else return null;
   }

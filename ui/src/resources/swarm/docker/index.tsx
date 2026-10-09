@@ -5,26 +5,17 @@ import { Types } from "komodo_client";
 import { useLocalStorage } from "@mantine/hooks";
 import { Section } from "mogh_ui";
 import { Center, Stack, Tabs, Text } from "@mantine/core";
-import {
-  MobileFriendlyTabsSelector,
-  TabNoContent,
-} from "mogh_ui";
+import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
 import { swarmStateIntention } from "@/lib/color";
 import { ICONS } from "@/lib/icons";
 import SwarmNodes from "./nodes";
 import SwarmStacks from "./stacks";
-import SwarmConfigs from "./configs";
-import SwarmSecrets from "./secrets";
+import { SwarmConfigs, SwarmSecrets } from "./secrets-or-configs";
 import SwarmServices from "./services";
 import SwarmTasks from "./tasks";
 
 type SwarmDockerView =
-  | "Nodes"
-  | "Stacks"
-  | "Services"
-  | "Tasks"
-  | "Configs"
-  | "Secrets";
+  "Nodes" | "Stacks" | "Services" | "Tasks" | "Configs" | "Secrets";
 
 const searchAtom = atom("");
 export function useSwarmDockerSearch() {
@@ -87,7 +78,6 @@ export default function SwarmDockerResources({
       </Section>
     );
   }
-
 
   const Selector = (
     <MobileFriendlyTabsSelector

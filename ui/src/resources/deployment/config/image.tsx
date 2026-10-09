@@ -1,6 +1,6 @@
+import { SearchPicker } from "mogh_ui";
 import { fmtVersion } from "@/lib/formatting";
 import { useRead } from "@/lib/hooks";
-import { ICONS } from "@/lib/icons";
 import { filterBySplit } from "mogh_ui";
 import ResourceSelector from "@/resources/selector";
 import {
@@ -139,15 +139,16 @@ function BuildVersionSelector({
     { enabled: !!buildId },
   ).data;
 
-  const { search, setSearch, combobox } = useSearchCombobox();
+  const picker = useSearchCombobox();
+  const { search, combobox } = picker;
 
   const filtered = filterBySplit(versions, search, (item) =>
     fmtVersion(item.version),
   );
 
   return (
-    <Combobox
-      store={combobox}
+    <SearchPicker
+      picker={picker}
       disabled={disabled}
       onOptionSubmit={(value) => {
         if (value === "Latest") {
@@ -159,8 +160,7 @@ function BuildVersionSelector({
       }}
       width={250}
       position="bottom-start"
-    >
-      <Combobox.Target>
+      target={
         <Button
           onClick={() => combobox.openDropdown()}
           rightSection={<ChevronsUpDown size="0.9rem" />}
@@ -168,35 +168,20 @@ function BuildVersionSelector({
         >
           {selected ? fmtVersion(selected) : "Latest"}
         </Button>
-      </Combobox.Target>
-
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" />}
-          placeholder="Search"
-          styles={{
-            section: {
-              marginRight: 4,
-            },
-          }}
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          <Combobox.Option value="Latest">Latest</Combobox.Option>
-          {filtered.map((v) => {
-            const version = fmtVersion(v.version);
-            return (
-              <Combobox.Option key={`${version}-${v.ts}`} value={version}>
-                <Group justify="space-between" wrap="nowrap">
-                  <Text>{version}</Text>
-                  <Text c="dimmed">{fmtDate(new Date(v.ts))}</Text>
-                </Group>
-              </Combobox.Option>
-            );
-          })}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+    >
+      <Combobox.Option value="Latest">Latest</Combobox.Option>
+      {filtered.map((v) => {
+        const version = fmtVersion(v.version);
+        return (
+          <Combobox.Option key={`${version}-${v.ts}`} value={version}>
+            <Group justify="space-between" wrap="nowrap">
+              <Text>{version}</Text>
+              <Text c="dimmed">{fmtDate(new Date(v.ts))}</Text>
+            </Group>
+          </Combobox.Option>
+        );
+      })}
+    </SearchPicker>
   );
 }

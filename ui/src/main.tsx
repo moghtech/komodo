@@ -7,6 +7,7 @@ import { setAuthUrl, setSupporterUrl, ThemeProvider } from "mogh_ui";
 import { themeAdditionalColors } from "@/lib/color";
 import { Notifications } from "@mantine/notifications";
 import { clearLocalDrafts } from "@/lib/utils";
+import { clearStaleViewKeys } from "@/lib/tabs";
 
 import "@mantine/core/styles.css";
 // ‼️ import extra package styles after core package styles
@@ -25,6 +26,14 @@ import("@/monaco").then(({ default: initMonaco }) => initMonaco());
 // before that don't tell whose they are: drop them rather than show them
 // to whoever signs in.
 clearLocalDrafts({ unscopedOnly: true });
+
+// Tab views are remembered per page kind now: drop the per entity keys
+// earlier versions left (one per container, swarm task, Stack, ...).
+try {
+  clearStaleViewKeys(localStorage);
+} catch {
+  // storage unavailable
+}
 
 export const KOMODO_BASE_URL =
   import.meta.env.VITE_KOMODO_HOST || location.origin;

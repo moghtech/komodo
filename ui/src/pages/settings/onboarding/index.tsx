@@ -176,6 +176,7 @@ export default function SettingsOnboardingKeys() {
         tableKey="server-onboarding-keys-v1"
         data={keys}
         columns={columns}
+        getRowId={(key) => key.public_key}
       />
     </Section>
   );

@@ -19,13 +19,27 @@ export default function StackLog({ id, ...props }: StackLogProps) {
   const allServices = useRead("ListStackServices", { stack: id }).data?.map(
     (s) => s.service,
   );
+  // A Swarm Stack's log is one service's: the one picked, while it is
+  // still a service of the Stack, else the first. None until the
+  // services are known (it sent `services: [null]`, which Core refused,
+  // and forever for a Stack without services).
+  const swarmService =
+    selectedServices[0] && allServices?.includes(selectedServices[0])
+      ? selectedServices[0]
+      : allServices?.[0];
   return (
     <LogSection
+      disabled={isSwarm && !swarmService}
+      disabledText={
+        allServices ? "The Stack has no services" : "Loading the services..."
+      }
       target={{
         type: "Stack",
         stackId: id,
         services: isSwarm
-          ? [selectedServices[0] ?? allServices?.[0]]
+          ? swarmService
+            ? [swarmService]
+            : []
           : selectedServices,
       }}
       extraController={
@@ -33,7 +47,7 @@ export default function StackLog({ id, ...props }: StackLogProps) {
           <Select
             leftSection={<ICONS.Service size="1rem" />}
             placeholder={selectedServices?.length ? undefined : "All services"}
-            value={selectedServices[0] ?? allServices?.[0]}
+            value={swarmService ?? null}
             data={allServices}
             onChange={(service) => service && setServices([service])}
             w={{ base: 200, lg: 250 }}

@@ -6,11 +6,10 @@ import { Types } from "komodo_client";
 import { StatusBadge } from "mogh_ui";
 import ServerTable from "./table";
 import NewResource from "@/resources/new";
-import { ConfirmButton, hexColorByIntention } from "mogh_ui";
+import { ConfirmButton, CopyButton, hexColorByIntention } from "mogh_ui";
 import { Prune } from "./executions";
 import ServerVersion from "./version";
 import { Box, Group, HoverCard } from "@mantine/core";
-import { notifications } from "@mantine/notifications";
 import ConfirmServerPubkey from "./confirm-pubkey";
 import ServerTabs from "./tabs";
 import { fmtUpperCamelcase } from "mogh_ui";
@@ -166,27 +165,21 @@ export const ServerComponents: RequiredResourceComponents<
     ServerVersion,
     PublicIp: ({ id }) => {
       const publicIp = useServer(id)?.info.public_ip;
+      // A copy button (a keyboard target, and mogh_ui's clipboard
+      // fallback), the IP was a clickable group only a mouse reached.
       return (
-        <HoverCard position="bottom-start">
-          <HoverCard.Target>
-            <Group
-              gap="xs"
-              onClick={() => {
-                publicIp &&
-                  navigator.clipboard
-                    .writeText(publicIp)
-                    .then(() =>
-                      notifications.show({ message: "Copied public IP" }),
-                    );
-              }}
-              style={{ cursor: "pointer" }}
-            >
-              <ICONS.IP size="1rem" />
-              {publicIp ?? "Unknown IP"}
-            </Group>
-          </HoverCard.Target>
-          <HoverCard.Dropdown>Public IP (click to copy)</HoverCard.Dropdown>
-        </HoverCard>
+        <Group gap="xs" wrap="nowrap">
+          <ICONS.IP size="1rem" />
+          {publicIp ?? "Unknown IP"}
+          {publicIp && (
+            <CopyButton
+              content={publicIp}
+              label="public IP"
+              size="0.9rem"
+              buttonSize="sm"
+            />
+          )}
+        </Group>
       );
     },
     Cpu: ({ id }) => {
@@ -202,7 +195,8 @@ export const ServerComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Group gap="xs">
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Group gap="xs" tabIndex={0}>
               <ICONS.Cpu size="1rem" />
               {coreCount
                 ? `${coreCount} Core${coreCount === 1 ? "" : "s"}`
@@ -231,7 +225,8 @@ export const ServerComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Group gap="xs">
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Group gap="xs" tabIndex={0}>
               <ICONS.LoadAvg size="1rem" />
               {one?.toFixed(2) ?? "N/A"}
             </Group>
@@ -255,7 +250,8 @@ export const ServerComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Group gap="xs">
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Group gap="xs" tabIndex={0}>
               <ICONS.Memory size="1rem" />
               {stats?.mem_total_gb.toFixed(2).concat(" GB") ?? "N/A"}
             </Group>
@@ -283,7 +279,8 @@ export const ServerComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Group gap="xs">
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Group gap="xs" tabIndex={0}>
               <ICONS.Disk size="1rem" />
               {diskTotalGb?.toFixed(2).concat(" GB") ?? "N/A"}
             </Group>

@@ -1,4 +1,4 @@
-import { useRead, useSetTitle, useUser } from "@/lib/hooks";
+import { useSetTitle, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Stack, Text } from "@mantine/core";
 import { LoginProvidersTable, Section, TrustedIssuersTable } from "mogh_ui";
@@ -21,7 +21,10 @@ export default function SettingsLogin() {
             link={(id) => `/settings/login-providers/${id}`}
             titleFz="h2"
           />
-          <IssuersTable />
+          <TrustedIssuersTable
+            link={(id) => `/settings/trusted-issuers/${id}`}
+            titleFz="h2"
+          />
         </>
       ) : (
         <Section title="Login Providers" icon={<ICONS.Key size="1.3rem" />}>
@@ -36,13 +39,3 @@ export default function SettingsLogin() {
   );
 }
 
-function IssuersTable() {
-  const groups = useRead("ListUserGroups", {}).data;
-  return (
-    <TrustedIssuersTable
-      link={(id) => `/settings/trusted-issuers/${id}`}
-      groupOptions={groups?.map((group) => group.name) ?? []}
-      titleFz="h2"
-    />
-  );
-}

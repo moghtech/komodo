@@ -2,7 +2,7 @@ import TerminalTargetLink from "@/pages/terminals/target-link";
 import ListPagination from "@/components/list-pagination";
 import { useDebouncedTermSearch, useRead, useSetTitle } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { terminalLink } from "@/lib/utils";
+import { terminalLink } from "@/lib/links";
 import { DataTable, fmtDateWithMinutes, SortableHeader } from "mogh_ui";
 import { Page } from "mogh_ui";
 import { Group, Stack, Text } from "@mantine/core";

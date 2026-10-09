@@ -48,15 +48,19 @@ export default function ProcedureStage({
           value={stage.name}
           onChange={(e) => setStage({ ...stage, name: e.target.value })}
           w={250}
+          aria-label="Stage name"
+          disabled={disabled}
         />
         <Group>
           <EnableSwitch
             checked={stage.enabled}
             onCheckedChange={(enabled) => setStage({ ...stage, enabled })}
+            disabled={disabled}
+            aria-label="Stage enabled"
           />
-          <Menu>
+          <Menu disabled={disabled}>
             <Menu.Target>
-              <ActionIcon aria-label="Open menu">
+              <ActionIcon aria-label="Stage menu" disabled={disabled}>
                 <Ellipsis size="1rem" />
               </ActionIcon>
             </Menu.Target>
@@ -198,6 +202,7 @@ export default function ProcedureStage({
             cell: ({ row: { index } }) => (
               <Group>
                 <ActionIcon
+                  aria-label="Add an execution below"
                   variant="secondary"
                   onClick={() =>
                     setStage({
@@ -214,6 +219,7 @@ export default function ProcedureStage({
                   <ICONS.Add size="1rem" />
                 </ActionIcon>
                 <ActionIcon
+                  aria-label="Remove this execution"
                   onClick={() =>
                     setStage({
                       ...stage,

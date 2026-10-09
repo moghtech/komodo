@@ -17,8 +17,10 @@ export default function UserDisabled() {
             color="red"
             leftSection={<LogOut size="1rem" />}
             onClick={() => {
-              user_id && MoghAuth.LOGIN_TOKENS!.remove(user_id);
-              clearLocalDrafts();
+              if (user_id) {
+                MoghAuth.LOGIN_TOKENS.remove(user_id);
+                clearLocalDrafts({ userIds: [user_id] });
+              }
               location.reload();
             }}
           >

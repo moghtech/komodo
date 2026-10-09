@@ -5,16 +5,21 @@ import {
   useRead,
   useWrite,
 } from "@/lib/hooks";
-import { Button, Loader } from "@mantine/core";
+import { Button, Loader, Stack, Text } from "@mantine/core";
 import { ICONS } from "@/lib/icons";
 import { ConfirmButton } from "mogh_ui";
 import { useFullResourceSync } from ".";
 import { useResourceSyncTabsView } from "./hooks";
 import {
   EXECUTION_ACTION_STATE_REQUERY_MS,
-  fileContentsEmpty,
   resourceSyncNoChanges,
 } from "@/lib/utils";
+import {
+  emptyDeleteRefused,
+  fileContentsEmpty,
+  syncFilesDeclareNothing,
+} from "@/lib/sync";
+import { sanitizeOnlySpan } from "@/lib/log-html";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
 
 export function RefreshSync({ id }: { id: string }) {
@@ -59,24 +64,33 @@ export function ExecuteSync({ id }: { id: string }) {
   const sync = useFullResourceSync(id);
   const { view } = useResourceSyncTabsView(sync);
 
+  if (view !== "Execute" || !sync) {
+    return null;
+  }
+
+  // Files which declare nothing (empty, whitespace or comments only)
+  // would make a deleting sync delete everything it includes: Core
+  // refuses its delete pass, and its pending error says why, shown in
+  // place of the button. Allowed to delete everything
+  // (`allow_empty_delete`), the button runs it, after its confirm.
+  if (emptyDeleteRefused(sync)) {
+    return <EmptyDeleteRefused error={sync.info?.pending_error} />;
+  }
+
   if (
-    view !== "Execute" ||
-    !sync ||
     (resourceSyncNoChanges(sync) && !sync.info?.pending_deploys?.length) ||
     !sync.info?.remote_contents
   ) {
     return null;
   }
 
-  let all_empty = true;
-  for (const contents of sync.info.remote_contents) {
-    if (contents.contents.length > 0) {
-      all_empty = false;
-      break;
-    }
+  // Without deletes, files which declare nothing change nothing.
+  if (
+    syncFilesDeclareNothing(sync.info.remote_contents) &&
+    !sync.config?.allow_empty_delete
+  ) {
+    return null;
   }
-
-  if (all_empty) return null;
 
   const pending = isPending || syncing;
 
@@ -90,6 +104,36 @@ export function ExecuteSync({ id }: { id: string }) {
     >
       Execute Sync
     </ConfirmModalWithDisable>
+  );
+}
+
+/**
+ * In place of "Execute Sync" for a sync whose delete pass Core refuses:
+ * why (its pending error, once refreshed).
+ */
+function EmptyDeleteRefused({ error }: { error?: string }) {
+  return (
+    <Stack gap={4} maw={360}>
+      <Button
+        justify="space-between"
+        w={190}
+        rightSection={<ICONS.Run size="1rem" />}
+        disabled
+      >
+        Execute Sync
+      </Button>
+      <Text
+        c="red"
+        fz="xs"
+        lineClamp={5}
+        dangerouslySetInnerHTML={{
+          __html: sanitizeOnlySpan(
+            error ||
+              "The sync files declare nothing, so Core refuses to delete. Set 'Allow Deleting Everything' to delete everything this sync includes.",
+          ),
+        }}
+      />
+    </Stack>
   );
 }
 

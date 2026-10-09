@@ -13,7 +13,8 @@ export default function SwarmConfig() {
     id: string;
     config: string;
   };
-  const _config = decodeURIComponent(__config);
+  // React Router decodes params: decoding again threw on a "%".
+  const _config = __config;
   const swarm = useSwarm(swarmId);
   // The list only needs Read on the Swarm, Inspect is for the
   // tabs showing the config's data.

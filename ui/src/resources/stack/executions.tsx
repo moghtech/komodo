@@ -1,3 +1,4 @@
+import { serviceContainerActions } from "@/lib/stack-actions";
 import { useExecute, useInvalidate, useRead } from "@/lib/hooks";
 import { Types } from "komodo_client";
 import { useStack } from ".";
@@ -262,15 +263,12 @@ export const StartStopStack = ({
     return null;
   }
 
-  const showStart = service
-    ? ((container_state &&
-        container_state !== Types.ContainerStateStatusEnum.Running) ??
-      false)
+  const serviceActions = service && serviceContainerActions(container_state);
+  const showStart = serviceActions
+    ? serviceActions.start
     : state !== Types.StackState.Running;
-  const showStop = service
-    ? ((container_state &&
-        container_state !== Types.ContainerStateStatusEnum.Exited) ??
-      false)
+  const showStop = serviceActions
+    ? serviceActions.stop
     : state !== Types.StackState.Stopped;
 
   return (
@@ -336,10 +334,14 @@ export const PauseUnpauseStack = ({
     return null;
   }
 
-  if (
-    (service && container_state === Types.ContainerStateStatusEnum.Paused) ||
-    state === Types.StackState.Paused
-  ) {
+  // A service page by its container, the Stack page by the Stack.
+  const serviceActions = service && serviceContainerActions(container_state);
+  const showUnpause = serviceActions
+    ? serviceActions.unpause
+    : state === Types.StackState.Paused;
+  const showPause = serviceActions ? serviceActions.pause : stackIsUp(state);
+
+  if (showUnpause) {
     return (
       <ConfirmButton
         icon={<ICONS.Start size="1rem" />}
@@ -353,10 +355,7 @@ export const PauseUnpauseStack = ({
       </ConfirmButton>
     );
   }
-  if (
-    (service && container_state === Types.ContainerStateStatusEnum.Running) ||
-    stackIsUp(state)
-  ) {
+  if (showPause) {
     return (
       <ConfirmModalWithDisable
         confirmText={`${stack?.name}${service ? ` - ${service}` : ""}`}

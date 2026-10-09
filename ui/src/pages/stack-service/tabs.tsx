@@ -1,19 +1,14 @@
 import LogSection from "@/components/log-section";
 import TerminalSection from "@/components/terminal/section";
 import { usePermissions } from "@/lib/hooks";
-import { useServer } from "@/resources/server";
+import { useContainerTerminalsDisabled } from "@/resources/server/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  ColorIntention,
-  MobileFriendlyTabsSelector,
-  TabNoContent,
-} from "mogh_ui";
-import { Tabs } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
+import { ColorIntention } from "mogh_ui";
+import TabsView, { ViewTab } from "@/components/tabs-view";
 import { Types } from "komodo_client";
 import { useMemo, useState } from "react";
 import StackServiceInspect from "./inspect";
-import SwarmServiceTasksSection from "../swarm/service/tasks";
+import SwarmServiceTasksSection from "@/components/swarm/service-tasks-section";
 
 export type StackServiceTabsView = "Tasks" | "Log" | "Inspect" | "Terminals";
 
@@ -32,10 +27,6 @@ export default function StackServiceTabs({
   swarmService,
   intention,
 }: StackServiceTabsProps) {
-  const [_view, setView] = useLocalStorage<StackServiceTabsView>({
-    key: `stack-${stack.id}-${service}-tabs-v2`,
-    defaultValue: "Log",
-  });
   const { specificLogs, specificInspect, specificTerminal } = usePermissions({
     type: "Stack",
     id: stack.id,
@@ -43,8 +34,9 @@ export default function StackServiceTabs({
 
   const down = !swarmService && !container;
 
-  const containerTerminalsDisabled =
-    useServer(stack.info.server_id)?.info.container_terminals_disabled ?? false;
+  const containerTerminalsDisabled = useContainerTerminalsDisabled(
+    stack.info.server_id,
+  );
 
   const logDisabled = !specificLogs || down;
   const inspectDisabled = !specificInspect || down;
@@ -53,56 +45,6 @@ export default function StackServiceTabs({
     !specificTerminal ||
     containerTerminalsDisabled ||
     container?.state !== Types.ContainerStateStatusEnum.Running;
-
-  const view =
-    (!stack.info.swarm_id && _view === "Tasks") ||
-    (inspectDisabled && _view === "Inspect") ||
-    (terminalDisabled && _view === "Terminals")
-      ? "Log"
-      : _view;
-
-  const hasSwarmService = !!swarmService;
-  const hasContainer = !!container;
-  const tabs = useMemo<TabNoContent[]>(
-    () => [
-      {
-        value: "Tasks",
-        hidden: !hasSwarmService,
-        icon: ICONS.SwarmTask,
-      },
-      {
-        value: "Log",
-        disabled: logDisabled,
-        icon: ICONS.Log,
-      },
-      {
-        value: "Inspect",
-        disabled: inspectDisabled,
-        icon: ICONS.Inspect,
-      },
-      {
-        value: "Terminals",
-        disabled: terminalDisabled,
-        hidden: !hasContainer,
-        icon: ICONS.Terminal,
-      },
-    ],
-    [
-      hasSwarmService,
-      hasContainer,
-      logDisabled,
-      inspectDisabled,
-      terminalDisabled,
-    ],
-  );
-
-  const Selector = (
-    <MobileFriendlyTabsSelector
-      tabs={tabs}
-      value={view}
-      onValueChange={(value) => setView(value as StackServiceTabsView)}
-    />
-  );
 
   const target: Types.TerminalTarget = useMemo(
     () => ({
@@ -117,45 +59,62 @@ export default function StackServiceTabs({
 
   const _search = useState("");
 
-  let View = Selector;
-  switch (view) {
-    case "Tasks":
-      View = (
+  const tabs: ViewTab<StackServiceTabsView>[] = [
+    {
+      value: "Tasks",
+      hidden: !swarmService || !stack.info.swarm_id,
+      icon: ICONS.SwarmTask,
+      render: (selector) => (
         <SwarmServiceTasksSection
           id={stack.info.swarm_id}
           serviceId={swarmService?.ID}
-          titleOther={Selector}
+          titleOther={selector}
           _search={_search}
         />
-      );
-      break;
-    case "Log":
-      View = (
+      ),
+    },
+    {
+      value: "Log",
+      disabled: logDisabled,
+      icon: ICONS.Log,
+      render: (selector) => (
         <LogSection
           target={{ type: "Stack", stackId: stack.id, services: [service] }}
-          titleOther={Selector}
+          titleOther={selector}
           disabled={logDisabled}
         />
-      );
-      break;
-    case "Inspect":
-      View = (
+      ),
+    },
+    {
+      value: "Inspect",
+      disabled: inspectDisabled,
+      icon: ICONS.Inspect,
+      render: (selector) => (
         <StackServiceInspect
           stackId={stack.id}
           service={service}
           useSwarm={!!swarmService}
-          titleOther={Selector}
+          titleOther={selector}
         />
-      );
-      break;
-    case "Terminals":
-      View = <TerminalSection target={target} titleOther={Selector} />;
-      break;
-  }
+      ),
+    },
+    {
+      value: "Terminals",
+      disabled: terminalDisabled,
+      hidden: !container,
+      icon: ICONS.Terminal,
+      render: (selector) => (
+        <TerminalSection target={target} titleOther={selector} />
+      ),
+    },
+  ];
 
   return (
-    <Tabs color={intention} value={view}>
-      {View}
-    </Tabs>
+    <TabsView
+      kind="stack-service"
+      tabs={tabs}
+      fallback="Log"
+      color={intention}
+    />
   );
 }

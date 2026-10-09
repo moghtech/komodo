@@ -1,6 +1,6 @@
+import ResourceDataTable from "@/resources/data-table";
 import { Types } from "komodo_client";
-import { useResourceSelectionState } from "@/lib/hooks";
-import { DataTable, SortableHeader } from "mogh_ui";
+import { SortableHeader } from "mogh_ui";
 import ResourceLink from "@/resources/link";
 import { RepoComponents } from ".";
 import TableTags from "@/components/tags/table";
@@ -17,32 +17,16 @@ export default function RepoTable({
   resources: Types.RepoListItem[];
   /** When provided, sorting is handled server side,
    * and sort updates are passed to this callback. */
-  onServerSort?: (sort: {
-    sort_by?: string;
-    sort_desc?: boolean;
-  }) => void;
+  onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const selectionState = useResourceSelectionState("Repo");
-
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
-      manualSorting={!!onServerSort}
-      onSortingStateChange={
-        onServerSort &&
-        ((sorting) => {
-          const sort = sorting.find((s) => SORT_KEYS.includes(s.id));
-          onServerSort(
-            sort ? { sort_by: sort.id, sort_desc: sort.desc } : {},
-          );
-        })
-      }
+      type="Repo"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="repo-table"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        state: selectionState,
-      }}
+      resources={resources}
       columns={[
         {
           header: ({ column }) => (

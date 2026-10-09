@@ -1,11 +1,9 @@
+import TabsView, { ViewTab } from "@/components/tabs-view";
 import LogSection from "@/components/log-section";
 import { usePermissions } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { ColorIntention, MobileFriendlyTabsSelector } from "mogh_ui";
-import { Tabs } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
+import { ColorIntention } from "mogh_ui";
 import { Types } from "komodo_client";
-import { useMemo } from "react";
 import InspectSection from "@/components/inspect-section";
 
 type SwarmTaskTabsView = "Log" | "Inspect";
@@ -21,68 +19,41 @@ export default function SwarmTaskTabs({
   task,
   intent,
 }: SwarmTaskTabsProps) {
-  const [_view, setView] = useLocalStorage<SwarmTaskTabsView>({
-    key: `swarm-${swarm.id}-task-${task}-tabs-v2`,
-    defaultValue: "Log",
-  });
   const { specificLogs, specificInspect } = usePermissions({
     type: "Swarm",
     id: swarm.id,
   });
 
-  const view = !specificInspect && _view === "Inspect" ? "Log" : _view;
-
-  const tabs = useMemo(
-    () => [
-      {
-        value: "Log",
-        icon: ICONS.Log,
-        disabled: !specificLogs,
-      },
-      {
-        value: "Inspect",
-        icon: ICONS.Inspect,
-        disabled: !specificInspect,
-      },
-    ],
-    [specificLogs, specificInspect],
-  );
-
-  const Selector = (
-    <MobileFriendlyTabsSelector
-      tabs={tabs}
-      value={view}
-      onValueChange={(value) => setView(value as SwarmTaskTabsView)}
-    />
-  );
-
-  let View = Selector;
-  switch (view) {
-    case "Log":
-      View = (
+  const tabs: ViewTab<SwarmTaskTabsView>[] = [
+    {
+      value: "Log",
+      icon: ICONS.Log,
+      disabled: !specificLogs,
+      render: (selector) => (
         <LogSection
           target={{ type: "SwarmService", swarmId: swarm.id, service: task }}
-          titleOther={Selector}
+          titleOther={selector}
           disabled={!specificLogs}
         />
-      );
-      break;
-    case "Inspect":
-      View = (
+      ),
+    },
+    {
+      value: "Inspect",
+      icon: ICONS.Inspect,
+      disabled: !specificInspect,
+      render: (selector) => (
         <InspectSection
           request={{
             type: "InspectSwarmTask",
             params: { swarm: swarm.id, task },
           }}
-          titleOther={Selector}
+          titleOther={selector}
         />
-      );
-      break;
-  }
+      ),
+    },
+  ];
 
   return (
-    <Tabs color={intent} value={view} mt="lg">
-      {View}
-    </Tabs>
+    <TabsView kind="swarm-task" tabs={tabs} fallback="Log" color={intent} />
   );
 }

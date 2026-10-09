@@ -4,23 +4,22 @@ import { usableResourceExecuteKey } from "@/lib/utils";
 import { UsableResource } from "@/resources";
 import { ICONS } from "@/lib/icons";
 import {
-  Box,
   Button,
   Divider,
-  Group,
   List,
-  Loader,
   Menu,
-  Modal,
   Stack,
   Text,
-  TextInput,
   useMatches,
 } from "@mantine/core";
 import { Types } from "komodo_client";
 import { ChevronDown } from "lucide-react";
 import { FC, useState } from "react";
-import { sendCopyNotification } from "mogh_ui";
+import BatchConfirmModal from "@/components/batch-confirm-modal";
+import {
+  SyncRunPreviewLine,
+  useSyncRunPreviews,
+} from "@/resources/sync/run-preview";
 
 type Request = Types.ExecuteRequest["type"] | Types.WriteRequest["type"];
 
@@ -132,7 +131,7 @@ function BatchExecutionsModal({
   type,
   execution,
   icon: Icon,
-  onClose: _onClose,
+  onClose,
 }: {
   type: UsableResource;
   execution: Request | undefined;
@@ -140,23 +139,16 @@ function BatchExecutionsModal({
   onClose: () => void;
 }) {
   const [selected, setSelected] = useSelectedResources(type);
-  const [input, setInput] = useState("");
-  const onClose = () => {
-    setInput("");
-    _onClose();
-  };
-
-  const { mutate: execute, isPending: executePending } = useExecute(
+  const { mutateAsync: execute } = useExecute(
     execution as Types.ExecuteRequest["type"],
-    {
-      onSuccess: onClose,
-    },
   );
-  const { mutate: write, isPending: writePending } = useWrite(
+  const { mutateAsync: write } = useWrite(
     execution as Types.WriteRequest["type"],
-    {
-      onSuccess: onClose,
-    },
+  );
+  // Each sync's pending changes, and a sync whose files declare
+  // nothing refused, like its own Execute button.
+  const syncPreviews = useSyncRunPreviews(
+    type === "ResourceSync" && execution === "RunSync" ? selected : undefined,
   );
 
   if (!execution) return;
@@ -164,87 +156,52 @@ function BatchExecutionsModal({
   const formatted = fmtUpperCamelcase(
     execution.replaceAll("Batch", "").replaceAll(type, ""),
   );
-  const isPending = executePending || writePending;
+  const isDelete = execution.startsWith("Delete");
+  const harmless =
+    execution.startsWith("Refresh") || execution.startsWith("Check");
+
+  const run = (resource: string) => {
+    if (isDelete) {
+      return write({ id: resource });
+    } else if (
+      harmless ||
+      // A write request, Core's execute api doesn't take it.
+      execution === "CommitSync"
+    ) {
+      return write({ [usableResourceExecuteKey(type)]: resource });
+    } else {
+      return execute({ [usableResourceExecuteKey(type)]: resource });
+    }
+  };
 
   return (
-    <Modal
+    <BatchConfirmModal
       opened={!!execution}
-      onClose={() => onClose()}
-      title={<Text size="lg">Group Execute - {formatted}</Text>}
-      size="lg"
+      onClose={onClose}
+      action={formatted}
+      icon={<Icon size="1rem" />}
+      items={selected.map((resource) => (
+        <List.Item key={resource}>
+          {resource}
+          {syncPreviews && (
+            <SyncRunPreviewLine preview={syncPreviews.previews[resource]} />
+          )}
+        </List.Item>
+      ))}
+      requireText={!harmless}
+      disabled={syncPreviews?.blocked}
+      onConfirm={async () => {
+        await Promise.allSettled(selected.map(run));
+        if (isDelete) {
+          setSelected([]);
+        }
+      }}
     >
-      <Stack>
-        <Box bg="accent.1" p="md">
-          <List>
-            {selected.map((resource) => (
-              <List.Item key={resource}>{resource}</List.Item>
-            ))}
-          </List>
-        </Box>
-
-        {!execution.startsWith("Refresh") && !execution.startsWith("Check") && (
-          <>
-            <Text
-              onClick={() => {
-                navigator.clipboard.writeText(formatted);
-                sendCopyNotification();
-              }}
-              style={{ cursor: "pointer" }}
-            >
-              Please enter <b>{formatted}</b> below to confirm this action.
-              {(location.origin.startsWith("https") ||
-                // For dev
-                location.origin.startsWith("http://localhost:")) && (
-                <Text fz="sm" c="dimmed">
-                  You may click the text in bold to copy it
-                </Text>
-              )}
-            </Text>
-
-            <TextInput
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              error={input === formatted ? undefined : "Does not match"}
-            />
-          </>
-        )}
-
-        <Group justify="end">
-          <Button
-            leftSection={
-              isPending ? <Loader size="1rem" /> : <Icon size="1rem" />
-            }
-            onClick={() => {
-              for (const resource of selected) {
-                if (execution.startsWith("Delete")) {
-                  write({ id: resource });
-                } else if (
-                  execution.startsWith("Refresh") ||
-                  execution.startsWith("Check") ||
-                  // A write request, Core's execute api doesn't take it.
-                  execution === "CommitSync"
-                ) {
-                  write({ [usableResourceExecuteKey(type)]: resource });
-                } else {
-                  execute({
-                    [usableResourceExecuteKey(type)]: resource,
-                  });
-                }
-              }
-              if (execution.startsWith("Delete")) {
-                setSelected([]);
-              }
-            }}
-            disabled={
-              execution.startsWith("Refresh") || execution.startsWith("Check")
-                ? false
-                : input !== formatted
-            }
-          >
-            {formatted}
-          </Button>
-        </Group>
-      </Stack>
-    </Modal>
+      {!!syncPreviews?.refused.length && (
+        <Text c="red">
+          Deselect {syncPreviews.refused.join(", ")} to run the others.
+        </Text>
+      )}
+    </BatchConfirmModal>
   );
 }

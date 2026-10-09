@@ -1,3 +1,4 @@
+import { NextScheduledRun, runnableSummaryData } from "@/components/runnable";
 import { procedureStateIntention } from "@/lib/color";
 import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
@@ -10,10 +11,7 @@ import ProcedureConfig from "./config";
 import { RunProcedure } from "./executions";
 import ResourceHeader from "../header";
 import BatchExecutions from "@/resources/batch-executions";
-import { Badge, Group, Popover, Text } from "@mantine/core";
-import { Clock } from "lucide-react";
-import { useDisclosure } from "@mantine/hooks";
-import { updateLogToHtml } from "@/lib/utils";
+import ScheduleErrorBadge from "@/components/schedule-error-badge";
 import { hexColorByIntention } from "mogh_ui";
 
 export function useProcedure(
@@ -42,31 +40,10 @@ export const ProcedureComponents: RequiredResourceComponents<
 
   useResourceLinks: () => undefined,
 
-  useDashboardSummaryData: () => {
-    const summary = useRead(
-      "GetProceduresSummary",
-      {},
-      { refetchInterval: 10_000 },
-    ).data;
-    return [
-      { title: "Ok", intention: "Good", value: summary?.ok ?? 0 },
-      {
-        title: "Running",
-        intention: "Warning",
-        value: summary?.running ?? 0,
-      },
-      {
-        title: "Failed",
-        intention: "Critical",
-        value: summary?.failed ?? 0,
-      },
-      {
-        title: "Unknown",
-        intention: "Unknown",
-        value: summary?.unknown ?? 0,
-      },
-    ];
-  },
+  useDashboardSummaryData: () =>
+    runnableSummaryData(
+      useRead("GetProceduresSummary", {}, { refetchInterval: 10_000 }).data,
+    ),
 
   Description: () => <>Orchestrate multiple Komodo executions.</>,
 
@@ -110,48 +87,12 @@ export const ProcedureComponents: RequiredResourceComponents<
     return <StatusBadge text={state} intent={procedureStateIntention(state)} />;
   },
   Info: {
-    Schedule: ({ id }) => {
-      const nextScheduledRun = useProcedure(id)?.info.next_scheduled_run;
-      return (
-        <Group gap="xs">
-          <Clock size="1rem" />
-          Next Run:
-          <Text fw="bold">
-            {nextScheduledRun
-              ? new Date(nextScheduledRun).toLocaleString()
-              : "Not Scheduled"}
-          </Text>
-        </Group>
-      );
-    },
-    ScheduleErrors: ({ id }) => {
-      const [opened, { close, open }] = useDisclosure(false);
-      const error = useProcedure(id)?.info.schedule_error;
-
-      if (!error) {
-        return null;
-      }
-
-      return (
-        <Popover position="bottom-start" opened={opened}>
-          <Popover.Target>
-            <Badge color="red" onMouseEnter={open} onMouseLeave={close}>
-              Schedule Error
-            </Badge>
-          </Popover.Target>
-
-          <Popover.Dropdown style={{ pointerEvents: "none" }}>
-            <Text
-              component="pre"
-              dangerouslySetInnerHTML={{
-                __html: updateLogToHtml(error),
-              }}
-              fz="xs"
-            />
-          </Popover.Dropdown>
-        </Popover>
-      );
-    },
+    Schedule: ({ id }) => (
+      <NextScheduledRun nextRun={useProcedure(id)?.info.next_scheduled_run} />
+    ),
+    ScheduleErrors: ({ id }) => (
+      <ScheduleErrorBadge error={useProcedure(id)?.info.schedule_error} />
+    ),
   },
 
   Executions: {

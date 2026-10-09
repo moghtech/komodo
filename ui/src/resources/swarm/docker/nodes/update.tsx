@@ -20,12 +20,16 @@ import { LabelsGroup } from "mogh_ui";
 
 export interface UpdateSwarmNodeProps {
   swarm: string;
+  /** The node ids. */
   nodes: string[];
+  /** How the nodes are named for people (hostnames). */
+  labels: string[];
 }
 
 export default function UpdateSwarmNodes({
   swarm,
   nodes,
+  labels,
 }: UpdateSwarmNodeProps) {
   const [opened, { open, close }] = useDisclosure();
   const { canExecute } = usePermissions({ type: "Swarm", id: swarm });
@@ -90,7 +94,7 @@ export default function UpdateSwarmNodes({
           close();
           resetForm();
         }}
-        title={`Update Node${nodes.length === 1 ? "" : "s"}: ${nodes.join(", ")}`}
+        title={`Update Node${nodes.length === 1 ? "" : "s"}: ${labels.join(", ")}`}
         size="xl"
       >
         {nodes.length === 1 && isPending ? (

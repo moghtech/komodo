@@ -1,12 +1,14 @@
+import { linksGroup } from "@/components/config/links";
+import { WEBHOOK_SECRET_FIELD } from "@/components/webhook/secret";
+import { webhookPath } from "@/lib/webhook";
 import {
   usePermissions,
-  useRead,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
   useLocalDraft,
 } from "@/lib/hooks";
-import { Config, ConfigItem, ConfigList } from "mogh_ui";
+import { Config, ConfigItem } from "mogh_ui";
 import { Types } from "komodo_client";
 import ResourceLink from "@/resources/link";
 import ResourceSelector from "@/resources/selector";
@@ -33,8 +35,6 @@ export default function RepoConfig({
   const repo = useFullRepo(id);
   const config = repo?.config;
   const name = repo?.name;
-  const global_disabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const [update, setUpdate] = useLocalDraft<Partial<Types.RepoConfig>>({
     key: `repo-${id}-update-v1`,
     defaultValue: {},
@@ -45,7 +45,8 @@ export default function RepoConfig({
 
   if (!config) return null;
 
-  const disabled = global_disabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
 
   const gitProvider = update.git_provider ?? config.git_provider;
   const webhookIntegration = getIntegration(gitProvider);
@@ -275,50 +276,29 @@ export default function RepoConfig({
                   <CopyWebhookUrl
                     label="Webhook URL - Pull"
                     integration={webhookIntegration}
-                    path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/pull`}
+                    path={webhookPath("repo", { idOrName, id, name }, "pull")}
                   />
                 ),
                 Clone: () => (
                   <CopyWebhookUrl
                     label="Webhook URL - Clone"
                     integration={webhookIntegration}
-                    path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/clone`}
+                    path={webhookPath("repo", { idOrName, id, name }, "clone")}
                   />
                 ),
                 Build: () => (
                   <CopyWebhookUrl
                     label="Webhook URL - Build"
                     integration={webhookIntegration}
-                    path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/build`}
+                    path={webhookPath("repo", { idOrName, id, name }, "build")}
                   />
                 ),
               }),
               webhook_enabled: true,
-              webhook_secret: {
-                description:
-                  "Provide a custom webhook secret for this resource, or use the global default.",
-                placeholder: "Input custom secret",
-              },
+              webhook_secret: WEBHOOK_SECRET_FIELD,
             },
           },
-          {
-            label: "Links",
-            labelHidden: true,
-            fields: {
-              links: (values, set) => (
-                <ConfigList
-                  label="Links"
-                  addLabel="Add Link"
-                  description="Add quick links in the resource header"
-                  field="links"
-                  values={values ?? []}
-                  set={set}
-                  disabled={disabled}
-                  placeholder="Input link"
-                />
-              ),
-            },
-          },
+          linksGroup<Types.RepoConfig>(disabled),
         ],
       }}
     />

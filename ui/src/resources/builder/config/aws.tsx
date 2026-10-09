@@ -7,8 +7,6 @@ export default function AwsBuilderConfig({ id }: { id: string }) {
   const { canWrite } = usePermissions({ type: "Builder", id });
   const config = useRead("GetBuilder", { builder: id }).data?.config
     ?.params as Types.AwsBuilderConfig;
-  const global_disabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const [update, setUpdate] = useLocalDraft<Partial<Types.AwsBuilderConfig>>({
     key: `aws-builder-${id}-update-v1`,
     defaultValue: {},
@@ -16,7 +14,8 @@ export default function AwsBuilderConfig({ id }: { id: string }) {
   const { mutateAsync } = useWrite("UpdateBuilder");
   if (!config) return null;
 
-  const disabled = global_disabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
 
   return (
     <Config

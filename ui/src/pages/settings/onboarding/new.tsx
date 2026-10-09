@@ -1,12 +1,11 @@
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { CopyText } from "mogh_ui";
+import { RevealOnce } from "mogh_ui";
 import {
   Button,
   Group,
   Modal,
   PasswordInput,
-  Select,
   Stack,
   Text,
   TextInput,
@@ -15,15 +14,18 @@ import {
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { useState } from "react";
-
-type ExpiresOptions = "1 day" | "7 days" | "30 days" | "Never";
-const ONE_DAY_MS = 1000 * 60 * 60 * 24;
+import ExpirySelect from "@/components/expiry-select";
+import {
+  ExpiryDays,
+  expiresAt,
+  ONBOARDING_KEY_EXPIRY_DAYS,
+} from "@/lib/expiry";
 
 export default function NewOnboardingKey() {
   const [opened, { open, close: _close }] = useDisclosure();
   const [name, setName] = useState("");
   const [privateKey, setPrivateKey] = useState("");
-  const [expires, setExpires] = useState<ExpiresOptions>("1 day");
+  const [expires, setExpires] = useState<ExpiryDays>(1);
 
   const [created, setCreated] = useState<{ private_key: string }>();
   const invalidate = useInvalidate();
@@ -34,24 +36,17 @@ export default function NewOnboardingKey() {
       setCreated({ private_key });
     },
   });
-  const now = Date.now();
-  const expiresOptions: Record<ExpiresOptions, number> = {
-    "1 day": now + ONE_DAY_MS,
-    "7 days": now + ONE_DAY_MS * 7,
-    "30 days": now + ONE_DAY_MS * 90,
-    Never: 0,
-  };
   const create = () =>
     mutate({
       name,
-      expires: expiresOptions[expires],
+      expires: expiresAt(expires),
       private_key: privateKey || undefined,
     });
 
   const close = () => {
     setName("");
     setPrivateKey("");
-    setExpires("1 day");
+    setExpires(1);
     setCreated(undefined);
     _close();
   };
@@ -94,17 +89,11 @@ export default function NewOnboardingKey() {
                 />
               </Group>
 
-              <Group justify="space-between">
-                <Text>Expiry</Text>
-                <Select
-                  value={expires}
-                  onChange={(expires) =>
-                    expires && setExpires(expires as ExpiresOptions)
-                  }
-                  data={Object.keys(expiresOptions)}
-                  w={{ base: 200, lg: 300 }}
-                />
-              </Group>
+              <ExpirySelect
+                options={ONBOARDING_KEY_EXPIRY_DAYS}
+                value={expires}
+                onChange={setExpires}
+              />
 
               <Group justify="end">
                 <Button
@@ -121,21 +110,21 @@ export default function NewOnboardingKey() {
           )}
 
           {created && (
-            <>
-              <Text size="md" my="sm">
-                Copy the onboarding key below. <b>It won't be shown again</b>.
-              </Text>
-
-              <CopyText
-                content={created.private_key}
-                label="private key"
-                w="90%"
-              />
-
-              <Group justify="end" onClick={close}>
-                <Button leftSection={<ICONS.Clear />}>Close</Button>
-              </Group>
-            </>
+            <RevealOnce
+              message={
+                <>
+                  Copy the onboarding key. <b>It won't be shown again.</b>
+                </>
+              }
+              values={[
+                {
+                  label: "Onboarding key",
+                  value: created.private_key,
+                  monospace: true,
+                },
+              ]}
+              onDone={close}
+            />
           )}
         </Stack>
       </Modal>

@@ -9,6 +9,7 @@ import ResourceSelector from "@/resources/selector";
 import ContainerSelector from "@/components/docker/container-selector";
 import StackServiceSelector from "@/components/stack-service-selector";
 import { useShiftKeyListener } from "mogh_ui";
+import { terminalLink } from "@/lib/links";
 
 const TERMINAL_TYPES: Types.TerminalTarget["type"][] = [
   "Server",
@@ -264,7 +265,7 @@ function CreateServerTerminal({
         command: baseRequest.command,
       })}
       onSuccess={(terminal) => {
-        nav(`/servers/${server}/terminal/${terminal.name}`);
+        nav(terminalLink(terminal));
         close();
       }}
       nodes={[
@@ -331,9 +332,7 @@ function CreateContainerTerminal({
         mode: baseRequest.mode,
       })}
       onSuccess={(terminal) => {
-        nav(
-          `/servers/${params.server}/container/${params.container}/terminal/${terminal.name}`,
-        );
+        nav(terminalLink(terminal));
         close();
         setParams({ server: firstServer, container: "" });
       }}
@@ -418,9 +417,7 @@ function CreateStackServiceTerminal({
         mode: baseRequest.mode,
       })}
       onSuccess={(terminal) => {
-        nav(
-          `/stacks/${params.stack}/service/${params.service}/terminal/${terminal.name}`,
-        );
+        nav(terminalLink(terminal));
         close();
         setParams({ stack: firstStack, service: "" });
       }}
@@ -505,7 +502,7 @@ function CreateDeploymentTerminal({
         mode: baseRequest.mode,
       })}
       onSuccess={(terminal) => {
-        nav(`/deployments/${deployment}/terminal/${terminal.name}`);
+        nav(terminalLink(terminal));
         close();
       }}
       nodes={[

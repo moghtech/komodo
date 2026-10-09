@@ -11,12 +11,11 @@ export default function UrlBuilderConfig({ id }: { id: string }) {
     defaultValue: {},
   });
   const { mutateAsync } = useWrite("UpdateBuilder");
-  const global_disabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
 
   if (!config) return null;
 
-  const disabled = global_disabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
   const params = config.params as Types.UrlBuilderConfig;
   const address = update.address ?? params.address;
   const tls_address = !!address && !address.startsWith("ws://");

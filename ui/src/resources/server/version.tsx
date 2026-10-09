@@ -15,7 +15,8 @@ export default function ServerVersion({ id }: { id: string }) {
   return (
     <HoverCard width={300} position="bottom-start">
       <HoverCard.Target>
-        <Group gap="xs" wrap="nowrap">
+        {/* Focusable: the card also opens on keyboard focus. */}
+        <Group gap="xs" wrap="nowrap" tabIndex={0}>
           {!serverVersion ? (
             <ICONS.Alert size="1rem" color={hexColorByIntention("Unknown")} />
           ) : mismatch ? (

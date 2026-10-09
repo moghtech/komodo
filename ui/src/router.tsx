@@ -8,15 +8,9 @@ import {
   useLocation,
 } from "react-router-dom";
 import { Center, Loader, Stack, Text } from "@mantine/core";
-import { LoadingScreen, useAuthState } from "mogh_ui";
+import { LoadingScreen, useAuthState, useResetOnUserChange } from "mogh_ui";
 import { type RequestError } from "komodo_client";
-import {
-  isRefusedToken,
-  sendableJwt,
-  useJwt,
-  useResetOnUserChange,
-  useUser,
-} from "@/lib/hooks";
+import { isRefusedToken, sendableJwt, useJwt, useUser } from "@/lib/hooks";
 import App from "@/app";
 
 const Login = lazy(() => import("@/pages/login"));

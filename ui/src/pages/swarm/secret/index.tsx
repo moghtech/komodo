@@ -13,7 +13,8 @@ export default function SwarmSecret() {
     id: string;
     secret: string;
   };
-  const _secret = decodeURIComponent(__secret);
+  // React Router decodes params: decoding again threw on a "%".
+  const _secret = __secret;
   const swarm = useSwarm(swarmId);
   // The list only needs Read on the Swarm, Inspect is for the Inspect tab.
   const {

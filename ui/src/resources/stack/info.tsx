@@ -4,10 +4,10 @@ import { ReactNode, useState } from "react";
 import { DEFAULT_STACK_FILE_CONTENTS, useFullStack, useStack } from ".";
 import { Types } from "komodo_client";
 import { Section } from "mogh_ui";
-import { Button, Code, Group, Stack, Text } from "@mantine/core";
+import { Button, Group, Stack, Text } from "@mantine/core";
 import { ConfirmButton } from "mogh_ui";
 import { FilePlus } from "lucide-react";
-import { updateLogToHtml } from "@/lib/utils";
+import UpdateLog from "@/components/update-log";
 import { CopyButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import { ConfirmUpdate } from "mogh_ui";
@@ -61,7 +61,7 @@ export default function StackInfo({
         latestErrors.map((error) => (
           <Stack key={error.path} className="bordered-light" bdrs="md" p="xl">
             {/* HEADER */}
-            <Group justify="between">
+            <Group justify="space-between">
               <Group ff="monospace">
                 <Text c="dimmed">Path:</Text>
                 {error.path}
@@ -87,15 +87,7 @@ export default function StackInfo({
             </Group>
 
             {/* CONTENTS */}
-            <Code
-              component="pre"
-              fz="sm"
-              mah={500}
-              dangerouslySetInnerHTML={{
-                __html: updateLogToHtml(error.contents),
-              }}
-              style={{ overflowY: "auto" }}
-            />
+            <UpdateLog log={error.contents} />
           </Stack>
         ))}
 

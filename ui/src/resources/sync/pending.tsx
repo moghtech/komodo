@@ -1,15 +1,16 @@
-import { useExecute, usePermissions, useRead } from "@/lib/hooks";
+import { useExecute, useListItem, usePermissions, useRead } from "@/lib/hooks";
 import { ReactNode } from "react";
 import { useFullResourceSync } from ".";
 import { useResourceSyncTabsView } from "./hooks";
 import { Section } from "mogh_ui";
 import { Code, Group, Stack, Text } from "@mantine/core";
-import { sanitizeOnlySpan } from "@/lib/utils";
+import { sanitizeOnlySpan } from "@/lib/log-html";
 import { Types } from "komodo_client";
 import { DividedChildren } from "mogh_ui";
 import ResourceLink from "@/resources/link";
 import { UsableResource } from "@/resources";
-import { ConfirmButton } from "mogh_ui";
+import { ConfirmButton, ConfirmModal } from "mogh_ui";
+import { ICONS } from "@/lib/icons";
 import { SquarePlay } from "lucide-react";
 import { MonacoDiffEditor, MonacoEditor } from "mogh_ui";
 import { diffTypeIntention } from "@/lib/color";
@@ -26,7 +27,11 @@ export default function ResourceSyncPending({
   const sync = useFullResourceSync(id);
   const { view } = useResourceSyncTabsView(sync);
   const { canExecute } = usePermissions({ type: "ResourceSync", id });
-  const { mutate: runSync, isPending } = useExecute("RunSync");
+  const {
+    mutate: runSync,
+    mutateAsync: runSyncAsync,
+    isPending,
+  } = useExecute("RunSync");
   const enableFancyToml = useRead("GetCoreInfo", {}).data?.enable_fancy_toml;
   const loading = isPending || syncing;
 
@@ -160,25 +165,43 @@ export default function ResourceSyncPending({
                   />
                 )}
               </DividedChildren>
-              {canExecute && view === "Execute" && (
-                <ConfirmButton
-                  icon={<SquarePlay className="w-4 h-4" />}
-                  onClick={() =>
-                    runSync({
-                      sync: id,
-                      resource_type: update.target.type,
-                      resources: [
-                        update.data.type === "Create"
-                          ? update.data.data.name!
-                          : update.target.id,
-                      ],
-                    })
-                  }
-                  loading={loading}
-                >
-                  Execute Change
-                </ConfirmButton>
-              )}
+              {canExecute &&
+                view === "Execute" &&
+                update.data.type === "Delete" && (
+                  <ExecuteDeleteChange
+                    type={update.target.type as UsableResource}
+                    id={update.target.id}
+                    onConfirm={() =>
+                      runSyncAsync({
+                        sync: id,
+                        resource_type: update.target.type,
+                        resources: [update.target.id],
+                      })
+                    }
+                    loading={loading}
+                  />
+                )}
+              {canExecute &&
+                view === "Execute" &&
+                update.data.type !== "Delete" && (
+                  <ConfirmButton
+                    icon={<SquarePlay className="w-4 h-4" />}
+                    onClick={() =>
+                      runSync({
+                        sync: id,
+                        resource_type: update.target.type,
+                        resources: [
+                          update.data.type === "Create"
+                            ? update.data.data.name!
+                            : update.target.id,
+                        ],
+                      })
+                    }
+                    loading={loading}
+                  >
+                    Execute Change
+                  </ConfirmButton>
+                )}
             </Group>
 
             {/* CONTENT */}
@@ -342,4 +365,43 @@ function reversePendingType(type: Types.ResourceDiff["data"]["type"]) {
     case "Delete":
       return "Add";
   }
+}
+
+/**
+ * Executing a pending Delete takes the resource down (a Stack /
+ * Deployment first destroys its containers): it is confirmed by typing
+ * the resource's name, like deleting it from its page, not by the two
+ * clicks of the other changes.
+ */
+function ExecuteDeleteChange({
+  type,
+  id,
+  onConfirm,
+  loading,
+}: {
+  type: UsableResource;
+  id: string;
+  onConfirm: () => Promise<unknown>;
+  loading: boolean | undefined;
+}) {
+  const name = useListItem(type, id)?.name;
+  if (!name) return null;
+  return (
+    <ConfirmModal
+      title={
+        <>
+          Confirm <b>Delete</b> {type} <b>{name}</b>
+        </>
+      }
+      confirmButtonContent="Execute Delete"
+      icon={<ICONS.Delete size="1rem" />}
+      confirmText={name}
+      onConfirm={onConfirm}
+      loading={loading}
+      targetProps={{ color: "red", variant: "filled" }}
+      confirmProps={{ variant: "filled", color: "red" }}
+    >
+      Execute Delete
+    </ConfirmModal>
+  );
 }

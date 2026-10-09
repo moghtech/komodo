@@ -8,13 +8,15 @@ import ResourceSubPage from "@/resources/sub-page";
 import SwarmNodeTabs from "./tabs";
 import { PageGuard } from "mogh_ui";
 import UpdateSwarmNodes from "@/resources/swarm/docker/nodes/update";
+import { swarmNodeLabels } from "@/lib/swarm-nodes";
 
 export default function SwarmNode() {
   const { id: swarmId, node: __node } = useParams() as {
     id: string;
     node: string;
   };
-  const _node = decodeURIComponent(__node);
+  // React Router decodes params: decoding again threw on a "%".
+  const _node = __node;
   const swarm = useSwarm(swarmId);
   // The list only needs Read on the Swarm, Inspect is for the Inspect tab.
   const {
@@ -56,7 +58,9 @@ export default function SwarmNode() {
             <>
               <UpdateSwarmNodes
                 swarm={swarmId}
-                nodes={node.Hostname ? [node.Hostname] : []}
+                // By id: a hostname can name two nodes (a rejoined one).
+                nodes={[node.ID]}
+                labels={swarmNodeLabels(nodes ?? [], [node.ID])}
               />
               <RemoveSwarmResource
                 swarmId={swarmId}

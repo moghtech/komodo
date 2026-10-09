@@ -22,7 +22,10 @@ export default function AlerterConfigResources({
   disabled: boolean;
   blacklist: boolean;
 }) {
-  const resourcesMap = useAllResources(undefined, 0);
+  const [opened, { open, close }] = useDisclosure();
+  // Every resource of 11 types, only needed in the closed by default
+  // "Edit Resources" dialog: loaded when it opens.
+  const resourcesMap = useAllResources(undefined, 0, undefined, opened);
   const allResources = [
     ...(resourcesMap.Server?.map((server) => {
       return {
@@ -98,9 +101,7 @@ export default function AlerterConfigResources({
       type: "Action",
       id: action.id,
       name: action.name.toLowerCase(),
-      enabled: resources.find(
-        (r) => r.type === "Action" && r.id === action.id,
-      )
+      enabled: resources.find((r) => r.type === "Action" && r.id === action.id)
         ? true
         : false,
     })) ?? []),
@@ -126,7 +127,6 @@ export default function AlerterConfigResources({
     })) ?? []),
   ];
 
-  const [opened, { open, close }] = useDisclosure();
   const [search, setSearch] = useState("");
   const filtered = filterBySplit(
     allResources,

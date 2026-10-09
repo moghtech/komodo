@@ -15,7 +15,8 @@ export default function SwarmStack() {
     id: string;
     stack: string;
   };
-  const _stack = decodeURIComponent(__stack);
+  // React Router decodes params: decoding again threw on a "%".
+  const _stack = __stack;
   const swarm = useSwarm(swarmId);
   // Built from the lists, which only need Read on the Swarm,
   // Inspect is for the Inspect tab.

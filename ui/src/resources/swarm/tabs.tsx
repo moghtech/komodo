@@ -1,11 +1,8 @@
+import TabsView, { ViewTab } from "@/components/tabs-view";
 import { usePermissions, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
-import { useMemo } from "react";
 import { useSwarm } from ".";
 import SwarmConfig from "./config";
-import { Tabs } from "@mantine/core";
 import { swarmStateIntention } from "@/lib/color";
 import SwarmDockerResources from "./docker";
 import InspectSection from "@/components/inspect-section";
@@ -14,88 +11,66 @@ import SwarmHostedResourcesSection from "./resources";
 type SwarmTabsView = "Config" | "Docker" | "Resources" | "Inspect";
 
 export default function SwarmTabs({ id }: { id: string }) {
-  const [view, setView] = useLocalStorage<SwarmTabsView>({
-    key: `swarm-${id}-tab-v1`,
-    defaultValue: "Config",
-  });
-
   const { specificInspect } = usePermissions({ type: "Swarm", id });
 
   const swarmInfo = useSwarm(id)?.info;
 
-  const stacks =
-    useRead("ListStacks", {
-      query: { specific: { swarm_ids: [id] } },
-      limit: 1,
-    }).data ?? [];
-  const noStacks = stacks.length === 0;
-  const deployments =
-    useRead("ListDeployments", {
-      query: { specific: { swarm_ids: [id] } },
-      limit: 1,
-    }).data ?? [];
-  const noDeployments = deployments.length === 0;
-  const noResources = noDeployments && noStacks;
+  const stacks = useRead("ListStacks", {
+    query: { specific: { swarm_ids: [id] } },
+    limit: 1,
+  }).data;
+  const deployments = useRead("ListDeployments", {
+    query: { specific: { swarm_ids: [id] } },
+    limit: 1,
+  }).data;
+  // Known once each list is loaded: until then the tab stays usable,
+  // so a remembered Resources view isn't swapped for Config meanwhile.
+  const noResources =
+    !!stacks && !!deployments && !stacks.length && !deployments.length;
 
-  const tabs = useMemo<TabNoContent[]>(
-    () => [
-      {
-        value: "Config",
-        icon: ICONS.Settings,
-      },
-      {
-        value: "Docker",
-        icon: ICONS.Docker,
-      },
-      {
-        value: "Inspect",
-        disabled: !specificInspect,
-        icon: ICONS.Inspect,
-      },
-      {
-        value: "Resources",
-        icon: ICONS.Resources,
-        disabled: noResources,
-      },
-    ],
-    [specificInspect, noResources],
-  );
-
-  const Selector = (
-    <MobileFriendlyTabsSelector
-      tabs={tabs}
-      value={view}
-      onValueChange={(value) => setView(value as SwarmTabsView)}
-    />
-  );
-
-  let View = Selector;
-  switch (view) {
-    case "Config":
-      View = <SwarmConfig id={id} titleOther={Selector} />;
-      break;
-    case "Docker":
-      View = <SwarmDockerResources id={id} titleOther={Selector} />;
-      break;
-    case "Inspect":
-      View = (
+  const tabs: ViewTab<SwarmTabsView>[] = [
+    {
+      value: "Config",
+      icon: ICONS.Settings,
+      render: (selector) => <SwarmConfig id={id} titleOther={selector} />,
+    },
+    {
+      value: "Docker",
+      icon: ICONS.Docker,
+      render: (selector) => (
+        <SwarmDockerResources id={id} titleOther={selector} />
+      ),
+    },
+    {
+      value: "Inspect",
+      disabled: !specificInspect,
+      icon: ICONS.Inspect,
+      render: (selector) => (
         <InspectSection
           request={{
             type: "InspectSwarm",
             params: { swarm: id },
           }}
-          titleOther={Selector}
+          titleOther={selector}
         />
-      );
-      break;
-    case "Resources":
-      View = <SwarmHostedResourcesSection swarmId={id} titleOther={Selector} />;
-      break;
-  }
+      ),
+    },
+    {
+      value: "Resources",
+      icon: ICONS.Resources,
+      disabled: noResources,
+      render: (selector) => (
+        <SwarmHostedResourcesSection swarmId={id} titleOther={selector} />
+      ),
+    },
+  ];
 
   return (
-    <Tabs color={swarmStateIntention(swarmInfo?.state)} value={view}>
-      {View}
-    </Tabs>
+    <TabsView
+      kind="swarm"
+      tabs={tabs}
+      fallback="Config"
+      color={swarmStateIntention(swarmInfo?.state)}
+    />
   );
 }

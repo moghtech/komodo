@@ -7,7 +7,7 @@ import { Button, Code, Group, Stack, Text } from "@mantine/core";
 import { ConfirmButton } from "mogh_ui";
 import { Clock, FilePlus } from "lucide-react";
 import { DEFAULT_BUILD_DOCKERFILE_CONTENTS } from "./config";
-import { updateLogToHtml } from "@/lib/utils";
+import UpdateLog from "@/components/update-log";
 import { CopyButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import { ConfirmUpdate } from "mogh_ui";
@@ -67,7 +67,7 @@ export default function BuildInfo({
       {remoteError && remoteError.length > 0 && (
         <Stack className="bordered-light" bdrs="md" p="xl">
           {/* HEADER */}
-          <Group justify="between">
+          <Group justify="space-between">
             <Group ff="monospace">
               <Text c="dimmed">Path:</Text>
               {remotePath}
@@ -92,15 +92,7 @@ export default function BuildInfo({
           </Group>
 
           {/* CONTENTS */}
-          <Code
-            component="pre"
-            fz="sm"
-            mah={500}
-            dangerouslySetInnerHTML={{
-              __html: updateLogToHtml(remoteError),
-            }}
-            style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-          />
+          <UpdateLog log={remoteError} />
         </Stack>
       )}
 
@@ -232,29 +224,13 @@ export default function BuildInfo({
             {log.stdout && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stdout</Text>
-                <Code
-                  component="pre"
-                  fz="sm"
-                  mah={500}
-                  dangerouslySetInnerHTML={{
-                    __html: updateLogToHtml(log.stdout),
-                  }}
-                  style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-                />
+                <UpdateLog log={log.stdout} />
               </Stack>
             )}
             {log.stderr && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stderr</Text>
-                <Code
-                  component="pre"
-                  fz="sm"
-                  mah={500}
-                  dangerouslySetInnerHTML={{
-                    __html: updateLogToHtml(log.stderr),
-                  }}
-                  style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-                />
+                <UpdateLog log={log.stderr} />
               </Stack>
             )}
           </Section>

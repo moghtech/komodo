@@ -1,3 +1,5 @@
+import { WEBHOOK_SECRET_FIELD } from "@/components/webhook/secret";
+import { webhookPath } from "@/lib/webhook";
 import { AccountSelectorConfig } from "@/components/config/account-selector";
 import LinkedRepo from "@/components/config/linked-repo";
 import { ProviderSelectorConfig } from "@/components/config/provider-selector";
@@ -66,8 +68,7 @@ export default function ResourceSyncConfig({
   const config = sync?.config;
   const name = sync?.name;
   const coreInfo = useRead("GetCoreInfo", {}).data;
-  const globalDisabled = coreInfo?.ui_write_disabled ?? false;
-  const enableFancyToml = coreInfo?.enable_fancy_toml ?? false;
+    const enableFancyToml = coreInfo?.enable_fancy_toml ?? false;
   const [update, setUpdate] = useLocalDraft<
     Partial<Types.ResourceSyncConfig>
   >({
@@ -80,13 +81,15 @@ export default function ResourceSyncConfig({
 
   if (!config) return null;
 
-  const disabled = globalDisabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
 
   const gitProvider = update.git_provider ?? config.git_provider;
   const webhookIntegration = getIntegration(gitProvider);
 
   const mode = getSyncMode(update, config);
   const managed = update.managed ?? config.managed ?? false;
+  const deletes = managed || (update.delete ?? config.delete ?? false);
 
   const setMode = (mode: SyncMode) => {
     if (mode === "Files On Server") {
@@ -150,7 +153,7 @@ export default function ResourceSyncConfig({
         return (
           <ConfigSwitch
             label="Delete Unmatched Resources"
-            description="Executions will delete any resources not found in the resource files. Only use this when using one sync for everything."
+            description="Executions will delete any resources (and the variables / user groups, when included) not found in the resource files. Only use this when using one sync for everything."
             value={managed || delete_mode}
             onCheckedChange={(delete_mode) => set({ delete: delete_mode })}
             disabled={disabled || managed}
@@ -160,8 +163,21 @@ export default function ResourceSyncConfig({
       managed: {
         label: "Managed",
         description:
-          "Enabled managed mode / the 'Commit' button. Commit is the 'reverse' of Execute, and will update the sync file with your configs updated in the UI.",
+          "Enabled managed mode / the 'Commit' button. Commit is the 'reverse' of Execute, and will update the sync file with your configs updated in the UI. Also deletes unmatched resources on Execute (and the variables / user groups, when included).",
       },
+      // Only for a sync which deletes.
+      allow_empty_delete: (allow, set) =>
+        deletes && (
+          <ConfigSwitch
+            label="Allow Deleting Everything"
+            description="When the files declare nothing this sync manages (an empty file, a file moved away from the resource path, an empty directory), executions refuse to delete, and the pending view says why. Enable to delete every included resource (and variable / user group) then."
+            value={allow}
+            onCheckedChange={(allow_empty_delete) =>
+              set({ allow_empty_delete })
+            }
+            disabled={disabled}
+          />
+        ),
     },
   };
 
@@ -339,7 +355,7 @@ export default function ResourceSyncConfig({
                 label="Webhook URL - Refresh Pending"
                 description="Trigger an update of the pending sync cache."
                 integration={webhookIntegration}
-                path={`/sync/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/refresh`}
+                path={webhookPath("sync", { idOrName, id, name }, "refresh")}
               />
             ),
           Sync: () =>
@@ -348,16 +364,12 @@ export default function ResourceSyncConfig({
                 label="Webhook URL - Execute Sync"
                 description="Trigger an execution of the sync."
                 integration={webhookIntegration}
-                path={`/sync/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/sync`}
+                path={webhookPath("sync", { idOrName, id, name }, "sync")}
               />
             ),
         }),
         webhook_enabled: true,
-        webhook_secret: {
-          description:
-            "Provide a custom webhook secret for this resource, or use the global default.",
-          placeholder: "Input custom secret",
-        },
+        webhook_secret: WEBHOOK_SECRET_FIELD,
       },
     };
     groups = {

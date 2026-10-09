@@ -216,7 +216,11 @@ export const BuildComponents: RequiredResourceComponents<
         return null;
 
       return (
-        <ActionIcon onClick={() => mutate({ build: id })} loading={isPending}>
+        <ActionIcon
+          aria-label="Refresh"
+          onClick={() => mutate({ build: id })}
+          loading={isPending}
+        >
           <ICONS.Refresh size="1rem" />
         </ActionIcon>
       );

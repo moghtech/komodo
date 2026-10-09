@@ -1,12 +1,11 @@
+import TabsView, { ViewTab } from "@/components/tabs-view";
 import { usePermissions } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { ColorIntention, MobileFriendlyTabsSelector } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
+import { ColorIntention } from "mogh_ui";
 import { Types } from "komodo_client";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import SwarmServicesSection from "@/components/swarm/services-section";
 import SwarmTasksSection from "@/components/swarm/tasks-section";
-import { Tabs } from "@mantine/core";
 import SwarmStackLogsSection from "./logs";
 import InspectSection from "@/components/inspect-section";
 
@@ -23,102 +22,72 @@ export default function SwarmStackTabs({
   stack,
   intent,
 }: SwarmStackTabsProps) {
-  const [_view, setView] = useLocalStorage<SwarmStackTabsView>({
-    key: `swarm-${swarm.id}-stack-${stack.Name}-tabs-v2`,
-    defaultValue: "Services",
-  });
   const _search = useState("");
   const { specificInspect, specificLogs } = usePermissions({
     type: "Swarm",
     id: swarm.id,
   });
 
-  const view =
-    (!specificLogs && _view === "Log") ||
-    (!specificInspect && _view === "Inspect")
-      ? "Services"
-      : _view;
-
-  const tabs = useMemo(
-    () => [
-      {
-        value: "Services",
-        icon: ICONS.SwarmService,
-      },
-      {
-        value: "Tasks",
-        icon: ICONS.SwarmTask,
-      },
-      {
-        value: "Log",
-        icon: ICONS.Log,
-        disabled: !specificLogs,
-      },
-      {
-        value: "Inspect",
-        icon: ICONS.Inspect,
-        disabled: !specificInspect,
-      },
-    ],
-    [specificLogs, specificInspect],
-  );
-
-  const Selector = (
-    <MobileFriendlyTabsSelector
-      tabs={tabs}
-      value={view}
-      onValueChange={(value) => setView(value as SwarmStackTabsView)}
-    />
-  );
-
-  let View = Selector;
-  switch (view) {
-    case "Services":
-      View = (
+  const tabs: ViewTab<SwarmStackTabsView>[] = [
+    {
+      value: "Services",
+      icon: ICONS.SwarmService,
+      render: (selector) => (
         <SwarmServicesSection
           id={swarm.id}
           services={stack.Services}
-          titleOther={Selector}
+          titleOther={selector}
           _search={_search}
         />
-      );
-      break;
-    case "Tasks":
-      View = (
+      ),
+    },
+    {
+      value: "Tasks",
+      icon: ICONS.SwarmTask,
+      render: (selector) => (
         <SwarmTasksSection
           id={swarm.id}
           tasks={stack.Tasks}
-          titleOther={Selector}
+          titleOther={selector}
           _search={_search}
         />
-      );
-      break;
-    case "Log":
-      View = (
+      ),
+    },
+    {
+      value: "Log",
+      icon: ICONS.Log,
+      disabled: !specificLogs,
+      render: (selector) => (
         <SwarmStackLogsSection
           swarmId={swarm.id}
           stack={stack}
           disabled={!specificLogs}
-          titleOther={Selector}
+          titleOther={selector}
         />
-      );
-      break;
-    case "Inspect":
-      View = (
+      ),
+    },
+    {
+      value: "Inspect",
+      icon: ICONS.Inspect,
+      disabled: !specificInspect,
+      render: (selector) => (
         <InspectSection
           request={{
             type: "InspectSwarmStack",
             params: { swarm: swarm.id, stack: stack.Name },
           }}
-          titleOther={Selector}
+          titleOther={selector}
         />
-      );
-      break;
-  }
+      ),
+    },
+  ];
 
   return (
-    <Tabs color={intent} value={view}>
-      {View}
-    </Tabs>
+    <TabsView
+      kind="swarm-stack"
+      tabs={tabs}
+      fallback="Services"
+      color={intent}
+    />
   );
 }

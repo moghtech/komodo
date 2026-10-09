@@ -70,6 +70,7 @@ export default function StackConfigFiles({
                   disabled={disabled}
                   rightSection={
                     <ActionIcon
+                      aria-label="Remove config file"
                       color="red"
                       onClick={() =>
                         set({

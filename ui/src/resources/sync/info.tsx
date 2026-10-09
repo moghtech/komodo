@@ -3,10 +3,10 @@ import { notifications } from "@mantine/notifications";
 import { ReactNode, useState } from "react";
 import { useFullResourceSync } from ".";
 import { Section } from "mogh_ui";
-import { Button, Code, Group, Stack, Text } from "@mantine/core";
+import { Button, Group, Stack, Text } from "@mantine/core";
 import { ConfirmButton } from "mogh_ui";
 import { FilePlus } from "lucide-react";
-import { updateLogToHtml } from "@/lib/utils";
+import UpdateLog from "@/components/update-log";
 import { ICONS } from "@/lib/icons";
 import { ConfirmUpdate } from "mogh_ui";
 import { DividedChildren } from "mogh_ui";
@@ -62,12 +62,13 @@ export default function ResourceSyncInfo({
         latestErrors.length > 0 &&
         latestErrors.map((error) => (
           <Stack
+            key={(error.resource_path ?? "") + "/" + error.path}
             className="bordered-light"
             bdrs="md"
             p="xl"
           >
             {/* HEADER */}
-            <Group justify="between">
+            <Group justify="space-between">
               <Group ff="monospace">
                 <Text c="dimmed">Path:</Text>
                 {error.path}
@@ -94,15 +95,7 @@ export default function ResourceSyncInfo({
             </Group>
 
             {/* CONTENTS */}
-            <Code
-              component="pre"
-              fz="sm"
-              mah={500}
-              dangerouslySetInnerHTML={{
-                __html: updateLogToHtml(error.contents),
-              }}
-              style={{ overflowY: "auto" }}
-            />
+            <UpdateLog log={error.contents} />
           </Stack>
         ))}
 
@@ -118,7 +111,9 @@ export default function ResourceSyncInfo({
             }));
           };
           return (
-            <Stack className="bordered-light" bdrs="md" p="xl">
+            // Keyed by file: a list reorder moved a file editor's state
+            // (Monaco) to another file.
+            <Stack key={keyPath} className="bordered-light" bdrs="md" p="xl">
               {/* HEADER */}
               <Group
                 justify="space-between"

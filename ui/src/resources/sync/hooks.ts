@@ -1,12 +1,14 @@
 import { resourceSyncNoChanges } from "@/lib/utils";
 import { useLocalStorage } from "@mantine/hooks";
+import { tabsViewKey } from "@/lib/tabs";
 import { Types } from "komodo_client";
 
 export type ResourceSyncTabsView = "Config" | "Info" | "Execute" | "Commit";
 
 export function useResourceSyncTabsView(sync: Types.ResourceSync | undefined) {
+  // One remembered view for every Sync page (it was one key per Sync).
   const [_view, setView] = useLocalStorage<ResourceSyncTabsView>({
-    key: `sync-${sync?._id?.$oid}-tab-v1`,
+    key: tabsViewKey("resource-sync"),
     defaultValue: "Config",
   });
 

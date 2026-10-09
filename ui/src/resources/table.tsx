@@ -16,6 +16,7 @@ import {
   useDebouncedTermSearch,
   useFilterByUpdateAvailable,
   useRead,
+  useSelectedResources,
   useTagsFilter,
   useTemplatesQueryBehavior,
   useCanCreate,
@@ -43,6 +44,13 @@ export default function ResourceTable({
 }: ResourceTableProps) {
   // Mirrors the backend create permission for this resource type.
   const canCreate = useCanCreate(type);
+
+  // The rows picked for the batch executions belong to this table: the
+  // selection is one per resource type, so the Stacks picked on /stacks
+  // stayed picked in a Server's Stacks table, whose Execute menu then
+  // ran on rows it doesn't show. Cleared when the table goes.
+  const [, setSelected] = useSelectedResources(type);
+  useEffect(() => () => setSelected([]), [setSelected]);
 
   const [page, setPage] = useState(0);
 

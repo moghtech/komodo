@@ -1,14 +1,9 @@
+import TabsView, { ViewTab } from "@/components/tabs-view";
 import { usePermissions } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  ColorIntention,
-  MobileFriendlyTabsSelector,
-  TabNoContent,
-} from "mogh_ui";
-import { Tabs } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
+import { ColorIntention } from "mogh_ui";
 import { Types } from "komodo_client";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import SwarmSecretServicesSection from "./services";
 import SwarmSecretTasksSection from "./tasks";
 import SwarmSecretEditSection from "./edit";
@@ -27,97 +22,65 @@ export default function SwarmSecretTabs({
   secret,
   intent,
 }: SwarmSecretTabsProps) {
-  const [_view, setView] = useLocalStorage<SwarmSecretTabsView>({
-    key: `swarm-${swarm.id}-secret-${secret}-tabs-v2`,
-    defaultValue: "Edit",
-  });
   const { specificInspect } = usePermissions({
     type: "Swarm",
     id: swarm.id,
   });
   const _search = useState("");
 
-  const view = !specificInspect && _view === "Inspect" ? "Edit" : _view;
-
-  const tabs = useMemo<TabNoContent[]>(
-    () => [
-      {
-        value: "Edit",
-        icon: ICONS.Edit,
-      },
-      {
-        value: "Services",
-        icon: ICONS.SwarmService,
-      },
-      {
-        value: "Tasks",
-        icon: ICONS.SwarmTask,
-      },
-      {
-        value: "Inspect",
-        icon: ICONS.Inspect,
-        disabled: !specificInspect,
-      },
-    ],
-    [specificInspect],
-  );
-
-  const Selector = (
-    <MobileFriendlyTabsSelector
-      tabs={tabs}
-      value={view}
-      onValueChange={(value) => setView(value as SwarmSecretTabsView)}
-    />
-  );
-
-  let View = Selector;
-
-  switch (view) {
-    case "Edit":
-      View = (
+  const tabs: ViewTab<SwarmSecretTabsView>[] = [
+    {
+      value: "Edit",
+      icon: ICONS.Edit,
+      render: (selector) => (
         <SwarmSecretEditSection
           swarm={swarm.id}
           secret={secret}
-          titleOther={Selector}
+          titleOther={selector}
         />
-      );
-      break;
-    case "Inspect":
-      View = (
+      ),
+    },
+    {
+      value: "Services",
+      icon: ICONS.SwarmService,
+      render: (selector) => (
+        <SwarmSecretServicesSection
+          id={swarm.id}
+          secret={secret}
+          titleOther={selector}
+          _search={_search}
+        />
+      ),
+    },
+    {
+      value: "Tasks",
+      icon: ICONS.SwarmTask,
+      render: (selector) => (
+        <SwarmSecretTasksSection
+          id={swarm.id}
+          secret={secret}
+          titleOther={selector}
+          _search={_search}
+        />
+      ),
+    },
+    {
+      value: "Inspect",
+      icon: ICONS.Inspect,
+      disabled: !specificInspect,
+      render: (selector) => (
         <InspectSection
           request={{
             type: "InspectSwarmSecret",
             params: { swarm: swarm.id, secret },
           }}
-          titleOther={Selector}
+          titleOther={selector}
         />
-      );
-      break;
-    case "Services":
-      View = (
-        <SwarmSecretServicesSection
-          id={swarm.id}
-          secret={secret}
-          titleOther={Selector}
-          _search={_search}
-        />
-      );
-      break;
-    case "Tasks":
-      View = (
-        <SwarmSecretTasksSection
-          id={swarm.id}
-          secret={secret}
-          titleOther={Selector}
-          _search={_search}
-        />
-      );
-      break;
-  }
+      ),
+    },
+  ];
 
   return (
-    <Tabs color={intent} value={view}>
-      {View}
-    </Tabs>
+    <TabsView kind="swarm-secret" tabs={tabs} fallback="Edit" color={intent} />
   );
 }

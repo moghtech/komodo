@@ -1,4 +1,5 @@
-import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
+import { linksGroup } from "@/components/config/links";
+import { usePermissions, useWrite, useLocalDraft } from "@/lib/hooks";
 import { useFullServer } from ".";
 import { ReactNode, useEffect, useState } from "react";
 import { Types } from "komodo_client";
@@ -16,8 +17,6 @@ export default function ServerConfig({
   id: string;
   titleOther: ReactNode;
 }) {
-  const globalDisabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const { canWrite } = usePermissions({ type: "Server", id });
   const isAvailable = useIsServerAvailable(id);
 
@@ -44,7 +43,8 @@ export default function ServerConfig({
 
   if (!config) return null;
 
-  const disabled = globalDisabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
   const address = update.address ?? config.address;
   const tlsAddress = !!address && !address.startsWith("ws://");
 
@@ -181,6 +181,8 @@ export default function ServerConfig({
               },
             },
           },
+          // Its header shows them, but the config had no editor.
+          linksGroup<Types.ServerConfig>(disabled),
         ],
         alerts: [
           {

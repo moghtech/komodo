@@ -1,6 +1,6 @@
-import { useResourceSelectionState } from "@/lib/hooks";
+import ResourceDataTable from "@/resources/data-table";
 import ResourceLink from "@/resources/link";
-import { DataTable, fmtRateBytes, SortableHeader } from "mogh_ui";
+import { fmtRateBytes, SortableHeader } from "mogh_ui";
 import { BoxProps, Group, Text } from "@mantine/core";
 import { Types } from "komodo_client";
 import { useServerStats, useServerThresholds } from "@/resources/server/hooks";
@@ -22,34 +22,17 @@ export default function StatsServerTable({
   onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
   disableSorting?: boolean;
 } & BoxProps) {
-  const selectionState = useResourceSelectionState("Server");
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
-      manualSorting={!!onServerSort}
+      type="Server"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       // Descending first (highest usage on top), the applied
       // direction must match the header indicator.
       sortDescFirst
-      onSortingStateChange={
-        onServerSort &&
-        ((sorting) => {
-          const sort = sorting.find((s) => SORT_KEYS.includes(s.id));
-          onServerSort(
-            sort
-              ? {
-                  sort_by: sort.id,
-                  sort_desc: sort.desc,
-                }
-              : {},
-          );
-        })
-      }
       tableKey="monitoring-server-table"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        state: selectionState,
-      }}
+      resources={resources}
       columns={[
         {
           id: "Name",

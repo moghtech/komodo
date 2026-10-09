@@ -11,15 +11,31 @@ import { Stack, Text, TextInput } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { useMemo, useState } from "react";
 
-export default function NewSwarmSecret({ id }: { id: string }) {
+/**
+ * Creates a Swarm secret or config: a name and its content. One dialog
+ * for both kinds (it was two copies).
+ */
+export default function NewSwarmSecretOrConfig({
+  kind,
+  id,
+}: {
+  kind: "Secret" | "Config";
+  id: string;
+}) {
+  const noun = kind.toLowerCase();
   const invalidate = useInvalidate();
   const { canExecute } = usePermissions({ type: "Swarm", id });
   const [name, setName] = useState("");
   const [data, setData] = useState("");
-  const { mutateAsync: create, isPending } = useExecute("CreateSwarmSecret");
+  const { mutateAsync: createSecret, isPending: secretPending } =
+    useExecute("CreateSwarmSecret");
+  const { mutateAsync: createConfig, isPending: configPending } =
+    useExecute("CreateSwarmConfig");
+  const create = kind === "Secret" ? createSecret : createConfig;
+  const isPending = kind === "Secret" ? secretPending : configPending;
   const [waiting, setWaiting] = useState(false);
 
-  /** Closes the dialog only once the secret was created. */
+  /** Closes the dialog only once it was created. */
   const onConfirm = async () => {
     let update;
     try {
@@ -28,13 +44,13 @@ export default function NewSwarmSecret({ id }: { id: string }) {
       // The execute call shows the error.
       return false;
     }
-    // The secret is created after this answers.
+    // It is created after this answers.
     setWaiting(true);
     try {
       const done = await waitForUpdate(update);
       if (!done.success) {
         notifications.show({
-          message: "Failed to create the Swarm secret, see the Update for details.",
+          message: `Failed to create the Swarm ${noun}, see the Update for details.`,
           color: "red",
         });
         return false;
@@ -48,8 +64,8 @@ export default function NewSwarmSecret({ id }: { id: string }) {
     } finally {
       setWaiting(false);
     }
-    invalidate(["ListSwarmSecrets"]);
-    notifications.show({ message: "Swarm secret created.", color: "green" });
+    invalidate(kind === "Secret" ? ["ListSwarmSecrets"] : ["ListSwarmConfigs"]);
+    notifications.show({ message: `Swarm ${noun} created.`, color: "green" });
     setName("");
     setData("");
     return true;
@@ -58,7 +74,7 @@ export default function NewSwarmSecret({ id }: { id: string }) {
   return (
     <CreateModal
       modalSize="xl"
-      entityType="Swarm Secret"
+      entityType={`Swarm ${kind}`}
       onConfirm={onConfirm}
       disabled={!canExecute}
       loading={isPending || waiting}
@@ -68,7 +84,7 @@ export default function NewSwarmSecret({ id }: { id: string }) {
           <TextInput
             label="Name"
             autoFocus
-            placeholder="config.yaml"
+            placeholder={kind === "Secret" ? "db_password" : "config.yaml"}
             value={name}
             onChange={(e) => setName(e.target.value)}
             error={!name.trim() && "Enter name"}
@@ -83,11 +99,14 @@ export default function NewSwarmSecret({ id }: { id: string }) {
               maxHeightProportion={0.4}
             />
           </Stack>
-          <Text>
-            Note: the content is saved exactly as entered, including any
-            trailing newline. It cannot be viewed again after creation, but
-            can be rotated.
-          </Text>
+          {kind === "Secret" && (
+            <Text>
+              Note: the content is saved as entered, including any trailing
+              newline, with its line endings as LF (the editor turns pasted CRLF
+              line endings into LF). It cannot be viewed again after creation,
+              but can be rotated.
+            </Text>
+          )}
         </Stack>
       )}
     />

@@ -1,5 +1,5 @@
-import { MonacoEditor, ConfigInput, ConfigItem } from "mogh_ui";
-import { Select } from "@mantine/core";
+import { ConfigInput, ConfigItem } from "mogh_ui";
+import { PasswordInput, Select } from "@mantine/core";
 import { Types } from "komodo_client";
 
 const ENDPOINT_TYPES: Types.AlerterEndpoint["type"][] = [
@@ -40,13 +40,22 @@ export default function AlerterConfigEndpoint({
           data={ENDPOINT_TYPES}
           w={{ base: "85%", lg: 400 }}
         />
-        <MonacoEditor
+        {/* Masked: a Slack / Discord / Pushover url is the credential
+            (Core encrypts it), it was in view whenever the page was.
+            "new-password": a browser ignores "off" on a password input,
+            and could fill the user's own password in. */}
+        <PasswordInput
           value={endpoint.params.url}
-          language={undefined}
-          onValueChange={(url) =>
-            set({ ...endpoint, params: { ...endpoint.params, url } })
+          onChange={(e) =>
+            set({
+              ...endpoint,
+              params: { ...endpoint.params, url: e.target.value },
+            })
           }
-          readOnly={disabled}
+          disabled={disabled}
+          aria-label="Endpoint url"
+          autoComplete="new-password"
+          w={{ base: "85%", lg: 600 }}
         />
       </ConfigItem>
       {endpoint.type === "Ntfy" && (

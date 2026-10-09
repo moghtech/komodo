@@ -1,5 +1,6 @@
 import { ICONS } from "@/lib/icons";
 import { StatBar } from "mogh_ui";
+import { usagePercent } from "@/lib/stats";
 import { Types } from "komodo_client";
 import { useFullServer } from "@/resources/server";
 import { Group, Text } from "@mantine/core";
@@ -41,7 +42,7 @@ export function ServerRamUsage({
           </>
         )
       }
-      percentage={((usedRam ?? 0) / (totalRam ?? 0)) * 100}
+      percentage={usagePercent(usedRam, totalRam)}
       warning={server?.config?.mem_warning}
       critical={server?.config?.mem_critical}
       flex="1"

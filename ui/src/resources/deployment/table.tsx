@@ -1,9 +1,10 @@
-import { useResourceSelectionState } from "@/lib/hooks";
+import ResourceDataTable from "@/resources/data-table";
+import { fmtDeploymentImage } from "@/lib/docker-image";
 import { Types } from "komodo_client";
 import { ICONS } from "@/lib/icons";
 import { Group, BoxProps } from "@mantine/core";
 import TableTags from "@/components/tags/table";
-import { DataTable, SortableHeader } from "mogh_ui";
+import { SortableHeader } from "mogh_ui";
 import { DeploymentComponents } from ".";
 import ResourceLink from "@/resources/link";
 import DeploymentUpdateAvailable from "./update-available";
@@ -18,32 +19,16 @@ export default function DeploymentTable({
   resources: Types.DeploymentListItem[];
   /** When provided, sorting is handled server side,
    * and sort updates are passed to this callback. */
-  onServerSort?: (sort: {
-    sort_by?: string;
-    sort_desc?: boolean;
-  }) => void;
+  onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const selectionState = useResourceSelectionState("Deployment");
-
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
-      manualSorting={!!onServerSort}
-      onSortingStateChange={
-        onServerSort &&
-        ((sorting) => {
-          const sort = sorting.find((s) => SORT_KEYS.includes(s.id));
-          onServerSort(
-            sort ? { sort_by: sort.id, sort_desc: sort.desc } : {},
-          );
-        })
-      }
+      type="Deployment"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="deployments"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        state: selectionState,
-      }}
+      resources={resources}
       columns={[
         {
           id: "Name",
@@ -78,22 +63,6 @@ export default function DeploymentTable({
           ),
           id: "Host",
           accessorKey: "info.server_id",
-          sortFn: (a, b) => {
-            const name_a = a.original.info.swarm_id
-              ? a.original.info.swarm_name
-              : a.original.info.server_name;
-            const name_b = b.original.info.swarm_id
-              ? b.original.info.swarm_name
-              : b.original.info.server_name;
-
-            if (!name_a && !name_b) return 0;
-            if (!name_a) return 1;
-            if (!name_b) return -1;
-
-            if (name_a > name_b) return 1;
-            else if (name_a < name_b) return -1;
-            else return 0;
-          },
           cell: ({ row }) =>
             row.original.info.swarm_id ? (
               <ResourceLink type="Swarm" id={row.original.info.swarm_id} />
@@ -130,7 +99,7 @@ const Image = ({
   if (buildId) {
     return <ResourceLink type="Build" id={buildId} />;
   } else {
-    const img = image?.split(":")?.[0];
+    const img = fmtDeploymentImage(image, undefined, false);
     if (img) {
       return (
         <Group wrap="nowrap">
