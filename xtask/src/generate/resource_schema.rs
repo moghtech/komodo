@@ -3,7 +3,7 @@ use std::{fs, path::PathBuf};
 use anyhow::Result;
 use clap::Args;
 use komodo_client::entities::toml::ResourcesToml;
-use schemars::{_private::serde_json, generate::SchemaSettings};
+use schemars::generate::SchemaSettings;
 
 use crate::XTask;
 

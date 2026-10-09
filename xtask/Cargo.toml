@@ -11,4 +11,5 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 
 schemars = { workspace = true }
+serde_json = { workspace = true }
 komodo_client = { workspace = true, features = ["schemars"] }

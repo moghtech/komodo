@@ -37,9 +37,14 @@ fn default_port() -> u16 {
 
 async fn app() -> anyhow::Result<()> {
   dotenvy::dotenv().ok();
-  mogh_logger::init(
-    &komodo_client::entities::logger::LogConfig::default(),
-  )?;
+  // Logs of the targets listed, this binary's own.
+  mogh_logger::init(mogh_logger::LoggingConfig::default().with_app(
+    mogh_logger::LogApp {
+      name: "Alerter",
+      version: Some(env!("CARGO_PKG_VERSION")),
+      targets: &["alerter"],
+    },
+  ))?;
 
   let Env { port } =
     envy::from_env().context("failed to parse env")?;
