@@ -33,6 +33,7 @@ export type ReadResponses = {
 
   // ==== SERVER ====
   GetServersSummary: Types.GetServersSummaryResponse;
+  GetServerResourceCounts: Types.GetServerResourceCountsResponse;
   GetServer: Types.GetServerResponse;
   GetServerState: Types.GetServerStateResponse;
   GetPeripheryInformation: Types.GetPeripheryInformationResponse;

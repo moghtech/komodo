@@ -1,3 +1,8 @@
+import {
+  credentialHeaders,
+  fetchResponse,
+  type RequestError,
+} from "mogh_auth_client";
 import { ClientState, Types } from "./lib.js";
 import {
   ConnectTerminalQuery,
@@ -20,71 +25,13 @@ export type ExecuteCallbacks = {
 };
 
 // ============== REQUEST ERRORS ==============
-// Shared with `lib.ts`. Kept in this file, as Core only serves an
-// allowlist of the client's files (to Actions).
-
-/** A failed request, as the promises of the client reject. */
-export type RequestError = {
-  /**
-   * The http status. `1` when Core wasn't reached
-   * (network / CORS failure, or no answer in time). `0` when the
-   * client gave up on its own, eg. polling an Update past the given
-   * deadline, or an Update which can't be polled.
-   */
-  status: number;
-  /**
-   * Core's error body: `{ error, trace }`, where `error` is always a
-   * string and `trace` a list of strings. When the body isn't json (eg.
-   * a proxy's `502` page), or is json of another shape (eg. a gateway's
-   * `{"error":{"code":403}}`), `error` names the status and `trace`
-   * holds the start of the body.
-   */
-  result: { error: string; trace: string[] } & Record<string, unknown>;
-  /**
-   * Whether `result` is Core's own error body (json with a string
-   * `error` and a `trace` list), rather than eg. a proxy's error page
-   * or an auth gateway's `401` / `403` in front of Core.
-   */
-  core?: true;
-  /** The caught error, if any. */
-  error?: unknown;
-};
-
-/**
- * A readable message for a caught error and its causes.
- * `JSON.stringify` gives `{}` for an `Error`.
- */
-function describeError(error: unknown): string[] {
-  const messages: string[] = [];
-  let current = error;
-  for (let depth = 0; depth < 5 && current != null; depth++) {
-    if (current instanceof Error) {
-      messages.push([current.name, current.message].filter(Boolean).join(": "));
-      current = current.cause;
-    } else {
-      messages.push(String(current));
-      break;
-    }
-  }
-  const filtered = messages.filter(Boolean);
-  return filtered.length ? filtered : ["Unknown error"];
-}
-
-/** The start of a response body which isn't the expected json. */
-function bodySnippet(text: string): string[] {
-  const snippet = text.replace(/\s+/g, " ").trim();
-  if (!snippet) return [];
-  return [snippet.length > 500 ? snippet.slice(0, 500) + "..." : snippet];
-}
-
-/** What a request which never reached Core rejects with. */
-export function requestFailed(error: unknown): RequestError {
-  return {
-    status: 1,
-    result: { error: "Request failed with error", trace: describeError(error) },
-    error,
-  };
-}
+// The client rejects with mogh_auth_client's `RequestError`: its
+// `status` is the http status, `1` when Core wasn't reached (network /
+// CORS failure, no answer in time, or a redirect a request with an api
+// key doesn't follow), and `0` when the client gave up on its own (eg.
+// polling an Update past the given deadline). `server` is set when the
+// error body is Core's own (not a proxy's page, nor an auth gateway's
+// `401` / `403` in front of Core).
 
 /** What the client rejects with when it gives up on its own (`status: 0`). */
 export function clientError(error: string, trace: string[] = []): RequestError {
@@ -96,89 +43,6 @@ export function clientError(error: string, trace: string[] = []): RequestError {
  * finished, followed by its exit code: `__KOMODO_EXIT_CODE:0`.
  */
 export const KOMODO_EXIT_CODE = "__KOMODO_EXIT_CODE:";
-
-/** The body of a response, or what the request rejects with. */
-async function responseText(response: Response): Promise<string> {
-  try {
-    return await response.text();
-  } catch (error) {
-    throw {
-      status: response.status,
-      result: {
-        error: "Failed to get response body",
-        trace: describeError(error),
-      },
-      error,
-    } satisfies RequestError;
-  }
-}
-
-/**
- * What a response other than `200` rejects with: Core's error body
- * when it has its shape (a string `error`, keeping only the strings of
- * `trace`), otherwise the status and the start of the body.
- */
-export async function responseError(response: Response): Promise<RequestError> {
-  let text: string;
-  try {
-    text = await responseText(response);
-  } catch (error) {
-    return error as RequestError;
-  }
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    // Handled below, like json of another shape.
-  }
-  if (json && typeof json === "object" && !Array.isArray(json)) {
-    const body = json as Record<string, unknown>;
-    if (typeof body.error === "string") {
-      const core = Array.isArray(body.trace);
-      const trace = core
-        ? (body.trace as unknown[]).filter(
-            (line): line is string => typeof line === "string",
-          )
-        : [];
-      return {
-        status: response.status,
-        result: { ...body, error: body.error, trace },
-        ...(core ? { core: true as const } : {}),
-      };
-    }
-  }
-  // Not an error of Core, eg. a proxy's 502 page,
-  // or its json error of another shape.
-  return {
-    status: response.status,
-    result: {
-      error:
-        `Request failed with status ${response.status} ${response.statusText}`.trim(),
-      trace: bodySnippet(text),
-    },
-  };
-}
-
-/**
- * The json body of a `200` response. Rejects with a [RequestError]
- * otherwise, also when the body can't be read or isn't json.
- */
-export async function responseJson<Res>(response: Response): Promise<Res> {
-  if (response.status !== 200) throw await responseError(response);
-  const text = await responseText(response);
-  try {
-    return JSON.parse(text) as Res;
-  } catch (error) {
-    throw {
-      status: response.status,
-      result: {
-        error: "Invalid response body",
-        trace: [...describeError(error), ...bodySnippet(text)],
-      },
-      error,
-    } satisfies RequestError;
-  }
-}
 
 export const terminal_methods = (url: string, state: ClientState) => {
   const connect_terminal = ({
@@ -266,29 +130,16 @@ export const terminal_methods = (url: string, state: ClientState) => {
     path: string,
     request: any,
   ): Promise<AsyncIterable<string>> => {
-    let response: Response;
-    try {
-      response = await fetch(url + path, {
-        method: "POST",
-        body: JSON.stringify(request),
-        headers: {
-          ...(state.jwt
-            ? {
-                authorization: state.jwt,
-              }
-            : state.key && state.secret
-              ? {
-                  "x-api-key": state.key,
-                  "x-api-secret": state.secret,
-                }
-              : {}),
-          "content-type": "application/json",
-        },
-      });
-    } catch (error) {
-      throw requestFailed(error);
-    }
-    if (response.status !== 200) throw await responseError(response);
+    // Rejects like the other requests; with an api key, follows no
+    // redirect.
+    const response = await fetchResponse(url + path, {
+      method: "POST",
+      body: JSON.stringify(request),
+      headers: {
+        ...credentialHeaders(state),
+        "content-type": "application/json",
+      },
+    });
     if (!response.body) {
       throw {
         status: response.status,

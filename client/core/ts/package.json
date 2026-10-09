@@ -10,10 +10,11 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "test": "tsc && node --test \"test/*.test.mjs\""
   },
   "dependencies": {
-    "mogh_auth_client": "^7.0.1"
+    "mogh_auth_client": "^8.0.0"
   },
   "devDependencies": {
     "typescript": "^7.0.2"

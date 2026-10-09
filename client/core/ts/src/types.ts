@@ -208,7 +208,10 @@ export interface ResourceQuery<T> {
 	 * all terms to match.
 	 */
 	terms?: string[];
-	/** List of exact names to return */
+	/**
+	 * The resources to return, each given by its exact name or its
+	 * id: a resource matches when its name or its id is in the list.
+	 */
 	names?: string[];
 	/** Pass Vec of tag ids or tag names */
 	tags?: string[];
@@ -1098,8 +1101,8 @@ export interface GitProviderAccount {
 	/** The account username */
 	username?: string;
 	/**
-	 * The token in plain text on the db.
-	 * If the database / host can be accessed this is insecure.
+	 * The account's access token. Encrypted on the database with
+	 * Core's encryption key (see `encryption_key` in the Core config).
 	 */
 	token?: string;
 }
@@ -1125,8 +1128,8 @@ export interface ImageRegistryAccount {
 	/** The account username */
 	username?: string;
 	/**
-	 * The token in plain text on the db.
-	 * If the database / host can be accessed this is insecure.
+	 * The account's access token. Encrypted on the database with
+	 * Core's encryption key (see `encryption_key` in the Core config).
 	 */
 	token?: string;
 }
@@ -1329,9 +1332,10 @@ export interface Variable {
 	 * If marked as secret, the variable value will be hidden in updates / logs.
 	 * Additionally the value will not be served in read requests by non admin users.
 	 * 
-	 * Note that the value is NOT encrypted in the database, and will likely show up in database logs.
-	 * The security of these variables comes down to the security
-	 * of the database (system level encryption, network isolation, etc.)
+	 * The value of a secret variable is encrypted on the database with
+	 * Core's encryption key (see `encryption_key` in the Core config),
+	 * so database backups hold it as ciphertext. The value of a plain
+	 * variable is stored as it is.
 	 */
 	is_secret?: boolean;
 }
@@ -2103,9 +2107,9 @@ export type GetImageRegistryAccountResponse = ImageRegistryAccount;
 export enum Timelength {
 	/** `1-sec` */
 	OneSecond = "1-sec",
-	/** `1-sec` */
+	/** `2-sec` */
 	TwoSeconds = "2-sec",
-	/** `1-sec` */
+	/** `3-sec` */
 	ThreeSeconds = "3-sec",
 	/** `5-sec` */
 	FiveSeconds = "5-sec",
@@ -2298,7 +2302,11 @@ export type GetResourceSyncActionStateResponse = ResourceSyncActionState;
 
 /** The sync configuration. */
 export interface ResourceSyncConfig {
-	/** Choose a Komodo Repo (Resource) to source the sync files. */
+	/**
+	 * Choose a Komodo Repo (Resource) to source the sync files.
+	 * The sync then follows wherever the Repo points, so Write on
+	 * the Repo is equivalent to Write on this sync (and so to Admin).
+	 */
 	linked_repo?: string;
 	/** The git provider domain. Default: github.com */
 	git_provider: string;
@@ -2339,6 +2347,7 @@ export interface ResourceSyncConfig {
 	 * - If Files on Host, this is relative to the configured `sync_directory` in core config.
 	 * - If Git Repo based, this is relative to the root of the repo.
 	 * Can be a specific file, or a directory containing multiple files / folders.
+	 * Required for both: without a path nothing is read, which is a file error.
 	 * See [https://komo.do/docs/sync-resources](https://komo.do/docs/sync-resources) for more information.
 	 */
 	resource_path?: string[];
@@ -2355,6 +2364,17 @@ export interface ResourceSyncConfig {
 	 * not declared in the resource files
 	 */
 	delete?: boolean;
+	/**
+	 * Lets a `delete` / `managed` sync whose files declare nothing it
+	 * manages (no resources, nor Variables / User Groups when it
+	 * includes those) run its delete pass anyway, deleting every
+	 * resource, Variable and User Group it includes. Without it such a
+	 * run refuses the delete pass, and the pending view shows why: an
+	 * empty file, a file renamed or moved away from the resource path,
+	 * or an empty directory reads as nothing declared.
+	 * Default: false
+	 */
+	allow_empty_delete?: boolean;
 	/**
 	 * Whether sync should include resources.
 	 * Default: true
@@ -2487,6 +2507,24 @@ export interface ServerActionState {
 
 export type GetServerActionStateResponse = ServerActionState;
 
+/** The resources on one Server, see [GetServerResourceCounts]. */
+export interface ServerResourceCounts {
+	/** The Server id, as given. */
+	server_id: string;
+	/** The Stacks on the Server. */
+	stacks: I64;
+	/** The Deployments on the Server. */
+	deployments: I64;
+	/** The Repos on the Server. */
+	repos: I64;
+}
+
+/**
+ * One [ServerResourceCounts] per given server id, in the given
+ * order.
+ */
+export type GetServerResourceCountsResponse = ServerResourceCounts[];
+
 /** Server configuration. */
 export interface ServerConfig {
 	/**
@@ -2523,9 +2561,10 @@ export interface ServerConfig {
 	auto_rotate_keys: boolean;
 	/**
 	 * Deprecated. Use private / public keys instead.
-	 * An optional override passkey to use
-	 * to authenticate with periphery agent.
-	 * If this is empty, will use passkey in core config.
+	 * The passkey Core sends when this Server's Periphery asks for the
+	 * legacy passkey login (Periphery v1). There is no fallback: the
+	 * Core config `passkey` is no longer used. Encrypted on the
+	 * database with Core's encryption key.
 	 */
 	passkey?: string;
 	/**
@@ -2583,6 +2622,16 @@ export interface ServerInfo {
 	 * private key of the periphery agent.
 	 */
 	public_key?: string;
+	/**
+	 * The next public key of a Periphery key rotation in progress
+	 * (RotateServerKeys, RotateAllServerKeys), accepted as well as
+	 * `public_key`: Periphery switches to it after Core stored it, so
+	 * a step of the rotation failing midway leaves the Server
+	 * reachable. It becomes the `public_key` when the rotation
+	 * completes, or Periphery logs in with it. Empty without a
+	 * rotation in progress.
+	 */
+	pending_public_key?: string;
 }
 
 export type Server = Resource<ServerConfig, ServerInfo>;
@@ -2598,6 +2647,12 @@ export interface StackActionState {
 	unpausing: boolean;
 	stopping: boolean;
 	destroying: boolean;
+	/**
+	 * The RunStackService runs in progress. They don't make the Stack
+	 * busy: a run may last as long as its command, and Stop / Destroy
+	 * must still be able to end it.
+	 */
+	running_services?: number;
 }
 
 export type GetStackActionStateResponse = StackActionState;
@@ -7569,9 +7624,9 @@ export interface CreateSwarmConfig {
 }
 
 /**
- * `docker config create [OPTIONS] CONFIG file|-`
+ * `docker secret create [OPTIONS] SECRET [file|-]`
  * 
- * https://docs.docker.com/reference/cli/docker/config/create/
+ * https://docs.docker.com/reference/cli/docker/secret/create/
  */
 export interface CreateSwarmSecret {
 	/** Name or id */
@@ -8802,6 +8857,18 @@ export interface GetServerActionState {
 	server: string;
 }
 
+/**
+ * Counts the Stacks, Deployments and Repos on each of the given
+ * Servers (their `server_id`), of those the user can read: what
+ * `ListStacks`, `ListDeployments` and `ListRepos` list for the
+ * Server (`server_ids`), without listing them.
+ * Response: [GetServerResourceCountsResponse].
+ */
+export interface GetServerResourceCounts {
+	/** The Server ids to count the resources of. */
+	server_ids: string[];
+}
+
 /** Get the state of the target server. Response: [GetServerStateResponse]. */
 export interface GetServerState {
 	/** Id or name */
@@ -9256,7 +9323,7 @@ export interface ListActions {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9369,7 +9436,7 @@ export interface ListAlerters {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9483,7 +9550,7 @@ export interface ListAllContainers {
 	/**
 	 * Set the limit for number of containers per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9524,7 +9591,7 @@ export interface ListAllStackServices {
 	/**
 	 * Set the limit for number of services per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9590,7 +9657,7 @@ export interface ListBuilders {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9629,7 +9696,7 @@ export interface ListBuilds {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9729,7 +9796,7 @@ export interface ListDeployments {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9759,7 +9826,7 @@ export interface ListFullActions {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9781,7 +9848,7 @@ export interface ListFullAlerters {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9802,7 +9869,7 @@ export interface ListFullBuilders {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9824,7 +9891,7 @@ export interface ListFullBuilds {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9849,7 +9916,7 @@ export interface ListFullDeployments {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9871,7 +9938,7 @@ export interface ListFullProcedures {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9893,7 +9960,7 @@ export interface ListFullRepos {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9915,7 +9982,7 @@ export interface ListFullResourceSyncs {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9937,7 +10004,7 @@ export interface ListFullServers {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9959,7 +10026,7 @@ export interface ListFullStacks {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -9981,7 +10048,7 @@ export interface ListFullSwarms {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -10199,7 +10266,7 @@ export interface ListProcedures {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -10240,7 +10307,7 @@ export interface ListRepos {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -10281,7 +10348,7 @@ export interface ListResourceSyncs {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -10332,7 +10399,7 @@ export interface ListSchedules {
 	/**
 	 * Set the limit for number of schedules per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -10394,7 +10461,7 @@ export interface ListServers {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -10441,7 +10508,7 @@ export interface ListStacks {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -10543,7 +10610,7 @@ export interface ListSwarms {
 	/**
 	 * Set the limit for number of resources per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -10623,7 +10690,7 @@ export interface ListTerminals {
 	/**
 	 * Set the limit for number of terminals per-page.
 	 * If not provided, uses the Core config
-	 * `default_pagination_limit` (default: 30).
+	 * `default_pagination_limit` (default: 50).
 	 * 
 	 * Passing `limit: 0` returns all results (unlimited).
 	 * 
@@ -11272,9 +11339,6 @@ export interface RotateCoreKeys {
  * A key given directly in the config is rotated through the
  * config instead: set `last_encryption_key` to the current key and
  * `encryption_key` to the new one, then restart Core.
- * 
- * Other Core replicas sharing the key file must be restarted
- * after the rotation.
  */
 export interface RotateEncryptionKey {
 }
@@ -12247,9 +12311,10 @@ export interface UrlBuilderConfig {
 	insecure_tls: boolean;
 	/**
 	 * Deprecated. Use private / public keys instead.
-	 * An optional override passkey to use
-	 * to authenticate with periphery agent.
-	 * If this is empty, will use passkey in core config.
+	 * The passkey Core sends when this Builder's Periphery asks for the
+	 * legacy passkey login (Periphery v1). There is no fallback: the
+	 * Core config `passkey` is no longer used. Encrypted on the
+	 * database with Core's encryption key.
 	 */
 	passkey?: string;
 }
@@ -12501,6 +12566,7 @@ export type ReadRequest =
 	| { type: "SearchSwarmServiceLog", params: SearchSwarmServiceLog }
 	| { type: "ListSwarmNetworks", params: ListSwarmNetworks }
 	| { type: "GetServersSummary", params: GetServersSummary }
+	| { type: "GetServerResourceCounts", params: GetServerResourceCounts }
 	| { type: "GetServer", params: GetServer }
 	| { type: "GetServerState", params: GetServerState }
 	| { type: "GetPeripheryInformation", params: GetPeripheryInformation }
