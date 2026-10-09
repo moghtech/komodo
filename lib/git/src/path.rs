@@ -7,9 +7,10 @@
 //! as does a symlink committed to a repo. Reading through one would
 //! return files on the Core host (the encryption key, the Core
 //! config) to anyone who can read the resource, and writing through
-//! one would overwrite them. `.git` holds the clone's remote url,
-//! which contains the git token, and the hooks / config which git
-//! runs on the next command, so it is off limits as well.
+//! one would overwrite them. `.git` holds the hooks / config which
+//! git runs on the next command (and, in clones made before the git
+//! token moved out of the remote url, the token), so it is off
+//! limits as well.
 
 use std::path::{Component, Path, PathBuf};
 

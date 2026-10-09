@@ -1,4 +1,7 @@
-use std::{io::ErrorKind, path::Path};
+use std::{
+  io::ErrorKind,
+  path::{Path, PathBuf},
+};
 
 use anyhow::Context;
 use command::{CommandOptions, run_komodo_standard_command};
@@ -8,14 +11,19 @@ use komodo_client::entities::{
   update::Log,
 };
 
-use crate::{check_installed, get_commit_hash_log};
+use crate::{
+  get_commit_hash_log, network_command_options, network_env,
+  run::{RepoRun, locked},
+};
 
-/// Will delete the existing repo folder,
-/// clone the repo, get the latest hash / message,
-/// and run on_clone / on_pull.
+/// Clones the repo afresh, replacing the existing clone at the path,
+/// and gets the latest hash / message.
 ///
-/// Assumes all interpolation is already done and takes the list of replacers
-/// for the On Clone command.
+/// The clone is made next to the path, and moved onto it once
+/// complete (checked out at the commit, if one is set): a failed
+/// clone leaves the existing one in place, and a reader of the path
+/// never sees a half deleted or half written tree. Holds the path's
+/// lock (see [locked]).
 pub async fn clone<T>(
   clone_args: T,
   root_repo_dir: &Path,
@@ -24,20 +32,36 @@ pub async fn clone<T>(
 where
   T: Into<RepoExecutionArgs> + std::fmt::Debug,
 {
-  check_installed().await?;
+  let run =
+    RepoRun::new(clone_args.into(), root_repo_dir, access_token)
+      .await?;
+  let (res, _) =
+    locked(run, |run| async { (clone_locked(run).await, ()) }).await;
+  Ok(res)
+}
 
-  let args: RepoExecutionArgs = clone_args.into();
-  let repo_url = args.remote_url(access_token.as_deref())?;
+/// [clone], while holding the path's lock.
+pub(crate) async fn clone_locked(
+  run: RepoRun,
+) -> RepoExecutionResponse {
+  let RepoRun {
+    args,
+    url,
+    auth,
+    mut res,
+  } = run;
+  let path = res.path.clone();
 
-  let mut res = RepoExecutionResponse {
-    path: args.path(root_repo_dir),
-    logs: Vec::new(),
-    commit_hash: None,
-    commit_message: None,
+  let Some((fresh, aside)) = siblings(&path) else {
+    res.logs.push(Log::error(
+      "Clean Repo Root",
+      format!("Refusing to clone into root path {path:?}"),
+    ));
+    return res;
   };
 
   // Ensure parent folder exists
-  if let Some(parent) = res.path.parent()
+  if let Some(parent) = path.parent()
     && let Err(e) = tokio::fs::create_dir_all(parent)
       .await
       .context("Failed to create clone parent directory.")
@@ -46,72 +70,82 @@ where
       "Prepare Repo Root",
       format_serror(&e.into()),
     ));
-    return Ok(res);
+    return res;
   }
 
-  if res.path.parent().is_none() {
-    res.logs.push(Log::error(
-      "Clean Repo Root",
-      format!("Refusing to clone into root path {:?}", res.path),
-    ));
-    return Ok(res);
-  }
-
-  match tokio::fs::remove_dir_all(&res.path).await {
-    Err(e) if e.kind() != ErrorKind::NotFound => {
-      let e: anyhow::Error = e.into();
+  // Leftovers of an interrupted clone: only a clone of this path,
+  // under its lock, uses these names.
+  for leftover in [&fresh, &aside] {
+    if let Err(e) = remove(leftover).await {
       res.logs.push(Log::error(
         "Clean Repo Root",
         format_serror(
-          &e.context(
-            "Failed to remove existing repo root before clone.",
-          )
-          .into(),
+          &anyhow::Error::from(e)
+            .context(format!("Failed to remove {leftover:?}"))
+            .into(),
         ),
       ));
-      return Ok(res);
+      return res;
     }
-    _ => {}
   }
 
-  let command = format!(
-    "git clone {repo_url} {} -b {}",
-    res.path.display(),
-    args.branch
-  );
-
+  let command =
+    format!("git clone {url} {} -b {}", fresh.display(), args.branch);
+  let env = network_env(auth.as_ref()).await;
   let mut log = run_komodo_standard_command(
     "Clone Repo",
     command,
-    CommandOptions::default(),
+    network_command_options(None, &env),
   )
   .await;
-
-  if let Some(token) = access_token {
-    crate::sanitize_log(&mut log, &token);
+  if let Some(auth) = &auth {
+    auth.sanitize(&mut log);
   }
-
   res.logs.push(log);
 
+  if all_logs_success(&res.logs)
+    && let Some(commit) = &args.commit
+  {
+    res.logs.push(
+      run_komodo_standard_command(
+        "Set commit",
+        format!("git reset --hard {commit}"),
+        CommandOptions::default().path(fresh.as_path()),
+      )
+      .await,
+    );
+  }
+
   if !all_logs_success(&res.logs) {
-    return Ok(res);
+    // The existing clone stays as it was.
+    let _ = remove(&fresh).await;
+    return res;
   }
 
-  if let Some(commit) = args.commit {
-    let reset_log = run_komodo_standard_command(
-      "set commit",
-      format!("git reset --hard {commit}",),
-      CommandOptions::default().path(res.path.as_path()),
-    )
-    .await;
-    res.logs.push(reset_log);
+  match replace(&fresh, &path, &aside).await {
+    Ok(true) => {
+      // The clone is in place, a leftover is removed by the next one.
+      if let Err(e) = remove(&aside).await {
+        res.logs.push(Log::simple(
+          "Remove Previous Clone",
+          format!(
+            "Failed to remove the previous clone at {aside:?} | {e:?}"
+          ),
+        ));
+      }
+    }
+    Ok(false) => {}
+    Err(e) => {
+      res.logs.push(Log::error(
+        "Move Clone Into Place",
+        format_serror(&e.into()),
+      ));
+      let _ = remove(&fresh).await;
+      return res;
+    }
   }
 
-  if !all_logs_success(&res.logs) {
-    return Ok(res);
-  }
-
-  match get_commit_hash_log(&res.path)
+  match get_commit_hash_log(&path)
     .await
     .context("Failed to get latest commit")
   {
@@ -127,5 +161,61 @@ where
     }
   };
 
-  Ok(res)
+  res
+}
+
+/// The fresh clone, and the existing one moved aside, next to `path`
+/// (same filesystem, so the moves are renames).
+fn siblings(path: &Path) -> Option<(PathBuf, PathBuf)> {
+  let parent = path.parent()?;
+  let name = path.file_name()?.to_string_lossy();
+  Some((
+    parent.join(format!(".{name}.komodo-clone")),
+    parent.join(format!(".{name}.komodo-replaced")),
+  ))
+}
+
+/// Puts `fresh` at `path`. Whatever is at `path` is moved to `aside`
+/// first (returns whether there was something), for the caller to
+/// remove: the path only goes missing between the two renames. If the
+/// second rename fails, the previous one is put back.
+async fn replace(
+  fresh: &Path,
+  path: &Path,
+  aside: &Path,
+) -> anyhow::Result<bool> {
+  let replaced = match tokio::fs::rename(path, aside).await {
+    Ok(()) => true,
+    Err(e) if e.kind() == ErrorKind::NotFound => false,
+    Err(e) => {
+      return Err(anyhow::Error::from(e).context(format!(
+        "Failed to move the existing {path:?} aside"
+      )));
+    }
+  };
+  if let Err(e) = tokio::fs::rename(fresh, path).await {
+    if replaced {
+      let _ = tokio::fs::rename(aside, path).await;
+    }
+    return Err(
+      anyhow::Error::from(e)
+        .context(format!("Failed to move the clone to {path:?}")),
+    );
+  }
+  Ok(replaced)
+}
+
+/// Removes the directory (or file) at `path`, if there is one.
+async fn remove(path: &Path) -> std::io::Result<()> {
+  let res = match tokio::fs::symlink_metadata(path).await {
+    Ok(metadata) if metadata.is_dir() => {
+      tokio::fs::remove_dir_all(path).await
+    }
+    Ok(_) => tokio::fs::remove_file(path).await,
+    Err(e) => Err(e),
+  };
+  match res {
+    Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+    res => res,
+  }
 }

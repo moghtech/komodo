@@ -7,12 +7,24 @@ use komodo_client::entities::{
   RepoExecutionArgs, all_logs_success, update::Log,
 };
 
-use crate::check_installed;
+use crate::{check_installed, run::exclusive};
 
+/// Initializes `folder_path` as a git repo with the remote of `args`
+/// as `origin` (the plain url: the access token is given to each
+/// command which reaches the remote, see [crate::GitAuth]), on the
+/// branch of `args`. Holds the path's lock, like a clone / pull of it.
 pub async fn init_folder_as_repo(
   folder_path: &Path,
   args: &RepoExecutionArgs,
-  access_token: Option<&str>,
+  logs: &mut Vec<Log>,
+) {
+  exclusive(folder_path, init_locked(folder_path, args, logs)).await
+}
+
+/// [init_folder_as_repo], while holding the path's lock.
+pub(crate) async fn init_locked(
+  folder_path: &Path,
+  args: &RepoExecutionArgs,
   logs: &mut Vec<Log>,
 ) {
   if let Err(e) = check_installed().await {
@@ -43,7 +55,7 @@ pub async fn init_folder_as_repo(
     return;
   }
 
-  let repo_url = match args.remote_url(access_token) {
+  let repo_url = match args.remote_url(None) {
     Ok(url) => url,
     Err(e) => {
       logs
@@ -53,16 +65,12 @@ pub async fn init_folder_as_repo(
   };
 
   // Set remote url
-  let mut set_remote = run_komodo_standard_command(
+  let set_remote = run_komodo_standard_command(
     "Add git remote",
     format!("git remote add origin {repo_url}"),
     CommandOptions::default().path(folder_path),
   )
   .await;
-  // Sanitize the output
-  if let Some(token) = &access_token {
-    crate::sanitize_log(&mut set_remote, token);
-  }
   if !set_remote.success {
     logs.push(set_remote);
     return;
@@ -109,7 +117,7 @@ mod tests {
     };
 
     let mut logs = Vec::new();
-    init_folder_as_repo(&folder, &args, None, &mut logs).await;
+    init_folder_as_repo(&folder, &args, &mut logs).await;
 
     assert!(
       all_logs_success(&logs),

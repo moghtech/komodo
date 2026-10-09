@@ -13,7 +13,9 @@ use komodo_client::entities::{
 };
 
 use crate::{
-  check_installed, contained_write_path, get_commit_hash_log,
+  GitAuth, check_installed, contained_write_path,
+  get_commit_hash_log, network_command_options, network_env,
+  run::exclusive,
 };
 
 /// Write file, add, commit, push. If any of it fails, the repo is
@@ -23,7 +25,9 @@ use crate::{
 ///
 /// The file path is user input, it must stay inside the repo,
 /// outside of '.git' (see [contained_write_path]).
-/// Repo must be cloned.
+/// Repo must be cloned. `auth` is the access token for the push,
+/// for the remote the repo was cloned from. Holds the repo's lock, so
+/// no clone / pull of it runs meanwhile (see [crate::pull]).
 pub async fn write_commit_file_or_reset(
   commit_msg: &str,
   repo_dir: &Path,
@@ -31,6 +35,30 @@ pub async fn write_commit_file_or_reset(
   relative_file_path: &Path,
   contents: &str,
   branch: &str,
+  auth: Option<&GitAuth>,
+) -> RepoExecutionResponse {
+  exclusive(
+    repo_dir,
+    write_commit_file_or_reset_locked(
+      commit_msg,
+      repo_dir,
+      relative_file_path,
+      contents,
+      branch,
+      auth,
+    ),
+  )
+  .await
+}
+
+async fn write_commit_file_or_reset_locked(
+  commit_msg: &str,
+  repo_dir: &Path,
+  // relative to repo root
+  relative_file_path: &Path,
+  contents: &str,
+  branch: &str,
+  auth: Option<&GitAuth>,
 ) -> RepoExecutionResponse {
   let (full_file_path, relative_file_path) =
     match repo_file_path(repo_dir, relative_file_path) {
@@ -59,6 +87,7 @@ pub async fn write_commit_file_or_reset(
     &relative_file_path,
     contents,
     branch,
+    auth,
   )
   .await
   {
@@ -188,6 +217,7 @@ async fn write_commit_file(
   relative_file_path: &Path,
   contents: &str,
   branch: &str,
+  auth: Option<&GitAuth>,
 ) -> anyhow::Result<RepoExecutionResponse> {
   let mut res = RepoExecutionResponse {
     path: repo_dir.to_path_buf(),
@@ -214,6 +244,7 @@ async fn write_commit_file(
     repo_dir,
     relative_file_path,
     branch,
+    auth,
   )
   .await;
 
@@ -227,6 +258,7 @@ async fn commit_file_inner(
   // relative to repo root
   file: &Path,
   branch: &str,
+  auth: Option<&GitAuth>,
 ) {
   if let Err(e) = check_installed().await {
     res
@@ -268,7 +300,7 @@ async fn commit_file_inner(
     res.logs.push(commit_log);
   }
 
-  push_with_rebase_retry(res, repo_dir, branch).await;
+  push_with_rebase_retry(res, repo_dir, branch, auth).await;
   if !all_logs_success(&res.logs) {
     return;
   }
@@ -302,17 +334,28 @@ async fn push_with_rebase_retry(
   res: &mut RepoExecutionResponse,
   repo_dir: &Path,
   branch: &str,
+  auth: Option<&GitAuth>,
 ) {
   /// Number of rebase + push attempts after a rejected push.
   const MAX_RETRIES: u8 = 2;
 
+  let env = network_env(auth).await;
+  let sanitized = |mut log: Log| {
+    if let Some(auth) = auth {
+      auth.sanitize(&mut log);
+    }
+    log
+  };
+
   for retry in 0..=MAX_RETRIES {
-    let push = run_komodo_standard_command(
-      "Push",
-      format!("git push --set-upstream origin {branch}"),
-      CommandOptions::default().path(repo_dir),
-    )
-    .await;
+    let push = sanitized(
+      run_komodo_standard_command(
+        "Push",
+        format!("git push --set-upstream origin {branch}"),
+        network_command_options(Some(repo_dir), &env),
+      )
+      .await,
+    );
 
     // Only a push rejected for being behind the remote can be retried,
     // anything else (auth, protected branch) is rejected again.
@@ -334,12 +377,14 @@ async fn push_with_rebase_retry(
 
     // Fetching to FETCH_HEAD, as a repo initialized by Komodo
     // may not have the remote branch checked out.
-    let fetch = run_komodo_standard_command(
-      "Fetch remote",
-      format!("git fetch origin {branch}"),
-      CommandOptions::default().path(repo_dir),
-    )
-    .await;
+    let fetch = sanitized(
+      run_komodo_standard_command(
+        "Fetch remote",
+        format!("git fetch origin {branch}"),
+        network_command_options(Some(repo_dir), &env),
+      )
+      .await,
+    );
     if !fetch.success {
       res.logs.push(fetch);
       return;
@@ -377,64 +422,6 @@ fn rejected_as_behind(push: &Log) -> bool {
   output.contains("fetch first")
     || output.contains("non-fast-forward")
     || output.contains("behind its remote counterpart")
-}
-
-/// Add, commit, and push.
-/// Repo must be cloned.
-pub async fn commit_all(
-  repo_dir: &Path,
-  message: &str,
-  branch: &str,
-) -> RepoExecutionResponse {
-  let mut res = RepoExecutionResponse {
-    path: repo_dir.to_path_buf(),
-    logs: Vec::new(),
-    commit_hash: None,
-    commit_message: None,
-  };
-
-  if let Err(e) = check_installed().await {
-    res
-      .logs
-      .push(Log::error("Commit", format_serror(&e.into())));
-    return res;
-  };
-
-  ensure_global_git_config_set().await;
-
-  let add_log = run_komodo_standard_command(
-    "Add Files",
-    "git add -A",
-    CommandOptions::default().path(repo_dir),
-  )
-  .await;
-  res.logs.push(add_log);
-  if !all_logs_success(&res.logs) {
-    return res;
-  }
-
-  let commit_log = run_komodo_standard_command(
-    "Commit",
-    format!(
-      "git commit -m {}",
-      quote(&format!("[Komodo] {message}"))
-    ),
-    CommandOptions::default().path(repo_dir),
-  )
-  .await;
-  res.logs.push(commit_log);
-  if !all_logs_success(&res.logs) {
-    return res;
-  }
-
-  push_with_rebase_retry(&mut res, repo_dir, branch).await;
-  if !all_logs_success(&res.logs) {
-    return res;
-  }
-
-  log_latest_commit(&mut res, repo_dir).await;
-
-  res
 }
 
 async fn ensure_global_git_config_set() {
@@ -544,6 +531,7 @@ mod tests {
       Path::new("file.toml"),
       "local contents\n",
       "main",
+      None,
     )
     .await;
 
@@ -589,6 +577,7 @@ mod tests {
       Path::new("file.toml"),
       "local contents\n",
       "main",
+      None,
     )
     .await;
 
@@ -631,6 +620,7 @@ mod tests {
       Path::new("nested/new.toml"),
       "new contents\n",
       "main",
+      None,
     )
     .await;
 
@@ -660,6 +650,7 @@ mod tests {
       Path::new(path),
       "quoted contents\n",
       "main",
+      None,
     )
     .await;
 
@@ -701,6 +692,7 @@ mod tests {
         path,
         "contents\n",
         "main",
+        None,
       )
       .await;
       assert!(!all_logs_success(&res.logs), "{path:?} should fail");
