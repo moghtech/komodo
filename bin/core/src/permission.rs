@@ -36,13 +36,14 @@ use crate::{
   api::read::ReadArgs,
   config::core_config,
   helpers::{
+    all_resources::AllResourcesById,
     query::{
       check_user_query, get_user_user_groups, user_target_query,
     },
     status::{NotFound, forbidden},
   },
   resource::{KomodoResource, get, list_all_resources},
-  state::db_client,
+  state::{all_resources_cache, db_client},
 };
 
 pub async fn get_check_permissions<T: KomodoResource>(
@@ -492,11 +493,16 @@ where
   Ok(resources)
 }
 
-/// Returns None if still no need to filter by resource id (eg transparent mode, group membership with all access).
+/// The ids of the resources of type `T` (matching `filters`) the user
+/// has `permission` on. None when no id filter is needed: the user
+/// has it on every `T` (eg. transparent mode, or a group with access
+/// to all of the type).
+///
+/// Without `filters` the resources are checked on the all resources
+/// cache (reloaded after every write and every 15 s), rather than
+/// every document of the collection streamed from the database.
 pub async fn list_resource_ids_for_user<T: KomodoResource>(
   filters: Option<Document>,
-  limit: impl Into<Option<i64>>,
-  skip: impl Into<Option<u64>>,
   user: &User,
   permission: PermissionLevelAndSpecifics,
 ) -> anyhow::Result<Option<Vec<String>>> {
@@ -506,11 +512,18 @@ pub async fn list_resource_ids_for_user<T: KomodoResource>(
     return Ok(None);
   }
 
+  let Some(filters) = filters else {
+    let all = all_resources_cache().load_full();
+    return readable_ids::<T>(&mut permits, T::cached(&all))
+      .await
+      .map(Some);
+  };
+
   let ids = list_resources_with_permits::<T, _>(
     &mut permits,
-    filters,
-    limit.into(),
-    skip.into(),
+    Some(filters),
+    None,
+    None,
     |resource| async move { Some(resource) },
   )
   .await?
@@ -632,6 +645,12 @@ pub async fn user_resource_target_query(
 /// Matches the Update / Alert targets of type `T` the user can read:
 /// all of them when the user can read every `T` (eg. a user group
 /// with Read on the type), else those with the ids of the readable ones.
+///
+/// The readable ones are checked on the all resources cache
+/// (reloaded after every write and every 15 s), not read from the
+/// database: every non admin's ListUpdates / ListAlerts (refetched
+/// on each update the UI's socket gets) streamed every document of
+/// the 11 resource collections, configs included, for their ids.
 async fn readable_target_query<T: KomodoResource>(
   user: &User,
   groups: &[UserGroup],
@@ -646,21 +665,47 @@ async fn readable_target_query<T: KomodoResource>(
   if let ListPermits::Unrestricted = permits {
     return Ok(doc! { "target.type": resource_type.as_ref() });
   }
-  let ids = list_resources_with_permits::<T, _>(
-    &mut permits,
-    None,
-    None,
-    None,
-    |resource| async move { Some(resource) },
-  )
-  .await?
-  .into_iter()
-  .map(|resource| resource.id)
-  .collect::<Vec<_>>();
+  let all = all_resources_cache().load_full();
+  let ids = readable_ids::<T>(&mut permits, T::cached(&all)).await?;
   Ok(doc! {
     "target.type": resource_type.as_ref(),
     "target.id": { "$in": ids },
   })
+}
+
+/// The resources of type `T` in the all resources cache `all` which
+/// the user has `permission` on, without reading their collection:
+/// for the counts and lists the UI polls every few seconds (eg. the
+/// dashboard summaries). Only a non admin's groups and permission
+/// rows are read (small, indexed). The cache is reloaded after every
+/// resource write and every 15 s.
+pub async fn cached_resources_for_user<'a, T: KomodoResource>(
+  all: &'a AllResourcesById,
+  user: &User,
+  permission: PermissionLevelAndSpecifics,
+) -> anyhow::Result<Vec<&'a Resource<T::Config, T::Info>>> {
+  let mut permits = load_list_permits::<T>(user, permission).await?;
+  let mut resources = Vec::new();
+  for resource in T::cached(all).values() {
+    if permits.permitted::<T>(resource).await? {
+      resources.push(resource);
+    }
+  }
+  Ok(resources)
+}
+
+/// The ids of the `resources` the permits allow.
+async fn readable_ids<T: KomodoResource>(
+  permits: &mut ListPermits,
+  resources: &HashMap<String, Resource<T::Config, T::Info>>,
+) -> anyhow::Result<Vec<String>> {
+  let mut ids = Vec::new();
+  for resource in resources.values() {
+    if permits.permitted::<T>(resource).await? {
+      ids.push(resource.id.clone());
+    }
+  }
+  Ok(ids)
 }
 
 /// Check the user's access to the target stored on an Update or
@@ -769,6 +814,54 @@ mod tests {
       level,
       specific: specific.iter().cloned().collect(),
     }
+  }
+
+  /// The readable ids come from the cached resources: a permission
+  /// row, or the resource's own base permission, makes one readable.
+  #[tokio::test]
+  async fn readable_ids_are_checked_on_the_cached_resources() {
+    let stack = |id: &str, base: PermissionLevel| Stack {
+      id: id.to_string(),
+      name: id.to_string(),
+      base_permission: base.into(),
+      ..Default::default()
+    };
+    let cached = HashMap::from(
+      [
+        stack("granted", PermissionLevel::None),
+        stack("hidden", PermissionLevel::None),
+        stack("public", PermissionLevel::Read),
+      ]
+      .map(|stack| (stack.id.clone(), stack)),
+    );
+    let mut permits = ListPermits::Fine(
+      FineListPermits {
+        required: PermissionLevel::Read.into(),
+        base: PermissionLevel::None.into(),
+        permission_by_resource_id: combine_permission_rows([row(
+          UserTarget::User(String::from("alice")),
+          "granted",
+          PermissionLevel::Read,
+          &[],
+        )]),
+        additional_specific_cache: Default::default(),
+        user: User::default(),
+      }
+      .into(),
+    );
+    let mut ids =
+      readable_ids::<Stack>(&mut permits, &cached).await.unwrap();
+    ids.sort();
+    assert_eq!(ids, ["granted", "public"]);
+    // Unrestricted lists need no ids at all.
+    let mut all = ListPermits::Unrestricted;
+    assert_eq!(
+      readable_ids::<Stack>(&mut all, &cached)
+        .await
+        .unwrap()
+        .len(),
+      3
+    );
   }
 
   #[test]

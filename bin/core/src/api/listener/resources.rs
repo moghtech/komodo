@@ -16,20 +16,16 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 use serde::Deserialize;
 use serde_json::json;
-use uuid::Uuid;
 
 use crate::{
   api::{
-    execute::{ExecuteArgs, ExecuteRequest},
+    execute::{ExecuteArgs, ExecuteRequest, run_inline},
     write::WriteArgs,
   },
   encryption::{
     ACTION_WEBHOOK_SECRET, BUILD_WEBHOOK_SECRET,
     PROCEDURE_WEBHOOK_SECRET, REPO_WEBHOOK_SECRET,
     RESOURCE_SYNC_WEBHOOK_SECRET, STACK_WEBHOOK_SECRET,
-  },
-  helpers::update::{
-    finalize_update_with_error, init_execution_update,
   },
   resource,
   state::action_states,
@@ -56,16 +52,9 @@ pub async fn handle_build_webhook<B: super::ExtractBranch>(
     return Ok(());
   }
 
-  // Use the correct target branch when using linked repo.
-  let branch = if build.config.linked_repo.is_empty() {
-    build.config.branch
-  } else {
-    resource::get::<Repo>(&build.config.linked_repo)
-      .await
-      .context("Failed to find 'linked_repo'")?
-      .config
-      .branch
-  };
+  let branch =
+    webhook_branch(&build.config.linked_repo, build.config.branch)
+      .await?;
 
   if !B::branch_matches(&body, &branch)? {
     return Ok(());
@@ -81,68 +70,59 @@ pub async fn handle_build_webhook<B: super::ExtractBranch>(
     })
     .unwrap_or_default()
   {
-    let user = git_webhook_user().to_owned();
-    let cancel = ExecuteRequest::CancelBuild(CancelBuild {
-      build: build.id.clone(),
-    });
-    let update = init_execution_update(&cancel, &user).await?;
-    let update_id = update.id.clone();
-    let ExecuteRequest::CancelBuild(cancel) = cancel else {
-      unreachable!()
-    };
-
-    let res = cancel
-      .resolve(&ExecuteArgs {
-        user,
-        update,
-        task_id: Uuid::new_v4(),
-      })
-      .await;
     // A failed cancel doesn't stop the new build,
     // the poll below gives up if the old one keeps running.
-    finish_execution(res, &update_id).await.ok();
+    let _ = run_as_webhook(
+      CancelBuild {
+        build: build.id.clone(),
+      },
+      ExecuteRequest::CancelBuild,
+    )
+    .await;
 
     poll_build_until_cancelled(&build.id).await?;
   }
 
-  let user = git_webhook_user().to_owned();
-  let run = ExecuteRequest::RunBuild(RunBuild { build: build.id });
-  let update = init_execution_update(&run, &user).await?;
-  let update_id = update.id.clone();
-  let ExecuteRequest::RunBuild(run) = run else {
-    unreachable!()
-  };
-
-  let res = run
-    .resolve(&ExecuteArgs {
-      user,
-      update,
-      task_id: Uuid::new_v4(),
-    })
-    .await;
-  finish_execution(res, &update_id).await
+  run_as_webhook(
+    RunBuild { build: build.id },
+    ExecuteRequest::RunBuild,
+  )
+  .await
 }
 
-/// Ends a webhook triggered execution, which runs to completion so
-/// the resource's listener lock queues the next webhook. An execution
-/// which returns Err has its Update (created by the caller) finalized
-/// with the error, as the `/execute` handler does, rather than left
-/// In Progress. The error is returned for the webhook log.
-async fn finish_execution(
-  res: mogh_error::Result<Update>,
-  update_id: &str,
-) -> anyhow::Result<()> {
-  let Err(e) = res else {
-    return Ok(());
-  };
-  if let Err(finalize) =
-    finalize_update_with_error(update_id, &e.error).await
-  {
-    warn!(
-      "Failed to finalize webhook execution Update {update_id} | {finalize:#}"
-    );
+/// Runs a webhook triggered execution as the git webhook user (see
+/// [run_inline]), to completion, so the resource's listener lock
+/// queues the next webhook. A failed execution is an error for the
+/// webhook log, pointing at its Update.
+async fn run_as_webhook<R>(
+  request: R,
+  wrap: fn(R) -> ExecuteRequest,
+) -> anyhow::Result<()>
+where
+  R: Resolve<ExecuteArgs, Response = Update, Error = mogh_error::Error>
+    + Clone,
+{
+  let update = run_inline(request, wrap, git_webhook_user()).await?;
+  if update.success {
+    Ok(())
+  } else {
+    Err(anyhow!("Execution failed, see Update {}", update.id))
   }
-  Err(e.error)
+}
+
+/// The branch a push must be to: the linked Repo's when the resource
+/// links one (its own branch is unused then), else its own.
+async fn webhook_branch(
+  linked_repo: &str,
+  branch: String,
+) -> anyhow::Result<String> {
+  if linked_repo.is_empty() {
+    return Ok(branch);
+  }
+  let repo = resource::get::<Repo>(linked_repo)
+    .await
+    .context("Failed to find 'linked_repo'")?;
+  Ok(repo.config.branch)
 }
 
 async fn poll_build_until_cancelled(
@@ -183,82 +163,6 @@ fn repo_locks() -> &'static ListenerLockCache {
   REPO_LOCKS.get_or_init(Default::default)
 }
 
-pub trait RepoExecution {
-  async fn resolve(repo: Repo) -> anyhow::Result<()>;
-}
-
-impl RepoExecution for CloneRepo {
-  async fn resolve(repo: Repo) -> anyhow::Result<()> {
-    let user = git_webhook_user().to_owned();
-    let req =
-      crate::api::execute::ExecuteRequest::CloneRepo(CloneRepo {
-        repo: repo.id,
-      });
-    let update = init_execution_update(&req, &user).await?;
-    let update_id = update.id.clone();
-    let crate::api::execute::ExecuteRequest::CloneRepo(req) = req
-    else {
-      unreachable!()
-    };
-    let res = req
-      .resolve(&ExecuteArgs {
-        user,
-        update,
-        task_id: Uuid::new_v4(),
-      })
-      .await;
-    finish_execution(res, &update_id).await
-  }
-}
-
-impl RepoExecution for PullRepo {
-  async fn resolve(repo: Repo) -> anyhow::Result<()> {
-    let user = git_webhook_user().to_owned();
-    let req =
-      crate::api::execute::ExecuteRequest::PullRepo(PullRepo {
-        repo: repo.id,
-      });
-    let update = init_execution_update(&req, &user).await?;
-    let update_id = update.id.clone();
-    let crate::api::execute::ExecuteRequest::PullRepo(req) = req
-    else {
-      unreachable!()
-    };
-    let res = req
-      .resolve(&ExecuteArgs {
-        user,
-        update,
-        task_id: Uuid::new_v4(),
-      })
-      .await;
-    finish_execution(res, &update_id).await
-  }
-}
-
-impl RepoExecution for BuildRepo {
-  async fn resolve(repo: Repo) -> anyhow::Result<()> {
-    let user = git_webhook_user().to_owned();
-    let req =
-      crate::api::execute::ExecuteRequest::BuildRepo(BuildRepo {
-        repo: repo.id,
-      });
-    let update = init_execution_update(&req, &user).await?;
-    let update_id = update.id.clone();
-    let crate::api::execute::ExecuteRequest::BuildRepo(req) = req
-    else {
-      unreachable!()
-    };
-    let res = req
-      .resolve(&ExecuteArgs {
-        user,
-        update,
-        task_id: Uuid::new_v4(),
-      })
-      .await;
-    finish_execution(res, &update_id).await
-  }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RepoWebhookOption {
@@ -269,26 +173,6 @@ pub enum RepoWebhookOption {
 
 pub async fn handle_repo_webhook<B: super::ExtractBranch>(
   option: RepoWebhookOption,
-  repo: Repo,
-  body: String,
-) -> anyhow::Result<()> {
-  match option {
-    RepoWebhookOption::Clone => {
-      handle_repo_webhook_inner::<B, CloneRepo>(repo, body).await
-    }
-    RepoWebhookOption::Pull => {
-      handle_repo_webhook_inner::<B, PullRepo>(repo, body).await
-    }
-    RepoWebhookOption::Build => {
-      handle_repo_webhook_inner::<B, BuildRepo>(repo, body).await
-    }
-  }
-}
-
-async fn handle_repo_webhook_inner<
-  B: super::ExtractBranch,
-  E: RepoExecution,
->(
   repo: Repo,
   body: String,
 ) -> anyhow::Result<()> {
@@ -306,7 +190,21 @@ async fn handle_repo_webhook_inner<
     return Ok(());
   }
 
-  E::resolve(repo).await
+  let repo = repo.id;
+  match option {
+    RepoWebhookOption::Clone => {
+      run_as_webhook(CloneRepo { repo }, ExecuteRequest::CloneRepo)
+        .await
+    }
+    RepoWebhookOption::Pull => {
+      run_as_webhook(PullRepo { repo }, ExecuteRequest::PullRepo)
+        .await
+    }
+    RepoWebhookOption::Build => {
+      run_as_webhook(BuildRepo { repo }, ExecuteRequest::BuildRepo)
+        .await
+    }
+  }
 }
 
 // =======
@@ -325,74 +223,6 @@ fn stack_locks() -> &'static ListenerLockCache {
   STACK_LOCKS.get_or_init(Default::default)
 }
 
-pub trait StackExecution {
-  async fn resolve(stack: Stack) -> mogh_error::Result<()>;
-}
-
-impl StackExecution for RefreshStackCache {
-  async fn resolve(stack: Stack) -> mogh_error::Result<()> {
-    RefreshStackCache { stack: stack.id }
-      .resolve(&WriteArgs {
-        user: git_webhook_user().to_owned(),
-      })
-      .await?;
-    Ok(())
-  }
-}
-
-impl StackExecution for DeployStack {
-  async fn resolve(stack: Stack) -> mogh_error::Result<()> {
-    let user = git_webhook_user().to_owned();
-    if stack.config.webhook_force_deploy {
-      let req = ExecuteRequest::DeployStack(DeployStack {
-        stack: stack.id,
-        services: Vec::new(),
-        stop_time: None,
-        auto_pull: None,
-        force_recreate: None,
-        destroy_before_deploy: None,
-      });
-      let update = init_execution_update(&req, &user).await?;
-      let update_id = update.id.clone();
-      let ExecuteRequest::DeployStack(req) = req else {
-        unreachable!()
-      };
-      let res = req
-        .resolve(&ExecuteArgs {
-          user,
-          update,
-          task_id: Uuid::new_v4(),
-        })
-        .await;
-      finish_execution(res, &update_id).await?;
-    } else {
-      let req =
-        ExecuteRequest::DeployStackIfChanged(DeployStackIfChanged {
-          stack: stack.id,
-          stop_time: None,
-          auto_pull: None,
-          force_recreate: None,
-          destroy_before_deploy: None,
-        });
-      let update = init_execution_update(&req, &user).await?;
-      let update_id = update.id.clone();
-      let ExecuteRequest::DeployStackIfChanged(req) = req else {
-        unreachable!()
-      };
-      let res = req
-        .resolve(&ExecuteArgs {
-          user,
-          update,
-          task_id: Uuid::new_v4(),
-        })
-        .await;
-      finish_execution(res, &update_id).await?;
-    }
-
-    Ok(())
-  }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StackWebhookOption {
@@ -402,24 +232,6 @@ pub enum StackWebhookOption {
 
 pub async fn handle_stack_webhook<B: super::ExtractBranch>(
   option: StackWebhookOption,
-  stack: Stack,
-  body: String,
-) -> anyhow::Result<()> {
-  match option {
-    StackWebhookOption::Refresh => {
-      handle_stack_webhook_inner::<B, RefreshStackCache>(stack, body)
-        .await
-    }
-    StackWebhookOption::Deploy => {
-      handle_stack_webhook_inner::<B, DeployStack>(stack, body).await
-    }
-  }
-}
-
-pub async fn handle_stack_webhook_inner<
-  B: super::ExtractBranch,
-  E: StackExecution,
->(
   stack: Stack,
   body: String,
 ) -> anyhow::Result<()> {
@@ -433,22 +245,54 @@ pub async fn handle_stack_webhook_inner<
   let lock = stack_locks().get_or_insert_default(&stack.id).await;
   let _lock = lock.lock().await;
 
-  // Use the correct target branch when using linked repo.
-  let branch = if stack.config.linked_repo.is_empty() {
-    stack.config.branch.clone()
-  } else {
-    resource::get::<Repo>(&stack.config.linked_repo)
-      .await
-      .context("Failed to find 'linked_repo'")?
-      .config
-      .branch
-  };
+  let branch =
+    webhook_branch(&stack.config.linked_repo, stack.config.branch)
+      .await?;
 
   if !B::branch_matches(&body, &branch)? {
     return Ok(());
   }
 
-  E::resolve(stack).await.map_err(|e| e.error)
+  match option {
+    StackWebhookOption::Refresh => {
+      RefreshStackCache { stack: stack.id }
+        .resolve(&WriteArgs {
+          user: git_webhook_user().to_owned(),
+        })
+        .await
+        .map_err(|e| e.error)?;
+      Ok(())
+    }
+    StackWebhookOption::Deploy
+      if stack.config.webhook_force_deploy =>
+    {
+      run_as_webhook(
+        DeployStack {
+          stack: stack.id,
+          services: Vec::new(),
+          stop_time: None,
+          auto_pull: None,
+          force_recreate: None,
+          destroy_before_deploy: None,
+        },
+        ExecuteRequest::DeployStack,
+      )
+      .await
+    }
+    StackWebhookOption::Deploy => {
+      run_as_webhook(
+        DeployStackIfChanged {
+          stack: stack.id,
+          stop_time: None,
+          auto_pull: None,
+          force_recreate: None,
+          destroy_before_deploy: None,
+        },
+        ExecuteRequest::DeployStackIfChanged,
+      )
+      .await
+    }
+  }
 }
 
 // ======
@@ -467,46 +311,6 @@ fn sync_locks() -> &'static ListenerLockCache {
   SYNC_LOCKS.get_or_init(Default::default)
 }
 
-pub trait SyncExecution {
-  async fn resolve(sync: ResourceSync) -> anyhow::Result<()>;
-}
-
-impl SyncExecution for RefreshResourceSyncPending {
-  async fn resolve(sync: ResourceSync) -> anyhow::Result<()> {
-    RefreshResourceSyncPending { sync: sync.id }
-      .resolve(&WriteArgs {
-        user: git_webhook_user().to_owned(),
-      })
-      .await
-      .map_err(|e| e.error)?;
-    Ok(())
-  }
-}
-
-impl SyncExecution for RunSync {
-  async fn resolve(sync: ResourceSync) -> anyhow::Result<()> {
-    let user = git_webhook_user().to_owned();
-    let req = ExecuteRequest::RunSync(RunSync {
-      sync: sync.id,
-      resource_type: None,
-      resources: None,
-    });
-    let update = init_execution_update(&req, &user).await?;
-    let update_id = update.id.clone();
-    let ExecuteRequest::RunSync(req) = req else {
-      unreachable!()
-    };
-    let res = req
-      .resolve(&ExecuteArgs {
-        user,
-        update,
-        task_id: Uuid::new_v4(),
-      })
-      .await;
-    finish_execution(res, &update_id).await
-  }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SyncWebhookOption {
@@ -516,26 +320,6 @@ pub enum SyncWebhookOption {
 
 pub async fn handle_sync_webhook<B: super::ExtractBranch>(
   option: SyncWebhookOption,
-  sync: ResourceSync,
-  body: String,
-) -> anyhow::Result<()> {
-  match option {
-    SyncWebhookOption::Refresh => {
-      handle_sync_webhook_inner::<B, RefreshResourceSyncPending>(
-        sync, body,
-      )
-      .await
-    }
-    SyncWebhookOption::Sync => {
-      handle_sync_webhook_inner::<B, RunSync>(sync, body).await
-    }
-  }
-}
-
-async fn handle_sync_webhook_inner<
-  B: super::ExtractBranch,
-  E: SyncExecution,
->(
   sync: ResourceSync,
   body: String,
 ) -> anyhow::Result<()> {
@@ -549,22 +333,36 @@ async fn handle_sync_webhook_inner<
   let lock = sync_locks().get_or_insert_default(&sync.id).await;
   let _lock = lock.lock().await;
 
-  // Use the correct target branch when using linked repo.
-  let branch = if sync.config.linked_repo.is_empty() {
-    sync.config.branch.clone()
-  } else {
-    resource::get::<Repo>(&sync.config.linked_repo)
-      .await
-      .context("Failed to find 'linked_repo'")?
-      .config
-      .branch
-  };
+  let branch =
+    webhook_branch(&sync.config.linked_repo, sync.config.branch)
+      .await?;
 
   if !B::branch_matches(&body, &branch)? {
     return Ok(());
   }
 
-  E::resolve(sync).await
+  match option {
+    SyncWebhookOption::Refresh => {
+      RefreshResourceSyncPending { sync: sync.id }
+        .resolve(&WriteArgs {
+          user: git_webhook_user().to_owned(),
+        })
+        .await
+        .map_err(|e| e.error)?;
+      Ok(())
+    }
+    SyncWebhookOption::Sync => {
+      run_as_webhook(
+        RunSync {
+          sync: sync.id,
+          resource_type: None,
+          resources: None,
+        },
+        ExecuteRequest::RunSync,
+      )
+      .await
+    }
+  }
 }
 
 // ===========
@@ -606,23 +404,13 @@ pub async fn handle_procedure_webhook<B: super::ExtractBranch>(
     return Ok(());
   }
 
-  let user = git_webhook_user().to_owned();
-  let req = ExecuteRequest::RunProcedure(RunProcedure {
-    procedure: procedure.id,
-  });
-  let update = init_execution_update(&req, &user).await?;
-  let update_id = update.id.clone();
-  let ExecuteRequest::RunProcedure(req) = req else {
-    unreachable!()
-  };
-  let res = req
-    .resolve(&ExecuteArgs {
-      user,
-      update,
-      task_id: Uuid::new_v4(),
-    })
-    .await;
-  finish_execution(res, &update_id).await
+  run_as_webhook(
+    RunProcedure {
+      procedure: procedure.id,
+    },
+    ExecuteRequest::RunProcedure,
+  )
+  .await
 }
 
 // ========
@@ -656,16 +444,14 @@ pub async fn handle_action_webhook<B: super::ExtractBranch>(
   let lock = action_locks().get_or_insert_default(&action.id).await;
   let _lock = lock.lock().await;
 
-  let branch = B::extract_branch(&body)?;
-
-  if target_branch != ANY_BRANCH && branch != target_branch {
+  let git_ref = B::extract_ref(&body)?;
+  let Some(branch) = action_webhook_branch(&git_ref, target_branch)
+  else {
     debug!(
-      "Ignoring webhook | push to branch '{branch}' does not match expected branch '{target_branch}'"
+      "Ignoring webhook | push of '{git_ref}' does not match expected branch '{target_branch}'"
     );
     return Ok(());
-  }
-
-  let user = git_webhook_user().to_owned();
+  };
 
   let body = serde_json::Value::from_str(&body)
     .context("Failed to deserialize webhook body")?;
@@ -676,21 +462,67 @@ pub async fn handle_action_webhook<B: super::ExtractBranch>(
     return Err(anyhow!("Something is wrong with serde_json..."));
   };
 
-  let req = ExecuteRequest::RunAction(RunAction {
-    action: action.id,
-    args: args.into(),
-  });
-  let update = init_execution_update(&req, &user).await?;
-  let update_id = update.id.clone();
-  let ExecuteRequest::RunAction(req) = req else {
-    unreachable!()
-  };
-  let res = req
-    .resolve(&ExecuteArgs {
-      user,
-      update,
-      task_id: Uuid::new_v4(),
-    })
-    .await;
-  finish_execution(res, &update_id).await
+  run_as_webhook(
+    RunAction {
+      action: action.id,
+      args: args.into(),
+    },
+    ExecuteRequest::RunAction,
+  )
+  .await
+}
+
+/// The `WEBHOOK_BRANCH` an Action's webhook runs it with, `None` when
+/// the push doesn't run it: the branch pushed to, when it is the
+/// `target_branch` of the webhook url. With `__ANY__`, the push of any
+/// ref runs it, and a push of another kind of ref (a tag) passes its
+/// whole ref (`refs/tags/v1`).
+fn action_webhook_branch<'a>(
+  git_ref: &'a str,
+  target_branch: &str,
+) -> Option<&'a str> {
+  match super::branch_of_ref(git_ref) {
+    Some(branch) if target_branch == ANY_BRANCH => Some(branch),
+    Some(branch) => (branch == target_branch).then_some(branch),
+    None => (target_branch == ANY_BRANCH).then_some(git_ref),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The Action runs for its branch only, never for a branch whose
+  /// name only reads as it with every `refs/heads/` removed; with
+  /// `__ANY__` for every push, a tag's with its whole ref.
+  #[test]
+  fn action_webhooks_run_for_their_branch() {
+    assert_eq!(
+      action_webhook_branch("refs/heads/main", "main"),
+      Some("main")
+    );
+    assert_eq!(
+      action_webhook_branch("refs/heads/mairefs/heads/n", "main"),
+      None
+    );
+    assert_eq!(action_webhook_branch("refs/tags/v1", "main"), None);
+    assert_eq!(action_webhook_branch("refs/heads/dev", "main"), None);
+    assert_eq!(
+      action_webhook_branch("refs/heads/dev", ANY_BRANCH),
+      Some("dev")
+    );
+    assert_eq!(
+      action_webhook_branch("refs/tags/v1", ANY_BRANCH),
+      Some("refs/tags/v1")
+    );
+  }
+
+  /// Without a linked Repo, the resource's own branch is the one
+  /// a push must be to (no lookup).
+  #[tokio::test]
+  async fn own_branch_without_a_linked_repo() {
+    let branch =
+      webhook_branch("", String::from("release")).await.unwrap();
+    assert_eq!(branch, "release");
+  }
 }

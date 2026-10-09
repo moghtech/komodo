@@ -37,7 +37,7 @@ use anyhow::{Context as _, anyhow};
 use arc_swap::ArcSwap;
 use database::encryption::{
   Census, EncryptionKeys, FieldId, KeyId, SealedField, SweepReport,
-  census, decode_key, encode_key, full_registry, key_id, sweep,
+  census, full_registry, key_id, sweep,
 };
 use mogh_encryption::Key;
 use tokio::sync::Mutex;
@@ -46,8 +46,6 @@ use zeroize::Zeroizing;
 pub use database::encryption::fields::*;
 
 use crate::{config::core_config, state::db_client};
-
-mod identity;
 
 /// Swapped as a whole by a rotation. Readers take one snapshot per
 /// operation ([keys]), so a value is always sealed and opened
@@ -278,65 +276,87 @@ fn configured_last_key() -> Option<anyhow::Result<Key>> {
     .map(load_key)
 }
 
-/// A key given as `file:/path/to/key`, or the key itself.
+/// A key given as `file:/path/to/key`, or the key itself
+/// (base64url or base64, see [Key::decode]).
 fn load_key(spec: &str) -> anyhow::Result<Key> {
-  match spec.strip_prefix("file:") {
+  match spec.trim().strip_prefix("file:") {
     Some(path) => read_key_file(Path::new(path.trim())),
-    None => decode_key(spec),
+    None => Key::decode(spec),
   }
 }
 
+/// [Key::read_file]: read into a buffer which is wiped, errors name
+/// the path ("Failed to read key file ..." / "Invalid key in key
+/// file ..."), never the contents, and keep the [std::io::Error] of
+/// a failed read.
 fn read_key_file(path: &Path) -> anyhow::Result<Key> {
-  let contents = Zeroizing::new(
-    std::fs::read_to_string(path)
-      .with_context(|| format!("Failed to read key file {path:?}"))?,
-  );
-  decode_key(&contents)
-    .with_context(|| format!("Invalid key in key file {path:?}"))
+  Key::read_file(path)
 }
 
-/// Writes the key to a new file at `path` (0600, through a temp file
-/// and rename, so the file is never seen partially written), and
-/// syncs the directory so the rename is durable. An error can be
+/// Writes the key to a new file at `path` (0600), never over an
+/// existing one: anything at the path is an error of kind
+/// [AlreadyExists](std::io::ErrorKind::AlreadyExists)
+/// ([is_already_exists]), and left as it is. The file appears whole
+/// or not at all (`mogh_secret_file::write_new`: a temp file hard
+/// linked into place), and the directory is synced. An error can be
 /// returned after the file is in place (the directory sync failed).
 ///
-/// Only for paths without a file: an existing file may be written in
-/// place by `mogh_secret_file` (eg. one with other hard links), which
-/// isn't atomic. Use [replace_key_file] for those.
+/// For the paths which have no file: a generated key file, `.next`.
+/// Use [replace_key_file] for the others.
 fn write_key_file(path: &Path, key: &Key) -> anyhow::Result<()> {
-  mogh_secret_file::write(path, encode_key(key).as_bytes())
+  mogh_secret_file::write_new(path, key.to_base64url().as_bytes())
     .with_context(|| format!("Failed to write key file {path:?}"))
 }
 
+/// Whether `e` is [write_key_file] finding something at the path.
+fn is_already_exists(e: &anyhow::Error) -> bool {
+  e.downcast_ref::<std::io::Error>()
+    .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+}
+
 /// Replaces the key file at `path` with a new file holding `key`,
-/// as [write_key_file] writes it. The existing file is removed
-/// first, so the key is never written in place: a crash midway
-/// leaves the file with the old key, no file, or the new key, but
-/// never a torn one. Other hard links of the file (eg. a backup made
-/// with `ln`) keep the key they held.
+/// never writing it in place (`mogh_secret_file::replace`): a
+/// crash midway leaves the file with the old key or the new key,
+/// never a torn one or none. Other hard links of the file (eg. a
+/// backup made with `ln`) keep the key they held. An existing file
+/// keeps its owner, group, mode and access control, and one which
+/// can't keep them (or can't be renamed onto, eg. a bind mount) is
+/// an error rather than written in place.
 ///
 /// Only for files whose key is kept elsewhere while this runs (as
 /// [KeyFiles] does with `.old`).
 fn replace_key_file(path: &Path, key: &Key) -> anyhow::Result<()> {
-  match std::fs::remove_file(path) {
-    Ok(()) => {}
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-    Err(e) => {
-      return Err(e).with_context(|| {
-        format!("Failed to remove key file {path:?} to replace it")
-      });
-    }
-  }
-  write_key_file(path, key)
+  mogh_secret_file::replace(path, key.to_base64url().as_bytes())
+    .with_context(|| format!("Failed to write key file {path:?}"))
 }
 
 /// Best effort: a rename is only durable once its directory is
 /// synced. Without it, a power loss may undo the rename, which
-/// the key file protocol tolerates (see [KeyFiles]).
+/// the key file protocol tolerates (see [KeyFiles]). A directory
+/// which can't be synced is skipped.
 fn sync_parent_dir(path: &Path) {
-  if let Ok(dir) = File::open(parent_dir(path)) {
-    let _ = dir.sync_all();
+  let _ = mogh_secret_file::sync_parent_dir(path);
+}
+
+/// Gives the file at `to` (`.next` or `.old`, just written by Core)
+/// the owner, group, mode and access control (on Linux its ACL and
+/// SELinux / Smack label) of the key file `from`:
+/// `mogh_secret_file::copy_identity` through a handle opened without
+/// following a symlink at `to`. A symlink at `from` (or anything
+/// else but a regular file) has nothing to give, `to` stays Core's,
+/// `0600`. Fails when they can't be given, see
+/// `mogh_secret_file::is_not_permitted`.
+fn copy_identity(from: &Path, to: &Path) -> std::io::Result<()> {
+  use std::os::unix::fs::OpenOptionsExt as _;
+  #[cfg(test)]
+  if tests::NOT_PERMITTED.get() {
+    return Err(std::io::ErrorKind::PermissionDenied.into());
   }
+  let file = OpenOptions::new()
+    .read(true)
+    .custom_flags(libc::O_NOFOLLOW)
+    .open(to)?;
+  mogh_secret_file::copy_identity(from, &file)
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -381,7 +401,9 @@ fn load_current_key(
     return Err(anyhow!("'encryption_key' must not be empty"));
   }
   let Some(path) = spec.strip_prefix("file:") else {
-    return decode_key(spec).context("Invalid 'encryption_key'");
+    return Key::decode(spec).context(
+      "Invalid 'encryption_key' (generate a key with 'openssl rand -base64 32')",
+    );
   };
   let path = path.trim();
   if path.is_empty() {
@@ -394,15 +416,21 @@ fn load_current_key(
   match plan_current_key(path.exists(), &sealed, previous) {
     CurrentKeyPlan::Load => read_key_file(path),
     CurrentKeyPlan::Generate => {
-      let key = Key::try_generate()
-        .context("Failed to generate encryption key")?;
-      write_key_file(path, &key)?;
-      warn!(
-        "Generated a new encryption key at {path:?} (id {}). \
-        Back it up separately from the database backups: \
-        the encrypted values can't be recovered without it.",
-        key_id(&key)
-      );
+      let (key, generated) = generate_key_file(path)?;
+      if generated {
+        warn!(
+          "Generated a new encryption key at {path:?} (id {}). \
+          Back it up separately from the database backups: \
+          the encrypted values can't be recovered without it.",
+          key_id(&key)
+        );
+      } else {
+        info!(
+          "The encryption key file {path:?} was created by another \
+          process while Core started (id {}), using its key",
+          key_id(&key)
+        );
+      }
       Ok(key)
     }
     CurrentKeyPlan::Refuse => {
@@ -418,6 +446,23 @@ fn load_current_key(
         Restore the key file, or configure the key as 'encryption_key'."
       ))
     }
+  }
+}
+
+/// Generates the key file at `path`, which was missing. Another
+/// process (eg. a new container starting next to the old one) may
+/// create it at the same time: then its key is taken,
+/// never written over (a key another process may already seal with).
+/// Returns the key, and whether this generated it.
+fn generate_key_file(path: &Path) -> anyhow::Result<(Key, bool)> {
+  let key = Key::try_generate()
+    .context("Failed to generate encryption key")?;
+  match write_key_file(path, &key) {
+    Ok(()) => Ok((key, true)),
+    Err(e) if is_already_exists(&e) => {
+      read_key_file(path).map(|key| (key, false))
+    }
+    Err(e) => Err(e),
   }
 }
 
@@ -439,12 +484,12 @@ fn load_current_key(
 /// - `<path>.lock`: empty. Locked (`flock`) while a process
 ///   changes the files: a Core rotating the key (steps 1 - 3
 ///   below), or completing an interrupted rotation on startup.
-///   So Core processes sharing the key files (replicas, or a new
-///   container starting while the old one rotates) never
-///   interleave the steps of two rotations.
+///   So Core processes sharing the key files (eg. a new container
+///   starting while the old one rotates) never interleave the steps
+///   of two rotations.
 ///
 /// `.next` and `.old` are given the owner, group, mode and access
-/// control (ACL / security label) of the key file ([identity]), so
+/// control (ACL / security label) of the key file ([copy_identity]), so
 /// a rotation doesn't change who can read the key. A rotation which
 /// can't give them (eg. Core isn't root, and the key file belongs
 /// to another user) is abandoned before the key file changes.
@@ -610,10 +655,10 @@ impl KeyFiles {
   }
 
   /// Gives `path` (`.next` or `.old`, just written) the owner, group,
-  /// mode and access control of the key file, see [identity]. Nothing
+  /// mode and access control of the key file, see [copy_identity]. Nothing
   /// to keep while there is no key file.
   fn keep_identity(&self, path: &Path) -> anyhow::Result<()> {
-    let e = match identity::copy(&self.current, path) {
+    let e = match copy_identity(&self.current, path) {
       Ok(()) => return Ok(()),
       Err(e)
         if e.kind() == std::io::ErrorKind::NotFound
@@ -623,7 +668,7 @@ impl KeyFiles {
       }
       Err(e) => e,
     };
-    let hint = if identity::not_permitted(&e) {
+    let hint = if mogh_secret_file::is_not_permitted(&e) {
       ". Core isn't allowed to give them to a new file (eg. it doesn't run \
       as root, and the key file belongs to another user): make the key file \
       Core's own, or rotate the key through the config"
@@ -851,7 +896,7 @@ impl KeyFiles {
     if on_disk != from {
       return Err(anyhow!(
         "The key file {:?} holds key id {on_disk}, but Core is using key id {from}. \
-        It was changed since Core started (or rotated by another Core replica). \
+        It was changed since Core started (eg. replaced outside Core). \
         Restart Core before rotating.",
         self.current
       ));
@@ -1255,9 +1300,6 @@ fn rotation_lock() -> &'static Mutex<()> {
 /// keeps the current one at `<path>.old`, and rewraps every value
 /// under the new key. See [KeyFiles] for the steps, and how a
 /// crash at each is recovered.
-///
-/// Other Core replicas sharing the key file keep the previous key
-/// in memory, and must be restarted after the rotation.
 pub async fn rotate_file_key() -> anyhow::Result<RotationReport> {
   let _lock = rotation_lock().try_lock().map_err(|_| {
     anyhow!("An encryption key rotation is already in progress")
@@ -1455,7 +1497,14 @@ pub async fn rotate_file_key() -> anyhow::Result<RotationReport> {
 
 #[cfg(test)]
 mod tests {
+  use std::{cell::Cell, os::unix::fs::PermissionsExt as _};
+
   use super::*;
+
+  thread_local! {
+    /// Makes [copy_identity] fail as not permitted, in this thread.
+    pub static NOT_PERMITTED: Cell<bool> = const { Cell::new(false) };
+  }
 
   fn kid(key: &Key) -> KeyId {
     key_id(key)
@@ -1463,6 +1512,18 @@ mod tests {
 
   fn key(byte: u8) -> Key {
     Key::from_bytes(&mut [byte; 32])
+  }
+
+  fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+  }
+
+  fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(
+      path,
+      std::fs::Permissions::from_mode(mode),
+    )
+    .unwrap();
   }
 
   #[test]
@@ -1526,8 +1587,13 @@ mod tests {
       Scratch { dir, files }
     }
 
+    /// Writes the key file fixture at `path`, over what is there.
     fn write(&self, path: &Path, byte: u8) {
-      write_key_file(path, &key(byte)).unwrap();
+      mogh_secret_file::write(
+        path,
+        key(byte).to_base64url().as_bytes(),
+      )
+      .unwrap();
     }
 
     /// The key id at `path`, if the file exists.
@@ -1553,6 +1619,163 @@ mod tests {
     }
   }
 
+  /// Setting / reading the access ACL of a key file.
+  #[cfg(target_os = "linux")]
+  mod linux {
+    use std::{
+      ffi::{CStr, CString},
+      os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+      path::Path,
+    };
+
+    pub const ACL_ACCESS: &CStr = c"system.posix_acl_access";
+
+    // POSIX ACL entry tags, and the id of the entries without one.
+    const USER_OBJ: u16 = 0x01;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    const NO_ID: u32 = u32::MAX;
+
+    /// `setfacl -m u:<owner>:r` on a `0600` file: a named user can
+    /// read it, the owning group can't. The mode shows the mask,
+    /// `0640`. The named user is the file's owner, as the id has to
+    /// be mapped in the user namespace the tests run in.
+    pub fn reader_acl(path: &Path) -> Vec<u8> {
+      let uid = std::fs::metadata(path).unwrap().uid();
+      let mut acl = 2u32.to_le_bytes().to_vec();
+      for (tag, perm, id) in [
+        (USER_OBJ, 6u16, NO_ID),
+        (USER, 4, uid),
+        (GROUP_OBJ, 0, NO_ID),
+        (MASK, 4, NO_ID),
+        (OTHER, 0, NO_ID),
+      ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+      }
+      acl
+    }
+
+    fn c_path(path: &Path) -> CString {
+      CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
+    pub fn get_xattr(path: &Path, name: &CStr) -> Option<Vec<u8>> {
+      let path = c_path(path);
+      let mut buf = vec![0u8; 64 * 1024];
+      // SAFETY: path and name are nul terminated,
+      // buf is valid for writes of buf.len() bytes.
+      let len = unsafe {
+        libc::lgetxattr(
+          path.as_ptr(),
+          name.as_ptr(),
+          buf.as_mut_ptr().cast(),
+          buf.len(),
+        )
+      };
+      if len < 0 {
+        return None;
+      }
+      buf.truncate(len as usize);
+      Some(buf)
+    }
+
+    /// Sets the xattr. `false` when the filesystem doesn't support
+    /// it, and the test is skipped.
+    pub fn set_xattr(path: &Path, name: &CStr, value: &[u8]) -> bool {
+      let path = c_path(path);
+      // SAFETY: path and name are nul terminated,
+      // value is valid for reads of value.len() bytes.
+      let res = unsafe {
+        libc::lsetxattr(
+          path.as_ptr(),
+          name.as_ptr(),
+          value.as_ptr().cast(),
+          value.len(),
+          0,
+        )
+      };
+      if res == 0 {
+        return true;
+      }
+      let e = std::io::Error::last_os_error();
+      eprintln!("Can't set {name:?} here, skipping: {e}");
+      false
+    }
+  }
+
+  /// Key files are read with [Key::read_file]: base64url or base64,
+  /// a trailing newline is fine, and errors name the file, never
+  /// its contents.
+  #[test]
+  fn key_files_are_read_without_showing_their_contents() {
+    let scratch = Scratch::new();
+    let path = scratch.dir.join("standard.key");
+    let standard =
+      key(0xfb).to_base64url().replace('-', "+").replace('_', "/");
+    std::fs::write(&path, format!("{standard}\n")).unwrap();
+    assert_eq!(kid(&read_key_file(&path).unwrap()), kid(&key(0xfb)));
+
+    let short = scratch.dir.join("short.key");
+    std::fs::write(&short, "c2hvcnQga2V5\n").unwrap();
+    let e = format!("{:#}", read_key_file(&short).unwrap_err());
+    assert!(e.contains("Invalid key in key file"), "{e}");
+    assert!(e.contains("short.key"), "{e}");
+    assert!(!e.contains("c2hvcnQga2V5"), "{e}");
+    assert!(load_key(&format!(" file:{}", short.display())).is_err());
+
+    let missing = scratch.dir.join("missing.key");
+    let e = read_key_file(&missing).unwrap_err();
+    assert_eq!(
+      e.downcast_ref::<std::io::Error>().unwrap().kind(),
+      std::io::ErrorKind::NotFound
+    );
+  }
+
+  /// A key file another process created while Core started (eg. a
+  /// new container next to the old one) is taken, never written
+  /// over: that process may seal with its key.
+  #[test]
+  fn a_key_file_created_meanwhile_is_taken_not_replaced() {
+    let scratch = Scratch::new();
+    let path = scratch.dir.join("generated.key");
+    let (generated, created) = generate_key_file(&path).unwrap();
+    assert!(created);
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(kid(&read_key_file(&path).unwrap()), kid(&generated));
+    // Created by another process between the look and the write.
+    let (taken, created) = generate_key_file(&path).unwrap();
+    assert!(!created);
+    assert_eq!(kid(&taken), kid(&generated));
+    assert_eq!(kid(&read_key_file(&path).unwrap()), kid(&generated));
+    // `.next` is never written over either.
+    let files = &scratch.files;
+    scratch.write(&files.next, 2);
+    let e = write_key_file(&files.next, &key(3)).unwrap_err();
+    assert!(is_already_exists(&e), "{e:#}");
+    assert_eq!(scratch.id(&files.next), Some(kid(&key(2))));
+  }
+
+  /// `.old` is replaced, never written in place: other hard links
+  /// of it (eg. a backup made with `ln`) keep the key they held,
+  /// and the replaced file keeps its mode.
+  #[test]
+  fn replaced_key_files_split_off_their_hard_links() {
+    let scratch = Scratch::new();
+    let files = &scratch.files;
+    scratch.write(&files.old, 0);
+    set_mode(&files.old, 0o640);
+    let backup = scratch.dir.join("backup.key");
+    std::fs::hard_link(&files.old, &backup).unwrap();
+    replace_key_file(&files.old, &key(1)).unwrap();
+    assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));
+    assert_eq!(scratch.id(&backup), Some(kid(&key(0))));
+    assert_eq!(mode(&files.old), 0o640);
+  }
+
   #[test]
   fn key_files_from_spec() {
     let files =
@@ -1572,7 +1795,7 @@ mod tests {
     );
     assert!(KeyFiles::from_spec("file:").is_none());
     assert!(KeyFiles::from_spec("file:  ").is_none());
-    let literal = encode_key(&key(1));
+    let literal = key(1).to_base64url();
     assert!(KeyFiles::from_spec(&literal).is_none());
   }
 
@@ -1592,17 +1815,17 @@ mod tests {
 
   /// A rotation keeps who can read the key: the new key file and
   /// `.old` get the key file's mode, and its ACL where the file
-  /// system has them (the owner and group: see [identity]'s tests).
+  /// system has them (the owner and group: see the tests of
+  /// `mogh_secret_file::copy_identity`).
   #[test]
   fn rotation_keeps_the_key_files_access() {
-    use identity::tests::{mode, set_mode};
     let scratch = Scratch::new();
     let files = &scratch.files;
     scratch.write(&files.current, 1);
     set_mode(&files.current, 0o640);
     #[cfg(target_os = "linux")]
     let acl = {
-      use identity::tests::linux::*;
+      use linux::*;
       let acl = reader_acl(&files.current);
       set_xattr(&files.current, ACL_ACCESS, &acl).then_some(acl)
     };
@@ -1611,7 +1834,7 @@ mod tests {
         assert_eq!(mode(path), 0o640, "{path:?}");
         #[cfg(target_os = "linux")]
         if let Some(acl) = &acl {
-          use identity::tests::linux::*;
+          use linux::*;
           assert_eq!(
             get_xattr(path, ACL_ACCESS).as_ref(),
             Some(acl),
@@ -1641,9 +1864,9 @@ mod tests {
     let files = &scratch.files;
     scratch.write(&files.current, 1);
     scratch.write(&files.old, 0);
-    identity::tests::NOT_PERMITTED.set(true);
+    NOT_PERMITTED.set(true);
     let res = files.rotate_from(kid(&key(1)), &key(2));
-    identity::tests::NOT_PERMITTED.set(false);
+    NOT_PERMITTED.set(false);
     let e = format!("{:#}", res.unwrap_err());
     assert!(e.contains("Rotation abandoned"), "{e}");
     assert!(e.contains("make the key file Core's own"), "{e}");
@@ -1660,7 +1883,6 @@ mod tests {
   /// when that fails: the key in use must not be lost.
   #[test]
   fn completed_rotation_keeps_the_key_files_access() {
-    use identity::tests::{mode, set_mode};
     for not_permitted in [false, true] {
       let scratch = Scratch::new();
       let files = &scratch.files;
@@ -1668,9 +1890,9 @@ mod tests {
       set_mode(&files.current, 0o640);
       // Crashed before `.next` got the key file's access.
       scratch.write(&files.next, 2);
-      identity::tests::NOT_PERMITTED.set(not_permitted);
+      NOT_PERMITTED.set(not_permitted);
       let committed = files.complete_interrupted_rotation(|_| true);
-      identity::tests::NOT_PERMITTED.set(false);
+      NOT_PERMITTED.set(false);
       assert!(committed.unwrap().is_some());
       assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
       assert_eq!(scratch.id(&files.old), Some(kid(&key(1))));

@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-  auth::{action_key::RequestOrigin, session::Session},
+  auth::{ApiListener, Credential},
   helpers::terminal::{
     check_target_permission, setup_target_for_user,
   },
@@ -25,42 +25,49 @@ use crate::{
   state::periphery_connections,
 };
 
+/// The largest message a client can send on a terminal socket, read
+/// before the login too: the login, then keystrokes and pastes.
+/// Below the 16 MiB Periphery takes.
+const MAX_TERMINAL_MESSAGE_BYTES: usize = 1024 * 1024;
+
 #[instrument("ConnectTerminal", skip(ws))]
 pub async fn handler(
   RequestIp(ip): RequestIp,
-  origin: RequestOrigin,
+  listener: ApiListener,
   Qs(query): Qs<ConnectTerminalQuery>,
   ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-  ws.on_upgrade(move |socket| async move {
-    let Some((mut client_socket, user, session)) =
-      super::user_ws_login(socket, ip, origin).await
-    else {
-      return;
-    };
-
-    let (periphery, target, response) =
-      match setup_forwarding(query, &user).await {
-        Ok(response) => response,
-        Err(e) => {
-          let _ = client_socket
-            .send(ws::Message::text(format!("ERROR: {e:#}")))
-            .await;
-          let _ = client_socket.close().await;
-          return;
-        }
+  ws.max_message_size(MAX_TERMINAL_MESSAGE_BYTES)
+    .max_frame_size(MAX_TERMINAL_MESSAGE_BYTES)
+    .on_upgrade(move |socket| async move {
+      let Some((mut client_socket, user, credential)) =
+        super::user_ws_login(socket, ip, listener).await
+      else {
+        return;
       };
 
-    forward_ws_channel(
-      periphery,
-      client_socket,
-      response,
-      &user.id,
-      session.as_ref(),
-      &target,
-    )
-    .await
-  })
+      let (periphery, target, response) =
+        match setup_forwarding(query, &user).await {
+          Ok(response) => response,
+          Err(e) => {
+            let _ = client_socket
+              .send(ws::Message::text(format!("ERROR: {e:#}")))
+              .await;
+            let _ = client_socket.close().await;
+            return;
+          }
+        };
+
+      forward_ws_channel(
+        periphery,
+        client_socket,
+        response,
+        &user.id,
+        &credential,
+        &target,
+      )
+      .await
+    })
 }
 
 async fn setup_forwarding(
@@ -84,16 +91,16 @@ async fn setup_forwarding(
 
 /// The socket outlives the login which opened it, and every
 /// keystroke acts on the target. Checked again on every keep-alive
-/// ping (like the update socket checks the user before every
-/// update): a user deleted or disabled (eg. the workload user of a
-/// disabled trusted issuer rule), whose login session ended, or no
-/// longer permitted to use the target's terminals, is disconnected.
+/// ping: a credential which no longer authenticates (a login token
+/// expired, an api key deleted, an Action's run over), a user deleted
+/// or disabled (eg. the workload user of a disabled trusted issuer
+/// rule), whose login session ended, or no longer permitted to use
+/// the target's terminals, is disconnected.
 async fn check_terminal_access(
-  user_id: &str,
-  session: Option<&Session>,
+  credential: &Credential,
   target: &TerminalTarget,
 ) -> anyhow::Result<()> {
-  let user = super::check_user_valid(user_id, session).await?;
+  let user = super::check_user_valid(credential).await?;
   check_target_permission(target, &user).await
 }
 
@@ -106,7 +113,7 @@ async fn forward_ws_channel(
     receiver: mut periphery_receiver,
   }: ConnectTerminalResponse,
   user_id: &str,
-  session: Option<&Session>,
+  credential: &Credential,
   target: &TerminalTarget,
 ) {
   let (mut client_send, mut client_receive) = client_socket.split();
@@ -168,7 +175,7 @@ async fn forward_ws_channel(
             break;
           }
           if let Err(e) =
-            check_terminal_access(user_id, session, target).await
+            check_terminal_access(credential, target).await
           {
             warn!(
               "Disconnecting terminal of user {user_id}: access check failed | {e:#}"

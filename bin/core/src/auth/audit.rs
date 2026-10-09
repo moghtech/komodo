@@ -4,13 +4,12 @@
 //!   collection rather than as an Update, as workload logins
 //!   (a CI job's token exchange) can be frequent.
 //! - Changes to login providers and trusted issuers are recorded
-//!   as System Updates. The auth server doesn't pass the operator
-//!   to those hooks, so the user id authenticated for the request
-//!   is kept for the request's duration ([layer], [set_actor]).
+//!   as System Updates, attributed to the user the request
+//!   authenticated as: the auth server doesn't pass the operator to
+//!   those hooks, it keeps the request's context
+//!   (`mogh_auth_server::request_context`), also for the hooks it
+//!   runs in a task of its own (a trusted issuer's store and sync).
 
-use std::cell::RefCell;
-
-use axum::{extract::Request, middleware::Next, response::Response};
 use komodo_client::entities::{
   Operation, ResourceTarget, komodo_timestamp,
   login_record::{LoginRecord, LoginRecordKind, LoginSecondFactor},
@@ -26,28 +25,9 @@ use crate::{
   state::db_client,
 };
 
-tokio::task_local! {
-  static ACTOR: RefCell<Option<String>>;
-}
-
-/// Middleware on the auth router, giving each request
-/// a slot for the user it is authenticated as.
-pub async fn layer(req: Request, next: Next) -> Response {
-  ACTOR.scope(RefCell::new(None), next.run(req)).await
-}
-
-/// Record the user the current auth request is authenticated as.
-pub fn set_actor(user_id: &str) {
-  let _ = ACTOR.try_with(|actor| {
-    *actor.borrow_mut() = Some(user_id.to_string())
-  });
-}
-
+/// The user the auth api request this runs in authenticated as.
 fn actor() -> Option<String> {
-  ACTOR
-    .try_with(|actor| actor.borrow().clone())
-    .ok()
-    .flatten()
+  mogh_auth_server::request_context()?.user_id
 }
 
 /// Records a change made through the auth api as a System Update,
@@ -128,5 +108,37 @@ pub async fn record_login(login: Login) {
       "Failed to record login of user {} ({}) | {e:#}",
       record.username, record.user_id
     );
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::net::{IpAddr, Ipv4Addr};
+
+  use mogh_auth_server::{RequestContext, scope_request_context};
+
+  use super::*;
+
+  /// The actor is the user the auth server's request context names,
+  /// none outside of a request (or before it authenticated).
+  #[tokio::test]
+  async fn the_actor_is_the_requests_user() {
+    assert_eq!(actor(), None);
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let context = |user_id: Option<&str>| {
+      RequestContext::new(
+        ip,
+        "UpdateTrustedIssuer",
+        user_id.map(str::to_string),
+      )
+    };
+    scope_request_context(context(Some("user-1")), async {
+      assert_eq!(actor().as_deref(), Some("user-1"));
+    })
+    .await;
+    scope_request_context(context(None), async {
+      assert_eq!(actor(), None);
+    })
+    .await;
   }
 }

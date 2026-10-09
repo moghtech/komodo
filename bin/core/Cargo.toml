@@ -26,7 +26,7 @@ database.workspace = true
 encoding.workspace = true
 command.workspace = true
 mogh_config.workspace = true
-mogh_logger.workspace = true
+mogh_logger = { workspace = true, features = ["init"] }
 mogh_cache.workspace = true
 mogh_pki.workspace = true
 git.workspace = true
@@ -79,9 +79,14 @@ axum.workspace = true
 toml.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
-envy.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 hex.workspace = true
 url.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+# The websocket tests connect to the handlers as a client.
+tokio-tungstenite.workspace = true
+# Paused time, for the tests of what happens after a while.
+tokio = { workspace = true, features = ["test-util"] }

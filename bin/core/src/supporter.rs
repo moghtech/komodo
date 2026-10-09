@@ -19,7 +19,9 @@ use database::{
 };
 use komodo_client::entities::komodo_timestamp;
 use mogh_auth_server::DynFuture;
-use mogh_supporter::{SupporterBranding, server::SupporterImpl};
+use mogh_supporter::{
+  SupporterBranding, Zeroizing, server::SupporterImpl,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -81,7 +83,8 @@ fn branding_collection() -> Collection<SupporterBrandingRecord> {
 /// Mogh. Its id is derived from it, and logged at startup: compare
 /// it with the id Mogh published. Rotation adds an entry, and the
 /// old one is removed a few releases later.
-const SUPPORTER_ROOT_KEYS: &[&str] = &["MCowBQYDK2VwAyEACmDni0R+FXPhdd3G2tU6hFPLZRXYgaQRekvch/+4DxI="];
+const SUPPORTER_ROOT_KEYS: &[&str] =
+  &["MCowBQYDK2VwAyEACmDni0R+FXPhdd3G2tU6hFPLZRXYgaQRekvch/+4DxI="];
 
 impl SupporterImpl for KomodoAuthImpl {
   fn supporter_app(&self) -> &'static str {
@@ -96,7 +99,7 @@ impl SupporterImpl for KomodoAuthImpl {
 
   fn load_stored_supporter_key(
     &self,
-  ) -> DynFuture<mogh_error::Result<Option<String>>> {
+  ) -> DynFuture<mogh_error::Result<Option<Zeroizing<String>>>> {
     Box::pin(async {
       let Some(record) = find_record().await? else {
         return Ok(None);
@@ -107,13 +110,13 @@ impl SupporterImpl for KomodoAuthImpl {
         &record.id.to_hex(),
       )
       .context("Failed to decrypt the stored supporter key")?;
-      Ok(Some(key.to_string()))
+      Ok(Some(key))
     })
   }
 
   fn store_supporter_key(
     &self,
-    key: Option<String>,
+    key: Option<Zeroizing<String>>,
   ) -> DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
       let collection = collection();

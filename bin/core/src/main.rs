@@ -4,6 +4,7 @@
 extern crate tracing;
 
 use anyhow::{Context as _, anyhow};
+use komodo_client::entities::logger::LOG_APP;
 use mogh_server::axum_server::Handle;
 use tracing::Instrument;
 
@@ -29,11 +30,11 @@ mod state;
 mod supporter;
 mod sync;
 mod ts_client;
+mod variables;
 
 async fn app() -> anyhow::Result<()> {
-  dotenvy::dotenv().ok();
   let config = core_config();
-  mogh_logger::init(&config.logging)?;
+  mogh_logger::init(config.logging.with_app(LOG_APP))?;
 
   let startup_span = info_span!("CoreStartup");
 
@@ -102,9 +103,14 @@ async fn app() -> anyhow::Result<()> {
       .install_default()
       .map_err(|e| anyhow!("[FATAL] Failed to install default crypto provider | {e:?}"))?;
 
-    // Init jwt provider to crash on failure, and to log about
-    // an example or short 'jwt_secret' on startup.
-    let _ = &auth::JWT_PROVIDER;
+    // A 'jwt_secret' under 32 bytes stops Core here, and the
+    // example one is logged about.
+    auth::check_jwt_provider()
+      .context("[FATAL] Invalid 'jwt_secret'")?;
+    // A trusted issuer of the config the auth api would refuse
+    // (eg. a rule matching the audience alone).
+    auth::check_static_issuers()
+      .context("[FATAL] Invalid 'trusted_issuers' config")?;
     // Init db_client check to crash on db init failure
     state::init_db_client().await;
     // Must run before anything reads users.
@@ -122,6 +128,12 @@ async fn app() -> anyhow::Result<()> {
       .context("[FATAL] Failed to load the supporter key")?;
     // Run after db connection.
     startup::on_startup().await;
+
+    // Before anything runs an Action (schedules, startup Actions):
+    // their scripts reach Core on this listener only.
+    api::action_listener::serve()
+      .await
+      .context("[FATAL] Failed to start the Action listener")?;
 
     // Spawn background tasks
     monitor::spawn_monitoring_loops();
@@ -154,8 +166,19 @@ async fn app() -> anyhow::Result<()> {
   mogh_server::serve_app(api::app(), config, handle).await
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+  dotenvy::dotenv().ok();
+  // The config loads with blocking I/O (a `cicada:` source fetches it
+  // with a blocking http client), which must not run on the async
+  // runtime: loaded here, before it starts.
+  let _ = core_config();
+  tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .build()?
+    .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
   let mut term_signal = tokio::signal::unix::signal(
     tokio::signal::unix::SignalKind::terminate(),
   )?;

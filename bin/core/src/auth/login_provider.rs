@@ -24,13 +24,14 @@ use mogh_auth_client::config::{
   ExternalLoginProvider, ExternalLoginProviderConfig, OidcConfig,
   TokenExchangeConfig,
 };
+use mogh_cache::LoadCache;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::{
-  auth::{audit, external, load_cache::LoadCache},
+  auth::{audit, external},
   config::core_config,
   encryption::{self, LOGIN_PROVIDER_CLIENT_SECRET},
   helpers::user::lock_user,

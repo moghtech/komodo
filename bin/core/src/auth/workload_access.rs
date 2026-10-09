@@ -11,21 +11,21 @@
 //!   enabled after the rule was disabled, or keep groups it no longer
 //!   grants. Until a background retry syncs them, their tokens are
 //!   refused (`503`), and so are the token exchanges of the issuer.
-//!   An update of the issuer marks it out of sync before it is stored,
-//!   until its sync succeeds: an update whose request ends (the
-//!   client disconnected) before syncing, or whose store reported an
-//!   error though it was written, is synced by the retry. When the
+//!   The auth server stores and syncs an update of the issuer in a
+//!   task of its own, which a request ending early (the client
+//!   disconnected) doesn't stop. An update whose store reported an
+//!   error is not synced by it, though it may have been written: the
+//!   issuer is marked out of sync, and the retry syncs its users with
+//!   the issuer as stored ([update_store_failed]). When the
 //!   issuers can't even be listed (on startup), every workload user is
 //!   refused until they can. Only the out of sync issuers are synced
 //!   again, each under its lock, with the issuer read fresh once the
 //!   lock is held, like an update of the issuer. This state is kept
-//!   by each Core process: another Core replica only sees what the
-//!   rule check below sees.
+//!   in the Core process's memory (one Core per database).
 //!
 //!   The refusal of a request (or websocket login) doesn't count as
 //!   a failed authentication against the client's auth rate limit
-//!   ([OutOfSync], [answer_out_of_sync]), it can last minutes. The
-//!   token exchange's does, the auth server counts it.
+//!   ([OutOfSync]: a `503`, marked uncounted), it can last minutes.
 //! - **The rule, on every request**: the issuer and the rule of the
 //!   user must still exist and be enabled, and the user can only be
 //!   an admin if the rule makes it one (`401` otherwise). This reads
@@ -34,10 +34,8 @@
 //!   while the cache is fresh, and fails closed (`500`) when they
 //!   can't be loaded. It refuses the users of rules or issuers which
 //!   were removed while deleting their users failed (their users
-//!   are deleted again in the background), and the users another
-//!   Core created or kept for a rule it hadn't seen removed yet.
-//!   Changes made on another Core, or directly on the database,
-//!   reach it within the cache's 30 seconds.
+//!   are deleted again in the background). Changes made directly on
+//!   the database reach it within the cache's 30 seconds.
 //!
 //! Workload users whose issuer or rule no longer exists are deleted
 //! on startup, and in the background after that fails
@@ -74,9 +72,6 @@ struct SyncState {
   all: bool,
   /// The trusted issuers whose last sync failed.
   issuers: BTreeSet<String>,
-  /// The trusted issuers with an update being stored, until
-  /// its sync succeeds ([mark_updating]).
-  updating: BTreeSet<String>,
   /// Deleting the users of issuers / rules which no longer exist
   /// failed. Those users are refused by [rule_access] regardless,
   /// this only retries deleting them.
@@ -88,7 +83,6 @@ impl SyncState {
     SyncState {
       all: false,
       issuers: BTreeSet::new(),
-      updating: BTreeSet::new(),
       prune: false,
     }
   }
@@ -98,29 +92,22 @@ impl SyncState {
     SyncState {
       all: true,
       issuers: BTreeSet::new(),
-      updating: BTreeSet::new(),
       prune: true,
     }
   }
 
   fn is_synced(&self) -> bool {
-    !self.all
-      && self.issuers.is_empty()
-      && self.updating.is_empty()
-      && !self.prune
+    !self.all && self.issuers.is_empty() && !self.prune
   }
 
   /// Whether the users of the issuer are refused as out of sync.
   fn refuses(&self, issuer_id: &str) -> bool {
-    self.all
-      || self.issuers.contains(issuer_id)
-      || self.updating.contains(issuer_id)
+    self.all || self.issuers.contains(issuer_id)
   }
 
-  /// Whether the issuer itself is out of sync (failed, or updating).
+  /// Whether the issuer itself is out of sync (its sync failed).
   fn pending(&self, issuer_id: &str) -> bool {
     self.issuers.contains(issuer_id)
-      || self.updating.contains(issuer_id)
   }
 
   /// The issuers could be listed: from now on only these (and the
@@ -138,7 +125,6 @@ impl SyncState {
   /// Records whether syncing the users of the issuer succeeded.
   /// Returns whether its last sync had failed before.
   fn record(&mut self, issuer_id: &str, synced: bool) -> bool {
-    self.updating.remove(issuer_id);
     if synced {
       self.issuers.remove(issuer_id)
     } else {
@@ -150,14 +136,10 @@ impl SyncState {
   fn describe(&self) -> String {
     if self.all {
       String::from("every trusted issuer")
-    } else if self.issuers.is_empty() && self.updating.is_empty() {
+    } else if self.issuers.is_empty() {
       String::from("no trusted issuer")
     } else {
-      let ids = self
-        .issuers
-        .union(&self.updating)
-        .cloned()
-        .collect::<Vec<_>>();
+      let ids = self.issuers.iter().cloned().collect::<Vec<_>>();
       format!("trusted issuer(s) {}", ids.join(", "))
     }
   }
@@ -190,19 +172,14 @@ impl fmt::Display for OutOfSync {
 impl std::error::Error for OutOfSync {}
 
 impl OutOfSync {
-  fn error() -> mogh_error::Error {
-    anyhow::Error::from(OutOfSync)
-      .status_code(StatusCode::SERVICE_UNAVAILABLE)
-  }
-
-  /// Whether `e` is this refusal, not a refused credential. Request
-  /// authentication lets it through as a request extension instead
-  /// of failing ([answer_out_of_sync]), and the websocket login
-  /// answers it after the auth rate limit: it can last minutes, and
+  /// Not counted against the auth rate limit (no server error is,
+  /// and it is marked uncounted besides): it can last minutes, and
   /// counted, the retries of a CI job would lock every client
   /// sharing its ip out.
-  pub fn is(e: &mogh_error::Error) -> bool {
-    e.error.downcast_ref::<OutOfSync>().is_some()
+  pub(crate) fn error() -> mogh_error::Error {
+    anyhow::Error::from(OutOfSync)
+      .status_code(StatusCode::SERVICE_UNAVAILABLE)
+      .uncounted()
   }
 }
 
@@ -213,22 +190,6 @@ pub fn check_synced(issuer_id: &str) -> mogh_error::Result<()> {
     return Err(OutOfSync::error());
   }
   Ok(())
-}
-
-/// Middleware inside `authenticate_request` (see
-/// [crate::auth::authenticated]): answers the requests of a workload
-/// user whose issuer is out of sync, which authentication let through
-/// with this extension (and without the [User] extension the handlers
-/// need) rather than as a failure, see [OutOfSync::is].
-pub async fn answer_out_of_sync(
-  req: axum::extract::Request,
-  next: axum::middleware::Next,
-) -> axum::response::Response {
-  use axum::response::IntoResponse as _;
-  if req.extensions().get::<OutOfSync>().is_some() {
-    return OutOfSync::error().into_response();
-  }
-  next.run(req).await
 }
 
 /// Checks the credentials of a workload user against its issuer and
@@ -360,14 +321,19 @@ pub fn record_sync(issuer_id: &str, synced: bool) {
   }
 }
 
-/// An update of the issuer is about to be stored (holding its lock):
-/// its users are refused until the update's sync succeeds
-/// ([record_sync]). Should the request end before syncing them (the
-/// future dropped as the client disconnects), or the store report an
-/// error once written, the background retry syncs them.
-pub fn mark_updating(issuer_id: &str) {
-  state().updating.insert(issuer_id.to_string());
-  ensure_retry();
+/// Storing an update of the issuer reported an error (holding its
+/// lock). The auth server syncs the users of an update only once it
+/// is stored, but the update may have been written all the same (eg.
+/// a timeout after the database applied it), and the users would keep
+/// what the stored rules no longer grant. They are refused until the
+/// background retry syncs them with the issuer as stored, like after
+/// a failed sync.
+///
+/// A request ending early (the client disconnecting) needs nothing of
+/// this: the auth server stores and syncs the update in a task of its
+/// own, which completes either way.
+pub fn update_store_failed(issuer_id: &str) {
+  record_sync(issuer_id, false);
 }
 
 /// The issuer was deleted with its users (holding its lock): nothing
@@ -413,7 +379,6 @@ pub async fn sync_on_startup() {
 async fn sync_pending(announce: bool) -> Vec<anyhow::Error> {
   let pending = state().clone();
   let mut issuer_ids = pending.issuers;
-  issuer_ids.extend(pending.updating);
   if pending.all {
     match trusted_issuer::fresh_issuers().await {
       Ok(issuers) => {
@@ -643,60 +608,6 @@ mod tests {
     assert!(state.refuses("ci") && state.refuses("k8s"));
   }
 
-  /// A request authentication let through as out of sync is answered
-  /// `503`, and without that answer, its handler can't run anyways
-  /// (no user extension): the refusal fails closed.
-  #[tokio::test]
-  async fn out_of_sync_requests_are_answered_after_authentication() {
-    use axum::{Extension, Router, routing::get};
-    async fn let_through(
-      mut req: axum::extract::Request,
-      next: axum::middleware::Next,
-    ) -> axum::response::Response {
-      req.extensions_mut().insert(OutOfSync);
-      next.run(req).await
-    }
-    let handler = get(
-      |Extension(user): Extension<User>| async move { user.username },
-    );
-    let app = Router::new()
-      .nest(
-        "/answered",
-        Router::new()
-          .route("/", handler.clone())
-          .layer(axum::middleware::from_fn(answer_out_of_sync))
-          .layer(axum::middleware::from_fn(let_through)),
-      )
-      .nest(
-        "/unanswered",
-        Router::new()
-          .route("/", handler)
-          .layer(axum::middleware::from_fn(let_through)),
-      );
-    let listener =
-      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server =
-      tokio::spawn(async move { axum::serve(listener, app).await });
-    let client =
-      reqwest::Client::builder().no_proxy().build().unwrap();
-    let res = client
-      .get(format!("http://{addr}/answered"))
-      .send()
-      .await
-      .unwrap();
-    assert_eq!(res.status().as_u16(), 503);
-    let error: mogh_error::Serror = res.json().await.unwrap();
-    assert_eq!(error.error, OutOfSync.to_string());
-    let res = client
-      .get(format!("http://{addr}/unanswered"))
-      .send()
-      .await
-      .unwrap();
-    assert_eq!(res.status().as_u16(), 500);
-    server.abort();
-  }
-
   #[test]
   fn enabled_rules_of_enabled_issuers_grant_access() {
     let issuers =
@@ -815,42 +726,31 @@ mod tests {
     assert_eq!(waits, [4, 8, 16, 30, 30, 30]);
   }
 
-  /// An update refuses the issuer's users from before it is stored
-  /// until its sync succeeds, without counting as a failed sync.
-  #[test]
-  fn updates_refuse_until_synced() {
-    let mut state = SyncState::new();
-    state.updating.insert(String::from("ci"));
-    assert!(state.refuses("ci") && state.pending("ci"));
-    assert!(!state.refuses("k8s"));
-    assert!(!state.is_synced());
-    // Synced by the update: it had not failed before (no log).
-    assert!(!state.record("ci", true));
-    assert!(state.is_synced());
-
-    // Its sync failing turns it into a failed issuer.
-    state.updating.insert(String::from("ci"));
-    assert!(!state.record("ci", false));
-    assert!(state.updating.is_empty());
-    assert!(state.refuses("ci"));
-    assert!(state.record("ci", true));
-    assert!(state.is_synced());
+  /// An update whose store reported an error (it may have been
+  /// written all the same) refuses the issuer's users, and its token
+  /// exchanges, until a sync succeeds. Other issuers are unaffected.
+  #[tokio::test]
+  async fn a_failed_update_store_refuses_until_synced() {
+    // The state is the process's: an id no other test uses.
+    let issuer_id = "k-f4-failed-update-store";
+    assert!(check_synced(issuer_id).is_ok());
+    update_store_failed(issuer_id);
+    let e = check_synced(issuer_id).unwrap_err();
+    assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state().pending(issuer_id));
+    assert!(check_synced("k-f4-other-issuer").is_ok());
+    // The retry (or the issuer saved again) syncs it.
+    record_sync(issuer_id, true);
+    assert!(check_synced(issuer_id).is_ok());
   }
 
+  /// The refusal is a 503 marked uncounted: the auth rate limit
+  /// never counts it (see the auth module's tests).
   #[test]
-  fn out_of_sync_refusals_are_recognized() {
-    use anyhow::anyhow;
+  fn out_of_sync_refusals_are_uncounted() {
     let e = OutOfSync::error();
     assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(OutOfSync::is(&e));
-    // Through context too.
-    let e: mogh_error::Error = Err::<(), _>(OutOfSync)
-      .context("Failed to authenticate")
-      .unwrap_err()
-      .into();
-    assert!(OutOfSync::is(&e));
-    let refused: mogh_error::Error =
-      anyhow!("Invalid user credentials").into();
-    assert!(!OutOfSync::is(&refused));
+    assert!(e.is_uncounted());
+    assert_eq!(e.error.to_string(), OutOfSync.to_string());
   }
 }

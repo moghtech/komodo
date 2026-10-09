@@ -2,74 +2,79 @@ use std::net::IpAddr;
 
 use anyhow::anyhow;
 use komodo_client::entities::user::{User, action_user};
-use mogh_auth_server::{
-  RequestAuthentication, middleware::check_user_cidr_whitelist,
-};
+use mogh_auth_server::RequestAuthentication;
 use mogh_error::{AddStatusCodeError, StatusCode};
 
 use crate::auth::{
-  CidrUser, Credential,
-  action_key::{RequestOrigin, check_origin},
-  get_credential_user, resolve_credential,
-  session::{self, Session},
+  ApiListener, Credential, get_credential_user, resolve_credential,
+  session,
 };
 
-/// Authenticate request credentials to a Komodo [User].
+/// The refusal (`403`) of a disabled user's credential. It is valid,
+/// so not counted against the auth rate limit (uncounted): a disabled
+/// user's job running every few seconds from an office NAT would lock
+/// the office's ip out, and it would read like a bad credential.
+pub fn user_not_enabled() -> mogh_error::Error {
+  anyhow!("User is not enabled")
+    .status_code(StatusCode::FORBIDDEN)
+    .uncounted()
+}
+
+/// Authenticate request credentials to a Komodo [User], see
+/// [resolve_credential].
 ///
 /// - Jwt: validated (signature, expiry, iss / aud), and its subject
 ///   must be the id of a user on the database.
-/// - Api key: a running Action's
-///   ([action_key][crate::auth::action_key]), only accepted from
-///   `origin` [RequestOrigin::ThisHost], or one on the database:
-///   expiry checked, secret bcrypt verified, the api key cidr
-///   whitelist enforced against `ip`, and its owner must be the id
-///   of a user on the database.
+/// - Api key: on the public listener, one on the database: expiry
+///   checked, secret bcrypt verified, the api key cidr whitelist
+///   enforced against `ip`, and its owner must be the id of a user on
+///   the database. On the Action `listener`, a running Action's
+///   ([action_key][crate::auth::action_key]): the one credential
+///   accepted there, and never on the public listener.
 /// - Public key (a request signed with a signing key):
 ///   not supported for Komodo users.
 ///
 /// Then loads the user (a workload user must still be granted
 /// access by its trusted issuer rule, see [get_credential_user]),
 /// refuses a login session the user's sessions ended
-/// ([session::check]), optionally requires the user to be enabled,
-/// and enforces the user cidr whitelist against `ip`.
+/// ([session::check]), and optionally requires the user to be enabled
+/// ([user_not_enabled]).
+///
+/// Komodo users have no cidr whitelist of their own (only api keys
+/// do), so nothing limits a user's logins or requests by ip.
 pub async fn authenticate_user(
   auth: RequestAuthentication,
   ip: IpAddr,
-  origin: RequestOrigin,
+  listener: ApiListener,
   require_user_enabled: bool,
 ) -> mogh_error::Result<User> {
-  authenticate_session(auth, ip, origin, require_user_enabled)
+  authenticate_session(auth, ip, listener, require_user_enabled)
     .await
     .map(|(user, _)| user)
 }
 
-/// [authenticate_user], also giving the login session (`None` for an
-/// api key), for connections which outlive the request and check it
-/// again ([session::check]).
+/// [authenticate_user], also giving the credential, for connections
+/// which outlive the request and check it again
+/// ([check_credential][crate::auth::check_credential]).
 pub async fn authenticate_session(
   auth: RequestAuthentication,
   ip: IpAddr,
-  origin: RequestOrigin,
+  listener: ApiListener,
   require_user_enabled: bool,
-) -> mogh_error::Result<(User, Option<Session>)> {
-  let (user, session) = match resolve_credential(auth, ip).await? {
-    Credential::User { id, session } => {
-      let user = get_credential_user(&id).await?;
-      session::check(&user, session.as_ref())?;
-      (user, session)
+) -> mogh_error::Result<(User, Credential)> {
+  let credential = resolve_credential(auth, ip, listener).await?;
+  let user = match &credential {
+    Credential::Session { id, session } => {
+      let user = get_credential_user(id).await?;
+      session::check(&user, Some(session))?;
+      user
     }
-    Credential::Action => {
-      check_origin(origin)?;
-      (action_user().to_owned(), None)
-    }
+    Credential::ApiKey { id, .. } => get_credential_user(id).await?,
+    // Only resolved on the Action listener.
+    Credential::Action { .. } => action_user().to_owned(),
   };
   if require_user_enabled && !user.enabled {
-    return Err(
-      anyhow!("Invalid user credentials")
-        .status_code(StatusCode::UNAUTHORIZED),
-    );
+    return Err(user_not_enabled());
   }
-  let user = CidrUser(user);
-  check_user_cidr_whitelist(&user, ip)?;
-  Ok((user.0, session))
+  Ok((user, credential))
 }

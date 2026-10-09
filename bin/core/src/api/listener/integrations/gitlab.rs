@@ -43,15 +43,15 @@ impl VerifySecret for Gitlab {
 #[derive(Deserialize)]
 struct GitlabWebhookBody {
   #[serde(rename = "ref")]
-  branch: String,
+  git_ref: String,
 }
 
 impl ExtractBranch for Gitlab {
-  fn extract_branch(body: &str) -> anyhow::Result<String> {
-    let branch = serde_json::from_str::<GitlabWebhookBody>(body)
-      .context("Failed to parse gitlab request body")?
-      .branch
-      .replace("refs/heads/", "");
-    Ok(branch)
+  fn extract_ref(body: &str) -> anyhow::Result<String> {
+    Ok(
+      serde_json::from_str::<GitlabWebhookBody>(body)
+        .context("Failed to parse gitlab request body")?
+        .git_ref,
+    )
   }
 }

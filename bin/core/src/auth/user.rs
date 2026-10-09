@@ -1,7 +1,6 @@
 use anyhow::Context as _;
 use komodo_client::entities::{JsonValue, user::User};
-use mogh_auth_client::passkey::Passkey;
-use mogh_auth_server::user::AuthUserImpl;
+use mogh_auth_server::{passkey::Passkey, user::AuthUserImpl};
 use zeroize::Zeroizing;
 
 use crate::encryption::{
@@ -15,6 +14,8 @@ pub struct AuthUser {
   totp_secret: Option<Zeroizing<String>>,
   totp_recovery_codes: Vec<String>,
   passkey: Option<Passkey>,
+  /// The providers of [User::external_logins].
+  provider_ids: Vec<String>,
 }
 
 impl AuthUser {
@@ -67,11 +68,17 @@ impl AuthUser {
           .context("Invalid passkey on database")?,
       ),
     };
+    let provider_ids = user
+      .external_logins
+      .iter()
+      .map(|login| login.provider_id.clone())
+      .collect();
     Ok(AuthUser {
       user,
       totp_secret,
       totp_recovery_codes,
       passkey,
+      provider_ids,
     })
   }
 }
@@ -105,6 +112,15 @@ impl AuthUserImpl for AuthUser {
     self.user.external_skip_2fa
   }
 
+  /// So the auth server refuses `UnlinkLocalLogin` without a linked
+  /// provider, and `UnlinkExternalLogin` of the only one without a
+  /// password (`400`). The unlink hooks check it again under the
+  /// user's lock, for two unlinks sent at once
+  /// ([external::unlink_local_login][super::external]).
+  fn external_login_provider_ids(&self) -> Option<&[String]> {
+    Some(&self.provider_ids)
+  }
+
   /// The auth server refuses disabled users its whole management
   /// api (403), except `GetUserId`. Logging in is still allowed,
   /// so a user waiting to be enabled sees that in the UI.
@@ -122,19 +138,43 @@ impl AuthUserImpl for AuthUser {
   fn is_workload(&self) -> bool {
     self.user.is_workload()
   }
+
+  // `cidr_whitelist` keeps the default (none): Komodo users have no
+  // cidr whitelist, only api keys do, so a user's logins aren't
+  // limited by ip.
 }
 
-/// Only for the user CIDR whitelist check in the request
-/// middleware, which needs none of the credentials.
-/// Never hand this to the auth server: it reports no 2fa.
-pub struct CidrUser(pub User);
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::user::UserExternalLogin;
 
-impl AuthUserImpl for CidrUser {
-  fn id(&self) -> &str {
-    &self.0.id
-  }
+  use super::*;
 
-  fn username(&self) -> &str {
-    &self.0.username
+  /// The auth server knows the linked providers, so it keeps a user
+  /// from removing their only way to log in.
+  #[test]
+  fn linked_providers_are_reported() {
+    let login = |provider_id: &str| UserExternalLogin {
+      provider_id: provider_id.to_string(),
+      external_id: String::from("123"),
+      avatar_url: None,
+      user_groups: Vec::new(),
+      admin: false,
+      linked_at: 0,
+    };
+    let user = User {
+      external_logins: vec![login("oidc"), login("github")],
+      ..Default::default()
+    };
+    let user = AuthUser::load(user).unwrap();
+    assert_eq!(
+      user.external_login_provider_ids(),
+      Some(["oidc".to_string(), "github".to_string()].as_slice())
+    );
+    let user = AuthUser::load(User::default()).unwrap();
+    assert_eq!(
+      user.external_login_provider_ids(),
+      Some([].as_slice())
+    );
   }
 }

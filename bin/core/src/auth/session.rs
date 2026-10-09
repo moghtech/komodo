@@ -3,9 +3,14 @@
 //! [UserSessions::valid_after] is refused, except the
 //! [UserSessions::kept] one.
 //!
-//! - A password or 2FA change through the auth api ends the user's
-//!   other sessions, and keeps the one which made it, so the UI isn't
-//!   logged out while it shows eg. the new recovery codes.
+//! - A change of how the user logs in through the auth api (the
+//!   password set, changed or removed, 2FA enrolled or removed, a
+//!   linked login removed: the auth server reports them to
+//!   `AuthImpl::credentials_changed`) ends the user's other sessions,
+//!   and keeps the one which made it, so the UI isn't logged out while
+//!   it shows eg. the new recovery codes ([end_other_sessions]). A
+//!   session issued in the second of the change ends too: the cutoff
+//!   is the next second.
 //! - `EndUserSessions` ends all of a user's sessions (log out
 //!   everywhere), the user's own or, for an admin, another user's.
 //! - The `km` password and 2FA resets end all of the user's sessions.
@@ -15,35 +20,49 @@
 //! [UserSessions::valid_after]: komodo_client::entities::user::UserSessions::valid_after
 //! [UserSessions::kept]: komodo_client::entities::user::UserSessions::kept
 
-use std::{cell::RefCell, fmt};
+use std::fmt;
 
-use axum::{
-  extract::Request,
-  middleware::Next,
-  response::{IntoResponse as _, Response},
+use anyhow::Context as _;
+use database::{
+  bson::{Document, doc},
+  end_sessions_set,
+  mungos::by_id::update_one_by_id,
 };
-use database::{bson::Document, end_sessions_set};
 use komodo_client::entities::user::User;
 use mogh_error::{AddStatusCodeError as _, StatusCode};
 use sha2::{Digest as _, Sha256};
 
+use crate::state::db_client;
+
 /// The login session a request authenticated with:
-/// its login token's issue time and hash.
+/// its login token's issue time, expiry and hash.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
   /// When the login token was issued, unix seconds.
   pub issued_at: u64,
+  /// When the login token expires, unix seconds: a connection which
+  /// outlives the request (a websocket) closes then
+  /// ([super::check_credential]).
+  pub expires: u64,
   /// The SHA-256 (hex) of the login token.
   pub hash: String,
 }
 
 impl Session {
-  pub fn new(jwt: &str, issued_at: u64) -> Session {
-    let hash = Sha256::digest(jwt.as_bytes())
+  pub fn new(jwt: &str, issued_at: u64, expires: u64) -> Session {
+    Session {
+      issued_at,
+      expires,
+      hash: Session::hash(jwt),
+    }
+  }
+
+  /// The SHA-256 (hex) of a login token, as stored to keep it.
+  fn hash(jwt: &str) -> String {
+    Sha256::digest(jwt.as_bytes())
       .iter()
       .map(|byte| format!("{byte:02x}"))
-      .collect();
-    Session { issued_at, hash }
+      .collect()
   }
 }
 
@@ -67,11 +86,11 @@ pub fn check(
 }
 
 /// The refusal of a login session which the user's sessions ended.
-/// Not counted against the auth rate limit, like
-/// [OutOfSync][super::workload_access::OutOfSync]: the token is one
-/// Core issued, just ended, and after a log out everywhere every open
-/// tab and device of the user (often behind one ip) is refused at
-/// once, which would lock everyone sharing the ip out for a while.
+/// Marked [uncounted][mogh_error::Error::uncounted], so the auth
+/// rate limit doesn't count it: the token is one Core issued, just
+/// ended, and after a log out everywhere every open tab and device of
+/// the user (often behind one ip) is refused at once, which would lock
+/// everyone sharing the ip out for a while.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionEnded;
 
@@ -87,80 +106,31 @@ impl SessionEnded {
   fn error() -> mogh_error::Error {
     anyhow::Error::from(SessionEnded)
       .status_code(StatusCode::UNAUTHORIZED)
-  }
-
-  /// Whether `e` is this refusal. Request authentication lets it
-  /// through as a request extension instead of failing
-  /// ([answer_session_ended]), and the websocket login answers it
-  /// after the auth rate limit.
-  pub fn is(e: &mogh_error::Error) -> bool {
-    e.error.downcast_ref::<SessionEnded>().is_some()
+      .uncounted()
   }
 }
 
-/// Middleware inside `authenticate_request` (see
-/// [crate::auth::authenticated]): answers (401) the requests of an
-/// ended login session, which authentication let through with this
-/// extension (and without the [User] extension the handlers need)
-/// rather than as a failure, see [SessionEnded].
-pub async fn answer_session_ended(
-  req: Request,
-  next: Next,
-) -> Response {
-  if req.extensions().get::<SessionEnded>().is_some() {
-    return SessionEnded::error().into_response();
-  }
-  next.run(req).await
+/// Ends the user's other login sessions, those issued before the
+/// next second, except the session of `kept_jwt` (the token of the
+/// request which changed the user's credentials).
+pub async fn end_other_sessions(
+  user_id: &str,
+  kept_jwt: Option<&str>,
+) -> anyhow::Result<()> {
+  update_one_by_id(
+    &db_client().users,
+    user_id,
+    doc! { "$set": end_other_sessions_set(kept_jwt) },
+    None,
+  )
+  .await
+  .context("Failed to end the user's other sessions on database")?;
+  Ok(())
 }
 
-tokio::task_local! {
-  /// For a request to the auth api: `Some` once it authenticated as
-  /// a management request (`/auth/manage`), holding the hash of its
-  /// login session (`None` for an api key).
-  static MANAGE_REQUEST: RefCell<Option<Option<String>>>;
-}
-
-/// Middleware on the auth router, giving each request a slot for
-/// [set_manage_request].
-pub async fn layer(req: Request, next: Next) -> Response {
-  MANAGE_REQUEST
-    .scope(RefCell::new(None), next.run(req))
-    .await
-}
-
-/// Marks the current auth api request as an authenticated
-/// management request, made with the login `session`.
-pub fn set_manage_request(session: Option<&Session>) {
-  let _ = MANAGE_REQUEST.try_with(|request| {
-    *request.borrow_mut() =
-      Some(session.map(|session| session.hash.clone()));
-  });
-}
-
-/// For a stored credential change (password, 2FA): the `$set` fields
-/// ending the user's other login sessions, keeping the one making the
-/// change. Only in an authenticated management request: the login
-/// flows store credentials too (a passkey login updates the stored
-/// passkey's counter), which ends nothing.
-pub fn end_other_sessions() -> Option<Document> {
-  MANAGE_REQUEST
-    .try_with(|request| request.borrow().clone())
-    .ok()
-    .flatten()
-    .map(|keep| end_sessions_set(keep.as_deref()))
-}
-
-/// Merges [end_other_sessions] into the `$set` of a user update.
-pub fn with_end_other_sessions(mut update: Document) -> Document {
-  if let Some(end_sessions) = end_other_sessions() {
-    match update.get_document_mut("$set") {
-      Ok(set) => set.extend(end_sessions),
-      Err(_) => {
-        update.insert("$set", end_sessions);
-      }
-    }
-  }
-  update
+/// The `$set` of [end_other_sessions].
+fn end_other_sessions_set(kept_jwt: Option<&str>) -> Document {
+  end_sessions_set(kept_jwt.map(Session::hash).as_deref())
 }
 
 #[cfg(test)]
@@ -181,9 +151,9 @@ mod tests {
 
   #[test]
   fn sessions_before_the_cutoff_end_except_the_kept_one() {
-    let old = Session::new("old-token", 100);
-    let current = Session::new("current-token", 150);
-    let new = Session::new("new-token", 200);
+    let old = Session::new("old-token", 100, u64::MAX);
+    let current = Session::new("current-token", 150, u64::MAX);
+    let new = Session::new("new-token", 200, u64::MAX);
     // No cutoff yet.
     assert!(check(&user(0, ""), Some(&old)).is_ok());
     // Everything before 200 ended, issued at 200 or later is valid.
@@ -192,7 +162,7 @@ mod tests {
       let e = check(&all_ended, Some(session)).unwrap_err();
       assert_eq!(e.status, StatusCode::UNAUTHORIZED);
       // Answered without counting against the auth rate limit.
-      assert!(SessionEnded::is(&e));
+      assert!(e.is_uncounted());
     }
     assert!(check(&all_ended, Some(&new)).is_ok());
     // The session which changed the password stays.
@@ -205,36 +175,34 @@ mod tests {
 
   #[test]
   fn session_hashes_are_sha256_hex() {
-    let session = Session::new("abc", 1);
+    let session = Session::new("abc", 1, u64::MAX);
     assert_eq!(
       session.hash,
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
   }
 
-  #[tokio::test]
-  async fn only_management_requests_end_other_sessions() {
-    // Outside the auth api (eg. a login flow), nothing ends.
-    assert!(end_other_sessions().is_none());
-    MANAGE_REQUEST
-      .scope(RefCell::new(None), async {
-        // A login flow request: not marked.
-        assert!(end_other_sessions().is_none());
-        let session = Session::new("current-token", 1);
-        set_manage_request(Some(&session));
-        let set = end_other_sessions().unwrap();
-        assert_eq!(
-          set.get_str("sessions.kept").unwrap(),
-          session.hash
-        );
-        assert!(set.get_i64("sessions.valid_after").unwrap() > 0);
-        let update = with_end_other_sessions(
-          database::bson::doc! { "$set": { "totp.secret": "" } },
-        );
-        let set = update.get_document("$set").unwrap();
-        assert!(set.contains_key("totp.secret"));
-        assert!(set.contains_key("sessions.kept"));
-      })
-      .await;
+  /// A credential change ends every session before the next second
+  /// but the one which made it: the kept token is recognized by the
+  /// check of its later requests.
+  #[test]
+  fn other_sessions_end_the_changing_one_stays() {
+    let set = end_other_sessions_set(Some("current-token"));
+    let user = user(
+      set.get_i64("sessions.valid_after").unwrap(),
+      set.get_str("sessions.kept").unwrap(),
+    );
+    let now = user.sessions.valid_after as u64 - 1;
+    let current = Session::new("current-token", now, u64::MAX);
+    let other = Session::new("other-token", now, u64::MAX);
+    assert!(check(&user, Some(&current)).is_ok());
+    let e = check(&user, Some(&other)).unwrap_err();
+    assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    // A login after the change works.
+    let later = Session::new("later-token", now + 1, u64::MAX);
+    assert!(check(&user, Some(&later)).is_ok());
+    // Without a kept token (eg. km's reset) every session ends.
+    let set = end_other_sessions_set(None);
+    assert_eq!(set.get_str("sessions.kept").unwrap(), "");
   }
 }

@@ -2,11 +2,9 @@ use anyhow::Context as _;
 use database::bson::doc;
 use komodo_client::entities::{api_key::ApiKey, komodo_timestamp};
 use mogh_auth_client::api::manage::CreateApiKey;
+use mogh_auth_server::api_key::StoredApiKey;
 
 use crate::state::db_client;
-
-/// Api Key Clock skew tolerance in milliseconds (5 minutes for Api Keys)
-const API_KEY_CLOCK_SKEW_TOLERANCE_MS: i64 = 5 * 60 * 1000;
 
 pub async fn create_api_key(
   user_id: String,
@@ -48,14 +46,24 @@ pub async fn find_api_key(
     .context("Failed to query database for api key")
 }
 
-/// Whether the api key is expired,
-/// applying the clock skew tolerance.
-pub fn api_key_expired(api_key: &ApiKey) -> bool {
-  // Token is invalid if expiration is less than (now - tolerance)
-  api_key.expires != 0
-    && api_key.expires
-      < komodo_timestamp()
-        .saturating_sub(API_KEY_CLOCK_SKEW_TOLERANCE_MS)
+/// Whether the api key still authenticates: not expired, by the auth
+/// server's rule (`expires` unix ms, `0` never, a negative one long
+/// expired), for a connection opened with it ([super::check_credential]).
+pub fn usable(api_key: &ApiKey) -> bool {
+  let expires = stored_api_key(api_key.clone()).expires;
+  expires == 0 || expires > komodo_timestamp() as u64
+}
+
+/// The api key as the auth server authenticates it. `expires` is
+/// unix ms, `0` for never: a negative one (never written by
+/// `CreateApiKey`) counts as long expired, never as `0`.
+pub fn stored_api_key(api_key: ApiKey) -> StoredApiKey {
+  StoredApiKey {
+    user_id: api_key.user_id,
+    hashed_secret: api_key.secret,
+    expires: u64::try_from(api_key.expires).unwrap_or(1),
+    cidr_whitelist: api_key.cidr_whitelist,
+  }
 }
 
 pub async fn delete_api_key(key: &str) -> anyhow::Result<()> {
@@ -65,4 +73,36 @@ pub async fn delete_api_key(key: &str) -> anyhow::Result<()> {
     .await
     .context("Failed to delete api key from database")?;
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The stored key keeps its owner, hash, expiry and whitelist; a
+  /// negative expiry is long expired, not "never" (`0`).
+  #[test]
+  fn api_keys_are_stored_keys_of_the_auth_server() {
+    let api_key = |expires| ApiKey {
+      name: String::from("ci"),
+      key: String::from("K-abc"),
+      secret: String::from("$2b$10$hash"),
+      user_id: String::from("user"),
+      created_at: 1,
+      expires,
+      cidr_whitelist: vec![String::from("10.0.0.0/8")],
+    };
+    let stored = stored_api_key(api_key(1_700_000_000_000));
+    assert_eq!(stored.user_id, "user");
+    assert_eq!(stored.hashed_secret, "$2b$10$hash");
+    assert_eq!(stored.expires, 1_700_000_000_000);
+    assert_eq!(stored.cidr_whitelist, ["10.0.0.0/8"]);
+    assert_eq!(stored_api_key(api_key(0)).expires, 0);
+    assert_eq!(stored_api_key(api_key(-5)).expires, 1);
+    // A connection opened with one stops with it.
+    assert!(usable(&api_key(0)));
+    assert!(usable(&api_key(komodo_timestamp() + 60_000)));
+    assert!(!usable(&api_key(komodo_timestamp() - 1)));
+    assert!(!usable(&api_key(-5)));
+  }
 }

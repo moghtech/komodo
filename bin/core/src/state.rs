@@ -185,6 +185,11 @@ pub fn build_state_cache() -> &'static BuildStateCache {
 pub struct CachedRepoStatus {
   pub latest_hash: Option<String>,
   pub latest_message: Option<String>,
+  /// When the commit was read from Periphery (ms), 0 if never.
+  pub checked_at: i64,
+  /// The Repo's `info.last_pulled_at` when the commit was read: a
+  /// Clone / Pull run by Komodo since changes it.
+  pub pulled_at: i64,
 }
 
 pub type RepoStatusCache = CloneCache<String, Arc<CachedRepoStatus>>;

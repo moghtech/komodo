@@ -330,14 +330,15 @@ pub async fn remove_link(
     .filter(|login| login.provider_id != provider_id)
     .cloned()
     .collect::<Vec<_>>();
+  // The auth server refuses it first (from the user its request
+  // loaded, see `AuthUser::external_login_provider_ids`); checked
+  // again on the user read under its lock, for a concurrent unlink
+  // of the password.
   if require_remaining_login
     && remaining.is_empty()
     && user.hashed_password().is_none()
   {
-    return Err(
-      anyhow!("Can't remove the users only way to log in.")
-        .status_code(StatusCode::BAD_REQUEST),
-    );
+    return Err(only_way_to_log_in());
   }
 
   remove_link_groups(&user.id, &link, &remaining).await?;
@@ -392,6 +393,12 @@ pub async fn remove_link(
   Ok(())
 }
 
+/// The auth server's refusal of removing a user's last login.
+fn only_way_to_log_in() -> mogh_error::Error {
+  anyhow!("Cannot remove the only way to log in")
+    .status_code(StatusCode::BAD_REQUEST)
+}
+
 /// The password of a local login linked to a
 /// user who signed up some other way.
 fn local_login(user: &User) -> Option<&str> {
@@ -416,11 +423,10 @@ pub async fn unlink_local_login(
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
+    // As in [remove_link]: the auth server refuses it first, this
+    // is the check under the user's lock.
     _ if user.external_logins.is_empty() => {
-      return Err(
-        anyhow!("Can't remove the users only way to log in.")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
+      return Err(only_way_to_log_in());
     }
     UserConfig::Local { .. } => {
       let config = to_bson(&UserConfig::External {
@@ -434,8 +440,8 @@ pub async fn unlink_local_login(
       "$set": { "updated_at": komodo_timestamp() },
     },
   };
-  // Removing the password ends the other sessions, like changing it.
-  let update = super::session::with_end_other_sessions(update);
+  // The auth server reports the change to `credentials_changed`,
+  // which ends the other sessions, like changing the password.
   update_one_by_id(&db_client().users, &user_id, update, None)
     .await
     .context("Failed to remove user password on database")?;

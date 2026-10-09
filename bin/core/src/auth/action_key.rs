@@ -10,25 +10,30 @@
 //!
 //! - Lives as long as its run: [ActionCredential] removes it when
 //!   dropped, however the run ends. None survive a restart.
-//! - Is only accepted from a request straight from Core's own host
-//!   ([RequestOrigin::ThisHost]). The script reaches Core on
-//!   `localhost`, so the Core process which issued the credential is
-//!   the one which checks it (also with several replicas), and a
-//!   leaked one is of no use from another host.
-//! - Can't use the auth api, only the Komodo apis
-//!   ([super::KomodoAuthImpl]'s `get_user_id_from_request_authentication`).
+//! - Is only accepted on Core's Action listener
+//!   ([ApiListener::Action], see [crate::api::action_listener]): a
+//!   listener of its own on a loopback address, which the run's
+//!   script is pointed at, and which accepts nothing else. The public
+//!   listener refuses it like any api key which doesn't authenticate,
+//!   and every request a proxy in front of Core forwards arrives
+//!   there, so a leaked credential is of no use from another host,
+//!   whatever forwarding headers the proxy adds or leaves out (K1-10).
+//!   Telling requests "from this host" by a loopback peer without
+//!   forwarding headers was not enough: a proxy on Core's host which
+//!   adds no `X-Forwarded-For` (nginx's default `proxy_pass`, service
+//!   mesh sidecars) makes every client look like that.
+//! - Can't use the auth api, which only the public listener serves.
 
 use std::{
   collections::HashMap,
   convert::Infallible,
-  net::SocketAddr,
   sync::{LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
 use anyhow::anyhow;
 use axum::{
-  extract::{ConnectInfo, FromRequestParts},
-  http::{Extensions, HeaderMap, request::Parts},
+  extract::FromRequestParts,
+  http::{Extensions, request::Parts},
 };
 use mogh_auth_server::rand::random_string;
 use mogh_error::{AddStatusCodeError as _, StatusCode};
@@ -88,103 +93,82 @@ impl Drop for ActionCredential {
 }
 
 /// Authenticates an api key `key` / `secret` as the credential of a
-/// running Action. `None` when `key` is no running Action's (it may
-/// be an api key on the database). The request must also be
-/// [check_origin]'s.
+/// running Action, for a request on the Action listener. A key which
+/// is no running Action's, or a wrong secret, is `401`: the Action
+/// listener never looks keys up on the database.
 pub fn authenticate(
   key: &str,
   secret: &str,
-) -> Option<mogh_error::Result<()>> {
-  let expected = *credentials().get(key)?;
-  if hashes_equal(&expected, &hash_secret(secret)) {
-    Some(Ok(()))
-  } else {
-    Some(Err(
+) -> mogh_error::Result<()> {
+  let expected = credentials().get(key).copied();
+  match expected {
+    Some(expected)
+      if hashes_equal(&expected, &hash_secret(secret)) =>
+    {
+      Ok(())
+    }
+    _ => Err(
       anyhow!("Invalid user credentials")
         .status_code(StatusCode::UNAUTHORIZED),
-    ))
+    ),
   }
 }
 
-/// Headers a proxy adds to a request it forwards.
-const FORWARDING_HEADERS: [&str; 3] =
-  ["forwarded", "x-forwarded-for", "x-real-ip"];
-
-/// Where a request came from, for Action credentials.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RequestOrigin {
-  /// Straight from a process on Core's own host: over a loopback
-  /// socket, without the headers which a proxy adds.
-  ThisHost,
-  /// Anywhere else, or forwarded by a proxy.
-  Other,
+/// Whether `key` is the credential of a run which hasn't ended: a
+/// connection opened with it (a websocket) closes once the run ends.
+pub fn is_running(key: &str) -> bool {
+  credentials().contains_key(key)
 }
 
-impl RequestOrigin {
-  /// Reads the socket peer itself, not the client ip, which a
-  /// trusted proxy's forwarding headers name: a client sets those
-  /// itself when it reaches Core from a trusted (eg. private) range.
-  pub fn of(headers: &HeaderMap, extensions: &Extensions) -> Self {
-    let loopback_peer = extensions
-      .get::<ConnectInfo<SocketAddr>>()
-      // Also an ipv4 address mapped to ipv6, eg. `::ffff:127.0.0.1`.
-      .is_some_and(|peer| peer.0.ip().to_canonical().is_loopback());
-    let forwarded = FORWARDING_HEADERS
-      .iter()
-      .any(|header| headers.contains_key(*header));
-    if loopback_peer && !forwarded {
-      RequestOrigin::ThisHost
-    } else {
-      RequestOrigin::Other
-    }
+/// Which of Core's listeners a request came in on. The Action
+/// listener's router marks its requests with [ApiListener::Action]
+/// (a request extension, which a client can't set), every other
+/// request is on the public listener.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ApiListener {
+  /// The listener at `bind_ip` / `port`, which users, the UI, `km`
+  /// and proxies reach: every credential but a running Action's.
+  #[default]
+  Public,
+  /// The loopback only listener at `action_listen_address`, which
+  /// the scripts of Action runs are pointed at: a running Action's
+  /// credential only.
+  Action,
+}
+
+impl ApiListener {
+  pub fn of(extensions: &Extensions) -> Self {
+    extensions.get::<ApiListener>().copied().unwrap_or_default()
   }
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for RequestOrigin {
+impl<S: Send + Sync> FromRequestParts<S> for ApiListener {
   type Rejection = Infallible;
 
   async fn from_request_parts(
     parts: &mut Parts,
     _: &S,
   ) -> Result<Self, Self::Rejection> {
-    Ok(RequestOrigin::of(&parts.headers, &parts.extensions))
-  }
-}
-
-/// Refuses (403) an Action credential used other than straight
-/// from Core's own host.
-pub fn check_origin(origin: RequestOrigin) -> mogh_error::Result<()> {
-  match origin {
-    RequestOrigin::ThisHost => Ok(()),
-    RequestOrigin::Other => Err(
-      anyhow!(
-        "Action credentials are only accepted from localhost, \
-        not through a proxy"
-      )
-      .status_code(StatusCode::FORBIDDEN),
-    ),
+    Ok(ApiListener::of(&parts.extensions))
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-  use axum::http::HeaderValue;
-
   use super::*;
 
   #[test]
   fn authenticates_while_issued() {
+    assert!(!is_running("K_never_issued_K"));
     let credential = ActionCredential::issue();
     let key = credential.key().to_string();
-    assert!(matches!(
-      authenticate(&key, credential.secret()),
-      Some(Ok(()))
-    ));
+    authenticate(&key, credential.secret()).unwrap();
+    assert!(is_running(&key));
     drop(credential);
     // Dropped with the run: no longer an action credential.
-    assert!(authenticate(&key, "S_anything_S").is_none());
+    let e = authenticate(&key, "S_anything_S").unwrap_err();
+    assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    assert!(!is_running(&key));
   }
 
   #[test]
@@ -192,71 +176,24 @@ mod tests {
     let credential = ActionCredential::issue();
     let other = ActionCredential::issue();
     for secret in [other.secret(), ""] {
-      let e = authenticate(credential.key(), secret)
-        .expect("is an action credential")
-        .unwrap_err();
+      let e = authenticate(credential.key(), secret).unwrap_err();
       assert_eq!(e.status, StatusCode::UNAUTHORIZED);
     }
   }
 
   #[test]
   fn other_keys_are_not_action_credentials() {
-    assert!(authenticate("K_unknown_K", "S_unknown_S").is_none());
+    let e = authenticate("K_unknown_K", "S_unknown_S").unwrap_err();
+    assert_eq!(e.status, StatusCode::UNAUTHORIZED);
   }
 
-  fn origin(
-    peer: Option<IpAddr>,
-    header: Option<&'static str>,
-  ) -> RequestOrigin {
+  /// Only the Action listener's router marks a request, a request
+  /// without the mark is on the public listener.
+  #[test]
+  fn requests_are_on_the_public_listener_unless_marked() {
     let mut extensions = Extensions::new();
-    if let Some(ip) = peer {
-      extensions.insert(ConnectInfo(SocketAddr::new(ip, 50000)));
-    }
-    let mut headers = HeaderMap::new();
-    if let Some(header) = header {
-      headers.insert(header, HeaderValue::from_static("127.0.0.1"));
-    }
-    RequestOrigin::of(&headers, &extensions)
-  }
-
-  #[test]
-  fn only_unforwarded_loopback_requests_are_from_this_host() {
-    for ip in [
-      IpAddr::V4(Ipv4Addr::LOCALHOST),
-      IpAddr::V6(Ipv6Addr::LOCALHOST),
-      IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
-    ] {
-      assert_eq!(
-        origin(Some(ip), None),
-        RequestOrigin::ThisHost,
-        "{ip}"
-      );
-      // A proxy on this host forwarding another client.
-      for header in FORWARDING_HEADERS {
-        assert_eq!(
-          origin(Some(ip), Some(header)),
-          RequestOrigin::Other,
-          "{ip} {header}"
-        );
-      }
-    }
-    let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
-    assert_eq!(origin(Some(lan), None), RequestOrigin::Other);
-    // Claiming to be loopback through a forwarding header.
-    assert_eq!(
-      origin(Some(lan), Some("x-forwarded-for")),
-      RequestOrigin::Other
-    );
-    // Socket peer unknown.
-    assert_eq!(origin(None, None), RequestOrigin::Other);
-  }
-
-  #[test]
-  fn check_origin_refuses_other_origins() {
-    assert!(check_origin(RequestOrigin::ThisHost).is_ok());
-    assert_eq!(
-      check_origin(RequestOrigin::Other).unwrap_err().status,
-      StatusCode::FORBIDDEN
-    );
+    assert_eq!(ApiListener::of(&extensions), ApiListener::Public);
+    extensions.insert(ApiListener::Action);
+    assert_eq!(ApiListener::of(&extensions), ApiListener::Action);
   }
 }

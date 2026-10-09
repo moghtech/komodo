@@ -57,15 +57,15 @@ impl VerifySecret for Github {
 #[derive(Deserialize)]
 struct GithubWebhookBody {
   #[serde(rename = "ref")]
-  branch: String,
+  git_ref: String,
 }
 
 impl ExtractBranch for Github {
-  fn extract_branch(body: &str) -> anyhow::Result<String> {
-    let branch = serde_json::from_str::<GithubWebhookBody>(body)
-      .context("Failed to parse github request body")?
-      .branch
-      .replace("refs/heads/", "");
-    Ok(branch)
+  fn extract_ref(body: &str) -> anyhow::Result<String> {
+    Ok(
+      serde_json::from_str::<GithubWebhookBody>(body)
+        .context("Failed to parse github request body")?
+        .git_ref,
+    )
   }
 }

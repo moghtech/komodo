@@ -14,15 +14,18 @@ use komodo_client::entities::{
   Operation, komodo_timestamp, trusted_issuer::TrustedIssuerRecord,
 };
 use mogh_auth_client::config::TrustedIssuer;
-use mogh_auth_server::provider::workload::list_trusted_issuers;
+use mogh_auth_server::provider::workload::{
+  list_trusted_issuers, validate_trusted_issuer,
+};
+use mogh_cache::LoadCache;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
 
 use crate::{
   auth::{
-    KomodoAuthImpl, audit, load_cache::LoadCache,
-    workload::delete_workload_users, workload_access,
+    KomodoAuthImpl, audit, workload::delete_workload_users,
+    workload_access,
   },
   config::core_config,
   state::db_client,
@@ -36,6 +39,31 @@ static CACHE: LoadCache<Vec<TrustedIssuer>> =
 
 pub fn static_issuers() -> Vec<TrustedIssuer> {
   core_config().trusted_issuers.clone()
+}
+
+/// Checks the trusted issuers of the Core config the way the auth api
+/// checks the ones it stores (`validate_trusted_issuer`): a name,
+/// http(s) urls without credentials, an audience, and rules which
+/// identify a workload. One failing it would be skipped by the auth
+/// server (no token accepted, the users of its rules removed), and a
+/// rule matching the audience alone would accept everybody's tokens
+/// on a public CI platform: Core refuses to start instead, like on
+/// other bad config.
+pub fn check_static_issuers() -> anyhow::Result<()> {
+  check_issuers(&core_config().trusted_issuers)
+}
+
+fn check_issuers(issuers: &[TrustedIssuer]) -> anyhow::Result<()> {
+  for issuer in issuers {
+    // The lib's messages never hold a credential of the urls.
+    validate_trusted_issuer(issuer).with_context(|| {
+      format!(
+        "Invalid trusted issuer '{}' ({})",
+        issuer.name, issuer.id
+      )
+    })?;
+  }
+  Ok(())
 }
 
 async fn load_issuers() -> mogh_error::Result<Vec<TrustedIssuer>> {
@@ -109,13 +137,13 @@ pub async fn create_issuer(
 
 /// Replaces the stored issuer. The auth server then syncs the users
 /// of its rules ([AuthImpl::sync_workload_users], which deletes the
-/// users of removed rules), under the issuer's lock.
+/// users of removed rules), under the issuer's lock, in a task of its
+/// own which a request ending early doesn't stop.
 ///
-/// The issuer is marked out of sync before it is stored, until that
-/// sync succeeds ([workload_access::mark_updating]): the request can
-/// end before the sync (the client disconnecting drops it), or the
-/// store report an error though it was written, and the users would
-/// otherwise keep what the rules no longer grant.
+/// A store which reports an error may have been written all the same,
+/// and the auth server doesn't sync after an error: the issuer is
+/// marked out of sync ([workload_access::update_store_failed]), so
+/// its users don't keep what the stored rules no longer grant.
 ///
 /// [AuthImpl::sync_workload_users]: mogh_auth_server::AuthImpl::sync_workload_users
 pub async fn update_issuer(
@@ -140,13 +168,15 @@ pub async fn update_issuer(
     created_at: existing.created_at,
     updated_at: komodo_timestamp(),
   };
-  workload_access::mark_updating(&issuer.id);
   let res = db
     .trusted_issuers
     .replace_one(doc! { "issuer_id": &issuer.id }, &record)
     .await
     .context("Failed to update trusted issuer on database");
   CACHE.invalidate();
+  if res.is_err() {
+    workload_access::update_store_failed(&issuer.id);
+  }
   res?;
 
   audit::record_update(
@@ -206,4 +236,62 @@ pub async fn delete_issuer(
   )
   .await;
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use mogh_auth_client::config::{WorkloadClaim, WorkloadRule};
+
+  use super::*;
+
+  fn issuer(claims: &[(&str, &str)]) -> TrustedIssuer {
+    let mut issuer: TrustedIssuer =
+      serde_json::from_value(serde_json::json!({
+        "id": "github",
+        "name": "GitHub Actions",
+        "enabled": true,
+        "issuer": "https://token.actions.githubusercontent.com",
+        "audiences": ["https://komodo.example.com"],
+      }))
+      .unwrap();
+    issuer.rules = vec![WorkloadRule {
+      id: String::from("deploy"),
+      name: String::from("deploy"),
+      enabled: true,
+      claims: claims
+        .iter()
+        .map(|(claim, pattern)| WorkloadClaim {
+          claim: claim.to_string(),
+          pattern: pattern.to_string(),
+        })
+        .collect(),
+      ..Default::default()
+    }];
+    issuer
+  }
+
+  /// A static issuer the auth api would refuse stops Core: a rule
+  /// matching the audience alone accepts everybody's tokens.
+  #[test]
+  fn static_issuers_the_api_would_refuse_stop_the_startup() {
+    check_issuers(&[issuer(&[("repository_id", "12345")])]).unwrap();
+    for claims in [
+      [("aud", "https://komodo.example.com")].as_slice(),
+      [("sub", "*")].as_slice(),
+      [].as_slice(),
+    ] {
+      let e = check_issuers(&[issuer(claims)]).unwrap_err();
+      assert!(
+        format!("{e:#}").starts_with(
+          "Invalid trusted issuer 'GitHub Actions' (github)"
+        ),
+        "{e:#}"
+      );
+    }
+    let mut credentials = issuer(&[("repository_id", "12345")]);
+    credentials.issuer =
+      String::from("https://user:hunter2@token.example.com");
+    let e = check_issuers(&[credentials]).unwrap_err();
+    assert!(!format!("{e:#}").contains("hunter2"), "{e:#}");
+  }
 }
