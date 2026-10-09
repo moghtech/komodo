@@ -1,14 +1,11 @@
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
+use anyhow::anyhow;
 use database::encryption::FieldId;
-use database::mungos::{
-  find::find_collect,
-  mongodb::{Collection, bson::doc, options::FindOneOptions},
-};
+use database::mungos::mongodb::Collection;
 use futures_util::{TryStreamExt, stream::FuturesUnordered};
 use komodo_client::{
-  api::execute::Execution,
+  api::execute::{Execution, SendAlert},
   entities::{
     Operation, ResourceTarget, ResourceTargetVariant,
     action::Action,
@@ -36,14 +33,17 @@ use crate::{
   config::core_config,
   encryption::PROCEDURE_WEBHOOK_SECRET,
   helpers::{
-    query::{get_last_run_at, get_procedure_state},
+    query::{StateRuns, get_last_run_at, get_procedure_state},
     status::{bad_request, forbidden},
+    update::UpdateRun,
   },
   schedule::{
     cancel_schedule, get_schedule_item_info, update_schedule,
   },
   state::{action_states, db_client, procedure_state_cache},
 };
+
+use super::build::resource_ids;
 
 impl super::KomodoResource for Procedure {
   type Config = ProcedureConfig;
@@ -82,12 +82,21 @@ impl super::KomodoResource for Procedure {
     &db_client().procedures
   }
 
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.procedures
+  }
+
   async fn to_list_item(
     procedure: Resource<Self::Config, Self::Info>,
   ) -> Self::ListItem {
     let (state, last_run_at) = tokio::join!(
       get_procedure_state(&procedure.id),
-      get_last_run_at::<Procedure>(&procedure.id)
+      get_last_run_at(&PROCEDURE_LAST_RUNS, &procedure.id)
     );
     let (next_scheduled_run, schedule_error) = get_schedule_item_info(
       &ResourceTarget::Procedure(procedure.id.clone()),
@@ -139,7 +148,7 @@ impl super::KomodoResource for Procedure {
     _update: &mut Update,
   ) -> anyhow::Result<()> {
     update_schedule(created);
-    refresh_procedure_state_cache().await;
+    refresh_procedure_state(&created.id).await;
     Ok(())
   }
 
@@ -274,6 +283,11 @@ async fn validate_config(
             }
             // Special: SendAlert checks a Vec of alerters
             Execution::SendAlert(params) => {
+              if let Some(refusal) =
+                send_alert_stage_refusal(params, user)
+              {
+                return Err(forbidden(refusal));
+              }
               params.alerters = params
                 .alerters
                 .iter()
@@ -412,6 +426,20 @@ pub fn refused_stage(execution: &Execution) -> Option<&'static str> {
   }
 }
 
+/// A SendAlert stage the user may not save. The stage runs as the
+/// admin Procedure user, for whom an empty Alerter list means every
+/// Alerter taking Custom alerts, while a SendAlert of the user's own
+/// only reaches the Alerters they may Execute. The listed Alerters
+/// are checked one by one, so only an admin may leave it empty.
+fn send_alert_stage_refusal(
+  params: &SendAlert,
+  user: &User,
+) -> Option<&'static str> {
+  (params.alerters.is_empty() && !user.admin).then_some(
+    "A SendAlert stage must list the Alerters to send to. Left empty, it sends to every Alerter, which only an admin may configure.",
+  )
+}
+
 /// The permission a user needs on the target of a stage to put it
 /// in a Procedure: what running the execution directly needs. The
 /// stage runs as the admin Procedure user, so nothing checks it later.
@@ -441,14 +469,11 @@ pub fn spawn_procedure_state_refresh_loop() {
 
 pub async fn refresh_procedure_state_cache() {
   let _ = async {
-    let procedures =
-      find_collect(&db_client().procedures, None, None)
-        .await
-        .context("Failed to get Procedures from db")?;
+    let ids = resource_ids(&db_client().procedures).await?;
     let cache = procedure_state_cache();
-    for procedure in procedures {
-      let state = get_procedure_state_from_db(&procedure.id).await;
-      cache.insert(procedure.id, state).await;
+    for id in ids {
+      let state = get_procedure_state_from_db(&id).await;
+      cache.insert(id, state).await;
     }
     anyhow::Ok(())
   }
@@ -458,30 +483,54 @@ pub async fn refresh_procedure_state_cache() {
   });
 }
 
+/// Reads the state of one Procedure back from its Updates.
+pub async fn refresh_procedure_state(id: &str) {
+  let state = get_procedure_state_from_db(id).await;
+  procedure_state_cache().insert(id.to_string(), state).await;
+}
+
+/// Records the state a finished RunProcedure leaves its Procedure
+/// in: its result, known from its finalized Update without a query.
+/// Called before the Update's final broadcast (clients requery the
+/// state on it).
+pub async fn set_procedure_state(id: &str, finished: &Update) {
+  procedure_state_cache()
+    .insert(
+      id.to_string(),
+      procedure_state(Some(&UpdateRun::from(finished))),
+    )
+    .await;
+}
+
+/// The state the latest run gives a Procedure.
+fn procedure_state(latest_run: Option<&UpdateRun>) -> ProcedureState {
+  match latest_run {
+    Some(run) if !run.success => ProcedureState::Failed,
+    _ => ProcedureState::Ok,
+  }
+}
+
+/// The run a Procedure's state is read from: its latest one.
+pub const PROCEDURE_RUNS: StateRuns = StateRuns {
+  target: ResourceTargetVariant::Procedure,
+  operations: &[Operation::RunProcedure],
+  latest: 1,
+  complete_only: false,
+};
+
+/// The run a Procedure's last run time is read from: its latest
+/// completed one.
+pub const PROCEDURE_LAST_RUNS: StateRuns = StateRuns {
+  target: ResourceTargetVariant::Procedure,
+  operations: &[Operation::RunProcedure],
+  latest: 1,
+  complete_only: true,
+};
+
 async fn get_procedure_state_from_db(id: &str) -> ProcedureState {
   async {
-    let state = db_client()
-      .updates
-      .find_one(doc! {
-        "target.type": "Procedure",
-        "target.id": id,
-        "operation": "RunProcedure"
-      })
-      .with_options(
-        FindOneOptions::builder()
-          .sort(doc! { "start_ts": -1 })
-          .build(),
-      )
-      .await?
-      .map(|u| {
-        if u.success {
-          ProcedureState::Ok
-        } else {
-          ProcedureState::Failed
-        }
-      })
-      .unwrap_or(ProcedureState::Ok);
-    anyhow::Ok(state)
+    let runs = PROCEDURE_RUNS.read(id).await?;
+    anyhow::Ok(procedure_state(runs.first()))
   }
   .await
   .inspect_err(|e| {
@@ -498,6 +547,26 @@ mod tests {
 
   fn execution(json: serde_json::Value) -> Execution {
     serde_json::from_value(json).unwrap()
+  }
+
+  #[test]
+  fn empty_send_alert_stage_is_admin_only() {
+    let send = |alerters: &[&str]| SendAlert {
+      level: Default::default(),
+      message: String::from("deployed"),
+      details: String::new(),
+      alerters: alerters.iter().map(|a| a.to_string()).collect(),
+    };
+    let user = User::default();
+    let admin = User {
+      admin: true,
+      ..Default::default()
+    };
+    assert!(send_alert_stage_refusal(&send(&[]), &user).is_some());
+    assert!(
+      send_alert_stage_refusal(&send(&["ops"]), &user).is_none()
+    );
+    assert!(send_alert_stage_refusal(&send(&[]), &admin).is_none());
   }
 
   #[test]

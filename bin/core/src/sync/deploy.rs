@@ -26,14 +26,12 @@ use komodo_client::{
   },
 };
 use mogh_resolver::Resolve;
-use uuid::Uuid;
 
 use crate::{
   api::{
-    execute::{ExecuteArgs, ExecuteRequest},
+    execute::{ExecuteRequest, run_inline},
     read::ReadArgs,
   },
-  helpers::update::{handle_resolve_result, init_execution_update},
   state::{deployment_status_cache, stack_status_cache},
 };
 
@@ -99,66 +97,36 @@ pub async fn deploy_from_cache(
     // Deploy the ones ready for deployment
     let res = join_all(good_to_deploy.iter().map(
       |(target, reason)| async move {
-        let id = Uuid::new_v4();
-        let res = async {
-          match &target {
-            ResourceTarget::Deployment(name) => {
-              let req = ExecuteRequest::Deploy(Deploy {
+        let res = match &target {
+          ResourceTarget::Deployment(name) => {
+            run_inline(
+              Deploy {
                 deployment: name.to_string(),
                 stop_signal: None,
                 stop_time: None,
-              });
-
-              let update = init_execution_update(&req, user).await?;
-              let update_id = update.id.clone();
-              let ExecuteRequest::Deploy(req) = req else {
-                unreachable!()
-              };
-              handle_resolve_result(
-                req
-                  .resolve(&ExecuteArgs {
-                    user: user.to_owned(),
-                    update,
-                    task_id: id,
-                  })
-                  .await
-                  .map_err(|e| e.error),
-                &update_id,
-              )
-              .await
-            }
-            ResourceTarget::Stack(name) => {
-              let req = ExecuteRequest::DeployStack(DeployStack {
+              },
+              ExecuteRequest::Deploy,
+              user,
+            )
+            .await
+          }
+          ResourceTarget::Stack(name) => {
+            run_inline(
+              DeployStack {
                 stack: name.to_string(),
                 services: Vec::new(),
                 stop_time: None,
                 auto_pull: None,
                 force_recreate: None,
                 destroy_before_deploy: None,
-              });
-
-              let update = init_execution_update(&req, user).await?;
-              let update_id = update.id.clone();
-              let ExecuteRequest::DeployStack(req) = req else {
-                unreachable!()
-              };
-              handle_resolve_result(
-                req
-                  .resolve(&ExecuteArgs {
-                    user: user.to_owned(),
-                    update,
-                    task_id: id,
-                  })
-                  .await
-                  .map_err(|e| e.error),
-                &update_id,
-              )
-              .await
-            }
-            _ => unreachable!(),
+              },
+              ExecuteRequest::DeployStack,
+              user,
+            )
+            .await
           }
-        }
-        .await;
+          _ => unreachable!(),
+        };
         (target, reason, res)
       },
     ))
@@ -722,130 +690,33 @@ fn build_cache_for_stack<'a>(
 async fn insert_target_using_after_list<'a>(
   target: ResourceTarget,
   after: Vec<ResourceTarget>,
-  SyncDeployParams {
-    deployments,
-    deployment_map,
-    stacks,
-    stack_map,
-  }: SyncDeployParams<'a>,
+  params: SyncDeployParams<'a>,
   cache: &'a mut ToDeployCacheInner,
   build_version_cache: &'a mut BuildVersionCache,
 ) -> anyhow::Result<()> {
   for parent in &after {
+    if !cache.contains_key(parent) {
+      // Recurse to add the parent to cache, then check it below.
+      // A parent not in the sync won't be deploying (cross-sync
+      // deploy dependencies are not currently supported).
+      if !build_cache_for(parent, params, cache, build_version_cache)
+        .await?
+      {
+        continue;
+      }
+    }
     match cache.get(parent) {
       Some(Some(_)) => {
-        // a parent will deploy
-        let (variant, name) = parent.extract_variant_id();
-        cache.insert(
-          target.to_owned(),
-          Some((
-            format!(
-              "{variant} parent dependency '{}' is deploying",
-              bold(name)
-            ),
-            after,
-          )),
-        );
+        let parent = parent.clone();
+        mark_deploying_after_parent(cache, target, &parent, after);
         return Ok(());
       }
       // The parent will not deploy, do nothing here.
       Some(None) => {}
       None => {
-        match parent {
-          ResourceTarget::Deployment(name) => {
-            let Some(parent_deployment) =
-              deployments.iter().find(|d| &d.name == name)
-            else {
-              // The parent is not in the sync, so won't be deploying
-              // Note that cross-sync deploy dependencies are not currently supported.
-              continue;
-            };
-            // Recurse to add the parent to cache, then check again.
-            build_cache_for_deployment(
-              parent_deployment,
-              SyncDeployParams {
-                deployments,
-                deployment_map,
-                stacks,
-                stack_map,
-              },
-              cache,
-              build_version_cache,
-            )
-            .await?;
-            match cache.get(parent) {
-              Some(Some(_)) => {
-                // Same as the 'Some' case above
-                let (variant, name) = parent.extract_variant_id();
-                cache.insert(
-                  target.to_owned(),
-                  Some((
-                    format!(
-                      "{variant} parent dependency '{}' is deploying",
-                      bold(name)
-                    ),
-                    after,
-                  )),
-                );
-                return Ok(());
-              }
-              // The parent will not deploy, do nothing here.
-              Some(None) => {}
-              None => {
-                return Err(anyhow!(
-                  "Did not find parent in cache after build recursion. This should not happen."
-                ));
-              }
-            }
-          }
-          ResourceTarget::Stack(name) => {
-            let Some(parent_stack) =
-              stacks.iter().find(|d| &d.name == name)
-            else {
-              // The parent is not in the sync, so won't be deploying
-              // Note that cross-sync deploy dependencies are not currently supported.
-              continue;
-            };
-            // Recurse to add the parent to cache, then check again.
-            build_cache_for_stack(
-              parent_stack,
-              SyncDeployParams {
-                deployments,
-                deployment_map,
-                stacks,
-                stack_map,
-              },
-              cache,
-              build_version_cache,
-            )
-            .await?;
-            match cache.get(parent) {
-              Some(Some(_)) => {
-                // Same as the 'Some' case above
-                let (variant, name) = parent.extract_variant_id();
-                cache.insert(
-                  target.to_owned(),
-                  Some((
-                    format!(
-                      "{variant} parent dependency '{}' is deploying",
-                      bold(name)
-                    ),
-                    after,
-                  )),
-                );
-                return Ok(());
-              }
-              // The parent will not deploy, do nothing here.
-              Some(None) => {}
-              None => {
-                return Err(anyhow!(
-                  "Did not find parent in cache after build recursion. This should not happen."
-                ));
-              }
-            }
-          }
-          _ => unreachable!(),
-        }
+        return Err(anyhow!(
+          "Did not find parent in cache after build recursion. This should not happen."
+        ));
       }
     }
   }
@@ -853,6 +724,69 @@ async fn insert_target_using_after_list<'a>(
   // If it has reached here, its not deploying
   cache.insert(target, None);
   Ok(())
+}
+
+/// Adds the `parent` Deployment / Stack of the sync to the cache.
+/// Returns false when the sync doesn't declare it.
+async fn build_cache_for<'a>(
+  parent: &ResourceTarget,
+  params: SyncDeployParams<'a>,
+  cache: &'a mut ToDeployCacheInner,
+  build_version_cache: &'a mut BuildVersionCache,
+) -> anyhow::Result<bool> {
+  match parent {
+    ResourceTarget::Deployment(name) => {
+      let Some(parent) =
+        params.deployments.iter().find(|d| &d.name == name)
+      else {
+        return Ok(false);
+      };
+      build_cache_for_deployment(
+        parent,
+        params,
+        cache,
+        build_version_cache,
+      )
+      .await?;
+    }
+    ResourceTarget::Stack(name) => {
+      let Some(parent) =
+        params.stacks.iter().find(|s| &s.name == name)
+      else {
+        return Ok(false);
+      };
+      build_cache_for_stack(
+        parent,
+        params,
+        cache,
+        build_version_cache,
+      )
+      .await?;
+    }
+    _ => unreachable!(),
+  }
+  Ok(true)
+}
+
+/// Marks `target` as deploying, because its `parent`
+/// dependency is deploying.
+fn mark_deploying_after_parent(
+  cache: &mut ToDeployCacheInner,
+  target: ResourceTarget,
+  parent: &ResourceTarget,
+  after: Vec<ResourceTarget>,
+) {
+  let (variant, name) = parent.extract_variant_id();
+  cache.insert(
+    target,
+    Some((
+      format!(
+        "{variant} parent dependency '{}' is deploying",
+        bold(name)
+      ),
+      after,
+    )),
+  );
 }
 
 /// Refuses `after` dependencies which form a cycle (including a

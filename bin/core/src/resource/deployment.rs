@@ -13,13 +13,12 @@ use komodo_client::entities::{
     DeploymentListItemInfo, DeploymentQuerySpecifics,
     DeploymentState, PartialDeploymentConfig, conversions_from_str,
   },
-  environment_vars_from_str, komodo_timestamp, optional_string,
+  environment_vars_from_str, optional_string,
   permission::{
     PermissionLevel, PermissionLevelAndSpecifics, SpecificPermission,
   },
   resource::Resource,
   server::Server,
-  swarm::Swarm,
   to_container_compatible_name,
   update::Update,
   user::User,
@@ -36,14 +35,20 @@ use crate::{
     query::{get_deployment_state, get_swarm_or_server},
     swarm::swarm_request,
   },
-  monitor::{refresh_server_cache, refresh_swarm_cache},
   state::{
     action_states, all_resources_cache, db_client,
     deployment_status_cache,
   },
 };
 
-use super::get_check_permissions;
+use super::{
+  get_check_permissions,
+  host::{
+    after_host_update, host_creator_permissions, host_target,
+    on_disabled_server, poll_host, refresh_host_cache,
+    state_for_teardown, validate_host_attach,
+  },
+};
 
 impl super::KomodoResource for Deployment {
   type Config = DeploymentConfig;
@@ -66,30 +71,30 @@ impl super::KomodoResource for Deployment {
   }
 
   fn creator_specific_permissions() -> IndexSet<SpecificPermission> {
-    [
-      SpecificPermission::Inspect,
-      SpecificPermission::Logs,
-      SpecificPermission::Terminal,
-    ]
-    .into_iter()
-    .collect()
+    host_creator_permissions()
   }
 
   fn inherit_specific_permissions_from(
-    _self: &Resource<Self::Config, Self::Info>,
+    deployment: &Resource<Self::Config, Self::Info>,
   ) -> Option<ResourceTarget> {
-    if !_self.config.swarm_id.is_empty() {
-      Some(ResourceTarget::Swarm(_self.config.swarm_id.clone()))
-    } else if !_self.config.server_id.is_empty() {
-      Some(ResourceTarget::Server(_self.config.server_id.clone()))
-    } else {
-      None
-    }
+    host_target(
+      &deployment.config.swarm_id,
+      &deployment.config.server_id,
+    )
   }
 
   fn coll() -> &'static Collection<Resource<Self::Config, Self::Info>>
   {
     &db_client().deployments
+  }
+
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.deployments
   }
 
   async fn to_list_item(
@@ -216,33 +221,12 @@ impl super::KomodoResource for Deployment {
     created: &Resource<Self::Config, Self::Info>,
     _update: &mut Update,
   ) -> anyhow::Result<()> {
-    if created.config.swarm_id.is_empty()
-      && created.config.server_id.is_empty()
-    {
-      return Ok(());
-    }
-    let Ok(swarm_or_server) = get_swarm_or_server(
+    refresh_host_cache(
       &created.config.swarm_id,
       &created.config.server_id,
+      &ResourceTarget::Deployment(created.id.clone()),
     )
-    .await
-    .inspect_err(|e| {
-      warn!(
-        "Failed to get Swarm or Server for Deployment {} | {e:#}",
-        created.name
-      )
-    }) else {
-      return Ok(());
-    };
-    match swarm_or_server {
-      SwarmOrServer::Swarm(swarm) => {
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      SwarmOrServer::Server(server) => {
-        refresh_server_cache(&server, true).await;
-      }
-      SwarmOrServer::None => {}
-    }
+    .await;
     Ok(())
   }
 
@@ -263,17 +247,15 @@ impl super::KomodoResource for Deployment {
 
   async fn post_update(
     updated: &Self,
-    update: &mut Update,
+    _update: &mut Update,
   ) -> anyhow::Result<()> {
-    if updated.config.swarm_id.is_empty()
-      && updated.config.server_id.is_empty()
-    {
-      super::clear_detached_status(ResourceTarget::Deployment(
-        updated.id.clone(),
-      ))
-      .await;
-    }
-    Self::post_create(updated, update).await
+    after_host_update(
+      &updated.config.swarm_id,
+      &updated.config.server_id,
+      ResourceTarget::Deployment(updated.id.clone()),
+    )
+    .await;
+    Ok(())
   }
 
   // RENAME
@@ -292,19 +274,41 @@ impl super::KomodoResource for Deployment {
     deployment: &Resource<Self::Config, Self::Info>,
     update: &mut Update,
   ) -> anyhow::Result<()> {
-    if deployment.config.swarm_id.is_empty()
-      && deployment.config.server_id.is_empty()
-    {
+    let DeploymentConfig {
+      swarm_id,
+      server_id,
+      ..
+    } = &deployment.config;
+    if swarm_id.is_empty() && server_id.is_empty() {
       return Ok(());
     }
-    let state = get_deployment_state(deployment)
-      .await
-      .context("Failed to get deployment state")?;
-    if matches!(
-      state,
-      DeploymentState::NotDeployed | DeploymentState::Unknown
-    ) {
-      return Ok(());
+    let state = state_for_teardown(
+      DeploymentState::Unknown,
+      || get_deployment_state(deployment),
+      poll_host(swarm_id, server_id),
+    )
+    .await
+    .context("Failed to get deployment state")?;
+    match state {
+      DeploymentState::NotDeployed => return Ok(()),
+      DeploymentState::Unknown => {
+        if on_disabled_server(swarm_id, server_id).await {
+          update.push_simple_log(
+            "Remove Container",
+            "Skipping container removal, server is disabled.",
+          );
+        } else {
+          update.push_error_log(
+            "Remove Container / Service",
+            String::from(
+              "Could not tell whether the Deployment is deployed, as its Swarm / Server can't be reached. \
+              Its container / service was not removed: remove it on the host if it still runs.",
+            ),
+          );
+        }
+        return Ok(());
+      }
+      _ => {}
     }
     // container / service needs to be destroyed
     let swarm_or_server = match get_swarm_or_server(
@@ -357,8 +361,7 @@ impl super::KomodoResource for Deployment {
         let periphery = match periphery_client(&server).await {
           Ok(periphery) => periphery,
           Err(e) => {
-            // This case won't ever happen, as periphery_client only fallible if the server is disabled.
-            // Leaving it for completeness sake
+            // Eg. an inbound Server which isn't connected.
             update.push_error_log(
               "Remove Container",
               format_serror(
@@ -394,20 +397,11 @@ impl super::KomodoResource for Deployment {
     resource: &Resource<Self::Config, Self::Info>,
     _update: &mut Update,
   ) -> anyhow::Result<()> {
-    deployment_status_cache().remove(&resource.id).await;
-    // Resolve any open alerts on the deployment, they will
-    // never be resolved by the monitor once it is deleted.
-    db_client()
-      .alerts
-      .update_many(
-        doc! { "target.type": "Deployment", "target.id": &resource.id },
-        doc! { "$set": {
-          "resolved": true,
-          "resolved_ts": komodo_timestamp()
-        } },
-      )
-      .await
-      .context("failed to resolve open alerts for deleted deployment")?;
+    // No monitoring loop reaches it any more.
+    super::clear_detached_status(ResourceTarget::Deployment(
+      resource.id.clone(),
+    ))
+    .await;
     Ok(())
   }
 }
@@ -417,30 +411,13 @@ async fn validate_config(
   config: &mut PartialDeploymentConfig,
   user: &User,
 ) -> anyhow::Result<()> {
-  if let Some(swarm_id) = &config.swarm_id
-    && !swarm_id.is_empty()
-  {
-    let swarm = get_check_permissions::<Swarm>(
-      swarm_id,
-      user,
-      PermissionLevel::Read.attach(),
-    )
-    .await
-    .context("Cannot attach Deployment to this Swarm")?;
-    config.swarm_id = Some(swarm.id);
-  }
-  if let Some(server_id) = &config.server_id
-    && !server_id.is_empty()
-  {
-    let server = get_check_permissions::<Server>(
-      server_id,
-      user,
-      PermissionLevel::Read.attach(),
-    )
-    .await
-    .context("Cannot attach Deployment to this Server")?;
-    config.server_id = Some(server.id);
-  }
+  validate_host_attach(
+    &mut config.swarm_id,
+    &mut config.server_id,
+    user,
+    ResourceTargetVariant::Deployment,
+  )
+  .await?;
   if let Some(DeploymentImage::Build { build_id, version }) =
     &config.image
     && !build_id.is_empty()

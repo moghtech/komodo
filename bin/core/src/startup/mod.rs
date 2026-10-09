@@ -43,15 +43,12 @@ use uuid::Uuid;
 
 use crate::{
   api::{
-    execute::{ExecuteArgs, ExecuteRequest},
+    execute::{ExecuteArgs, ExecuteRequest, init_execution_update},
     write::WriteArgs,
   },
   auth::KomodoAuthImpl,
   config::core_config,
-  helpers::{
-    status::NotFound,
-    update::{handle_resolve_result, init_execution_update},
-  },
+  helpers::{status::NotFound, update::handle_resolve_result},
   network,
   resource::{self, KomodoResource},
   state::db_client,
@@ -125,9 +122,18 @@ pub async fn run_startup_actions() {
   }
 }
 
+/// The longest one of Core's git commands which reach the remote
+/// (clone, fetch, pull, push) may take.
+const CORE_GIT_NETWORK_TIMEOUT: std::time::Duration =
+  std::time::Duration::from_secs(5 * 60);
+
 /// This function should be run on startup,
 /// after the db client has been initialized
 pub async fn on_startup() {
+  // Before anything clones or pulls a repo: one stuck git remote
+  // must not hold up the refreshes of every other resource.
+  git::set_network_timeout(CORE_GIT_NETWORK_TIMEOUT);
+
   // Configure manual network interface if specified
   network::configure_internet_gateway().await;
 

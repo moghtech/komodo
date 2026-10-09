@@ -4,6 +4,7 @@ use anyhow::anyhow;
 use database::mungos::mongodb::bson::oid::ObjectId;
 use komodo_client::entities::{
   ResourceTargetVariant,
+  sync::ResourceSyncConfig,
   tag::Tag,
   toml::{ResourceToml, ResourcesToml},
 };
@@ -12,9 +13,11 @@ use toml::ToToml;
 
 use crate::resource::KomodoResource;
 
+pub mod deltas;
 pub mod deploy;
 pub mod execute;
 pub mod file;
+pub mod mask;
 pub mod remote;
 pub mod replace_ids;
 pub mod resources;
@@ -192,6 +195,83 @@ pub fn include_resource_by_resource_type_and_name<
   }
 }
 
+/// How many declarations of what the Sync manages its files hold:
+/// resources with `include_resources` (only those matching its
+/// `match_tags` are read), Variables with `include_variables`, User
+/// Groups with `include_user_groups`.
+pub fn managed_declarations(
+  config: &ResourceSyncConfig,
+  resources: &ResourcesToml,
+) -> usize {
+  // Destructured whole, so a new resource type can't be left out.
+  let ResourcesToml {
+    servers,
+    swarms,
+    stacks,
+    deployments,
+    builds,
+    repos,
+    procedures,
+    actions,
+    alerters,
+    builders,
+    resource_syncs,
+    user_groups,
+    variables,
+  } = resources;
+  let mut count = 0;
+  if config.include_resources {
+    count += servers.len()
+      + swarms.len()
+      + stacks.len()
+      + deployments.len()
+      + builds.len()
+      + repos.len()
+      + procedures.len()
+      + actions.len()
+      + alerters.len()
+      + builders.len()
+      + resource_syncs.len();
+  }
+  if config.include_variables {
+    count += variables.len();
+  }
+  if config.include_user_groups {
+    count += user_groups.len();
+  }
+  count
+}
+
+/// Why the delete pass of a Sync is refused, if it is (K3-3): the
+/// Sync deletes (`delete`, or `managed`) and its files declare nothing
+/// it manages ([managed_declarations]), unless it sets
+/// `allow_empty_delete`. Such a pass would delete everything the Sync
+/// includes, destroying the containers of its Deployments and Stacks,
+/// and the likely cause is files gone missing rather than an intent:
+/// an empty file, a file renamed or moved away from the resource
+/// path, an empty directory, or UI contents left empty. RunSync then
+/// runs no deletes and logs this, and the pending view shows it as
+/// its error. A webhook, schedule, Procedure, Action or `km` run goes
+/// through the same RunSync.
+pub fn empty_delete_refusal(
+  config: &ResourceSyncConfig,
+  resources: &ResourcesToml,
+) -> Option<&'static str> {
+  let deletes = config.managed || config.delete;
+  (deletes
+    && !config.allow_empty_delete
+    && managed_declarations(config, resources) == 0)
+    .then_some(EMPTY_DELETE_REFUSED)
+}
+
+const EMPTY_DELETE_REFUSED: &str = "The delete pass is refused: the \
+  sync files declare nothing this Sync manages, so it would delete \
+  every resource the Sync includes (and with 'include_variables' / \
+  'include_user_groups', every Variable / User Group). An empty file, \
+  a file renamed or moved away from the resource path, or an empty \
+  directory reads as nothing declared: check the files. To let the \
+  Sync delete everything it includes, set 'allow_empty_delete'.";
+
 pub fn deserialize_resources_toml(
   toml_str: &str,
 ) -> anyhow::Result<ResourcesToml> {
@@ -217,4 +297,81 @@ fn escape_between_triple_string(toml_str: &str) -> String {
     })
     .collect::<Vec<_>>()
     .join(r#"""""#)
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::{
+    server::PartialServerConfig, variable::Variable,
+  };
+
+  use super::*;
+
+  fn server(name: &str) -> ResourceToml<PartialServerConfig> {
+    ResourceToml {
+      name: name.to_string(),
+      description: String::new(),
+      template: false,
+      tags: Vec::new(),
+      deploy: false,
+      after: Vec::new(),
+      config: Default::default(),
+    }
+  }
+
+  fn variable(name: &str) -> Variable {
+    Variable {
+      name: name.to_string(),
+      ..Default::default()
+    }
+  }
+
+  /// A Sync which deletes refuses its delete pass over files which
+  /// declare nothing it manages, unless it allows that: the same
+  /// RunSync of a webhook, schedule, Procedure or `km`.
+  #[test]
+  fn files_declaring_nothing_refuse_the_delete_pass() {
+    let config = |configure: fn(&mut ResourceSyncConfig)| {
+      let mut config = ResourceSyncConfig::default();
+      configure(&mut config);
+      config
+    };
+    let nothing = ResourcesToml::default();
+    let servers = ResourcesToml {
+      servers: vec![server("prod")],
+      ..Default::default()
+    };
+    let variables = ResourcesToml {
+      variables: vec![variable("TOKEN")],
+      ..Default::default()
+    };
+
+    // Without deletes nothing is at stake.
+    assert_eq!(empty_delete_refusal(&config(|_| {}), &nothing), None);
+    for deletes in
+      [config(|c| c.delete = true), config(|c| c.managed = true)]
+    {
+      assert!(empty_delete_refusal(&deletes, &nothing).is_some());
+      assert_eq!(empty_delete_refusal(&deletes, &servers), None);
+      // Variables only count when the Sync manages them.
+      assert!(empty_delete_refusal(&deletes, &variables).is_some());
+    }
+    let variables_only = config(|c| {
+      c.delete = true;
+      c.include_resources = false;
+      c.include_variables = true;
+    });
+    assert_eq!(
+      empty_delete_refusal(&variables_only, &variables),
+      None
+    );
+    assert!(
+      empty_delete_refusal(&variables_only, &servers).is_some()
+    );
+    let allowed = config(|c| {
+      c.delete = true;
+      c.allow_empty_delete = true;
+    });
+    assert_eq!(empty_delete_refusal(&allowed, &nothing), None);
+  }
 }

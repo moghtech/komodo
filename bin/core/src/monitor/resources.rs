@@ -1,4 +1,3 @@
-use anyhow::Context;
 use komodo_client::entities::{
   ImageDigest,
   deployment::{Deployment, DeploymentState},
@@ -14,14 +13,14 @@ use komodo_client::entities::{
 };
 
 use crate::{
-  helpers::query::{
-    StackStates, get_stack_state_from_containers,
-    get_stack_state_from_swarm_services,
-  },
   monitor::helpers::{insert_deployment_status, insert_stack_status},
   stack::{
-    compose_container_match_regex,
     services::extract_services_from_stack,
+    state::{
+      StackStates, compose_container_matches,
+      get_stack_state_from_containers,
+      get_stack_state_from_swarm_services,
+    },
   },
   state::{CachedDeploymentStatus, CachedStackStatus},
 };
@@ -163,57 +162,65 @@ pub async fn update_server_stack_cache(
 ) {
   for stack in stacks {
     let services = extract_services_from_stack(&stack);
-    let mut services_with_containers = services.iter().map(|StackServiceNames { service_name, container_name, image, .. }| {
-      // Get the container associated with service.
-      let container = containers.iter().find(|container| {
-        match compose_container_match_regex(container_name)
-          .with_context(|| format!("failed to construct container name matching regex for service {service_name}")) 
-        {
-          Ok(regex) => regex,
-          Err(e) => {
-            warn!("{e:#}");
-            return false
+    let mut services_with_containers = services
+      .iter()
+      .map(
+        |StackServiceNames {
+           service_name,
+           container_name,
+           image,
+           ..
+         }| {
+          // Get the container associated with service.
+          let container = containers
+            .iter()
+            .find(|container| {
+              compose_container_matches(
+                container_name,
+                &container.name,
+              )
+            })
+            .cloned();
+
+          let (image, image_digests) = container
+            .as_ref()
+            .and_then(|container| container.image_id.as_ref())
+            .and_then(|image_id| {
+              images.iter().find(|image| &image.id == image_id)
+            })
+            .map(|image| {
+              (
+                image.name.clone(),
+                Some(ImageDigest::vec(&image.digests)),
+              )
+            })
+            .unwrap_or((
+              if image.contains(':') {
+                image.to_string()
+              } else {
+                format!("{image}:latest")
+              },
+              None,
+            ));
+
+          let state = container
+            .as_ref()
+            .map(StackServiceState::from)
+            .unwrap_or(StackServiceState::Unknown);
+
+          StackService {
+            stack_id: stack.id.clone(),
+            stack_name: stack.name.clone(),
+            service: service_name.clone(),
+            image: image.clone(),
+            container,
+            swarm_service: None,
+            state,
+            image_digests,
           }
-        }.is_match(&container.name)
-      }).cloned();
-
-      let (image, image_digests) = container
-        .as_ref()
-        .and_then(|container| container.image_id.as_ref())
-        .and_then(|image_id| {
-          images.iter().find(|image| {
-            &image.id == image_id
-          })
-        })
-        .map(|image| (
-          image.name.clone(),
-          Some(ImageDigest::vec(&image.digests)),
-        ))
-        .unwrap_or((
-          if image.contains(':') {
-            image.to_string()
-          } else {
-            format!("{image}:latest")
-          },
-          None
-        ));
-
-      let state = container
-        .as_ref()
-        .map(StackServiceState::from)
-        .unwrap_or(StackServiceState::Unknown);
-
-      StackService {
-        stack_id: stack.id.clone(),
-        stack_name: stack.name.clone(),
-        service: service_name.clone(),
-        image: image.clone(),
-        container,
-        swarm_service: None,
-        state,
-        image_digests,
-      }
-    }).collect::<Vec<_>>();
+        },
+      )
+      .collect::<Vec<_>>();
 
     let StackStates {
       state: current_state,

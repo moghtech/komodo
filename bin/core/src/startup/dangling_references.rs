@@ -4,6 +4,8 @@
 //! - A deleted Server stayed on Server Builders and Swarms.
 //! - A deleted Swarm stayed on its Stacks and Deployments.
 //! - A deleted Tag stayed on Swarms.
+//! - A deleted Repo stayed linked on Stacks, Builds and Syncs.
+//! - A deleted Build stayed the image of Deployments.
 //!
 //! The deletes clean these up now. This removes the ones left by
 //! earlier deletes, with the same updates. Runs on every startup,
@@ -24,14 +26,16 @@ use database::{
   mungos::mongodb::Collection,
 };
 
-use crate::state::db_client;
+use crate::{resource, state::db_client};
 
 pub async fn clean_up_dangling_references() {
-  let (builders, swarm_servers, swarms, tags) = tokio::join!(
+  let (builders, swarm_servers, swarms, tags, repos, builds) = tokio::join!(
     prune_builder_servers(),
     prune_swarm_servers(),
     detach_deleted_swarms(),
     prune_swarm_tags(),
+    detach_deleted_repos(),
+    detach_deleted_builds(),
   );
   if let Err(e) = builders {
     error!("Failed to remove deleted Servers from Builders | {e:#}");
@@ -46,6 +50,16 @@ pub async fn clean_up_dangling_references() {
   }
   if let Err(e) = tags {
     error!("Failed to remove deleted Tags from Swarms | {e:#}");
+  }
+  if let Err(e) = repos {
+    error!(
+      "Failed to detach deleted Repos from Stacks / Builds / Syncs | {e:#}"
+    );
+  }
+  if let Err(e) = builds {
+    error!(
+      "Failed to detach deleted Builds from Deployments | {e:#}"
+    );
   }
 }
 
@@ -176,6 +190,71 @@ async fn detach_deleted_swarms() -> anyhow::Result<()> {
   Ok(())
 }
 
+/// Detaches deleted Repos from the Stacks, Builds and Syncs which
+/// link them.
+async fn detach_deleted_repos() -> anyhow::Result<()> {
+  let db = db_client();
+  let (stacks, builds, syncs) = tokio::try_join!(
+    distinct(&db.stacks, "config.linked_repo", Document::new()),
+    distinct(&db.builds, "config.linked_repo", Document::new()),
+    distinct(
+      &db.resource_syncs,
+      "config.linked_repo",
+      Document::new()
+    ),
+  )?;
+  let referenced = stacks
+    .into_iter()
+    .chain(builds)
+    .chain(syncs)
+    .collect::<BTreeSet<_>>();
+  let deleted = deleted(&db.repos, &referenced).await?;
+  if deleted.is_empty() {
+    return Ok(());
+  }
+  let deleted = deleted.into_iter().collect::<Vec<_>>();
+  let detached =
+    resource::detach_linked_repo(doc! { "$in": deleted }.into())
+      .await?;
+  if !detached.is_empty() {
+    info!("Detached deleted Repos from {}", detached.join(", "));
+  }
+  Ok(())
+}
+
+/// Detaches deleted Builds from the Deployments deploying them.
+async fn detach_deleted_builds() -> anyhow::Result<()> {
+  let db = db_client();
+  let filter = doc! { "config.image.type": "Build" };
+  let (refs, legacy_refs) = tokio::try_join!(
+    distinct(
+      &db.deployments,
+      "config.image.params.build_id",
+      filter.clone()
+    ),
+    // Older Deployments store it as 'build'.
+    distinct(&db.deployments, "config.image.params.build", filter),
+  )?;
+  let referenced = refs.union(&legacy_refs).cloned().collect();
+  let deleted = deleted(&db.builds, &referenced).await?;
+  if deleted.is_empty() {
+    return Ok(());
+  }
+  let deleted = deleted.into_iter().collect::<Vec<_>>();
+  let (filter, detach) =
+    resource::detach_build_update(doc! { "$in": deleted }.into());
+  let detached = db
+    .deployments
+    .update_many(filter, detach)
+    .await
+    .context("Failed to detach deleted Builds from Deployments")?
+    .modified_count;
+  if detached > 0 {
+    info!("Detached {detached} Deployment(s) from deleted Builds");
+  }
+  Ok(())
+}
+
 /// Removes deleted Tags from Swarms, which DeleteTag used to skip.
 async fn prune_swarm_tags() -> anyhow::Result<()> {
   let db = db_client();
@@ -296,6 +375,30 @@ mod tests {
 
   fn existing() -> HashSet<ObjectId> {
     HashSet::from([ObjectId::from_str(LIVE).unwrap()])
+  }
+
+  #[test]
+  fn deployments_are_detached_from_builds_by_either_key() {
+    let (filter, update) =
+      resource::detach_build_update(Bson::from(DELETED));
+    assert_eq!(
+      filter,
+      doc! {
+        "config.image.type": "Build",
+        "$or": [
+          { "config.image.params.build_id": DELETED },
+          { "config.image.params.build": DELETED },
+        ],
+      }
+    );
+    // The legacy key goes: a Deployment with both no longer reads.
+    assert_eq!(
+      update,
+      doc! {
+        "$set": { "config.image.params.build_id": "" },
+        "$unset": { "config.image.params.build": "" },
+      }
+    );
   }
 
   #[test]

@@ -16,7 +16,7 @@ use komodo_client::entities::{
 
 use crate::{
   config::core_config,
-  monitor::refresh_swarm_cache,
+  monitor::{forget_swarm, refresh_swarm_cache},
   state::{db_client, swarm_status_cache},
 };
 
@@ -53,6 +53,15 @@ impl super::KomodoResource for Swarm {
   fn coll() -> &'static Collection<Resource<Self::Config, Self::Info>>
   {
     &db_client().swarms
+  }
+
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.swarms
   }
 
   async fn to_list_item(
@@ -193,7 +202,10 @@ impl super::KomodoResource for Swarm {
     swarm: &Self,
     _update: &mut Update,
   ) -> anyhow::Result<()> {
-    swarm_status_cache().remove(&swarm.id).await;
+    tokio::join!(
+      swarm_status_cache().remove(&swarm.id),
+      forget_swarm(&swarm.id),
+    );
     Ok(())
   }
 }

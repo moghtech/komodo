@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use formatting::format_serror;
 use komodo_client::entities::{
   FileContents, RepoExecutionArgs,
@@ -8,11 +8,13 @@ use komodo_client::entities::{
   stack::{Stack, StackRemoteFileContents},
   update::Log,
 };
-use tokio::fs;
 
 use crate::{
   config::core_config,
-  helpers::{git_token, validations::contained_path},
+  helpers::{
+    git_token,
+    validations::{contained_path, is_not_found, read_capped_file},
+  },
 };
 
 #[derive(Default)]
@@ -67,27 +69,15 @@ pub async fn get_repo_compose_contents(
         continue;
       }
     };
-    // If file does not exist, will show up in err case so the log is handled
-    let contents = match fs::metadata(&file_path).await {
-      // Only regular files are read. 'contained_path' resolved
-      // any symlink, so this is the file it points to.
-      Ok(metadata) if metadata.is_file() => {
-        fs::read_to_string(&file_path).await.with_context(|| {
-          format!("Failed to read file contents from {file_path:?}")
-        })
-      }
-      Ok(_) => Err(anyhow!("{file_path:?} is not a file")),
-      Err(e) => {
-        if e.kind() == std::io::ErrorKind::NotFound
-          && let Some(missing_files) = &mut missing_files
-        {
-          missing_files.push(file.path.clone());
-        }
-        Err(anyhow::Error::from(e).context(format!(
-          "Failed to read file contents from {file_path:?}"
-        )))
-      }
-    };
+    // If file does not exist, will show up in err case so the log is handled.
+    // Only a regular file up to 1 MiB is read.
+    let contents = read_capped_file(&file_path).await;
+    if let Err(e) = &contents
+      && is_not_found(e)
+      && let Some(missing_files) = &mut missing_files
+    {
+      missing_files.push(file.path.clone());
+    }
     match contents {
       Ok(contents) => successful.push(StackRemoteFileContents {
         path: file.path,

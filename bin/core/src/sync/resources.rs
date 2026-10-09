@@ -2,21 +2,34 @@ use std::collections::HashMap;
 
 use formatting::{Color, bold, colored, muted};
 use komodo_client::entities::{
-  ResourceTargetVariant, action::Action, alerter::Alerter,
-  build::Build, builder::Builder, deployment::Deployment,
-  procedure::Procedure, repo::Repo, server::Server, stack::Stack,
-  swarm::Swarm, sync::ResourceSync, tag::Tag, update::Log,
+  ResourceTargetVariant,
+  action::Action,
+  alerter::Alerter,
+  build::Build,
+  builder::Builder,
+  deployment::Deployment,
+  procedure::{PartialProcedureConfig, Procedure},
+  repo::Repo,
+  server::Server,
+  stack::Stack,
+  swarm::Swarm,
+  sync::ResourceSync,
+  tag::Tag,
+  toml::ResourceToml,
   user::sync_user,
 };
 use partial_derive2::MaybeNone;
 
 use crate::{
-  resource::{KomodoResource, ResourceMetaUpdate},
+  resource::{
+    KomodoResource, ResourceMetaUpdate, with_deferred_cache_refresh,
+  },
   sync::{ToUpdateItem, execute::run_update_meta},
 };
 
 use super::{
-  ResourceSyncTrait, SyncUpdates, execute::ExecuteResourceSync,
+  ResourceSyncTrait, SyncUpdates,
+  execute::{ExecuteResourceSync, UpdatesLog},
   include_resource_by_resource_type_and_name,
   include_resource_by_tags,
 };
@@ -147,20 +160,22 @@ impl ResourceSyncTrait for Procedure {}
 impl ExecuteResourceSync for Procedure {
   async fn execute_sync_updates(
     SyncUpdates {
-      mut to_create,
-      mut to_update,
+      to_create,
+      to_update,
     }: SyncUpdates<Self::PartialConfig>,
-  ) -> Option<Log> {
+  ) -> UpdatesLog {
     if to_create.is_empty() && to_update.is_empty() {
-      return None;
+      return UpdatesLog::default();
     }
 
-    let mut has_error = false;
-    let mut log =
-      format!("running updates on {}s", Self::resource_type());
+    // One all resources cache reload for the pass, not one per write.
+    with_deferred_cache_refresh(async {
+      let mut failures = 0;
+      let mut log =
+        format!("running updates on {}s", Self::resource_type());
 
-    for i in 0..10 {
-      let mut to_pull = Vec::new();
+      // The meta doesn't depend on other Procedures existing,
+      // so it is applied once, not on every retry pass below.
       for ToUpdateItem {
         id,
         resource,
@@ -169,120 +184,204 @@ impl ExecuteResourceSync for Procedure {
         update_tags,
       } in &to_update
       {
-        let name = resource.name.clone();
-
         let meta = ResourceMetaUpdate {
           description: update_description
             .then(|| resource.description.clone()),
-          template: update_template.then(|| resource.template),
+          template: update_template.then_some(resource.template),
           tags: update_tags.then(|| resource.tags.clone()),
         };
-
         if !meta.is_none() {
           run_update_meta::<Procedure>(
             id.clone(),
-            &name,
+            &resource.name,
             meta,
             &mut log,
-            &mut has_error,
+            &mut failures,
           )
           .await;
         }
-        if !resource.config.is_none()
-          && let Err(e) = crate::resource::update::<Procedure>(
-            id,
-            resource.config.clone(),
-            sync_user(),
-          )
-          .await
-        {
-          if i == 9 {
-            has_error = true;
-            log.push_str(&format!(
-              "\n{}: failed to update {} '{}' | {e:#}",
-              colored("ERROR", Color::Red),
-              Self::resource_type(),
-              bold(&name)
-            ));
-          }
-          continue;
-        }
-
-        log.push_str(&format!(
-          "\n{}: {} '{}' updated",
-          muted("INFO"),
-          Self::resource_type(),
-          bold(&name)
-        ));
-        // have to clone out so to_update is mutable
-        to_pull.push(id.clone());
       }
-      //
-      to_update.retain(|resource| !to_pull.contains(&resource.id));
 
-      let mut to_pull = Vec::new();
-      for resource in &to_create {
-        let name = resource.name.clone();
-        let id = match crate::resource::create::<Procedure>(
-          &name,
-          resource.config.clone(),
-          None,
-          sync_user(),
-        )
-        .await
-        .map_err(|e| e.error)
-        {
-          Ok(resource) => resource.id,
-          Err(e) => {
-            if i == 9 {
-              has_error = true;
-              log.push_str(&format!(
-                "\n{}: failed to create {} '{}' | {e:#}",
-                colored("ERROR", Color::Red),
-                Self::resource_type(),
-                bold(&name)
-              ));
-            }
-            continue;
+      let writes =
+        to_update
+          .into_iter()
+          .filter(|item| !item.resource.config.is_none())
+          .map(|item| ProcedureWrite::Update(Box::new(item)))
+          .chain(to_create.into_iter().map(|resource| {
+            ProcedureWrite::Create(Box::new(resource))
+          }))
+          .collect::<Vec<_>>();
+
+      let (applied, failed) =
+        apply_with_retries(writes, apply_procedure_write).await;
+
+      for (lines, meta_failures) in applied {
+        log.push_str(&lines);
+        failures += meta_failures;
+      }
+
+      for (write, e) in failed {
+        failures += 1;
+        let (verb, name) = match &write {
+          ProcedureWrite::Update(item) => {
+            ("update", &item.resource.name)
+          }
+          ProcedureWrite::Create(resource) => {
+            ("create", &resource.name)
           }
         };
-        run_update_meta::<Procedure>(
-          id.clone(),
-          &name,
-          ResourceMetaUpdate {
-            description: Some(resource.description.clone()),
-            template: Some(resource.template),
-            tags: Some(resource.tags.clone()),
-          },
-          &mut log,
-          &mut has_error,
-        )
-        .await;
         log.push_str(&format!(
-          "\n{}: {} {} '{}'",
-          muted("INFO"),
-          colored("created", Color::Green),
+          "\n{}: failed to {verb} {} '{}' | {e:#}",
+          colored("ERROR", Color::Red),
           Self::resource_type(),
-          bold(&name)
+          bold(name)
         ));
-        to_pull.push(name);
       }
-      to_create.retain(|resource| !to_pull.contains(&resource.name));
 
-      if to_update.is_empty() && to_create.is_empty() {
-        let stage = "Update Procedures";
-        return Some(if has_error {
-          Log::error(stage, log)
-        } else {
-          Log::simple(stage, log)
-        });
+      UpdatesLog::new("Update Procedures", log, failures)
+    })
+    .await
+  }
+}
+
+enum ProcedureWrite {
+  Update(Box<ToUpdateItem<PartialProcedureConfig>>),
+  Create(Box<ResourceToml<PartialProcedureConfig>>),
+}
+
+/// Applies one Procedure create / update. Gives back the log lines
+/// (and how many meta updates of a create failed), or the write with
+/// its error, to be retried.
+async fn apply_procedure_write(
+  write: ProcedureWrite,
+) -> Result<(String, usize), (ProcedureWrite, anyhow::Error)> {
+  let mut log = String::new();
+  let mut meta_failures = 0;
+  match &write {
+    ProcedureWrite::Update(item) => {
+      let ToUpdateItem { id, resource, .. } = item.as_ref();
+      if let Err(e) = crate::resource::update::<Procedure>(
+        id,
+        resource.config.clone(),
+        sync_user(),
+      )
+      .await
+      {
+        return Err((write, e));
+      }
+      log.push_str(&format!(
+        "\n{}: {} '{}' updated",
+        muted("INFO"),
+        Procedure::resource_type(),
+        bold(&resource.name)
+      ));
+    }
+    ProcedureWrite::Create(resource) => {
+      let id = match crate::resource::create::<Procedure>(
+        &resource.name,
+        resource.config.clone(),
+        None,
+        sync_user(),
+      )
+      .await
+      {
+        Ok(created) => created.id,
+        Err(e) => return Err((write, e.error)),
+      };
+      run_update_meta::<Procedure>(
+        id,
+        &resource.name,
+        ResourceMetaUpdate {
+          description: Some(resource.description.clone()),
+          template: Some(resource.template),
+          tags: Some(resource.tags.clone()),
+        },
+        &mut log,
+        &mut meta_failures,
+      )
+      .await;
+      log.push_str(&format!(
+        "\n{}: {} {} '{}'",
+        muted("INFO"),
+        colored("created", Color::Green),
+        Procedure::resource_type(),
+        bold(&resource.name)
+      ));
+    }
+  }
+  Ok((log, meta_failures))
+}
+
+/// Applies each item with `apply`, and the failed ones again as long
+/// as a pass applies anything: a Procedure stage can name another
+/// Procedure the same sync creates, which validates only once that
+/// one exists. A pass which applies nothing can't make another pass
+/// go differently, so the errors left then are final (eg. a refused
+/// stage, or a stage target which doesn't exist at all). Returns the
+/// outputs of the applied items, in the order they applied, and the
+/// items left with their error.
+async fn apply_with_retries<T, O, E, Fut>(
+  mut items: Vec<T>,
+  mut apply: impl FnMut(T) -> Fut,
+) -> (Vec<O>, Vec<(T, E)>)
+where
+  Fut: Future<Output = Result<O, (T, E)>>,
+{
+  let mut applied = Vec::new();
+  loop {
+    let count = items.len();
+    let mut failed = Vec::new();
+    for item in items {
+      match apply(item).await {
+        Ok(output) => applied.push(output),
+        Err(failure) => failed.push(failure),
       }
     }
-    warn!("procedure sync loop exited after max iterations");
+    if failed.is_empty() || failed.len() == count {
+      return (applied, failed);
+    }
+    items = failed.into_iter().map(|(item, _)| item).collect();
+  }
+}
 
-    Some(Log::error(
-      "run procedure",
-      String::from("procedure sync loop exited after max iterations"),
-    ))
+#[cfg(test)]
+mod tests {
+  use std::collections::{HashMap, HashSet};
+
+  use super::*;
+
+  #[tokio::test]
+  async fn retries_only_while_a_pass_makes_progress() {
+    // Each needs the one it names to exist first,
+    // listed so only one more applies per pass.
+    let needs = HashMap::from([("c", "b"), ("b", "a")]);
+    let mut applied = HashSet::new();
+    let mut attempts = 0;
+    let (outputs, failed) = apply_with_retries(
+      vec!["c", "b", "a", "refused"],
+      |name: &'static str| {
+        attempts += 1;
+        let res = if name == "refused" {
+          Err((name, "stage refused"))
+        } else {
+          match needs.get(name) {
+            Some(need) if !applied.contains(need) => {
+              Err((name, "stage target not found"))
+            }
+            _ => {
+              applied.insert(name);
+              Ok(name)
+            }
+          }
+        };
+        async move { res }
+      },
+    )
+    .await;
+    assert_eq!(outputs, ["a", "b", "c"]);
+    // The error which never resolves is kept, with its reason,
+    // and stops the retries after the first pass without progress.
+    assert_eq!(failed, [("refused", "stage refused")]);
+    assert_eq!(attempts, 4 + 3 + 2 + 1);
   }
 }

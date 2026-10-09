@@ -66,6 +66,15 @@ impl super::KomodoResource for Alerter {
     &db_client().alerters
   }
 
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.alerters
+  }
+
   async fn to_list_item(
     alerter: Resource<Self::Config, Self::Info>,
   ) -> Self::ListItem {
@@ -151,9 +160,12 @@ impl super::KomodoResource for Alerter {
   }
 
   async fn post_delete(
-    _resource: &Resource<Self::Config, Self::Info>,
+    resource: &Resource<Self::Config, Self::Info>,
     _update: &mut Update,
   ) -> anyhow::Result<()> {
+    // The alerts already queued are still sent,
+    // then the queue's task ends.
+    crate::alert::forget_alerter(&resource.id);
     Ok(())
   }
 }

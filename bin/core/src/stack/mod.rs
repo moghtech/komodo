@@ -1,19 +1,105 @@
+use std::collections::HashMap;
+
 use anyhow::Context;
+use interpolate::Interpolator;
 use komodo_client::entities::{
-  SwarmOrServer, permission::PermissionLevelAndSpecifics,
-  stack::Stack, user::User,
+  SwarmOrServer, permission::PermissionLevelAndSpecifics, repo::Repo,
+  stack::Stack, update::Log, user::User,
 };
-use regex::Regex;
 
 use crate::{
-  helpers::query::get_swarm_or_server,
+  helpers::{
+    git_token_for, query::get_swarm_or_server, registry_token,
+  },
   permission::get_check_permissions,
+  variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
 
 pub mod execute;
 pub mod mask;
 pub mod remote;
 pub mod services;
+pub mod state;
+
+/// What every run of a Stack on Periphery (deploy, pull, run a
+/// service) needs, made the same way for each: the tokens, the Stack
+/// (and its linked Repo) interpolated, and the secrets to mask its
+/// logs with.
+pub struct StackRun {
+  pub git_token: Option<String>,
+  pub registry_token: Option<String>,
+  /// The interpolated secret values with their names, for Periphery
+  /// to sanitize the commands it logs.
+  pub replacers: Vec<(String, String)>,
+  /// Every secret Core knows, to mask the logs Periphery returns
+  /// (see [crate::helpers::mask::mask_logs]). The ones loaded to interpolate
+  /// are reused.
+  pub secrets: anyhow::Result<HashMap<String, String>>,
+}
+
+/// Prepares a run of `stack` (see [StackRun]): fetches the git and
+/// registry tokens and interpolates the Stack and its linked Repo,
+/// unless they skip secret interpolation, pushing the
+/// interpolation logs to `logs`.
+pub async fn prepare_stack_run(
+  stack: &mut Stack,
+  mut repo: Option<&mut Repo>,
+  logs: Option<&mut Vec<Log>>,
+) -> anyhow::Result<StackRun> {
+  let git_token = git_token_for(
+    &stack.config.git_provider,
+    &stack.config.git_account,
+    &mut stack.config.git_https,
+    repo.as_deref_mut(),
+  )
+  .await?;
+
+  let registry_token = registry_token(
+    &stack.config.registry_provider,
+    &stack.config.registry_account,
+  )
+  .await
+  .with_context(|| {
+    format!(
+      "Failed to get registry token in call to db. Stopping run. | {} | {}",
+      stack.config.registry_provider, stack.config.registry_account
+    )
+  })?;
+
+  if stack.config.skip_secret_interp {
+    return Ok(StackRun {
+      git_token,
+      registry_token,
+      replacers: Vec::new(),
+      secrets: get_variables_and_secrets().await.map(|vs| vs.secrets),
+    });
+  }
+
+  let VariablesAndSecrets { variables, secrets } =
+    get_variables_and_secrets().await?;
+
+  let mut interpolator =
+    Interpolator::new(Some(&variables), &secrets);
+
+  interpolator.interpolate_stack(stack)?;
+  if let Some(repo) = repo
+    && !repo.config.skip_secret_interp
+  {
+    interpolator.interpolate_repo(repo)?;
+  }
+  if let Some(logs) = logs {
+    interpolator.push_logs(logs);
+  }
+
+  let replacers = interpolator.secret_replacers.into_iter().collect();
+
+  Ok(StackRun {
+    git_token,
+    registry_token,
+    replacers,
+    secrets: Ok(secrets),
+  })
+}
 
 pub async fn setup_stack_execution(
   stack: &str,
@@ -30,14 +116,4 @@ pub async fn setup_stack_execution(
   .await?;
 
   Ok((stack, swarm_or_server))
-}
-
-pub fn compose_container_match_regex(
-  container_name: &str,
-) -> anyhow::Result<Regex> {
-  // Container names can contain regex special characters, like '.'
-  let regex = format!("^{}-?[0-9]*$", regex::escape(container_name));
-  Regex::new(&regex).with_context(|| {
-    format!("failed to construct valid regex from {regex}")
-  })
 }

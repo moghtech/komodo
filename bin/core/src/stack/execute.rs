@@ -249,7 +249,7 @@ impl ExecuteCompose for DestroyStack {
   }
 }
 
-pub fn maybe_timeout(timeout: Option<i32>) -> String {
+fn maybe_timeout(timeout: Option<i32>) -> String {
   if let Some(timeout) = timeout {
     format!(" --timeout {timeout}")
   } else {

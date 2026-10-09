@@ -1,67 +1,42 @@
-use std::sync::OnceLock;
-
 use serde::Serialize;
 
-use super::*;
+use super::{content::TextLimit, *};
+
+/// Discord rejects message content over 2000 characters.
+const CONTENT_LIMIT: TextLimit = TextLimit::Chars(2000);
 
 pub async fn send_alert(
-  url: &str,
+  url: &EndpointUrl,
   alert: &Alert,
 ) -> anyhow::Result<()> {
   let Some(content) = alert_content(alert) else {
     return Ok(());
   };
-
-  let url = EndpointUrl::interpolate(url).await?;
-
-  send_message(&url.interpolated, &content.render(Markup::Markdown))
-    .await
-    .map_err(|e| {
-      url.sanitize_error("Error with request to Discord", e)
-    })
+  let content = message(&content);
+  let body = DiscordMessageBody {
+    content: &content,
+    allowed_mentions: AllowedMentions { parse: Vec::new() },
+  };
+  let request = http_client().post(&url.interpolated).json(&body);
+  send_request(url, request, "Discord").await
 }
 
-async fn send_message(
-  url: &str,
-  content: &str,
-) -> anyhow::Result<()> {
-  let body = DiscordMessageBody { content };
-
-  let response = http_client()
-    .post(url)
-    .json(&body)
-    .send()
-    .await
-    .map_err(reqwest::Error::without_url)
-    .context("Failed to send message")?;
-
-  let status = response.status();
-
-  if status.is_success() {
-    Ok(())
-  } else {
-    let text = response
-      .text()
-      .await
-      .map_err(reqwest::Error::without_url)
-      .unwrap_or_else(|e| {
-        format!("failed to get response text | {e}")
-      });
-    Err(super::SendStatusError::error(
-      status,
-      format!(
-        "Failed to send message to Discord | {status} | {text}"
-      ),
-    ))
-  }
-}
-
-fn http_client() -> &'static reqwest::Client {
-  static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-  CLIENT.get_or_init(reqwest::Client::new)
+/// The message content: the alert as markdown, within the limit.
+pub(super) fn message(content: &AlertContent) -> String {
+  content.render_within(Markup::Markdown, CONTENT_LIMIT)
 }
 
 #[derive(Serialize)]
 struct DiscordMessageBody<'a> {
   content: &'a str,
+  /// Without it, Discord pings whoever the content mentions
+  /// (`@everyone`, `@here`, `<@id>`). The user text is escaped too
+  /// ([content](super::content)), this holds whatever gets through.
+  allowed_mentions: AllowedMentions,
+}
+
+#[derive(Serialize)]
+struct AllowedMentions {
+  /// The mention types to ping: none.
+  parse: Vec<&'static str>,
 }

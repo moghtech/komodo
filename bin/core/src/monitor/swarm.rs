@@ -1,33 +1,28 @@
-use std::{
-  sync::{Arc, OnceLock},
-  time::Duration,
-};
+use std::{sync::OnceLock, time::Duration};
 
 use anyhow::anyhow;
 use async_timing_util::wait_until_timelength;
-use database::mungos::find::find_collect;
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use komodo_client::entities::{
   docker::node::NodeState,
-  komodo_timestamp,
   swarm::{Swarm, SwarmState},
 };
-use mogh_cache::CloneCache;
 use periphery_client::api::swarm::{
   PollSwarmStatus, PollSwarmStatusResponse,
 };
-use tokio::sync::Mutex;
 
 use crate::{
   config::monitoring_interval,
   helpers::swarm::swarm_request,
   monitor::{
-    RefreshCacheResources, refresh_deadline,
+    RefreshGate,
+    hosted::HostedResources,
+    refresh_all, refresh_deadline,
     resources::{
       update_swarm_deployment_cache, update_swarm_stack_cache,
     },
   },
-  state::{CachedSwarmStatus, db_client, swarm_status_cache},
+  resource,
+  state::{CachedSwarmStatus, swarm_status_cache},
 };
 
 const ADDITIONAL_MS: u128 = 1000;
@@ -46,72 +41,72 @@ pub fn spawn_swarm_monitoring_loop() {
 
 /// Refreshes every Swarm, waiting up to `deadline`, so one hung
 /// manager (eg. its Docker daemon) doesn't hold up the other Swarms.
-/// The ones still refreshing go on in the background, and the next
-/// ticks skip them until they finish.
 async fn refresh_all_swarm_cache(deadline: Duration) {
-  let swarms =
-    match find_collect(&db_client().swarms, None, None).await {
-      Ok(swarms) => swarms,
-      Err(e) => {
-        error!(
-          "Failed to get swarm list (refresh swarm cache) | {e:#}"
-        );
-        return;
-      }
-    };
-  let mut refreshes = swarms
-    .into_iter()
-    .map(|swarm| {
-      tokio::spawn(async move {
-        refresh_swarm_cache(&swarm, false).await;
-      })
-    })
-    .collect::<FuturesUnordered<_>>();
-  let all = async { while refreshes.next().await.is_some() {} };
-  if tokio::time::timeout(deadline, all).await.is_err() {
-    warn!(
-      "Swarm monitoring | {} Swarm(s) still refreshing after {deadline:?}, moving on",
-      refreshes.len()
-    );
-  }
-  // tokio::join!(check_alerts(ts), record_swarm_stats(ts));
+  let swarms = match resource::list_all_resources_skipping_invalid::<
+    Swarm,
+  >(None)
+  .await
+  {
+    Ok(swarms) => swarms,
+    Err(e) => {
+      error!(
+        "Failed to get swarm list (refresh swarm cache) | {e:#}"
+      );
+      return;
+    }
+  };
+  // What the refreshes read of the Stacks / Deployments, for every
+  // Swarm at once.
+  let mut hosted = HostedResources::of_every_swarm().await;
+  refresh_all("Swarm", swarms, deadline, |swarm| {
+    let hosted = hosted.remove(&swarm.id).unwrap_or_default();
+    async move {
+      refresh_swarm_cache_with(&swarm, false, Some(hosted))
+        .await
+        .then_some(swarm.id)
+    }
+  })
+  .await;
 }
 
-/// Makes sure cache for swarm doesn't update too frequently / simultaneously.
-/// If forced, will still block against simultaneous update.
-fn refresh_swarm_cache_controller()
--> &'static CloneCache<String, Arc<Mutex<i64>>> {
-  static CACHE: OnceLock<CloneCache<String, Arc<Mutex<i64>>>> =
-    OnceLock::new();
-  CACHE.get_or_init(Default::default)
+fn swarm_refresh_gate() -> &'static RefreshGate {
+  static GATE: OnceLock<RefreshGate> = OnceLock::new();
+  GATE.get_or_init(RefreshGate::new)
+}
+
+/// Forgets a deleted Swarm's refreshes.
+pub async fn forget_swarm(id: &str) {
+  swarm_refresh_gate().forget(id).await
 }
 
 /// The background loop will call this with force: false,
 /// which exits early if the lock is busy or it was completed too recently.
 /// If force is true, it will wait on simultaneous calls, and will
 /// ignore the restriction on being completed too recently.
-pub async fn refresh_swarm_cache(swarm: &Swarm, force: bool) {
-  // Concurrency controller to ensure it isn't done too often
-  // when it happens in other contexts.
-  let controller = refresh_swarm_cache_controller()
-    .get_or_insert_default(&swarm.id)
-    .await;
-  let mut lock = match controller.try_lock() {
-    Ok(lock) => lock,
-    Err(_) if force => controller.lock().await,
-    Err(_) => return,
+/// Returns whether it refreshed the status, rather than returning
+/// early.
+pub async fn refresh_swarm_cache(swarm: &Swarm, force: bool) -> bool {
+  refresh_swarm_cache_with(swarm, force, None).await
+}
+
+/// [refresh_swarm_cache], with the Stacks / Deployments of the Swarm
+/// `hosted` already read for the monitoring tick, or `None` to read
+/// them.
+async fn refresh_swarm_cache_with(
+  swarm: &Swarm,
+  force: bool,
+  hosted: Option<HostedResources>,
+) -> bool {
+  let Some(_gate) =
+    swarm_refresh_gate().enter(&swarm.id, force).await
+  else {
+    return false;
   };
 
-  let now = komodo_timestamp();
-
-  // early return if called again sooner than 1s.
-  if !force && *lock > now - 1_000 {
-    return;
-  }
-
-  *lock = now;
-
-  let resources = RefreshCacheResources::load_swarm(swarm).await;
+  let resources = match hosted {
+    Some(hosted) => hosted,
+    None => HostedResources::of_swarm(swarm).await,
+  };
 
   if swarm.config.server_ids.is_empty() {
     resources.insert_status_unknown().await;
@@ -130,7 +125,7 @@ pub async fn refresh_swarm_cache(swarm: &Swarm, force: bool) {
         .into(),
       )
       .await;
-    return;
+    return true;
   }
 
   let res = swarm_request(&swarm.config.server_ids, PollSwarmStatus {})
@@ -164,7 +159,7 @@ pub async fn refresh_swarm_cache(swarm: &Swarm, force: bool) {
           .into(),
         )
         .await;
-      return;
+      return true;
     }
   };
 
@@ -201,4 +196,5 @@ pub async fn refresh_swarm_cache(swarm: &Swarm, force: bool) {
       .into(),
     )
     .await;
+  true
 }

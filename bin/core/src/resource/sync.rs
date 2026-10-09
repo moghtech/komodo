@@ -3,27 +3,20 @@ use database::encryption::FieldId;
 use database::mongo_indexed::doc;
 use database::mungos::mongodb::Collection;
 use formatting::format_serror;
-use komodo_client::{
-  api::write::RefreshResourceSyncPending,
-  entities::{
-    Operation, ResourceTarget, ResourceTargetVariant,
-    komodo_timestamp,
-    permission::PermissionLevel,
-    repo::Repo,
-    resource::Resource,
-    sync::*,
-    update::Update,
-    user::{User, sync_user},
-  },
+use komodo_client::entities::{
+  Operation, ResourceTarget, ResourceTargetVariant, komodo_timestamp,
+  permission::PermissionLevel, repo::Repo, resource::Resource,
+  sync::*, update::Update, user::User,
 };
-use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
   encryption::RESOURCE_SYNC_WEBHOOK_SECRET,
-  helpers::repo_link,
   permission::get_check_permissions,
-  state::{action_states, all_resources_cache, db_client},
+  state::{action_states, db_client},
+};
+
+use super::git_source::{
+  GitSource, ListedGitSource, listed_git_source,
 };
 
 impl super::KomodoResource for ResourceSync {
@@ -63,6 +56,15 @@ impl super::KomodoResource for ResourceSync {
     &db_client().resource_syncs
   }
 
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.syncs
+  }
+
   async fn to_list_item(
     resource_sync: Resource<Self::Config, Self::Info>,
   ) -> Self::ListItem {
@@ -70,32 +72,21 @@ impl super::KomodoResource for ResourceSync {
       get_resource_sync_state(&resource_sync.id, &resource_sync.info)
         .await;
 
-    let default_git = (
-      resource_sync.config.git_provider,
-      resource_sync.config.repo,
-      resource_sync.config.branch,
-      resource_sync.config.git_https,
-      String::new(),
+    let ListedGitSource {
+      git_provider,
+      repo,
+      branch,
+      repo_link,
+      linked_repo_name,
+    } = listed_git_source(
+      &resource_sync.config.linked_repo,
+      GitSource {
+        git_provider: resource_sync.config.git_provider,
+        repo: resource_sync.config.repo,
+        branch: resource_sync.config.branch,
+        git_https: resource_sync.config.git_https,
+      },
     );
-    let (git_provider, repo, branch, git_https, linked_repo_name) =
-      if resource_sync.config.linked_repo.is_empty() {
-        default_git
-      } else {
-        all_resources_cache()
-          .load()
-          .repos
-          .get(&resource_sync.config.linked_repo)
-          .map(|r| {
-            (
-              r.config.git_provider.clone(),
-              r.config.repo.clone(),
-              r.config.branch.clone(),
-              r.config.git_https,
-              r.name.clone(),
-            )
-          })
-          .unwrap_or(default_git)
-      };
 
     ResourceSyncListItem {
       name: resource_sync.name,
@@ -109,12 +100,7 @@ impl super::KomodoResource for ResourceSync {
         managed: resource_sync.config.managed,
         linked_repo: resource_sync.config.linked_repo,
         linked_repo_name,
-        repo_link: repo_link(
-          &git_provider,
-          &repo,
-          &branch,
-          git_https,
-        ),
+        repo_link,
         git_provider,
         repo,
         branch,
@@ -157,17 +143,11 @@ impl super::KomodoResource for ResourceSync {
     created: &Resource<Self::Config, Self::Info>,
     update: &mut Update,
   ) -> anyhow::Result<()> {
-    if let Err(e) = (RefreshResourceSyncPending {
-      sync: created.id.clone(),
-    })
-    .resolve(&WriteArgs {
-      user: sync_user().to_owned(),
-    })
-    .await
+    if let Err(e) = super::refresh_sync_pending(created.clone()).await
     {
       update.push_error_log(
         "Refresh sync pending",
-        format_serror(&e.error.context("The sync pending cache has failed to refresh. This is likely due to a misconfiguration of the sync").into())
+        format_serror(&e.context("The sync pending cache has failed to refresh. This is likely due to a misconfiguration of the sync").into())
       );
     };
     Ok(())

@@ -1,53 +1,48 @@
-use std::{
-  collections::HashSet,
-  sync::{Arc, OnceLock},
-  time::Duration,
-};
+use std::{collections::HashSet, sync::OnceLock, time::Duration};
 
 use async_timing_util::{
   Timelength, get_timelength_in_ms, wait_until_timelength,
 };
-use database::mungos::{find::find_collect, mongodb::bson::doc};
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use helpers::insert_stacks_status_unknown;
+use futures_util::{
+  StreamExt as _,
+  stream::{self, FuturesUnordered},
+};
 use komodo_client::entities::{
-  deployment::Deployment,
   komodo_timestamp, optional_string,
   repo::Repo,
   server::{Server, ServerState},
-  stack::Stack,
   stats::SystemStats,
-  swarm::Swarm,
 };
-use mogh_cache::CloneCache;
+use mogh_cache::{CacheEntry, TimeoutCache};
 use mogh_error::Serror;
 use periphery_client::api::{
   self, git::GetLatestCommit, poll::PollStatusResponse,
 };
-use tokio::sync::Mutex;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::{
   config::monitoring_interval,
   helpers::periphery_client,
   monitor::{alert::check_alerts, record::record_server_stats},
+  periphery::PeripheryClient,
+  resource,
   state::{
-    CachedRepoStatus, db_client, deployment_status_cache,
-    periphery_connections, repo_status_cache,
+    CachedRepoStatus, deployment_status_cache, periphery_connections,
+    repo_status_cache,
   },
 };
 
-use self::helpers::{
-  insert_deployments_status_unknown, insert_repos_status_unknown,
-  insert_server_status,
-};
+use self::{helpers::insert_server_status, hosted::HostedResources};
 
 mod alert;
 mod helpers;
+mod hosted;
 mod record;
 mod resources;
 mod swarm;
 
-pub use swarm::refresh_swarm_cache;
+pub use hosted::read_hosted_stacks;
+pub use swarm::{forget_swarm, refresh_swarm_cache};
 
 const ADDITIONAL_MS: u128 = 500;
 
@@ -87,30 +82,55 @@ fn spawn_server_monitoring_loop() {
 }
 
 /// Refreshes every Server, waiting up to `deadline`. Returns the
-/// Servers refreshed in time. The ones still refreshing go on in the
-/// background, and the next ticks skip them until they finish.
+/// Servers refreshed in time.
 async fn refresh_all_server_cache(
   deadline: Duration,
 ) -> HashSet<String> {
-  let servers =
-    match find_collect(&db_client().servers, None, None).await {
-      Ok(servers) => servers,
-      Err(e) => {
-        error!(
-          "Failed to get server list (refresh server cache) | {e:#}"
-        );
-        return HashSet::new();
-      }
-    };
-  let mut refreshes = servers
+  let servers = match resource::list_all_resources_skipping_invalid::<
+    Server,
+  >(None)
+  .await
+  {
+    Ok(servers) => servers,
+    Err(e) => {
+      error!(
+        "Failed to get server list (refresh server cache) | {e:#}"
+      );
+      return HashSet::new();
+    }
+  };
+  // What the refreshes read of the Stacks / Deployments / Repos, for
+  // every Server at once.
+  let mut hosted = HostedResources::of_every_server().await;
+  refresh_all("Server", servers, deadline, |server| {
+    let hosted = hosted.remove(&server.id).unwrap_or_default();
+    async move {
+      refresh_server_cache_with(&server, false, Some(hosted))
+        .await
+        .then_some(server.id)
+    }
+  })
+  .await
+}
+
+/// Refreshes each of the `items` (Servers / Swarms) in a task of its
+/// own, waiting up to `deadline`, so that one slow one (eg. a hung
+/// Docker daemon) doesn't hold up the rest. Returns the ids `refresh`
+/// returned in time: of those it refreshed rather than skipped. The
+/// ones still refreshing go on in the background, and the next ticks
+/// skip them until they finish (they hold their [RefreshGate]).
+async fn refresh_all<T, F>(
+  what: &str,
+  items: Vec<T>,
+  deadline: Duration,
+  mut refresh: impl FnMut(T) -> F,
+) -> HashSet<String>
+where
+  F: Future<Output = Option<String>> + Send + 'static,
+{
+  let mut refreshes = items
     .into_iter()
-    .map(|server| {
-      tokio::spawn(async move {
-        refresh_server_cache(&server, false)
-          .await
-          .then_some(server.id)
-      })
-    })
+    .map(|item| tokio::spawn(refresh(item)))
     .collect::<FuturesUnordered<_>>();
   let mut refreshed = HashSet::new();
   let all = async {
@@ -122,20 +142,68 @@ async fn refresh_all_server_cache(
   };
   if tokio::time::timeout(deadline, all).await.is_err() {
     warn!(
-      "Server monitoring | {} Server(s) still refreshing after {deadline:?}, checking the others",
+      "{what} monitoring | {} {what}(s) still refreshing after {deadline:?}, moving on",
       refreshes.len()
     );
   }
   refreshed
 }
 
-/// Makes sure cache for server doesn't update too frequently / simultaneously.
-/// If forced, will still block against simultaneous update.
-fn refresh_server_cache_controller()
--> &'static CloneCache<String, Arc<Mutex<i64>>> {
-  static CACHE: OnceLock<CloneCache<String, Arc<Mutex<i64>>>> =
-    OnceLock::new();
-  CACHE.get_or_init(Default::default)
+/// Keeps the status refreshes of each Server (or Swarm) one at a
+/// time, and the background ones to one a second: the monitoring
+/// loop skips a Server whose refresh is in progress or started less
+/// than a second ago, while a forced refresh (eg. right after a
+/// deploy) waits for the one in progress, then refreshes anyway.
+pub struct RefreshGate(TimeoutCache<String, ()>);
+
+/// Held for the length of a refresh, see [RefreshGate::enter].
+pub type RefreshGuard = OwnedMutexGuard<CacheEntry<()>>;
+
+impl RefreshGate {
+  fn new() -> RefreshGate {
+    RefreshGate(TimeoutCache::new(Duration::from_secs(1)))
+  }
+
+  /// Enters the refresh of `id`, for as long as the guard is held.
+  /// `None` when not `force`d and its refresh is in progress, or
+  /// started less than a second ago.
+  pub async fn enter(
+    &self,
+    id: &str,
+    force: bool,
+  ) -> Option<RefreshGuard> {
+    let entry = self.0.get_lock(id.to_string()).await;
+    let mut guard = match entry.clone().try_lock_owned() {
+      Ok(guard) => guard,
+      Err(_) if force => entry.lock_owned().await,
+      Err(_) => return None,
+    };
+    if !force && guard.is_fresh() {
+      return None;
+    }
+    // From its start: the next background refresh
+    // goes ahead a second after this one started.
+    guard.set(&Ok(()));
+    Some(guard)
+  }
+
+  /// Forgets a deleted Server / Swarm. One whose refresh is still in
+  /// progress is pruned once its result is stale.
+  pub async fn forget(&self, id: &str) {
+    if !self.0.remove(&id.to_string()).await {
+      self.0.prune().await;
+    }
+  }
+}
+
+fn server_refresh_gate() -> &'static RefreshGate {
+  static GATE: OnceLock<RefreshGate> = OnceLock::new();
+  GATE.get_or_init(RefreshGate::new)
+}
+
+/// Forgets a deleted Server's refreshes.
+pub async fn forget_server(id: &str) {
+  server_refresh_gate().forget(id).await
 }
 
 /// The background loop will call this with force: false,
@@ -155,28 +223,31 @@ pub fn refresh_server_cache(
   server: &Server,
   force: bool,
 ) -> impl Future<Output = bool> + Send + '_ {
+  refresh_server_cache_with(server, force, None)
+}
+
+/// [refresh_server_cache], with the Stacks / Deployments / Repos of
+/// the Server `hosted` already read for the monitoring tick, or `None`
+/// to read them.
+#[allow(clippy::manual_async_fn)]
+fn refresh_server_cache_with(
+  server: &Server,
+  force: bool,
+  hosted: Option<HostedResources>,
+) -> impl Future<Output = bool> + Send + '_ {
   async move {
-    // Concurrency controller to ensure it isn't done too often
-    // when it happens in other contexts.
-    let controller = refresh_server_cache_controller()
-      .get_or_insert_default(&server.id)
-      .await;
-    let mut lock = match controller.try_lock() {
-      Ok(lock) => lock,
-      Err(_) if force => controller.lock().await,
-      Err(_) => return false,
+    let Some(_gate) =
+      server_refresh_gate().enter(&server.id, force).await
+    else {
+      return false;
     };
 
     let now = komodo_timestamp();
 
-    // early return if called again sooner than 1s.
-    if !force && *lock > now - 1_000 {
-      return false;
-    }
-
-    *lock = now;
-
-    let resources = RefreshCacheResources::load_server(server).await;
+    let resources = match hosted {
+      Some(hosted) => hosted,
+      None => HostedResources::of_server(server).await,
+    };
 
     // Handle server disabled
     if !server.config.enabled {
@@ -282,102 +353,89 @@ pub fn refresh_server_cache(
     )
     .await;
 
-    let status_cache = repo_status_cache();
-    for repo in resources.repos {
-      let (latest_hash, latest_message) = periphery
+    refresh_repo_commits(&periphery, resources.repos, now).await;
+
+    true
+  }
+}
+
+/// How often the commit of a Repo's clone is read again when Komodo
+/// didn't Clone / Pull it since, to see changes made on the host.
+const REPO_COMMIT_RECHECK_MS: i64 = 5 * 60 * 1_000;
+
+/// How many Repos of a Server have their commit read at once.
+const REPO_COMMIT_CONCURRENCY: usize = 8;
+
+/// Reads the commit of each Repo's clone on the Server, a few at a
+/// time, when [repo_commit_stale]. It changes when the Repo is cloned
+/// or pulled, which Komodo records on the Repo, not on every tick:
+/// each read is a round trip and two git processes on the host,
+/// within the Server's refresh. A failed read keeps the last known
+/// commit, and is tried again next tick.
+async fn refresh_repo_commits(
+  periphery: &PeripheryClient,
+  repos: Vec<Repo>,
+  now: i64,
+) {
+  let status_cache = repo_status_cache();
+  stream::iter(repos)
+    .for_each_concurrent(REPO_COMMIT_CONCURRENCY, |repo| async move {
+      let cached = status_cache.get(&repo.id).await;
+      if !repo_commit_stale(
+        cached.as_deref(),
+        repo.info.last_pulled_at,
+        now,
+      ) {
+        return;
+      }
+      let commit = match periphery
         .request(GetLatestCommit {
           name: repo.name.clone(),
           path: optional_string(&repo.config.path),
         })
         .await
-        .ok()
-        .flatten()
-        .map(|c| (c.hash, c.message))
-        .unzip();
+      {
+        Ok(commit) => commit,
+        Err(e) => {
+          debug!(
+            "Failed to get the latest commit of Repo {} | {e:#}",
+            repo.name
+          );
+          return;
+        }
+      };
+      let (latest_hash, latest_message) =
+        commit.map(|c| (c.hash, c.message)).unzip();
       status_cache
         .insert(
           repo.id,
           CachedRepoStatus {
             latest_hash,
             latest_message,
+            checked_at: now,
+            pulled_at: repo.info.last_pulled_at,
           }
           .into(),
         )
         .await;
-    }
-    true
-  }
+    })
+    .await;
 }
 
-struct RefreshCacheResources {
-  stacks: Vec<Stack>,
-  deployments: Vec<Deployment>,
-  repos: Vec<Repo>,
-}
-
-impl RefreshCacheResources {
-  pub async fn load_server(server: &Server) -> Self {
-    // A Stack / Deployment with a Swarm is in Swarm mode even if it
-    // has a Server too: the Swarm's monitoring loop handles it.
-    let not_swarm = || {
-      doc! {
-        "config.server_id": &server.id,
-        "$or": [
-          { "config.swarm_id": "" },
-          { "config.swarm_id": { "$exists": false } },
-        ],
-      }
-    };
-    let (stacks, deployments, repos) = tokio::join!(
-      find_collect(&db_client().stacks, not_swarm(), None),
-      find_collect(&db_client().deployments, not_swarm(), None),
-      find_collect(
-        &db_client().repos,
-        doc! { "config.server_id": &server.id },
-        None,
-      ),
-    );
-
-    let stacks = stacks.inspect_err(|e|  error!("Failed to get stacks list from db (update server status cache) | server: {} | {e:#}", server.name)).unwrap_or_default();
-    let deployments =  deployments.inspect_err(|e| error!("Failed to get deployments list from db (update server status cache) | server : {} | {e:#}", server.name)).unwrap_or_default();
-    let repos = repos.inspect_err(|e|  error!("Failed to get repos list from db (update server status cache) | server: {} | {e:#}", server.name)).unwrap_or_default();
-
-    Self {
-      stacks,
-      deployments,
-      repos,
-    }
-  }
-
-  pub async fn load_swarm(swarm: &Swarm) -> Self {
-    let (stacks, deployments) = tokio::join!(
-      find_collect(
-        &db_client().stacks,
-        doc! { "config.swarm_id": &swarm.id },
-        None,
-      ),
-      find_collect(
-        &db_client().deployments,
-        doc! { "config.swarm_id": &swarm.id },
-        None,
-      ),
-    );
-
-    let stacks = stacks.inspect_err(|e|  error!("Failed to get stacks list from db (update swarm status cache) | swarm: {} | {e:#}", swarm.name)).unwrap_or_default();
-    let deployments =  deployments.inspect_err(|e| error!("Failed to get deployments list from db (update swarm status cache) | swarm : {} | {e:#}", swarm.name)).unwrap_or_default();
-
-    Self {
-      stacks,
-      deployments,
-      repos: Default::default(),
-    }
-  }
-
-  pub async fn insert_status_unknown(self) {
-    insert_stacks_status_unknown(self.stacks).await;
-    insert_deployments_status_unknown(self.deployments).await;
-    insert_repos_status_unknown(self.repos).await;
-  }
+/// Whether the cached commit of a Repo's clone is to be read again:
+/// never read, Cloned / Pulled by Komodo since, or read over
+/// [REPO_COMMIT_RECHECK_MS] ago.
+fn repo_commit_stale(
+  cached: Option<&CachedRepoStatus>,
+  last_pulled_at: i64,
+  now: i64,
+) -> bool {
+  let Some(cached) = cached else {
+    return true;
+  };
+  cached.checked_at == 0
+    || cached.pulled_at != last_pulled_at
+    || now - cached.checked_at >= REPO_COMMIT_RECHECK_MS
 }
 
 fn filter_volumes(
@@ -395,4 +453,84 @@ fn filter_volumes(
         .any(|mount| disk.mount.starts_with(mount))
   });
   stats
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A Server's refreshes go one at a time, the background ones at
+  /// most once a second, while forced ones wait for the one in
+  /// progress and then go ahead.
+  #[tokio::test(start_paused = true)]
+  async fn refreshes_go_one_at_a_time_and_once_a_second() {
+    let gate = RefreshGate::new();
+    let first = gate.enter("s", false).await;
+    assert!(first.is_some());
+    // In progress: the loop skips it, other Servers go on.
+    assert!(gate.enter("s", false).await.is_none());
+    assert!(gate.enter("other", false).await.is_some());
+    // A forced refresh waits for it.
+    assert!(
+      tokio::time::timeout(
+        Duration::from_millis(100),
+        gate.enter("s", true)
+      )
+      .await
+      .is_err()
+    );
+    drop(first);
+    // Started less than a second ago: skipped, unless forced.
+    assert!(gate.enter("s", false).await.is_none());
+    assert!(gate.enter("s", true).await.is_some());
+    tokio::time::advance(Duration::from_millis(1_001)).await;
+    assert!(gate.enter("s", false).await.is_some());
+  }
+
+  /// A deleted Server / Swarm leaves nothing behind, also when its
+  /// refresh was in progress at the delete.
+  #[tokio::test(start_paused = true)]
+  async fn deleted_servers_are_forgotten() {
+    let gate = RefreshGate::new();
+    drop(gate.enter("deleted", false).await);
+    assert_eq!(gate.0.len().await, 1);
+    gate.forget("deleted").await;
+    assert!(gate.0.is_empty().await);
+
+    let refreshing = gate.enter("busy", false).await;
+    gate.forget("busy").await;
+    assert_eq!(gate.0.len().await, 1);
+    drop(refreshing);
+    tokio::time::advance(Duration::from_millis(1_001)).await;
+    gate.forget("busy").await;
+    assert!(gate.0.is_empty().await);
+  }
+
+  #[test]
+  fn repo_commits_are_read_again_only_when_stale() {
+    let now = 10 * REPO_COMMIT_RECHECK_MS;
+    let read = |checked_at, pulled_at| CachedRepoStatus {
+      latest_hash: Some(String::from("abc123")),
+      checked_at,
+      pulled_at,
+      ..Default::default()
+    };
+    // Never read, or unknown (the Server was unreachable).
+    assert!(repo_commit_stale(None, 0, now));
+    assert!(repo_commit_stale(
+      Some(&CachedRepoStatus::default()),
+      0,
+      now
+    ));
+    // Read on the last tick, not pulled since.
+    assert!(!repo_commit_stale(Some(&read(now - 15_000, 7)), 7, now));
+    // Cloned / Pulled by Komodo since.
+    assert!(repo_commit_stale(Some(&read(now - 15_000, 7)), 8, now));
+    // Due for the recheck.
+    assert!(repo_commit_stale(
+      Some(&read(now - REPO_COMMIT_RECHECK_MS, 7)),
+      7,
+      now
+    ));
+  }
 }

@@ -12,8 +12,15 @@ use komodo_client::entities::{
   update::Log,
 };
 
-use crate::helpers::validations::contained_path;
+use crate::helpers::validations::{
+  contained_path, read_capped_file_blocking,
+};
 
+/// Reads the resource files of a repo / files on host Sync at its
+/// `resource_path` (files and directories, relative to `root_path`).
+/// A path which can't be read is a file error, and so is an empty
+/// `resource_path`: it reads nothing, which a delete pass would take
+/// as "nothing is declared" (K3-3).
 pub fn read_resources(
   root_path: &Path,
   resource_path: &[String],
@@ -23,6 +30,19 @@ pub fn read_resources(
   file_errors: &mut Vec<SyncFileContents>,
 ) -> anyhow::Result<ResourcesToml> {
   let mut resources = ResourcesToml::default();
+
+  if resource_path.is_empty() {
+    file_errors.push(SyncFileContents {
+      resource_path: String::new(),
+      path: String::from("resource_path"),
+      contents: format_serror(&anyhow!(NO_RESOURCE_PATH).into()),
+    });
+    logs.push(Log::error(
+      "Read remote resources",
+      format!("{}: {NO_RESOURCE_PATH}", colored("ERROR", Color::Red)),
+    ));
+    return Ok(resources);
+  }
 
   for resource_path in resource_path {
     let resource_path = resource_path
@@ -128,6 +148,12 @@ pub fn read_resources(
   Ok(resources)
 }
 
+const NO_RESOURCE_PATH: &str = "No resource path is configured, so \
+  no resource file is read. Set 'resource_path' to the files and / or \
+  directories holding the resource files, relative to the repo root \
+  (or for files on host, to the Sync's directory under the \
+  'sync_directory' of Core).";
+
 /// Use when incoming resource path is a file.
 fn read_resource_file(
   root_path: &Path,
@@ -151,8 +177,8 @@ fn read_resource_file(
   // Also checks the files found walking a directory,
   // which can be symlinks out of the root.
   let full_path = contained_path(root_path, &relative_path)?;
-  let contents = std::fs::read_to_string(&full_path)
-    .context("failed to read file contents")?;
+  // Only a regular file up to 1 MiB is read.
+  let contents = read_capped_file_blocking(&full_path)?;
 
   files.push(SyncFileContents {
     resource_path: resource_path
@@ -418,5 +444,89 @@ mod tests {
     assert!(!reported.contains("elsewhere"), "{reported}");
 
     fs::remove_dir_all(&base).unwrap();
+  }
+
+  /// A repo / files on host Sync without a resource path reads
+  /// nothing: a file error, so neither RunSync nor the pending view
+  /// take it as "nothing declared" (K3-3).
+  #[test]
+  fn an_empty_resource_path_is_a_file_error() {
+    let root = std::env::temp_dir()
+      .join(format!("komodo-sync-no-path-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("resources.toml"), variable("A")).unwrap();
+
+    let (mut logs, mut files, mut file_errors) =
+      (Vec::new(), Vec::new(), Vec::new());
+    let read = read_resources(
+      &root,
+      &[],
+      &[],
+      &mut logs,
+      &mut files,
+      &mut file_errors,
+    )
+    .unwrap();
+
+    assert!(read.variables.is_empty());
+    assert!(files.is_empty());
+    assert_eq!(file_errors.len(), 1, "{file_errors:?}");
+    assert!(
+      file_errors[0].contents.contains("resource_path"),
+      "{:?}",
+      file_errors[0]
+    );
+    assert!(logs.iter().any(|log| !log.success), "{logs:?}");
+
+    fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn resource_files_over_the_cap_are_not_read() {
+    use git::MAX_READ_FILE_BYTES;
+
+    let root = std::env::temp_dir()
+      .join(format!("komodo-sync-cap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let resources = root.join("resources");
+    fs::create_dir_all(&resources).unwrap();
+    fs::write(resources.join("a.toml"), variable("A")).unwrap();
+    // A valid resource file, padded past the cap with a comment.
+    let mut big = variable("BIG");
+    big.push('#');
+    big.push_str(&"x".repeat(MAX_READ_FILE_BYTES as usize));
+    fs::write(resources.join("big.toml"), &big).unwrap();
+    fs::write(root.join("big.toml"), &big).unwrap();
+
+    let (mut logs, mut files, mut file_errors) =
+      (Vec::new(), Vec::new(), Vec::new());
+    let read = read_resources(
+      &root,
+      &[String::from("resources"), String::from("big.toml")],
+      &[],
+      &mut logs,
+      &mut files,
+      &mut file_errors,
+    )
+    .unwrap();
+
+    // The directory's other file is still read.
+    let names = read
+      .variables
+      .iter()
+      .map(|v| v.name.as_str())
+      .collect::<Vec<_>>();
+    assert_eq!(names, ["A"]);
+    assert_eq!(files.len(), 1);
+    // Both big files (in the directory, and as a resource path)
+    // are reported, by size.
+    assert_eq!(file_errors.len(), 2, "{file_errors:?}");
+    for error in &file_errors {
+      assert!(error.contents.contains("big.toml"), "{error:?}");
+      assert!(error.contents.contains("(1 MiB)"), "{error:?}");
+    }
+
+    fs::remove_dir_all(&root).unwrap();
   }
 }

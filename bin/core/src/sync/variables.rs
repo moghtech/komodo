@@ -11,9 +11,12 @@ use komodo_client::{
 };
 use mogh_resolver::Resolve;
 
-use crate::{api::write::WriteArgs, helpers::query::list_variables};
+use crate::{
+  api::write::WriteArgs, helpers::mask::mask_variable_value,
+  variables::list_variables,
+};
 
-use super::toml::TOML_PRETTY_OPTIONS;
+use super::{execute::UpdatesLog, toml::TOML_PRETTY_OPTIONS};
 
 pub fn variable_to_toml(
   variable: &Variable,
@@ -35,18 +38,6 @@ fn variable_to_masked_toml(
   let mut variable = variable.clone();
   variable.value = mask_variable_value(&variable.value);
   variable_to_toml(&variable)
-}
-
-/// A secret Variable value masked as the [REDACTED] placeholder,
-/// rather than a mask of the same length, so the length isn't shown.
-/// Contents with the placeholder applied in a sync keep the current
-/// value (see [is_redacted]).
-pub fn mask_variable_value(value: &str) -> String {
-  if value.is_empty() {
-    String::new()
-  } else {
-    REDACTED.to_string()
-  }
 }
 
 pub struct ToUpdateItem {
@@ -205,24 +196,22 @@ fn update_for_execution(
     .then_some(item)
 }
 
+/// Creates / updates the Variables. The deletes are a pass of their
+/// own ([run_deletes]), held back with the others after a failure.
 pub async fn run_updates(
   to_create: Vec<Variable>,
   to_update: Vec<ToUpdateItem>,
-  to_delete: Vec<String>,
-) -> Option<Log> {
-  if to_create.is_empty()
-    && to_update.is_empty()
-    && to_delete.is_empty()
-  {
-    return None;
+) -> UpdatesLog {
+  if to_create.is_empty() && to_update.is_empty() {
+    return UpdatesLog::default();
   }
 
-  let mut has_error = false;
+  let mut failures = 0;
   let mut log = String::from("running updates on Variables");
 
   for variable in to_create {
     if is_redacted(&variable) {
-      has_error = true;
+      failures += 1;
       log.push_str(&format!(
         "\n{}: skipped creating variable '{}', its value is the redacted placeholder. Set the value to create it.",
         colored("ERROR", Color::Red),
@@ -241,7 +230,7 @@ pub async fn run_updates(
     })
     .await
     {
-      has_error = true;
+      failures += 1;
       log.push_str(&format!(
         "\n{}: failed to create variable '{}' | {:#}",
         colored("ERROR", Color::Red),
@@ -277,7 +266,7 @@ pub async fn run_updates(
       )
       .await;
     if secret_failed {
-      has_error = true;
+      failures += 1;
     }
     if update_value && secret_failed {
       // Updating the value now would store and log it unmasked.
@@ -296,7 +285,7 @@ pub async fn run_updates(
       })
       .await
       {
-        has_error = true;
+        failures += 1;
         log.push_str(&format!(
           "\n{}: failed to update variable value for '{}' | {:#}",
           colored("ERROR", Color::Red),
@@ -322,7 +311,7 @@ pub async fn run_updates(
       })
       .await
       {
-        has_error = true;
+        failures += 1;
         log.push_str(&format!(
           "\n{}: failed to update variable description for '{}' | {:#}",
           colored("ERROR", Color::Red),
@@ -347,9 +336,22 @@ pub async fn run_updates(
       )
       .await
     {
-      has_error = true;
+      failures += 1;
     }
   }
+
+  UpdatesLog::new("Update Variables", log, failures)
+}
+
+/// Deletes the Variables the files no longer declare: in the delete
+/// pass of RunSync, after every create / update (none failed).
+pub async fn run_deletes(to_delete: Vec<String>) -> Option<Log> {
+  if to_delete.is_empty() {
+    return None;
+  }
+
+  let mut has_error = false;
+  let mut log = String::from("running deletes on Variables");
 
   for variable in to_delete {
     if let Err(e) = (DeleteVariable {
@@ -377,7 +379,7 @@ pub async fn run_updates(
     }
   }
 
-  let stage = "Update Variables";
+  let stage = "Delete Variables";
   Some(if has_error {
     Log::error(stage, log)
   } else {
@@ -528,21 +530,16 @@ mod tests {
     };
     assert!(proposed.starts_with("[[variable]]"), "{proposed}");
     assert!(proposed.contains(&masked), "{proposed}");
-
-    assert_eq!(mask_variable_value(""), "");
-    assert_eq!(mask_variable_value("x"), REDACTED);
   }
 
   #[tokio::test]
   async fn run_updates_skips_creating_a_redacted_value() {
-    // Skipped before any request is made.
-    let log = run_updates(
-      vec![variable(REDACTED, true)],
-      Vec::new(),
-      Vec::new(),
-    )
-    .await
-    .unwrap();
+    // Skipped before any request is made, a failure which holds
+    // the run's deletes back.
+    let UpdatesLog { log, failures } =
+      run_updates(vec![variable(REDACTED, true)], Vec::new()).await;
+    let log = log.unwrap();
+    assert_eq!(failures, 1);
     assert!(!log.success);
     assert!(
       log.stdout.contains("skipped creating")

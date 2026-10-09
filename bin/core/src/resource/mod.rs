@@ -13,7 +13,10 @@ use database::{
     find::find_collect,
     mongodb::{
       Collection,
-      bson::{Document, doc, oid::ObjectId, to_document},
+      bson::{
+        Document, RawDocument, RawDocumentBuf, doc, oid::ObjectId,
+        to_document,
+      },
       options::FindOptions,
     },
   },
@@ -22,7 +25,7 @@ use formatting::format_serror;
 use futures_util::{TryStreamExt, future::join_all};
 use indexmap::IndexSet;
 use komodo_client::{
-  api::{read::ExportResourcesToToml, write::CreateTag},
+  api::read::ExportResourcesToToml,
   entities::{
     Operation, ResourceTarget, ResourceTargetVariant,
     komodo_timestamp,
@@ -39,20 +42,22 @@ use komodo_client::{
   parsers::parse_string_list,
 };
 use mogh_error::AddStatusCodeError;
-use mogh_resolver::Resolve;
 use partial_derive2::{Diff, MaybeNone, PartialDiff};
 use reqwest::StatusCode;
 use serde::{Serialize, de::DeserializeOwned};
 
+use self::toml_export::{
+  ExportSecrets, export_resources_toml_string,
+};
 use crate::{
-  api::{
-    read::toml::{ExportSecrets, export_resources_toml_string},
-    write::WriteArgs,
-  },
   helpers::{
     create_permission, flatten_document,
-    query::{get_tag, id_or_name_filter},
-    status::{NotFoundContext as _, bad_request, unmark_not_found},
+    matcher::Matcher,
+    query::{StateRuns, create_tag, get_tag, id_or_name_filter},
+    status::{
+      NotFound, NotFoundContext as _, bad_request, conflict,
+      conflict_on_duplicate, is_duplicate_key, unmark_not_found,
+    },
     update::{add_update, make_update},
   },
   permission::{get_check_permissions, list_resources_for_user},
@@ -61,12 +66,15 @@ use crate::{
 };
 
 pub mod secrets;
+pub mod toml_export;
 
 mod action;
 mod alerter;
 mod build;
 mod builder;
 mod deployment;
+mod git_source;
+mod host;
 mod procedure;
 mod refresh;
 mod repo;
@@ -76,29 +84,53 @@ mod swarm;
 mod sync;
 
 pub use action::{
-  refresh_action_state_cache, spawn_action_state_refresh_loop,
+  ACTION_LAST_RUNS, set_action_state, spawn_action_state_refresh_loop,
 };
 pub use build::{
-  get_build_state, refresh_build_state_cache,
+  detach_build_update, get_build_state, set_build_state,
   spawn_build_state_refresh_loop,
 };
 pub use deployment::setup_deployment_execution;
 pub use procedure::{
-  refresh_procedure_state_cache, refused_stage,
+  PROCEDURE_LAST_RUNS, refused_stage, set_procedure_state,
   spawn_procedure_state_refresh_loop,
 };
 pub use refresh::{
-  refresh_all_resources_cache,
-  spawn_all_resources_cache_refresh_loop,
+  get_on_host_periphery, refresh_all_resources_cache,
+  refresh_build_cache, refresh_repo_cache, refresh_stack_cache,
+  refresh_sync_pending, spawn_all_resources_cache_refresh_loop,
   spawn_resource_refresh_loop,
 };
 pub use repo::{
-  get_repo_state, refresh_repo_state_cache,
+  detach_linked_repo, get_repo_state, set_repo_state,
   spawn_repo_state_refresh_loop,
 };
-pub use server::{rotate_server_keys, update_server_public_key};
+pub use server::{
+  ServerKeyRotation, key_rotation_lock, promote_pending_public_key,
+  rotate_server_keys, update_server_public_key,
+};
+
+/// Every resource's [StateRuns]: the Updates which the resource
+/// states and last run times are read from. Update pruning keeps
+/// these ([crate::helpers::prune]).
+pub const STATE_RUNS: [&StateRuns; 8] = [
+  &build::BUILD_RUNS,
+  &build::BUILD_CANCELS,
+  &repo::REPO_RUNS,
+  &repo::REPO_CANCELS,
+  &action::ACTION_RUNS,
+  &action::ACTION_LAST_RUNS,
+  &procedure::PROCEDURE_RUNS,
+  &procedure::PROCEDURE_LAST_RUNS,
+];
 
 /// Implement on each Komodo resource for common methods
+/// A resource of type `T`, as the database and the caches hold it.
+pub type CachedResource<T> = Resource<
+  <T as KomodoResource>::Config,
+  <T as KomodoResource>::Info,
+>;
+
 pub trait KomodoResource {
   type ListItem: Serialize + Send;
   type Config: Clone
@@ -134,6 +166,13 @@ pub trait KomodoResource {
   fn resource_target(id: impl Into<String>) -> ResourceTarget;
 
   fn coll() -> &'static Collection<Resource<Self::Config, Self::Info>>;
+
+  /// The resources of this type in the all resources cache
+  /// ([crate::state::all_resources_cache]), reloaded after every
+  /// write and every 15 s: to read many of them without the database.
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &HashMap<String, Resource<Self::Config, Self::Info>>;
 
   async fn to_list_item(
     resource: Resource<Self::Config, Self::Info>,
@@ -257,20 +296,53 @@ pub trait KomodoResource {
   ) -> anyhow::Result<()>;
 }
 
+tokio::task_local! {
+  /// Set (see [with_deferred_cache_refresh]) around a bulk writer's
+  /// writes, eg. one RunSync pass.
+  static DEFERRED_CACHE_REFRESH: ();
+}
+
+/// Runs `writes` with the all resources cache reload which each
+/// create / update / rename / delete otherwise ends with deferred, and
+/// reloads the cache once after them. A bulk writer such as RunSync
+/// writes resources one by one, and a full reload of every resource
+/// collection per write made it quadratic in the number of resources.
+/// The single writes resolve the names they need from the database,
+/// so they don't depend on the cache being fresh in between.
+pub async fn with_deferred_cache_refresh<F: Future>(
+  writes: F,
+) -> F::Output {
+  let res = DEFERRED_CACHE_REFRESH.scope((), writes).await;
+  refresh_all_resources_cache().await;
+  res
+}
+
+/// Ends a single resource write: reloads the all resources cache,
+/// unless a bulk writer deferred it.
+async fn refresh_cache_after_write() {
+  if !cache_refresh_deferred() {
+    refresh_all_resources_cache().await;
+  }
+}
+
+/// Whether the current task runs inside [with_deferred_cache_refresh].
+fn cache_refresh_deferred() -> bool {
+  DEFERRED_CACHE_REFRESH.try_with(|_| ()).is_ok()
+}
+
 // Methods
 
 // ======
 // GET
 // ======
 
+/// The resource the request names by its id or name: `404` when
+/// there is none, `400` for an empty name / id (which names nothing).
 pub async fn get<T: KomodoResource>(
   id_or_name: &str,
 ) -> anyhow::Result<Resource<T::Config, T::Info>> {
   if id_or_name.is_empty() {
-    return Err(anyhow!(
-      "Cannot find {} with empty name / id",
-      T::resource_type()
-    ));
+    return Err(bad_request(empty_name_or_id::<T>()));
   }
   T::coll()
     .find_one(id_or_name_filter(id_or_name))
@@ -286,11 +358,18 @@ pub async fn get<T: KomodoResource>(
 
 /// [get] for an id stored on another resource, eg. a Stack's
 /// `linked_repo`, rather than one the request names: a missing one
-/// is no `404` ([unmark_not_found]).
+/// is no `404` ([unmark_not_found]), an empty one no `400`.
 pub async fn get_stored<T: KomodoResource>(
   id: &str,
 ) -> anyhow::Result<Resource<T::Config, T::Info>> {
+  if id.is_empty() {
+    return Err(anyhow!(empty_name_or_id::<T>()));
+  }
   get::<T>(id).await.map_err(unmark_not_found)
+}
+
+fn empty_name_or_id<T: KomodoResource>() -> String {
+  format!("Cannot find {} with empty name / id", T::resource_type())
 }
 
 // ======
@@ -504,24 +583,14 @@ pub async fn list_full_for_user_using_pattern<T: KomodoResource>(
   let patterns = parse_string_list(pattern);
   let mut names = HashSet::<String>::new();
 
-  for pattern in patterns {
-    if pattern.starts_with('\\') && pattern.ends_with('\\') {
-      let regex = regex::Regex::new(&pattern[1..(pattern.len() - 1)])
-        .context("Regex matching string invalid")?;
-      for resource in &resources {
-        if regex.is_match(&resource.name) {
-          names.insert(resource.name.clone());
-        }
-      }
-    } else {
-      let wildcard = wildcard::Wildcard::new(pattern.as_bytes())
-        .context("Wildcard matching string invalid")?;
-      for resource in &resources {
-        if wildcard.is_match(resource.name.as_bytes()) {
-          names.insert(resource.name.clone());
-        }
-      }
-    };
+  for pattern in &patterns {
+    let matcher = Matcher::new(pattern)?;
+    names.extend(
+      resources
+        .iter()
+        .filter(|resource| matcher.is_match(&resource.name))
+        .map(|resource| resource.name.clone()),
+    );
   }
 
   Ok(
@@ -600,11 +669,8 @@ pub async fn get_id_to_resource_map<T: KomodoResource>(
   id_to_tags: &HashMap<String, Tag>,
   match_tags: &[String],
 ) -> anyhow::Result<IdResourceMap<T>> {
-  let res = find_collect(T::coll(), None, None)
-    .await
-    .with_context(|| {
-      format!("Failed to pull {}s from mongo", T::resource_type())
-    })?
+  let res = list_all_resources_skipping_invalid::<T>(None)
+    .await?
     .into_iter()
     .filter(|resource| {
       include_resource_by_tags(&resource.tags, id_to_tags, match_tags)
@@ -612,6 +678,77 @@ pub async fn get_id_to_resource_map<T: KomodoResource>(
     .map(|r| (r.id.clone(), r))
     .collect();
   Ok(res)
+}
+
+/// Every resource of the type matching `filter`, for the background
+/// loops which go through a whole collection (monitoring, alert
+/// sends, the all resources cache, the refresh polling). A document
+/// which fails to deserialize (hand edited, or written by a newer
+/// Core before a downgrade) is logged and skipped: failing the whole
+/// read would stop the loop for every resource of the type, on every
+/// tick.
+pub async fn list_all_resources_skipping_invalid<
+  T: KomodoResource,
+>(
+  filter: impl Into<Option<Document>>,
+) -> anyhow::Result<Vec<Resource<T::Config, T::Info>>> {
+  find_skipping_invalid::<T, _>(filter, None).await
+}
+
+/// [list_all_resources_skipping_invalid], each resource read as `D`
+/// with the `projection`: the fields `D` reads (eg. what the status
+/// refresh needs of a Stack, not its compose files).
+pub async fn find_skipping_invalid<
+  T: KomodoResource,
+  D: DeserializeOwned,
+>(
+  filter: impl Into<Option<Document>>,
+  projection: impl Into<Option<Document>>,
+) -> anyhow::Result<Vec<D>> {
+  let mut cursor = T::coll()
+    .clone_with_type::<RawDocumentBuf>()
+    .find(filter.into().unwrap_or_default())
+    .with_options(
+      FindOptions::builder().projection(projection.into()).build(),
+    )
+    .await
+    .with_context(|| {
+      format!("Failed to query {}s on db", T::resource_type())
+    })?;
+  let mut resources = Vec::new();
+  while let Some(document) =
+    cursor.try_next().await.with_context(|| {
+      format!("Failed to read {}s from db", T::resource_type())
+    })?
+  {
+    if let Some(resource) =
+      deserialize_or_skip(&document, T::resource_type().as_ref())
+    {
+      resources.push(resource);
+    }
+  }
+  Ok(resources)
+}
+
+/// The document, or None with an error log naming it when it fails to
+/// deserialize. See [list_all_resources_skipping_invalid].
+fn deserialize_or_skip<T: DeserializeOwned>(
+  document: &RawDocument,
+  what: &str,
+) -> Option<T> {
+  match database::bson::from_slice(document.as_bytes()) {
+    Ok(resource) => Some(resource),
+    Err(e) => {
+      let id = document
+        .get_object_id("_id")
+        .map(|id| id.to_hex())
+        .unwrap_or_default();
+      error!(
+        "Skipping {what} {id}, which failed to deserialize. Fix or remove it on the database | {e:#}"
+      );
+      None
+    }
+  }
 }
 
 // =======
@@ -690,9 +827,21 @@ pub async fn create<T: KomodoResource>(
 
   secrets::seal_config::<T>(&resource.id, &mut resource.config)?;
 
-  T::coll().insert_one(&resource).await.with_context(|| {
-    format!("Failed to add {} to db", T::resource_type())
-  })?;
+  T::coll()
+    .insert_one(&resource)
+    .await
+    // Taken by a create racing this one, since the check above.
+    .map_err(|e| {
+      conflict_on_duplicate(e, || {
+        format!(
+          "Resource with name '{}' already exists",
+          resource.name
+        )
+      })
+    })
+    .with_context(|| {
+      format!("Failed to add {} to db", T::resource_type())
+    })?;
 
   let resource_id = resource.id;
   let mut resource = get::<T>(&resource_id).await?;
@@ -719,7 +868,7 @@ pub async fn create<T: KomodoResource>(
   );
   let mut logged_config = resource.config.clone();
   secrets::redact_config::<T>(&mut logged_config);
-  crate::helpers::redact_contents::mask_config_file_contents_for_log(
+  crate::sync::mask::mask_config_file_contents_for_log(
     &mut logged_config,
   )
   .await;
@@ -731,7 +880,7 @@ pub async fn create<T: KomodoResource>(
 
   T::post_create(&resource, &mut update).await?;
 
-  refresh_all_resources_cache().await;
+  refresh_cache_after_write().await;
 
   update.finalize();
   add_update(update).await?;
@@ -763,7 +912,7 @@ pub async fn update<T: KomodoResource>(
   .await?;
 
   if T::busy(&resource.id).await? {
-    return Err(anyhow!("{} busy", T::resource_type()));
+    return Err(busy::<T>());
   }
 
   // The current config with its secrets decrypted,
@@ -801,6 +950,7 @@ pub async fn update<T: KomodoResource>(
   drop(current);
 
   let id = resource.id.clone();
+  let resource_id = id.clone();
 
   secrets::seal_partial_config::<T>(&id, &mut config)?;
 
@@ -840,11 +990,14 @@ pub async fn update<T: KomodoResource>(
       .push_simple_log("Secrets updated", secrets_updated.join(", "));
   }
 
-  let mut updated = get::<T>(id_or_name).await?;
+  // By the id checked above: by the name again, a rename meanwhile
+  // (another resource now named it) would hand out that one's config,
+  // its secrets opened below.
+  let mut updated = get::<T>(&resource_id).await?;
 
   T::post_update(&updated, &mut update).await?;
 
-  refresh_all_resources_cache().await;
+  refresh_cache_after_write().await;
 
   update.finalize();
   add_update(update).await?;
@@ -913,47 +1066,88 @@ impl ResourceMetaUpdate {
 pub async fn update_meta<T: KomodoResource>(
   id_or_name: &str,
   meta: ResourceMetaUpdate,
-  args: &WriteArgs,
+  user: &User,
 ) -> anyhow::Result<()> {
-  get_check_permissions::<T>(
+  let resource = get_check_permissions::<T>(
     id_or_name,
-    &args.user,
+    user,
     PermissionLevel::Write.into(),
   )
   .await?;
+  // Nothing to write, nor to reload the cache for.
+  if meta.is_none() {
+    return Ok(());
+  }
+  let tags = match &meta.tags {
+    Some(tags) => Some(resolve_tag_ids(tags, user).await?),
+    None => None,
+  };
+  let set = meta_set(meta.description, meta.template, tags);
+  // By the id of the resource the permission was checked on, so a
+  // rename meanwhile can't move the write to another resource.
+  T::coll()
+    .update_one(
+      doc! { "_id": ObjectId::from_str(&resource.id)? },
+      doc! { "$set": set },
+    )
+    .await?;
+  // No all resources cache reload: its readers go by the names,
+  // ids and configs, never the description, template or tags.
+  Ok(())
+}
+
+/// The `$set` of a meta update with the tags resolved to ids.
+fn meta_set(
+  description: Option<String>,
+  template: Option<bool>,
+  tag_ids: Option<Vec<String>>,
+) -> Document {
   let mut set = Document::new();
-  if let Some(description) = meta.description {
+  if let Some(description) = description {
     set.insert("description", description);
   }
-  if let Some(template) = meta.template {
+  if let Some(template) = template {
     set.insert("template", template);
   }
-  if let Some(tags) = meta.tags {
-    // First normalize to tag ids only
-    let futures = tags.iter().map(|tag| async {
-      match get_tag(tag).await {
-        Ok(tag) => Ok(tag.id),
-        Err(_) => CreateTag {
-          name: tag.to_string(),
-          color: None,
-        }
-        .resolve(args)
-        .await
-        .map(|tag| tag.id),
-      }
-    });
-    let tags = join_all(futures)
-      .await
-      .into_iter()
-      .flatten()
-      .collect::<Vec<_>>();
-    set.insert("tags", tags);
+  if let Some(tag_ids) = tag_ids {
+    set.insert("tags", tag_ids);
   }
-  T::coll()
-    .update_one(id_or_name_filter(id_or_name), doc! { "$set": set })
-    .await?;
-  refresh_all_resources_cache().await;
-  Ok(())
+  set
+}
+
+/// The ids of the tags given by id or name, creating the ones which
+/// don't exist yet. Fails, with the first error (eg. a non admin may
+/// not create tags while `disable_non_admin_create` is set, `403`),
+/// rather than tagging the resource with the others and answering
+/// success.
+async fn resolve_tag_ids(
+  tags: &[String],
+  user: &User,
+) -> anyhow::Result<Vec<String>> {
+  let mut unique = HashSet::new();
+  let tags = tags
+    .iter()
+    .filter(|tag| unique.insert(tag.as_str()))
+    .collect::<Vec<_>>();
+  join_all(tags.into_iter().map(|tag| async move {
+    match get_tag(tag).await {
+      Ok(tag) => Ok(tag.id),
+      Err(e) if e.downcast_ref::<NotFound>().is_some() => {
+        match create_tag(tag.clone(), None, user).await {
+          Ok(tag) => Ok(tag.id),
+          // Created by another request meanwhile.
+          Err(e) => {
+            get_tag(tag).await.map(|tag| tag.id).map_err(|_| e)
+          }
+        }
+      }
+      Err(e) => Err(e),
+    }
+    .with_context(|| format!("Failed to add tag '{tag}'"))
+  }))
+  .await
+  .into_iter()
+  .collect()
 }
 
 /// Replaces the whole `info` document.
@@ -1102,21 +1296,43 @@ pub async fn rename<T: KomodoResource>(
   let name = T::validated_name(name);
   check_new_name(&name)?;
 
-  update_one_by_id(
-    T::coll(),
-    &resource.id,
-    database::mungos::update::Update::Set(
-      doc! { "name": &name, "updated_at": komodo_timestamp() },
-    ),
-    None,
-  )
-  .await
-  .with_context(|| {
-    format!(
-      "Failed to update {ty} on db. This name may already be taken.",
-      ty = T::resource_type()
+  let id = ObjectId::from_str(&resource.id)?;
+  let taken = || {
+    conflict(format!(
+      "{} with name '{name}' already exists",
+      T::resource_type()
+    ))
+  };
+  // Like create: the unique index refuses a taken name too,
+  // but with the index error.
+  if T::coll()
+    .find_one(doc! { "name": &name, "_id": { "$ne": id } })
+    .await
+    .context(
+      "Failed to check existing resources for duplicate name check",
+    )?
+    .is_some()
+  {
+    return Err(taken());
+  }
+
+  T::coll()
+    .update_one(
+      doc! { "_id": id },
+      doc! { "$set": { "name": &name, "updated_at": komodo_timestamp() } },
     )
-  })?;
+    .await
+    .map_err(|e| {
+      // Taken meanwhile.
+      if is_duplicate_key(&e) {
+        taken()
+      } else {
+        anyhow::Error::from(e).context(format!(
+          "Failed to update {} on db",
+          T::resource_type()
+        ))
+      }
+    })?;
 
   update.push_simple_log(
     &format!("Rename {}", T::resource_type()),
@@ -1128,12 +1344,22 @@ pub async fn rename<T: KomodoResource>(
     ),
   );
 
-  refresh_all_resources_cache().await;
+  refresh_cache_after_write().await;
 
   update.finalize();
   update.id = add_update(update.clone()).await?;
 
   Ok(update)
+}
+
+/// The error of a write refused as the resource is busy: an action
+/// Komodo runs on it is in progress (eg. a deploy). `409`, a retry
+/// once it finishes goes through.
+fn busy<T: KomodoResource>() -> anyhow::Error {
+  conflict(format!(
+    "{} busy: an action on it is in progress, try again once it finishes",
+    T::resource_type()
+  ))
 }
 
 /// The name a resource is created or renamed with, after
@@ -1169,7 +1395,7 @@ pub async fn delete<T: KomodoResource>(
   .await?;
 
   if T::busy(&resource.id).await? {
-    return Err(anyhow!("{} busy", T::resource_type()));
+    return Err(busy::<T>());
   }
 
   let target = resource_target::<T>(resource.id.clone());
@@ -1215,7 +1441,7 @@ pub async fn delete<T: KomodoResource>(
     delete_from_alerters::<T>(&resource.id)
   );
 
-  refresh_all_resources_cache().await;
+  refresh_cache_after_write().await;
 
   update.finalize();
   add_update(update).await?;
@@ -1402,6 +1628,96 @@ mod tests {
   use komodo_client::entities::stack::StackInfo;
 
   use super::*;
+
+  #[tokio::test]
+  async fn bulk_writes_defer_the_cache_reload() {
+    assert!(!cache_refresh_deferred());
+    DEFERRED_CACHE_REFRESH
+      .scope((), async {
+        assert!(cache_refresh_deferred());
+        // A task a write spawns is not part of the bulk writer.
+        let spawned =
+          tokio::spawn(async { cache_refresh_deferred() });
+        assert!(!spawned.await.unwrap());
+      })
+      .await;
+    assert!(!cache_refresh_deferred());
+  }
+
+  #[test]
+  fn documents_which_do_not_deserialize_are_skipped() {
+    use komodo_client::entities::alerter::Alerter;
+    let alerter = Alerter {
+      id: ObjectId::new().to_hex(),
+      name: String::from("ops"),
+      ..Default::default()
+    };
+    let mut document = to_document(&alerter).unwrap();
+    let raw = RawDocumentBuf::from_document(&document).unwrap();
+    let read =
+      deserialize_or_skip::<Alerter>(&raw, "Alerter").unwrap();
+    assert_eq!(read.name, "ops");
+    // Eg. an alert type which a newer Core wrote, before a downgrade.
+    document
+      .get_document_mut("config")
+      .unwrap()
+      .insert("alert_types", vec!["NewAlertType"]);
+    let raw = RawDocumentBuf::from_document(&document).unwrap();
+    assert!(
+      deserialize_or_skip::<Alerter>(&raw, "Alerter").is_none()
+    );
+  }
+
+  /// An empty name / id the request gives names nothing: `400`. One
+  /// stored on another resource is Core's data: `500`. Neither is
+  /// queried.
+  #[tokio::test]
+  async fn empty_names_are_bad_requests() {
+    use komodo_client::entities::server::Server;
+    let status = |e: anyhow::Error| {
+      crate::helpers::status::marked_status(e.into()).status
+    };
+    let e = get::<Server>("").await.unwrap_err();
+    assert_eq!(
+      e.to_string(),
+      "Cannot find Server with empty name / id"
+    );
+    assert_eq!(status(e), StatusCode::BAD_REQUEST);
+    let e = get_stored::<Server>("").await.unwrap_err();
+    assert_eq!(
+      e.to_string(),
+      "Cannot find Server with empty name / id"
+    );
+    assert_eq!(status(e), StatusCode::INTERNAL_SERVER_ERROR);
+  }
+
+  #[test]
+  fn a_busy_resource_is_a_conflict() {
+    use komodo_client::entities::stack::Stack;
+    let e = crate::helpers::status::marked_status(
+      busy::<Stack>().context("Failed to update Stack").into(),
+    );
+    assert_eq!(e.status, StatusCode::CONFLICT);
+    assert!(format!("{:#}", e.error).contains("Stack busy"));
+  }
+
+  #[test]
+  fn meta_updates_set_only_the_given_fields() {
+    assert_eq!(meta_set(None, None, None), Document::new());
+    assert_eq!(
+      meta_set(
+        Some(String::from("web")),
+        None,
+        Some(vec![String::from("tag-id")])
+      ),
+      doc! { "description": "web", "tags": ["tag-id"] }
+    );
+    // Clearing every tag is an update too.
+    assert_eq!(
+      meta_set(None, Some(false), Some(Vec::new())),
+      doc! { "template": false, "tags": [] }
+    );
+  }
 
   #[test]
   fn only_changed_info_fields_are_written() {

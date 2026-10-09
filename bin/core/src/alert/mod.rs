@@ -1,26 +1,25 @@
 use std::{
   collections::{HashMap, HashSet},
+  sync::{Arc, Mutex, OnceLock},
   time::Duration,
 };
 
 use anyhow::{Context, anyhow};
-use database::mungos::{find::find_collect, mongodb::bson::doc};
-use futures_util::future::join_all;
+use database::mungos::mongodb::bson::doc;
 use interpolate::Interpolator;
 use komodo_client::entities::{
   alert::{Alert, AlertDataVariant},
   alerter::*,
   komodo_timestamp,
 };
+use tokio::sync::{mpsc, oneshot};
 
-use crate::helpers::query::get_variables_and_secrets;
-use crate::helpers::{
-  maintenance::is_in_maintenance, query::VariablesAndSecrets,
-};
 use crate::{
   config::core_config,
   encryption::{self, ALERTER_ENDPOINT_URL},
-  state::db_client,
+  helpers::maintenance::is_in_maintenance,
+  resource,
+  variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
 
 use self::content::{AlertContent, Markup};
@@ -34,16 +33,55 @@ mod slack;
 #[cfg(test)]
 mod render_tests;
 
+/// How long one request to an alert endpoint may take, all told.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long connecting to an alert endpoint may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The http client every endpoint type sends with. reqwest sets no
+/// timeouts by default: a send to an endpoint which accepts the
+/// connection and never answers, or to a firewalled address which
+/// drops the SYNs, would otherwise wait forever (or for the OS's TCP
+/// timeouts).
+fn http_client() -> &'static reqwest::Client {
+  static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+  CLIENT.get_or_init(|| {
+    build_http_client(REQUEST_TIMEOUT, CONNECT_TIMEOUT)
+  })
+}
+
+fn build_http_client(
+  timeout: Duration,
+  connect_timeout: Duration,
+) -> reqwest::Client {
+  reqwest::Client::builder()
+    .timeout(timeout)
+    .connect_timeout(connect_timeout)
+    .build()
+    .unwrap_or_else(|e| {
+      // Only fails when the TLS backend can't be set up,
+      // which the default client fails on the same way.
+      error!(
+        "Failed to build the alert http client with timeouts | {e:#}"
+      );
+      reqwest::Client::new()
+    })
+}
+
+/// Sends the alerts to every enabled Alerter whose filters they
+/// pass. Returns once the sends are queued: each Alerter's queue
+/// sends them in the background ([queue_send]), so a slow or failing
+/// endpoint never holds up the caller (eg. the monitoring loop, which
+/// sends the alerts it opens and resolves on every tick, or a
+/// scheduled run, which sends its alert before it starts).
 pub async fn send_alerts(alerts: &[Alert]) {
   if alerts.is_empty() {
     return;
   }
 
-  let Ok(alerters) = find_collect(
-    &db_client().alerters,
-    doc! { "config.enabled": true },
-    None,
-  )
+  let Ok(alerters) = resource::list_all_resources_skipping_invalid::<
+    Alerter,
+  >(doc! { "config.enabled": true })
   .await
   .inspect_err(|e| {
     error!(
@@ -53,49 +91,161 @@ pub async fn send_alerts(alerts: &[Alert]) {
     return;
   };
 
-  let handles = alerts
+  let ts = komodo_timestamp();
+  // Each Alerter's share of the alerts, after its filters.
+  let batches = alerters
     .iter()
-    .map(|alert| send_alert_to_alerters(&alerters, alert));
-
-  join_all(handles).await;
-}
-
-async fn send_alert_to_alerters(alerters: &[Alerter], alert: &Alert) {
-  if alerters.is_empty() {
+    .filter_map(|alerter| {
+      let alerts = alerts
+        .iter()
+        .filter(|alert| skip_reason(alerter, alert, ts).is_none())
+        .cloned()
+        .collect::<Vec<_>>();
+      (!alerts.is_empty()).then_some((alerter, alerts))
+    })
+    .collect::<Vec<_>>();
+  if batches.is_empty() {
     return;
   }
 
-  let handles = alerters.iter().map(|alerter| async move {
-    let endpoint = match alert_destination(alerter, alert) {
-      Ok(AlertDestination::Send(endpoint)) => endpoint,
-      Ok(AlertDestination::Skip(_)) => return,
-      Err(e) => {
-        error!("{e:#}");
-        return;
-      }
-    };
-    match send_to_endpoint(&endpoint, alert, &alerter.name).await {
-      Ok(()) => {}
-      // Retried in the background, so an alert endpoint which is
-      // failing doesn't hold up the caller (eg. the monitoring loop).
-      Err(e) if is_retryable(&e) => {
-        warn!("{e:#} | Retrying");
-        let alert = alert.clone();
-        let alerter_name = alerter.name.clone();
-        tokio::spawn(async move {
-          if let Err(e) =
-            send_with_retries(&endpoint, &alert, &alerter_name, 2)
-              .await
-          {
-            error!("{e:#}");
-          }
-        });
+  // The urls may interpolate variables and secrets. Read once for
+  // all the Alerters: each read decrypts every secret variable.
+  let variables = match get_variables_and_secrets().await {
+    Ok(variables) => variables,
+    Err(e) => {
+      error!(
+        "ERROR sending alerts | failed to get variables and secrets | {e:#}"
+      );
+      return;
+    }
+  };
+
+  for (alerter, alerts) in batches {
+    match Destination::resolve(alerter, &variables) {
+      Ok(destination) => {
+        let destination = Arc::new(destination);
+        for alert in alerts {
+          queue_send(destination.clone(), alert, None);
+        }
       }
       Err(e) => error!("{e:#}"),
     }
-  });
+  }
+}
 
-  join_all(handles).await;
+/// How many alerts may wait in one Alerter's queue. Beyond that the
+/// endpoint can't keep up (or keeps failing), and the newer alerts
+/// are dropped, with an error log.
+const QUEUE_CAPACITY: usize = 1_000;
+
+/// An alert waiting in its Alerter's queue.
+struct QueuedSend {
+  destination: Arc<Destination>,
+  alert: Alert,
+  /// Gets the result, when the caller waits for it.
+  result: Option<oneshot::Sender<anyhow::Result<()>>>,
+}
+
+type Queues = Mutex<HashMap<String, mpsc::Sender<QueuedSend>>>;
+
+/// The send queue of each Alerter, by id.
+fn queues() -> &'static Queues {
+  static QUEUES: OnceLock<Queues> = OnceLock::new();
+  QUEUES.get_or_init(Default::default)
+}
+
+/// Queues the alert on its Alerter's queue. A task per Alerter sends
+/// its queue one alert at a time, in order, each with its retries
+/// ([send_with_retries]). So a burst of alerts reaches an endpoint
+/// paced by its answers, and a rate limited endpoint (429) holds the
+/// alerts behind the limited one until its Retry-After, rather than
+/// all of them hitting the limit at once and most being dropped.
+///
+/// The result goes to `result` when given, else a failure is logged.
+fn queue_send(
+  destination: Arc<Destination>,
+  alert: Alert,
+  result: Option<oneshot::Sender<anyhow::Result<()>>>,
+) {
+  let queue = {
+    let mut queues = queues().lock().unwrap();
+    match queues.get(&destination.alerter_id) {
+      Some(queue) if !queue.is_closed() => queue.clone(),
+      // None yet, or its task stopped with the runtime it ran on.
+      _ => {
+        let (queue, sends) = mpsc::channel(QUEUE_CAPACITY);
+        tokio::spawn(run_queue(sends));
+        queues.insert(destination.alerter_id.clone(), queue.clone());
+        queue
+      }
+    }
+  };
+  let (
+    QueuedSend {
+      destination,
+      result,
+      ..
+    },
+    e,
+  ) = match queue.try_send(QueuedSend {
+    destination,
+    alert,
+    result,
+  }) {
+    Ok(()) => return,
+    Err(mpsc::error::TrySendError::Full(send)) => (
+      send,
+      anyhow!(
+        "{QUEUE_CAPACITY} alerts are already waiting to be sent, dropped this one"
+      ),
+    ),
+    // Only as the runtime shuts down.
+    Err(mpsc::error::TrySendError::Closed(send)) => {
+      (send, anyhow!("The send queue has stopped"))
+    }
+  };
+  let e = e.context(format!(
+    "Failed to send alert to Alerter {}",
+    destination.alerter_name
+  ));
+  match result {
+    Some(result) => {
+      let _ = result.send(Err(e));
+    }
+    None => error!("{e:#}"),
+  }
+}
+
+/// Sends the queued alerts one at a time, until the queue is
+/// dropped ([forget_alerter]).
+async fn run_queue(mut sends: mpsc::Receiver<QueuedSend>) {
+  while let Some(QueuedSend {
+    destination,
+    alert,
+    result,
+  }) = sends.recv().await
+  {
+    let res = send_with_retries(&destination, &alert).await;
+    match result {
+      // The caller may have stopped waiting.
+      Some(result) => {
+        if let Err(Err(e)) = result.send(res) {
+          error!("{e:#}");
+        }
+      }
+      None => {
+        if let Err(e) = res {
+          error!("{e:#}");
+        }
+      }
+    }
+  }
+}
+
+/// Drops the queue of a deleted Alerter. The alerts in it are still
+/// sent, then its task ends.
+pub fn forget_alerter(alerter_id: &str) {
+  queues().lock().unwrap().remove(alerter_id);
 }
 
 /// Whether an alert was actually sent to an alerter,
@@ -107,43 +257,53 @@ pub enum AlertSendResult {
 }
 
 /// Sends `alert` through `alerter`, retrying a failed send which is
-/// worth retrying ([is_retryable]) before returning.
+/// worth retrying ([is_retryable]) before returning. The alert goes
+/// through the Alerter's queue ([queue_send]) like the others, so it
+/// waits for the alerts queued before it.
 pub async fn send_alert_to_alerter(
   alerter: &Alerter,
   alert: &Alert,
 ) -> anyhow::Result<AlertSendResult> {
-  match alert_destination(alerter, alert)? {
-    AlertDestination::Skip(reason) => {
-      Ok(AlertSendResult::Skipped(reason))
-    }
-    AlertDestination::Send(endpoint) => {
-      send_with_retries(&endpoint, alert, &alerter.name, 1).await?;
-      Ok(AlertSendResult::Sent)
-    }
+  if let Some(reason) =
+    skip_reason(alerter, alert, komodo_timestamp())
+  {
+    return Ok(AlertSendResult::Skipped(reason));
   }
+  let variables = get_variables_and_secrets()
+    .await
+    .context("Failed to get the variables and secrets")?;
+  let destination = Destination::resolve(alerter, &variables)?;
+  let (result, sent) = oneshot::channel();
+  queue_send(Arc::new(destination), alert.clone(), Some(result));
+  sent.await.with_context(|| {
+    format!(
+      "Failed to send alert to Alerter {} | the send queue stopped",
+      alerter.name
+    )
+  })??;
+  Ok(AlertSendResult::Sent)
 }
 
 /// How many times a send is attempted, see [send_with_retries].
 const SEND_ATTEMPTS: u32 = 3;
 
+/// The longest a send waits for its retry, whatever the endpoint's
+/// Retry-After asks.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 /// Sends with up to [SEND_ATTEMPTS] attempts, retrying the failures
-/// worth retrying ([is_retryable]) after a growing delay: 2 seconds
-/// before the second attempt, 4 before the third. `attempt` is the
-/// number of the first attempt made here, so a caller which already
-/// made one passes 2.
+/// worth retrying ([is_retryable]) after [retry_delay].
 async fn send_with_retries(
-  endpoint: &AlerterEndpoint,
+  destination: &Destination,
   alert: &Alert,
-  alerter_name: &str,
-  mut attempt: u32,
 ) -> anyhow::Result<()> {
+  let mut attempt = 1;
   loop {
-    if attempt > 1 {
-      tokio::time::sleep(Duration::from_secs(1 << (attempt - 1)))
-        .await;
-    }
-    match send_to_endpoint(endpoint, alert, alerter_name).await {
+    match destination.send(alert).await {
       Err(e) if attempt < SEND_ATTEMPTS && is_retryable(&e) => {
+        let delay = retry_delay(&e, attempt);
+        warn!("{e:#} | Retrying in {delay:?}");
+        tokio::time::sleep(delay).await;
         attempt += 1;
       }
       res => return res,
@@ -151,19 +311,52 @@ async fn send_with_retries(
   }
 }
 
+/// The wait before the attempt after `attempt` failed with `e`: the
+/// Retry-After of the response, up to [MAX_RETRY_AFTER], else a
+/// growing delay: 2 seconds before the second attempt, 4 before the
+/// third.
+fn retry_delay(e: &anyhow::Error, attempt: u32) -> Duration {
+  e.chain()
+    .find_map(|e| e.downcast_ref::<SendStatusError>()?.retry_after)
+    .map(|retry_after| retry_after.min(MAX_RETRY_AFTER))
+    .unwrap_or(Duration::from_secs(1 << attempt))
+}
+
+/// The Retry-After of a response, as (whole or decimal) seconds. The
+/// http-date form isn't read: the retry then waits the usual delay.
+fn retry_after(
+  headers: &reqwest::header::HeaderMap,
+) -> Option<Duration> {
+  let seconds = headers
+    .get(reqwest::header::RETRY_AFTER)?
+    .to_str()
+    .ok()?
+    .trim()
+    .parse::<f64>()
+    .ok()?;
+  Duration::try_from_secs_f64(seconds).ok()
+}
+
 /// An alert endpoint answered with a failed status. Kept typed, so
-/// the responses worth retrying can be told apart ([is_retryable]).
+/// the responses worth retrying can be told apart ([is_retryable]),
+/// and their Retry-After honored ([retry_delay]).
 #[derive(Debug)]
 struct SendStatusError {
   status: u16,
   message: String,
+  retry_after: Option<Duration>,
 }
 
 impl SendStatusError {
-  fn error(status: impl Into<u16>, message: String) -> anyhow::Error {
+  fn error(
+    status: impl Into<u16>,
+    message: String,
+    retry_after: Option<Duration>,
+  ) -> anyhow::Error {
     anyhow::Error::new(SendStatusError {
       status: status.into(),
       message,
+      retry_after,
     })
   }
 }
@@ -186,120 +379,145 @@ fn is_retryable(e: &anyhow::Error) -> bool {
   })
 }
 
-/// Where an [Alerter] sends an alert, or why it skips it.
-enum AlertDestination {
-  /// The decrypted endpoint.
-  Send(AlerterEndpoint),
-  Skip(&'static str),
-}
-
-fn alert_destination(
+/// Why the Alerter skips the alert, or None when it sends it.
+fn skip_reason(
   alerter: &Alerter,
   alert: &Alert,
-) -> anyhow::Result<AlertDestination> {
-  // Don't send if not enabled
+  ts: i64,
+) -> Option<&'static str> {
   if !alerter.config.enabled {
-    return Ok(AlertDestination::Skip("the Alerter is disabled"));
+    return Some("the Alerter is disabled");
   }
 
-  if is_in_maintenance(
-    &alerter.config.maintenance_windows,
-    komodo_timestamp(),
-  ) {
-    return Ok(AlertDestination::Skip(
-      "the Alerter is in a maintenance window",
-    ));
+  if is_in_maintenance(&alerter.config.maintenance_windows, ts) {
+    return Some("the Alerter is in a maintenance window");
   }
 
   let alert_variant: AlertDataVariant = (&alert.data).into();
 
-  // In the test case, we don't want the filters inside this
-  // block to stop the test from being sent to the alerting endpoint.
-  if alert_variant != AlertDataVariant::Test {
-    // Don't send if alert type not configured on the alerter
-    if !alerter.config.alert_types.is_empty()
-      && !alerter.config.alert_types.contains(&alert_variant)
-    {
-      return Ok(AlertDestination::Skip(
-        "the alert type is not in the Alerter's alert types",
-      ));
-    }
-
-    // Don't send if resource is in the blacklist
-    if alerter.config.except_resources.contains(&alert.target) {
-      return Ok(AlertDestination::Skip(
-        "the target resource is excluded by the Alerter",
-      ));
-    }
-
-    // Don't send if whitelist configured and target is not included
-    if !alerter.config.resources.is_empty()
-      && !alerter.config.resources.contains(&alert.target)
-    {
-      return Ok(AlertDestination::Skip(
-        "the target resource is not in the Alerter's resources",
-      ));
-    }
+  // A test alert is sent whatever the filters below,
+  // to check the endpoint.
+  if alert_variant == AlertDataVariant::Test {
+    return None;
   }
 
-  // The endpoint url is stored encrypted.
-  let mut endpoint = alerter.config.endpoint.clone();
-  open_endpoint_url(&mut endpoint, &alerter.id).with_context(
-    || format!("Failed to send alert to Alerter {}", alerter.name),
-  )?;
+  // Don't send if alert type not configured on the alerter
+  if !alerter.config.alert_types.is_empty()
+    && !alerter.config.alert_types.contains(&alert_variant)
+  {
+    return Some(
+      "the alert type is not in the Alerter's alert types",
+    );
+  }
 
-  Ok(AlertDestination::Send(endpoint))
+  // Don't send if resource is in the blacklist
+  if alerter.config.except_resources.contains(&alert.target) {
+    return Some("the target resource is excluded by the Alerter");
+  }
+
+  // Don't send if whitelist configured and target is not included
+  if !alerter.config.resources.is_empty()
+    && !alerter.config.resources.contains(&alert.target)
+  {
+    return Some(
+      "the target resource is not in the Alerter's resources",
+    );
+  }
+
+  None
 }
 
-/// One attempt to send `alert` to the (decrypted) `endpoint`.
-async fn send_to_endpoint(
-  endpoint: &AlerterEndpoint,
-  alert: &Alert,
-  alerter_name: &str,
-) -> anyhow::Result<()> {
-  match endpoint {
-    AlerterEndpoint::Custom(CustomAlerterEndpoint { url }) => {
-      send_custom_alert(url, alert).await.with_context(|| {
-        format!(
-          "Failed to send alert to Custom Alerter {}",
-          alerter_name
-        )
-      })
-    }
-    AlerterEndpoint::Slack(SlackAlerterEndpoint { url }) => {
-      slack::send_alert(url, alert).await.with_context(|| {
-        format!(
-          "Failed to send alert to Slack Alerter {}",
-          alerter_name
-        )
-      })
-    }
-    AlerterEndpoint::Discord(DiscordAlerterEndpoint { url }) => {
-      discord::send_alert(url, alert).await.with_context(|| {
-        format!(
-          "Failed to send alert to Discord Alerter {}",
-          alerter_name
-        )
-      })
-    }
-    AlerterEndpoint::Ntfy(NtfyAlerterEndpoint { url, email }) => {
-      ntfy::send_alert(url, email.as_deref(), alert)
-        .await
-        .with_context(|| {
-          format!(
-            "Failed to send alert to ntfy Alerter {}",
-            alerter_name
+/// Where an Alerter sends: its endpoint type, and its url decrypted
+/// with the variables and secrets interpolated.
+struct Destination {
+  alerter_id: String,
+  alerter_name: String,
+  kind: DestinationKind,
+  url: EndpointUrl,
+}
+
+enum DestinationKind {
+  Custom,
+  Slack,
+  Discord,
+  Ntfy { email: Option<String> },
+  Pushover,
+}
+
+impl Destination {
+  fn resolve(
+    alerter: &Alerter,
+    variables: &VariablesAndSecrets,
+  ) -> anyhow::Result<Destination> {
+    let resolve = || {
+      let (kind, url) = match &alerter.config.endpoint {
+        AlerterEndpoint::Custom(CustomAlerterEndpoint { url }) => {
+          (DestinationKind::Custom, url)
+        }
+        AlerterEndpoint::Slack(SlackAlerterEndpoint { url }) => {
+          (DestinationKind::Slack, url)
+        }
+        AlerterEndpoint::Discord(DiscordAlerterEndpoint { url }) => {
+          (DestinationKind::Discord, url)
+        }
+        AlerterEndpoint::Ntfy(NtfyAlerterEndpoint { url, email }) => {
+          (
+            DestinationKind::Ntfy {
+              email: email.clone(),
+            },
+            url,
           )
-        })
-    }
-    AlerterEndpoint::Pushover(PushoverAlerterEndpoint { url }) => {
-      pushover::send_alert(url, alert).await.with_context(|| {
-        format!(
-          "Failed to send alert to Pushover Alerter {}",
-          alerter_name
-        )
+        }
+        AlerterEndpoint::Pushover(PushoverAlerterEndpoint {
+          url,
+        }) => (DestinationKind::Pushover, url),
+      };
+      // The url is stored encrypted.
+      let url =
+        encryption::open(url, ALERTER_ENDPOINT_URL, &alerter.id)?;
+      let url = EndpointUrl::interpolate_with(
+        &url,
+        &variables.variables,
+        &variables.secrets,
+      )?;
+      anyhow::Ok(Destination {
+        alerter_id: alerter.id.clone(),
+        alerter_name: alerter.name.clone(),
+        kind,
+        url,
       })
-    }
+    };
+    resolve().with_context(|| {
+      format!("Failed to send alert to Alerter {}", alerter.name)
+    })
+  }
+
+  /// One attempt to send the alert.
+  async fn send(&self, alert: &Alert) -> anyhow::Result<()> {
+    let url = &self.url;
+    let (res, kind) = match &self.kind {
+      DestinationKind::Custom => {
+        (send_custom_alert(url, alert).await, "Custom")
+      }
+      DestinationKind::Slack => {
+        (slack::send_alert(url, alert).await, "Slack")
+      }
+      DestinationKind::Discord => {
+        (discord::send_alert(url, alert).await, "Discord")
+      }
+      DestinationKind::Ntfy { email } => {
+        (ntfy::send_alert(url, email.as_deref(), alert).await, "ntfy")
+      }
+      DestinationKind::Pushover => {
+        (pushover::send_alert(url, alert).await, "Pushover")
+      }
+    };
+    res.with_context(|| {
+      format!(
+        "Failed to send alert to {kind} Alerter {}",
+        self.alerter_name
+      )
+    })
   }
 }
 
@@ -309,58 +527,52 @@ fn alert_content(alert: &Alert) -> Option<AlertContent> {
   AlertContent::new(alert, &core_config().host)
 }
 
-/// Decrypts the url of an alerter endpoint read from the database.
-fn open_endpoint_url(
-  endpoint: &mut AlerterEndpoint,
-  alerter_id: &str,
+/// Sends the request to the endpoint at `url`, failing on a failed
+/// status, which is kept typed ([SendStatusError]) for the retries.
+/// The errors are logged and shown in Update logs, so they are
+/// redacted ([EndpointUrl::redact]).
+async fn send_request(
+  url: &EndpointUrl,
+  request: reqwest::RequestBuilder,
+  destination: &str,
 ) -> anyhow::Result<()> {
-  let url = match endpoint {
-    AlerterEndpoint::Custom(CustomAlerterEndpoint { url })
-    | AlerterEndpoint::Slack(SlackAlerterEndpoint { url })
-    | AlerterEndpoint::Discord(DiscordAlerterEndpoint { url })
-    | AlerterEndpoint::Ntfy(NtfyAlerterEndpoint { url, .. })
-    | AlerterEndpoint::Pushover(PushoverAlerterEndpoint { url }) => {
-      url
-    }
+  let response = request.send().await.map_err(|e| {
+    url.sanitize_error(
+      &format!("Error with request to {destination}"),
+      e.without_url(),
+    )
+  })?;
+  let status = response.status();
+  if status.is_success() {
+    debug!("alert sent to {destination} | {status}");
+    return Ok(());
+  }
+  let retry_after = retry_after(response.headers());
+  let text = match response.text().await {
+    Ok(text) => url.redact(&text),
+    Err(e) => format!(
+      "{:#}",
+      url.sanitize_error(
+        "failed to get response text",
+        e.without_url()
+      )
+    ),
   };
-  *url = encryption::open(url, ALERTER_ENDPOINT_URL, alerter_id)?
-    .to_string();
-  Ok(())
+  Err(SendStatusError::error(
+    status,
+    format!(
+      "Failed to send message to {destination} | {status} | {text}"
+    ),
+    retry_after,
+  ))
 }
 
 async fn send_custom_alert(
-  url: &str,
+  url: &EndpointUrl,
   alert: &Alert,
 ) -> anyhow::Result<()> {
-  let url = EndpointUrl::interpolate(url).await?;
-
-  let res = reqwest::Client::new()
-    .post(&url.interpolated)
-    .json(alert)
-    .send()
-    .await
-    .map_err(|e| {
-      url.sanitize_error("Error with request", e.without_url())
-    })
-    .context("failed at post request to alerter")?;
-  let status = res.status();
-  if !status.is_success() {
-    let text = match res.text().await {
-      Ok(text) => url.redact(&text),
-      Err(e) => format!(
-        "{:#}",
-        url.sanitize_error(
-          "failed to get response text",
-          e.without_url()
-        )
-      ),
-    };
-    return Err(SendStatusError::error(
-      status,
-      format!("post to alerter failed | {status} | {text}"),
-    ));
-  }
-  Ok(())
+  let request = http_client().post(&url.interpolated).json(alert);
+  send_request(url, request, "the custom endpoint").await
 }
 
 /// Shown in place of an alerter endpoint url.
@@ -374,24 +586,18 @@ const REDACTED_URL: &str = "<redacted url>";
 /// client errors include the request url. Errors sending to it are
 /// logged and shown in Update logs, so they must pass through
 /// [EndpointUrl::sanitize_error] / [EndpointUrl::redact] first.
-struct EndpointUrl<'a> {
+struct EndpointUrl {
   /// As configured (decrypted).
-  raw: &'a str,
+  raw: String,
   /// With the variables and secrets interpolated.
   interpolated: String,
   /// The interpolated secret values, and their names.
   secret_replacers: HashSet<(String, String)>,
 }
 
-impl<'a> EndpointUrl<'a> {
-  async fn interpolate(raw: &'a str) -> anyhow::Result<Self> {
-    let VariablesAndSecrets { variables, secrets } =
-      get_variables_and_secrets().await?;
-    Self::interpolate_with(raw, &variables, &secrets)
-  }
-
+impl EndpointUrl {
   fn interpolate_with(
-    raw: &'a str,
+    raw: &str,
     variables: &HashMap<String, String>,
     secrets: &HashMap<String, String>,
   ) -> anyhow::Result<Self> {
@@ -407,7 +613,7 @@ impl<'a> EndpointUrl<'a> {
       ));
     }
     Ok(EndpointUrl {
-      raw,
+      raw: raw.to_string(),
       interpolated,
       secret_replacers: interpolator.secret_replacers,
     })
@@ -415,7 +621,7 @@ impl<'a> EndpointUrl<'a> {
 
   /// The text with the url and the interpolated secrets replaced.
   fn redact(&self, text: &str) -> String {
-    let text = redact_urls(text, &[self.raw, &self.interpolated]);
+    let text = redact_urls(text, &[&self.raw, &self.interpolated]);
     command::replace_secrets(&text, &self.secret_replacers)
   }
 
@@ -469,7 +675,375 @@ fn redact_urls(text: &str, urls: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
+  use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
+  };
+
+  use komodo_client::entities::alert::AlertData;
+  use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+  };
+
   use super::*;
+
+  fn test_alert() -> Alert {
+    Alert {
+      data: AlertData::Test {
+        id: String::from("alerter-id"),
+        name: String::from("ops-alerts"),
+      },
+      ..Default::default()
+    }
+  }
+
+  /// A destination of its own Alerter (id), so its queue is too.
+  fn destination(kind: DestinationKind, url: &str) -> Destination {
+    Destination {
+      alerter_id: uuid::Uuid::new_v4().to_string(),
+      alerter_name: String::from("test"),
+      kind,
+      url: endpoint(url),
+    }
+  }
+
+  /// Reads one http request (headers and body) off the socket.
+  async fn read_request(socket: &mut TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+      let n = socket.read(&mut chunk).await.unwrap();
+      if n == 0 {
+        break;
+      }
+      request.extend_from_slice(&chunk[..n]);
+      let text = String::from_utf8_lossy(&request);
+      let Some(end) = text.find("\r\n\r\n") else {
+        continue;
+      };
+      let content_length = text[..end]
+        .lines()
+        .find_map(|line| {
+          let (name, value) = line.split_once(':')?;
+          name
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or_default();
+      if request.len() >= end + 4 + content_length {
+        break;
+      }
+    }
+    String::from_utf8_lossy(&request).into_owned()
+  }
+
+  /// An endpoint on localhost which answers one request with
+  /// `response`. Returns its url, and the request it got.
+  async fn endpoint_answering(
+    response: &'static str,
+  ) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url =
+      format!("http://{}/hook", listener.local_addr().unwrap());
+    let request = tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.unwrap();
+      let request = read_request(&mut socket).await;
+      socket.write_all(response.as_bytes()).await.unwrap();
+      request
+    });
+    (url, request)
+  }
+
+  const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+  struct TestEndpoint {
+    url: String,
+    /// The requests, in the order they arrived.
+    requests: Arc<Mutex<Vec<String>>>,
+    /// The most requests it had in flight at once.
+    max_in_flight: Arc<AtomicUsize>,
+  }
+
+  /// An endpoint on localhost answering each request, one connection
+  /// per request, after `delay`, with the next of `responses`, then
+  /// with [OK].
+  async fn test_endpoint(
+    responses: Vec<&'static str>,
+    delay: Duration,
+  ) -> TestEndpoint {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url =
+      format!("http://{}/hook", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let responses = Arc::new(Mutex::new(responses.into_iter()));
+    tokio::spawn({
+      let requests = requests.clone();
+      let max_in_flight = max_in_flight.clone();
+      async move {
+        loop {
+          let (mut socket, _) = listener.accept().await.unwrap();
+          let requests = requests.clone();
+          let max_in_flight = max_in_flight.clone();
+          let in_flight = in_flight.clone();
+          let responses = responses.clone();
+          tokio::spawn(async move {
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let request = read_request(&mut socket).await;
+            requests.lock().unwrap().push(request);
+            tokio::time::sleep(delay).await;
+            let response =
+              responses.lock().unwrap().next().unwrap_or(OK);
+            // Before answering: the next request may follow at once.
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            socket.write_all(response.as_bytes()).await.unwrap();
+          });
+        }
+      }
+    });
+    TestEndpoint {
+      url,
+      requests,
+      max_in_flight,
+    }
+  }
+
+  #[test]
+  fn retry_after_is_read_and_capped() {
+    let retry_after = |value: &str| {
+      let mut headers = reqwest::header::HeaderMap::new();
+      headers
+        .insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+      super::retry_after(&headers)
+    };
+    assert_eq!(retry_after("1"), Some(Duration::from_secs(1)));
+    assert_eq!(retry_after(" 30 "), Some(Duration::from_secs(30)));
+    assert_eq!(retry_after("0.5"), Some(Duration::from_millis(500)));
+    for unread in
+      ["Wed, 21 Oct 2015 07:28:00 GMT", "-1", "1e300", "x"]
+    {
+      assert_eq!(retry_after(unread), None, "{unread}");
+    }
+
+    let limited = |retry_after| {
+      SendStatusError::error(
+        429u16,
+        String::from("rate limited"),
+        retry_after,
+      )
+      .context("Failed to send alert to Slack Alerter a")
+    };
+    assert_eq!(
+      retry_delay(&limited(Some(Duration::from_secs(3))), 1),
+      Duration::from_secs(3)
+    );
+    // Capped.
+    assert_eq!(
+      retry_delay(&limited(Some(Duration::from_secs(600))), 1),
+      MAX_RETRY_AFTER
+    );
+    // Without one, the growing delay.
+    assert_eq!(
+      retry_delay(&limited(None), 1),
+      Duration::from_secs(2)
+    );
+    assert_eq!(
+      retry_delay(&limited(None), 2),
+      Duration::from_secs(4)
+    );
+  }
+
+  #[tokio::test]
+  async fn a_rate_limited_send_waits_for_its_retry_after() {
+    let endpoint = test_endpoint(
+      vec![
+        "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\n\
+        content-length: 0\r\nconnection: close\r\n\r\n",
+      ],
+      Duration::ZERO,
+    )
+    .await;
+    let started = Instant::now();
+    send_with_retries(
+      &destination(DestinationKind::Slack, &endpoint.url),
+      &test_alert(),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(endpoint.requests.lock().unwrap().len(), 2);
+    // The Retry-After (1 s), not the usual 2 s delay.
+    assert!(
+      elapsed >= Duration::from_millis(900)
+        && elapsed < Duration::from_millis(1900),
+      "{elapsed:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn an_alerters_queue_sends_one_at_a_time_in_order() {
+    let endpoint =
+      test_endpoint(Vec::new(), Duration::from_millis(100)).await;
+    let destination =
+      Arc::new(destination(DestinationKind::Custom, &endpoint.url));
+    let mut sent = Vec::new();
+    for ts in 1..=3 {
+      let (result, done) = oneshot::channel();
+      queue_send(
+        destination.clone(),
+        Alert { ts, ..test_alert() },
+        Some(result),
+      );
+      sent.push(done);
+    }
+    for done in sent {
+      done.await.unwrap().unwrap();
+    }
+    assert_eq!(endpoint.max_in_flight.load(Ordering::SeqCst), 1);
+    let order = endpoint
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .map(|request| {
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["ts"]
+          .clone()
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(order, [1, 2, 3]);
+  }
+
+  #[tokio::test]
+  async fn a_full_queue_drops_the_newer_alerts() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url =
+      format!("http://{}/hook", listener.local_addr().unwrap());
+    // Takes the first send and never answers it.
+    let _endpoint = tokio::spawn(async move {
+      let (socket, _) = listener.accept().await.unwrap();
+      tokio::time::sleep(Duration::from_secs(60)).await;
+      drop(socket);
+    });
+    let destination =
+      Arc::new(destination(DestinationKind::Custom, &url));
+    let (result, first) = oneshot::channel();
+    queue_send(destination.clone(), test_alert(), Some(result));
+    // Wait for the first to be taken off the queue (in flight).
+    while queues()
+      .lock()
+      .unwrap()
+      .get(&destination.alerter_id)
+      .unwrap()
+      .capacity()
+      < QUEUE_CAPACITY
+    {
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for _ in 0..QUEUE_CAPACITY {
+      queue_send(destination.clone(), test_alert(), None);
+    }
+    let (result, dropped) = oneshot::channel();
+    queue_send(destination.clone(), test_alert(), Some(result));
+    let e = dropped.await.unwrap().unwrap_err();
+    assert!(format!("{e:#}").contains("dropped this one"), "{e:#}");
+    drop(first);
+  }
+
+  #[tokio::test]
+  async fn a_silent_endpoint_times_out() {
+    assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(5));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url =
+      format!("http://{}/hook", listener.local_addr().unwrap());
+    // Accepts the connection, and never answers.
+    let _endpoint = tokio::spawn(async move {
+      let (socket, _) = listener.accept().await.unwrap();
+      tokio::time::sleep(Duration::from_secs(60)).await;
+      drop(socket);
+    });
+    let client = build_http_client(
+      Duration::from_millis(200),
+      Duration::from_millis(200),
+    );
+    let started = Instant::now();
+    let e = client.post(&url).send().await.unwrap_err();
+    assert!(e.is_timeout(), "{e:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+  }
+
+  #[tokio::test]
+  async fn sends_do_not_wait_for_the_endpoint() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url =
+      format!("http://{}/hook", listener.local_addr().unwrap());
+    // Returns at once (it isn't async), while the endpoint
+    // takes the request below and never answers.
+    queue_send(
+      Arc::new(destination(DestinationKind::Custom, &url)),
+      test_alert(),
+      None,
+    );
+    let (mut socket, _) =
+      tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("the send should reach the endpoint")
+        .unwrap();
+    let request = read_request(&mut socket).await;
+    assert!(request.starts_with("POST /hook"), "{request}");
+  }
+
+  #[tokio::test]
+  async fn discord_pings_nobody() {
+    let (url, request) = endpoint_answering(
+      "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    destination(DestinationKind::Discord, &url)
+      .send(&test_alert())
+      .await
+      .unwrap();
+    let request = request.await.unwrap();
+    assert!(
+      request.contains(r#""allowed_mentions":{"parse":[]}"#),
+      "{request}"
+    );
+  }
+
+  #[tokio::test]
+  async fn failed_statuses_stay_typed_for_the_retries() {
+    let kinds = || {
+      [
+        DestinationKind::Custom,
+        DestinationKind::Slack,
+        DestinationKind::Discord,
+        DestinationKind::Ntfy { email: None },
+        DestinationKind::Pushover,
+      ]
+    };
+    for (status, retry) in [
+      ("503 Service Unavailable", true),
+      ("400 Bad Request", false),
+    ] {
+      for kind in kinds() {
+        let response: &'static str = format!(
+          "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+        .leak();
+        let (url, request) = endpoint_answering(response).await;
+        let e = destination(kind, &url)
+          .send(&test_alert())
+          .await
+          .unwrap_err();
+        assert_eq!(is_retryable(&e), retry, "{e:#}");
+        request.await.unwrap();
+      }
+    }
+  }
 
   #[test]
   fn only_rate_limits_and_server_errors_are_retried() {
@@ -480,24 +1054,13 @@ mod tests {
       (400, false),
       (404, false),
     ] {
-      let e = SendStatusError::error(status, String::from("failed"))
-        .context("Failed to send alert to Slack Alerter a");
+      let e =
+        SendStatusError::error(status, String::from("failed"), None)
+          .context("Failed to send alert to Slack Alerter a");
       assert_eq!(is_retryable(&e), retry, "{status}");
     }
     // A failed request without a response, eg. a bad url.
     assert!(!is_retryable(&anyhow!("Failed to send message")));
-  }
-
-  #[test]
-  fn slack_response_status_is_read_from_its_error() {
-    let e =
-      anyhow!("status: 429 Too Many Requests | text: rate_limited")
-        .context("Failed to send message");
-    assert_eq!(slack::response_status(&e), Some(429));
-    assert_eq!(
-      slack::response_status(&anyhow!("error sending request")),
-      None
-    );
   }
 
   const RAW: &str = "https://hooks.example.com/services/T000/B000/XXSECRETXX?token=hunter2";
@@ -508,7 +1071,7 @@ mod tests {
     }
   }
 
-  fn endpoint(raw: &str) -> EndpointUrl<'_> {
+  fn endpoint(raw: &str) -> EndpointUrl {
     EndpointUrl::interpolate_with(
       raw,
       &HashMap::new(),

@@ -1,5 +1,7 @@
 use std::{
+  borrow::Cow,
   collections::{HashMap, HashSet},
+  path::PathBuf,
   str::FromStr,
   sync::Mutex,
 };
@@ -13,27 +15,36 @@ use database::mungos::{
 };
 use komodo_client::entities::{
   ResourceTarget,
-  alert::{Alert, AlertDataVariant, SeverityLevel},
+  alert::{Alert, AlertData, AlertDataVariant, SeverityLevel},
+  deployment::{Deployment, DeploymentState},
   docker::{
     container::{
       ContainerListItem, ContainerStateStatusEnum, HealthStatusEnum,
     },
     service::SwarmServiceListItem,
   },
-  komodo_timestamp,
+  komodo_timestamp, optional_string,
   permission::PermissionLevel,
-  resource::ResourceQuery,
+  resource::{Resource, ResourceQuery},
   server::Server,
-  stack::StackService,
+  stack::{Stack, StackService, StackState},
   swarm::{Swarm, SwarmState},
   user::system_user,
 };
 
+use mogh_error::Serror;
+
+use database::utils::check_bulk_write_result;
+
 use crate::{
   alert::send_alerts,
-  helpers::maintenance::is_in_maintenance,
-  resource,
-  state::{CachedDeploymentStatus, db_client},
+  helpers::{
+    all_resources::AllResourcesById, maintenance::is_in_maintenance,
+  },
+  resource::{self, KomodoResource},
+  state::{
+    CachedDeploymentStatus, CachedStackStatus, History, db_client,
+  },
 };
 
 mod deployment;
@@ -41,35 +52,41 @@ mod server;
 mod stack;
 mod swarm;
 
-pub use deployment::record_state_change as record_deployment_state_change;
-pub use stack::record_state_change as record_stack_state_change;
-
 // called after cache update
 pub async fn check_alerts(ts: i64) {
-  let (swarm, server) =
-    tokio::join!(get_all_swarms_map(), get_all_servers_map(),);
+  let (swarm, server, open_alerts) = tokio::join!(
+    get_all_swarms_map(),
+    get_all_servers_map(),
+    get_open_alerts()
+  );
 
   let (swarms, swarm_names) =
     swarm.inspect_err(|e| error!("{e:#}")).unwrap_or_default();
   let (servers, server_names) =
     server.inspect_err(|e| error!("{e:#}")).unwrap_or_default();
+  // Read once for the four checks. Without them, the checks only
+  // send the queued state change alerts.
+  let open_alerts = open_alerts.inspect_err(|e| error!("{e:#}")).ok();
+  let open_alerts = open_alerts.as_ref();
 
   let in_maintenance = InMaintenance::new(&servers, &swarms, ts);
 
   tokio::join!(
-    swarm::alert_swarms(ts, swarms),
-    server::alert_servers(ts, servers),
+    swarm::alert_swarms(ts, swarms, open_alerts),
+    server::alert_servers(ts, servers, open_alerts),
     deployment::alert_deployments(
       ts,
       &swarm_names,
       &server_names,
-      &in_maintenance
+      &in_maintenance,
+      open_alerts,
     ),
     stack::alert_stacks(
       ts,
       &swarm_names,
       &server_names,
-      &in_maintenance
+      &in_maintenance,
+      open_alerts,
     )
   );
 }
@@ -171,6 +188,163 @@ async fn get_all_servers_map()
     .collect::<HashMap<_, _>>();
 
   Ok((servers, server_names))
+}
+
+/// What the lifecycle state change alerts of Deployments and Stacks
+/// differ in, for the shared [record_state_change],
+/// [state_change_alerts] and [send_state_change_alerts]. The
+/// healthcheck alerts stay per type.
+trait LifecycleAlerts: KomodoResource {
+  /// The lifecycle state.
+  type State: Copy + PartialEq + Send + Sync + 'static;
+
+  /// The state while the Server / Swarm is unreachable,
+  /// which its own alert covers.
+  const UNKNOWN: Self::State;
+
+  /// The changes not alerted yet.
+  fn state_changes() -> &'static StateChanges<Self::State>;
+
+  /// The resources of the type in the all resources cache.
+  fn cache(
+    all: &AllResourcesById,
+  ) -> &HashMap<String, Resource<Self::Config, Self::Info>>;
+
+  /// Whether a deploy of it is in progress.
+  #[allow(clippy::ptr_arg)]
+  fn deploying(id: &String) -> impl Future<Output = bool> + Send;
+
+  /// Whether it sends state change alerts.
+  fn send_alerts(
+    resource: &Resource<Self::Config, Self::Info>,
+  ) -> bool;
+
+  /// Its Swarm and Server ids.
+  fn host(
+    resource: &Resource<Self::Config, Self::Info>,
+  ) -> (&str, &str);
+
+  /// The alert of a state change.
+  fn state_change_data(
+    change: StateChangeAlert<Self::State>,
+  ) -> AlertData;
+}
+
+/// A lifecycle state change, with what its alert shows.
+struct StateChangeAlert<S> {
+  id: String,
+  name: String,
+  swarm_id: Option<String>,
+  swarm_name: Option<String>,
+  server_id: Option<String>,
+  server_name: Option<String>,
+  from: S,
+  to: S,
+}
+
+/// Queues the lifecycle state change from `prev` to `curr`, if any,
+/// for the state change alert. Called as the status is written to
+/// the cache.
+async fn record_state_change<R: LifecycleAlerts>(
+  id: &String,
+  prev: Option<R::State>,
+  curr: R::State,
+) {
+  let Some(change) = state_change(id, prev, curr, R::UNKNOWN) else {
+    return;
+  };
+  // The changes caused by Komodo's own actions (a deploy taking the
+  // containers / services down and up again, a Stop / Start /
+  // Destroy run from Komodo) aren't worth an alert.
+  if R::busy(id).await.unwrap_or_default() {
+    return;
+  }
+  R::state_changes().push(change);
+}
+
+/// [record_state_change] for a Deployment status written to the cache.
+pub async fn record_deployment_state_change(
+  history: &History<CachedDeploymentStatus, DeploymentState>,
+) {
+  record_state_change::<Deployment>(
+    &history.curr.id,
+    history.prev,
+    history.curr.lifecycle_state,
+  )
+  .await
+}
+
+/// [record_state_change] for a Stack status written to the cache.
+pub async fn record_stack_state_change(
+  history: &History<CachedStackStatus, StackState>,
+) {
+  record_state_change::<Stack>(
+    &history.curr.id,
+    history.prev,
+    history.curr.lifecycle_state,
+  )
+  .await
+}
+
+/// The alerts for the queued lifecycle state changes, taken off the
+/// queue. They compare the lifecycle state (ignoring healthcheck
+/// results): healthcheck failures are covered by the unhealthy
+/// alerts.
+async fn state_change_alerts<R: LifecycleAlerts>(
+  ts: i64,
+  swarm_names: &HashMap<String, String>,
+  server_names: &HashMap<String, String>,
+  in_maintenance: &InMaintenance,
+  all: &AllResourcesById,
+) -> Vec<Alert> {
+  let mut alerts = Vec::new();
+  for StateChange { id, from, to } in R::state_changes().take() {
+    let Some(resource) = cached::<R>(R::cache(all), &id).await else {
+      continue;
+    };
+    let (swarm_id, server_id) = R::host(&resource);
+    if !R::send_alerts(&resource)
+      || in_maintenance.host(swarm_id, server_id)
+    {
+      continue;
+    }
+    let data = R::state_change_data(StateChangeAlert {
+      swarm_name: swarm_names.get(swarm_id).cloned(),
+      swarm_id: optional_string(swarm_id),
+      server_name: server_names.get(server_id).cloned(),
+      server_id: optional_string(server_id),
+      id,
+      name: resource.name.clone(),
+      from,
+      to,
+    });
+    alerts.push(Alert {
+      id: Default::default(),
+      level: SeverityLevel::Warning,
+      resolved: true,
+      resolved_ts: ts.into(),
+      target: R::resource_target(resource.id.clone()),
+      data,
+      ts,
+    });
+  }
+  alerts
+}
+
+/// Sends the state change alerts, and records them (resolved).
+async fn send_state_change_alerts<R: LifecycleAlerts>(
+  alerts: Vec<Alert>,
+) {
+  if alerts.is_empty() {
+    return;
+  }
+  send_alerts(&alerts).await;
+  if let Err(e) = db_client().alerts.insert_many(alerts).await {
+    error!(
+      "failed to record {} status alerts to db | {e:#}",
+      R::resource_type()
+    );
+  }
 }
 
 /// A change of a Deployment / Stack lifecycle state.
@@ -380,8 +554,28 @@ type SendAlerts = bool;
 type OpenAlertMap<T = AlertDataVariant> =
   HashMap<ResourceTarget, HashMap<T, Alert>>;
 
-/// All unresolved alerts, by target and alert type.
-async fn get_open_alerts() -> anyhow::Result<OpenAlertMap> {
+/// Every unresolved alert, read once per [check_alerts] for the
+/// four checks, which each look up the alerts of their own targets.
+#[derive(Default)]
+struct OpenAlerts {
+  /// By target and alert type, but the Server disk alerts.
+  alerts: OpenAlertMap,
+  /// The Server disk alerts, by target and mount path.
+  disks: OpenAlertMap<PathBuf>,
+}
+
+impl OpenAlerts {
+  /// The open alert of the target of this type.
+  fn get(
+    &self,
+    target: &ResourceTarget,
+    variant: AlertDataVariant,
+  ) -> Option<&Alert> {
+    self.alerts.get(target)?.get(&variant)
+  }
+}
+
+async fn get_open_alerts() -> anyhow::Result<OpenAlerts> {
   let alerts = find_collect(
     &db_client().alerts,
     doc! { "resolved": false },
@@ -390,14 +584,88 @@ async fn get_open_alerts() -> anyhow::Result<OpenAlertMap> {
   .await
   .context("failed to get open alerts from db")?;
 
-  let mut map = OpenAlertMap::new();
+  let mut open = OpenAlerts::default();
 
   for alert in alerts {
-    let inner = map.entry(alert.target.clone()).or_default();
-    inner.insert((&alert.data).into(), alert);
+    match &alert.data {
+      AlertData::ServerDisk { path, .. } => {
+        open
+          .disks
+          .entry(alert.target.clone())
+          .or_default()
+          .insert(path.to_owned(), alert);
+      }
+      _ => {
+        open
+          .alerts
+          .entry(alert.target.clone())
+          .or_default()
+          .insert((&alert.data).into(), alert);
+      }
+    }
   }
 
-  Ok(map)
+  Ok(open)
+}
+
+/// Whether two errors read the same ([Serror] has no `PartialEq`).
+fn same_error(a: Option<&Serror>, b: Option<&Serror>) -> bool {
+  match (a, b) {
+    (None, None) => true,
+    (Some(a), Some(b)) => a.error == b.error && a.trace == b.trace,
+    _ => false,
+  }
+}
+
+/// The open ServerUnreachable / SwarmUnhealthy alert with `err` as
+/// its error, or None when that is already its error: while a Server
+/// / Swarm is down it's the same error tick after tick, which isn't
+/// worth rewriting the alert document each tick.
+fn with_error(alert: &Alert, err: Option<&Serror>) -> Option<Alert> {
+  let (AlertData::ServerUnreachable { err: current, .. }
+  | AlertData::SwarmUnhealthy { err: current, .. }) = &alert.data
+  else {
+    error!(
+      "got incorrect alert data in an unreachable / unhealthy handler. got {:?}",
+      alert.data
+    );
+    return None;
+  };
+  if same_error(current.as_ref(), err) {
+    return None;
+  }
+  let mut alert = alert.clone();
+  if let AlertData::ServerUnreachable { err: current, .. }
+  | AlertData::SwarmUnhealthy { err: current, .. } =
+    &mut alert.data
+  {
+    *current = err.cloned();
+  }
+  Some(alert)
+}
+
+/// The Deployment / Stack from the all resources cache (reloaded
+/// after every write, and every 15 s), or from the database when it
+/// isn't cached yet. The checks only read its name and config flags,
+/// every tick for each unhealthy one, which isn't worth a database
+/// read each time.
+async fn cached<'a, T: KomodoResource>(
+  cache: &'a HashMap<String, Resource<T::Config, T::Info>>,
+  id: &str,
+) -> Option<Cow<'a, Resource<T::Config, T::Info>>> {
+  if let Some(resource) = cache.get(id) {
+    return Some(Cow::Borrowed(resource));
+  }
+  resource::get::<T>(id)
+    .await
+    .inspect_err(|e| {
+      error!(
+        "Failed to get {} {id} from db | {e:#}",
+        T::resource_type()
+      )
+    })
+    .ok()
+    .map(Cow::Owned)
 }
 
 async fn open_new_alerts(alerts: &[(Alert, SendAlerts)]) {
@@ -453,22 +721,19 @@ async fn update_alerts(alerts: &[(Alert, SendAlerts)]) {
   }
 
   let open = || async {
-    let updates = alerts.iter().map(|(alert, _)| {
-        let update = BulkUpdate {
-          query: doc! { "_id": ObjectId::from_str(&alert.id).context("failed to convert alert id to ObjectId")? },
-          update: doc! { "$set": to_bson(alert).context("failed to convert alert to bson")? }
-        };
-        anyhow::Ok(update)
-      })
+    let updates = alerts
+      .iter()
+      .map(|(alert, _)| alert_update(alert))
       .filter_map(|update| match update {
         Ok(update) => Some(update),
         Err(e) => {
           warn!("failed to generate bulk update for alert | {e:#}");
           None
         }
-      }).collect::<Vec<_>>();
+      })
+      .collect::<Vec<_>>();
 
-    bulk_update::bulk_update(
+    let res = bulk_update::bulk_update(
       &db_client().db,
       Alert::default_collection_name(),
       &updates,
@@ -476,6 +741,10 @@ async fn update_alerts(alerts: &[(Alert, SendAlerts)]) {
     )
     .await
     .context("failed to bulk update alerts")?;
+    // The command succeeds with the refused updates listed in its
+    // reply, which the driver returns as a success.
+    check_bulk_write_result(&res)
+      .context("failed to update some alerts")?;
 
     anyhow::Ok(())
   };
@@ -490,8 +759,28 @@ async fn update_alerts(alerts: &[(Alert, SendAlerts)]) {
   let (res, _) = tokio::join!(open(), send_alerts(&alerts));
 
   if let Err(e) = res {
-    error!("failed to create alerts on db | {e:#}");
+    error!("failed to update alerts on db | {e:#}");
   }
+}
+
+/// The update of an open alert on a tick: its data and level, which
+/// are all a tick changes. Not the whole alert, whose `_id` some
+/// backends refuse to `$set`, even to the same value.
+fn alert_update(alert: &Alert) -> anyhow::Result<BulkUpdate> {
+  Ok(BulkUpdate {
+    query: doc! {
+      "_id": ObjectId::from_str(&alert.id)
+        .context("failed to convert alert id to ObjectId")?
+    },
+    update: doc! {
+      "$set": {
+        "data": to_bson(&alert.data)
+          .context("failed to convert alert data to bson")?,
+        "level": to_bson(&alert.level)
+          .context("failed to convert alert level to bson")?,
+      }
+    },
+  })
 }
 
 async fn resolve_alerts(alerts: &[(Alert, SendAlerts)]) {
@@ -554,6 +843,234 @@ mod tests {
   use komodo_client::entities::deployment::DeploymentState;
 
   use super::*;
+
+  #[test]
+  fn errors_compare_by_text_and_trace() {
+    let e = |error: &str, trace: &[&str]| Serror {
+      error: error.to_string(),
+      trace: trace.iter().map(|t| t.to_string()).collect(),
+    };
+    let refused = e("Failed to connect", &["connection refused"]);
+    assert!(same_error(None, None));
+    assert!(same_error(Some(&refused), Some(&refused.clone())));
+    assert!(!same_error(Some(&refused), None));
+    assert!(!same_error(
+      Some(&refused),
+      Some(&e("Failed to connect", &["timed out"]))
+    ));
+    assert!(!same_error(
+      Some(&refused),
+      Some(&e("Failed to log in", &["connection refused"]))
+    ));
+  }
+
+  #[test]
+  fn unreachable_alerts_are_rewritten_only_for_a_new_error() {
+    let refused = Serror {
+      error: String::from("Failed to connect"),
+      trace: vec![String::from("connection refused")],
+    };
+    let timed_out = Serror {
+      error: String::from("Failed to connect"),
+      trace: vec![String::from("timed out")],
+    };
+    let alert = Alert {
+      data: AlertData::ServerUnreachable {
+        id: String::from("server-id"),
+        name: String::from("web-1"),
+        region: None,
+        err: Some(refused.clone()),
+      },
+      ..Default::default()
+    };
+    assert!(with_error(&alert, Some(&refused)).is_none());
+    let updated = with_error(&alert, Some(&timed_out)).unwrap();
+    let AlertData::ServerUnreachable { name, err, .. } = updated.data
+    else {
+      panic!("expected ServerUnreachable");
+    };
+    assert_eq!(name, "web-1");
+    assert!(same_error(err.as_ref(), Some(&timed_out)));
+
+    let alert = Alert {
+      data: AlertData::SwarmUnhealthy {
+        id: String::from("swarm-id"),
+        name: String::from("prod"),
+        err: None,
+      },
+      ..Default::default()
+    };
+    assert!(with_error(&alert, None).is_none());
+    assert!(with_error(&alert, Some(&refused)).is_some());
+  }
+
+  /// On a real MongoDB: the tick's update applies, and a statement
+  /// the server refuses comes back in the reply of a command which
+  /// succeeds, which the check reports.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn refused_alert_updates_are_reported_on_mongodb() {
+    let db =
+      crate::helpers::index_use::live_database("alert_updates").await;
+    let client =
+      database::Client::from_database(db.clone()).await.unwrap();
+    let mut alert = Alert {
+      level: SeverityLevel::Warning,
+      data: AlertData::None {},
+      ..Default::default()
+    };
+    alert.id = client
+      .alerts
+      .insert_one(&alert)
+      .await
+      .unwrap()
+      .inserted_id
+      .as_object_id()
+      .unwrap()
+      .to_hex();
+    let id = ObjectId::from_str(&alert.id).unwrap();
+    alert.level = SeverityLevel::Critical;
+    let res = bulk_update::bulk_update(
+      &db,
+      Alert::default_collection_name(),
+      &[alert_update(&alert).unwrap()],
+      false,
+    )
+    .await
+    .unwrap();
+    check_bulk_write_result(&res).unwrap();
+    let stored =
+      client.alerts.find_one(doc! { "_id": id }).await.unwrap();
+    assert_eq!(stored.unwrap().level, SeverityLevel::Critical);
+
+    let refused = BulkUpdate {
+      query: doc! { "_id": id },
+      update: doc! { "$set": { "_id": ObjectId::new() } },
+    };
+    let res = bulk_update::bulk_update(
+      &db,
+      Alert::default_collection_name(),
+      &[refused],
+      false,
+    )
+    .await
+    .unwrap();
+    assert!(check_bulk_write_result(&res).is_err(), "{res}");
+    db.drop().await.unwrap();
+  }
+
+  /// A tick sets what it changes of an open alert: never its `_id`.
+  #[test]
+  fn alert_updates_set_the_data_and_level_only() {
+    let alert = Alert {
+      id: ObjectId::new().to_hex(),
+      level: SeverityLevel::Critical,
+      data: AlertData::None {},
+      ..Default::default()
+    };
+    let update = alert_update(&alert).unwrap();
+    assert_eq!(
+      update.query,
+      doc! { "_id": ObjectId::from_str(&alert.id).unwrap() }
+    );
+    let set = update.update.get_document("$set").unwrap();
+    assert_eq!(set.keys().collect::<Vec<_>>(), ["data", "level"]);
+    assert!(alert_update(&Alert::default()).is_err());
+  }
+
+  #[tokio::test]
+  async fn cached_resources_are_borrowed() {
+    use komodo_client::entities::stack::Stack;
+    let stacks = HashMap::from([(
+      String::from("stack-id"),
+      Stack {
+        id: String::from("stack-id"),
+        ..Default::default()
+      },
+    )]);
+    // No database read (there is no database in the tests).
+    assert!(matches!(
+      cached::<Stack>(&stacks, "stack-id").await,
+      Some(Cow::Borrowed(stack)) if stack.id == "stack-id"
+    ));
+  }
+
+  #[tokio::test]
+  async fn deployment_state_changes_are_alerted_once() {
+    use komodo_client::entities::deployment::DeploymentConfig;
+    let id = String::from("state-change-deployment");
+    let all = AllResourcesById {
+      deployments: HashMap::from([(
+        id.clone(),
+        Deployment {
+          id: id.clone(),
+          name: String::from("api"),
+          config: DeploymentConfig {
+            server_id: String::from("server-id"),
+            send_alerts: true,
+            ..Default::default()
+          },
+          ..Default::default()
+        },
+      )]),
+      ..Default::default()
+    };
+    let server_names = HashMap::from([(
+      String::from("server-id"),
+      String::from("web-1"),
+    )]);
+    let swarm_names = HashMap::new();
+    let in_maintenance = InMaintenance::default();
+    let alerts = || {
+      state_change_alerts::<Deployment>(
+        1,
+        &swarm_names,
+        &server_names,
+        &in_maintenance,
+        &all,
+      )
+    };
+
+    record_state_change::<Deployment>(
+      &id,
+      Some(DeploymentState::Running),
+      DeploymentState::Exited,
+    )
+    .await;
+    // The Server became unreachable: its own alert covers it.
+    record_state_change::<Deployment>(
+      &id,
+      Some(DeploymentState::Exited),
+      DeploymentState::Unknown,
+    )
+    .await;
+
+    let alerts_now = alerts().await;
+    assert_eq!(alerts_now.len(), 1);
+    assert_eq!(alerts_now[0].target, ResourceTarget::Deployment(id));
+    let AlertData::ContainerStateChange {
+      name,
+      server_name,
+      server_id,
+      swarm_id,
+      from,
+      to,
+      ..
+    } = &alerts_now[0].data
+    else {
+      panic!("expected ContainerStateChange");
+    };
+    assert_eq!(name, "api");
+    assert_eq!(server_name.as_deref(), Some("web-1"));
+    assert_eq!(server_id.as_deref(), Some("server-id"));
+    assert_eq!(swarm_id, &None);
+    assert_eq!(
+      (*from, *to),
+      (DeploymentState::Running, DeploymentState::Exited)
+    );
+    // Taken off the queue.
+    assert!(alerts().await.is_empty());
+  }
 
   #[test]
   fn state_changes_skip_unknown_and_unchanged() {

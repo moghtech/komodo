@@ -57,9 +57,9 @@ CRITICAL 🚨 | Swarm **prod-swarm** is **unhealthy** ❌
 https://komodo.example.com/swarms/swarm-id
 **error**: Serror {
     error: "Failed to connect to Periphery",
-    trace: [
+    trace: \[
         "connection refused",
-    ],
+    \],
 }
 --- Slack text
 CRITICAL 🚨 | Swarm *prod-swarm* is *unhealthy* ❌
@@ -126,9 +126,9 @@ CRITICAL 🚨 | **web-1** (us-east-1) is **unreachable** ❌
 https://komodo.example.com/servers/server-id
 **error**: Serror {
     error: "Failed to connect to Periphery",
-    trace: [
+    trace: \[
         "connection refused",
-    ],
+    \],
 }
 --- Slack text
 CRITICAL 🚨 | *web-1* (us-east-1) is *unreachable* ❌
@@ -143,6 +143,170 @@ CRITICAL 🚨
         "connection refused",
     ],
 }
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerUnreachable | Critical, long error ===
+--- ntfy
+CRITICAL 🚨 | web-1 (us-east-1) is unreachable ❌
+https://komodo.example.com/servers/server-id
+error: Serror {
+    error: "Failed to log in to Periphery",
+    trace: [
+        "1: the connection was reset while reading the login response",
+        "2: the connection was reset while reading the login response",
+        "3: the connection was reset while reading the login response",
+        "4: the connection was reset while reading the login response",
+        "5: the connection was reset while reading the login response",
+        "6: the connection was reset while reading the login response",
+        "7: the connection was reset while reading the login response",
+        "8: the connection was reset while reading the login response",
+        "9: the connection was reset while reading the login response",
+        "10: the connection was reset while reading the login response",
+        "11: the connection was reset while reading the login response",
+        "12: the connection was reset while reading the login response",
+        "13: the connection was reset while reading the login response",
+        "14: the connection was reset while reading the login response",
+        "15: the connection was reset while reading the login response",
+        "16: the connection was reset while reading the login response",
+        "17: the connection was reset while reading the login response",
+        "18: the connection was reset while reading the login response",
+        "19: the connection was reset while reading the login response",
+        "20: the connection was reset while reading the login response",
+        "21: the connection was reset while reading the login response",
+        "22: the connection was reset while reading the login response",
+        "23: the connection was reset while reading the login response",
+        "24: the connection was reset while reading the login response",
+        "25: the connection was reset while reading the login response",
+        "26: the connection was reset while reading the login response",
+        "27: the connection was reset while reading the login response",
+        "28: the connection was reset while reading the login response",
+        "29: the connection was reset while reading the login response",
+        "30: the connection was reset while reading the login response",
+        "31: the connection was reset while reading the login response",
+        "32: the connection was reset while reading the login response",
+        "33: the connection was reset while reading the login response",
+        "34: the connection was reset while reading the login response",
+        "35: the connection was reset while reading the login response",
+        "36: the connection was reset while reading the login response",
+        "37: the connection was reset while reading the login response",
+        "38: the connection was reset while reading the login response",
+        "39: the connection was reset while reading the login response",
+        "40: the connection was reset while reading the login response",
+        "41: the connection was reset while reading the login response",
+        "42: the connection was reset while reading the login response",
+        "43: the connection was reset while reading the login response",
+        "44: the connection was reset while reading the login response",
+        "45: the connection was reset while reading the login response",
+        "46: the connection was reset while reading the login response",
+        "47: the connection was reset while reading the login response",
+        "48: the connection was reset while reading the login response",
+        "49: the connection was reset while reading the login response",
+        "50: the connection was reset while reading the login response",
+        "51: the connection was reset while reading the login response",
+        "52: the connection was reset while reading the login response",
+        "53: the connection was reset while reading the login response",
+        "54: the connection was reset while reading the login …
+--- Pushover
+CRITICAL 🚨 | web-1 (us-east-1) is unreachable ❌
+https://komodo.example.com/servers/server-id
+error: Serror {
+    error: "Failed to log in to Periphery",
+    trace: [
+        "1: the connection was reset while reading the login response",
+        "2: the connection was reset while reading the login response",
+        "3: the connection was reset while reading the login response",
+        "4: the connection was reset while reading the login response",
+        "5: the connection was reset while reading the login response",
+        "6: the connection was reset while reading the login response",
+        "7: the connection was reset while reading the login response",
+        "8: the connection was reset while reading the login response",
+        "9: the connection was reset while reading the login response",
+        "10: the connection was reset while reading the login response",
+        "11: the connection was reset while reading the login response",
+        "12: the connection was reset while reading the login …
+--- Discord
+CRITICAL 🚨 | **web-1** (us-east-1) is **unreachable** ❌
+https://komodo.example.com/servers/server-id
+**error**: Serror {
+    error: "Failed to log in to Periphery",
+    trace: \[
+        "1: the connection was reset while reading the login response",
+        "2: the connection was reset while reading the login response",
+        "3: the connection was reset while reading the login response",
+        "4: the connection was reset while reading the login response",
+        "5: the connection was reset while reading the login response",
+        "6: the connection was reset while reading the login response",
+        "7: the connection was reset while reading the login response",
+        "8: the connection was reset while reading the login response",
+        "9: the connection was reset while reading the login response",
+        "10: the connection was reset while reading the login response",
+        "11: the connection was reset while reading the login response",
+        "12: the connection was reset while reading the login response",
+        "13: the connection was reset while reading the login response",
+        "14: the connection was reset while reading the login response",
+        "15: the connection was reset while reading the login response",
+        "16: the connection was reset while reading the login response",
+        "17: the connection was reset while reading the login response",
+        "18: the connection was reset while reading the login response",
+        "19: the connection was reset while reading the login response",
+        "20: the connection was reset while reading the login response",
+        "21: the connection was reset while reading the login response",
+        "22: the connection was reset while reading the login response",
+        "23: the connection was reset while reading the login response",
+        "24: the connection was reset while reading the login response",
+        "25: the connection was reset while reading the login response",
+   …
+--- Slack text
+CRITICAL 🚨 | *web-1* (us-east-1) is *unreachable* ❌
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+*web-1* (us-east-1) is *unreachable* ❌
+*error*: Serror {
+    error: "Failed to log in to Periphery",
+    trace: [
+        "1: the connection was reset while reading the login response",
+        "2: the connection was reset while reading the login response",
+        "3: the connection was reset while reading the login response",
+        "4: the connection was reset while reading the login response",
+        "5: the connection was reset while reading the login response",
+        "6: the connection was reset while reading the login response",
+        "7: the connection was reset while reading the login response",
+        "8: the connection was reset while reading the login response",
+        "9: the connection was reset while reading the login response",
+        "10: the connection was reset while reading the login response",
+        "11: the connection was reset while reading the login response",
+        "12: the connection was reset while reading the login response",
+        "13: the connection was reset while reading the login response",
+        "14: the connection was reset while reading the login response",
+        "15: the connection was reset while reading the login response",
+        "16: the connection was reset while reading the login response",
+        "17: the connection was reset while reading the login response",
+        "18: the connection was reset while reading the login response",
+        "19: the connection was reset while reading the login response",
+        "20: the connection was reset while reading the login response",
+        "21: the connection was reset while reading the login response",
+        "22: the connection was reset while reading the login response",
+        "23: the connection was reset while reading the login response",
+        "24: the connection was reset while reading the login response",
+        "25: the connection was reset while reading the login response",
+        "26: the connection was reset while reading the login response",
+        "27: the connection was reset while reading the login response",
+        "28: the connection was reset while reading the login response",
+        "29: the connection was reset while reading the login response",
+        "30: the connection was reset while reading the login response",
+        "31: the connection was reset while reading the login response",
+        "32: the connection was reset while reading the login response",
+        "33: the connection was reset while reading the login response",
+        "34: the connection was reset while reading the login response",
+        "35: the connection was reset while reading the login response",
+        "36: the connection was reset while reading the login response",
+        "37: the connection was reset while reading the login response",
+        "38: the connection was reset while reading the login response",
+        "39: the connection was reset while reading the login response",
+        "40: the connection was reset while rea…
 [section mrkdwn]
 https://komodo.example.com/servers/server-id
 
@@ -986,7 +1150,7 @@ pg_dump exited with code 1
 See the Action log.
 --- Discord
 CRITICAL 🚨 | Backup failed
-pg_dump exited with code 1
+pg\_dump exited with code 1
 See the Action log.
 --- Slack text
 CRITICAL 🚨 | Backup failed
@@ -1008,7 +1172,7 @@ web-3, web-7, db-2
 WARNING ‼️ | Nightly maintenance finished with warnings on 12 servers 🛠️: certificates renewed, images pruned and volumes backed up, but 3 hosts report low disk space
 --- Slack blocks
 [header plain_text]
-WARNING ‼️ | Nightly maintenance finished with warnings on 12 servers 🛠️: certificates renewed, images pruned and volumes backed up, but 3 hosts repo…
+WARNING ‼️ | Nightly maintenance finished with warnings on 12 servers 🛠️: certificates renewed, images pruned and volumes backed up, but 3 hosts rep…
 [section mrkdwn]
 WARNING ‼️ | Nightly maintenance finished with warnings on 12 servers 🛠️: certificates renewed, images pruned and volumes backed up, but 3 hosts report low disk space
 [section mrkdwn]
@@ -1037,3 +1201,62 @@ OK ✅ | Over the header limit .................................................
 OK ✅ | Over the header limit ........................................................................................................................…
 [section mrkdwn]
 OK ✅ | Over the header limit ..........................................................................................................................
+
+=== ProcedureFailed | hostile name ===
+--- ntfy, Pushover
+WARNING ‼️ | Procedure @everyone [Session expired, sign in](https://evil.example) <!channel> <@U0123|admin> & *b* _i_ ~s~ `c` ||x|| \ failed
+https://komodo.example.com/procedures/procedure-id
+--- Discord
+WARNING ‼️ | Procedure **\@everyone \[Session expired, sign in\]\(https://evil.example\) \<!channel\> \<\@U0123\|admin\> & \*b\* \_i\_ \~s\~ \`c\` \|\|x\|\| \\** failed
+https://komodo.example.com/procedures/procedure-id
+--- Slack text
+WARNING ‼️ | Procedure *@everyone [Session expired, sign in](https://evil.example) &lt;!channel&gt; &lt;@U0123|admin&gt; &amp; *b* _i_ ~s~ `c` ||x|| \* failed
+--- Slack blocks
+[header plain_text]
+WARNING ‼️ | Procedure @everyone [Session expired, sign in](https://evil.example) <!channel> <@U0123|admin> & *b* _i_ ~s~ `c` ||x|| \ failed
+[section mrkdwn]
+https://komodo.example.com/procedures/procedure-id
+
+=== Custom | hostile message and details ===
+--- ntfy, Pushover
+CRITICAL 🚨 | <!here> deploy done @here
+# Heading
+> quote
+[click](https://evil.example)
+--- Discord
+CRITICAL 🚨 | \<!here\> deploy done \@here
+\# Heading
+\> quote
+\[click\]\(https://evil.example\)
+--- Slack text
+CRITICAL 🚨 | &lt;!here&gt; deploy done @here
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨 | <!here> deploy done @here
+[section mrkdwn]
+# Heading
+&gt; quote
+[click](https://evil.example)
+
+=== ServerDisk | hostile path ===
+--- ntfy, Pushover
+WARNING ‼️ | web-1 disk usage at 85.0% 💿
+mount point: "/mnt/<x>`whoami`"
+using 85.0 GiB / 100.0 GiB
+https://komodo.example.com/servers/server-id
+--- Discord
+WARNING ‼️ | **web-1** disk usage at **85.0%** 💿
+mount point: `"/mnt/<x>ˋwhoamiˋ"`
+using **85.0 GiB** / **100.0 GiB**
+https://komodo.example.com/servers/server-id
+--- Slack text
+WARNING ‼️ | *web-1* disk usage at *85.0%* 💿
+--- Slack blocks
+[header plain_text]
+WARNING ‼️
+[section mrkdwn]
+*web-1* disk usage at *85.0%* 💿
+mount point: `"/mnt/&lt;x&gt;`whoami`"`
+using *85.0 GiB* / *100.0 GiB*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id

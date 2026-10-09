@@ -115,14 +115,7 @@ pub async fn insert_repos_status_unknown(repos: Vec<Repo>) {
   let status_cache = repo_status_cache();
   for repo in repos {
     status_cache
-      .insert(
-        repo.id.clone(),
-        CachedRepoStatus {
-          latest_hash: None,
-          latest_message: None,
-        }
-        .into(),
-      )
+      .insert(repo.id.clone(), CachedRepoStatus::default().into())
       .await;
   }
 }

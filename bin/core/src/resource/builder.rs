@@ -72,6 +72,15 @@ impl super::KomodoResource for Builder {
     &db_client().builders
   }
 
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.builders
+  }
+
   async fn to_list_item(
     builder: Resource<Self::Config, Self::Info>,
   ) -> Self::ListItem {

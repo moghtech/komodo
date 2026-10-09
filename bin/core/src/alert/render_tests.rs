@@ -15,7 +15,7 @@ use komodo_client::entities::{
   stack::StackState,
 };
 
-use super::content::{AlertContent, Markup};
+use super::content::AlertContent;
 
 /// Core's address in the links.
 const HOST: &str = "https://komodo.example.com";
@@ -81,7 +81,8 @@ fn split_cases(doc: &str) -> Vec<(&str, String)> {
   cases
 }
 
-/// The alert as each destination renders it.
+/// The alert as each destination renders it. ntfy and Pushover
+/// share a section while their limits don't make them differ.
 fn render(alert: &Alert) -> String {
   let mut out = String::new();
   let mut section = |destination: &str, text: &str| {
@@ -89,14 +90,18 @@ fn render(alert: &Alert) -> String {
     let _ = writeln!(out, "--- {destination}\n{text}");
   };
   let content = AlertContent::new(alert, HOST);
-  let render_text = |markup| {
-    content
-      .as_ref()
-      .map(|content| content.render(markup))
-      .unwrap_or_default()
+  let render_text = |message: fn(&AlertContent) -> String| {
+    content.as_ref().map(message).unwrap_or_default()
   };
-  section("ntfy, Pushover", &render_text(Markup::Plain));
-  section("Discord", &render_text(Markup::Markdown));
+  let ntfy = render_text(super::ntfy::message);
+  let pushover = render_text(super::pushover::message);
+  if ntfy == pushover {
+    section("ntfy, Pushover", &ntfy);
+  } else {
+    section("ntfy", &ntfy);
+    section("Pushover", &pushover);
+  }
+  section("Discord", &render_text(super::discord::message));
   let (text, blocks) = content
     .as_ref()
     .map(super::slack::message)
@@ -223,6 +228,28 @@ fn cases() -> Vec<(&'static str, Alert)> {
           name: s("web-1"),
           region: some("us-east-1"),
           err: error(),
+        },
+      ),
+    ),
+    // Over every destination's limit: the error is cut short.
+    (
+      "ServerUnreachable | Critical, long error",
+      alert(
+        CRITICAL,
+        AlertData::ServerUnreachable {
+          id: s("server-id"),
+          name: s("web-1"),
+          region: some("us-east-1"),
+          err: Some(_Serror {
+            error: s("Failed to log in to Periphery"),
+            trace: (1..=80)
+              .map(|i| {
+                format!(
+                  "{i}: the connection was reset while reading the login response"
+                )
+              })
+              .collect(),
+          }),
         },
       ),
     ),
@@ -869,6 +896,47 @@ fn cases() -> Vec<(&'static str, Alert)> {
         AlertData::Custom {
           message: format!("{:.<144}", "Over the header limit "),
           details: String::new(),
+        },
+      ),
+    ),
+    // User text with markup: escaped for Slack and Discord, so it
+    // can't ping, link, or break out of the emphasis around it.
+    (
+      "ProcedureFailed | hostile name",
+      alert(
+        WARNING,
+        AlertData::ProcedureFailed {
+          id: s("procedure-id"),
+          name: s(
+            "@everyone [Session expired, sign in](https://evil.example) \
+            <!channel> <@U0123|admin> & *b* _i_ ~s~ `c` ||x|| \\",
+          ),
+        },
+      ),
+    ),
+    (
+      "Custom | hostile message and details",
+      alert(
+        CRITICAL,
+        AlertData::Custom {
+          message: s("<!here> deploy done @here"),
+          details: s(
+            "# Heading\n> quote\n[click](https://evil.example)",
+          ),
+        },
+      ),
+    ),
+    (
+      "ServerDisk | hostile path",
+      alert(
+        WARNING,
+        AlertData::ServerDisk {
+          id: s("server-id"),
+          name: s("web-1"),
+          region: None,
+          path: "/mnt/<x>`whoami`".into(),
+          used_gb: 85.0,
+          total_gb: 100.0,
         },
       ),
     ),

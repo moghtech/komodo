@@ -16,7 +16,7 @@ use komodo_client::{
     },
   },
   entities::{
-    ResourceTarget, ResourceTargetVariant,
+    ResourceTargetVariant,
     permission::{
       PermissionLevel, PermissionLevelAndSpecifics,
       SpecificPermission, UserTarget,
@@ -37,7 +37,11 @@ use crate::{
   state::{all_resources_cache, db_client},
 };
 
-use super::toml::TOML_PRETTY_OPTIONS;
+use super::{
+  execute::UpdatesLog,
+  replace_ids::{named_target, resource_names, target_of},
+  toml::TOML_PRETTY_OPTIONS,
+};
 
 /// Used to serialize user group
 #[derive(Serialize)]
@@ -138,141 +142,60 @@ pub struct DeleteItem {
   name: String,
 }
 
-pub async fn get_updates_for_view(
-  user_groups: Vec<UserGroupToml>,
-  delete: bool,
-) -> anyhow::Result<Vec<DiffData>> {
-  let _curr = find_collect(&db_client().user_groups, None, None)
-    .await
-    .context("failed to query db for UserGroups")?;
-  let mut curr = Vec::with_capacity(_curr.capacity());
-  convert_user_groups(_curr.into_iter(), &mut curr).await?;
-  let map = curr
-    .into_iter()
-    .map(|ug| (ug.1.name.clone(), ug))
-    .collect::<HashMap<_, _>>();
-
-  let mut diffs = Vec::<DiffData>::new();
-
-  if delete {
-    for (_id, user_group) in map.values() {
-      if !user_groups.iter().any(|ug| ug.name == user_group.name) {
-        diffs.push(DiffData::Delete {
-          current: user_group_to_toml(user_group.clone())?,
-        });
-      }
-    }
-  }
-
-  for mut user_group in user_groups {
-    if user_group.everyone {
-      user_group.users.clear();
-    }
-
-    user_group
-      .permissions
-      .retain(|p| p.level > PermissionLevel::None);
-
-    user_group.permissions =
-      expand_user_group_permissions(user_group.permissions)
-        .await
-        .with_context(|| {
-          format!(
-            "failed to expand user group {} permissions",
-            user_group.name
-          )
-        })?;
-
-    let (_original_id, original) =
-      match map.get(&user_group.name).cloned() {
-        Some(original) => original,
-        None => {
-          diffs.push(DiffData::Create {
-            name: user_group.name.clone(),
-            proposed: user_group_to_toml(user_group.clone())?,
-          });
-          continue;
-        }
-      };
-    user_group.users.sort();
-
-    let all_diff = diff_group_all(&original.all, &user_group.all);
-
-    user_group.permissions.sort_by(sort_permissions);
-
-    let update_users = user_group.users != original.users;
-    let update_everyone = user_group.everyone != original.everyone;
-    let update_all = !all_diff.is_empty();
-    let update_permissions =
-      user_group.permissions != original.permissions;
-
-    // only add log after diff detected
-    if update_users
-      || update_everyone
-      || update_all
-      || update_permissions
-    {
-      diffs.push(DiffData::Update {
-        proposed: user_group_to_toml(user_group.clone())?,
-        current: user_group_to_toml(original.clone())?,
-      });
-    }
-  }
-
-  Ok(diffs)
+/// What syncing the declared user groups changes, computed once
+/// for both the pending view and RunSync, so the preview can't drift
+/// from what a run does.
+struct UserGroupDeltas {
+  /// The creates and updates, in the order the user groups are
+  /// declared (the pending view lists them so).
+  changes: Vec<UserGroupChange>,
+  /// The current user groups (id, as TOML) the declared state drops.
+  to_delete: Vec<(String, UserGroupToml)>,
 }
 
-pub async fn get_updates_for_execution(
+enum UserGroupChange {
+  /// The declared user group, permissions expanded.
+  Create(UserGroupToml),
+  Update(Box<UserGroupUpdate>),
+}
+
+struct UserGroupUpdate {
+  /// The current user group, as TOML.
+  current: UserGroupToml,
+  /// The declared user group, permissions expanded and sorted.
+  proposed: UserGroupToml,
+  /// What RunSync applies.
+  item: UpdateItem,
+}
+
+async fn user_group_deltas(
   user_groups: Vec<UserGroupToml>,
   delete: bool,
-) -> anyhow::Result<(
-  Vec<UserGroupToml>,
-  Vec<UpdateItem>,
-  Vec<DeleteItem>,
-)> {
-  let map = find_collect(&db_client().user_groups, None, None)
+) -> anyhow::Result<UserGroupDeltas> {
+  let current = find_collect(&db_client().user_groups, None, None)
     .await
-    .context("failed to query db for UserGroups")?
+    .context("failed to query db for UserGroups")?;
+  let mut converted = Vec::with_capacity(current.len());
+  convert_user_groups(current.into_iter(), &mut converted).await?;
+  let current = converted
     .into_iter()
-    .map(|mut ug| {
-      if ug.everyone {
-        ug.users.clear();
-      }
-      ug.all.retain(|_, p| {
-        p.level > PermissionLevel::None || !p.specific.is_empty()
-      });
-      (ug.name.clone(), ug)
+    .map(|(id, user_group)| {
+      (user_group.name.clone(), (id, user_group))
     })
     .collect::<HashMap<_, _>>();
 
-  let mut to_create = Vec::<UserGroupToml>::new();
-  let mut to_update = Vec::<UpdateItem>::new();
-  let mut to_delete = Vec::<DeleteItem>::new();
+  let mut deltas = UserGroupDeltas {
+    changes: Vec::new(),
+    to_delete: Vec::new(),
+  };
 
   if delete {
-    for user_group in map.values() {
+    for (id, user_group) in current.values() {
       if !user_groups.iter().any(|ug| ug.name == user_group.name) {
-        to_delete.push(DeleteItem {
-          id: user_group.id.clone(),
-          name: user_group.name.clone(),
-        });
+        deltas.to_delete.push((id.clone(), user_group.clone()));
       }
     }
   }
-
-  if user_groups.is_empty() {
-    return Ok((to_create, to_update, to_delete));
-  }
-
-  // Workload users memberships are defined by their trusted
-  // issuer rule, they are left out of syncs (and kept by SetUsersInUserGroup).
-  let id_to_user = find_collect(&db_client().users, None, None)
-    .await
-    .context("failed to query db for Users")?
-    .into_iter()
-    .filter(|user| !user.is_workload())
-    .map(|user| (user.id.clone(), user))
-    .collect::<HashMap<_, _>>();
 
   for mut user_group in user_groups {
     if user_group.everyone {
@@ -293,188 +216,139 @@ pub async fn get_updates_for_execution(
           )
         })?;
 
-    let original = match map.get(&user_group.name).cloned() {
-      Some(original) => original,
-      None => {
-        to_create.push(user_group);
-        continue;
-      }
+    let Some((_, original)) = current.get(&user_group.name) else {
+      deltas.changes.push(UserGroupChange::Create(user_group));
+      continue;
     };
 
-    let mut original_users = original
-      .users
-      .into_iter()
-      .filter_map(|user_id| {
-        id_to_user.get(&user_id).map(|u| u.username.clone())
-      })
-      .collect::<Vec<_>>();
-
-    let all_resources = all_resources_cache().load();
-
-    let mut original_permissions = (ListUserTargetPermissions {
-      user_target: UserTarget::UserGroup(original.id),
-    })
-    .resolve(&ReadArgs {
-      user: sync_user().to_owned(),
-    })
-    .await
-    .map_err(|e| e.error)
-    .context("failed to query for existing UserGroup permissions")?
-    .into_iter()
-    .filter(|p| p.level > PermissionLevel::None)
-    .map(|mut p| {
-      // replace the ids with names
-      match &mut p.resource_target {
-        ResourceTarget::System(_) => {}
-        ResourceTarget::Swarm(id) => {
-          *id = all_resources
-            .swarms
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Server(id) => {
-          *id = all_resources
-            .servers
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Stack(id) => {
-          *id = all_resources
-            .stacks
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Deployment(id) => {
-          *id = all_resources
-            .deployments
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Build(id) => {
-          *id = all_resources
-            .builds
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Repo(id) => {
-          *id = all_resources
-            .repos
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Procedure(id) => {
-          *id = all_resources
-            .procedures
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Action(id) => {
-          *id = all_resources
-            .actions
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::ResourceSync(id) => {
-          *id = all_resources
-            .syncs
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Builder(id) => {
-          *id = all_resources
-            .builders
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Alerter(id) => {
-          *id = all_resources
-            .alerters
-            .get(id)
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
-        }
-      }
-      PermissionToml {
-        target: p.resource_target,
-        level: p.level,
-        specific: p.specific,
-      }
-    })
-    .collect::<Vec<_>>();
-
-    original_users.sort();
     user_group.users.sort();
+    user_group.permissions.sort_by(sort_permissions);
 
     let all_diff = diff_group_all(&original.all, &user_group.all);
-
-    user_group.permissions.sort_by(sort_permissions);
-    original_permissions.sort_by(sort_permissions);
-
-    let update_users = user_group.users != original_users;
+    let update_users = user_group.users != original.users;
     let update_everyone = user_group.everyone != original.everyone;
-
-    // Extend permissions with any existing that have no target in incoming
-    // This makes sure to set those permissions back to None.
-    let to_remove = original_permissions
-      .iter()
-      .filter(|permission| {
-        !user_group
-          .permissions
-          .iter()
-          .any(|p| p.target == permission.target)
-      })
-      .map(|permission| PermissionToml {
-        target: permission.target.clone(),
-        level: PermissionLevel::None,
-        specific: IndexSet::new(),
-      })
-      .collect::<Vec<_>>();
-    user_group.permissions.extend(to_remove);
-
-    // remove any permissions that already exist on original
-    user_group.permissions.retain(|permission| {
-      let Some(original_permission) = original_permissions
-        .iter()
-        .find(|p| p.target == permission.target)
-      else {
-        // not in original, keep it
-        return true;
-      };
-      original_permission.level != permission.level
-        || !specific_equal(
-          &original_permission.specific,
-          &permission.specific,
-        )
-    });
+    let permissions = changed_permissions(
+      &original.permissions,
+      &user_group.permissions,
+    );
 
     // only push update after diff detected
     if update_users
       || update_everyone
       || !all_diff.is_empty()
-      || !user_group.permissions.is_empty()
+      || !permissions.is_empty()
     {
-      to_update.push(UpdateItem {
-        user_group,
-        update_users,
-        update_everyone,
-        all_diff: all_diff
-          .into_iter()
-          .map(|(k, (_, v))| (k, v))
-          .collect(),
-      });
+      deltas.changes.push(UserGroupChange::Update(Box::new(
+        UserGroupUpdate {
+          current: original.clone(),
+          item: UpdateItem {
+            user_group: UserGroupToml {
+              permissions,
+              ..user_group.clone()
+            },
+            update_users,
+            update_everyone,
+            all_diff: all_diff
+              .into_iter()
+              .map(|(k, (_, v))| (k, v))
+              .collect(),
+          },
+          proposed: user_group,
+        },
+      )));
     }
   }
 
+  Ok(deltas)
+}
+
+/// The permissions a run sets on an existing user group: the
+/// declared ones which differ from the current ones, and the current
+/// ones no longer declared, set back to None.
+fn changed_permissions(
+  current: &[PermissionToml],
+  proposed: &[PermissionToml],
+) -> Vec<PermissionToml> {
+  let mut permissions = proposed.to_vec();
+  permissions.extend(
+    current
+      .iter()
+      .filter(|permission| {
+        !proposed.iter().any(|p| p.target == permission.target)
+      })
+      .map(|permission| PermissionToml {
+        target: permission.target.clone(),
+        level: PermissionLevel::None,
+        specific: IndexSet::new(),
+      }),
+  );
+  permissions.retain(|permission| {
+    let Some(current) =
+      current.iter().find(|p| p.target == permission.target)
+    else {
+      // not in current, keep it
+      return true;
+    };
+    current.level != permission.level
+      || !specific_equal(&current.specific, &permission.specific)
+  });
+  permissions
+}
+
+pub async fn get_updates_for_view(
+  user_groups: Vec<UserGroupToml>,
+  delete: bool,
+) -> anyhow::Result<Vec<DiffData>> {
+  let UserGroupDeltas { changes, to_delete } =
+    user_group_deltas(user_groups, delete).await?;
+  let mut diffs = Vec::<DiffData>::new();
+  for (_, current) in to_delete {
+    diffs.push(DiffData::Delete {
+      current: user_group_to_toml(current)?,
+    });
+  }
+  for change in changes {
+    diffs.push(match change {
+      UserGroupChange::Create(user_group) => DiffData::Create {
+        name: user_group.name.clone(),
+        proposed: user_group_to_toml(user_group)?,
+      },
+      UserGroupChange::Update(update) => DiffData::Update {
+        proposed: user_group_to_toml(update.proposed)?,
+        current: user_group_to_toml(update.current)?,
+      },
+    });
+  }
+  Ok(diffs)
+}
+
+pub async fn get_updates_for_execution(
+  user_groups: Vec<UserGroupToml>,
+  delete: bool,
+) -> anyhow::Result<(
+  Vec<UserGroupToml>,
+  Vec<UpdateItem>,
+  Vec<DeleteItem>,
+)> {
+  let UserGroupDeltas { changes, to_delete } =
+    user_group_deltas(user_groups, delete).await?;
+  let mut to_create = Vec::new();
+  let mut to_update = Vec::new();
+  for change in changes {
+    match change {
+      UserGroupChange::Create(user_group) => {
+        to_create.push(user_group)
+      }
+      UserGroupChange::Update(update) => to_update.push(update.item),
+    }
+  }
+  let to_delete = to_delete
+    .into_iter()
+    .map(|(id, user_group)| DeleteItem {
+      id,
+      name: user_group.name,
+    })
+    .collect();
   Ok((to_create, to_update, to_delete))
 }
 
@@ -494,19 +368,17 @@ fn sort_permissions(
   }
 }
 
+/// Creates / updates the User Groups. The deletes are a pass of their
+/// own ([run_deletes]), held back with the others after a failure.
 pub async fn run_updates(
   to_create: Vec<UserGroupToml>,
   to_update: Vec<UpdateItem>,
-  to_delete: Vec<DeleteItem>,
-) -> Option<Log> {
-  if to_create.is_empty()
-    && to_update.is_empty()
-    && to_delete.is_empty()
-  {
-    return None;
+) -> UpdatesLog {
+  if to_create.is_empty() && to_update.is_empty() {
+    return UpdatesLog::default();
   }
 
-  let mut has_error = false;
+  let mut failures = 0;
   let mut log = String::from("running updates on UserGroups");
 
   // Create the non-existant user groups
@@ -520,7 +392,7 @@ pub async fn run_updates(
     })
     .await
     {
-      has_error = true;
+      failures += 1;
       log.push_str(&format!(
         "\n{}: failed to create user group '{}' | {:#}",
         colored("ERROR", Color::Red),
@@ -541,28 +413,28 @@ pub async fn run_updates(
       user_group.name.clone(),
       user_group.users,
       &mut log,
-      &mut has_error,
+      &mut failures,
     )
     .await;
     set_everyone(
       user_group.name.clone(),
       user_group.everyone,
       &mut log,
-      &mut has_error,
+      &mut failures,
     )
     .await;
     run_update_all(
       user_group.name.clone(),
       user_group.all,
       &mut log,
-      &mut has_error,
+      &mut failures,
     )
     .await;
     run_update_permissions(
       user_group.name,
       user_group.permissions,
       &mut log,
-      &mut has_error,
+      &mut failures,
     )
     .await;
   }
@@ -580,7 +452,7 @@ pub async fn run_updates(
         user_group.name.clone(),
         user_group.users,
         &mut log,
-        &mut has_error,
+        &mut failures,
       )
       .await;
     }
@@ -589,7 +461,7 @@ pub async fn run_updates(
         user_group.name.clone(),
         user_group.everyone,
         &mut log,
-        &mut has_error,
+        &mut failures,
       )
       .await;
     }
@@ -598,7 +470,7 @@ pub async fn run_updates(
         user_group.name.clone(),
         all_diff,
         &mut log,
-        &mut has_error,
+        &mut failures,
       )
       .await;
     }
@@ -607,11 +479,24 @@ pub async fn run_updates(
         user_group.name,
         user_group.permissions,
         &mut log,
-        &mut has_error,
+        &mut failures,
       )
       .await;
     }
   }
+
+  UpdatesLog::new("Update UserGroups", log, failures)
+}
+
+/// Deletes the User Groups the files no longer declare: in the delete
+/// pass of RunSync, after every create / update (none failed).
+pub async fn run_deletes(to_delete: Vec<DeleteItem>) -> Option<Log> {
+  if to_delete.is_empty() {
+    return None;
+  }
+
+  let mut has_error = false;
+  let mut log = String::from("running deletes on UserGroups");
 
   for user_group in to_delete {
     if let Err(e) = (DeleteUserGroup { id: user_group.id })
@@ -637,7 +522,7 @@ pub async fn run_updates(
     }
   }
 
-  let stage = "Update UserGroups";
+  let stage = "Delete UserGroups";
   Some(if has_error {
     Log::error(stage, log)
   } else {
@@ -649,7 +534,7 @@ async fn set_users(
   user_group: String,
   users: Vec<String>,
   log: &mut String,
-  has_error: &mut bool,
+  failures: &mut usize,
 ) {
   if let Err(e) = (SetUsersInUserGroup {
     user_group: user_group.clone(),
@@ -660,7 +545,7 @@ async fn set_users(
   })
   .await
   {
-    *has_error = true;
+    *failures += 1;
     log.push_str(&format!(
       "\n{}: failed to set users in group {} | {:#}",
       colored("ERROR", Color::Red),
@@ -681,7 +566,7 @@ async fn set_everyone(
   user_group: String,
   everyone: bool,
   log: &mut String,
-  has_error: &mut bool,
+  failures: &mut usize,
 ) {
   if let Err(e) = (SetEveryoneUserGroup {
     user_group: user_group.clone(),
@@ -692,7 +577,7 @@ async fn set_everyone(
   })
   .await
   {
-    *has_error = true;
+    *failures += 1;
     log.push_str(&format!(
       "\n{}: failed to set everyone for group {} | {:#}",
       colored("ERROR", Color::Red),
@@ -716,7 +601,7 @@ async fn run_update_all(
     PermissionLevelAndSpecifics,
   >,
   log: &mut String,
-  has_error: &mut bool,
+  failures: &mut usize,
 ) {
   for (resource_type, permission) in all_diff {
     if let Err(e) = (UpdatePermissionOnResourceType {
@@ -729,7 +614,7 @@ async fn run_update_all(
     })
     .await
     {
-      *has_error = true;
+      *failures += 1;
       log.push_str(&format!(
         "\n{}: failed to set base permissions on {resource_type} in group {} | {:#}",
         colored("ERROR", Color::Red),
@@ -751,7 +636,7 @@ async fn run_update_permissions(
   user_group: String,
   permissions: Vec<PermissionToml>,
   log: &mut String,
-  has_error: &mut bool,
+  failures: &mut usize,
 ) {
   for PermissionToml {
     target,
@@ -769,7 +654,7 @@ async fn run_update_permissions(
     })
     .await
     {
-      *has_error = true;
+      *failures += 1;
       log.push_str(&format!(
         "\n{}: failed to set permission in group {} | target: {target:?} | {:#}",
         colored("ERROR", Color::Red),
@@ -805,143 +690,16 @@ async fn expand_user_group_permissions(
       continue;
     }
     let matcher = Matcher::new(id)?;
-    match variant {
-      ResourceTargetVariant::Swarm => {
-        let permissions = all_resources
-          .swarms
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Swarm(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::Server => {
-        let permissions = all_resources
-          .servers
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Server(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::Stack => {
-        let permissions = all_resources
-          .stacks
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Stack(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::Deployment => {
-        let permissions = all_resources
-          .deployments
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Deployment(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::Build => {
-        let permissions = all_resources
-          .builds
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Build(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::Repo => {
-        let permissions = all_resources
-          .repos
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Repo(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::Procedure => {
-        let permissions = all_resources
-          .procedures
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Procedure(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::Action => {
-        let permissions = all_resources
-          .actions
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Action(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::ResourceSync => {
-        let permissions = all_resources
-          .syncs
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::ResourceSync(
-              resource.name.clone(),
-            ),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::Builder => {
-        let permissions = all_resources
-          .builders
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Builder(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::Alerter => {
-        let permissions = all_resources
-          .alerters
-          .values()
-          .filter(|resource| matcher.is_match(&resource.name))
-          .map(|resource| PermissionToml {
-            target: ResourceTarget::Alerter(resource.name.clone()),
-            level: permission.level,
-            specific: permission.specific.clone(),
-          });
-        expanded.extend(permissions);
-      }
-      ResourceTargetVariant::System => {}
-    }
+    expanded.extend(
+      resource_names(&all_resources, variant)
+        .into_iter()
+        .filter(|name| matcher.is_match(name))
+        .map(|name| PermissionToml {
+          target: target_of(variant, name),
+          level: permission.level,
+          specific: permission.specific.clone(),
+        }),
+    );
   }
 
   Ok(expanded)
@@ -1063,92 +821,10 @@ pub async fn convert_user_groups(
     .map_err(|e| e.error)?
     .into_iter()
     .filter(|permission| permission.level > PermissionLevel::None)
-    .map(|mut permission| {
-      match &mut permission.resource_target {
-        ResourceTarget::Swarm(id) => {
-          *id = all
-            .swarms
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Server(id) => {
-          *id = all
-            .servers
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Stack(id) => {
-          *id = all
-            .stacks
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Deployment(id) => {
-          *id = all
-            .deployments
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Build(id) => {
-          *id = all
-            .builds
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Repo(id) => {
-          *id = all
-            .repos
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Procedure(id) => {
-          *id = all
-            .procedures
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Action(id) => {
-          *id = all
-            .actions
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::ResourceSync(id) => {
-          *id = all
-            .syncs
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Builder(id) => {
-          *id = all
-            .builders
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::Alerter(id) => {
-          *id = all
-            .alerters
-            .get(id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default()
-        }
-        ResourceTarget::System(_) => {}
-      }
-      PermissionToml {
-        target: permission.resource_target,
-        level: permission.level,
-        specific: permission.specific,
-      }
+    .map(|permission| PermissionToml {
+      target: named_target(&all, &permission.resource_target),
+      level: permission.level,
+      specific: permission.specific,
     })
     .collect::<Vec<_>>();
 
@@ -1177,4 +853,53 @@ pub async fn convert_user_groups(
     ));
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::ResourceTarget;
+
+  use super::*;
+
+  fn permission(
+    stack: &str,
+    level: PermissionLevel,
+  ) -> PermissionToml {
+    PermissionToml {
+      target: ResourceTarget::Stack(stack.to_string()),
+      level,
+      specific: IndexSet::new(),
+    }
+  }
+
+  /// The view lists an update exactly when a run sets something:
+  /// both go by these changed permissions.
+  #[test]
+  fn only_changed_permissions_are_set() {
+    let current = [
+      permission("app", PermissionLevel::Read),
+      permission("db", PermissionLevel::Write),
+    ];
+    // Unchanged: nothing to set.
+    assert!(changed_permissions(&current, &current).is_empty());
+    // Raised on one, dropped on the other.
+    let proposed = [permission("app", PermissionLevel::Execute)];
+    assert_eq!(
+      changed_permissions(&current, &proposed),
+      [
+        permission("app", PermissionLevel::Execute),
+        permission("db", PermissionLevel::None),
+      ]
+    );
+    // New target.
+    let proposed = [
+      permission("app", PermissionLevel::Read),
+      permission("db", PermissionLevel::Write),
+      permission("web", PermissionLevel::Read),
+    ];
+    assert_eq!(
+      changed_permissions(&current, &proposed),
+      [permission("web", PermissionLevel::Read)]
+    );
+  }
 }

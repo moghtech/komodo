@@ -1,30 +1,25 @@
 use std::{collections::HashMap, sync::OnceLock};
 
-use komodo_client::{
-  busy::Busy as _,
-  entities::{
-    ResourceTarget,
-    alert::{Alert, AlertData, AlertDataVariant, SeverityLevel},
-    deployment::{Deployment, DeploymentState},
-    optional_string,
-  },
+use komodo_client::entities::{
+  ResourceTarget,
+  alert::{Alert, AlertData, AlertDataVariant, SeverityLevel},
+  deployment::{Deployment, DeploymentState},
+  optional_string,
 };
 
 use crate::{
-  alert::send_alerts,
   config::unhealthy_alert_dwell_ms,
+  helpers::all_resources::AllResourcesById,
   monitor::{
     alert::{
-      ContainerHealthState, DwellBuffer, InMaintenance, SendAlerts,
-      StateChange, StateChanges, deployment_health_state,
-      get_open_alerts, open_new_alerts, resolve_alerts, state_change,
+      ContainerHealthState, DwellBuffer, InMaintenance,
+      LifecycleAlerts, OpenAlerts, SendAlerts, StateChangeAlert,
+      StateChanges, cached, deployment_health_state, open_new_alerts,
+      resolve_alerts, send_state_change_alerts, state_change_alerts,
     },
     deployment_status_cache,
   },
-  resource,
-  state::{
-    CachedDeploymentStatus, History, action_states, db_client,
-  },
+  state::{action_states, all_resources_cache},
 };
 
 /// Deployment unhealthy dwell buffer instance
@@ -37,52 +32,57 @@ fn dwell_buffer() -> &'static DwellBuffer {
 static STATE_CHANGES: StateChanges<DeploymentState> =
   StateChanges::new();
 
-/// Queues the lifecycle state change in `history` (if any) for the
-/// state change alert. Called as `history` is written to the cache.
-pub async fn record_state_change(
-  history: &History<CachedDeploymentStatus, DeploymentState>,
-) {
-  let Some(change) = state_change(
-    &history.curr.id,
-    history.prev,
-    history.curr.lifecycle_state,
-    DeploymentState::Unknown,
-  ) else {
-    return;
-  };
-  // The state changes caused by Komodo's own actions (a deploy
-  // taking the container down and up again, a Stop / Start /
-  // Destroy run from Komodo) aren't worth an alert.
-  if busy(&history.curr.id).await {
-    return;
+impl LifecycleAlerts for Deployment {
+  type State = DeploymentState;
+
+  const UNKNOWN: DeploymentState = DeploymentState::Unknown;
+
+  fn state_changes() -> &'static StateChanges<DeploymentState> {
+    &STATE_CHANGES
   }
-  STATE_CHANGES.push(change);
-}
 
-/// Whether the deployment is being deployed.
-async fn deploying(id: &String) -> bool {
-  action_states()
-    .deployment
-    .get(id)
-    .await
-    .map(|s| s.get().map(|s| s.deploying))
-    .transpose()
-    .ok()
-    .flatten()
-    .unwrap_or_default()
-}
+  fn cache(all: &AllResourcesById) -> &HashMap<String, Deployment> {
+    &all.deployments
+  }
 
-/// Whether an action Komodo runs on the deployment is in progress.
-async fn busy(id: &String) -> bool {
-  action_states()
-    .deployment
-    .get(id)
-    .await
-    .map(|s| s.get().map(|s| s.busy()))
-    .transpose()
-    .ok()
-    .flatten()
-    .unwrap_or_default()
+  async fn deploying(id: &String) -> bool {
+    let state = action_states().deployment.get(id).await;
+    state
+      .and_then(|s| s.get().ok())
+      .is_some_and(|s| s.deploying)
+  }
+
+  fn send_alerts(deployment: &Deployment) -> bool {
+    deployment.config.send_alerts
+  }
+
+  fn host(deployment: &Deployment) -> (&str, &str) {
+    (&deployment.config.swarm_id, &deployment.config.server_id)
+  }
+
+  fn state_change_data(
+    StateChangeAlert {
+      id,
+      name,
+      swarm_id,
+      swarm_name,
+      server_id,
+      server_name,
+      from,
+      to,
+    }: StateChangeAlert<DeploymentState>,
+  ) -> AlertData {
+    AlertData::ContainerStateChange {
+      id,
+      name,
+      swarm_id,
+      swarm_name,
+      server_id,
+      server_name,
+      from,
+      to,
+    }
+  }
 }
 
 pub async fn alert_deployments(
@@ -90,26 +90,26 @@ pub async fn alert_deployments(
   swarm_names: &HashMap<String, String>,
   server_names: &HashMap<String, String>,
   in_maintenance: &InMaintenance,
+  open_alerts: Option<&OpenAlerts>,
 ) {
+  let all = all_resources_cache().load_full();
+
   // ==========================
   // STATE CHANGE (lifecycle)
   // ==========================
   // Taken off the queue, so sent even if the open alerts can't be loaded.
-  let state_change_alerts = state_change_alerts(
+  let state_change_alerts = state_change_alerts::<Deployment>(
     ts,
     swarm_names,
     server_names,
     in_maintenance,
+    &all,
   )
   .await;
 
-  let open_alerts = match get_open_alerts().await {
-    Ok(alerts) => alerts,
-    Err(e) => {
-      error!("{e:#}");
-      send_state_change_alerts(state_change_alerts).await;
-      return;
-    }
+  let Some(open_alerts) = open_alerts else {
+    send_state_change_alerts::<Deployment>(state_change_alerts).await;
+    return;
   };
 
   let dwell = dwell_buffer();
@@ -120,7 +120,7 @@ pub async fn alert_deployments(
 
   for status in deployment_status_cache().get_values().await {
     // Don't alert if deploying
-    if deploying(&status.curr.id).await {
+    if Deployment::deploying(&status.curr.id).await {
       continue;
     }
 
@@ -133,11 +133,10 @@ pub async fn alert_deployments(
     // ==========================
     // HEALTHCHECK (sticky)
     // ==========================
-    let health_alert = open_alerts
-      .get(&ResourceTarget::Deployment(status.curr.id.clone()))
-      .and_then(|alerts| {
-        alerts.get(&AlertDataVariant::ContainerUnhealthy)
-      });
+    let health_alert = open_alerts.get(
+      &ResourceTarget::Deployment(status.curr.id.clone()),
+      AlertDataVariant::ContainerUnhealthy,
+    );
     let health = deployment_health_state(&status.curr);
 
     match (health, health_alert) {
@@ -151,12 +150,9 @@ pub async fn alert_deployments(
         ) {
           continue;
         }
-        let Ok(deployment) =
-          resource::get::<Deployment>(&status.curr.id)
+        let Some(deployment) =
+          cached::<Deployment>(&all.deployments, &status.curr.id)
             .await
-            .inspect_err(|e| {
-              error!("failed to get deployment from db | {e:#?}")
-            })
         else {
           continue;
         };
@@ -175,10 +171,10 @@ pub async fn alert_deployments(
           resolved: false,
           resolved_ts: None,
           level: SeverityLevel::Critical,
-          target: (&deployment).into(),
+          target: deployment.as_ref().into(),
           data: AlertData::ContainerUnhealthy {
             id: status.curr.id.clone(),
-            name: deployment.name,
+            name: deployment.name.clone(),
             swarm_name: swarm_names
               .get(&deployment.config.swarm_id)
               .cloned(),
@@ -199,12 +195,9 @@ pub async fn alert_deployments(
         // Still unhealthy, or restarted and not yet past the healthcheck
         // start period: keep the alert open. Close it silently if
         // alerts were disabled for the deployment in the meantime.
-        let Ok(deployment) =
-          resource::get::<Deployment>(&status.curr.id)
+        let Some(deployment) =
+          cached::<Deployment>(&all.deployments, &status.curr.id)
             .await
-            .inspect_err(|e| {
-              error!("failed to get deployment from db | {e:#?}")
-            })
         else {
           continue;
         };
@@ -214,12 +207,9 @@ pub async fn alert_deployments(
       }
       (ContainerHealthState::Healthy, Some(alert)) => {
         // Healthcheck passing again, resolve and notify.
-        let Ok(deployment) =
-          resource::get::<Deployment>(&status.curr.id)
+        let Some(deployment) =
+          cached::<Deployment>(&all.deployments, &status.curr.id)
             .await
-            .inspect_err(|e| {
-              error!("failed to get deployment from db | {e:#?}")
-            })
         else {
           continue;
         };
@@ -247,73 +237,8 @@ pub async fn alert_deployments(
   }
 
   tokio::join!(
-    send_state_change_alerts(state_change_alerts),
+    send_state_change_alerts::<Deployment>(state_change_alerts),
     open_new_alerts(&alerts_to_open),
     resolve_alerts(&alerts_to_close),
   );
-}
-
-/// The alerts for the queued lifecycle state changes. Compares the
-/// lifecycle state (ignoring healthcheck results): healthcheck
-/// failures are covered by the ContainerUnhealthy alert.
-async fn state_change_alerts(
-  ts: i64,
-  swarm_names: &HashMap<String, String>,
-  server_names: &HashMap<String, String>,
-  in_maintenance: &InMaintenance,
-) -> Vec<Alert> {
-  let mut alerts = Vec::new();
-  for StateChange { id, from, to } in STATE_CHANGES.take() {
-    let Ok(deployment) =
-      resource::get::<Deployment>(&id).await.inspect_err(|e| {
-        error!("failed to get deployment from db | {e:#?}")
-      })
-    else {
-      continue;
-    };
-    if !deployment.config.send_alerts
-      || in_maintenance.host(
-        &deployment.config.swarm_id,
-        &deployment.config.server_id,
-      )
-    {
-      continue;
-    }
-    let target: ResourceTarget = (&deployment).into();
-    let data = AlertData::ContainerStateChange {
-      id,
-      name: deployment.name,
-      swarm_name: swarm_names
-        .get(&deployment.config.swarm_id)
-        .cloned(),
-      swarm_id: optional_string(&deployment.config.swarm_id),
-      server_name: server_names
-        .get(&deployment.config.server_id)
-        .cloned(),
-      server_id: optional_string(&deployment.config.server_id),
-      from,
-      to,
-    };
-    alerts.push(Alert {
-      id: Default::default(),
-      level: SeverityLevel::Warning,
-      resolved: true,
-      resolved_ts: ts.into(),
-      target,
-      data,
-      ts,
-    });
-  }
-  alerts
-}
-
-async fn send_state_change_alerts(alerts: Vec<Alert>) {
-  if alerts.is_empty() {
-    return;
-  }
-  send_alerts(&alerts).await;
-  let res = db_client().alerts.insert_many(alerts).await;
-  if let Err(e) = res {
-    error!("failed to record deployment status alerts to db | {e:#}");
-  }
 }

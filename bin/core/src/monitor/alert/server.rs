@@ -1,7 +1,5 @@
-use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
+use std::{collections::HashMap, sync::OnceLock};
 
-use anyhow::Context;
-use database::mungos::{find::find_collect, mongodb::bson::doc};
 use komodo_client::entities::{
   ResourceTarget,
   alert::{Alert, AlertData, AlertDataVariant, SeverityLevel},
@@ -12,13 +10,11 @@ use komodo_client::entities::{
 use crate::{
   helpers::maintenance::is_in_maintenance,
   monitor::alert::{
-    AlertBuffer, OpenAlertMap, SendAlerts, open_new_alerts,
-    resolve_alerts, update_alerts,
+    AlertBuffer, OpenAlerts, SendAlerts, open_new_alerts,
+    resolve_alerts, update_alerts, with_error,
   },
-  state::{db_client, server_status_cache},
+  state::server_status_cache,
 };
-
-type OpenDiskAlertMap = OpenAlertMap<PathBuf>;
 
 /// Server alert buffer instance
 fn alert_buffer() -> &'static AlertBuffer {
@@ -29,17 +25,17 @@ fn alert_buffer() -> &'static AlertBuffer {
 pub async fn alert_servers(
   ts: i64,
   mut servers: HashMap<String, Server>,
+  open_alerts: Option<&OpenAlerts>,
 ) {
-  let server_statuses = server_status_cache().get_values().await;
-
-  let (open_alerts, open_disk_alerts) = match get_open_alerts().await
-  {
-    Ok(alerts) => alerts,
-    Err(e) => {
-      error!("{e:#}");
-      return;
-    }
+  let Some(OpenAlerts {
+    alerts: open_alerts,
+    disks: open_disk_alerts,
+  }) = open_alerts
+  else {
+    return;
   };
+
+  let server_statuses = server_status_cache().get_values().await;
 
   let mut alerts_to_open = Vec::<(Alert, SendAlerts)>::new();
   let mut alerts_to_update = Vec::<(Alert, SendAlerts)>::new();
@@ -98,23 +94,13 @@ pub async fn alert_servers(
         }
       }
       (ServerState::NotOk, Some(alert), true) => {
-        // update alert err
-        let mut alert = alert.clone();
-        let (id, name, region) = match alert.data {
-          AlertData::ServerUnreachable {
-            id, name, region, ..
-          } => (id, name, region),
-          _ => unreachable!(),
-        };
-        alert.data = AlertData::ServerUnreachable {
-          id,
-          name,
-          region,
-          err: server_status.err.clone(),
-        };
-
-        // Never send this alert, severity is always 'Critical'
-        alerts_to_update.push((alert, false));
+        // Rewritten only when the error changed.
+        if let Some(alert) =
+          with_error(alert, server_status.err.as_ref())
+        {
+          // Never send this alert, severity is always 'Critical'
+          alerts_to_update.push((alert, false));
+        }
       }
 
       (ServerState::NotOk, Some(alert), false) => {
@@ -647,33 +633,4 @@ pub async fn alert_servers(
     update_alerts(&alerts_to_update),
     resolve_alerts(&alerts_to_close),
   );
-}
-
-async fn get_open_alerts()
--> anyhow::Result<(OpenAlertMap, OpenDiskAlertMap)> {
-  let alerts = find_collect(
-    &db_client().alerts,
-    doc! { "resolved": false },
-    None,
-  )
-  .await
-  .context("failed to get open alerts from db")?;
-
-  let mut map = OpenAlertMap::new();
-  let mut disk_map = OpenDiskAlertMap::new();
-
-  for alert in alerts {
-    match &alert.data {
-      AlertData::ServerDisk { path, .. } => {
-        let inner = disk_map.entry(alert.target.clone()).or_default();
-        inner.insert(path.to_owned(), alert);
-      }
-      _ => {
-        let inner = map.entry(alert.target.clone()).or_default();
-        inner.insert((&alert.data).into(), alert);
-      }
-    }
-  }
-
-  Ok((map, disk_map))
 }

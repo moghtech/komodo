@@ -1,67 +1,29 @@
-use std::sync::OnceLock;
+use super::{content::TextLimit, *};
 
-use super::*;
+/// ntfy's default message size limit (`message-size-limit`). Over
+/// it, ntfy turns the message into an attachment, or refuses it
+/// where attachments aren't set up.
+const MESSAGE_LIMIT: TextLimit = TextLimit::Bytes(4096);
 
 pub async fn send_alert(
-  url: &str,
+  url: &EndpointUrl,
   email: Option<&str>,
   alert: &Alert,
 ) -> anyhow::Result<()> {
   let Some(content) = alert_content(alert) else {
     return Ok(());
   };
-
-  let url = EndpointUrl::interpolate(url).await?;
-
-  send_message(
-    &url.interpolated,
-    email,
-    content.render(Markup::Plain),
-  )
-  .await
-  .map_err(|e| url.sanitize_error("Error with request to Ntfy", e))
-}
-
-async fn send_message(
-  url: &str,
-  email: Option<&str>,
-  content: String,
-) -> anyhow::Result<()> {
   let mut request = http_client()
-    .post(url)
+    .post(&url.interpolated)
     .header("Title", "Komodo Alert")
-    .body(content);
-
+    .body(message(&content));
   if let Some(email) = email {
     request = request.header("X-Email", email);
   }
-
-  let response = request
-    .send()
-    .await
-    .map_err(reqwest::Error::without_url)
-    .context("Failed to send message")?;
-
-  let status = response.status();
-  if status.is_success() {
-    debug!("ntfy alert sent successfully: {}", status);
-    Ok(())
-  } else {
-    let text = response
-      .text()
-      .await
-      .map_err(reqwest::Error::without_url)
-      .unwrap_or_else(|e| {
-        format!("failed to get response text | {e}")
-      });
-    Err(super::SendStatusError::error(
-      status,
-      format!("Failed to send message to ntfy | {status} | {text}"),
-    ))
-  }
+  send_request(url, request, "ntfy").await
 }
 
-fn http_client() -> &'static reqwest::Client {
-  static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-  CLIENT.get_or_init(reqwest::Client::new)
+/// The message: the alert as plain text, within the limit.
+pub(super) fn message(content: &AlertContent) -> String {
+  content.render_within(Markup::Plain, MESSAGE_LIMIT)
 }

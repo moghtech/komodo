@@ -9,8 +9,8 @@ use komodo_client::entities::{
 use crate::{
   helpers::maintenance::is_in_maintenance,
   monitor::alert::{
-    AlertBuffer, SendAlerts, get_open_alerts, open_new_alerts,
-    resolve_alerts, update_alerts,
+    AlertBuffer, OpenAlerts, SendAlerts, open_new_alerts,
+    resolve_alerts, update_alerts, with_error,
   },
   state::swarm_status_cache,
 };
@@ -24,16 +24,13 @@ fn alert_buffer() -> &'static AlertBuffer {
 pub async fn alert_swarms(
   ts: i64,
   mut swarms: HashMap<String, Swarm>,
+  open_alerts: Option<&OpenAlerts>,
 ) {
-  let swarm_statuses = swarm_status_cache().get_values().await;
-
-  let open_alerts = match get_open_alerts().await {
-    Ok(alerts) => alerts,
-    Err(e) => {
-      error!("{e:#}");
-      return;
-    }
+  let Some(open_alerts) = open_alerts else {
+    return;
   };
+
+  let swarm_statuses = swarm_status_cache().get_values().await;
 
   let mut alerts_to_open = Vec::<(Alert, SendAlerts)>::new();
   let mut alerts_to_update = Vec::<(Alert, SendAlerts)>::new();
@@ -46,6 +43,7 @@ pub async fn alert_swarms(
       continue;
     };
     let swarm_alerts = open_alerts
+      .alerts
       .get(&ResourceTarget::Swarm(swarm_status.id.clone()));
 
     // Check if swarm is in maintenance mode
@@ -108,25 +106,13 @@ pub async fn alert_swarms(
         Some(alert),
         true,
       ) => {
-        // update alert err
-        let mut alert = alert.clone();
-        let (id, name) = match alert.data {
-          AlertData::SwarmUnhealthy { id, name, .. } => (id, name),
-          data => {
-            error!(
-              "got incorrect alert data in SwarmStatus handler. got {data:?}"
-            );
-            continue;
-          }
-        };
-        alert.data = AlertData::SwarmUnhealthy {
-          id,
-          name,
-          err: swarm_status.err.clone(),
-        };
-
-        // Never send this alert, severity is always 'Critical'
-        alerts_to_update.push((alert, false));
+        // Rewritten only when the error changed.
+        if let Some(alert) =
+          with_error(alert, swarm_status.err.as_ref())
+        {
+          // Never send this alert, severity is always 'Critical'
+          alerts_to_update.push((alert, false));
+        }
       }
 
       (
