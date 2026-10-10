@@ -27,6 +27,10 @@ use super::{ResourceTarget, Version};
 #[cfg_attr(feature = "mongo", doc_index({ "target.type": 1, "target.id": 1, "operation": 1, "start_ts": -1 }))]
 // The updates of a resource, latest first (its page in the UI).
 #[cfg_attr(feature = "mongo", doc_index({ "target.type": 1, "target.id": 1, "start_ts": -1 }))]
+// The updates which did something, latest first (the topbar, and the
+// Updates page with the no-ops hidden): `no_op` is matched by value
+// (`$in`), so the index also orders them.
+#[cfg_attr(feature = "mongo", doc_index({ "no_op": 1, "start_ts": -1 }))]
 pub struct Update {
   /// The Mongo ID of the update.
   /// This field is de/serialized from/to JSON as
@@ -70,6 +74,13 @@ pub struct Update {
   /// - `Complete`
   #[cfg_attr(feature = "mongo", index)]
   pub status: UpdateStatus,
+  /// Whether the run found nothing to do, eg. a `DeployStackIfChanged`
+  /// which detected no changes. The Update records that the check ran,
+  /// and the lists of what happened (the topbar) leave it out: query
+  /// `{ "no_op": { "$in": [false, null] } }` (`null` matches the Updates
+  /// from before this field existed).
+  #[serde(default)]
+  pub no_op: bool,
   /// An optional version on the update, ie build version or deployed version.
   #[serde(default, skip_serializing_if = "Version::is_none")]
   pub version: Version,
@@ -144,6 +155,9 @@ pub struct UpdateListItem {
   /// - `InProgress`
   /// - `Complete`
   pub status: UpdateStatus,
+  /// Whether the run found nothing to do (see [Update::no_op]).
+  #[serde(default)]
+  pub no_op: bool,
   /// An optional version on the update, ie build version or deployed version.
   #[serde(default, skip_serializing_if = "Version::is_none")]
   pub version: Version,

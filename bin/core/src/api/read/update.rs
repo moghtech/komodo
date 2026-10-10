@@ -83,6 +83,7 @@ pub async fn find_update_list_items(
     "operator": 1,
     "target": 1,
     "status": 1,
+    "no_op": 1,
     "version": 1,
     "other_data": 1,
   });

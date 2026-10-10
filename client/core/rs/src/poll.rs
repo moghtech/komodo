@@ -696,6 +696,7 @@ mod tests {
       operator: String::new(),
       target: Default::default(),
       status,
+      no_op: false,
       version: Default::default(),
       other_data: String::new(),
     }

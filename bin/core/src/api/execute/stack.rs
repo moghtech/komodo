@@ -475,11 +475,21 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
 
     let mut update = update.clone();
 
+    // Nothing changed: the Update records that the check ran, as a
+    // no-op, finalized in its first write. It is never broadcast in
+    // progress, so no deploy shows for it (the topbar leaves no-ops
+    // out, the Updates page can hide them).
+    if action.is_no_op() {
+      record_no_op(&mut update);
+      update_update(update.clone()).await?;
+      return Ok(update);
+    }
+
     // The Update is stored before the execution starts, so the caller
-    // can follow it by its id whatever the outcome, also when nothing
-    // changed. A full deploy runs with this Update. The deploys /
-    // restarts of some services run with Updates of their own, and
-    // this one records which ran and how they went.
+    // can follow it by its id whatever the outcome. A full deploy runs
+    // with this Update. The deploys / restarts of some services run
+    // with Updates of their own, and this one records which ran and
+    // how they went.
     update_update(update.clone()).await?;
 
     match action {
@@ -535,15 +545,9 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
         let force_recreate =
           self.force_recreate.or(force_recreate.then_some(true));
         match (deploy.is_empty(), restart.is_empty()) {
-          // Both empty, nothing to do
-          (true, true) => {
-            update.push_simple_log(
-              "Diff compose files",
-              String::from(
-                "Deploy cancelled after no changes detected.",
-              ),
-            );
-          }
+          // Both empty: nothing to do. Returned above before the
+          // Update went out in progress, kept for exhaustiveness.
+          (true, true) => record_no_op(&mut update),
           // Only restart
           (true, false) => {
             // For git repo based stacks, need to do a
@@ -636,6 +640,17 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
       }
     }
   }
+}
+
+/// Records on the DeployStackIfChanged Update that nothing changed,
+/// and finalizes it as a no-op (see [Update::no_op]).
+fn record_no_op(update: &mut Update) {
+  update.push_simple_log(
+    "Diff compose files",
+    "Deploy cancelled after no changes detected.",
+  );
+  update.no_op = true;
+  update.finalize();
 }
 
 /// Restarts `services` of the Stack (every one when empty) with an
@@ -851,6 +866,15 @@ enum DeployIfChangedAction {
 }
 
 impl DeployIfChangedAction {
+  /// Nothing changed: no service to deploy or restart.
+  fn is_no_op(&self) -> bool {
+    matches!(
+      self,
+      DeployIfChangedAction::Services { deploy, restart, .. }
+        if deploy.is_empty() && restart.is_empty()
+    )
+  }
+
   /// A Swarm mode Stack is only ever deployed whole: `docker stack
   /// deploy` applies every service, and there is no compose restart.
   /// With `force_recreate`, the deploy restarts every service
@@ -1823,6 +1847,8 @@ fn mask_whole_tokens(
 
 #[cfg(test)]
 mod tests {
+  use komodo_client::entities::update::UpdateStatus;
+
   use super::*;
 
   /// Long run env values are masked anywhere, like the secrets
@@ -1995,10 +2021,32 @@ mod tests {
       Some(true)
     );
     // Nothing changed stays nothing to do.
-    assert!(matches!(
-      services(&[], &[], false).for_swarm(),
-      DeployIfChangedAction::Services { deploy, restart, .. }
-        if deploy.is_empty() && restart.is_empty()
-    ));
+    assert!(services(&[], &[], false).for_swarm().is_no_op());
+  }
+
+  /// Only a Services action with nothing to deploy or restart is a
+  /// no-op: the run's Update is recorded as one, and never goes out
+  /// in progress.
+  #[test]
+  fn no_op_is_nothing_to_deploy_or_restart() {
+    assert!(services(&[], &[], false).is_no_op());
+    assert!(services(&[], &[], true).is_no_op());
+    assert!(!services(&["web"], &[], false).is_no_op());
+    assert!(!services(&[], &["db"], false).is_no_op());
+    assert!(
+      !DeployIfChangedAction::FullDeploy {
+        force_recreate: false
+      }
+      .is_no_op()
+    );
+    assert!(!DeployIfChangedAction::FullRestart.is_no_op());
+
+    let mut update = Update::default();
+    record_no_op(&mut update);
+    assert!(update.no_op);
+    assert!(update.success);
+    assert_eq!(update.status, UpdateStatus::Complete);
+    assert_eq!(update.logs.len(), 1);
+    assert_eq!(update.logs[0].stage, "Diff compose files");
   }
 }

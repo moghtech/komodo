@@ -123,6 +123,12 @@ export function UpdateDetailsContent({
         <Text fz="h2">
           {fmtUpperCamelcase(update.operation)}{" "}
           {!versionIsNone(update.version) && fmtVersion(update.version)}
+          {update.no_op && (
+            <Text span c="dimmed" fz="h4">
+              {" "}
+              no-op
+            </Text>
+          )}
         </Text>
         <ActionIcon size="lg" variant="filled" color="red" onClick={close}>
           <ICONS.Clear size="1.3rem" />

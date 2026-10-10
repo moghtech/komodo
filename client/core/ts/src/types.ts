@@ -609,6 +609,14 @@ export interface Update {
 	 * - `Complete`
 	 */
 	status: UpdateStatus;
+	/**
+	 * Whether the run found nothing to do, eg. a `DeployStackIfChanged`
+	 * which detected no changes. The Update records that the check ran,
+	 * and the lists of what happened (the topbar) leave it out: query
+	 * `{ "no_op": { "$in": [false, null] } }` (`null` matches the Updates
+	 * from before this field existed).
+	 */
+	no_op?: boolean;
 	/** An optional version on the update, ie build version or deployed version. */
 	version?: Version;
 	/** An optional commit hash associated with the update, ie cloned hash or deployed hash. */
@@ -9388,6 +9396,8 @@ export interface UpdateListItem {
 	 * - `Complete`
 	 */
 	status: UpdateStatus;
+	/** Whether the run found nothing to do (see [Update::no_op]). */
+	no_op?: boolean;
 	/** An optional version on the update, ie build version or deployed version. */
 	version?: Version;
 	/** Some unstructured, operation specific data. Not for general usage. */

@@ -198,6 +198,8 @@ pub struct UpdateListFields {
   pub target: ResourceTarget,
   pub status: UpdateStatus,
   #[serde(default)]
+  pub no_op: bool,
+  #[serde(default)]
   pub version: Version,
   #[serde(default)]
   pub other_data: String,
@@ -213,6 +215,7 @@ impl From<Update> for UpdateListFields {
       operator: update.operator,
       target: update.target,
       status: update.status,
+      no_op: update.no_op,
       version: update.version,
       other_data: update.other_data,
     }
@@ -240,6 +243,7 @@ impl UpdateListFields {
       operator: self.operator,
       target: self.target,
       status: self.status,
+      no_op: self.no_op,
       version: self.version,
       other_data: self.other_data,
       username,

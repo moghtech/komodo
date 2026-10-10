@@ -104,6 +104,13 @@ export function usableResourceGetParams(
   }
 }
 
+/**
+ * The `ListUpdates` query leaving out the no-op Updates: the runs which
+ * found nothing to do (eg. a Deploy If Changed which detected no changes).
+ * `null` matches the Updates from before `no_op` existed.
+ */
+export const NOT_NO_OP_QUERY = { no_op: { $in: [false, null] } };
+
 export function getUpdateQuery(target: Types.ResourceTarget, buildId?: string) {
   if (buildId) {
     return {

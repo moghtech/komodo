@@ -1,6 +1,7 @@
 import { useUpdateDetails } from "@/components/updates/details";
 import UserAvatar from "@/components/user-avatar";
 import { useRead, useSetTitle } from "@/lib/hooks";
+import { NOT_NO_OP_QUERY } from "@/lib/utils";
 import { UsableResource } from "@/resources";
 import ResourceLink from "@/resources/link";
 import TargetFilterBar from "@/components/target-filter-bar";
@@ -10,6 +11,7 @@ import {
   StatusBadge,
   fmtDateWithMinutes,
   DataTable,
+  LabelledSwitch,
   Page,
   fmtUpperCamelcase,
 } from "mogh_ui";
@@ -25,10 +27,11 @@ export default function Updates() {
   const [params, setParams] = useSearchParams();
   const { open: openDetails } = useUpdateDetails();
 
-  const { type, id, operation } = {
+  const { type, id, operation, hideNoOp } = {
     type: params.get("type") as UsableResource | null,
     id: params.get("id"),
     operation: params.get("operation") as Types.Operation | null,
+    hideNoOp: params.get("hide_no_op") === "true",
   };
 
   const { data: updates } = useRead(
@@ -38,6 +41,8 @@ export default function Updates() {
         "target.type": type ?? undefined,
         "target.id": id ?? undefined,
         operation: operation ?? undefined,
+        // Without the runs which found nothing to do, or all of them.
+        no_op: hideNoOp ? NOT_NO_OP_QUERY.no_op : undefined,
       },
       page,
     },
@@ -50,7 +55,7 @@ export default function Updates() {
   // the query can point past the last page and come back empty.
   useEffect(() => {
     setPage(0);
-  }, [type, id, operation]);
+  }, [type, id, operation, hideNoOp]);
 
   return (
     <Page
@@ -69,7 +74,17 @@ export default function Updates() {
           page={page}
           setPage={setPage}
           hasNextPage={!!updates?.next_page}
-        />
+        >
+          <LabelledSwitch
+            label="Hide No-ops"
+            checked={hideNoOp}
+            onCheckedChange={() => {
+              const p = new URLSearchParams(params.toString());
+              hideNoOp ? p.delete("hide_no_op") : p.set("hide_no_op", "true");
+              setParams(p);
+            }}
+          />
+        </TargetFilterBar>
 
         <DataTable
           tableKey="updates"
@@ -121,25 +136,17 @@ export default function Updates() {
             {
               header: "Result",
               cell: ({ row }) => {
-                const { success, status } = row.original;
-                return (
-                  <StatusBadge
-                    intent={
-                      status === Types.UpdateStatus.Complete
-                        ? success
-                          ? "Good"
-                          : "Critical"
-                        : "None"
-                    }
-                    text={
-                      status === Types.UpdateStatus.Complete
-                        ? success
-                          ? "Success"
-                          : "Failed"
-                        : "Processing"
-                    }
-                  />
-                );
+                const { success, status, no_op } = row.original;
+                const [intent, text] =
+                  status !== Types.UpdateStatus.Complete
+                    ? (["None", "Processing"] as const)
+                    : no_op
+                      ? // The run found nothing to do.
+                        (["None", "No-op"] as const)
+                      : success
+                        ? (["Good", "Success"] as const)
+                        : (["Critical", "Failed"] as const);
+                return <StatusBadge intent={intent} text={text} />;
               },
             },
             {

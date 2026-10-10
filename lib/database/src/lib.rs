@@ -769,6 +769,7 @@ mod tests {
           "status_1",
           "target.type_1_target.id_1_operation_1_start_ts_-1",
           "target.type_1_target.id_1_start_ts_-1",
+          "no_op_1_start_ts_-1",
         ],
       ),
       (

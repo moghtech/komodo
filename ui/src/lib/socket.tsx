@@ -329,7 +329,11 @@ function onUpdate(
     });
   }
 
-  if (state === "In Progress") {
+  if (update.no_op) {
+    // The run found nothing to do (eg. a Deploy If Changed which
+    // detected no changes): nothing happened to tell about.
+    IN_PROGRESS_UPDATES.delete(update.id);
+  } else if (state === "In Progress") {
     if (!IN_PROGRESS_UPDATES.has(update.id)) {
       IN_PROGRESS_UPDATES.add(update.id);
       notify();
@@ -395,8 +399,11 @@ function onUpdate(
       invalidateKeys(SERVER_RESOURCE_COUNTS_KEY);
     }
 
-    // Invalidate docker infos
-    if (["Server", "Deployment", "Stack"].includes(update.target.type)) {
+    // Invalidate docker infos (a no-op changed nothing on the host)
+    if (
+      !update.no_op &&
+      ["Server", "Deployment", "Stack"].includes(update.target.type)
+    ) {
       invalidate(
         ["ListContainers"],
         ["ListAllContainers"],
