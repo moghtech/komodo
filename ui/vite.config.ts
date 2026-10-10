@@ -2,7 +2,7 @@ import path from "path";
 import { defineConfig, loadEnv, UserConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { releaseDate } from "mogh_supporter/vite";
-import packageJson from "./package.json";
+import packageJson from "./package.json" with { type: "json" };
 
 const CONFIG: UserConfig = {
   plugins: [react()],
