@@ -33,12 +33,11 @@ cargo xtask generate resource-schema --pretty --file=./ui/public/schema/resource
 
 [gen-client]
 alias = "gc"
-description = "generates typescript types and build the ts client"
+description = "generates typescript types, builds the ts client and bundles it into ui/public/client"
 after = "npm-install"
 cmd = """
 node ./client/core/ts/generate_types.mjs && \
 cd ./client/core/ts && npm run build && \
-cp -r dist/. ../../../ui/public/client/. &&
 cd ../../../ui && node fix_public_client.mjs"""
 
 [link-client]

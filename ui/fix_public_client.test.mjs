@@ -1,72 +1,155 @@
-// Run with: `npm test` (in `ui/`).
+// Run with: `npm test` (in `ui/`). The bundle tests need the client
+// built and installed (`runfile gen-client` / `npm run build-client`).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
+import { pathToFileURL } from "url";
 import {
-  moghAuthClientRange,
-  pinMoghAuthClient,
+  authClientModules,
+  buildPublicClient,
+  localizeMoghAuthClient,
+  moghAuthClientVersion,
+  relocateAuthClientImports,
+  servedFiles,
 } from "./fix_public_client.mjs";
 
-test("every mogh_auth_client specifier is pinned, type imports too", () => {
-  const range = "^8.0.0";
+/** A specifier of the package itself: bare or `npm:`, any version or subpath. */
+const PACKAGE = /["'](npm:)?mogh_auth_client(["'/@])/;
+/** Any `from` import or re-export: a bundle has none left. */
+const IMPORT = /^\s*(import|export)\s[^;]*\sfrom\s/m;
+
+test("declaration imports of the package point at the served copy", () => {
   assert.equal(
-    pinMoghAuthClient(
-      'import { credentialHeaders } from "mogh_auth_client";\n' +
+    localizeMoghAuthClient(
+      'import { type RequestError } from "mogh_auth_client";\n' +
         'export * as MoghAuth from "mogh_auth_client";\n' +
         'login: <T extends import("mogh_auth_client/dist/types.js").LoginRequest["type"]>() => Promise<import("mogh_auth_client").LoginResponses>;\n' +
         "// see mogh_auth_client::api::manage, 'mogh_auth_client_other'\n",
-      range,
     ),
-    'import { credentialHeaders } from "npm:mogh_auth_client@^8.0.0";\n' +
-      'export * as MoghAuth from "npm:mogh_auth_client@^8.0.0";\n' +
-      'login: <T extends import("npm:mogh_auth_client@^8.0.0/dist/types.js").LoginRequest["type"]>() => Promise<import("npm:mogh_auth_client@^8.0.0").LoginResponses>;\n' +
+    'import { type RequestError } from "./mogh_auth_client.lib.js";\n' +
+      'export * as MoghAuth from "./mogh_auth_client.lib.js";\n' +
+      'login: <T extends import("./mogh_auth_client.types.js").LoginRequest["type"]>() => Promise<import("./mogh_auth_client.lib.js").LoginResponses>;\n' +
       "// see mogh_auth_client::api::manage, 'mogh_auth_client_other'\n",
   );
-  // A copy the old script rewrote (unpinned), or pinned to another range.
+  // What an older script wrote: `npm:` forms, pinned or not.
   assert.equal(
-    pinMoghAuthClient('from "npm:mogh_auth_client"', range),
-    'from "npm:mogh_auth_client@^8.0.0"',
+    localizeMoghAuthClient('from "npm:mogh_auth_client"'),
+    'from "./mogh_auth_client.lib.js"',
   );
   assert.equal(
-    pinMoghAuthClient("from 'npm:mogh_auth_client@^7.0.1'", range),
-    "from 'npm:mogh_auth_client@^8.0.0'",
+    localizeMoghAuthClient("from 'npm:mogh_auth_client@^7.0.1/dist/tokens.js'"),
+    "from './mogh_auth_client.tokens.js'",
+  );
+  assert.throws(
+    () => localizeMoghAuthClient('from "mogh_auth_client/package.json"'),
+    /Can't serve/,
   );
 });
 
-test("the served client keeps no unpinned specifier", () => {
-  for (const file of ["lib.js", "lib.d.ts", "terminal.js", "terminal.d.ts"]) {
-    const pinned = pinMoghAuthClient(
-      readFileSync(path.join("public/client", file), "utf8"),
-      "^8.0.0",
-    );
-    assert.doesNotMatch(pinned, /["'](npm:)?mogh_auth_client(["'/])/, file);
-  }
+test("the package's own declarations import the served names", () => {
+  const modules = ["lib", "request", "types"];
+  assert.equal(
+    relocateAuthClientImports(
+      'import { a } from "./types.js";\nexport * as Request from "./request.js";\n' +
+        'import("./types.js").Foo;\nimport { b } from "./unrelated.js";\n',
+      modules,
+    ),
+    'import { a } from "./mogh_auth_client.types.js";\nexport * as Request from "./mogh_auth_client.request.js";\n' +
+      'import("./mogh_auth_client.types.js").Foo;\nimport { b } from "./unrelated.js";\n',
+  );
 });
 
-test("the range is the client's dependency, or the linked version", () => {
+test("the version and modules come from the installed package", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "komodo-client-"));
-  const manifest = (spec) =>
+  assert.throws(() => moghAuthClientVersion(dir), /run npm install/);
+  const pkg = path.join(dir, "node_modules/mogh_auth_client");
+  mkdirSync(path.join(pkg, "dist"), { recursive: true });
+  const installed = (version) =>
     writeFileSync(
-      path.join(dir, "package.json"),
-      JSON.stringify({ dependencies: { mogh_auth_client: spec } }),
+      path.join(pkg, "package.json"),
+      JSON.stringify({ name: "mogh_auth_client", version }),
     );
-  manifest("^7.0.1");
-  assert.equal(moghAuthClientRange(dir), "^7.0.1");
-  manifest("file:/somewhere/auth/client/ts");
-  assert.throws(() => moghAuthClientRange(dir), /run npm install/);
-  mkdirSync(path.join(dir, "node_modules/mogh_auth_client"), {
-    recursive: true,
-  });
-  writeFileSync(
-    path.join(dir, "node_modules/mogh_auth_client/package.json"),
-    JSON.stringify({ name: "mogh_auth_client", version: "8.0.0" }),
+  installed("8.0.0");
+  assert.equal(moghAuthClientVersion(dir), "8.0.0");
+  installed("latest");
+  assert.throws(() => moghAuthClientVersion(dir), /Unexpected/);
+  // Modules: a .d.ts with a .js beside it; lib and types required.
+  for (const f of ["lib.d.ts", "lib.js", "types.d.ts", "tokens.d.ts"]) {
+    writeFileSync(path.join(pkg, "dist", f), "");
+  }
+  assert.throws(() => authClientModules(dir), /no lib \/ types/);
+  writeFileSync(path.join(pkg, "dist", "types.js"), "");
+  assert.deepEqual(authClientModules(dir), ["lib", "types"]);
+  assert.deepEqual(servedFiles(["lib", "types"]), [
+    "lib.js",
+    "lib.d.ts",
+    "terminal.js",
+    "terminal.d.ts",
+    "types.js",
+    "types.d.ts",
+    "responses.js",
+    "responses.d.ts",
+    "mogh_auth_client.lib.js",
+    "mogh_auth_client.lib.d.ts",
+    "mogh_auth_client.types.js",
+    "mogh_auth_client.types.d.ts",
+  ]);
+  // This repo's client (linked to the lib, or a registry release).
+  assert.match(moghAuthClientVersion(), /^\d+\.\d+\.\d+/);
+  assert.ok(authClientModules().includes("lib"));
+});
+
+test("the build has no package reference left, in code or declarations", async () => {
+  const { version, modules, files } = await buildPublicClient();
+  assert.deepEqual([...files.keys()].sort(), servedFiles(modules).sort());
+  for (const [file, contents] of files) {
+    assert.doesNotMatch(contents, PACKAGE, file);
+    if (file.endsWith(".js")) {
+      // Self-contained: nothing to fetch.
+      assert.doesNotMatch(contents, IMPORT, file);
+      assert.match(
+        contents,
+        new RegExp(`mogh_auth_client ${version.replace(/\./g, "\\.")} bundled`),
+        file,
+      );
+    } else {
+      // Declarations import only files served beside them.
+      for (const [, spec] of contents.matchAll(/from\s+["']([^"']+)["']/g)) {
+        assert.match(spec, /^\.\/[\w.-]+\.js$/, `${file}: ${spec}`);
+        assert.ok(files.has(spec.slice(2)), `${file}: ${spec} is served`);
+      }
+    }
+  }
+  const lib = files.get("lib.js");
+  assert.match(lib, /KomodoClient/);
+  assert.match(lib, /\bMoghAuth\b/);
+  // The auth client's own code is in there.
+  assert.match(lib, /Reauthentication required/);
+  assert.match(files.get("lib.d.ts"), /from "\.\/mogh_auth_client\.lib\.js"/);
+  assert.match(
+    files.get("mogh_auth_client.lib.d.ts"),
+    /from "\.\/mogh_auth_client\.types\.js"/,
   );
-  assert.equal(moghAuthClientRange(dir), "^8.0.0");
-  manifest("latest");
-  assert.throws(() => moghAuthClientRange(dir), /Can't pin/);
-  // This repo's client, linked to the lib while 8.0.0 is unpublished.
-  assert.match(moghAuthClientRange(), /^\^?\d+\.\d+\.\d+$/);
+});
+
+test("the served client is the bundle, and loads without a network", async () => {
+  const served = (file) =>
+    readFileSync(path.join("public/client", file), "utf8");
+  for (const file of servedFiles(authClientModules())) {
+    assert.doesNotMatch(served(file), PACKAGE, file);
+  }
+  const lib = await import(
+    pathToFileURL(path.resolve("public/client/lib.js")).href
+  );
+  assert.equal(typeof lib.KomodoClient, "function");
+  assert.equal(typeof lib.MoghAuth.MoghAuthClient, "function");
+  assert.equal(typeof lib.Types, "object");
+  assert.equal(typeof lib.KOMODO_EXIT_CODE, "string");
+  const auth = await import(
+    pathToFileURL(path.resolve("public/client/mogh_auth_client.lib.js")).href
+  );
+  assert.equal(typeof auth.fetchJson, "function");
 });

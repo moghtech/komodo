@@ -52,6 +52,7 @@
     "@types/sanitize-html": "^2.16.2",
     "@types/shell-quote": "^1.7.5",
     "@vitejs/plugin-react": "^6.1.1",
+    "esbuild": "^0.28.2",
     "postcss": "^8.5.28",
     "postcss-preset-mantine": "^1.18.0",
     "postcss-simple-vars": "^7.0.1",

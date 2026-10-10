@@ -1,8 +1,8 @@
-import { type RequestError } from "npm:mogh_auth_client@^8.0.0";
+import { type RequestError } from "./mogh_auth_client.lib.js";
 import { ExecuteResponses, ReadResponses, WriteResponses } from "./responses.js";
 import { KOMODO_EXIT_CODE, TerminalCallbacks } from "./terminal.js";
 import { BatchExecutionResponseItem, ConnectTerminalQuery, ExecuteRequest, ExecuteTerminalBody, ReadRequest, Update, UpdateListItem, User, WriteRequest } from "./types.js";
-export * as MoghAuth from "npm:mogh_auth_client@^8.0.0";
+export * as MoghAuth from "./mogh_auth_client.lib.js";
 export * as Types from "./types.js";
 export type { ExecuteResponses, ReadResponses, WriteResponses, TerminalCallbacks, RequestError, };
 export { KOMODO_EXIT_CODE };
@@ -83,13 +83,13 @@ export declare function KomodoClient(url: string, options: InitOptions): {
      * https://docs.rs/mogh_auth_client/latest/mogh_auth_client/api/index.html
      */
     auth: {
-        login: <T extends import("npm:mogh_auth_client@^8.0.0/dist/types.js").LoginRequest["type"], Req extends Extract<import("npm:mogh_auth_client@^8.0.0/dist/types.js").LoginRequest, {
+        login: <T extends import("./mogh_auth_client.types.js").LoginRequest["type"], Req extends Extract<import("./mogh_auth_client.types.js").LoginRequest, {
             type: T;
-        }>>(type: T, params: Req["params"]) => Promise<import("npm:mogh_auth_client@^8.0.0").LoginResponses[Req["type"]]>;
-        manage: <T extends import("npm:mogh_auth_client@^8.0.0/dist/types.js").ManageRequest["type"], Req extends Extract<import("npm:mogh_auth_client@^8.0.0/dist/types.js").ManageRequest, {
+        }>>(type: T, params: Req["params"]) => Promise<import("./mogh_auth_client.lib.js").LoginResponses[Req["type"]]>;
+        manage: <T extends import("./mogh_auth_client.types.js").ManageRequest["type"], Req extends Extract<import("./mogh_auth_client.types.js").ManageRequest, {
             type: T;
-        }>>(type: T, params: Req["params"]) => Promise<import("npm:mogh_auth_client@^8.0.0").ManageResponses[Req["type"]]>;
-        tokenExchange: (subjectToken: string, subjectTokenType?: "urn:ietf:params:oauth:token-type:id_token" | "urn:ietf:params:oauth:token-type:jwt") => Promise<import("npm:mogh_auth_client@^8.0.0/dist/types.js").TokenExchangeResponse>;
+        }>>(type: T, params: Req["params"]) => Promise<import("./mogh_auth_client.lib.js").ManageResponses[Req["type"]]>;
+        tokenExchange: (subjectToken: string, subjectTokenType?: "urn:ietf:params:oauth:token-type:id_token" | "urn:ietf:params:oauth:token-type:jwt") => Promise<import("./mogh_auth_client.types.js").TokenExchangeResponse>;
         externalLogin: (providerSlug: string) => void;
         externalLinkUrl: (providerSlug: string) => string;
         externalLink: (providerSlug: string) => Promise<void>;

@@ -34,7 +34,11 @@ npm run dev
 npm test
 ```
 
-runs the node tests (`src/**/*.test.mjs`, `fix_public_client.test.mjs`)
+runs the node tests (`src/**/*.test.mjs`, `fix_public_client.test.mjs`,
+which checks the bundled client under `public/client`: `runfile gen-client`
+builds `client/core/ts` and `fix_public_client.mjs` bundles it with
+`mogh_auth_client` compiled in and that package's declarations served
+beside it, for the Actions Core serves it to)
 of the UI's pure modules: the log html, socket batching, filters,
 links, timezones, ... Node strips the types of the `.ts` modules they
 load, which have no `@/` imports for that reason. There is no browser

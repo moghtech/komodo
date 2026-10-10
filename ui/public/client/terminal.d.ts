@@ -1,4 +1,4 @@
-import { type RequestError } from "npm:mogh_auth_client@^8.0.0";
+import { type RequestError } from "./mogh_auth_client.lib.js";
 import { ClientState, Types } from "./lib.js";
 import { ConnectTerminalQuery, ExecuteTerminalBody, InitTerminal } from "./types.js";
 export type TerminalCallbacks = {
