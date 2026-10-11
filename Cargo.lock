@@ -1226,13 +1226,14 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.24.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7580b4500e847305158003e3d40a4066125432b8cd7478583b6ce7de3c5883f2"
+checksum = "2d05dbd76aa05587adf8f0093e89b29fb28def4be653170c5bb38cd5faf9b3e1"
 dependencies = [
  "anyhow",
  "cicada_client",
  "envy",
+ "mogh_env_parser",
  "serde",
  "tokio",
  "tracing",
@@ -3722,13 +3723,14 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "4.0.0"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7500e452623b6aecc2a191658dc30de071e0a2660c5aff0b9cb0ca5c224e509f"
+checksum = "4c02f34efeb7ddba9dd47e4a029034b238d31eafcc956b037489155c25c8dbd6"
 dependencies = [
  "cicada_loader",
  "colored",
  "indexmap 2.14.2",
+ "mogh_env_parser",
  "regex",
  "serde",
  "serde_json",
@@ -3752,6 +3754,19 @@ dependencies = [
  "rand 0.10.3",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "mogh_env_parser"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa1e829798962831e8d0482407de031aa704ec3133c753b490b3df85298c1f6"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5564,9 +5579,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.152"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "1741ab7a6cc54a03a89b5d563ed60075c277d9e3cfa73ad0c1f23f23974703c6"
 dependencies = [
  "indexmap 2.14.2",
  "itoa",
