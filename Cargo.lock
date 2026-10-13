@@ -1195,9 +1195,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.24.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7954fa85b71a7e82382cf019b213fc7a196540cdf0d705d6fc5b861048b7650b"
+checksum = "9b35e235f8f56081a48afaffef9eea9588a5dc5025c295dff552d52b94d55280"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -1226,9 +1226,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.24.1"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d05dbd76aa05587adf8f0093e89b29fb28def4be653170c5bb38cd5faf9b3e1"
+checksum = "2fb7a53dbad9f591ab87cb4690b8057159f28c4037b83912d0d54b7bf1ee7324"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -3674,9 +3674,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "8.0.0"
+version = "8.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "611df76ea0d9f7053010f03c54db8ceb7449c555778d4ed37d9797fa00b0b4d2"
+checksum = "ca443ee9c625881237fb2ac36a172afd0a1373bcf5fdcd4159e706d50f8e2bf6"
 dependencies = [
  "anyhow",
  "axum",
@@ -3723,9 +3723,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "4.1.0"
+version = "4.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c02f34efeb7ddba9dd47e4a029034b238d31eafcc956b037489155c25c8dbd6"
+checksum = "60769067f1819d2918e7091750bdefb9f6684938ddfd45c354f0ce995858e379"
 dependencies = [
  "cicada_loader",
  "colored",
@@ -6906,9 +6906,9 @@ dependencies = [
 
 [[package]]
 name = "uuid"
-version = "1.27.0"
+version = "1.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97277d36b9c3ace13e58fa6e753f8b0bbbf302a18dd193240d70f9e29681059a"
+checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
