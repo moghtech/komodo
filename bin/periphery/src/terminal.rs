@@ -612,7 +612,7 @@ impl AsyncPty {
     let fd = master
       .as_raw_fd()
       .context("The PTY has no file descriptor")?;
-    // SAFETY: the fd is the master's, open while `master` lives,
+    // SAFETY: the fd is the master pty's, open while `master` lives,
     // which it does for this call.
     let fd = unsafe { BorrowedFd::borrow_raw(fd) }
       .try_clone_to_owned()
@@ -620,7 +620,14 @@ impl AsyncPty {
     set_nonblocking(&fd).context(
       "Failed to make the PTY file descriptor non blocking",
     )?;
-    let fd = AsyncFd::new(File::from(fd))
+    let file = File::from(fd);
+    // SAFETY: `file` is the only owner of its fd, a fresh dup, so
+    // `File::as_raw_fd` always returns that fd, open and on the same
+    // file description until the `File` drops. That happens inside
+    // the `AsyncFd`'s drop, after it deregistered the fd: nothing
+    // here calls `into_inner` or forgets the `AsyncFd`.
+    let fd = unsafe { AsyncFd::register(file) }
+      .map_err(std::io::Error::from)
       .context("Failed to register the PTY with the runtime")?;
     Ok(AsyncPty(fd))
   }
