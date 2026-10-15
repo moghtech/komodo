@@ -18,7 +18,7 @@ use std::{collections::HashMap, path::PathBuf};
 use mogh_auth_client::config::{
   NamedOauthConfig, OidcConfig, TokenExchangeConfig,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
   deserializers::option_string_list_deserializer,
@@ -45,7 +45,13 @@ use super::{GitProvider, ImageRegistry, empty_or_redacted};
 /// or simply override whichever fields you need using the environment.
 ///
 /// Refer to the [example file](https://github.com/moghtech/komodo/blob/main/config/core.config.toml) for a full example.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// ⚠️ `Serialize` is for Core's environment table alone, derived
+/// from `CoreConfig::default()` (mogh_config's `fields_of`). Never
+/// serialize a loaded config: it holds secrets (the jwt secret,
+/// passwords, client secrets, the `secrets` map). Log the
+/// [sanitized](Self::sanitized) copy through `Debug` instead.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreConfig {
   // ===========
   // = General =
@@ -102,7 +108,7 @@ pub struct CoreConfig {
   /// - Otherwise a list of CIDR ranges / ips, where the keyword
   ///   `private` expands to the private ranges,
   ///   eg `["private", "203.0.113.10"]`.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  #[serde(default)]
   pub trusted_proxies: Vec<String>,
 
   /// Interface to use as default route in multi-NIC environments.
@@ -153,7 +159,7 @@ pub struct CoreConfig {
   /// After that, it is no longer used and can be removed.
   ///
   /// Supports `file:/path/to/encryption.old.key`.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(default)]
   pub last_encryption_key: Option<String>,
 
   /// Default accepted public keys to allow Periphery to connect.
@@ -170,8 +176,7 @@ pub struct CoreConfig {
   #[serde(
     default,
     alias = "periphery_public_key",
-    deserialize_with = "option_string_list_deserializer",
-    skip_serializing_if = "Option::is_none"
+    deserialize_with = "option_string_list_deserializer"
   )]
   pub periphery_public_keys: Option<Vec<String>>,
 
@@ -179,7 +184,6 @@ pub struct CoreConfig {
   /// legacy passkey login use their own passkey. Core logs a warning
   /// at startup when this is set.
   /// Users should upgrade to private / public key authentication.
-  #[serde(skip_serializing_if = "Option::is_none")]
   pub passkey: Option<String>,
 
   /// A TZ Identifier. If not provided, will use Core local timezone.
@@ -219,15 +223,13 @@ pub struct CoreConfig {
   /// If None and "first_server_address" is defined, will default to "Local".
   /// Set this and not 'first_server_address' for Periphery -> Core Server.
   /// Default: None
-  #[serde(skip_serializing_if = "Option::is_none")]
   pub first_server_name: Option<String>,
 
   /// If defined, ensure an enabled first server exists at this address.
   /// Example: `wss://periphery:8120`.
   /// In v1, was just 'first_server', maintains backward compatibility via alias.
   #[serde(
-    alias = "first_server",
-    skip_serializing_if = "Option::is_none"
+    alias = "first_server"
   )]
   pub first_server_address: Option<String>,
 
@@ -250,7 +252,6 @@ pub struct CoreConfig {
 
   /// Upon fresh launch, initalize an Admin user with this username.
   /// If this is not provided, no initial user will be created.
-  #[serde(skip_serializing_if = "Option::is_none")]
   pub init_admin_username: Option<String>,
 
   /// Upon fresh launch, initalize an Admin user with this password.
@@ -295,7 +296,7 @@ pub struct CoreConfig {
   /// can), which would log everyone sharing it out.
   ///
   /// To lock the api for all users, use `lock_login_credentials_for = ["__ALL__"]`
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  #[serde(default)]
   pub lock_login_credentials_for: Vec<String>,
 
   /// Normally all users can create resources.
@@ -611,8 +612,7 @@ pub struct CoreConfig {
   /// Supports any git provider.
   #[serde(
     default,
-    alias = "git_provider",
-    skip_serializing_if = "Vec::is_empty"
+    alias = "git_provider"
   )]
   pub git_providers: Vec<GitProvider>,
 
@@ -626,8 +626,7 @@ pub struct CoreConfig {
     default,
     alias = "image_registry",
     alias = "docker_registry",
-    alias = "docker_registries",
-    skip_serializing_if = "Vec::is_empty"
+    alias = "docker_registries"
   )]
   pub image_registries: Vec<ImageRegistry>,
 
@@ -637,7 +636,7 @@ pub struct CoreConfig {
   /// Configure core-based secrets. These will be preferentially interpolated into
   /// values if they contain a matching secret. Otherwise, the periphery will have to have the
   /// secret configured.
-  #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+  #[serde(default)]
   pub secrets: HashMap<String, String>,
 
   // =======
@@ -1097,7 +1096,7 @@ impl CoreConfig {
 /// Each field is optional: a variable alone (eg.
 /// `KOMODO_AWS_ACCESS_KEY_ID`) sets its field without an `[aws]`
 /// section in the config file.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AwsCredentials {
   /// The aws ACCESS_KEY_ID

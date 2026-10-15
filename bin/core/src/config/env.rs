@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 
+use komodo_client::entities::config::core::CoreConfig;
 use mogh_config::EnvSource;
 use serde::Deserialize;
 
@@ -73,120 +74,6 @@ pub(super) fn loader_env_source() -> EnvSource {
     .allow_empty(["KOMODO_CONFIG_PATHS"])
 }
 
-/// The config fields with a variable named after them:
-/// `KOMODO_` and the path, uppercased (`database.address` is
-/// `KOMODO_DATABASE_ADDRESS`). Listed rather than derived from the
-/// config type, which doesn't serialize. `secrets`, `git_providers`
-/// and `image_registries` (lists of tables) are only read from config
-/// files.
-const FIELDS: [&str; 106] = [
-  "title",
-  "host",
-  "port",
-  "bind_ip",
-  "trusted_proxies",
-  "internet_interface",
-  "private_key",
-  "encryption_key",
-  "last_encryption_key",
-  "periphery_public_keys",
-  "passkey",
-  "timezone",
-  "default_pagination_limit",
-  "ui_write_disabled",
-  "disable_confirm_dialog",
-  "disable_websocket_reconnect",
-  "disable_init_resources",
-  "enable_fancy_toml",
-  "first_server_name",
-  "first_server_address",
-  "database.uri",
-  "database.address",
-  "database.username",
-  "database.password",
-  "database.app_name",
-  "database.db_name",
-  "local_auth",
-  "min_password_length",
-  "init_admin_username",
-  "init_admin_password",
-  "transparent_mode",
-  "enable_new_users",
-  "disable_user_registration",
-  "disable_local_user_registration",
-  "disable_oidc_user_registration",
-  "lock_login_credentials_for",
-  "disable_non_admin_create",
-  "jwt_secret",
-  "jwt_ttl",
-  "reauthentication_window_seconds",
-  "keep_login_records_for_days",
-  "oidc.enabled",
-  "oidc.provider",
-  "oidc.redirect_host",
-  "oidc.client_id",
-  "oidc.client_secret",
-  "oidc.use_full_email",
-  "oidc.additional_audiences",
-  "oidc.auto_redirect",
-  "oidc.additional_scopes",
-  "oidc.groups_claim",
-  "oidc.allowed_groups",
-  "oidc.admin_groups",
-  "oidc_token_exchange.enabled",
-  "oidc_token_exchange.audiences",
-  "oidc_token_exchange.max_token_age_secs",
-  "google_oauth.enabled",
-  "google_oauth_token_exchange.enabled",
-  "google_oauth_token_exchange.audiences",
-  "google_oauth_token_exchange.max_token_age_secs",
-  "github_oauth.enabled",
-  "auth_rate_limit_disabled",
-  "auth_rate_limit_max_attempts",
-  "auth_rate_limit_window_seconds",
-  "auth_login_start_limit",
-  "auth_login_start_window_seconds",
-  "cors_allowed_origins",
-  "cors_allow_credentials",
-  "session_allow_cross_site",
-  "max_sessions",
-  "http_header_read_timeout_seconds",
-  "x_content_type_options",
-  "x_frame_options",
-  "x_xss_protection",
-  "referrer_policy",
-  "content_security_policy",
-  "webhook_secret",
-  "webhook_base_url",
-  "logging.level",
-  "logging.stdio",
-  "logging.pretty",
-  "logging.location",
-  "logging.ansi",
-  "logging.timestamps",
-  "logging.otlp_endpoint",
-  "logging.opentelemetry_service_name",
-  "logging.opentelemetry_scope_name",
-  "pretty_startup_config",
-  "unsafe_unsanitized_startup_config",
-  "keep_stats_for_days",
-  "keep_alerts_for_days",
-  "keep_updates_for_days",
-  "resource_poll_interval",
-  "monitoring_interval",
-  "unhealthy_alert_dwell",
-  "aws.access_key_id",
-  "aws.secret_access_key",
-  "ssl_enabled",
-  "ssl_key_file",
-  "ssl_cert_file",
-  "sync_directory",
-  "repo_directory",
-  "action_directory",
-  "action_listen_address",
-  "ui_path",
-  "ui_index_force_no_cache",
-];
 
 /// The variables named otherwise than after their field: the OAuth
 /// client credentials, whose fields were `id` / `secret` when the
@@ -242,10 +129,24 @@ const FLAT_PREFIXES: [(&str, &str); 5] = [
   ("google_oauth_token_exchange", "google_oauth_token_exchange_"),
 ];
 
-/// Core's environment variables, see the module docs.
+/// Core's environment variables, see the module docs. The table is
+/// derived from the config type: every leaf of `CoreConfig::default()`
+/// (as it serializes, so a field added to the config gets its
+/// variable with it), named `KOMODO_` and its path uppercased, but
+/// for the lists of tables and the map read from config files only
+/// (`git_providers`, `image_registries`, `secrets`) and the fields
+/// with a name of their own ([VARS]). The older names, the keys a
+/// field is also read under and the tables spelled flat are listed
+/// here, as the type doesn't carry them.
 pub(super) fn core_env_source() -> EnvSource {
   let env = VARS.into_iter().fold(
-    EnvSource::new("KOMODO_").fields(FIELDS),
+    EnvSource::new("KOMODO_")
+      .fields_of(&CoreConfig::default())
+      .without(["git_providers", "image_registries", "secrets"])
+      .without(VARS.map(|(_, path)| path))
+      // Empty in the default, which `DatabaseConfig` leaves out as
+      // it serializes (it serializes elsewhere too, the skips stay).
+      .fields(["database.uri", "database.username", "database.password"]),
     |env, (name, path)| env.var(name, path),
   );
   let env = ALIASES
@@ -823,8 +724,27 @@ mod tests {
       .chain(variables_in(compose, "KOMODO_"))
       .collect::<Vec<_>>();
     assert!(documented.len() > 100, "{documented:?}");
-    for var in documented {
+    for var in &documented {
       assert!(is_read(var), "{var} is documented, but not read");
     }
+    // And the other way round: the table is derived from the config
+    // type, so a field added to it gets a variable, which has to be
+    // documented (an `Env:` line in the config template), under its
+    // own name or an older one.
+    let undocumented = core_env_source()
+      .names()
+      .unwrap()
+      .into_iter()
+      .filter(|name| {
+        !documented.contains(&name.as_str())
+          && !ALIASES.iter().any(|(older, current)| {
+            current == name && documented.contains(older)
+          })
+      })
+      .collect::<Vec<_>>();
+    assert!(
+      undocumented.is_empty(),
+      "read, but not documented in config/core.config.toml: {undocumented:?}"
+    );
   }
 }
