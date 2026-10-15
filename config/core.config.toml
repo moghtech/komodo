@@ -497,19 +497,19 @@ oidc_admin_groups = []
 ##
 ## Env: KOMODO_OIDC_TOKEN_EXCHANGE_ENABLED
 ## Default: false
-oidc_token_exchange.enabled = false
+oidc_token_exchange_enabled = false
 
 ## Audiences (`aud`) accepted on exchanged tokens in addition to `oidc_client_id`:
 ## the client ids of the other apps (eg. a CLI) registered at the same provider.
 ## Env: KOMODO_OIDC_TOKEN_EXCHANGE_AUDIENCES (comma separated)
 ## Default: empty
-oidc_token_exchange.audiences = []
+oidc_token_exchange_audiences = []
 
 ## Only accept tokens issued at most this many seconds ago.
 ## 0 accepts tokens until they expire, which can be hours.
 ## Env: KOMODO_OIDC_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS
 ## Default: 0
-oidc_token_exchange.max_token_age_secs = 0
+oidc_token_exchange_max_token_age_secs = 0
 
 #########
 # OAUTH #
@@ -518,7 +518,9 @@ oidc_token_exchange.max_token_age_secs = 0
 ## The redirect uris to register at the provider are
 ## `<HOST>/auth/google/callback` and `<HOST>/auth/github/callback`.
 ##
-## Older configs use `id` / `secret` for `client_id` / `client_secret`, which still works.
+## Older configs use `id` / `secret` for `client_id` / `client_secret`, which still works,
+## and the table spelling (`[google_oauth]` with `enabled = true`, or `google_oauth.enabled`)
+## loads the same as the flat keys below.
 ## Use one name per field: `client_id` and `id` together fail to parse.
 ## The client id and secret are left commented out here for that reason.
 
@@ -526,43 +528,43 @@ oidc_token_exchange.max_token_age_secs = 0
 
 ## Env: KOMODO_GOOGLE_OAUTH_ENABLED
 ## Default: false
-google_oauth.enabled = false
+google_oauth_enabled = false
 
 ## Env: KOMODO_GOOGLE_OAUTH_ID or KOMODO_GOOGLE_OAUTH_ID_FILE
 ## Required if google_oauth is enabled.
-# google_oauth.client_id = ""
+# google_oauth_client_id = ""
 
 ## Env: KOMODO_GOOGLE_OAUTH_SECRET or KOMODO_GOOGLE_OAUTH_SECRET_FILE
 ## Required if google_oauth is enabled.
-# google_oauth.client_secret = ""
+# google_oauth_client_secret = ""
 
 ## Token exchange for Google ID tokens, see `oidc_token_exchange` above.
 ## (Github issues no signed tokens to exchange.)
 ## Env: KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_ENABLED
 ## Default: false
-google_oauth_token_exchange.enabled = false
+google_oauth_token_exchange_enabled = false
 
 ## Env: KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_AUDIENCES (comma separated)
 ## Default: empty
-google_oauth_token_exchange.audiences = []
+google_oauth_token_exchange_audiences = []
 
 ## Env: KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS
 ## Default: 0
-google_oauth_token_exchange.max_token_age_secs = 0
+google_oauth_token_exchange_max_token_age_secs = 0
 
 ## Github
 
 ## Env: KOMODO_GITHUB_OAUTH_ENABLED
 ## Default: false
-github_oauth.enabled = false
+github_oauth_enabled = false
 
 ## Env: KOMODO_GITHUB_OAUTH_ID or KOMODO_GITHUB_OAUTH_ID_FILE
 ## Required if github_oauth is enabled.
-# github_oauth.client_id = ""
+# github_oauth_client_id = ""
 
 ## Env: KOMODO_GITHUB_OAUTH_SECRET or KOMODO_GITHUB_OAUTH_SECRET_FILE
 ## Required if github_oauth is enabled.
-# github_oauth.client_secret = ""
+# github_oauth_client_secret = ""
 
 #####################
 # WORKLOAD IDENTITY #

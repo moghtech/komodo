@@ -134,9 +134,9 @@ Scripts and CLIs acting for a user can exchange the user's OIDC (or Google) **ID
 without going through the browser. Enable it with:
 
 ```toml
-oidc_token_exchange.enabled = true
-oidc_token_exchange.audiences = ["komodo-cli"] # Other client ids at the provider whose tokens are accepted
-oidc_token_exchange.max_token_age_secs = 300   # 0 accepts tokens until they expire
+oidc_token_exchange_enabled = true
+oidc_token_exchange_audiences = ["komodo-cli"] # Other client ids at the provider whose tokens are accepted
+oidc_token_exchange_max_token_age_secs = 300   # 0 accepts tokens until they expire
 ```
 
 Then exchange the ID token ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)):
@@ -398,8 +398,9 @@ Comment out the lines in `compose.env` of the settings you move into the config 
 - **Errors.** A config file which can't be read, or doesn't parse, stops Core at startup, with an error naming the file.
   (Before v2.4 it was skipped with a warning, and Core ran without its settings.) Blank files and files with only comments are fine.
   `KOMODO_CONFIG_DEBUG=true` logs which files are loaded.
-- **Older names.** Some fields have an older name which still works, eg. `[mongo]` for `[database]`, and `id` / `secret` for
-  `github_oauth.client_id` / `client_secret`. Use one name per field across your files: a field given by both names fails to parse.
+- **Older names.** Some fields have an older name which still works, eg. `[mongo]` for `[database]`, `id` / `secret` for
+  `github_oauth_client_id` / `github_oauth_client_secret`, and the `[google_oauth]` / `[github_oauth]` tables for the flat
+  `google_oauth_*` / `github_oauth_*` keys (`[oidc]` loads for `oidc_*` too). Use one name per field in a file: a field given by both names fails to parse.
 
 Environment variables override the config files. Each field's variable is named on its `Env:` line in the
 [config file](https://github.com/moghtech/komodo/blob/main/config/core.config.toml): `KOMODO_` and the field's path in uppercase.

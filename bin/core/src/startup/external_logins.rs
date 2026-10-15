@@ -39,7 +39,7 @@ const LEGACY_KINDS: [&str; 3] = ["Oidc", "Github", "Google"];
 pub async fn migrate_v2_user_logins() -> anyhow::Result<()> {
   let users = db_client().db.collection::<Document>("User");
   let configured_oidc =
-    normalize_issuer(&core_config().oidc_provider);
+    normalize_issuer(&core_config().oidc.provider);
 
   let filter = doc! {
     "$or": [

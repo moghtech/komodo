@@ -16,7 +16,7 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use mogh_auth_client::config::{
-  NamedOauthConfig, TokenExchangeConfig, TrustedIssuer,
+  NamedOauthConfig, OidcConfig, TokenExchangeConfig, TrustedIssuer,
 };
 use serde::Deserialize;
 
@@ -348,84 +348,14 @@ pub struct CoreConfig {
   // ========
   // = OIDC =
   // ========
-  /// Enable login with configured OIDC provider.
+  /// The OIDC login provider of the config, read only over the api
+  /// (super admins add more in Settings / Login). Its fields are the
+  /// config file's flat keys with the `oidc_` prefix
+  /// (`oidc_enabled`, `oidc_provider`, ...; the `[oidc]` table
+  /// spelling loads the same) and the `KOMODO_OIDC_*` variables.
+  /// See [OidcConfig] for the fields.
   #[serde(default)]
-  pub oidc_enabled: bool,
-
-  /// Configure OIDC provider address for
-  /// communcation directly with Komodo Core.
-  ///
-  /// Note. Needs to be reachable from Komodo Core.
-  ///
-  /// `https://accounts.example.internal/application/o/komodo`
-  #[serde(default)]
-  pub oidc_provider: String,
-
-  /// Configure OIDC user redirect host.
-  ///
-  /// This is the host address users are redirected to in their browser,
-  /// and may be different from `oidc_provider` host.
-  /// DO NOT include the `path` part, this must be inferred.
-  /// If not provided, the host will be the same as `oidc_provider`.
-  /// Eg. `https://accounts.example.external`
-  #[serde(default)]
-  pub oidc_redirect_host: String,
-
-  /// Set OIDC client id
-  #[serde(default)]
-  pub oidc_client_id: String,
-
-  /// Set OIDC client secret
-  #[serde(default)]
-  pub oidc_client_secret: String,
-
-  /// Use the full email for usernames.
-  /// Otherwise, the @address will be stripped,
-  /// making usernames more concise.
-  #[serde(default)]
-  pub oidc_use_full_email: bool,
-
-  /// Your OIDC provider may set additional audiences other than `client_id`,
-  /// they must be added here to make claims verification work.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub oidc_additional_audiences: Vec<String>,
-
-  /// Automatically redirect unauthenticated users to the OIDC provider
-  /// instead of showing the login page.
-  /// Users can bypass the redirect by appending `?disableAutoLogin` to the login URL.
-  #[serde(default)]
-  pub oidc_auto_redirect: bool,
-
-  /// Additional scopes to request, eg `groups` for providers
-  /// which only send the groups claim when asked for it.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub oidc_additional_scopes: Vec<String>,
-
-  /// The claim holding the users groups, eg `groups`.
-  /// Supports dotted paths for nested claims, eg `realm_access.roles`.
-  /// When set, the users groups are mapped onto the
-  /// UserGroups with the same name on every login.
-  /// If `oidc_allowed_groups` or `oidc_admin_groups` are set
-  /// without this, defaults to `groups`.
-  #[serde(default)]
-  pub oidc_groups_claim: String,
-
-  /// Only users in one of these groups can log in.
-  /// Empty allows all users.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub oidc_allowed_groups: Vec<String>,
-
-  /// Users in one of these groups are made admin on login.
-  /// Admin status granted this way is removed again on a login
-  /// where the provider sends the users groups and they are in
-  /// none of them, unless another of the users login providers
-  /// also granted it. Admin status granted inside Komodo, and
-  /// super admins, are never removed. Without group information
-  /// (some providers leave out the claim for users without any
-  /// groups) the admin status is left as it is.
-  /// `oidc_allowed_groups` rejects such logins.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub oidc_admin_groups: Vec<String>,
+  pub oidc: OidcConfig,
 
   /// Accept the OIDC providers id tokens at the token exchange
   /// (`POST /auth/token`, RFC 8693) to get a Komodo token.
@@ -964,18 +894,7 @@ impl Default for CoreConfig {
         default_reauthentication_window_seconds(),
       keep_login_records_for_days:
         default_keep_login_records_for_days(),
-      oidc_enabled: Default::default(),
-      oidc_provider: Default::default(),
-      oidc_redirect_host: Default::default(),
-      oidc_client_id: Default::default(),
-      oidc_client_secret: Default::default(),
-      oidc_use_full_email: Default::default(),
-      oidc_additional_audiences: Default::default(),
-      oidc_auto_redirect: Default::default(),
-      oidc_additional_scopes: Default::default(),
-      oidc_groups_claim: Default::default(),
-      oidc_allowed_groups: Default::default(),
-      oidc_admin_groups: Default::default(),
+      oidc: Default::default(),
       oidc_token_exchange: Default::default(),
       google_oauth: Default::default(),
       google_oauth_token_exchange: Default::default(),
@@ -1100,24 +1019,17 @@ impl CoreConfig {
       init_admin_password: empty_or_redacted(
         &config.init_admin_password,
       ),
-      oidc_enabled: config.oidc_enabled,
-      oidc_provider: config.oidc_provider,
-      oidc_redirect_host: config.oidc_redirect_host,
-      oidc_client_id: empty_or_redacted(&config.oidc_client_id),
-      oidc_client_secret: empty_or_redacted(
-        &config.oidc_client_secret,
-      ),
-      oidc_use_full_email: config.oidc_use_full_email,
-      oidc_additional_audiences: config
-        .oidc_additional_audiences
-        .iter()
-        .map(|aud| empty_or_redacted(aud))
-        .collect(),
-      oidc_auto_redirect: config.oidc_auto_redirect,
-      oidc_additional_scopes: config.oidc_additional_scopes,
-      oidc_groups_claim: config.oidc_groups_claim,
-      oidc_allowed_groups: config.oidc_allowed_groups,
-      oidc_admin_groups: config.oidc_admin_groups,
+      oidc: {
+        let mut oidc = config.oidc;
+        oidc.sanitize();
+        // The other apps' client ids.
+        oidc.additional_audiences = oidc
+          .additional_audiences
+          .iter()
+          .map(|aud| empty_or_redacted(aud))
+          .collect();
+        oidc
+      },
       oidc_token_exchange: config.oidc_token_exchange,
       google_oauth_token_exchange: config.google_oauth_token_exchange,
       trusted_issuers: config.trusted_issuers,
@@ -1198,12 +1110,6 @@ impl CoreConfig {
       action_listen_address: config.action_listen_address,
       sync_directory: config.sync_directory,
     }
-  }
-
-  pub fn oidc_enabled(&self) -> bool {
-    self.oidc_enabled
-      && !self.oidc_provider.is_empty()
-      && !self.oidc_client_id.is_empty()
   }
 }
 

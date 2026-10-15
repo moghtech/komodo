@@ -121,18 +121,18 @@ const FIELDS: [&str; 106] = [
   "jwt_ttl",
   "reauthentication_window_seconds",
   "keep_login_records_for_days",
-  "oidc_enabled",
-  "oidc_provider",
-  "oidc_redirect_host",
-  "oidc_client_id",
-  "oidc_client_secret",
-  "oidc_use_full_email",
-  "oidc_additional_audiences",
-  "oidc_auto_redirect",
-  "oidc_additional_scopes",
-  "oidc_groups_claim",
-  "oidc_allowed_groups",
-  "oidc_admin_groups",
+  "oidc.enabled",
+  "oidc.provider",
+  "oidc.redirect_host",
+  "oidc.client_id",
+  "oidc.client_secret",
+  "oidc.use_full_email",
+  "oidc.additional_audiences",
+  "oidc.auto_redirect",
+  "oidc.additional_scopes",
+  "oidc.groups_claim",
+  "oidc.allowed_groups",
+  "oidc.admin_groups",
   "oidc_token_exchange.enabled",
   "oidc_token_exchange.audiences",
   "oidc_token_exchange.max_token_age_secs",
@@ -229,6 +229,19 @@ const KEY_ALIASES: [(&str, &str); 7] = [
   ("github_oauth.client_secret", "secret"),
 ];
 
+/// The login provider tables a config file may also spell flat, as
+/// top-level keys with a prefix (`oidc_enabled` for `oidc.enabled`,
+/// the spelling of every config since 2.3.3): `(table, prefix)`.
+/// The table spelling loads too (`[google_oauth]`, as 2.3.3 wrote
+/// it), and the variables are the same either way.
+const FLAT_PREFIXES: [(&str, &str); 5] = [
+  ("oidc", "oidc_"),
+  ("oidc_token_exchange", "oidc_token_exchange_"),
+  ("github_oauth", "github_oauth_"),
+  ("google_oauth", "google_oauth_"),
+  ("google_oauth_token_exchange", "google_oauth_token_exchange_"),
+];
+
 /// Core's environment variables, see the module docs.
 pub(super) fn core_env_source() -> EnvSource {
   let env = VARS.into_iter().fold(
@@ -238,9 +251,12 @@ pub(super) fn core_env_source() -> EnvSource {
   let env = ALIASES
     .into_iter()
     .fold(env, |env, (older, current)| env.alias(older, current));
-  KEY_ALIASES
+  let env = KEY_ALIASES
     .into_iter()
-    .fold(env, |env, (path, key)| env.key_alias(path, key))
+    .fold(env, |env, (path, key)| env.key_alias(path, key));
+  FLAT_PREFIXES
+    .into_iter()
+    .fold(env, |env, (path, prefix)| env.flat_prefix(path, prefix))
     // Compose files and container platforms set `TZ`, also for the
     // other programs of the container: read when KOMODO_TIMEZONE
     // isn't set, without a warning when both are.
@@ -383,18 +399,18 @@ mod tests {
     "KOMODO_MIN_PASSWORD_LENGTH" = "12" => |c| c.min_password_length == 12;
     "KOMODO_INIT_ADMIN_USERNAME" = "env-admin" => |c| c.init_admin_username.as_deref() == Some("env-admin");
     "KOMODO_INIT_ADMIN_PASSWORD" = "env-admin-password" => |c| c.init_admin_password == "env-admin-password";
-    "KOMODO_OIDC_ENABLED" = "true" => |c| c.oidc_enabled;
-    "KOMODO_OIDC_PROVIDER" = "https://oidc.env.example" => |c| c.oidc_provider == "https://oidc.env.example";
-    "KOMODO_OIDC_REDIRECT_HOST" = "https://oidc.public.example" => |c| c.oidc_redirect_host == "https://oidc.public.example";
-    "KOMODO_OIDC_CLIENT_ID" = "env-oidc-client" => |c| c.oidc_client_id == "env-oidc-client";
-    "KOMODO_OIDC_CLIENT_SECRET" = "env-oidc-secret" => |c| c.oidc_client_secret == "env-oidc-secret";
-    "KOMODO_OIDC_USE_FULL_EMAIL" = "true" => |c| c.oidc_use_full_email;
-    "KOMODO_OIDC_ADDITIONAL_AUDIENCES" = "cli, other" => |c| c.oidc_additional_audiences == ["cli", "other"];
-    "KOMODO_OIDC_AUTO_REDIRECT" = "true" => |c| c.oidc_auto_redirect;
-    "KOMODO_OIDC_ADDITIONAL_SCOPES" = "groups" => |c| c.oidc_additional_scopes == ["groups"];
-    "KOMODO_OIDC_GROUPS_CLAIM" = "realm_access.roles" => |c| c.oidc_groups_claim == "realm_access.roles";
-    "KOMODO_OIDC_ALLOWED_GROUPS" = " users ,ops," => |c| c.oidc_allowed_groups == ["users", "ops"];
-    "KOMODO_OIDC_ADMIN_GROUPS" = "admins" => |c| c.oidc_admin_groups == ["admins"];
+    "KOMODO_OIDC_ENABLED" = "true" => |c| c.oidc.enabled;
+    "KOMODO_OIDC_PROVIDER" = "https://oidc.env.example" => |c| c.oidc.provider == "https://oidc.env.example";
+    "KOMODO_OIDC_REDIRECT_HOST" = "https://oidc.public.example" => |c| c.oidc.redirect_host == "https://oidc.public.example";
+    "KOMODO_OIDC_CLIENT_ID" = "env-oidc-client" => |c| c.oidc.client_id == "env-oidc-client";
+    "KOMODO_OIDC_CLIENT_SECRET" = "env-oidc-secret" => |c| c.oidc.client_secret == "env-oidc-secret";
+    "KOMODO_OIDC_USE_FULL_EMAIL" = "true" => |c| c.oidc.use_full_email;
+    "KOMODO_OIDC_ADDITIONAL_AUDIENCES" = "cli, other" => |c| c.oidc.additional_audiences == ["cli", "other"];
+    "KOMODO_OIDC_AUTO_REDIRECT" = "true" => |c| c.oidc.auto_redirect;
+    "KOMODO_OIDC_ADDITIONAL_SCOPES" = "groups" => |c| c.oidc.additional_scopes == ["groups"];
+    "KOMODO_OIDC_GROUPS_CLAIM" = "realm_access.roles" => |c| c.oidc.groups_claim == "realm_access.roles";
+    "KOMODO_OIDC_ALLOWED_GROUPS" = " users ,ops," => |c| c.oidc.allowed_groups == ["users", "ops"];
+    "KOMODO_OIDC_ADMIN_GROUPS" = "admins" => |c| c.oidc.admin_groups == ["admins"];
     "KOMODO_OIDC_TOKEN_EXCHANGE_ENABLED" = "true" => |c| c.oidc_token_exchange.enabled;
     "KOMODO_OIDC_TOKEN_EXCHANGE_AUDIENCES" = "cli" => |c| c.oidc_token_exchange.audiences == ["cli"];
     "KOMODO_OIDC_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS" = "300" => |c| c.oidc_token_exchange.max_token_age_secs == 300;
@@ -556,7 +572,7 @@ mod tests {
     .unwrap();
     assert_eq!(config.title, "File Title");
     assert_eq!(config.jwt_ttl, Timelength::TwoDays);
-    assert_eq!(config.oidc_allowed_groups, ["file-group"]);
+    assert_eq!(config.oidc.allowed_groups, ["file-group"]);
     assert_eq!(config.webhook_secret, "file-secret");
     assert_eq!(config.port, 9120);
     assert!(!config.local_auth);
@@ -726,6 +742,56 @@ mod tests {
       })
       .filter(|word| word.starts_with(prefix) || *word == "TZ")
       .collect()
+  }
+
+  /// A 2.3.3 config file loads as it did: the flat `oidc_*` keys,
+  /// and the `[google_oauth]` / `[github_oauth]` tables with `id` /
+  /// `secret`. So does the flat spelling of the oauth tables and the
+  /// token exchange fields, the config template's since.
+  #[test]
+  fn config_files_of_2_3_3_still_load() {
+    let dir = TestDir::new("compat-2-3-3");
+    let file = dir.write(
+      "core.config.toml",
+      "oidc_enabled = true\n\
+       oidc_provider = \"https://oidc.file.example\"\n\
+       oidc_client_id = \"file-client\"\n\
+       oidc_additional_audiences = [\"a\"]\n\n\
+       [google_oauth]\nenabled = true\nid = \"file-google\"\n\
+       secret = \"file-google-secret\"\n\n\
+       [github_oauth]\nenabled = true\nid = \"file-github\"\n",
+    );
+    let config = load(&[
+      ("KOMODO_CONFIG_PATHS", &file),
+      ("KOMODO_OIDC_CLIENT_SECRET", "env-secret"),
+    ])
+    .unwrap();
+    assert!(config.oidc.enabled);
+    assert_eq!(config.oidc.provider, "https://oidc.file.example");
+    assert_eq!(config.oidc.client_id, "file-client");
+    assert_eq!(config.oidc.client_secret, "env-secret");
+    assert_eq!(config.oidc.additional_audiences, ["a"]);
+    assert!(config.google_oauth.enabled);
+    assert_eq!(config.google_oauth.client_id, "file-google");
+    assert_eq!(
+      config.google_oauth.client_secret,
+      "file-google-secret"
+    );
+    assert!(config.github_oauth.enabled);
+    assert_eq!(config.github_oauth.client_id, "file-github");
+    // The flat spelling of the oauth tables and the token exchange.
+    let file = dir.write(
+      "core.config.toml",
+      "google_oauth_enabled = true\n\
+       google_oauth_client_id = \"flat-google\"\n\
+       google_oauth_token_exchange_enabled = true\n\
+       oidc_token_exchange_audiences = [\"cli\"]\n",
+    );
+    let config = load(&[("KOMODO_CONFIG_PATHS", &file)]).unwrap();
+    assert!(config.google_oauth.enabled);
+    assert_eq!(config.google_oauth.client_id, "flat-google");
+    assert!(config.google_oauth_token_exchange.enabled);
+    assert_eq!(config.oidc_token_exchange.audiences, ["cli"]);
   }
 
   /// Every variable the config template (its `Env:` lines) and the

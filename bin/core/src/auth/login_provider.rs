@@ -2,8 +2,8 @@
 //!
 //! Two sources, merged by the auth server (static first):
 //!
-//! - **static**: the `oidc_*` / `github_oauth` / `google_oauth`
-//!   fields of the Core config, under the reserved id of their
+//! - **static**: the `oidc` / `github_oauth` / `google_oauth`
+//!   tables of the Core config (the flat `oidc_*` keys), under the reserved id of their
 //!   kind, so the callback urls registered at the provider
 //!   (`/auth/oidc/callback`) keep working. Read only over the api.
 //! - **stored**: the `LoginProvider` collection, managed by super
@@ -21,7 +21,7 @@ use komodo_client::entities::{
   Operation, komodo_timestamp, login_provider::LoginProvider,
 };
 use mogh_auth_client::config::{
-  ExternalLoginProvider, ExternalLoginProviderConfig, OidcConfig,
+  ExternalLoginProvider, ExternalLoginProviderConfig,
   TokenExchangeConfig,
 };
 use mogh_cache::LoadCache;
@@ -43,24 +43,6 @@ use crate::{
 /// on the database goes unnoticed.
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
-fn static_oidc_config() -> OidcConfig {
-  let config = core_config();
-  OidcConfig {
-    enabled: config.oidc_enabled,
-    provider: config.oidc_provider.clone(),
-    redirect_host: config.oidc_redirect_host.clone(),
-    client_id: config.oidc_client_id.clone(),
-    client_secret: config.oidc_client_secret.clone(),
-    use_full_email: config.oidc_use_full_email,
-    additional_audiences: config.oidc_additional_audiences.clone(),
-    auto_redirect: config.oidc_auto_redirect,
-    additional_scopes: config.oidc_additional_scopes.clone(),
-    groups_claim: config.oidc_groups_claim.clone(),
-    allowed_groups: config.oidc_allowed_groups.clone(),
-    admin_groups: config.oidc_admin_groups.clone(),
-  }
-}
-
 /// The enabled login providers of the Core config,
 /// under the reserved id of their kind.
 pub fn static_providers() -> Vec<ExternalLoginProvider> {
@@ -70,7 +52,7 @@ pub fn static_providers() -> Vec<ExternalLoginProvider> {
       [
         (
           "OIDC",
-          ExternalLoginProviderConfig::Oidc(static_oidc_config()),
+          ExternalLoginProviderConfig::Oidc(config.oidc.clone()),
           config.oidc_token_exchange.clone(),
         ),
         (
