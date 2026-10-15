@@ -107,10 +107,6 @@ async fn app() -> anyhow::Result<()> {
     // example one is logged about.
     auth::check_jwt_provider()
       .context("[FATAL] Invalid 'jwt_secret'")?;
-    // A trusted issuer of the config the auth api would refuse
-    // (eg. a rule matching the audience alone).
-    auth::check_static_issuers()
-      .context("[FATAL] Invalid 'trusted_issuers' config")?;
     // Init db_client check to crash on db init failure
     state::init_db_client().await;
     // Must run before anything reads users.

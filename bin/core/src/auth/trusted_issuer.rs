@@ -1,10 +1,9 @@
 //! The token issuers trusted for workload identity, see [workload](super::workload).
 //!
-//! Like the login providers, two sources merged by the auth server
-//! (static first): the `trusted_issuers` of the Core config (read
-//! only over the api), and the `TrustedIssuer` collection, managed
-//! by super admins over the auth api. Nothing about an issuer is
-//! secret, so it is stored as it arrives.
+//! The issuers live in the `TrustedIssuer` collection, managed by
+//! super admins over the auth api (unlike the login providers, none
+//! come from the Core config). Nothing about an issuer is secret,
+//! so it is stored as it arrives.
 
 use std::time::Duration;
 
@@ -14,9 +13,7 @@ use komodo_client::entities::{
   Operation, komodo_timestamp, trusted_issuer::TrustedIssuerRecord,
 };
 use mogh_auth_client::config::TrustedIssuer;
-use mogh_auth_server::provider::workload::{
-  list_trusted_issuers, validate_trusted_issuer,
-};
+use mogh_auth_server::provider::workload::list_trusted_issuers;
 use mogh_cache::LoadCache;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
@@ -27,7 +24,6 @@ use crate::{
     KomodoAuthImpl, audit, workload::delete_workload_users,
     workload_access,
   },
-  config::core_config,
   state::db_client,
 };
 
@@ -36,35 +32,6 @@ use crate::{
 /// of a workload user ([workload_access::check_workload_user]).
 static CACHE: LoadCache<Vec<TrustedIssuer>> =
   LoadCache::new(Duration::from_secs(30));
-
-pub fn static_issuers() -> Vec<TrustedIssuer> {
-  core_config().trusted_issuers.clone()
-}
-
-/// Checks the trusted issuers of the Core config the way the auth api
-/// checks the ones it stores (`validate_trusted_issuer`): a name,
-/// http(s) urls without credentials, an audience, and rules which
-/// identify a workload. One failing it would be skipped by the auth
-/// server (no token accepted, the users of its rules removed), and a
-/// rule matching the audience alone would accept everybody's tokens
-/// on a public CI platform: Core refuses to start instead, like on
-/// other bad config.
-pub fn check_static_issuers() -> anyhow::Result<()> {
-  check_issuers(&core_config().trusted_issuers)
-}
-
-fn check_issuers(issuers: &[TrustedIssuer]) -> anyhow::Result<()> {
-  for issuer in issuers {
-    // The lib's messages never hold a credential of the urls.
-    validate_trusted_issuer(issuer).with_context(|| {
-      format!(
-        "Invalid trusted issuer '{}' ({})",
-        issuer.name, issuer.id
-      )
-    })?;
-  }
-  Ok(())
-}
 
 async fn load_issuers() -> mogh_error::Result<Vec<TrustedIssuer>> {
   let records =
@@ -79,20 +46,16 @@ pub async fn list_issuers() -> mogh_error::Result<Vec<TrustedIssuer>>
   CACHE.read_or_load(load_issuers, Vec::clone).await
 }
 
-/// Reads the issuers of the Core config and the (cached) stored
-/// issuers, without copying them.
+/// Reads the (cached) stored issuers, without copying them.
 pub async fn read_issuers<R>(
-  read: impl Fn(&[TrustedIssuer], &[TrustedIssuer]) -> R,
+  read: impl Fn(&[TrustedIssuer]) -> R,
 ) -> mogh_error::Result<R> {
-  let static_issuers = core_config().trusted_issuers.as_slice();
-  CACHE
-    .read_or_load(load_issuers, |stored| read(static_issuers, stored))
-    .await
+  CACHE.read_or_load(load_issuers, |stored| read(stored)).await
 }
 
-/// Every trusted issuer, as the auth server resolves them (static
-/// first, invalid and duplicate ids skipped), with the stored ones
-/// loaded from the database rather than the cache: an issuer created
+/// Every trusted issuer, as the auth server resolves them (invalid
+/// and duplicate ids skipped), loaded from the database rather than
+/// the cache: an issuer created
 /// or updated on another Core is included as it is now.
 pub async fn fresh_issuers() -> anyhow::Result<Vec<TrustedIssuer>> {
   CACHE.invalidate();
@@ -236,62 +199,4 @@ pub async fn delete_issuer(
   )
   .await;
   Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-  use mogh_auth_client::config::{WorkloadClaim, WorkloadRule};
-
-  use super::*;
-
-  fn issuer(claims: &[(&str, &str)]) -> TrustedIssuer {
-    let mut issuer: TrustedIssuer =
-      serde_json::from_value(serde_json::json!({
-        "id": "github",
-        "name": "GitHub Actions",
-        "enabled": true,
-        "issuer": "https://token.actions.githubusercontent.com",
-        "audiences": ["https://komodo.example.com"],
-      }))
-      .unwrap();
-    issuer.rules = vec![WorkloadRule {
-      id: String::from("deploy"),
-      name: String::from("deploy"),
-      enabled: true,
-      claims: claims
-        .iter()
-        .map(|(claim, pattern)| WorkloadClaim {
-          claim: claim.to_string(),
-          pattern: pattern.to_string(),
-        })
-        .collect(),
-      ..Default::default()
-    }];
-    issuer
-  }
-
-  /// A static issuer the auth api would refuse stops Core: a rule
-  /// matching the audience alone accepts everybody's tokens.
-  #[test]
-  fn static_issuers_the_api_would_refuse_stop_the_startup() {
-    check_issuers(&[issuer(&[("repository_id", "12345")])]).unwrap();
-    for claims in [
-      [("aud", "https://komodo.example.com")].as_slice(),
-      [("sub", "*")].as_slice(),
-      [].as_slice(),
-    ] {
-      let e = check_issuers(&[issuer(claims)]).unwrap_err();
-      assert!(
-        format!("{e:#}").starts_with(
-          "Invalid trusted issuer 'GitHub Actions' (github)"
-        ),
-        "{e:#}"
-      );
-    }
-    let mut credentials = issuer(&[("repository_id", "12345")]);
-    credentials.issuer =
-      String::from("https://user:hunter2@token.example.com");
-    let e = check_issuers(&[credentials]).unwrap_err();
-    assert!(!format!("{e:#}").contains("hunter2"), "{e:#}");
-  }
 }

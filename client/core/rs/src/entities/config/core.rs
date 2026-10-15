@@ -16,7 +16,7 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use mogh_auth_client::config::{
-  NamedOauthConfig, OidcConfig, TokenExchangeConfig, TrustedIssuer,
+  NamedOauthConfig, OidcConfig, TokenExchangeConfig,
 };
 use serde::Deserialize;
 
@@ -377,25 +377,6 @@ pub struct CoreConfig {
   /// Configure github oauth
   #[serde(default)]
   pub github_oauth: NamedOauthConfig,
-
-  // =====================
-  // = Workload Identity =
-  // =====================
-  /// Token issuers trusted for workload identity, eg. Github Actions.
-  /// Workloads exchange the tokens their platform issues them
-  /// (`POST /auth/token`, RFC 8693) for a short lived Komodo token,
-  /// acting as the user of the matched rule.
-  ///
-  /// These are read-only in the UI. More can be managed
-  /// by super admins in the Login settings. Core refuses to start
-  /// with one the Login settings would refuse (eg. a rule matching
-  /// the audience alone, which accepts everybody's tokens).
-  #[serde(
-    default,
-    alias = "trusted_issuer",
-    skip_serializing_if = "Vec::is_empty"
-  )]
-  pub trusted_issuers: Vec<TrustedIssuer>,
 
   // =================
   // = Rate Limiting =
@@ -899,7 +880,6 @@ impl Default for CoreConfig {
       google_oauth: Default::default(),
       google_oauth_token_exchange: Default::default(),
       github_oauth: Default::default(),
-      trusted_issuers: Default::default(),
       auth_rate_limit_disabled: Default::default(),
       auth_rate_limit_max_attempts:
         default_auth_rate_limit_max_attempts(),
@@ -1032,7 +1012,6 @@ impl CoreConfig {
       },
       oidc_token_exchange: config.oidc_token_exchange,
       google_oauth_token_exchange: config.google_oauth_token_exchange,
-      trusted_issuers: config.trusted_issuers,
       google_oauth: NamedOauthConfig {
         enabled: config.google_oauth.enabled,
         client_id: empty_or_redacted(&config.google_oauth.client_id),

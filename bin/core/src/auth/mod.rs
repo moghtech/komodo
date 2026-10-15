@@ -63,7 +63,6 @@ pub mod session;
 pub mod workload_access;
 
 pub use action_key::ApiListener;
-pub use trusted_issuer::check_static_issuers;
 pub use user::AuthUser;
 
 /// The example `jwt_secret` of the bundled `compose.env`.
@@ -1005,10 +1004,6 @@ impl AuthImpl for KomodoAuthImpl {
   // =====================
   // = WORKLOAD IDENTITY =
   // =====================
-
-  fn static_trusted_issuers(&self) -> Vec<TrustedIssuer> {
-    trusted_issuer::static_issuers()
-  }
 
   fn list_trusted_issuers(
     &self,

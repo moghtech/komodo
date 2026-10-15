@@ -76,9 +76,9 @@ pub(super) fn loader_env_source() -> EnvSource {
 /// The config fields with a variable named after them:
 /// `KOMODO_` and the path, uppercased (`database.address` is
 /// `KOMODO_DATABASE_ADDRESS`). Listed rather than derived from the
-/// config type, which doesn't serialize. `secrets`, `git_providers`,
-/// `image_registries` and `trusted_issuers` (lists of tables) are
-/// only read from config files.
+/// config type, which doesn't serialize. `secrets`, `git_providers`
+/// and `image_registries` (lists of tables) are only read from config
+/// files.
 const FIELDS: [&str; 106] = [
   "title",
   "host",

@@ -204,14 +204,8 @@ pub async fn check_workload_user(
     return Ok(());
   };
   check_synced(issuer_id)?;
-  trusted_issuer::read_issuers(|static_issuers, stored| {
-    rule_access(
-      static_issuers,
-      stored,
-      issuer_id,
-      rule_id,
-      user.admin,
-    )
+  trusted_issuer::read_issuers(|issuers| {
+    rule_access(issuers, issuer_id, rule_id, user.admin)
   })
   .await
   .map_err(|e| authentication_failed(e.error))?
@@ -257,24 +251,17 @@ impl std::error::Error for Revoked {}
 /// Whether the rule (`issuer_id`, `rule_id`) of a workload user still
 /// lets it authenticate, and as an admin if it is one. The issuer is
 /// the one the token exchange uses: the first valid issuer with the
-/// id, the issuers of the Core config before the stored ones. A rule
-/// id it doesn't use (not unique in the issuer, or invalid) has no
-/// user, like a removed rule.
+/// id. A rule id it doesn't use (not unique in the issuer, or
+/// invalid) has no user, like a removed rule.
 fn rule_access(
-  static_issuers: &[TrustedIssuer],
-  stored: &[TrustedIssuer],
+  issuers: &[TrustedIssuer],
   issuer_id: &str,
   rule_id: &str,
   admin: bool,
 ) -> Result<(), Revoked> {
   let issuer = validate_provider_id(issuer_id)
     .ok()
-    .and_then(|()| {
-      static_issuers
-        .iter()
-        .chain(stored)
-        .find(|issuer| issuer.id == issuer_id)
-    })
+    .and_then(|()| issuers.iter().find(|issuer| issuer.id == issuer_id))
     .ok_or(Revoked::IssuerRemoved)?;
   if !issuer.enabled {
     return Err(Revoked::IssuerDisabled);
@@ -613,23 +600,18 @@ mod tests {
     let issuers =
       [issuer("ci", true, vec![rule("deploy", true, false)])];
     assert_eq!(
-      rule_access(&issuers, &[], "ci", "deploy", false),
-      Ok(())
-    );
-    // Stored issuers too.
-    assert_eq!(
-      rule_access(&[], &issuers, "ci", "deploy", false),
+      rule_access(&issuers, "ci", "deploy", false),
       Ok(())
     );
     let admin =
       [issuer("ci", true, vec![rule("deploy", true, true)])];
     assert_eq!(
-      rule_access(&admin, &[], "ci", "deploy", true),
+      rule_access(&admin, "ci", "deploy", true),
       Ok(())
     );
     // The rule may make it an admin, the user only follows on sync.
     assert_eq!(
-      rule_access(&admin, &[], "ci", "deploy", false),
+      rule_access(&admin, "ci", "deploy", false),
       Ok(())
     );
   }
@@ -652,7 +634,7 @@ mod tests {
       ),
     ];
     let access = |issuer_id, rule_id, admin| {
-      rule_access(&issuers, &[], issuer_id, rule_id, admin)
+      rule_access(&issuers, issuer_id, rule_id, admin)
     };
     assert_eq!(
       access("gone", "deploy", false),
@@ -674,23 +656,10 @@ mod tests {
     assert_eq!(access("ci", "deploy", true), Err(Revoked::NotAdmin));
   }
 
-  /// The issuer is resolved like the token exchange resolves it: the
-  /// Core config's issuers first, ids it skips have no users.
+  /// The issuer is resolved like the token exchange resolves it:
+  /// ids it skips have no users.
   #[test]
   fn issuers_resolve_like_the_exchange() {
-    let configured =
-      [issuer("ci", true, vec![rule("deploy", true, false)])];
-    // A stored issuer with the id of a configured one is skipped.
-    let stored =
-      [issuer("ci", false, vec![rule("deploy", true, true)])];
-    assert_eq!(
-      rule_access(&configured, &stored, "ci", "deploy", false),
-      Ok(())
-    );
-    assert_eq!(
-      rule_access(&configured, &stored, "ci", "deploy", true),
-      Err(Revoked::NotAdmin)
-    );
     // Rules sharing an id, and invalid ids, have no user.
     let shared = [issuer(
       "ci",
@@ -698,19 +667,19 @@ mod tests {
       vec![rule("deploy", true, false), rule("deploy", true, false)],
     )];
     assert_eq!(
-      rule_access(&shared, &[], "ci", "deploy", false),
+      rule_access(&shared, "ci", "deploy", false),
       Err(Revoked::RuleRemoved)
     );
     let invalid =
       [issuer("c i", true, vec![rule("de ploy", true, false)])];
     assert_eq!(
-      rule_access(&invalid, &[], "c i", "de ploy", false),
+      rule_access(&invalid, "c i", "de ploy", false),
       Err(Revoked::IssuerRemoved)
     );
     let invalid_rule =
       [issuer("ci", true, vec![rule("de ploy", true, false)])];
     assert_eq!(
-      rule_access(&invalid_rule, &[], "ci", "de ploy", false),
+      rule_access(&invalid_rule, "ci", "de ploy", false),
       Err(Revoked::RuleRemoved)
     );
   }
