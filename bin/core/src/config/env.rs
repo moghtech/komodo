@@ -74,7 +74,6 @@ pub(super) fn loader_env_source() -> EnvSource {
     .allow_empty(["KOMODO_CONFIG_PATHS"])
 }
 
-
 /// The variables named otherwise than after their field: the OAuth
 /// client credentials, whose fields were `id` / `secret` when the
 /// variables were named.
@@ -126,7 +125,10 @@ const FLAT_PREFIXES: [(&str, &str); 5] = [
   ("oidc_token_exchange", "oidc_token_exchange_"),
   ("github_oauth", "github_oauth_"),
   ("google_oauth", "google_oauth_"),
-  ("google_oauth_token_exchange", "google_oauth_token_exchange_"),
+  (
+    "google_oauth_token_exchange",
+    "google_oauth_token_exchange_",
+  ),
 ];
 
 /// Core's environment variables, see the module docs. The table is
@@ -146,7 +148,11 @@ pub(super) fn core_env_source() -> EnvSource {
       .without(VARS.map(|(_, path)| path))
       // Empty in the default, which `DatabaseConfig` leaves out as
       // it serializes (it serializes elsewhere too, the skips stay).
-      .fields(["database.uri", "database.username", "database.password"]),
+      .fields([
+        "database.uri",
+        "database.username",
+        "database.password",
+      ]),
     |env, (name, path)| env.var(name, path),
   );
   let env = ALIASES

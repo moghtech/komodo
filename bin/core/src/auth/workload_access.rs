@@ -261,7 +261,9 @@ fn rule_access(
 ) -> Result<(), Revoked> {
   let issuer = validate_provider_id(issuer_id)
     .ok()
-    .and_then(|()| issuers.iter().find(|issuer| issuer.id == issuer_id))
+    .and_then(|()| {
+      issuers.iter().find(|issuer| issuer.id == issuer_id)
+    })
     .ok_or(Revoked::IssuerRemoved)?;
   if !issuer.enabled {
     return Err(Revoked::IssuerDisabled);
@@ -599,21 +601,12 @@ mod tests {
   fn enabled_rules_of_enabled_issuers_grant_access() {
     let issuers =
       [issuer("ci", true, vec![rule("deploy", true, false)])];
-    assert_eq!(
-      rule_access(&issuers, "ci", "deploy", false),
-      Ok(())
-    );
+    assert_eq!(rule_access(&issuers, "ci", "deploy", false), Ok(()));
     let admin =
       [issuer("ci", true, vec![rule("deploy", true, true)])];
-    assert_eq!(
-      rule_access(&admin, "ci", "deploy", true),
-      Ok(())
-    );
+    assert_eq!(rule_access(&admin, "ci", "deploy", true), Ok(()));
     // The rule may make it an admin, the user only follows on sync.
-    assert_eq!(
-      rule_access(&admin, "ci", "deploy", false),
-      Ok(())
-    );
+    assert_eq!(rule_access(&admin, "ci", "deploy", false), Ok(()));
   }
 
   /// Removed or disabled issuers and rules, and admin status the rule

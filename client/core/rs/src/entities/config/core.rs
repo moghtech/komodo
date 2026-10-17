@@ -228,9 +228,7 @@ pub struct CoreConfig {
   /// If defined, ensure an enabled first server exists at this address.
   /// Example: `wss://periphery:8120`.
   /// In v1, was just 'first_server', maintains backward compatibility via alias.
-  #[serde(
-    alias = "first_server"
-  )]
+  #[serde(alias = "first_server")]
   pub first_server_address: Option<String>,
 
   /// Configure database connection
@@ -610,10 +608,7 @@ pub struct CoreConfig {
   // =================
   /// Configure git credentials used to clone private repos.
   /// Supports any git provider.
-  #[serde(
-    default,
-    alias = "git_provider"
-  )]
+  #[serde(default, alias = "git_provider")]
   pub git_providers: Vec<GitProvider>,
 
   // ======================

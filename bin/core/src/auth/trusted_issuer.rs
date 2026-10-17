@@ -50,7 +50,9 @@ pub async fn list_issuers() -> mogh_error::Result<Vec<TrustedIssuer>>
 pub async fn read_issuers<R>(
   read: impl Fn(&[TrustedIssuer]) -> R,
 ) -> mogh_error::Result<R> {
-  CACHE.read_or_load(load_issuers, |stored| read(stored)).await
+  CACHE
+    .read_or_load(load_issuers, |stored| read(stored))
+    .await
 }
 
 /// Every trusted issuer, as the auth server resolves them (invalid
