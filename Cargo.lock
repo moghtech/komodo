@@ -1226,9 +1226,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.25.1"
+version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59dc4024eebb5ac6997a3e921a502d264a8aedcad6cbcd2651e696a7c4bba64b"
+checksum = "99fe8aa926739d09a1f2bfa258268fe1638214ade57bd95cb7aa79d15cb50c8b"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -3732,9 +3732,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "4.3.1"
+version = "4.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5fbcd5f68e3acef9339c6d4ff1e79c0758b55256e83a493f9f40af51a05ba63"
+checksum = "64848ef9868d2d2d16f98cc67e222203702d54701dcd5b092cc0a9c9290246de"
 dependencies = [
  "cicada_loader",
  "colored",
