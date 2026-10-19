@@ -32,7 +32,7 @@ git = { path = "lib/git" }
 slack = { version = "2.0.0", package = "slack_client_rs", default-features = false, features = ["rustls"] }
 mogh_logger = { version = "2.0.0", default-features = false }
 mogh_server = { version = "3.0.0", features = ["openapi"] }
-mogh_config = { version = "4.2.0", features = ["cicada"] }
+mogh_config = { version = "4.3.1", features = ["cicada"] }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
 mogh_auth_client = "8.0.0"
@@ -60,7 +60,7 @@ tokio-util = { version = "0.7.20", features = ["io", "codec"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 pin-project-lite = "0.2.17"
 futures-util = "0.3.34"
-arc-swap = "1.9.2"
+arc-swap = "1.9.3"
 
 # SERVER
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
@@ -86,7 +86,7 @@ anyhow = "1.0.104"
 thiserror = "2.0.21"
 
 # SYSTEM
-libc = "0.2.190"
+libc = "0.2.191"
 
 # LOGGING
 tracing = "0.1.44"
@@ -131,7 +131,7 @@ chrono = "0.4.45"
 croner = "4.0.1"
 
 # MISC
-async-compression = { version = "0.4.50", features = ["tokio", "gzip"] }
+async-compression = { version = "0.4.51", features = ["tokio", "gzip"] }
 schemars = { version = "1.2.3", features = ["indexmap2"] }
 derive_builder = "0.20.2"
 comfy-table = "8.0.1"
