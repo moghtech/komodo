@@ -164,6 +164,16 @@ The `access_token` in the response is a Komodo token, used as the `Authorization
 CI jobs (like GitHub Actions) and other automation can exchange the token their platform issues them
 for a short lived Komodo token, instead of holding an api key. See [Workload Identity](./workload-identity.md).
 
+## Init Admin
+
+A fresh Komodo has no users, and the first one to sign up becomes a super admin. `init_admin_username` has Core create that user itself on the first start. The user logs in with `init_admin_password`, so both need `local_auth = true`. Nothing is created once any user exists, and the settings can be dropped afterwards. Core logs a warning while the init admin still logs in with the example password `changeme`.
+
+```bash
+KOMODO_LOCAL_AUTH=true
+KOMODO_INIT_ADMIN_USERNAME=admin
+KOMODO_INIT_ADMIN_PASSWORD=changeme # or KOMODO_INIT_ADMIN_PASSWORD_FILE, a docker secret
+```
+
 ## Reauthentication and Login Records
 
 Requests which change how a user can log in (password, username, 2FA, linked logins, api keys),
