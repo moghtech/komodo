@@ -87,9 +87,8 @@ export default function Profile() {
                 }
               />
 
-              <ApiKeysSection />
-
               <SigningKeysSection />
+              <ApiKeysSection />
             </>
           )}
 
