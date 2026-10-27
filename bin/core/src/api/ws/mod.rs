@@ -1,25 +1,39 @@
-use std::net::IpAddr;
+use std::{convert::Infallible, net::IpAddr};
 
 use anyhow::{Context, anyhow};
 use axum::{
   Router,
-  extract::ws::{self, WebSocket},
+  extract::{
+    FromRequestParts, OriginalUri, Request,
+    ws::{self, WebSocket},
+  },
+  http::request::Parts,
+  middleware::Next,
+  response::Response,
   routing::get,
 };
 use komodo_client::{
   entities::user::{User, action_user},
   ws::WsLoginMessage,
 };
+use mogh_auth_client::signature::API_SIGNATURE_HEADER;
+use mogh_auth_server::{
+  RequestAuthentication,
+  middleware::{
+    accept_signed_request, accepted_signature,
+    extract_request_authentication_rate_limited,
+    read_signed_request_body,
+  },
+  request_ip::RequestIp,
+};
 use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_rate_limit::WithFailureRateLimit;
 use reqwest::StatusCode;
 
-use mogh_auth_server::RequestAuthentication;
-
 use crate::{
   auth::{
-    ApiListener, Credential, GENERAL_RATE_LIMITER, check_credential,
-    middleware::authenticate_session, session,
+    ApiListener, Credential, GENERAL_RATE_LIMITER, KomodoAuthImpl,
+    check_credential, middleware::authenticate_session, session,
     workload_access::check_workload_user,
   },
   helpers::query::get_user,
@@ -43,20 +57,103 @@ pub fn router() -> Router {
 }
 
 /// The user facing sockets, also served on the Action listener
-/// ([crate::api::action_listener]).
+/// ([crate::api::action_listener]). An upgrade request signed with
+/// a signing key logs the socket in ([signed_upgrade]), the others
+/// log in with their first message ([user_ws_login]).
 pub fn user_router() -> Router {
   Router::new()
     .route("/update", get(update::handler))
     .route("/terminal", get(terminal::handler))
+    .layer(axum::middleware::from_fn(signed_upgrade))
 }
 
-/// Logs the socket in with its first message. Gives the credential,
+/// A socket logged in from its upgrade request, which was signed
+/// with a signing key ([signed_upgrade]): no login message is
+/// expected from it. The handlers extract it with
+/// [MaybeSignedLogin].
+#[derive(Clone)]
+pub struct SignedLogin {
+  user: User,
+  credential: Credential,
+}
+
+/// The [SignedLogin] of the request, if its upgrade was signed.
+pub struct MaybeSignedLogin(pub Option<SignedLogin>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybeSignedLogin {
+  type Rejection = Infallible;
+
+  async fn from_request_parts(
+    parts: &mut Parts,
+    _: &S,
+  ) -> Result<Self, Self::Rejection> {
+    Ok(MaybeSignedLogin(
+      parts.extensions.get::<SignedLogin>().cloned(),
+    ))
+  }
+}
+
+/// Logs a websocket in from its upgrade request when that is signed
+/// with a signing key (it carries `X-API-SIGNATURE`), as the auth
+/// server's middleware authenticates a signed http request: the
+/// signature is verified over the `GET` (an empty body), its signer
+/// authenticated like on the request apis ([authenticate_session]:
+/// the key usable and its whitelist, the user enabled), and the
+/// signature refused a second time (the replay check, through
+/// [accept_signed_request]). The socket then carries a [SignedLogin],
+/// and is told `LOGGED_IN` once it opens. A refused upgrade is
+/// answered before the switch (a `4xx`), which the client reads like
+/// a refused login message.
+///
+/// Unsigned upgrades go on to log in with their first message, as
+/// the UI's and api key clients' do: the UI never signs.
+async fn signed_upgrade(
+  RequestIp(ip): RequestIp,
+  OriginalUri(uri): OriginalUri,
+  req: Request,
+  next: Next,
+) -> mogh_error::Result<Response> {
+  if !req.headers().contains_key(API_SIGNATURE_HEADER) {
+    return Ok(next.run(req).await);
+  }
+  let auth = KomodoAuthImpl;
+  let listener = ApiListener::of(req.extensions());
+  let (mut req, body) =
+    read_signed_request_body(&auth, ip, req).await?;
+  let req_auth = extract_request_authentication_rate_limited(
+    &auth,
+    ip,
+    req.method(),
+    &uri,
+    req.headers(),
+    &body,
+  )
+  .await?;
+  let accepted = accepted_signature(&req_auth, req.headers())?;
+  let (user, credential) =
+    authenticate_session(req_auth, ip, listener, true)
+      .with_failure_rate_limit_using_ip(&GENERAL_RATE_LIMITER, &ip)
+      .await?;
+  accept_signed_request(&auth, ip, accepted, &mut req).await?;
+  req
+    .extensions_mut()
+    .insert(SignedLogin { user, credential });
+  Ok(next.run(req).await)
+}
+
+/// Logs the socket in with its first message, unless its upgrade
+/// request did ([signed_upgrade]: `signed`). Gives the credential,
 /// which the socket checks again while open ([check_user_valid]).
 async fn user_ws_login(
   mut socket: WebSocket,
   ip: IpAddr,
   listener: ApiListener,
+  signed: Option<SignedLogin>,
 ) -> Option<(WebSocket, User, Credential)> {
+  if let Some(SignedLogin { user, credential }) = signed {
+    let _ = socket.send(ws::Message::text("LOGGED_IN")).await;
+    return Some((socket, user, credential));
+  }
   let res = async {
     let message =
       match tokio::time::timeout(WS_LOGIN_TIMEOUT, socket.recv())
@@ -140,7 +237,8 @@ async fn check_user_valid(
   check_credential(credential).await?;
   let user = match credential {
     Credential::Session { id, .. }
-    | Credential::ApiKey { id, .. } => get_user(id).await?,
+    | Credential::ApiKey { id, .. }
+    | Credential::SigningKey { id, .. } => get_user(id).await?,
     // Lives as long as its run, which [check_credential] checked.
     Credential::Action { .. } => return Ok(action_user().to_owned()),
   };

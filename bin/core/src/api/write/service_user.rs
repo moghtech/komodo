@@ -7,8 +7,10 @@ use komodo_client::{
     user::{NewUserParams, User, UserConfig},
   },
 };
-use mogh_auth_client::api::manage::CreateApiKey;
-use mogh_auth_server::api::manage::api_key::create_api_key;
+use mogh_auth_client::api::manage::{CreateApiKey, CreateSigningKey};
+use mogh_auth_server::api::manage::api_key::{
+  create_api_key, create_signing_key,
+};
 use mogh_error::AddStatusCodeError as _;
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
@@ -241,5 +243,111 @@ impl Resolve<WriteArgs> for DeleteApiKeyForServiceUser {
       .await
       .context("failed to delete api key on db")?;
     Ok(DeleteApiKeyForServiceUserResponse {})
+  }
+}
+
+impl Resolve<WriteArgs> for CreateSigningKeyForServiceUser {
+  #[instrument(
+    "CreateSigningKeyForServiceUser",
+    skip_all,
+    fields(
+      operator = user.id,
+      service_user = self.user_id,
+      name = self.name,
+      expires = self.expires,
+      cidr_whitelist = ?self.cidr_whitelist,
+      public_key = self.public_key,
+    )
+  )]
+  async fn resolve(
+    self,
+    WriteArgs { user }: &WriteArgs,
+  ) -> mogh_error::Result<CreateSigningKeyForServiceUserResponse> {
+    if !user.admin {
+      return Err(
+        anyhow!("Only Admins can manage Service Users")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    }
+    check_can_make_credentials(user)?;
+
+    request_object_id(&self.user_id)?;
+    let service_user =
+      find_one_by_id(&db_client().users, &self.user_id)
+        .await
+        .context("Failed to query db for user")?
+        .not_found_context("No user found with id")?;
+
+    let UserConfig::Service { .. } = &service_user.config else {
+      return Err(
+        anyhow!("Target user is not Service User")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    };
+
+    // The auth server validates the name and whitelist, normalizes
+    // or generates the key pair, and stores the key through
+    // KomodoAuthImpl::create_signing_key.
+    create_signing_key(
+      &KomodoAuthImpl,
+      service_user.id,
+      CreateSigningKey {
+        name: self.name,
+        expires: self.expires as u64,
+        cidr_whitelist: self.cidr_whitelist,
+        public_key: self.public_key,
+      },
+    )
+    .await
+  }
+}
+
+impl Resolve<WriteArgs> for DeleteSigningKeyForServiceUser {
+  #[instrument(
+    "DeleteSigningKeyForServiceUser",
+    skip_all,
+    fields(
+      operator = user.id,
+      public_key = self.public_key,
+    )
+  )]
+  async fn resolve(
+    self,
+    WriteArgs { user }: &WriteArgs,
+  ) -> mogh_error::Result<DeleteSigningKeyForServiceUserResponse> {
+    if !user.admin {
+      return Err(
+        anyhow!("Only Admins can manage Service Users")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    }
+
+    let db = db_client();
+
+    let signing_key = db
+      .signing_keys
+      .find_one(doc! { "public_key": &self.public_key })
+      .await
+      .context("failed to query db for signing key")?
+      .not_found_context("did not find matching signing key")?;
+
+    let service_user =
+      find_one_by_id(&db_client().users, &signing_key.user_id)
+        .await
+        .context("failed to query db for user")?
+        .context("no user found with id")?;
+
+    let UserConfig::Service { .. } = &service_user.config else {
+      return Err(
+        anyhow!("Target user is not Service User")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    };
+
+    db.signing_keys
+      .delete_one(doc! { "public_key": self.public_key })
+      .await
+      .context("failed to delete signing key on db")?;
+    Ok(DeleteSigningKeyForServiceUserResponse {})
   }
 }

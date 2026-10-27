@@ -1,12 +1,13 @@
 use anyhow::{Context, anyhow};
-use mogh_auth_client::api::{
-  login::MoghAuthLoginRequest, manage::MoghAuthManageRequest,
+use mogh_auth_client::{
+  api::{login::MoghAuthLoginRequest, manage::MoghAuthManageRequest},
+  request::SignedPost,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use crate::{
-  KomodoClient,
+  Credentials, KomodoClient,
   api::{
     execute::KomodoExecuteRequest, read::KomodoReadRequest,
     write::KomodoWriteRequest,
@@ -211,6 +212,29 @@ impl KomodoClient {
     )
   }
 
+  /// A request signed with the client's signing key, for
+  /// mogh_auth_client's `signed_post` to send: the JSON body,
+  /// serialized once and sent exactly as signed, signed right before
+  /// each attempt for the client's host and `endpoint` (the path Core
+  /// receives).
+  fn signed_post<'a>(
+    &self,
+    keys: &'a mogh_pki::EncodedKeyPair,
+    host: &str,
+    endpoint: &str,
+    body: &impl Serialize,
+  ) -> anyhow::Result<SignedPost<'a>> {
+    let mut post = SignedPost::new(
+      &format!("{}{endpoint}", self.address),
+      keys,
+      body,
+    )
+    .context("Failed to prepare the signed request")?;
+    post.host = host.to_string();
+    post.path_and_query = endpoint.to_string();
+    Ok(post)
+  }
+
   #[cfg(not(feature = "blocking"))]
   async fn post<
     B: Serialize + std::fmt::Debug,
@@ -220,11 +244,25 @@ impl KomodoClient {
     endpoint: &str,
     body: B,
   ) -> anyhow::Result<R> {
+    let (key, secret) = match &self.credentials {
+      Credentials::ApiKey { key, secret } => (key, secret),
+      Credentials::SigningKey { keys, host } => {
+        // Signed anew and sent once more when Core refused the
+        // timestamp (a slow connect), see `signed_post`.
+        let post = self.signed_post(keys, host, endpoint, &body)?;
+        return mogh_auth_client::request::signed_post(
+          &self.reqwest,
+          &post,
+          MAX_RESPONSE_BYTES,
+        )
+        .await;
+      }
+    };
     let req = self
       .reqwest
       .post(format!("{}{endpoint}", self.address))
-      .header("x-api-key", &self.key)
-      .header("x-api-secret", &self.secret)
+      .header("x-api-key", key)
+      .header("x-api-secret", secret)
       .header("content-type", "application/json")
       .json(&body);
     let res =
@@ -247,11 +285,22 @@ impl KomodoClient {
     endpoint: &str,
     body: B,
   ) -> anyhow::Result<R> {
+    let (key, secret) = match &self.credentials {
+      Credentials::ApiKey { key, secret } => (key, secret),
+      Credentials::SigningKey { keys, host } => {
+        let post = self.signed_post(keys, host, endpoint, &body)?;
+        return mogh_auth_client::request::blocking::signed_post(
+          &self.reqwest,
+          &post,
+          MAX_RESPONSE_BYTES,
+        );
+      }
+    };
     let req = self
       .reqwest
       .post(format!("{}{endpoint}", self.address))
-      .header("x-api-key", &self.key)
-      .header("x-api-secret", &self.secret)
+      .header("x-api-key", key)
+      .header("x-api-secret", secret)
       .header("content-type", "application/json")
       .json(&body);
     let res = req.send().context("failed to reach Komodo API")?;

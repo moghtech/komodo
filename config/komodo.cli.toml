@@ -36,6 +36,12 @@ key = "K-..."
 # Env: KOMODO_CLI_SECRET or KOMODO_CLI_SECRET_FILE
 # `km x ... --secret` takes `-` (stdin) or `file:/path`, never the secret itself.
 secret = "S-..."
+# Or, instead of an api key, a signing key: the private key `km create signing-key`
+# (or the profile page) returned, or `file:/path/to/komodo.key`. Every request is
+# signed with it, the key is never sent. Used over `key` / `secret` when set.
+# Env: KOMODO_CLI_SIGNING_KEY or KOMODO_CLI_SIGNING_KEY_FILE
+# `km x ... --signing-key` takes `-` (stdin) or `file:/path`, never the key itself.
+# signing_key = "file:/path/to/komodo.key"
 #
 # Env: KOMODO_CLI_BACKUPS_FOLDER
 backups_folder = "/backups"

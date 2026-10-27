@@ -224,6 +224,19 @@ fn load_core_config(
   )?;
   config.webhook_secret =
     webhook_secret(std::mem::take(&mut config.webhook_secret));
+  // A PEM key ends in a newline; an empty one is no key.
+  config.init_admin_signing_key = config
+    .init_admin_signing_key
+    .map(|key| key.trim().to_string())
+    .filter(|key| !key.is_empty());
+  // A list variable's entries are trimmed already, a config file's
+  // are not.
+  config.extra_hosts = config
+    .extra_hosts
+    .into_iter()
+    .map(|host| host.trim().to_string())
+    .filter(|host| !host.is_empty())
+    .collect();
   Ok(config)
 }
 
@@ -314,6 +327,68 @@ mod tests {
       String::from("file:"),
     ]);
     assert_eq!(keys, [file_key.public, inline_key.public]);
+  }
+
+  /// The init admin's signing key is trimmed (a PEM ends in a
+  /// newline), an empty one is none, and the extra hosts are trimmed
+  /// with blank entries dropped, from a config file as from the
+  /// environment.
+  #[test]
+  fn the_init_admin_signing_key_and_extra_hosts_are_trimmed() {
+    let dir = TestDir::new("signing_key");
+    let load = |file: &str, vars: &[(&str, &str)]| {
+      dir.write("config.toml", file);
+      let mut env = vec![(
+        OsString::from("KOMODO_CONFIG_PATHS"),
+        OsString::from(dir.0.as_os_str()),
+      )];
+      env.extend(
+        vars.iter().map(|(name, value)| (name.into(), value.into())),
+      );
+      load_core_config(env).unwrap_or_else(|e| panic!("{e:#}"))
+    };
+    let config = load("", &[]);
+    assert_eq!(config.init_admin_signing_key, None);
+    assert!(config.extra_hosts.is_empty());
+    let config = load(
+      "init_admin_signing_key = \"  \"\nextra_hosts = [\" \", \"\"]\n",
+      &[],
+    );
+    assert_eq!(config.init_admin_signing_key, None);
+    assert!(config.extra_hosts.is_empty());
+    let pem = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAx\n-----END PUBLIC KEY-----";
+    // The PEM's line breaks as a TOML basic string escapes them.
+    let pem_toml = pem.replace('\n', "\\n");
+    let config = load(
+      &format!(
+        "init_admin_signing_key = \"{pem_toml}\\n\"\nextra_hosts = [\" http://komodo-core:9120 \", \"\", \"https://10.0.0.5:9120\"]\n"
+      ),
+      &[],
+    );
+    assert_eq!(config.init_admin_signing_key.as_deref(), Some(pem));
+    assert_eq!(
+      config.extra_hosts,
+      ["http://komodo-core:9120", "https://10.0.0.5:9120"]
+    );
+    // The variables too, a file holding the key included.
+    let key_file = dir
+      .write("init-admin.pub", &format!("{pem}\n"))
+      .display()
+      .to_string();
+    let config = load(
+      "",
+      &[
+        ("KOMODO_INIT_ADMIN_SIGNING_KEY_FILE", &key_file),
+        ("KOMODO_EXTRA_HOSTS", " http://a:9120 , ,http://b:9120"),
+      ],
+    );
+    assert_eq!(config.init_admin_signing_key.as_deref(), Some(pem));
+    assert_eq!(
+      config.extra_hosts,
+      ["http://a:9120", "http://b:9120"]
+    );
+    let config = load("", &[("KOMODO_INIT_ADMIN_SIGNING_KEY", " ")]);
+    assert_eq!(config.init_admin_signing_key, None);
   }
 
   #[test]

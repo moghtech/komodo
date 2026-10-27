@@ -6,6 +6,19 @@ There are typesafe clients available in
 
 The full API documentation is [**available here**](https://docs.rs/komodo_client/latest/komodo_client/api/index.html).
 
+## Authentication
+
+Requests are authenticated with one of:
+
+| Credential      | Headers                                                                                     | Created                                                                                 |
+| --------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| **Api key**     | `X-API-KEY` and `X-API-SECRET`                                                              | The profile page, `km create api-key`, or `CreateApiKeyForServiceUser` for service users |
+| **Signing key** | `X-API-PUBLIC-KEY`, `X-API-HOST`, `X-API-TIMESTAMP`, `X-API-NONCE`, `X-API-SIGNATURE`      | The profile page, `km create signing-key`, `CreateSigningKeyForServiceUser`, or the [init admin config](../setup/advanced.mdx#init-admin) |
+| **Login token** | `Authorization: Bearer <jwt>`                                                               | A login (the UI, `/auth/login`)                                                         |
+
+An api key sends its secret with every request. A [signing key](../setup/advanced.mdx#signing-keys) sends a signature
+instead: an Ed25519 key pair whose private key never leaves the client. See [Signed requests](#signing-keys).
+
 ## Rust Client
 
 The Rust client is published to crates.io at [komodo_client](https://crates.io/crates/komodo_client).
@@ -24,6 +37,17 @@ let update = komodo
   })
   .await?;
 ```
+
+With a signing key (the `private_key` the profile page or `km create signing-key` returned, or `file:/path/to/key`),
+every request is signed for the host of the address, which has to be Core's `host` or one of its `extra_hosts`:
+
+```rust
+let komodo = KomodoClient::new_with_signing_key("https://demo.komo.do", &private_key)?
+  .with_healthcheck()
+  .await?;
+```
+
+`KomodoClient::new_from_env` reads `KOMODO_ADDRESS` with `KOMODO_API_KEY` + `KOMODO_API_SECRET`, or `KOMODO_SIGNING_KEY`.
 
 ## Typescript Client
 
@@ -48,3 +72,69 @@ const update = await komodo.execute("DeployStack", {
   stack: stacks[0].name,
 });
 ```
+
+The Typescript client authenticates with an api key or a login token. It does not sign requests:
+use the Rust client or `km` for a signing key, or sign as described below.
+
+## Signing Keys
+
+A request signed with a signing key carries these headers, each once. The first five are what the signature rests on.
+
+| Header             | Value                                                                                                                   |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `X-API-PUBLIC-KEY` | The signing key's public key, base64 SPKI DER (60 characters, starting `MCowBQYDK2VwAyEA`), as `ListSigningKeys` returns it |
+| `X-API-HOST`       | The host the request is signed for: the `host[:port]` of the Core address in lowercase, without the port when it is the scheme's default (`https://Komodo.Example.com/` signs as `komodo.example.com`, `http://10.0.0.5:9120` as `10.0.0.5:9120`). It has to be the host of Core's `host` or of one of its `extra_hosts` |
+| `X-API-TIMESTAMP`  | The time of signing, in unix milliseconds, within `signed_request_timestamp_tolerance_ms` (a second by default) of Core's clock |
+| `X-API-NONCE`      | A random value, new for every request: 16 to 64 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`                        |
+| `X-API-SIGNATURE`  | The Ed25519 signature of the message below, made with the private key: 64 bytes, in standard padded base64            |
+
+The signed message binds the signature to one request at one Core: these seven lines joined by `\n`, with no trailing newline.
+The body hash is the lowercase hex SHA-256 of the exact body bytes sent (of empty input for a request without a body,
+like a websocket upgrade `GET`), and the path is the one Core receives, with its query.
+
+```text
+mogh-signed-request-v1
+{host}
+{METHOD}
+{path_and_query}
+{timestamp}
+{nonce}
+{sha256(body)}
+```
+
+Core verifies the signature with the public key the request names, looks the key up (an unknown, expired or deleted key,
+or a user who is disabled, is refused), checks the key's and then the user's source ip whitelist, and refuses a signature
+it has already seen: every request, a retry included, is signed anew with a nonce of its own. A timestamp outside the
+tolerance is answered `401 Signed at a time too far from the clock of this server`, a host Core isn't configured as
+`401 Signed for a host this server is not configured as`. Core reads at most 2 MB of a signed body.
+
+With `curl` and OpenSSL 3, for a key file made with `openssl genpkey -algorithm ed25519 -out komodo.key`:
+
+```bash
+address=https://komodo.example.com
+host=komodo.example.com  # the host of the address, as it is signed
+path=/read/GetVersion
+body='{}'
+
+public_key=$(openssl pkey -in komodo.key -pubout -outform DER | openssl base64 -A)
+body_sha256=$(printf '%s' "$body" | openssl dgst -sha256 -r | cut -d' ' -f1)
+# Sign right before sending: Core only accepts the timestamp for about a second.
+timestamp=$(date +%s%3N)  # unix milliseconds (GNU date)
+nonce=$(openssl rand -hex 16)
+printf 'mogh-signed-request-v1\n%s\nPOST\n%s\n%s\n%s\n%s' \
+  "$host" "$path" "$timestamp" "$nonce" "$body_sha256" > message
+signature=$(openssl pkeyutl -sign -rawin -inkey komodo.key -in message | openssl base64 -A)
+
+curl "$address$path" \
+  --header "Content-Type: application/json" \
+  --header "X-API-PUBLIC-KEY: $public_key" \
+  --header "X-API-HOST: $host" \
+  --header "X-API-TIMESTAMP: $timestamp" \
+  --header "X-API-NONCE: $nonce" \
+  --header "X-API-SIGNATURE: $signature" \
+  --data "$body"
+```
+
+Signing keys are managed like api keys: `ListSigningKeys` lists the caller's own, the auth api's `CreateSigningKey` and
+`DeleteSigningKey` create and delete them (creating one needs a login session with a recent login), and admins manage
+a service user's with `ListSigningKeysForServiceUser`, `CreateSigningKeyForServiceUser` and `DeleteSigningKeyForServiceUser`.

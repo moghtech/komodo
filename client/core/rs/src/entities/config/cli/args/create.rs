@@ -3,6 +3,9 @@ pub enum CreateCommand {
   /// Create a new api key. (alias: `ak`)
   #[clap(alias = "ak")]
   ApiKey(CreateApiKey),
+  /// Create a new signing key. (alias: `sk`)
+  #[clap(alias = "sk")]
+  SigningKey(CreateSigningKey),
   /// Create a new onboarding key. (alias: `ok`)
   #[clap(alias = "ok")]
   OnboardingKey(CreateOnboardingKey),
@@ -22,6 +25,35 @@ pub struct CreateApiKey {
   /// Pass api key expiry in number of days. Default: Unlimited.
   #[arg(long, short = 'e')]
   pub expires: Option<i64>,
+  /// Use the Komodo API rather than direct database connection.
+  /// This requires existing km credentials.
+  #[arg(long, short = 'a', default_value_t = false)]
+  pub use_api: bool,
+}
+
+/// Create a new signing key: an Ed25519 key pair a user signs
+/// requests with. Komodo stores the public key, the private key is
+/// printed once (or stays with you, when you pass `--public-key`).
+#[derive(Debug, Clone, clap::Parser)]
+pub struct CreateSigningKey {
+  /// Pass optional name for the signing key
+  pub name: Option<String>,
+  /// The username of the user to create the signing key for. REQUIRED.
+  /// With `--use-api`, this must name a service user: Komodo refuses
+  /// api keys and signing keys (the km credentials) creating
+  /// credentials for their own user.
+  /// Without `--use-api` (default), this can be any user except Workload users.
+  #[arg(long = "for", short = 'f')]
+  pub for_user: Option<String>,
+  /// Pass signing key expiry in number of days. Default: Unlimited.
+  #[arg(long, short = 'e')]
+  pub expires: Option<i64>,
+  /// Use an existing key pair: its public key (an Ed25519 key, pem or
+  /// base64 spki, or `file:/path/to/key.pub`), so the private key
+  /// never leaves your machine. Otherwise a pair is generated and the
+  /// private key printed once. (alias: `pub`)
+  #[arg(long, alias = "pub", short = 'k', value_name = "PUBLIC_KEY")]
+  pub public_key: Option<String>,
   /// Use the Komodo API rather than direct database connection.
   /// This requires existing km credentials.
   #[arg(long, short = 'a', default_value_t = false)]

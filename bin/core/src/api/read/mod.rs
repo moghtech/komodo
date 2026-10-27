@@ -326,6 +326,8 @@ enum ReadRequest {
   ListUsers(ListUsers),
   ListApiKeys(ListApiKeys),
   ListApiKeysForServiceUser(ListApiKeysForServiceUser),
+  ListSigningKeys(ListSigningKeys),
+  ListSigningKeysForServiceUser(ListSigningKeysForServiceUser),
   ListLoginRecords(ListLoginRecords),
   ListPermissions(ListPermissions),
   ListUserTargetPermissions(ListUserTargetPermissions),

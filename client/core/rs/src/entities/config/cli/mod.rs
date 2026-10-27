@@ -69,6 +69,10 @@ pub struct Env {
   pub komodo_cli_secret: Option<String>,
   /// Override `cli_secret` from file
   pub komodo_cli_secret_file: Option<PathBuf>,
+  /// Override `cli_signing_key`
+  pub komodo_cli_signing_key: Option<String>,
+  /// Override `cli_signing_key` from file
+  pub komodo_cli_signing_key_file: Option<PathBuf>,
   /// Override `table_borders`
   pub komodo_cli_table_borders: Option<CliTableBorders>,
   /// Override `backups_folder`
@@ -249,6 +253,17 @@ pub struct CliConfig {
   /// The api secret for the CLI to use
   #[serde(alias = "secret", skip_serializing_if = "Option::is_none")]
   pub cli_secret: Option<String>,
+  /// The private key of a signing key for the CLI to use instead of
+  /// an api key (the `private_key` of `km create signing-key` or the
+  /// profile page, pkcs8 pem or base64 der), or `file:/path/to/key`.
+  /// Every request is signed with it, the key is never sent. When
+  /// set, it is used over `cli_key` / `cli_secret`, unless `km x
+  /// --key` names an api key. (alias: `signing_key`)
+  #[serde(
+    alias = "signing_key",
+    skip_serializing_if = "Option::is_none"
+  )]
+  pub cli_signing_key: Option<String>,
   /// The format for the tables.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub table_borders: Option<CliTableBorders>,
@@ -333,6 +348,7 @@ impl Default for CliConfig {
       config_aliases: Default::default(),
       cli_key: Default::default(),
       cli_secret: Default::default(),
+      cli_signing_key: Default::default(),
       cli_logging: default_log_config(),
       table_borders: Default::default(),
       backups_folder: default_backups_folder(),
@@ -359,6 +375,14 @@ impl CliConfig {
         .cli_secret
         .as_ref()
         .map(|cli_secret| empty_or_redacted(cli_secret)),
+      // A key file is named, the key itself never shown.
+      cli_signing_key: self.cli_signing_key.as_ref().map(|key| {
+        if key.trim().starts_with("file:") {
+          key.clone()
+        } else {
+          empty_or_redacted(key)
+        }
+      }),
       cli_logging: logger::sanitized(&self.cli_logging),
       table_borders: self.table_borders,
       backups_folder: self.backups_folder.clone(),

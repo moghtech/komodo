@@ -31,8 +31,10 @@ pub fn user_not_enabled() -> mogh_error::Error {
 ///   the database. On the Action `listener`, a running Action's
 ///   ([action_key][crate::auth::action_key]): the one credential
 ///   accepted there, and never on the public listener.
-/// - Public key (a request signed with a signing key):
-///   not supported for Komodo users.
+/// - Public key (a request signed with a signing key, its signature
+///   verified by the auth server): a signing key on the database,
+///   expiry checked and the key's cidr whitelist enforced against
+///   `ip`, and its owner must be the id of a user on the database.
 ///
 /// Then loads the user (a workload user must still be granted
 /// access by its trusted issuer rule, see [get_credential_user]),
@@ -41,7 +43,8 @@ pub fn user_not_enabled() -> mogh_error::Error {
 /// ([user_not_enabled]).
 ///
 /// Komodo users have no cidr whitelist of their own (only api keys
-/// do), so nothing limits a user's logins or requests by ip.
+/// and signing keys do), so nothing limits a user's logins or
+/// requests by ip.
 pub async fn authenticate_user(
   auth: RequestAuthentication,
   ip: IpAddr,
@@ -69,7 +72,10 @@ pub async fn authenticate_session(
       session::check(&user, Some(session))?;
       user
     }
-    Credential::ApiKey { id, .. } => get_credential_user(id).await?,
+    Credential::ApiKey { id, .. }
+    | Credential::SigningKey { id, .. } => {
+      get_credential_user(id).await?
+    }
     // Only resolved on the Action listener.
     Credential::Action { .. } => action_user().to_owned(),
   };

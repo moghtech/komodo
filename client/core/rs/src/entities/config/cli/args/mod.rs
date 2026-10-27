@@ -164,6 +164,13 @@ pub struct Execute {
   /// come from `KOMODO_CLI_SECRET(_FILE)` or the config file.
   #[arg(long, short = 's', value_name = "SOURCE")]
   pub secret: Option<String>,
+  /// Top priority signing key, used instead of an api key: the
+  /// private key, read from `-` (typed hidden, or piped in) or
+  /// `file:/path/to/key`. Never the key itself, which the process
+  /// list and shell history would show: it can also come from
+  /// `KOMODO_CLI_SIGNING_KEY(_FILE)` or the config file.
+  #[arg(long, value_name = "SOURCE", conflicts_with = "key")]
+  pub signing_key: Option<String>,
   /// Always continue on user confirmation prompts.
   #[arg(long, short = 'y', default_value_t = false)]
   pub yes: bool,

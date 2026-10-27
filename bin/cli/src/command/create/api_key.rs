@@ -122,8 +122,11 @@ fn new_api_key(
 const MAX_API_KEY_NAME_LENGTH: usize = 200;
 
 /// The rule of mogh_auth_server's `validate_api_key_name`, which
-/// `CreateApiKey` runs (the tests compare them).
-fn validate_api_key_name(name: &str) -> anyhow::Result<()> {
+/// `CreateApiKey` and `CreateSigningKey` run (the tests compare
+/// them).
+pub(super) fn validate_api_key_name(
+  name: &str,
+) -> anyhow::Result<()> {
   let length = name.chars().count();
   if length > MAX_API_KEY_NAME_LENGTH {
     return Err(anyhow!(

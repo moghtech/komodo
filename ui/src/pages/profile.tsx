@@ -10,6 +10,7 @@ import {
   EntityPage,
 } from "mogh_ui";
 import ApiKeysSection from "@/components/api-keys/section";
+import SigningKeysSection from "@/components/signing-keys/section";
 import UserHeader from "@/components/user/header";
 import { ICONS } from "@/lib/icons";
 import { clearLocalDrafts, userPasswordSet } from "@/lib/utils";
@@ -77,9 +78,9 @@ export default function Profile() {
                       Log Out Everywhere
                     </ConfirmButton>
                     <Text c="dimmed" size="sm">
-                      Ends every login session of this user, this one
-                      included. Changing the password or 2FA, or removing a
-                      linked login, ends the other sessions. Api keys keep
+                      Ends every login session of this user, this one included.
+                      Changing the password or 2FA, or removing a linked login,
+                      ends the other sessions. Api keys and signing keys keep
                       working.
                     </Text>
                   </Group>
@@ -87,6 +88,8 @@ export default function Profile() {
               />
 
               <ApiKeysSection />
+
+              <SigningKeysSection />
             </>
           )}
 

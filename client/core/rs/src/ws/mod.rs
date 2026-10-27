@@ -1,7 +1,8 @@
-use std::fmt::Write;
+use std::{fmt::Write, sync::Arc};
 
 use anyhow::{Context, anyhow};
 use futures_util::{SinkExt as _, TryStreamExt};
+use mogh_pki::EncodedKeyPair;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -9,7 +10,7 @@ use tokio_tungstenite::{
 };
 use typeshare::typeshare;
 
-use crate::KomodoClient;
+use crate::{Credentials, KomodoClient};
 
 pub mod terminal;
 pub mod update;
@@ -50,20 +51,31 @@ impl KomodoClient {
     } else {
       self.address.clone()
     };
-    let mut endpoint = format!("{ws_address}/ws{path}");
+    // The path Core receives, which a signed upgrade is signed for.
+    let mut path_and_query = format!("/ws{path}");
     if let Some(query) = query {
-      write!(&mut endpoint, "?{query}")?;
+      write!(&mut path_and_query, "?{query}")?;
     }
-    let login_msg = WsLoginMessage::ApiKeys {
-      key: self.key.clone(),
-      secret: self.secret.clone(),
-    }
-    .to_json_string()?;
+    let endpoint = format!("{ws_address}{path_and_query}");
+    let login = match &self.credentials {
+      Credentials::ApiKey { key, secret } => WsLogin::Message(
+        WsLoginMessage::ApiKeys {
+          key: key.clone(),
+          secret: secret.clone(),
+        }
+        .to_json_string()?,
+      ),
+      Credentials::SigningKey { keys, host } => WsLogin::Signed {
+        keys: keys.clone(),
+        host: host.clone(),
+        path_and_query,
+      },
+    };
     // A Core (or proxy) which takes the connection and never
     // answers fails the connection, rather than hanging it.
     tokio::time::timeout(
       self.request_timeout,
-      connect_and_log_in(&endpoint, login_msg),
+      connect_and_log_in(&endpoint, login),
     )
     .await
     .unwrap_or_else(|_| {
@@ -75,20 +87,50 @@ impl KomodoClient {
   }
 }
 
+/// How a websocket is logged in.
+enum WsLogin {
+  /// The login message (a jwt or an api key), sent first thing after
+  /// the socket opens.
+  Message(String),
+  /// The upgrade request is signed with the signing key (the five
+  /// signature headers, over the `GET` of `path_and_query` with an
+  /// empty body): Core logs the socket in from it, and sends
+  /// `LOGGED_IN` without a login message.
+  Signed {
+    keys: Arc<EncodedKeyPair>,
+    host: String,
+    path_and_query: String,
+  },
+}
+
 /// Connects to the websocket at `endpoint`, and logs in with
-/// `login_msg`.
+/// `login`.
 async fn connect_and_log_in(
   endpoint: &str,
-  login_msg: String,
+  login: WsLogin,
 ) -> anyhow::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
-  let (mut ws, _) = tokio_tungstenite::connect_async(endpoint)
-    .await
-    .with_context(|| {
-      format!("failed to connect to Komodo websocket at {endpoint}")
-    })?;
-  ws.send(tungstenite::Message::Text(login_msg.into()))
-    .await
-    .context("Failed to send websocket login message")?;
+  let mut ws = match &login {
+    WsLogin::Message(_) => {
+      tokio_tungstenite::connect_async(endpoint)
+        .await
+        .with_context(|| {
+          format!(
+            "failed to connect to Komodo websocket at {endpoint}"
+          )
+        })?
+        .0
+    }
+    WsLogin::Signed {
+      keys,
+      host,
+      path_and_query,
+    } => connect_signed(endpoint, keys, host, path_and_query).await?,
+  };
+  if let WsLogin::Message(login_msg) = login {
+    ws.send(tungstenite::Message::Text(login_msg.into()))
+      .await
+      .context("Failed to send websocket login message")?;
+  }
   loop {
     match ws
       .try_next()
@@ -113,6 +155,75 @@ async fn connect_and_log_in(
   }
 }
 
+/// Connects to the websocket at `endpoint` with the upgrade request
+/// signed by `keys` for `host` and `path_and_query`, the way every
+/// request of a signing key client is signed. Signed right before
+/// the connect, and once more when Core refused the timestamp (the
+/// first connect was slow, see mogh_auth_client's `signed_post`).
+async fn connect_signed(
+  endpoint: &str,
+  keys: &EncodedKeyPair,
+  host: &str,
+  path_and_query: &str,
+) -> anyhow::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+  match connect_signed_once(endpoint, keys, host, path_and_query)
+    .await
+  {
+    Err(e)
+      if e.downcast_ref::<LoginRefused>().is_some_and(
+        |refused| {
+          refused.reply().contains(
+            mogh_auth_client::signature::SIGNED_AT_ANOTHER_TIME,
+          )
+        },
+      ) =>
+    {
+      connect_signed_once(endpoint, keys, host, path_and_query).await
+    }
+    res => res,
+  }
+}
+
+/// One attempt of [connect_signed]. Core refusing the upgrade (a
+/// `4xx` before the switch, with the reason it answers a refused
+/// login message with) is a [LoginRefused].
+async fn connect_signed_once(
+  endpoint: &str,
+  keys: &EncodedKeyPair,
+  host: &str,
+  path_and_query: &str,
+) -> anyhow::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+  use tungstenite::client::IntoClientRequest as _;
+  let mut request =
+    endpoint.into_client_request().with_context(|| {
+      format!("Invalid Komodo websocket address {endpoint}")
+    })?;
+  let headers =
+    mogh_auth_client::signature::signed_request_headers_with_keys(
+      keys,
+      host,
+      "GET",
+      path_and_query,
+      b"",
+    )
+    .context("Failed to sign the websocket upgrade")?;
+  for (header, value) in headers {
+    request.headers_mut().insert(
+      header,
+      value.parse().context("Invalid signature header")?,
+    );
+  }
+  match tokio_tungstenite::connect_async(request).await {
+    Ok((ws, _)) => Ok(ws),
+    Err(tungstenite::Error::Http(response)) => {
+      Err(LoginRefused::from_http(&response).into())
+    }
+    Err(e) => Err(anyhow::Error::from(e).context(format!(
+      "failed to connect to Komodo websocket at {endpoint}"
+    ))),
+  }
+}
+
 /// Core's answer to a websocket login it refused:
 /// `[<status>]: <reason>`, eg. `[401 Unauthorized]: ...`.
 #[derive(Debug)]
@@ -133,6 +244,29 @@ impl LoginRefused {
     LoginRefused {
       reply: reply.to_string(),
       status,
+    }
+  }
+
+  /// Core's refusal of a signed upgrade request, before the switch
+  /// to the websocket: its status and body, in the form of a
+  /// refused login message.
+  fn from_http(
+    response: &tungstenite::http::Response<Option<Vec<u8>>>,
+  ) -> LoginRefused {
+    let status = response.status();
+    let body = response
+      .body()
+      .as_deref()
+      .map(String::from_utf8_lossy)
+      .unwrap_or_default();
+    LoginRefused {
+      reply: format!(
+        "[{} {}]: {}",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or_default(),
+        body.trim()
+      ),
+      status: Some(status.as_u16()),
     }
   }
 
@@ -182,5 +316,28 @@ mod tests {
       LoginRefused::from_reply("[401 Unauthorized]: x").to_string(),
       "Failed to log in | [401 Unauthorized]: x"
     );
+  }
+
+  /// A signed upgrade Core refuses before the switch reads like a
+  /// refused login message, with its status.
+  #[test]
+  fn refused_signed_upgrades_are_login_refusals() {
+    let response = tungstenite::http::Response::builder()
+      .status(401)
+      .body(Some(b"Invalid client credentials\n".to_vec()))
+      .unwrap();
+    let refused = LoginRefused::from_http(&response);
+    assert_eq!(
+      refused.reply(),
+      "[401 Unauthorized]: Invalid client credentials"
+    );
+    assert!(refused.is_final());
+    let response = tungstenite::http::Response::builder()
+      .status(429)
+      .body(None)
+      .unwrap();
+    let refused = LoginRefused::from_http(&response);
+    assert_eq!(refused.reply(), "[429 Too Many Requests]: ");
+    assert!(!refused.is_final());
   }
 }

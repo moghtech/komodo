@@ -182,6 +182,8 @@ pub enum WriteRequest {
   UpdateServiceUserDescription(UpdateServiceUserDescription),
   CreateApiKeyForServiceUser(CreateApiKeyForServiceUser),
   DeleteApiKeyForServiceUser(DeleteApiKeyForServiceUser),
+  CreateSigningKeyForServiceUser(CreateSigningKeyForServiceUser),
+  DeleteSigningKeyForServiceUser(DeleteSigningKeyForServiceUser),
 
   // ==== USER GROUP ====
   CreateUserGroup(CreateUserGroup),
@@ -270,13 +272,14 @@ async fn handler(
 }
 
 /// The writes which mint credentials outliving the session which
-/// makes them: a service user and its api keys, a local user with a
-/// password, an onboarding key.
+/// makes them: a service user and its api keys and signing keys, a
+/// local user with a password, an onboarding key.
 fn mints_credentials(request: &WriteRequest) -> bool {
   matches!(
     request,
     WriteRequest::CreateServiceUser(_)
       | WriteRequest::CreateApiKeyForServiceUser(_)
+      | WriteRequest::CreateSigningKeyForServiceUser(_)
       | WriteRequest::CreateLocalUser(_)
       | WriteRequest::CreateOnboardingKey(_)
   )
@@ -287,9 +290,9 @@ fn mints_credentials(request: &WriteRequest) -> bool {
 /// like the account requests of the auth api (D16, K1-1): a stolen or
 /// forgotten session can't mint a credential which outlives it. The
 /// refusal is the auth api's `403 Reauthentication required ...`
-/// (`isReauthenticationRequired` in the typescript client). Api keys
-/// and Action runs have no login (`authenticated_at` is `None`): they
-/// make these as before, as the automation they are.
+/// (`isReauthenticationRequired` in the typescript client). Api keys,
+/// signing keys and Action runs have no login (`authenticated_at` is
+/// `None`): they make these as before, as the automation they are.
 fn check_recent_login<I: AuthImpl>(
   auth: &I,
   request: &WriteRequest,
@@ -459,6 +462,10 @@ mod tests {
       ),
       request(
         "CreateApiKeyForServiceUser",
+        json!({ "user_id": "ci", "name": "key", "expires": 0 }),
+      ),
+      request(
+        "CreateSigningKeyForServiceUser",
         json!({ "user_id": "ci", "name": "key", "expires": 0 }),
       ),
       request(

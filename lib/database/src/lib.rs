@@ -18,6 +18,7 @@ use komodo_client::entities::{
   provider::{GitProviderAccount, ImageRegistryAccount},
   repo::Repo,
   server::Server,
+  signing_key::SigningKey,
   stack::Stack,
   stats::SystemStatsRecord,
   swarm::Swarm,
@@ -55,6 +56,7 @@ pub struct Client {
   pub user_groups: Collection<UserGroup>,
   pub permissions: Collection<Permission>,
   pub api_keys: Collection<ApiKey>,
+  pub signing_keys: Collection<SigningKey>,
   pub onboarding_keys: Collection<OnboardingKey>,
   pub tags: Collection<Tag>,
   pub variables: Collection<Variable>,
@@ -101,6 +103,7 @@ impl Client {
       user_groups,
       permissions,
       api_keys,
+      signing_keys,
       onboarding_keys,
       tags,
       variables,
@@ -124,6 +127,7 @@ impl Client {
       resource_syncs,
       stacks,
     ) = tokio::try_join!(
+      indexed_collection(&db),
       indexed_collection(&db),
       indexed_collection(&db),
       indexed_collection(&db),
@@ -156,6 +160,7 @@ impl Client {
       user_groups,
       permissions,
       api_keys,
+      signing_keys,
       onboarding_keys,
       tags,
       variables,
@@ -710,7 +715,7 @@ mod tests {
   /// the Core tests on index use).
   #[test]
   fn declared_indexes_are_stable() {
-    let expected: [(&str, Vec<String>, &[&str]); 16] = [
+    let expected: [(&str, Vec<String>, &[&str]); 17] = [
       (
         "User",
         specs(declared_indexes::<User>()),
@@ -738,6 +743,11 @@ mod tests {
         "ApiKey",
         specs(declared_indexes::<ApiKey>()),
         &["user_id_1", "key_1 unique"],
+      ),
+      (
+        "SigningKey",
+        specs(declared_indexes::<SigningKey>()),
+        &["user_id_1", "public_key_1 unique"],
       ),
       (
         "OnboardingKey",

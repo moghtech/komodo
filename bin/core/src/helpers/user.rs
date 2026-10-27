@@ -184,7 +184,8 @@ pub async fn remove_user_from_groups(
 }
 
 /// Deletes the users along with their group memberships,
-/// permissions, and api keys. Clean up failures are logged.
+/// permissions, api keys and signing keys. Clean up failures are
+/// logged.
 pub async fn delete_users_with_cleanup(
   user_ids: &[String],
 ) -> anyhow::Result<()> {
@@ -222,6 +223,13 @@ pub async fn delete_users_with_cleanup(
     .await
   {
     warn!("Failed to clean up deleted users api keys | {e:?}");
+  };
+  if let Err(e) = db
+    .signing_keys
+    .delete_many(doc! { "user_id": { "$in": user_ids } })
+    .await
+  {
+    warn!("Failed to clean up deleted users signing keys | {e:?}");
   };
   Ok(())
 }

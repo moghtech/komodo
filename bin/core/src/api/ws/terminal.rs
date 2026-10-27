@@ -30,10 +30,11 @@ use crate::{
 /// Below the 16 MiB Periphery takes.
 const MAX_TERMINAL_MESSAGE_BYTES: usize = 1024 * 1024;
 
-#[instrument("ConnectTerminal", skip(ws))]
+#[instrument("ConnectTerminal", skip(ws, signed))]
 pub async fn handler(
   RequestIp(ip): RequestIp,
   listener: ApiListener,
+  super::MaybeSignedLogin(signed): super::MaybeSignedLogin,
   Qs(query): Qs<ConnectTerminalQuery>,
   ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
@@ -41,7 +42,7 @@ pub async fn handler(
     .max_frame_size(MAX_TERMINAL_MESSAGE_BYTES)
     .on_upgrade(move |socket| async move {
       let Some((mut client_socket, user, credential)) =
-        super::user_ws_login(socket, ip, listener).await
+        super::user_ws_login(socket, ip, listener, signed).await
       else {
         return;
       };

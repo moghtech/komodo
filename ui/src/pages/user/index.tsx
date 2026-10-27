@@ -14,6 +14,7 @@ import { Link, useParams } from "react-router-dom";
 import UserMemberGroups from "./member-groups";
 import SpecificPermissionsSection from "@/components/permissions/specific-section";
 import ApiKeysSection from "@/components/api-keys/section";
+import SigningKeysSection from "@/components/signing-keys/section";
 import BasePermissionsSection from "@/components/permissions/base-section";
 import UserHeader from "@/components/user/header";
 import LoginRecordsTable from "@/components/login-records/table";
@@ -185,7 +186,10 @@ export default function User() {
           )}
 
           {user?.config.type === "Service" && (
-            <ApiKeysSection userId={userId} mt="md" />
+            <>
+              <ApiKeysSection userId={userId} mt="md" />
+              <SigningKeysSection userId={userId} mt="md" />
+            </>
           )}
 
           {user?.enabled && !user.admin && !workload && (

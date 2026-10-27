@@ -135,6 +135,9 @@ use crate::api::write;
     // api key
     write::create_api_key_for_service_user,
     write::delete_api_key_for_service_user,
+    // signing key
+    write::create_signing_key_for_service_user,
+    write::delete_signing_key_for_service_user,
     // provider
     write::create_git_provider_account,
     write::update_git_provider_account,

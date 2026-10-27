@@ -1,0 +1,208 @@
+import { useInvalidate, useWrite } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
+import {
+  publicKeyError,
+  publicKeyValue,
+  signingKeySnippet,
+} from "@/lib/signing-key";
+import {
+  Button,
+  Code,
+  Group,
+  Modal,
+  Stack,
+  Text,
+  Textarea,
+  TextInput,
+} from "@mantine/core";
+import { useDisclosure } from "@mantine/hooks";
+import { Types } from "komodo_client";
+import { useState } from "react";
+import { CopyButton, RevealOnce, useManageAuth } from "mogh_ui";
+import ExpirySelect from "@/components/expiry-select";
+import { API_KEY_EXPIRY_DAYS, ExpiryDays, expiresAt } from "@/lib/expiry";
+
+export interface NewSigningKeyProps {
+  /** For service user signing keys */
+  userId?: string;
+}
+
+/** Creates a signing key over the auth api (the user's own), or
+ * `CreateSigningKeyForServiceUser` (an admin, for a service user).
+ * Without a public key Core generates the pair and shows the private
+ * key once; with one, the private key never leaves the user's
+ * machine. */
+export default function NewSigningKey({ userId }: NewSigningKeyProps) {
+  const [opened, { open, close: _close }] = useDisclosure();
+  const [name, setName] = useState("");
+  const [expires, setExpires] = useState<ExpiryDays>(90);
+  const [publicKey, setPublicKey] = useState("");
+  const [created, setCreated] = useState<Types.CreateSigningKeyResponse>();
+  const invalidate = useInvalidate();
+  const { mutate: regularCreate, isPending: regularPending } = useManageAuth(
+    "CreateSigningKey",
+    {
+      onSuccess: (res) => {
+        invalidate(["ListSigningKeys"]);
+        setCreated(res);
+      },
+    },
+  );
+  const { mutate: serviceCreate, isPending: servicePending } = useWrite(
+    "CreateSigningKeyForServiceUser",
+    {
+      onSuccess: (res) => {
+        invalidate(["ListSigningKeysForServiceUser"]);
+        setCreated(res);
+      },
+    },
+  );
+  const keyError = publicKeyError(publicKey);
+  const create = () => {
+    if (keyError) return;
+    const data = {
+      name,
+      expires: expiresAt(expires),
+      public_key: publicKeyValue(publicKey),
+    };
+    if (userId) {
+      serviceCreate({
+        user_id: userId,
+        ...data,
+      });
+    } else {
+      regularCreate(data);
+    }
+  };
+
+  const close = () => {
+    setName("");
+    setExpires(90);
+    setPublicKey("");
+    setCreated(undefined);
+    _close();
+  };
+
+  return (
+    <>
+      <Modal
+        opened={opened}
+        onClose={close}
+        size="lg"
+        title={
+          <Text size="lg">
+            {!created &&
+              "Create Signing Key" + (userId ? " for Service User" : "")}
+            {created && "Signing Key Created"}
+          </Text>
+        }
+      >
+        <Stack>
+          {!created && (
+            <>
+              <Group justify="space-between">
+                <Text>Name</Text>
+                <TextInput
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Optional"
+                  w={{ base: 200, lg: 300 }}
+                />
+              </Group>
+
+              <ExpirySelect
+                options={API_KEY_EXPIRY_DAYS}
+                value={expires}
+                onChange={setExpires}
+              />
+
+              <Textarea
+                label="Public key"
+                description="Optional. Your own Ed25519 public key (openssl genpkey -algorithm ed25519 -out komodo.key && openssl pkey -in komodo.key -pubout), so the private key never leaves your machine. Empty: Komodo generates the pair and shows the private key once."
+                placeholder="MCowBQYDK2VwAyEA… or -----BEGIN PUBLIC KEY-----"
+                value={publicKey}
+                onChange={(e) => setPublicKey(e.target.value)}
+                error={keyError}
+                autosize
+                minRows={2}
+                maxRows={5}
+                styles={{ input: { fontFamily: "monospace" } }}
+              />
+
+              <Group justify="end">
+                <Button
+                  variant="secondary"
+                  className="gap-4"
+                  onClick={create}
+                  leftSection={<ICONS.Check size="1rem" />}
+                  loading={userId ? servicePending : regularPending}
+                  disabled={!!keyError}
+                >
+                  Create
+                </Button>
+              </Group>
+            </>
+          )}
+
+          {created && <CreatedSigningKey created={created} close={close} />}
+        </Stack>
+      </Modal>
+
+      <Button leftSection={<ICONS.Create size="1rem" />} onClick={open}>
+        New Signing Key
+      </Button>
+    </>
+  );
+}
+
+/** The new key: the private key when Komodo generated it (never
+ * retrievable again), and how a client uses it. */
+function CreatedSigningKey({
+  created,
+  close,
+}: {
+  created: Types.CreateSigningKeyResponse;
+  close: () => void;
+}) {
+  const privateKey = created.private_key || undefined;
+  const snippet = signingKeySnippet({
+    address: location.origin,
+    privateKey,
+  });
+  return (
+    <RevealOnce
+      message={
+        privateKey ? (
+          <>
+            Copy the private key. <b>It will not be shown again:</b> Komodo only
+            keeps the public key.
+          </>
+        ) : (
+          "Komodo stored your public key. Sign requests with its private key, which stays on your machine."
+        )
+      }
+      values={
+        privateKey
+          ? [{ label: "Private key", value: privateKey, monospace: true }]
+          : []
+      }
+      onDone={close}
+    >
+      <Text size="sm" c="dimmed">
+        Clients sign each request with the private key, which itself is never
+        sent. A request is signed for the address the client reaches Komodo at,
+        which has to be Core&apos;s <code>host</code> or one of its{" "}
+        <code>extra_hosts</code>. For <code>km</code>, set{" "}
+        <code>KOMODO_CLI_SIGNING_KEY</code> (or <code>signing_key</code> in its
+        config) instead of an api key.
+      </Text>
+      <Group justify="end">
+        <CopyButton content={snippet} label="snippet" />
+      </Group>
+      {/* Unwrapped (scrolling): a wrapped key would read as two. */}
+      <Code block style={{ overflowX: "auto" }}>
+        {snippet}
+      </Code>
+    </RevealOnce>
+  );
+}

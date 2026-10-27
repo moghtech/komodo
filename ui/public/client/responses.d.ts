@@ -128,6 +128,8 @@ export type ReadResponses = {
     ListUsers: Types.ListUsersResponse;
     ListApiKeys: Types.ListApiKeysResponse;
     ListApiKeysForServiceUser: Types.ListApiKeysForServiceUserResponse;
+    ListSigningKeys: Types.ListSigningKeysResponse;
+    ListSigningKeysForServiceUser: Types.ListSigningKeysForServiceUserResponse;
     ListLoginRecords: Types.ListLoginRecordsResponse;
     ListPermissions: Types.ListPermissionsResponse;
     ListUserTargetPermissions: Types.ListUserTargetPermissionsResponse;
@@ -234,6 +236,8 @@ export type WriteResponses = {
     UpdateServiceUserDescription: Types.UpdateServiceUserDescriptionResponse;
     CreateApiKeyForServiceUser: Types.CreateApiKeyForServiceUserResponse;
     DeleteApiKeyForServiceUser: Types.DeleteApiKeyForServiceUserResponse;
+    CreateSigningKeyForServiceUser: Types.CreateSigningKeyForServiceUserResponse;
+    DeleteSigningKeyForServiceUser: Types.DeleteSigningKeyForServiceUserResponse;
     CreateUserGroup: Types.UserGroup;
     RenameUserGroup: Types.UserGroup;
     DeleteUserGroup: Types.UserGroup;

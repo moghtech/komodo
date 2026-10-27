@@ -174,18 +174,74 @@ KOMODO_INIT_ADMIN_USERNAME=admin
 KOMODO_INIT_ADMIN_PASSWORD=changeme # or KOMODO_INIT_ADMIN_PASSWORD_FILE, a docker secret
 ```
 
+The init admin can get a [signing key](#signing-keys) with its user, so an automation holds a credential before anyone logs in:
+`KOMODO_INIT_ADMIN_SIGNING_KEY` takes the **public key** of an Ed25519 pair (PEM or base64 SPKI), and whatever holds
+the private key (`km` with `KOMODO_CLI_SIGNING_KEY`, the Rust client, a script) signs its requests with it.
+The key is created with the user, with `init_admin_signing_key_name` (default `init-admin`), `init_admin_signing_key_expires`
+(`0` never, or eg. `90d`) and `init_admin_signing_key_cidr_whitelist`. A key setting Core refuses creates neither the user
+nor the key, with the reason in the log, so a fixed config and a restart give both.
+
+```bash
+openssl genpkey -algorithm ed25519 -out komodo.key   # the private key, which stays with the automation
+openssl pkey -in komodo.key -pubout > komodo.pub     # the public key for Core
+KOMODO_INIT_ADMIN_SIGNING_KEY_FILE=/run/secrets/komodo.pub
+```
+
+## Signing Keys
+
+A **signing key** is an Ed25519 key pair a user authenticates requests with, instead of an api key. Komodo stores only
+the public key, which verifies the key's signatures and can make none. Each request is signed with the private key,
+which is never sent: a captured request can't be altered, used at another Komodo, or replayed. Like an api key, a signing
+key carries the full permissions of its user, can expire, and can be limited to a `cidr_whitelist` of source ips.
+
+Users create signing keys on their profile page (**Signing Keys**), or with the auth api's `CreateSigningKey`; admins
+create them for service users (`CreateSigningKeyForServiceUser`), and `km create signing-key` writes one for any user
+through the database. Without a public key, Komodo generates the pair and shows the private key once. To keep the private
+key off the network entirely, generate the pair yourself and give Komodo the public key:
+
+```bash
+openssl genpkey -algorithm ed25519 -out komodo.key
+openssl pkey -in komodo.key -pubout
+```
+
+The clients which sign are `km` (`KOMODO_CLI_SIGNING_KEY`, see [CLI](../ecosystem/cli.mdx#secrets)) and the Rust client
+(`KomodoClient::new_with_signing_key`, or `KOMODO_SIGNING_KEY` in its environment). The Typescript client and the UI
+don't sign requests. See [Signed requests](../ecosystem/api.md#signing-keys) for the headers and the signed message,
+to sign from other languages.
+
+A request is signed for the **host** of the address the client sends it to (its lowercase `host[:port]`, without the
+port when it is the scheme's default), and Core only accepts it when that is the host of its `host` or of one of its
+`extra_hosts`. So list every address clients sign requests for, eg. the address inside the docker network, and only
+addresses which are this Core's alone:
+
+```bash
+KOMODO_HOST=https://komodo.example.com
+KOMODO_EXTRA_HOSTS=http://komodo-core:9120,http://10.0.0.5:9120
+```
+
+Signatures carry a timestamp, which must be within `signed_request_timestamp_tolerance_ms` of Core's clock (default
+`1000`, a second), so keep clocks synchronized or raise it, up to a minute. Core remembers each signature it accepted for
+as long as a request carrying it could still complete, and refuses it a second time. A client whose request is refused
+for its timestamp signs it anew and sends it once more.
+
+Signing keys are accepted wherever api keys are: `/read`, `/write`, `/execute`, the websockets (the upgrade request is
+signed) and `/auth/manage` for what an api key may do there (`GetUserId`, deleting one of the user's own keys, an admin's
+login provider and trusted issuer management). Like api keys, they have no login, so they are refused the
+[account requests](#reauthentication-and-login-records), creating other signing keys included: a leaked key can't mint its
+replacement. Deleting a user deletes their signing keys.
+
 ## Reauthentication and Login Records
 
-Requests which change how a user can log in (password, username, 2FA, linked logins, api keys),
+Requests which change how a user can log in (password, username, 2FA, linked logins, api keys, signing keys),
 or how anyone can (login providers, trusted issuers), require a **recent login**.
 Sessions older than `reauthentication_window_seconds` (default `900`, 15 minutes) are asked to log in again,
 so a leaked session token is not enough to take over an account. `0` disables the check.
-Api keys have no login, so they can never make these changes to their own user's account, whatever the window.
+Api keys and signing keys have no login, so they can never make these changes to their own user's account, whatever the window.
 
 Admins minting **lasting credentials** with a login token need a recent login too: `CreateServiceUser`,
-`CreateApiKeyForServiceUser`, `CreateLocalUser` and `CreateOnboardingKey` answer an older session with
+`CreateApiKeyForServiceUser`, `CreateSigningKeyForServiceUser`, `CreateLocalUser` and `CreateOnboardingKey` answer an older session with
 `403 Reauthentication required`, so a stolen or forgotten admin session can't mint a credential which outlives it.
-Api keys and Action runs, which have no login, make them as before.
+Api keys, signing keys and Action runs, which have no login, make them as before.
 
 A token from [token exchange](#token-exchange) (`/auth/token`, or `ExchangeExternalForJwt` without 2FA) counts as a login
 **when the provider authenticated the user**: the provider token's `auth_time`, else its `iat`, not the time of the exchange.
@@ -194,7 +250,7 @@ for an old login, so to make these changes with an exchanged token, have the pro
 (eg. OIDC `prompt=login` or `max_age=0` on the authorization request).
 
 Disabled users can still log in (and see that they are waiting to be enabled), but the auth management API
-refuses them with `403`, except `GetUserId`: they can't create api keys or change how they log in,
+refuses them with `403`, except `GetUserId`: they can't create api keys or signing keys or change how they log in,
 and disabled super admins can't manage login providers or trusted issuers.
 
 Every login is recorded with the user, IP, login method and second factor, including token exchanges and workload logins.

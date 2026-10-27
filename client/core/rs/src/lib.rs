@@ -14,6 +14,10 @@
 //! - `KOMODO_API_KEY`
 //! - `KOMODO_API_SECRET`
 //!
+//! Or, instead of an api key, a signing key (see [KomodoClient::new_with_signing_key]):
+//! - `KOMODO_ADDRESS`
+//! - `KOMODO_SIGNING_KEY`
+//!
 //! ## Client Example
 //! ```text
 //! dotenvy::dotenv().ok();
@@ -28,10 +32,14 @@
 //! let update = client.execute(RunBuild { build: "test-build".to_string() }).await?:
 //! ```
 
-use std::{sync::OnceLock, time::Duration};
+use std::{
+  sync::{Arc, OnceLock},
+  time::Duration,
+};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use api::read::GetVersion;
+use mogh_pki::{EncodedKeyPair, PkiKind};
 use serde::Deserialize;
 
 pub mod api;
@@ -58,20 +66,48 @@ pub fn komodo_client() -> anyhow::Result<&'static KomodoClient> {
     return Ok(client);
   }
   let client = KomodoClient::new_from_env().context(
-    "Missing KOMODO_ADDRESS, KOMODO_API_KEY, KOMODO_API_SECRET from env",
+    "Missing KOMODO_ADDRESS, and KOMODO_API_KEY + KOMODO_API_SECRET or KOMODO_SIGNING_KEY from env",
   )?;
   Ok(KOMODO_CLIENT.get_or_init(|| client))
 }
 
-/// Default environment variables for the [KomodoClient].
+/// Default environment variables for the [KomodoClient]: the
+/// address, and an api key (`KOMODO_API_KEY` + `KOMODO_API_SECRET`)
+/// or a signing key (`KOMODO_SIGNING_KEY`).
 #[derive(Deserialize)]
 pub struct KomodoEnv {
   /// KOMODO_ADDRESS
   pub komodo_address: String,
   /// KOMODO_API_KEY
+  #[serde(default)]
   pub komodo_api_key: String,
   /// KOMODO_API_SECRET
+  #[serde(default)]
   pub komodo_api_secret: String,
+  /// KOMODO_SIGNING_KEY: the private key of a signing key (pkcs8
+  /// pem or base64 der, or `file:/path/to/key`), used instead of an
+  /// api key when set. See [KomodoClient::new_with_signing_key].
+  #[serde(default)]
+  pub komodo_signing_key: String,
+}
+
+/// How a [KomodoClient] authenticates its requests.
+#[derive(Clone)]
+enum Credentials {
+  /// An api key and its secret, sent as `X-API-KEY` / `X-API-SECRET`
+  /// on every request.
+  ApiKey { key: String, secret: String },
+  /// A signing key: every request is signed with its private key
+  /// (an Ed25519 key), which is never sent. Core verifies the
+  /// signature with the public key it stores for the key.
+  SigningKey {
+    keys: Arc<EncodedKeyPair>,
+    /// The host requests are signed for: the lowercase `host[:port]`
+    /// of the address, without the port when it is the default of
+    /// the scheme (mogh_auth_client's `url_host`). Core accepts a
+    /// request signed for its `host` or one of its `extra_hosts`.
+    host: String,
+  },
 }
 
 /// How long connecting to Core may take.
@@ -90,16 +126,16 @@ pub struct KomodoClient {
   #[cfg(feature = "blocking")]
   reqwest: reqwest::blocking::Client,
   address: String,
-  key: String,
-  secret: String,
+  credentials: Credentials,
   /// How long a request, or connecting and logging in to a
   /// websocket, may take.
   request_timeout: Duration,
 }
 
 impl KomodoClient {
-  /// Initializes KomodoClient. It doesn't contact Core: chain
-  /// [Self::with_healthcheck] to check the address and credentials.
+  /// Initializes KomodoClient with an api key. It doesn't contact
+  /// Core: chain [Self::with_healthcheck] to check the address and
+  /// credentials.
   ///
   /// Requests time out ([CONNECT_TIMEOUT], [DEFAULT_REQUEST_TIMEOUT]),
   /// and redirects aren't followed. The address may end with `/`
@@ -115,11 +151,56 @@ impl KomodoClient {
   ) -> KomodoClient {
     KomodoClient {
       reqwest: default_reqwest(DEFAULT_REQUEST_TIMEOUT),
-      address: address.into().trim_end_matches('/').to_string(),
-      key: key.into(),
-      secret: secret.into(),
+      address: trim_address(address.into()),
+      credentials: Credentials::ApiKey {
+        key: key.into(),
+        secret: secret.into(),
+      },
       request_timeout: DEFAULT_REQUEST_TIMEOUT,
     }
+  }
+
+  /// Initializes KomodoClient authenticating as the user owning the
+  /// signing key `private_key`: an Ed25519 key in pkcs8 (pem or
+  /// base64 der), the `private_key` the auth api's `CreateSigningKey`
+  /// (or `km create signing-key`) returned, or one of a pair generated
+  /// elsewhere whose public key was given to it. `file:/path/to/key`
+  /// reads it from a file. Like [Self::new] it doesn't contact Core.
+  ///
+  /// Every request (the websockets' upgrade too) is signed with the
+  /// key, right before it is sent, for the host of `address`: Core
+  /// accepts it when that is the host of its `host` or one of its
+  /// `extra_hosts`. The key itself is never sent. A request Core
+  /// refused for its timestamp (its clock and the client's apart by
+  /// more than Core's `signed_request_timestamp_tolerance_ms`, or a
+  /// slow connect) is sent once more, signed anew.
+  ///
+  /// An address with credentials (`user:password@`) or without a
+  /// host, and a key which is no Ed25519 private key, are errors
+  /// (which never repeat the key).
+  pub fn new_with_signing_key(
+    address: impl Into<String>,
+    private_key: &str,
+  ) -> anyhow::Result<KomodoClient> {
+    let address = trim_address(address.into());
+    let keys = signing_keys(private_key)?;
+    let host = mogh_auth_client::signature::url_host(&address)
+      .context("Invalid Komodo address to sign requests for")?;
+    Ok(KomodoClient {
+      reqwest: default_reqwest(DEFAULT_REQUEST_TIMEOUT),
+      address,
+      credentials: Credentials::SigningKey {
+        keys: Arc::new(keys),
+        host,
+      },
+      request_timeout: DEFAULT_REQUEST_TIMEOUT,
+    })
+  }
+
+  /// Whether the client signs its requests with a signing key
+  /// ([Self::new_with_signing_key]), rather than sending an api key.
+  pub fn uses_signing_key(&self) -> bool {
+    matches!(self.credentials, Credentials::SigningKey { .. })
   }
 
   /// How long a request may take, instead of
@@ -132,14 +213,28 @@ impl KomodoClient {
     self
   }
 
-  /// Initializes KomodoClient from environment: [KomodoEnv]
+  /// Initializes KomodoClient from environment: [KomodoEnv]. A
+  /// `KOMODO_SIGNING_KEY` is used over an api key.
   pub fn new_from_env() -> anyhow::Result<KomodoClient> {
     let KomodoEnv {
       komodo_address,
       komodo_api_key,
       komodo_api_secret,
+      komodo_signing_key,
     } = envy::from_env()
       .context("failed to parse environment for komodo client")?;
+    if !komodo_signing_key.trim().is_empty() {
+      return KomodoClient::new_with_signing_key(
+        komodo_address,
+        &komodo_signing_key,
+      )
+      .context("Invalid KOMODO_SIGNING_KEY");
+    }
+    if komodo_api_key.is_empty() || komodo_api_secret.is_empty() {
+      return Err(anyhow!(
+        "No credentials in the environment: set KOMODO_API_KEY and KOMODO_API_SECRET, or KOMODO_SIGNING_KEY"
+      ));
+    }
     Ok(KomodoClient::new(
       komodo_address,
       komodo_api_key,
@@ -214,6 +309,25 @@ impl KomodoClient {
   ) -> Self {
     self.reqwest = reqwest;
     self
+  }
+}
+
+/// The address without trailing slashes: the endpoint paths start
+/// with one.
+fn trim_address(address: String) -> String {
+  address.trim_end_matches('/').to_string()
+}
+
+/// The key pair of the private key of a signing key: the key itself
+/// (pkcs8 pem or base64 der), or `file:/path/to/key`. A path given
+/// without `file:` is refused (mogh_auth_client's `signing_keys`): a
+/// short one would be taken for the bytes of a raw key. The errors
+/// never repeat the key.
+fn signing_keys(private_key: &str) -> anyhow::Result<EncodedKeyPair> {
+  match mogh_pki::key_spec_path(private_key)? {
+    Some(path) => EncodedKeyPair::from_file(PkiKind::Signature, path)
+      .context("Invalid signing key file"),
+    None => mogh_auth_client::signature::signing_keys(private_key),
   }
 }
 

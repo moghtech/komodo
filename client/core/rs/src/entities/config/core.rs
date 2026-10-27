@@ -73,6 +73,20 @@ pub struct CoreConfig {
   #[serde(default = "default_host")]
   pub host: String,
 
+  /// More addresses Core is reached at, in the form of `host`
+  /// (eg. `http://komodo-core:9120`, an address inside the network).
+  ///
+  /// A request signed with a signing key is signed for the host of
+  /// the address the client sends it to (its lowercase `host[:port]`,
+  /// see [SigningKey][crate::entities::signing_key::SigningKey]), and
+  /// Core only accepts it when that is the host of `host` or of one of
+  /// these. So every address clients sign requests for has to be
+  /// listed. List addresses which are this Core's alone: a request
+  /// signed for another server's address would be accepted here too.
+  /// Default: `[]`
+  #[serde(default)]
+  pub extra_hosts: Vec<String>,
+
   /// Port the core web server runs on.
   /// Default: 9120.
   #[serde(default = "default_core_port")]
@@ -259,6 +273,40 @@ pub struct CoreConfig {
   #[serde(default = "default_init_admin_password")]
   pub init_admin_password: String,
 
+  /// The public key of a signing key to create for the init admin
+  /// with the user (an Ed25519 key, PEM or base64 SPKI), so an
+  /// automation holds a credential before anyone logs in. The
+  /// private key stays with the automation, which signs its requests
+  /// with it (eg. `km` with `KOMODO_CLI_SIGNING_KEY`). The key is
+  /// created with the user, with `init_admin_signing_key_name`,
+  /// `init_admin_signing_key_expires` and
+  /// `init_admin_signing_key_cidr_whitelist`: a key setting Core
+  /// refuses creates neither, with the reason in the log. Takes
+  /// `init_admin_username`, and an empty key is no key.
+  /// Default: none (no signing key is created)
+  #[serde(default)]
+  pub init_admin_signing_key: Option<String>,
+
+  /// The name of the init admin's signing key.
+  /// Default: `init-admin`
+  #[serde(default = "default_init_admin_signing_key_name")]
+  pub init_admin_signing_key_name: String,
+
+  /// When the init admin's signing key expires, counted from its
+  /// creation: `0` never, or a count with a unit, `s` seconds, `m`
+  /// minutes, `h` hours, `d` days, `w` weeks, `y` years of 365 days
+  /// (`90d`, `12h`). See [parse_expiry].
+  /// Default: `0`
+  #[serde(default = "default_init_admin_signing_key_expires")]
+  pub init_admin_signing_key_expires: String,
+
+  /// The source ips requests signed with the init admin's signing
+  /// key are accepted from: CIDR ranges (`10.0.0.0/8`) or bare ips.
+  /// Empty allows every ip.
+  /// Default: `[]`
+  #[serde(default)]
+  pub init_admin_signing_key_cidr_whitelist: Vec<String>,
+
   /// Enable transparent mode, which gives all (enabled) users read access to all resources.
   /// The Updates and Alerts of `System` (eg. maintenance, variable and user admin changes) stay admin only.
   #[serde(default)]
@@ -338,6 +386,16 @@ pub struct CoreConfig {
   /// Default: 900 (15 minutes)
   #[serde(default = "default_reauthentication_window_seconds")]
   pub reauthentication_window_seconds: u64,
+
+  /// How far the `X-API-TIMESTAMP` of a request signed with a
+  /// signing key may be from Core's clock, in milliseconds. It bounds
+  /// how long a captured request could be sent again (Core also
+  /// refuses a signature it has seen before), and how much clock
+  /// difference clients may have. Raise it for clients without
+  /// synchronized clocks, up to a minute.
+  /// Default: 1000 (1 second)
+  #[serde(default = "default_signed_request_timestamp_tolerance_ms")]
+  pub signed_request_timestamp_tolerance_ms: u64,
 
   /// Number of days to keep login records, or 0 to disable pruning.
   /// Default: 90
@@ -748,6 +806,72 @@ fn default_init_admin_password() -> String {
   String::from("changeme")
 }
 
+fn default_init_admin_signing_key_name() -> String {
+  String::from("init-admin")
+}
+
+fn default_init_admin_signing_key_expires() -> String {
+  String::from("0")
+}
+
+fn default_signed_request_timestamp_tolerance_ms() -> u64 {
+  1_000
+}
+
+/// How long a credential the config creates lasts
+/// (`init_admin_signing_key_expires`), counted from its creation:
+/// `None` for no expiry, given as `0` (or `never`), else the length
+/// as a count with a unit: `s` seconds, `m` minutes, `h` hours, `d`
+/// days, `w` weeks, `y` years of 365 days (`90d`, `12h`, `2w`). The
+/// unit may be spelled out (`90 days`, `12 hours`). A count of zero
+/// is no expiry too. Anything else is an error naming what was
+/// expected, never a silent "never".
+pub fn parse_expiry(
+  value: &str,
+) -> anyhow::Result<Option<std::time::Duration>> {
+  use anyhow::{anyhow, bail};
+
+  let value = value.trim();
+  if value == "0" || value.eq_ignore_ascii_case("never") {
+    return Ok(None);
+  }
+  let digits = value
+    .find(|c: char| !c.is_ascii_digit())
+    .unwrap_or(value.len());
+  let (count, unit) = value.split_at(digits);
+  let unit = unit.trim();
+  let count: u64 = count.parse().map_err(|_| {
+    anyhow!(
+      "Invalid expiry '{value}': expected `0` for no expiry, or a \
+      count with a unit, eg. `90d` (`s`, `m`, `h`, `d`, `w`, `y`)"
+    )
+  })?;
+  let seconds_per_unit = match unit.to_ascii_lowercase().as_str() {
+    "s" | "sec" | "secs" | "second" | "seconds" => 1,
+    "m" | "min" | "mins" | "minute" | "minutes" => 60,
+    "h" | "hr" | "hrs" | "hour" | "hours" => 60 * 60,
+    "d" | "day" | "days" => 24 * 60 * 60,
+    "w" | "wk" | "wks" | "week" | "weeks" => 7 * 24 * 60 * 60,
+    "y" | "yr" | "yrs" | "year" | "years" => 365 * 24 * 60 * 60,
+    "" => bail!(
+      "Invalid expiry '{value}': a count needs a unit, eg. `90d` \
+      (`s`, `m`, `h`, `d`, `w`, `y`), or `0` for no expiry"
+    ),
+    _ => bail!(
+      "Invalid expiry '{value}': unknown unit '{unit}', expected \
+      `s`, `m`, `h`, `d`, `w` or `y`, eg. `90d`"
+    ),
+  };
+  if count == 0 {
+    return Ok(None);
+  }
+  let seconds =
+    count.checked_mul(seconds_per_unit).ok_or_else(|| {
+      anyhow!("Invalid expiry '{value}': too far in the future")
+    })?;
+  Ok(Some(std::time::Duration::from_secs(seconds)))
+}
+
 fn default_auth_rate_limit_max_attempts() -> u16 {
   5
 }
@@ -833,6 +957,7 @@ impl Default for CoreConfig {
     Self {
       title: default_title(),
       host: default_host(),
+      extra_hosts: Default::default(),
       port: default_core_port(),
       bind_ip: default_core_bind_ip(),
       trusted_proxies: Default::default(),
@@ -856,6 +981,12 @@ impl Default for CoreConfig {
       min_password_length: default_min_password_length(),
       init_admin_username: Default::default(),
       init_admin_password: default_init_admin_password(),
+      init_admin_signing_key: Default::default(),
+      init_admin_signing_key_name:
+        default_init_admin_signing_key_name(),
+      init_admin_signing_key_expires:
+        default_init_admin_signing_key_expires(),
+      init_admin_signing_key_cidr_whitelist: Default::default(),
       transparent_mode: Default::default(),
       enable_new_users: Default::default(),
       disable_user_registration: Default::default(),
@@ -867,6 +998,8 @@ impl Default for CoreConfig {
       jwt_ttl: default_jwt_ttl(),
       reauthentication_window_seconds:
         default_reauthentication_window_seconds(),
+      signed_request_timestamp_tolerance_ms:
+        default_signed_request_timestamp_tolerance_ms(),
       keep_login_records_for_days:
         default_keep_login_records_for_days(),
       oidc: Default::default(),
@@ -927,6 +1060,7 @@ impl CoreConfig {
     CoreConfig {
       title: config.title,
       host: config.host,
+      extra_hosts: config.extra_hosts,
       port: config.port,
       bind_ip: config.bind_ip,
       trusted_proxies: config.trusted_proxies,
@@ -959,6 +1093,8 @@ impl CoreConfig {
       jwt_ttl: config.jwt_ttl,
       reauthentication_window_seconds: config
         .reauthentication_window_seconds,
+      signed_request_timestamp_tolerance_ms: config
+        .signed_request_timestamp_tolerance_ms,
       keep_login_records_for_days: config.keep_login_records_for_days,
       internet_interface: config.internet_interface,
       resource_poll_interval: config.resource_poll_interval,
@@ -993,6 +1129,14 @@ impl CoreConfig {
       init_admin_password: empty_or_redacted(
         &config.init_admin_password,
       ),
+      // A public key, shown as it is: whoever holds the private key
+      // signs with it, the public key verifies only.
+      init_admin_signing_key: config.init_admin_signing_key,
+      init_admin_signing_key_name: config.init_admin_signing_key_name,
+      init_admin_signing_key_expires: config
+        .init_admin_signing_key_expires,
+      init_admin_signing_key_cidr_whitelist: config
+        .init_admin_signing_key_cidr_whitelist,
       oidc: {
         let mut oidc = config.oidc;
         oidc.sanitize();
@@ -1205,6 +1349,83 @@ mod tests {
         .otlp_endpoint
         .ends_with("@otlp-gateway.grafana.net/otlp")
     );
+  }
+
+  /// The init admin's signing key is a public key, shown as it is:
+  /// it verifies signatures and makes none. The other signing key
+  /// settings come with it, defaults included.
+  #[test]
+  fn sanitized_config_keeps_the_init_admin_public_key() {
+    let config = CoreConfig {
+      init_admin_username: Some(String::from("admin")),
+      init_admin_password: String::from("hunter2"),
+      init_admin_signing_key: Some(String::from(
+        "MCowBQYDK2VwAyEApublic",
+      )),
+      extra_hosts: vec![String::from("http://komodo-core:9120")],
+      ..Default::default()
+    };
+    let sanitized = config.sanitized();
+    assert!(!format!("{sanitized:?}").contains("hunter2"));
+    assert_eq!(
+      sanitized.init_admin_signing_key.as_deref(),
+      Some("MCowBQYDK2VwAyEApublic")
+    );
+    assert_eq!(sanitized.init_admin_signing_key_name, "init-admin");
+    assert_eq!(sanitized.init_admin_signing_key_expires, "0");
+    assert!(
+      sanitized.init_admin_signing_key_cidr_whitelist.is_empty()
+    );
+    assert_eq!(sanitized.extra_hosts, ["http://komodo-core:9120"]);
+    assert_eq!(
+      sanitized.signed_request_timestamp_tolerance_ms,
+      1_000
+    );
+    // A config file without them has the defaults too.
+    let from_file: CoreConfig =
+      serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(from_file.init_admin_signing_key, None);
+    assert_eq!(from_file.init_admin_signing_key_name, "init-admin");
+    assert_eq!(from_file.init_admin_signing_key_expires, "0");
+    assert!(from_file.extra_hosts.is_empty());
+    assert_eq!(
+      from_file.signed_request_timestamp_tolerance_ms,
+      1_000
+    );
+  }
+
+  /// `init_admin_signing_key_expires`: `0` or `never` is no expiry,
+  /// else a count with a unit (spelled out or not), and anything
+  /// else is an error naming what was expected.
+  #[test]
+  fn expiries_are_parsed() {
+    use std::time::Duration;
+    let parse = |value: &str| parse_expiry(value).unwrap();
+    assert_eq!(parse("0"), None);
+    assert_eq!(parse(" never "), None);
+    assert_eq!(parse("NEVER"), None);
+    assert_eq!(parse("0d"), None);
+    assert_eq!(parse("30s"), Some(Duration::from_secs(30)));
+    assert_eq!(parse("5m"), Some(Duration::from_secs(5 * 60)));
+    assert_eq!(parse("12h"), Some(Duration::from_secs(12 * 3600)));
+    assert_eq!(parse("90d"), Some(Duration::from_secs(90 * 86_400)));
+    assert_eq!(
+      parse("90 days"),
+      Some(Duration::from_secs(90 * 86_400))
+    );
+    assert_eq!(parse("2w"), Some(Duration::from_secs(14 * 86_400)));
+    assert_eq!(
+      parse("1 year"),
+      Some(Duration::from_secs(365 * 86_400))
+    );
+    for invalid in
+      ["", "90", "soon", "d", "-1d", "1x", "1.5d", "1d2h"]
+    {
+      let e = parse_expiry(invalid).unwrap_err().to_string();
+      assert!(e.starts_with("Invalid expiry"), "{invalid}: {e}");
+    }
+    let e = parse_expiry(&format!("{}y", u64::MAX)).unwrap_err();
+    assert!(e.to_string().contains("too far"), "{e}");
   }
 
   #[test]

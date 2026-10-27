@@ -233,6 +233,11 @@ pub fn cli_config() -> &'static CliConfig {
         env.komodo_cli_secret,
       )
       .or(config.cli_secret),
+      cli_signing_key: maybe_read_item_from_file(
+        env.komodo_cli_signing_key_file,
+        env.komodo_cli_signing_key,
+      )
+      .or(config.cli_signing_key),
       backups_folder: backups_folder
         .or(env.komodo_cli_backups_folder)
         .unwrap_or(config.backups_folder),

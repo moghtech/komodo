@@ -161,6 +161,8 @@ use crate::api::read;
     // user
     read::list_api_keys,
     read::list_api_keys_for_service_user,
+    read::list_signing_keys,
+    read::list_signing_keys_for_service_user,
     read::list_login_records,
     read::list_users,
     read::find_user,

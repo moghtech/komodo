@@ -107,6 +107,25 @@ async fn app() -> anyhow::Result<()> {
     // example one is logged about.
     auth::check_jwt_provider()
       .context("[FATAL] Invalid 'jwt_secret'")?;
+
+    // The tolerance is the replay window of a captured signed
+    // request as much as the clock skew allowed.
+    if config.signed_request_timestamp_tolerance_ms
+      > auth::replay::MAX_TIMESTAMP_TOLERANCE_MS
+    {
+      return Err(anyhow!(
+        "[FATAL] Invalid 'signed_request_timestamp_tolerance_ms' config: at most {} (a minute)",
+        auth::replay::MAX_TIMESTAMP_TOLERANCE_MS
+      ));
+    }
+    // The hosts requests signed with a signing key are accepted for
+    // ('host' and 'extra_hosts'): one no host can be read from only
+    // shows once clients sign requests for it (refused, 401).
+    if let Err(e) = auth::check_signed_request_hosts() {
+      warn!(
+        "Requests signed with a signing key can't be verified for every configured address: each of 'host' (KOMODO_HOST) and 'extra_hosts' (KOMODO_EXTRA_HOSTS) needs an origin like 'https://komodo.example.com' | {e:#}"
+      );
+    }
     // Init db_client check to crash on db init failure
     state::init_db_client().await;
     // Must run before anything reads users.

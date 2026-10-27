@@ -62,6 +62,8 @@ pub mod resource;
 pub mod schedule;
 /// Subtypes of [Server][server::Server].
 pub mod server;
+/// Subtypes of [SigningKey][signing_key::SigningKey].
+pub mod signing_key;
 /// Subtypes of [Stack][stack::Stack]
 pub mod stack;
 /// Subtypes for server stats reporting.
@@ -285,6 +287,14 @@ pub fn komodo_timestamp() -> i64 {
 pub struct CreateApiKeyResponse {
   pub key: String,
   pub secret: String,
+}
+
+/// ⚠️ DO NOT USE DIRECTLY
+/// This is a copy of [mogh_auth_client::api::manage::CreateSigningKeyResponse] for local typeshare.
+/// Use the one from mogh auth instead.
+#[typeshare]
+pub struct CreateSigningKeyResponse {
+  pub private_key: Option<String>,
 }
 
 #[typeshare]

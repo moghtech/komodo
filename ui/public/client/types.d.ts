@@ -1476,6 +1476,15 @@ export type CreateLocalUserResponse = User;
 export type CreateProcedureResponse = Procedure;
 export type CreateServiceUserResponse = User;
 /**
+ * ⚠️ DO NOT USE DIRECTLY
+ * This is a copy of [mogh_auth_client::api::manage::CreateSigningKeyResponse] for local typeshare.
+ * Use the one from mogh auth instead.
+ */
+export interface CreateSigningKeyResponse {
+    private_key?: string;
+}
+export type CreateSigningKeyForServiceUserResponse = CreateSigningKeyResponse;
+/**
  * A non-secret global variable which can be interpolated into deployment
  * environment variable values and build argument values.
  */
@@ -1545,6 +1554,7 @@ export interface OnboardingKey {
 }
 export type DeleteOnboardingKeyResponse = OnboardingKey;
 export type DeleteProcedureResponse = Procedure;
+export type DeleteSigningKeyForServiceUserResponse = NoData;
 export type DeleteUserResponse = User;
 export type DeleteVariableResponse = Variable;
 export type DeploymentImage = 
@@ -5771,6 +5781,40 @@ export interface ServerListItemInfo {
 }
 export type ServerListItem = ResourceListItem<ServerListItemInfo>;
 export type ListServersResponse = ServerListItem[];
+/**
+ * A key pair a user signs requests with (the auth api's
+ * `CreateSigningKey`), an Ed25519 pair. The user keeps the private
+ * key and signs each request with it (`X-API-PUBLIC-KEY` /
+ * `X-API-HOST` / `X-API-TIMESTAMP` / `X-API-NONCE` /
+ * `X-API-SIGNATURE`); Core keeps the public key only, verifies the
+ * signature with it, and recognizes the signer by it.
+ *
+ * Like an api key, a signing key carries the full permissions of
+ * its user, and can expire and be limited to source ips.
+ */
+export interface SigningKey {
+    /**
+     * The public key requests are signed with (base64 spki der),
+     * unique among every signing key.
+     */
+    public_key: string;
+    /** User associated with the signing key */
+    user_id: string;
+    /** Name associated with the signing key for management */
+    name: string;
+    /** Timestamp of key creation */
+    created_at: I64;
+    /** Expiry of key, or 0 if never expires */
+    expires: I64;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests signed with this key are accepted.
+     * Empty (the default) means all ips are allowed.
+     */
+    cidr_whitelist?: string[];
+}
+export type ListSigningKeysForServiceUserResponse = SigningKey[];
+export type ListSigningKeysResponse = SigningKey[];
 export type ListStackServicesResponse = StackService[];
 export declare enum StackState {
     /** The stack is currently re/deploying */
@@ -7332,6 +7376,36 @@ export interface CreateServiceUser {
     /** A description for the service user. */
     description: string;
 }
+/**
+ * **Admin only**. Create a signing key for a service user: a key
+ * pair whose public key Core stores, and whose private key signs
+ * the requests. Without `public_key`, Core generates the pair and
+ * returns the private key once.
+ * Response: [CreateSigningKeyResponse].
+ */
+export interface CreateSigningKeyForServiceUser {
+    /** Must be service user */
+    user_id: string;
+    /** The name for the signing key */
+    name: string;
+    /**
+     * A unix timestamp in millseconds specifying signing key expire time.
+     * Default is 0, which means no expiry.
+     */
+    expires?: I64;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests signed with this key are accepted.
+     * Empty (the default) means all ips are allowed.
+     */
+    cidr_whitelist?: string[];
+    /**
+     * Optionally provide a pre-existing public key: an Ed25519
+     * key (spki, base64 or pem). Otherwise, a private key will be
+     * generated and returned in the response.
+     */
+    public_key?: string;
+}
 /** Create a stack. Response: [Stack]. */
 export interface CreateStack {
     /** The name given to newly created stack. */
@@ -7584,6 +7658,14 @@ export interface DeleteResourceSync {
 export interface DeleteServer {
     /** The id or name of the server to delete. */
     id: string;
+}
+/**
+ * **Admin only.** Delete a signing key for a service user.
+ * Response: [NoData].
+ */
+export interface DeleteSigningKeyForServiceUser {
+    /** The public key of the signing key to delete. */
+    public_key: string;
 }
 /**
  * Deletes the stack at the given id, and returns the deleted stack.
@@ -10023,6 +10105,23 @@ export interface ListServers {
     sort_by?: ServerSortBy;
     /** Reverse the sort direction. */
     sort_desc?: boolean;
+}
+/**
+ * Gets list of signing keys for the calling user (created with the
+ * auth api's `CreateSigningKey`).
+ * Response: [ListSigningKeysResponse]
+ */
+export interface ListSigningKeys {
+}
+/**
+ * **Admin only.**
+ * Gets list of signing keys for the user.
+ * Will still fail if you call for a user_id that isn't a service user.
+ * Response: [ListSigningKeysForServiceUserResponse]
+ */
+export interface ListSigningKeysForServiceUser {
+    /** Id or username */
+    user: string;
 }
 /** Lists a specific stacks services (the containers). Response: [ListStackServicesResponse]. */
 export interface ListStackServices {
@@ -12478,6 +12577,12 @@ export type ReadRequest = {
     type: "ListApiKeysForServiceUser";
     params: ListApiKeysForServiceUser;
 } | {
+    type: "ListSigningKeys";
+    params: ListSigningKeys;
+} | {
+    type: "ListSigningKeysForServiceUser";
+    params: ListSigningKeysForServiceUser;
+} | {
     type: "ListLoginRecords";
     params: ListLoginRecords;
 } | {
@@ -12841,6 +12946,12 @@ export type WriteRequest = {
 } | {
     type: "DeleteApiKeyForServiceUser";
     params: DeleteApiKeyForServiceUser;
+} | {
+    type: "CreateSigningKeyForServiceUser";
+    params: CreateSigningKeyForServiceUser;
+} | {
+    type: "DeleteSigningKeyForServiceUser";
+    params: DeleteSigningKeyForServiceUser;
 } | {
     type: "CreateUserGroup";
     params: CreateUserGroup;

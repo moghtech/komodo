@@ -39,17 +39,74 @@ async fn komodo_client() -> anyhow::Result<&'static KomodoClient> {
   KOMODO_CLIENT
     .get_or_try_init(|| async {
       let config = cli_config();
-      let Some(key) = &config.cli_key else {
-        return Err(anyhow!(
-          "Must provide both cli_key and cli_secret"
-        ));
+      let client = match credentials().await? {
+        CliCredentials::SigningKey(private_key) => {
+          KomodoClient::new_with_signing_key(
+            &config.host,
+            &private_key,
+          )
+          .context(
+            "Invalid signing key: expected the private key of a signing key \
+            (an Ed25519 key, pkcs8 pem or base64 der), or `file:/path/to/key`",
+          )?
+        }
+        CliCredentials::ApiKey { key, secret } => {
+          KomodoClient::new(&config.host, key, secret)
+        }
       };
-      let secret = api_secret(config.cli_secret.clone()).await?;
-      KomodoClient::new(&config.host, key, secret)
-        .with_healthcheck()
-        .await
+      client.with_healthcheck().await
     })
     .await
+}
+
+/// What km authenticates with.
+enum CliCredentials {
+  ApiKey {
+    key: String,
+    secret: String,
+  },
+  /// The private key of a signing key, as
+  /// [KomodoClient::new_with_signing_key] takes it.
+  SigningKey(String),
+}
+
+/// The credentials km uses, in this order: the signing key `km
+/// execute --signing-key` points to, the api key of `km execute
+/// --key` (its secret from [api_secret]), the configured signing key
+/// (`cli_signing_key`: `KOMODO_CLI_SIGNING_KEY(_FILE)`, the config
+/// file), the configured api key (`cli_key` / `cli_secret`). So a
+/// configured signing key is used over a configured api key, unless
+/// `--key` names the api key.
+async fn credentials() -> anyhow::Result<CliCredentials> {
+  let config = cli_config();
+  let (key_arg, signing_key_source) = match &cli_args().command {
+    Command::Execute(Execute {
+      key, signing_key, ..
+    }) => (key.is_some(), signing_key.clone()),
+    _ => (false, None),
+  };
+  if let Some(source) = signing_key_source {
+    let private_key = tokio::task::spawn_blocking(move || {
+      crate::secret::read_secret(&source, "signing key", false)
+    })
+    .await
+    .context("Failed to read the signing key")??;
+    return Ok(CliCredentials::SigningKey(private_key));
+  }
+  if !key_arg && let Some(signing_key) = &config.cli_signing_key {
+    return Ok(CliCredentials::SigningKey(signing_key.clone()));
+  }
+  let Some(key) = &config.cli_key else {
+    return Err(anyhow!(
+      "No credentials: provide cli_key and cli_secret (KOMODO_CLI_KEY / KOMODO_CLI_SECRET), \
+      or cli_signing_key (KOMODO_CLI_SIGNING_KEY)"
+    ));
+  };
+  let secret = api_secret(config.cli_secret.clone()).await?;
+  Ok(CliCredentials::ApiKey {
+    key: key.clone(),
+    secret,
+  })
 }
 
 /// The api secret: read from where `km execute --secret` points,

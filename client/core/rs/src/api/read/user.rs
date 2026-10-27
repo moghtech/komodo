@@ -5,7 +5,8 @@ use strum::Display;
 use typeshare::typeshare;
 
 use crate::entities::{
-  api_key::ApiKey, login_record::LoginRecord, user::User,
+  api_key::ApiKey, login_record::LoginRecord,
+  signing_key::SigningKey, user::User,
 };
 
 use super::KomodoReadRequest;
@@ -69,6 +70,67 @@ pub struct ListApiKeysForServiceUser {
 
 #[typeshare]
 pub type ListApiKeysForServiceUserResponse = Vec<ApiKey>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/ListSigningKeys",
+  description = "Gets list of signing keys for the calling user.",
+  request_body(content = ListSigningKeys),
+  responses(
+    (status = 200, description = "The list of signing keys", body = [SigningKey]),
+  ),
+)]
+pub fn list_signing_keys() {}
+
+/// Gets list of signing keys for the calling user (created with the
+/// auth api's `CreateSigningKey`).
+/// Response: [ListSigningKeysResponse]
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(KomodoReadRequest)]
+#[response(ListSigningKeysResponse)]
+#[error(mogh_error::Error)]
+pub struct ListSigningKeys {}
+
+#[typeshare]
+pub type ListSigningKeysResponse = Vec<SigningKey>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/ListSigningKeysForServiceUser",
+  description = "**Admin only.** Gets list of signing keys for the user.",
+  request_body(content = ListSigningKeysForServiceUser),
+  responses(
+    (status = 200, description = "The list of signing keys", body = [SigningKey]),
+  ),
+)]
+pub fn list_signing_keys_for_service_user() {}
+
+/// **Admin only.**
+/// Gets list of signing keys for the user.
+/// Will still fail if you call for a user_id that isn't a service user.
+/// Response: [ListSigningKeysForServiceUserResponse]
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(KomodoReadRequest)]
+#[response(ListSigningKeysForServiceUserResponse)]
+#[error(mogh_error::Error)]
+pub struct ListSigningKeysForServiceUser {
+  /// Id or username
+  #[serde(alias = "id", alias = "username")]
+  pub user: String,
+}
+
+#[typeshare]
+pub type ListSigningKeysForServiceUserResponse = Vec<SigningKey>;
 
 //
 

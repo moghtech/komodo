@@ -19,7 +19,7 @@ use mogh_auth_client::config::{
   ExternalLoginProvider, TrustedIssuer,
 };
 use mogh_auth_server::{
-  AuthImpl, CredentialChange, DynFuture, Login,
+  AcceptedSignature, AuthImpl, CredentialChange, DynFuture, Login,
   RequestAuthentication,
   api_key::{StoredApiKey, StoredSigningKey},
   login_start::LoginStartLimiter,
@@ -59,7 +59,9 @@ mod workload;
 pub mod action_key;
 pub mod audit;
 pub mod middleware;
+pub mod replay;
 pub mod session;
+pub mod signing_key;
 pub mod workload_access;
 
 pub use action_key::ApiListener;
@@ -183,7 +185,7 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
 /// Who request credentials authenticate as, and with what
 /// ([resolve_credential]). A connection which outlives its login (the
 /// websockets) checks it again while open ([check_credential]).
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Credential {
   /// The user on the database with this `id`, by a login token: its
   /// login `session` ([session::check]).
@@ -194,6 +196,9 @@ pub enum Credential {
   /// The user on the database with this `id`, by an api key (its
   /// public `key`).
   ApiKey { id: String, key: String },
+  /// The user on the database with this `id`, by a request signed
+  /// with a signing key (its `public_key`, see [signing_key]).
+  SigningKey { id: String, public_key: String },
   /// A running Action ([action_key]) by its `key`, which
   /// authenticates as the built in Action user, never loaded from the
   /// database. Only accepted on the Action listener
@@ -206,7 +211,8 @@ impl Credential {
   pub fn user_id(&self) -> Option<&str> {
     match self {
       Credential::Session { id, .. }
-      | Credential::ApiKey { id, .. } => Some(id),
+      | Credential::ApiKey { id, .. }
+      | Credential::SigningKey { id, .. } => Some(id),
       Credential::Action { .. } => None,
     }
   }
@@ -215,11 +221,11 @@ impl Credential {
 /// For a connection which outlives its login (a websocket): whether
 /// the credential which opened it still authenticates, besides the
 /// user it names ([session::check], the user checks). Refused once a
-/// login token expired (its `exp`), an api key was deleted or expired,
-/// or an Action's run ended (its credential dropped): an attacker
-/// holding a leaked one keeps no open shell or update stream after
-/// the owner deletes the key. A deleted api key costs one indexed
-/// query.
+/// login token expired (its `exp`), an api key or signing key was
+/// deleted or expired, or an Action's run ended (its credential
+/// dropped): an attacker holding a leaked one keeps no open shell or
+/// update stream after the owner deletes the key. A deleted key
+/// costs one indexed query.
 pub async fn check_credential(
   credential: &Credential,
 ) -> anyhow::Result<()> {
@@ -234,6 +240,15 @@ pub async fn check_credential(
       if !api_key.as_ref().is_some_and(api_key::usable) {
         return Err(anyhow!(
           "The api key was deleted, or has expired"
+        ));
+      }
+    }
+    Credential::SigningKey { public_key, .. } => {
+      let signing_key =
+        signing_key::find_signing_key(public_key).await?;
+      if !signing_key.as_ref().is_some_and(signing_key::usable) {
+        return Err(anyhow!(
+          "The signing key was deleted, or has expired"
         ));
       }
     }
@@ -265,11 +280,15 @@ fn unix_seconds() -> u64 {
 ///   bcrypt verified, expiry checked, and the api key cidr whitelist
 ///   enforced against `ip`. A running Action's key is refused up
 ///   front, with the `401` of any key which doesn't authenticate.
-/// - Public key (a request signed with a signing key): Komodo users
-///   have none. Without [AuthImpl::signing_keys_enabled], the auth
-///   server refuses signed requests before this (`401`), as this does.
+/// - Public key (a request signed with a signing key, whose
+///   signature the auth server verified with it): a signing key on
+///   the database ([KomodoAuthImpl::find_signing_key]), which the
+///   auth server authenticates (`get_key_user_id`): expiry checked,
+///   and the key's cidr whitelist enforced against `ip`. Its
+///   signature is refused a second time ([replay], the auth server's
+///   `accept_signed_request`), once the user authenticated.
 ///
-/// A jwt or database api key must name the id of a user on the
+/// A jwt or database key must name the id of a user on the
 /// database ([is_credential_user_id]), never a built in admin user.
 ///
 /// On the Action listener ([ApiListener::Action]) only a running
@@ -312,11 +331,10 @@ pub async fn resolve_credential(
       let id = get_key_user_id(&KomodoAuthImpl, auth, ip).await?;
       Credential::ApiKey { id, key }
     }
-    RequestAuthentication::PublicKey(_) => {
-      return Err(
-        anyhow!("Signing keys are not enabled")
-          .status_code(StatusCode::UNAUTHORIZED),
-      );
+    RequestAuthentication::PublicKey(public_key) => {
+      let auth = RequestAuthentication::PublicKey(public_key.clone());
+      let id = get_key_user_id(&KomodoAuthImpl, auth, ip).await?;
+      Credential::SigningKey { id, public_key }
     }
   };
   // Whichever credential named it, the user id must be one of a
@@ -330,8 +348,9 @@ pub async fn resolve_credential(
 /// The credential of a request on the Action listener, which the
 /// scripts of Action runs are pointed at: a running Action's api key
 /// (`401` for any other key, never looked up on the database).
-/// Anything else is refused (`403`): no user's login or api key is
-/// needed there, the listener exists for Action runs only.
+/// Anything else is refused (`403`): no user's login, api key or
+/// signing key is needed there, the listener exists for Action runs
+/// only.
 fn resolve_action_credential(
   auth: RequestAuthentication,
 ) -> mogh_error::Result<Credential> {
@@ -352,11 +371,11 @@ fn resolve_action_credential(
 }
 
 /// Whether a user id named by a credential (a jwt subject, the owner
-/// of an api key) is the id of a user on the database. So a token
-/// signed with a leaked or guessed secret, or an api key record
-/// written to the database by other means, can't name a built in
-/// admin user (eg. `System`, which [find_user] resolves), or a user
-/// by username.
+/// of an api key or signing key) is the id of a user on the
+/// database. So a token signed with a leaked or guessed secret, or a
+/// key record written to the database by other means, can't name a
+/// built in admin user (eg. `System`, which [find_user] resolves),
+/// or a user by username.
 fn is_credential_user_id(user_id: &str) -> bool {
   ObjectId::from_str(user_id).is_ok()
     && admin_service_user(user_id).is_none()
@@ -402,6 +421,18 @@ pub fn authenticated<const REQUIRE_USER_ENABLED: bool>(
 pub fn authentication_failed(e: anyhow::Error) -> mogh_error::Error {
   error!("Failed to authenticate request | {e:#}");
   anyhow!("Failed to authenticate request").into()
+}
+
+/// The hosts requests signed with a signing key are accepted for:
+/// the host of `host` and of each `extra_hosts` entry, as a client
+/// signs it (mogh_auth_client's `url_host`). An error names an
+/// entry no host can be read from (it has no scheme, or is no
+/// http(s) url): requests signed for it are refused (`401`), so
+/// startup warns about it ([crate::main]).
+pub fn check_signed_request_hosts() -> anyhow::Result<Vec<String>> {
+  mogh_auth_server::middleware::check_signed_request_hosts(
+    &KomodoAuthImpl,
+  )
 }
 
 /// Loads the user a credential (or a login in progress) names.
@@ -545,6 +576,12 @@ impl AuthImpl for KomodoAuthImpl {
     &core_config().host
   }
 
+  /// The other addresses requests signed with a signing key are
+  /// accepted for (`extra_hosts`), see [Self::signing_keys_enabled].
+  fn extra_hosts(&self) -> &[String] {
+    &core_config().extra_hosts
+  }
+
   fn post_link_redirect(&self) -> &str {
     static POST_LINK_REDIRECT: LazyLock<String> =
       LazyLock::new(|| format!("{}/profile", core_config().host));
@@ -565,8 +602,8 @@ impl AuthImpl for KomodoAuthImpl {
   /// password / 2fa / external login, and for a jwt from token
   /// exchange (`/auth/token`, `ExchangeExternalForJwt`) the provider's
   /// `auth_time` (else the provider token's `iat`), so exchanging an
-  /// old provider token again is not a fresh login. Api keys never
-  /// pass it for the account requests.
+  /// old provider token again is not a fresh login. Api keys and
+  /// signing keys never pass it for the account requests.
   fn reauthentication_window_secs(&self) -> u64 {
     core_config().reauthentication_window_seconds
   }
@@ -630,7 +667,8 @@ impl AuthImpl for KomodoAuthImpl {
           session::check(&user, Some(&session))?;
           Ok(id)
         }
-        Credential::ApiKey { id, .. } => Ok(id),
+        Credential::ApiKey { id, .. }
+        | Credential::SigningKey { id, .. } => Ok(id),
         // Never resolved on the public listener. The auth api manages
         // the callers own login and credentials, which the Action user
         // has none of.
@@ -737,8 +775,8 @@ impl AuthImpl for KomodoAuthImpl {
   /// sessions, keeping the one which made it ([session]): someone
   /// changing the password or 2FA because a token leaked expects it to
   /// stop working, and removing a linked login is how a user takes
-  /// back access an attacker linked (K1-15). Api keys are separate
-  /// credentials, untouched.
+  /// back access an attacker linked (K1-15). Api keys and signing
+  /// keys are separate credentials, untouched.
   fn credentials_changed(
     &self,
     user_id: String,
@@ -1356,24 +1394,168 @@ impl AuthImpl for KomodoAuthImpl {
   // ================
   // = SIGNING KEYS =
   // ================
-  // Komodo has no signing keys: users authenticate with api keys.
-  // `signing_keys_enabled` is left `false` (the default), so the
-  // auth server refuses requests signed with a signing key up front
-  // (401 "Signing keys are not enabled"), without reading their
-  // body or verifying a signature, and `CreateSigningKey` (400).
 
-  /// No signing key is stored: `DeleteSigningKey` finds none (404).
+  /// Users' signing keys sign their requests (mogh_auth's signed
+  /// requests, see [signing_key]). Each is an Ed25519 signature,
+  /// verified with the key's public key alone: Core holds nothing
+  /// which could sign for a user. A request is signed for the host of
+  /// the address the client reaches Core at, and accepted for `host`
+  /// and `extra_hosts`.
+  fn signing_keys_enabled(&self) -> bool {
+    true
+  }
+
+  /// `signed_request_timestamp_tolerance_ms` (default 1 second).
+  fn signing_key_timestamp_tolerance_ms(&self) -> u64 {
+    core_config().signed_request_timestamp_tolerance_ms
+  }
+
+  /// How long the body of a signed request may take once its
+  /// headers arrived (408 after):
+  /// [MAX_SIGNED_BODY_WAIT_MS](replay::MAX_SIGNED_BODY_WAIT_MS). The
+  /// headers arrive within the timestamp tolerance of the request's
+  /// own timestamp, so its body is in within the tolerance plus this
+  /// of it, the window [replay::check_fresh] holds a signature to.
+  fn signed_request_body_timeout(&self) -> Duration {
+    Duration::from_millis(replay::MAX_SIGNED_BODY_WAIT_MS)
+  }
+
+  /// A signed request whose signer authenticated, right before it is
+  /// handled: a second one with its signature is a replay, refused
+  /// (401, see [replay]). The auth server calls this once for every
+  /// signed request, on the request apis, the auth management api
+  /// and the supporter api alike, and the websockets' signed upgrade
+  /// does too.
+  fn accept_signed_request(
+    &self,
+    accepted: AcceptedSignature,
+  ) -> DynFuture<mogh_error::Result<()>> {
+    let res =
+      replay::check_fresh(&accepted.signature, accepted.timestamp);
+    Box::pin(async move { res })
+  }
+
+  /// A new signing key of the user (the auth server validated the
+  /// name and whitelist, and normalized the public key, an Ed25519
+  /// key, or generated the pair). Unique by public key (`409`).
+  /// Workload users are refused (403) here as well as by the auth
+  /// server: they only act through the short lived tokens of their
+  /// exchanges ([check_can_make_credentials]).
+  ///
+  /// [check_can_make_credentials]: crate::helpers::user::check_can_make_credentials
+  fn create_signing_key(
+    &self,
+    user_id: String,
+    body: mogh_auth_client::api::manage::CreateApiKey,
+    public_key: String,
+  ) -> DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let user = get_user(&user_id).await?;
+      crate::helpers::user::check_can_make_credentials(&user)?;
+      signing_key::create_signing_key(user_id, body, public_key)
+        .await
+        .map(|_| ())
+        .map_err(Into::into)
+    })
+  }
+
+  /// The signing keys on the database, expired ones included: the
+  /// auth server refuses those to requests, and their owners delete
+  /// them (its default `get_signing_key_owner_id` answers from this:
+  /// `DeleteSigningKey`, the create's pre-check, 404 when there is
+  /// none). Failing to query them is [authentication_failed].
   fn find_signing_key(
     &self,
-    _public_key: String,
+    public_key: String,
   ) -> DynFuture<mogh_error::Result<Option<StoredSigningKey>>> {
-    Box::pin(async { Ok(None) })
+    Box::pin(async move {
+      let signing_key = signing_key::find_signing_key(&public_key)
+        .await
+        .map_err(authentication_failed)?;
+      Ok(signing_key.map(signing_key::stored_signing_key))
+    })
+  }
+
+  fn delete_signing_key(
+    &self,
+    public_key: String,
+  ) -> DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      signing_key::delete_signing_key(&public_key)
+        .await
+        .map_err(Into::into)
+    })
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A signing key stored as Core stores one (the public key the
+  /// auth server normalized) authenticates through the auth server's
+  /// verification while it hasn't expired, and the credential names
+  /// its owner. The whitelist is the key's.
+  #[test]
+  fn signing_keys_authenticate_while_unexpired() {
+    use komodo_client::entities::signing_key::SigningKey;
+    use mogh_auth_server::middleware::verify_signing_key;
+    let owner = ObjectId::new().to_hex();
+    let stored = |expires| {
+      signing_key::stored_signing_key(SigningKey {
+        public_key: String::from("MCowBQYDK2VwAyEApublic"),
+        user_id: owner.clone(),
+        name: String::from("ci"),
+        created_at: 1,
+        expires,
+        cidr_whitelist: vec![String::from("10.0.0.0/8")],
+      })
+    };
+    let verified = verify_signing_key(Some(stored(0))).unwrap();
+    assert_eq!(verified.user_id, owner);
+    assert_eq!(verified.cidr_whitelist, ["10.0.0.0/8"]);
+    verify_signing_key(Some(stored(komodo_timestamp() + 60_000)))
+      .unwrap();
+    let e = verify_signing_key(Some(stored(komodo_timestamp() - 1)))
+      .unwrap_err();
+    assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    let e = verify_signing_key(None).unwrap_err();
+    assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    // The credential of a signed request names the key's owner.
+    let credential = Credential::SigningKey {
+      id: owner.clone(),
+      public_key: String::from("MCowBQYDK2VwAyEApublic"),
+    };
+    assert_eq!(credential.user_id(), Some(owner.as_str()));
+  }
+
+  /// Signed requests are on: the auth server reads their body and
+  /// verifies the signature, within the configured tolerance, and
+  /// Core refuses a signature the second time it sees it.
+  #[tokio::test]
+  async fn signed_requests_are_accepted_once() {
+    assert!(KomodoAuthImpl.signing_keys_enabled());
+    assert_eq!(
+      KomodoAuthImpl.signed_request_body_timeout(),
+      Duration::from_millis(replay::MAX_SIGNED_BODY_WAIT_MS)
+    );
+    let accepted = AcceptedSignature {
+      public_key: String::from("MCowBQYDK2VwAyEApublic"),
+      host: String::from("komodo.example.com"),
+      timestamp: komodo_timestamp(),
+      nonce: String::from("0123456789abcdef0123456789abcdef"),
+      signature: format!("replay-test-{}", uuid::Uuid::new_v4()),
+    };
+    KomodoAuthImpl
+      .accept_signed_request(accepted.clone())
+      .await
+      .unwrap();
+    let e = KomodoAuthImpl
+      .accept_signed_request(accepted)
+      .await
+      .unwrap_err();
+    assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+  }
 
   /// A jwt subject or api key owner must be a database user id:
   /// never a built in admin user by reserved id or name, nor a

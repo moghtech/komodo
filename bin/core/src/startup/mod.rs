@@ -56,6 +56,7 @@ use crate::{
 
 mod dangling_references;
 mod external_logins;
+mod init_admin;
 
 pub use external_logins::migrate_v2_user_logins;
 
@@ -423,6 +424,26 @@ async fn ensure_init_user_and_resources() {
 
   // Init admin user if set in config.
   if let Some(username) = &config.init_admin_username {
+    // Its signing key settings are checked before the user is
+    // created: a setting Core refuses creates neither, so a fixed
+    // config and a restart give both (nothing is created once a
+    // user exists). See [init_admin].
+    let signing_key =
+      match init_admin::InitAdminSigningKey::from_config(config)
+        .map(init_admin::InitAdminSigningKey::validated)
+        .transpose()
+      {
+        Ok(signing_key) => signing_key,
+        Err(e) => {
+          error!(
+            "Failed to create the init admin user '{username}' and its \
+          signing key: fix the 'init_admin_signing_key*' settings \
+          (KOMODO_INIT_ADMIN_SIGNING_KEY*) and restart, or sign up \
+          through the UI instead | {e:#}"
+          );
+          return;
+        }
+      };
     info!("Creating init admin user...");
     if let Err(e) = sign_up_local_user(
       &KomodoAuthImpl,
@@ -442,8 +463,16 @@ async fn ensure_init_user_and_resources() {
       .context(
         "Failed to query database for init admin user after creation",
       ) {
-      Ok(Some(_)) => {
-        info!("Successfully created init admin user.")
+      Ok(Some(user)) => {
+        info!("Successfully created init admin user.");
+        if let Some(signing_key) = signing_key {
+          init_admin::create_init_admin_signing_key(
+            username,
+            user.id,
+            signing_key,
+          )
+          .await;
+        }
       }
       Ok(None) => {
         error!("Failed to find init admin user after creation");
@@ -452,6 +481,13 @@ async fn ensure_init_user_and_resources() {
         error!("{e:#}");
       }
     }
+  } else if config.init_admin_signing_key.is_some() {
+    warn!(
+      "'init_admin_signing_key' is set, but 'init_admin_username' is \
+      not, so no init admin user, and no signing key, is created: set \
+      'init_admin_username' (KOMODO_INIT_ADMIN_USERNAME) to have both \
+      created"
+    );
   }
 
   if config.disable_init_resources

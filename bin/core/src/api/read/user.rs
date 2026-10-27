@@ -9,8 +9,10 @@ use komodo_client::{
     FindUser, FindUserResponse, GetUsername, GetUsernameResponse,
     ListApiKeys, ListApiKeysForServiceUser,
     ListApiKeysForServiceUserResponse, ListApiKeysResponse,
-    ListLoginRecords, ListLoginRecordsResponse, ListUsers,
-    ListUsersResponse,
+    ListLoginRecords, ListLoginRecordsResponse, ListSigningKeys,
+    ListSigningKeysForServiceUser,
+    ListSigningKeysForServiceUserResponse, ListSigningKeysResponse,
+    ListUsers, ListUsersResponse,
   },
   entities::user::{UserConfig, admin_service_user},
 };
@@ -127,6 +129,22 @@ impl Resolve<ReadArgs> for ListApiKeys {
   }
 }
 
+impl Resolve<ReadArgs> for ListSigningKeys {
+  async fn resolve(
+    self,
+    ReadArgs { user }: &ReadArgs,
+  ) -> mogh_error::Result<ListSigningKeysResponse> {
+    find_collect(
+      &db_client().signing_keys,
+      doc! { "user_id": &user.id },
+      FindOptions::builder().sort(doc! { "name": 1 }).build(),
+    )
+    .await
+    .context("failed to query db for signing keys")
+    .map_err(Into::into)
+  }
+}
+
 const LOGIN_RECORDS_PAGE_SIZE: i64 = 100;
 
 impl Resolve<ReadArgs> for ListLoginRecords {
@@ -203,5 +221,33 @@ impl Resolve<ReadArgs> for ListApiKeysForServiceUser {
     })
     .collect();
     Ok(api_keys)
+  }
+}
+
+impl Resolve<ReadArgs> for ListSigningKeysForServiceUser {
+  async fn resolve(
+    self,
+    ReadArgs { user: admin }: &ReadArgs,
+  ) -> mogh_error::Result<ListSigningKeysForServiceUserResponse> {
+    if !admin.admin {
+      return Err(
+        anyhow!("This method is admin only.")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    }
+
+    let user = get_user(&self.user).await?;
+
+    let UserConfig::Service { .. } = user.config else {
+      return Err(anyhow!("Given user is not service user").into());
+    };
+    find_collect(
+      &db_client().signing_keys,
+      doc! { "user_id": &user.id },
+      FindOptions::builder().sort(doc! { "name": 1 }).build(),
+    )
+    .await
+    .context("failed to query db for signing keys")
+    .map_err(Into::into)
   }
 }

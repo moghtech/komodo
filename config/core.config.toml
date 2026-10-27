@@ -56,6 +56,14 @@ title = "Komodo"
 ## Core logs a warning at startup while it is the placeholder.
 host = "https://komodo.example.com"
 
+## Any other addresses Core is reached at, eg. the address inside
+## the docker network. A request signed with a signing key is only
+## accepted if the host it was signed for matches the `host` or one
+## of the `extra_hosts`.
+## Env: KOMODO_EXTRA_HOSTS
+## Default: []
+extra_hosts = []
+
 ## The port the core system will run on.
 ## Env: KOMODO_PORT
 ## Default: 9120
@@ -72,6 +80,8 @@ bind_ip = "[::]"
 ## The client ip is used for auth rate limiting and api key CIDR whitelists.
 ## Every trusted proxy must append to (or overwrite) X-Forwarded-For, not only set
 ## X-Real-IP (only read without X-Forwarded-For): otherwise clients can choose their ip.
+##  - List of CIDR ranges / ips, where the keyword "private" expands to the private ranges.
+##    Also accepts "all" or "none", covered below.
 ##  - Empty (default): trust loopback and private ranges (RFC 1918 / ULA),
 ##    which covers a reverse proxy on the same host, container, or private network.
 ##    It also trusts other peers on those ranges, like the docker userland proxy
@@ -79,8 +89,7 @@ bind_ip = "[::]"
 ##    proxy, or list the proxy ips, if those can reach Core directly.
 ##  - ["all"]: trust the headers from any peer. Only safe when Core is unreachable except through the proxy.
 ##  - ["none"]: never trust the headers, always use the socket peer ip.
-##  - Otherwise a list of CIDR ranges / ips, where the keyword "private" expands to the private ranges.
-## Examples: trusted_proxies = ["private", "203.0.113.10"]
+## Example: trusted_proxies = ["private", "203.0.113.10"]
 ## Env: KOMODO_TRUSTED_PROXIES (comma separated)
 ## Default: empty
 trusted_proxies = []
@@ -287,6 +296,34 @@ min_password_length = 8
 ## Default: changeme
 init_admin_password = "changeme"
 
+## Also create a signing key for the first admin user: its public key, an Ed25519
+## key as PEM or base64 SPKI (`openssl genpkey -algorithm ed25519 -out komodo.key`,
+## then `openssl pkey -in komodo.key -pubout`). The automation holding the private key
+## (eg. `km` with KOMODO_CLI_SIGNING_KEY) then has a credential before anyone logs in.
+## The key is created with the user: a key setting Core refuses creates neither,
+## with the reason in the log. Needs `init_admin_username`.
+## Docs: https://komo.do/docs/setup/advanced#signing-keys
+## Env: KOMODO_INIT_ADMIN_SIGNING_KEY or KOMODO_INIT_ADMIN_SIGNING_KEY_FILE
+## Default: None
+# init_admin_signing_key = "MCowBQYDK2VwAyEA..."
+
+## The name of the init admin's signing key.
+## Env: KOMODO_INIT_ADMIN_SIGNING_KEY_NAME
+## Default: init-admin
+init_admin_signing_key_name = "init-admin"
+
+## When the init admin's signing key expires, counted from its creation:
+## `0` never, or a count with a unit (`s`, `m`, `h`, `d`, `w`, `y`), eg. `90d`.
+## Env: KOMODO_INIT_ADMIN_SIGNING_KEY_EXPIRES
+## Default: 0
+init_admin_signing_key_expires = "0"
+
+## The source ips requests signed with the init admin's signing key are accepted from:
+## CIDR ranges (`10.0.0.0/8`) or bare ips. Empty allows every ip.
+## Env: KOMODO_INIT_ADMIN_SIGNING_KEY_CIDR_WHITELIST
+## Default: []
+init_admin_signing_key_cidr_whitelist = []
+
 ## Normally new users will be registered, but not enabled until an Admin enables them.
 ## With `disable_user_registration = true`, only the first user to log in will registered as a user.
 ## Env: KOMODO_DISABLE_USER_REGISTRATION
@@ -372,6 +409,16 @@ jwt_ttl = "1-day"
 ## Env: KOMODO_REAUTHENTICATION_WINDOW_SECONDS
 ## Default: 900 (15 minutes)
 reauthentication_window_seconds = 900
+
+## How far the X-API-TIMESTAMP of a request signed with a signing key may be from
+## Core's clock, in milliseconds. It bounds how long a captured request could be sent
+## again (Core also refuses a signature it has seen before), and how much clock
+## difference clients may have. Raise it for clients without synchronized clocks,
+## up to 60000 (a minute).
+## Docs: https://komo.do/docs/setup/advanced#signing-keys
+## Env: KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
+## Default: 1000 (1 second)
+signed_request_timestamp_tolerance_ms = 1000
 
 ## Every login is recorded (user, ip, login method), viewable in Settings / Login.
 ## The number of days to keep login records around, or 0 to disable pruning.
