@@ -25,7 +25,7 @@ impl Resolve<WriteArgs> for CloseAlert {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     if !admin.admin {
       return Err(

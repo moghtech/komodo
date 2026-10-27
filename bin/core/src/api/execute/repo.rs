@@ -266,7 +266,10 @@ async fn run_repo_git(
   if let Err(e) = (RefreshRepoCache {
     repo: repo.id.clone(),
   })
-  .resolve(&WriteArgs { user: user.clone() })
+  .resolve(&WriteArgs {
+    user: user.clone(),
+    authenticated_at: None,
+  })
   .await
   .map_err(|e| e.error)
   .context("Failed to refresh repo cache")

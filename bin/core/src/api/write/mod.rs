@@ -23,6 +23,7 @@ mod alert;
 mod alerter;
 mod build;
 mod builder;
+mod credential;
 mod deployment;
 mod onboarding;
 mod permissions;
@@ -48,6 +49,16 @@ pub use {
 
 pub struct WriteArgs {
   pub user: User,
+  /// When the user logged in, for a request made with a login token
+  /// (the auth server's [AuthenticatedAt]). `None` for the
+  /// credentials without a login: api keys, signing keys, Action
+  /// runs, and the writes Core makes itself (a sync, a webhook). The
+  /// writes which widen what a credential lets in need a recent one
+  /// (`UpdateApiKey` / `UpdateSigningKey` enabling a key again, or
+  /// widening its whitelist: [require_recent_login]), as the
+  /// dispatcher asks of the writes minting credentials
+  /// ([check_recent_login]).
+  pub authenticated_at: Option<u64>,
 }
 
 #[typeshare]
@@ -185,6 +196,10 @@ pub enum WriteRequest {
   CreateSigningKeyForServiceUser(CreateSigningKeyForServiceUser),
   DeleteSigningKeyForServiceUser(DeleteSigningKeyForServiceUser),
 
+  // ==== CREDENTIAL ====
+  UpdateApiKey(UpdateApiKey),
+  UpdateSigningKey(UpdateSigningKey),
+
   // ==== USER GROUP ====
   CreateUserGroup(CreateUserGroup),
   RenameUserGroup(RenameUserGroup),
@@ -264,7 +279,7 @@ async fn handler(
   Json(request): Json<WriteRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
   check_recent_login(&KomodoAuthImpl, &request, authenticated_at)?;
-  let res = tokio::spawn(task(request, user))
+  let res = tokio::spawn(task(request, user, authenticated_at))
     .await
     .context("failure in spawned task");
 
@@ -308,6 +323,7 @@ fn check_recent_login<I: AuthImpl>(
 async fn task(
   request: WriteRequest,
   user: User,
+  authenticated_at: Option<u64>,
 ) -> mogh_error::Result<axum::response::Response> {
   let task_id = Uuid::new_v4();
   let method: WriteRequestMethod = (&request).into();
@@ -329,7 +345,12 @@ async fn task(
     );
   }
 
-  let res = request.resolve(&WriteArgs { user }).await;
+  let res = request
+    .resolve(&WriteArgs {
+      user,
+      authenticated_at,
+    })
+    .await;
 
   if let Err(e) = &res {
     warn!(

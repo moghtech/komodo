@@ -158,11 +158,14 @@ pub async fn create_init_admin_signing_key(
   user_id: String,
   key: ValidatedSigningKey,
 ) {
+  let created_at = komodo_timestamp();
   let signing_key = SigningKey {
     public_key: key.public_key,
     user_id,
     name: key.name,
-    created_at: komodo_timestamp(),
+    enabled: true,
+    created_at,
+    updated_at: created_at,
     expires: key.expires,
     cidr_whitelist: key.cidr_whitelist,
   };

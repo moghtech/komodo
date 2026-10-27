@@ -454,7 +454,10 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
     RefreshStackCache {
       stack: stack.id.clone(),
     }
-    .resolve(&WriteArgs { user: user.clone() })
+    .resolve(&WriteArgs {
+      user: user.clone(),
+      authenticated_at: None,
+    })
     .await?;
 
     let stack = resource::get::<Stack>(&stack.id).await?;

@@ -258,6 +258,7 @@ pub async fn handle_stack_webhook<B: super::ExtractBranch>(
       RefreshStackCache { stack: stack.id }
         .resolve(&WriteArgs {
           user: git_webhook_user().to_owned(),
+          authenticated_at: None,
         })
         .await
         .map_err(|e| e.error)?;
@@ -346,6 +347,7 @@ pub async fn handle_sync_webhook<B: super::ExtractBranch>(
       RefreshResourceSyncPending { sync: sync.id }
         .resolve(&WriteArgs {
           user: git_webhook_user().to_owned(),
+          authenticated_at: None,
         })
         .await
         .map_err(|e| e.error)?;

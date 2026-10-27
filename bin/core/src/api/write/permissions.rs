@@ -89,7 +89,9 @@ impl Resolve<WriteArgs> for UpdateUserAdmin {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: super_admin }: &WriteArgs,
+    WriteArgs {
+      user: super_admin, ..
+    }: &WriteArgs,
   ) -> mogh_error::Result<UpdateUserAdminResponse> {
     if !super_admin.super_admin {
       return Err(
@@ -159,7 +161,7 @@ impl Resolve<WriteArgs> for UpdateUserBasePermissions {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateUserBasePermissionsResponse> {
     if !admin.admin {
       return Err(
@@ -247,7 +249,7 @@ impl Resolve<WriteArgs> for UpdatePermissionOnResourceType {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdatePermissionOnResourceTypeResponse> {
     if !admin.admin {
       return Err(
@@ -339,7 +341,7 @@ impl Resolve<WriteArgs> for UpdatePermissionOnTarget {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdatePermissionOnTargetResponse> {
     if !admin.admin {
       return Err(

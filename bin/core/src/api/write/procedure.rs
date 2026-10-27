@@ -24,7 +24,7 @@ impl Resolve<WriteArgs> for CreateProcedure {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateProcedureResponse> {
     resource::create::<Procedure>(&self.name, self.config, None, user)
       .await
@@ -43,7 +43,7 @@ impl Resolve<WriteArgs> for CopyProcedure {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CopyProcedureResponse> {
     let mut source = get_check_permissions::<Procedure>(
       &self.id,
@@ -83,7 +83,7 @@ impl Resolve<WriteArgs> for UpdateProcedure {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateProcedureResponse> {
     Ok(
       resource::update::<Procedure>(&self.id, self.config, user)
@@ -104,7 +104,7 @@ impl Resolve<WriteArgs> for RenameProcedure {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Update> {
     Ok(
       resource::rename::<Procedure>(&self.id, &self.name, user)
@@ -124,7 +124,7 @@ impl Resolve<WriteArgs> for DeleteProcedure {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<DeleteProcedureResponse> {
     Ok(resource::delete::<Procedure>(&self.id, user).await?)
   }

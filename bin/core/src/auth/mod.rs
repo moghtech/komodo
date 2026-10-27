@@ -21,9 +21,11 @@ use mogh_auth_client::config::{
 use mogh_auth_server::{
   AcceptedSignature, AuthImpl, CredentialChange, DynFuture, Login,
   RequestAuthentication,
-  api_key::{StoredApiKey, StoredSigningKey},
+  api_key::{
+    AuthApiKey, BoxAuthApiKey, StoredApiKey, StoredSigningKey,
+  },
   login_start::LoginStartLimiter,
-  middleware::get_key_user_id,
+  middleware::{get_key_user_id, verify_api_key, verify_signing_key},
   passkey::Passkey,
   provider::{
     external::ExternalLoginInfo,
@@ -49,7 +51,7 @@ use crate::{
   state::db_client,
 };
 
-mod api_key;
+pub mod api_key;
 mod external;
 mod login_provider;
 mod trusted_issuer;
@@ -222,10 +224,10 @@ impl Credential {
 /// the credential which opened it still authenticates, besides the
 /// user it names ([session::check], the user checks). Refused once a
 /// login token expired (its `exp`), an api key or signing key was
-/// deleted or expired, or an Action's run ended (its credential
-/// dropped): an attacker holding a leaked one keeps no open shell or
-/// update stream after the owner deletes the key. A deleted key
-/// costs one indexed query.
+/// disabled, deleted or expired, or an Action's run ended (its
+/// credential dropped): an attacker holding a leaked one keeps no
+/// open shell or update stream after the owner disables or deletes
+/// the key. A deleted key costs one indexed query.
 pub async fn check_credential(
   credential: &Credential,
 ) -> anyhow::Result<()> {
@@ -239,7 +241,7 @@ pub async fn check_credential(
       let api_key = api_key::find_api_key(key).await?;
       if !api_key.as_ref().is_some_and(api_key::usable) {
         return Err(anyhow!(
-          "The api key was deleted, or has expired"
+          "The api key was disabled or deleted, or has expired"
         ));
       }
     }
@@ -248,7 +250,7 @@ pub async fn check_credential(
         signing_key::find_signing_key(public_key).await?;
       if !signing_key.as_ref().is_some_and(signing_key::usable) {
         return Err(anyhow!(
-          "The signing key was deleted, or has expired"
+          "The signing key was disabled or deleted, or has expired"
         ));
       }
     }
@@ -275,16 +277,18 @@ fn unix_seconds() -> u64 {
 /// - Jwt: validated (signature, expiry, iss / aud). An authentic
 ///   token which only expired is refused uncounted (the auth server's
 ///   jwt provider).
-/// - Api key: one on the database ([KomodoAuthImpl::find_api_key]),
+/// - Api key: one on the database ([KomodoAuthImpl::get_api_key]),
 ///   which the auth server authenticates (`get_key_user_id`): secret
-///   bcrypt verified, expiry checked, and the api key cidr whitelist
-///   enforced against `ip`. A running Action's key is refused up
-///   front, with the `401` of any key which doesn't authenticate.
+///   bcrypt verified, expiry checked, the key enabled, and the api
+///   key cidr whitelist enforced against `ip`. A running Action's key
+///   is refused up front, with the `401` of any key which doesn't
+///   authenticate.
 /// - Public key (a request signed with a signing key, whose
 ///   signature the auth server verified with it): a signing key on
-///   the database ([KomodoAuthImpl::find_signing_key]), which the
+///   the database ([KomodoAuthImpl::get_signing_key]), which the
 ///   auth server authenticates (`get_key_user_id`): expiry checked,
-///   and the key's cidr whitelist enforced against `ip`. Its
+///   the key enabled, and the key's cidr whitelist enforced against
+///   `ip`. Its
 ///   signature is refused a second time ([replay], the auth server's
 ///   `accept_signed_request`), once the user authenticated.
 ///
@@ -418,6 +422,15 @@ pub fn authenticated<const REQUIRE_USER_ENABLED: bool>(
 /// a request, whose caller isn't known yet: logged, and answered
 /// with a bare 500, without the details (which can name internal
 /// hosts).
+/// The auth server's refusal of a key which doesn't authenticate
+/// (`401 Invalid client credentials`): the same for a disabled key as
+/// for an unknown or expired one, or a wrong secret, so a request
+/// can't tell them apart.
+pub fn invalid_client_credentials() -> mogh_error::Error {
+  anyhow!("Invalid client credentials")
+    .status_code(StatusCode::UNAUTHORIZED)
+}
+
 pub fn authentication_failed(e: anyhow::Error) -> mogh_error::Error {
   error!("Failed to authenticate request | {e:#}");
   anyhow!("Failed to authenticate request").into()
@@ -1341,9 +1354,11 @@ impl AuthImpl for KomodoAuthImpl {
   // ============
   // = API KEYS =
   // ============
-  /// The api keys on the database, expired ones included: the auth
-  /// server refuses those to requests (after verifying the secret,
-  /// so the timing tells nothing), and their owners delete them.
+  /// The api keys on the database, expired and disabled ones
+  /// included: [Self::get_api_key] refuses those to requests, and
+  /// their owners delete them (the auth server's default
+  /// `get_api_key_owner_id`, the ownership check of its
+  /// `DeleteApiKey`, answers from this: 404 when there is none).
   /// Failing to query them is [authentication_failed].
   fn find_api_key(
     &self,
@@ -1354,6 +1369,42 @@ impl AuthImpl for KomodoAuthImpl {
         .await
         .map_err(authentication_failed)?;
       Ok(api_key.map(api_key::stored_api_key))
+    })
+  }
+
+  /// The api key a request's X-API-KEY and X-API-SECRET authenticate:
+  /// the auth server's check ([verify_api_key]: the secret against
+  /// the stored hash on its bounded bcrypt pool, then the expiry),
+  /// then Komodo's own, the key enabled (`UpdateApiKey` disables and
+  /// enables keys). Every refusal is the same `401`, a disabled key's
+  /// included ([invalid_client_credentials]).
+  fn get_api_key(
+    &self,
+    key: String,
+    secret: String,
+  ) -> DynFuture<mogh_error::Result<BoxAuthApiKey>> {
+    Box::pin(async move {
+      let api_key = api_key::find_api_key(&key)
+        .await
+        .map_err(authentication_failed)?;
+      let stored = verify_api_key(
+        &KomodoAuthImpl,
+        api_key
+          .as_ref()
+          .map(|api_key| api_key::stored_api_key(api_key.clone())),
+        secret,
+      )
+      .await?;
+      if !api_key.is_some_and(|api_key| api_key.enabled) {
+        return Err(invalid_client_credentials());
+      }
+      Ok(
+        AuthApiKey {
+          user_id: stored.user_id,
+          cidr_whitelist: stored.cidr_whitelist,
+        }
+        .into(),
+      )
     })
   }
 
@@ -1459,11 +1510,12 @@ impl AuthImpl for KomodoAuthImpl {
     })
   }
 
-  /// The signing keys on the database, expired ones included: the
-  /// auth server refuses those to requests, and their owners delete
-  /// them (its default `get_signing_key_owner_id` answers from this:
-  /// `DeleteSigningKey`, the create's pre-check, 404 when there is
-  /// none). Failing to query them is [authentication_failed].
+  /// The signing keys on the database, expired and disabled ones
+  /// included: [Self::get_signing_key] refuses those to requests,
+  /// and their owners delete them (the auth server's default
+  /// `get_signing_key_owner_id` answers from this: `DeleteSigningKey`,
+  /// the create's pre-check, 404 when there is none). Failing to
+  /// query them is [authentication_failed].
   fn find_signing_key(
     &self,
     public_key: String,
@@ -1473,6 +1525,38 @@ impl AuthImpl for KomodoAuthImpl {
         .await
         .map_err(authentication_failed)?;
       Ok(signing_key.map(signing_key::stored_signing_key))
+    })
+  }
+
+  /// The signing key of a request whose signature verified with
+  /// `public_key`: the auth server's check ([verify_signing_key]:
+  /// found, unexpired), then Komodo's own, the key enabled
+  /// (`UpdateSigningKey` disables and enables keys). Every refusal is
+  /// the same `401`, a disabled key's included
+  /// ([invalid_client_credentials]).
+  fn get_signing_key(
+    &self,
+    public_key: String,
+  ) -> DynFuture<mogh_error::Result<BoxAuthApiKey>> {
+    Box::pin(async move {
+      let signing_key = signing_key::find_signing_key(&public_key)
+        .await
+        .map_err(authentication_failed)?;
+      let stored = verify_signing_key(
+        signing_key
+          .as_ref()
+          .map(|key| signing_key::stored_signing_key(key.clone())),
+      )?;
+      if !signing_key.is_some_and(|key| key.enabled) {
+        return Err(invalid_client_credentials());
+      }
+      Ok(
+        AuthApiKey {
+          user_id: stored.user_id,
+          cidr_whitelist: stored.cidr_whitelist,
+        }
+        .into(),
+      )
     })
   }
 
@@ -1506,7 +1590,9 @@ mod tests {
         public_key: String::from("MCowBQYDK2VwAyEApublic"),
         user_id: owner.clone(),
         name: String::from("ci"),
+        enabled: true,
         created_at: 1,
+        updated_at: 1,
         expires,
         cidr_whitelist: vec![String::from("10.0.0.0/8")],
       })

@@ -64,7 +64,7 @@ impl Resolve<WriteArgs> for CreateServer {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Server> {
     let public_key = self
       .public_key
@@ -96,7 +96,7 @@ impl Resolve<WriteArgs> for CopyServer {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Server> {
     let public_key = self
       .public_key
@@ -142,7 +142,7 @@ impl Resolve<WriteArgs> for DeleteServer {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Server> {
     Ok(resource::delete::<Server>(&self.id, user).await?)
   }
@@ -162,7 +162,7 @@ impl Resolve<WriteArgs> for UpdateServer {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Server> {
     Ok(resource::update::<Server>(&self.id, self.config, user).await?)
   }
@@ -180,7 +180,7 @@ impl Resolve<WriteArgs> for RenameServer {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Update> {
     Ok(resource::rename::<Server>(&self.id, &self.name, user).await?)
   }
@@ -198,7 +198,7 @@ impl Resolve<WriteArgs> for CreateNetwork {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Update> {
     let server = get_check_permissions::<Server>(
       &self.server,

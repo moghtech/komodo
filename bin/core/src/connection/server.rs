@@ -289,6 +289,7 @@ async fn fix_server(
 ) -> anyhow::Result<()> {
   let args = WriteArgs {
     user: system_user().to_owned(),
+    authenticated_at: None,
   };
   // Fix public key if needed
   if server.info.public_key != public_key {
@@ -485,6 +486,7 @@ async fn create_server_maybe_builder(
 
   let args = WriteArgs {
     user: system_user().to_owned(),
+    authenticated_at: None,
   };
 
   let server = CreateServer {

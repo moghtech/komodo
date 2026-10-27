@@ -42,7 +42,7 @@ impl Resolve<WriteArgs> for CreateServiceUser {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateServiceUserResponse> {
     if !user.admin {
       return Err(
@@ -101,7 +101,7 @@ impl Resolve<WriteArgs> for UpdateServiceUserDescription {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateServiceUserDescriptionResponse> {
     if !user.admin {
       return Err(
@@ -159,7 +159,7 @@ impl Resolve<WriteArgs> for CreateApiKeyForServiceUser {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateApiKeyForServiceUserResponse> {
     if !user.admin {
       return Err(
@@ -207,7 +207,7 @@ impl Resolve<WriteArgs> for DeleteApiKeyForServiceUser {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<DeleteApiKeyForServiceUserResponse> {
     if !user.admin {
       return Err(
@@ -261,7 +261,7 @@ impl Resolve<WriteArgs> for CreateSigningKeyForServiceUser {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateSigningKeyForServiceUserResponse> {
     if !user.admin {
       return Err(
@@ -313,7 +313,7 @@ impl Resolve<WriteArgs> for DeleteSigningKeyForServiceUser {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<DeleteSigningKeyForServiceUserResponse> {
     if !user.admin {
       return Err(

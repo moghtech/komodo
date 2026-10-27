@@ -5351,8 +5351,19 @@ export interface ApiKey {
     user_id: string;
     /** Name associated with the api key for management */
     name: string;
+    /**
+     * Whether the api key authenticates requests. A disabled key is
+     * refused like an unknown one (`401`), and keeps its secret:
+     * `UpdateApiKey` enables it again.
+     */
+    enabled: boolean;
     /** Timestamp of key creation */
     created_at: I64;
+    /**
+     * Timestamp of the last update (`UpdateApiKey`), the creation
+     * time for a key never updated. `0` for a key from before 2.4.
+     */
+    updated_at?: I64;
     /** Expiry of key, or 0 if never expires */
     expires: I64;
     /**
@@ -5802,8 +5813,20 @@ export interface SigningKey {
     user_id: string;
     /** Name associated with the signing key for management */
     name: string;
+    /**
+     * Whether the signing key authenticates requests. A disabled key
+     * is refused like an unknown one (`401`): `UpdateSigningKey`
+     * enables it again.
+     */
+    enabled: boolean;
     /** Timestamp of key creation */
     created_at: I64;
+    /**
+     * Timestamp of the last update (`UpdateSigningKey`), the
+     * creation time for a key never updated. `0` for a key from
+     * before 2.4.
+     */
+    updated_at?: I64;
     /** Expiry of key, or 0 if never expires */
     expires: I64;
     /**
@@ -6183,6 +6206,8 @@ export interface SwarmQuerySpecifics {
     servers: string[];
 }
 export type SwarmQuery = ResourceQuery<SwarmQuerySpecifics>;
+/** The updated api key, without its secret. */
+export type UpdateApiKeyResponse = ApiKey;
 export type UpdateGitProviderAccountResponse = GitProviderAccount;
 export type UpdateImageRegistryAccountResponse = ImageRegistryAccount;
 export type UpdateOnboardingKeyResponse = OnboardingKey;
@@ -6191,6 +6216,8 @@ export type UpdatePermissionOnTargetResponse = NoData;
 export type UpdateProcedureResponse = Procedure;
 export type UpdateResourceMetaResponse = NoData;
 export type UpdateServiceUserDescriptionResponse = User;
+/** The updated signing key. */
+export type UpdateSigningKeyResponse = SigningKey;
 export type UpdateUserAdminResponse = NoData;
 export type UpdateUserBasePermissionsResponse = NoData;
 export type UpdateVariableDescriptionResponse = Variable;
@@ -11450,6 +11477,43 @@ export interface UpdateAlerter {
     config: _PartialAlerterConfig;
 }
 /**
+ * Update an api key: rename it (`name`), disable or enable it
+ * (`enabled`), or change its source ip whitelist
+ * (`cidr_whitelist`). Only the fields given change.
+ * Response: [UpdateApiKeyResponse].
+ *
+ * A user updates their own keys. An admin also updates a service
+ * user's keys. Any other key is refused (`403`), whether it exists
+ * or not.
+ *
+ * A disabled key is refused like an unknown one, and a connection
+ * opened with it (a terminal, the update stream) closes; enabling
+ * it brings it back, with the same key and secret. Enabling a key
+ * again, or a whitelist letting in addresses the stored one does
+ * not, needs, from a login session, a login within
+ * `reauthentication_window_seconds` (`403 Reauthentication
+ * required ...`, as creating a key does); api keys and signing
+ * keys pass, and disabling, narrowing and renaming never ask.
+ */
+export interface UpdateApiKey {
+    /** The api key to update (its `key`). */
+    key: string;
+    /**
+     * Rename the api key. Validated like the name `CreateApiKey`
+     * takes (at most 200 characters, `400` otherwise).
+     */
+    name?: string;
+    /** Whether the api key authenticates requests. */
+    enabled?: boolean;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests using this api key are accepted.
+     * Empty means all ips are allowed. Invalid entries are refused
+     * (`400`).
+     */
+    cidr_whitelist?: string[];
+}
+/**
  * Update the build at the given id, and return the updated build.
  * Response: [Build].
  *
@@ -11686,6 +11750,47 @@ export interface UpdateServiceUserDescription {
     username: string;
     /** A new description for the service user. */
     description: string;
+}
+/**
+ * Update a signing key: rename it (`name`), disable or enable it
+ * (`enabled`), or change its source ip whitelist
+ * (`cidr_whitelist`). Only the fields given change; the public key
+ * can't: create another key. Response: [UpdateSigningKeyResponse].
+ *
+ * A user updates their own keys. An admin also updates a service
+ * user's keys. Any other key is refused (`403`), whether it exists
+ * or not.
+ *
+ * A disabled key is refused like an unknown one, and a connection
+ * opened with it (a terminal, the update stream) closes; enabling
+ * it brings it back. Enabling a key again, or a whitelist letting
+ * in addresses the stored one does not, needs, from a login
+ * session, a login within `reauthentication_window_seconds` (`403
+ * Reauthentication required ...`, as creating a key does); api
+ * keys and signing keys pass, and disabling, narrowing and renaming
+ * never ask.
+ */
+export interface UpdateSigningKey {
+    /**
+     * The signing key to update (its `public_key`, base64 spki der
+     * as listed).
+     */
+    public_key: string;
+    /**
+     * Rename the signing key. Validated like the name
+     * `CreateSigningKey` takes (at most 200 characters, `400`
+     * otherwise).
+     */
+    name?: string;
+    /** Whether the signing key authenticates requests. */
+    enabled?: boolean;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests signed with this key are accepted.
+     * Empty means all ips are allowed. Invalid entries are refused
+     * (`400`).
+     */
+    cidr_whitelist?: string[];
 }
 /**
  * Update the stack at the given id, and return the updated stack.
@@ -12952,6 +13057,12 @@ export type WriteRequest = {
 } | {
     type: "DeleteSigningKeyForServiceUser";
     params: DeleteSigningKeyForServiceUser;
+} | {
+    type: "UpdateApiKey";
+    params: UpdateApiKey;
+} | {
+    type: "UpdateSigningKey";
+    params: UpdateSigningKey;
 } | {
     type: "CreateUserGroup";
     params: CreateUserGroup;

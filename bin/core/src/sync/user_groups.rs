@@ -389,6 +389,7 @@ pub async fn run_updates(
     })
     .resolve(&WriteArgs {
       user: sync_user().to_owned(),
+      authenticated_at: None,
     })
     .await
     {
@@ -502,6 +503,7 @@ pub async fn run_deletes(to_delete: Vec<DeleteItem>) -> Option<Log> {
     if let Err(e) = (DeleteUserGroup { id: user_group.id })
       .resolve(&WriteArgs {
         user: sync_user().to_owned(),
+        authenticated_at: None,
       })
       .await
     {
@@ -542,6 +544,7 @@ async fn set_users(
   })
   .resolve(&WriteArgs {
     user: sync_user().to_owned(),
+    authenticated_at: None,
   })
   .await
   {
@@ -574,6 +577,7 @@ async fn set_everyone(
   })
   .resolve(&WriteArgs {
     user: sync_user().to_owned(),
+    authenticated_at: None,
   })
   .await
   {
@@ -611,6 +615,7 @@ async fn run_update_all(
     })
     .resolve(&WriteArgs {
       user: sync_user().to_owned(),
+      authenticated_at: None,
     })
     .await
     {
@@ -651,6 +656,7 @@ async fn run_update_permissions(
     })
     .resolve(&WriteArgs {
       user: sync_user().to_owned(),
+      authenticated_at: None,
     })
     .await
     {

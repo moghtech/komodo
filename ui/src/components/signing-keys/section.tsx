@@ -1,15 +1,66 @@
 import { ICONS } from "@/lib/icons";
-import { Section, SectionProps, useManageAuth } from "mogh_ui";
+import {
+  CopyButton,
+  CredentialKeysTable,
+  type CredentialKey,
+  type CredentialKeyColumn,
+  Section,
+  SectionProps,
+  credentialNameError,
+  publicKeyExcerpt,
+  useManageAuth,
+} from "mogh_ui";
 import NewSigningKey from "./new";
-import SigningKeysTable from "./table";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
-import { Box, Text } from "@mantine/core";
+import { Group, Text, Tooltip } from "@mantine/core";
+import { Types } from "komodo_client";
+import { useMemo } from "react";
 
 export interface SigningKeysSectionProps extends SectionProps {
   /** For service user signing keys */
   userId?: string;
 }
+
+/** A signing key as the shared table lists it: named by its public
+ * key. */
+type SigningKeyRow = CredentialKey & { public_key: string };
+
+function signingKeyRow(key: Types.SigningKey): SigningKeyRow {
+  return {
+    id: key.public_key,
+    public_key: key.public_key,
+    name: key.name,
+    enabled: key.enabled,
+    expires_at: key.expires,
+    cidr_whitelist: key.cidr_whitelist,
+    created_at: key.created_at,
+    updated_at: key.updated_at,
+  };
+}
+
+/** The public key: an excerpt telling the keys apart, the whole key
+ * on hover and to copy. */
+const PUBLIC_KEY_COLUMN: CredentialKeyColumn<SigningKeyRow> = {
+  header: "Public Key",
+  id: "public_key",
+  accessorKey: "public_key",
+  cell: ({ row }) => (
+    <Group gap="xs" wrap="nowrap">
+      <Tooltip label={row.original.public_key} openDelay={500} ff="monospace">
+        <Text ff="monospace" fz="sm">
+          {publicKeyExcerpt(row.original.public_key)}
+        </Text>
+      </Tooltip>
+      <CopyButton content={row.original.public_key} label="public key" />
+    </Group>
+  ),
+};
+
+/** Komodo's keys may go unnamed (`km create signing-key` without a
+ * name), so a rename may clear the name too. */
+const nameError = (name: string) =>
+  credentialNameError(name, { required: false });
 
 /** The user's signing keys: Ed25519 key pairs whose private key
  * signs each request (`km`, the Rust client), where Core only keeps
@@ -27,24 +78,18 @@ export default function SigningKeysSection({
       : {},
   );
   const inv = useInvalidate();
-  const { mutate: regularDelete, isPending: regularPending } = useManageAuth(
-    "DeleteSigningKey",
-    {
-      onSuccess: () => {
-        inv(["ListSigningKeys"]);
-        notifications.show({ message: "Signing key deleted.", color: "green" });
-      },
-    },
-  );
-  const { mutate: serviceDelete, isPending: servicePending } = useWrite(
+  const refresh = () =>
+    inv(userId ? ["ListSigningKeysForServiceUser"] : ["ListSigningKeys"]);
+  const { mutateAsync: updateKey } = useWrite("UpdateSigningKey", {
+    onSuccess: refresh,
+  });
+  // The user's own keys are deleted over the auth api, a service
+  // user's by the admin's write request.
+  const { mutateAsync: regularDelete } = useManageAuth("DeleteSigningKey");
+  const { mutateAsync: serviceDelete } = useWrite(
     "DeleteSigningKeyForServiceUser",
-    {
-      onSuccess: () => {
-        inv(["ListSigningKeysForServiceUser"]);
-        notifications.show({ message: "Signing key deleted.", color: "green" });
-      },
-    },
   );
+  const rows = useMemo(() => keys?.map(signingKeyRow), [keys]);
   return (
     <Section
       isPending={isPending}
@@ -58,24 +103,34 @@ export default function SigningKeysSection({
           sent; Komodo keeps only the public key.
         </Text>
       }
-      titleRight={
-        <Box ml="md">
-          <NewSigningKey userId={userId} />
-        </Box>
-      }
       withBorder
       {...sectionProps}
     >
-      {keys && (
-        <SigningKeysTable
+      {rows && (
+        <CredentialKeysTable
+          entity="Signing Key"
+          tableKey={userId ? "service-user-signing-keys" : "signing-keys"}
           noBorder
-          keys={keys}
-          onDelete={(public_key) =>
-            userId
-              ? serviceDelete({ public_key })
-              : regularDelete({ public_key })
+          data={rows}
+          keyColumn={PUBLIC_KEY_COLUMN}
+          nameError={nameError}
+          label={(key) => key.name || publicKeyExcerpt(key.public_key)}
+          update={({ id, ...changes }) =>
+            updateKey({ public_key: id, ...changes })
           }
-          deletePending={userId ? servicePending : regularPending}
+          onDelete={async (publicKeys) => {
+            for (const public_key of publicKeys) {
+              await (userId
+                ? serviceDelete({ public_key })
+                : regularDelete({ public_key }));
+            }
+            notifications.show({
+              message: `Deleted ${publicKeys.length} signing key${publicKeys.length === 1 ? "" : "s"}.`,
+              color: "green",
+            });
+            refresh();
+          }}
+          create={<NewSigningKey userId={userId} />}
         />
       )}
     </Section>

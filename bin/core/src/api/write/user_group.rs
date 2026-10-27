@@ -40,7 +40,7 @@ impl Resolve<WriteArgs> for CreateUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(
@@ -91,7 +91,7 @@ impl Resolve<WriteArgs> for RenameUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(
@@ -133,7 +133,7 @@ impl Resolve<WriteArgs> for DeleteUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(
@@ -179,7 +179,7 @@ impl Resolve<WriteArgs> for AddUserToUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     change_membership(
       admin,
@@ -203,7 +203,7 @@ impl Resolve<WriteArgs> for RemoveUserFromUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     change_membership(
       admin,
@@ -292,7 +292,7 @@ impl Resolve<WriteArgs> for SetUsersInUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(
@@ -370,7 +370,7 @@ impl Resolve<WriteArgs> for SetEveryoneUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(

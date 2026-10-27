@@ -394,7 +394,10 @@ impl Resolve<ExecuteArgs> for RunBuild {
     if let Err(e) = (RefreshBuildCache {
       build: build.name.clone(),
     })
-    .resolve(&WriteArgs { user: user.clone() })
+    .resolve(&WriteArgs {
+      user: user.clone(),
+      authenticated_at: None,
+    })
     .await
     {
       // A failed cache refresh doesn't fail the build,

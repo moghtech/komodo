@@ -37,7 +37,7 @@ impl Resolve<WriteArgs> for CreateVariable {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateVariableResponse> {
     if !user.admin {
       return Err(
@@ -105,7 +105,7 @@ impl Resolve<WriteArgs> for UpdateVariableValue {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateVariableValueResponse> {
     if !user.admin {
       return Err(
@@ -187,7 +187,7 @@ impl Resolve<WriteArgs> for UpdateVariableDescription {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateVariableDescriptionResponse> {
     if !user.admin {
       return Err(
@@ -221,7 +221,7 @@ impl Resolve<WriteArgs> for UpdateVariableIsSecret {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateVariableIsSecretResponse> {
     if !user.admin {
       return Err(
@@ -281,7 +281,7 @@ impl Resolve<WriteArgs> for DeleteVariable {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<DeleteVariableResponse> {
     if !user.admin {
       return Err(

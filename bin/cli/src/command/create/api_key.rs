@@ -105,12 +105,15 @@ fn new_api_key(
     secret,
     hashed_secret,
   } = generate_api_key_parts()?;
+  let created_at = komodo_timestamp();
   let api_key = ApiKey {
     name,
     user_id,
     key,
     secret: hashed_secret,
-    created_at: komodo_timestamp(),
+    enabled: true,
+    created_at,
+    updated_at: created_at,
     expires,
     cidr_whitelist: Default::default(),
   };

@@ -368,6 +368,7 @@ async fn ensure_first_server_and_builder() {
   })
   .resolve(&WriteArgs {
     user: system_user().to_owned(),
+    authenticated_at: None,
   })
   .await
   {
@@ -397,6 +398,7 @@ async fn ensure_first_server_and_builder() {
   })
   .resolve(&WriteArgs {
     user: system_user().to_owned(),
+    authenticated_at: None,
   })
   .await
   {
@@ -502,6 +504,7 @@ async fn ensure_init_user_and_resources() {
 
   let write_args = WriteArgs {
     user: system_user().to_owned(),
+    authenticated_at: None,
   };
 
   // Create default 'system' tag

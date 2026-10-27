@@ -41,7 +41,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateOnboardingKeyResponse> {
     if !admin.admin {
       return Err(
@@ -133,7 +133,7 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateOnboardingKeyResponse> {
     if !admin.admin {
       return Err(
@@ -229,7 +229,7 @@ impl Resolve<WriteArgs> for DeleteOnboardingKey {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<DeleteOnboardingKeyResponse> {
     if !admin.admin {
       return Err(

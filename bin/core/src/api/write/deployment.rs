@@ -62,7 +62,7 @@ impl Resolve<WriteArgs> for CreateDeployment {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Deployment> {
     resource::create::<Deployment>(
       &self.name,
@@ -86,7 +86,7 @@ impl Resolve<WriteArgs> for CopyDeployment {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Deployment> {
     let Deployment { config, .. } =
       get_check_permissions::<Deployment>(
@@ -117,7 +117,7 @@ impl Resolve<WriteArgs> for CreateDeploymentFromContainer {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Deployment> {
     let server = get_check_permissions::<Server>(
       &self.server,
@@ -218,7 +218,7 @@ impl Resolve<WriteArgs> for DeleteDeployment {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Deployment> {
     Ok(resource::delete::<Deployment>(&self.id, user).await?)
   }
@@ -236,7 +236,7 @@ impl Resolve<WriteArgs> for UpdateDeployment {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Deployment> {
     // If the update changes image,
     // also update the stored latest image digest.
@@ -260,6 +260,7 @@ impl Resolve<WriteArgs> for UpdateDeployment {
         })
         .resolve(&WriteArgs {
           user: system_user().to_owned(),
+          authenticated_at: None,
         })
         .await;
       });
@@ -281,7 +282,7 @@ impl Resolve<WriteArgs> for RenameDeployment {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Update> {
     let deployment = get_check_permissions::<Deployment>(
       &self.id,
@@ -476,7 +477,7 @@ impl Resolve<WriteArgs> for CheckDeploymentForUpdate {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Self::Response> {
     // Even though this is a write request, this doesn't change any config. Anyone that can execute the
     // deployment should be able to do this.
@@ -763,7 +764,7 @@ impl Resolve<WriteArgs> for BatchCheckDeploymentForUpdate {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let all_tags = if self.tags.is_empty() {
       vec![]

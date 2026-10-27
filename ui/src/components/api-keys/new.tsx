@@ -4,7 +4,7 @@ import { Button, Group, Modal, Stack, Text, TextInput } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { useState } from "react";
-import { RevealOnce, useManageAuth } from "mogh_ui";
+import { CidrWhitelistInput, RevealOnce, useManageAuth } from "mogh_ui";
 import ExpirySelect from "@/components/expiry-select";
 import { API_KEY_EXPIRY_DAYS, ExpiryDays, expiresAt } from "@/lib/expiry";
 
@@ -17,6 +17,7 @@ export default function NewApiKey({ userId }: { userId?: string }) {
   const [opened, { open, close: _close }] = useDisclosure();
   const [name, setName] = useState("");
   const [expires, setExpires] = useState<ExpiryDays>(90);
+  const [cidrWhitelist, setCidrWhitelist] = useState<string[]>([]);
   const [created, setCreated] = useState<Types.CreateApiKeyResponse>();
   const invalidate = useInvalidate();
   const { mutate: regularCreate, isPending: regularPending } = useManageAuth(
@@ -41,6 +42,7 @@ export default function NewApiKey({ userId }: { userId?: string }) {
     const data = {
       name,
       expires: expiresAt(expires),
+      cidr_whitelist: cidrWhitelist,
     };
     if (userId) {
       serviceCreate({
@@ -55,6 +57,7 @@ export default function NewApiKey({ userId }: { userId?: string }) {
   const close = () => {
     setName("");
     setExpires(90);
+    setCidrWhitelist([]);
     setCreated(undefined);
     _close();
   };
@@ -88,6 +91,13 @@ export default function NewApiKey({ userId }: { userId?: string }) {
                 options={API_KEY_EXPIRY_DAYS}
                 value={expires}
                 onChange={setExpires}
+              />
+
+              <CidrWhitelistInput
+                label="Source IP whitelist"
+                description="CIDR ranges or ips the key is accepted from. Empty allows all ips."
+                value={cidrWhitelist}
+                onChange={setCidrWhitelist}
               />
 
               <Group justify="end">

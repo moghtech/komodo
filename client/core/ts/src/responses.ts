@@ -319,6 +319,8 @@ export type WriteResponses = {
   DeleteApiKeyForServiceUser: Types.DeleteApiKeyForServiceUserResponse;
   CreateSigningKeyForServiceUser: Types.CreateSigningKeyForServiceUserResponse;
   DeleteSigningKeyForServiceUser: Types.DeleteSigningKeyForServiceUserResponse;
+  UpdateApiKey: Types.UpdateApiKeyResponse;
+  UpdateSigningKey: Types.UpdateSigningKeyResponse;
 
   // ==== USER GROUP ====
   CreateUserGroup: Types.UserGroup;

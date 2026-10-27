@@ -77,7 +77,7 @@ impl Resolve<WriteArgs> for CreateStack {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Stack> {
     resource::create::<Stack>(&self.name, self.config, None, user)
       .await
@@ -96,7 +96,7 @@ impl Resolve<WriteArgs> for CopyStack {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Stack> {
     let mut source = get_check_permissions::<Stack>(
       &self.id,
@@ -140,7 +140,7 @@ impl Resolve<WriteArgs> for DeleteStack {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Stack> {
     Ok(resource::delete::<Stack>(&self.id, user).await?)
   }
@@ -160,7 +160,7 @@ impl Resolve<WriteArgs> for UpdateStack {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Stack> {
     let compose_update = self.config.linked_repo.is_some()
       || self.config.repo.is_some()
@@ -180,6 +180,7 @@ impl Resolve<WriteArgs> for UpdateStack {
         })
         .resolve(&WriteArgs {
           user: system_user().to_owned(),
+          authenticated_at: None,
         })
         .await;
       });
@@ -201,7 +202,7 @@ impl Resolve<WriteArgs> for RenameStack {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Update> {
     Ok(resource::rename::<Stack>(&self.id, &self.name, user).await?)
   }
@@ -219,7 +220,7 @@ impl Resolve<WriteArgs> for WriteStackFileContents {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Update> {
     let WriteStackFileContents {
       stack,
@@ -279,6 +280,7 @@ impl Resolve<WriteArgs> for WriteStackFileContents {
       })
       .resolve(&WriteArgs {
         user: system_user().to_owned(),
+        authenticated_at: None,
       })
       .await;
     });
@@ -333,6 +335,7 @@ async fn write_stack_file_contents_on_host(
   if let Err(e) = (RefreshStackCache { stack: stack.id })
     .resolve(&WriteArgs {
       user: stack_user().to_owned(),
+      authenticated_at: None,
     })
     .await
     .map_err(|e| e.error)
@@ -459,6 +462,7 @@ async fn write_stack_file_contents_git(
   if let Err(e) = (RefreshStackCache { stack: stack.id })
     .resolve(&WriteArgs {
       user: stack_user().to_owned(),
+      authenticated_at: None,
     })
     .await
     .map_err(|e| e.error)
@@ -481,7 +485,7 @@ async fn write_stack_file_contents_git(
 impl Resolve<WriteArgs> for RefreshStackCache {
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<NoData> {
     // Even though this is a write request, this doesn't change any config. Anyone that can execute the
     // stack should be able to do this.
@@ -507,7 +511,7 @@ impl Resolve<WriteArgs> for CheckStackForUpdate {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Self::Response> {
     // Even though this is a write request, this doesn't change any config. Anyone that can execute the
     // stack should be able to do this.
@@ -681,6 +685,7 @@ pub async fn check_stack_for_update_inner(
     })
     .resolve(&WriteArgs {
       user: system_user().to_owned(),
+      authenticated_at: None,
     })
     .await
     .map_err(|e| e.error)
@@ -1061,7 +1066,7 @@ impl Resolve<WriteArgs> for BatchCheckStackForUpdate {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let all_tags = if self.tags.is_empty() {
       vec![]

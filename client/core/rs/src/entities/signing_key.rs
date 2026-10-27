@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use super::I64;
+use super::{I64, default_true};
 
 /// A key pair a user signs requests with (the auth api's
 /// `CreateSigningKey`), an Ed25519 pair. The user keeps the private
@@ -32,8 +32,20 @@ pub struct SigningKey {
   /// Name associated with the signing key for management
   pub name: String,
 
+  /// Whether the signing key authenticates requests. A disabled key
+  /// is refused like an unknown one (`401`): `UpdateSigningKey`
+  /// enables it again.
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+
   /// Timestamp of key creation
   pub created_at: I64,
+
+  /// Timestamp of the last update (`UpdateSigningKey`), the
+  /// creation time for a key never updated. `0` for a key from
+  /// before 2.4.
+  #[serde(default)]
+  pub updated_at: I64,
 
   /// Expiry of key, or 0 if never expires
   pub expires: I64,

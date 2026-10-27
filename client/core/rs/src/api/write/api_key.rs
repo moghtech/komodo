@@ -3,7 +3,7 @@ use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::entities::{I64, NoData};
+use crate::entities::{I64, NoData, api_key::ApiKey};
 
 use super::KomodoWriteRequest;
 
@@ -76,3 +76,64 @@ pub struct DeleteApiKeyForServiceUser {
 
 #[typeshare]
 pub type DeleteApiKeyForServiceUserResponse = NoData;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/UpdateApiKey",
+  description = "Update an api key: rename it, disable or enable it, or change its source ip whitelist.",
+  request_body(content = UpdateApiKey),
+  responses(
+    (status = 200, description = "The updated api key", body = UpdateApiKeyResponse),
+    (status = 400, description = "Invalid name or whitelist entry", body = mogh_error::Serror),
+    (status = 403, description = "Not a key the caller manages, or reauthentication required", body = mogh_error::Serror),
+  ),
+)]
+pub fn update_api_key() {}
+
+/// Update an api key: rename it (`name`), disable or enable it
+/// (`enabled`), or change its source ip whitelist
+/// (`cidr_whitelist`). Only the fields given change.
+/// Response: [UpdateApiKeyResponse].
+///
+/// A user updates their own keys. An admin also updates a service
+/// user's keys. Any other key is refused (`403`), whether it exists
+/// or not.
+///
+/// A disabled key is refused like an unknown one, and a connection
+/// opened with it (a terminal, the update stream) closes; enabling
+/// it brings it back, with the same key and secret. Enabling a key
+/// again, or a whitelist letting in addresses the stored one does
+/// not, needs, from a login session, a login within
+/// `reauthentication_window_seconds` (`403 Reauthentication
+/// required ...`, as creating a key does); api keys and signing
+/// keys pass, and disabling, narrowing and renaming never ask.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(KomodoWriteRequest)]
+#[response(UpdateApiKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct UpdateApiKey {
+  /// The api key to update (its `key`).
+  pub key: String,
+  /// Rename the api key. Validated like the name `CreateApiKey`
+  /// takes (at most 200 characters, `400` otherwise).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  /// Whether the api key authenticates requests.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub enabled: Option<bool>,
+  /// Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+  /// from which requests using this api key are accepted.
+  /// Empty means all ips are allowed. Invalid entries are refused
+  /// (`400`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cidr_whitelist: Option<Vec<String>>,
+}
+
+/// The updated api key, without its secret.
+#[typeshare]
+pub type UpdateApiKeyResponse = ApiKey;

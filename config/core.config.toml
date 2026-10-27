@@ -401,7 +401,9 @@ jwt_ttl = "1-day"
 ## changes to their own user's logins, whatever this is set to.
 ## Admin writes minting lasting credentials (CreateServiceUser,
 ## CreateApiKeyForServiceUser, CreateLocalUser, CreateOnboardingKey) need the
-## same recent login when made with a login token. API keys and Actions make them as before.
+## same recent login when made with a login token, and so do UpdateApiKey /
+## UpdateSigningKey enabling a key again or widening its cidr_whitelist.
+## API keys and Actions make them as before.
 ## A token from token exchange (`/auth/token`, `ExchangeExternalForJwt`) counts
 ## from when the provider authenticated the user (its `auth_time`, else its `iat`),
 ## not from the exchange. Providers with single sign-on can issue fresh tokens for

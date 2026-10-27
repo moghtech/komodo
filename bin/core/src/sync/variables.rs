@@ -227,6 +227,7 @@ pub async fn run_updates(
     })
     .resolve(&WriteArgs {
       user: sync_user().to_owned(),
+      authenticated_at: None,
     })
     .await
     {
@@ -282,6 +283,7 @@ pub async fn run_updates(
       })
       .resolve(&WriteArgs {
         user: sync_user().to_owned(),
+        authenticated_at: None,
       })
       .await
       {
@@ -308,6 +310,7 @@ pub async fn run_updates(
       })
       .resolve(&WriteArgs {
         user: sync_user().to_owned(),
+        authenticated_at: None,
       })
       .await
       {
@@ -359,6 +362,7 @@ pub async fn run_deletes(to_delete: Vec<String>) -> Option<Log> {
     })
     .resolve(&WriteArgs {
       user: sync_user().to_owned(),
+      authenticated_at: None,
     })
     .await
     {
@@ -399,6 +403,7 @@ async fn update_variable_is_secret(
   })
   .resolve(&WriteArgs {
     user: sync_user().to_owned(),
+    authenticated_at: None,
   })
   .await
   {

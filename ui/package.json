@@ -15,13 +15,13 @@
     "lint:fix": "lint/node_modules/.bin/eslint --fix src"
   },
   "dependencies": {
-    "@mantine/core": "^9.7.3",
-    "@mantine/form": "^9.7.3",
-    "@mantine/hooks": "^9.7.3",
-    "@mantine/notifications": "^9.7.3",
-    "@mantine/spotlight": "^9.7.3",
+    "@mantine/core": "^9.7.4",
+    "@mantine/form": "^9.7.4",
+    "@mantine/hooks": "^9.7.4",
+    "@mantine/notifications": "^9.7.4",
+    "@mantine/spotlight": "^9.7.4",
     "@monaco-editor/react": "^4.7.0",
-    "@tanstack/react-query": "^5.104.4",
+    "@tanstack/react-query": "^5.105.0",
     "@tanstack/react-table": "^9.3.1",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
@@ -30,10 +30,10 @@
     "jotai-family": "^1.1.0",
     "jotai-location": "^0.6.2",
     "komodo_client": "file:../client/core/ts",
-    "lucide-react": "^1.59.0",
+    "lucide-react": "^1.62.0",
     "mogh_auth_client": "^8.0.0",
     "mogh_supporter": "^1.1.0",
-    "mogh_ui": "^4.1.0",
+    "mogh_ui": "^4.3.0",
     "monaco-editor": "^0.57.0",
     "monaco-yaml": "^5.5.1",
     "react": "^19.3.1",
@@ -53,12 +53,12 @@
     "@types/shell-quote": "^1.7.5",
     "@vitejs/plugin-react": "^6.1.2",
     "esbuild": "^0.28.2",
-    "postcss": "^8.5.31",
+    "postcss": "^8.5.32",
     "postcss-preset-mantine": "^1.18.0",
     "postcss-simple-vars": "^7.0.1",
-    "sass-embedded": "^1.105.2",
+    "sass-embedded": "^1.106.1",
     "typescript": "^7.0.2",
-    "vite": "^8.3.4"
+    "vite": "^8.3.5"
   },
   "engines": {
     "node": ">=26"

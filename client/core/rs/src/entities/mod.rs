@@ -157,6 +157,12 @@ pub(crate) fn default_webhook_enabled() -> bool {
   true
 }
 
+/// The default of a flag a record from before the field existed is
+/// read with (eg. an api key's `enabled`).
+pub(crate) fn default_true() -> bool {
+  true
+}
+
 pub fn optional_string(string: impl Into<String>) -> Option<String> {
   let string = string.into();
   if string.is_empty() {

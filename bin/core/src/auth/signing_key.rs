@@ -17,7 +17,9 @@ use mogh_auth_client::api::manage::CreateApiKey;
 use mogh_auth_server::api_key::StoredSigningKey;
 
 use crate::{
-  helpers::status::conflict_on_duplicate, state::db_client,
+  auth::api_key::{expiry_description, whitelist_description},
+  helpers::status::conflict_on_duplicate,
+  state::db_client,
 };
 
 /// Stores a new signing key of the user, as the auth server's
@@ -32,15 +34,26 @@ pub async fn create_signing_key(
   }: CreateApiKey,
   public_key: String,
 ) -> anyhow::Result<SigningKey> {
+  let created_at = komodo_timestamp();
   let signing_key = SigningKey {
     public_key,
     user_id,
     name,
-    created_at: komodo_timestamp(),
+    enabled: true,
+    created_at,
+    updated_at: created_at,
     expires: expires as i64,
     cidr_whitelist,
   };
   insert_signing_key(&signing_key).await?;
+  info!(
+    "Created signing key '{}' ({}) for user {}: {}, {}",
+    signing_key.name,
+    signing_key.public_key,
+    signing_key.user_id,
+    expiry_description(signing_key.expires),
+    whitelist_description(&signing_key.cidr_whitelist),
+  );
   Ok(signing_key)
 }
 
@@ -76,13 +89,14 @@ pub async fn find_signing_key(
     .context("Failed to query database for signing key")
 }
 
-/// Whether the signing key still authenticates: not expired, by the
-/// auth server's rule (`expires` unix ms, `0` never, a negative one
-/// long expired), for a connection opened with it
+/// Whether the signing key still authenticates: enabled, and not
+/// expired by the auth server's rule (`expires` unix ms, `0` never,
+/// a negative one long expired), for a connection opened with it
 /// ([super::check_credential]).
 pub fn usable(signing_key: &SigningKey) -> bool {
   let expires = stored_signing_key(signing_key.clone()).expires;
-  expires == 0 || expires > komodo_timestamp() as u64
+  signing_key.enabled
+    && (expires == 0 || expires > komodo_timestamp() as u64)
 }
 
 /// The signing key as the auth server authenticates it. `expires`
@@ -98,14 +112,21 @@ pub fn stored_signing_key(
   }
 }
 
+/// Deletes the signing key, logging whose it was.
 pub async fn delete_signing_key(
   public_key: &str,
 ) -> anyhow::Result<()> {
-  db_client()
+  let deleted = db_client()
     .signing_keys
-    .delete_one(doc! { "public_key": public_key })
+    .find_one_and_delete(doc! { "public_key": public_key })
     .await
     .context("Failed to delete signing key from database")?;
+  if let Some(signing_key) = deleted {
+    info!(
+      "Deleted signing key '{}' ({}) of user {}",
+      signing_key.name, signing_key.public_key, signing_key.user_id
+    );
+  }
   Ok(())
 }
 
@@ -121,7 +142,9 @@ mod tests {
       public_key: String::from("MCowBQYDK2VwAyEApublic"),
       user_id: String::from("user"),
       name: String::from("terraform"),
+      enabled: true,
       created_at: 1,
+      updated_at: 1,
       expires,
       cidr_whitelist: vec![String::from("10.0.0.0/8")],
     };
@@ -136,5 +159,9 @@ mod tests {
     assert!(usable(&signing_key(komodo_timestamp() + 60_000)));
     assert!(!usable(&signing_key(komodo_timestamp() - 1)));
     assert!(!usable(&signing_key(-5)));
+    // A disabled key stops its connections too, whatever its expiry.
+    let mut disabled = signing_key(0);
+    disabled.enabled = false;
+    assert!(!usable(&disabled));
   }
 }

@@ -230,6 +230,11 @@ login provider and trusted issuer management). Like api keys, they have no login
 [account requests](#reauthentication-and-login-records), creating other signing keys included: a leaked key can't mint its
 replacement. Deleting a user deletes their signing keys.
 
+Like api keys, signing keys are managed in place from the profile page (and a service user's page): renamed, **disabled
+and enabled again**, and held to source ips ([`UpdateApiKey` / `UpdateSigningKey`](../ecosystem/api.md#managing-keys)).
+A disabled key is refused like an unknown one, and a terminal or update stream opened with it closes, until it is enabled
+again: the key stays, so a leaked key can be cut off and a paused automation resumed without handing out a new one.
+
 ## Reauthentication and Login Records
 
 Requests which change how a user can log in (password, username, 2FA, linked logins, api keys, signing keys),
@@ -241,7 +246,9 @@ Api keys and signing keys have no login, so they can never make these changes to
 Admins minting **lasting credentials** with a login token need a recent login too: `CreateServiceUser`,
 `CreateApiKeyForServiceUser`, `CreateSigningKeyForServiceUser`, `CreateLocalUser` and `CreateOnboardingKey` answer an older session with
 `403 Reauthentication required`, so a stolen or forgotten admin session can't mint a credential which outlives it.
-Api keys, signing keys and Action runs, which have no login, make them as before.
+Api keys, signing keys and Action runs, which have no login, make them as before. So does widening what an existing key
+lets in: `UpdateApiKey` / `UpdateSigningKey` enabling a disabled key again, or letting addresses into its `cidr_whitelist`
+the stored one does not. Disabling a key, narrowing its whitelist and renaming it never ask.
 
 A token from [token exchange](#token-exchange) (`/auth/token`, or `ExchangeExternalForJwt` without 2FA) counts as a login
 **when the provider authenticated the user**: the provider token's `auth_time`, else its `iat`, not the time of the exchange.

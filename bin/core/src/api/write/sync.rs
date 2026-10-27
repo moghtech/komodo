@@ -55,7 +55,7 @@ impl Resolve<WriteArgs> for CreateResourceSync {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<ResourceSync> {
     resource::create::<ResourceSync>(
       &self.name,
@@ -79,7 +79,7 @@ impl Resolve<WriteArgs> for CopyResourceSync {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<ResourceSync> {
     let mut source = get_check_permissions::<ResourceSync>(
       &self.id,
@@ -113,7 +113,7 @@ impl Resolve<WriteArgs> for DeleteResourceSync {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<ResourceSync> {
     Ok(resource::delete::<ResourceSync>(&self.id, user).await?)
   }
@@ -133,7 +133,7 @@ impl Resolve<WriteArgs> for UpdateResourceSync {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<ResourceSync> {
     Ok(
       resource::update::<ResourceSync>(&self.id, self.config, user)
@@ -154,7 +154,7 @@ impl Resolve<WriteArgs> for RenameResourceSync {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Update> {
     Ok(
       resource::rename::<ResourceSync>(&self.id, &self.name, user)
@@ -433,7 +433,7 @@ impl Resolve<WriteArgs> for CommitSync {
     self,
     args: &WriteArgs,
   ) -> mogh_error::Result<Update> {
-    let WriteArgs { user } = args;
+    let WriteArgs { user, .. } = args;
 
     let sync = get_check_permissions::<entities::sync::ResourceSync>(
       &self.sync,
@@ -704,7 +704,7 @@ async fn commit_git_sync(
 impl Resolve<WriteArgs> for RefreshResourceSyncPending {
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<ResourceSync> {
     // Even though this is a write request, this doesn't change any config. Anyone that can execute the
     // sync should be able to do this.

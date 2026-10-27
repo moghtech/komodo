@@ -50,7 +50,7 @@ impl Resolve<WriteArgs> for CreateTerminal {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Terminal> {
     match self.target.clone() {
       TerminalTarget::Server { server } => {
@@ -172,7 +172,7 @@ impl Resolve<WriteArgs> for DeleteTerminal {
   )]
   async fn resolve(
     mut self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<NoData> {
     let server = match &mut self.target {
       TerminalTarget::Server { server } => {
@@ -252,7 +252,7 @@ impl Resolve<WriteArgs> for DeleteAllTerminals {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<NoData> {
     let server = get_check_permissions::<Server>(
       &self.server,
@@ -285,7 +285,7 @@ impl Resolve<WriteArgs> for BatchDeleteAllTerminals {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let all_tags = if self.query.tags.is_empty() {
       vec![]

@@ -137,11 +137,14 @@ fn new_signing_key(
       (pair.public.into_inner(), Some(pair.private.into_inner()))
     }
   };
+  let created_at = komodo_timestamp();
   let signing_key = SigningKey {
     public_key,
     user_id,
     name,
-    created_at: komodo_timestamp(),
+    enabled: true,
+    created_at,
+    updated_at: created_at,
     expires,
     cidr_whitelist: Default::default(),
   };

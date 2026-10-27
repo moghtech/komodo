@@ -1,10 +1,6 @@
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  publicKeyError,
-  publicKeyValue,
-  signingKeySnippet,
-} from "@/lib/signing-key";
+import { signingKeySnippet } from "@/lib/signing-key";
 import {
   Button,
   Code,
@@ -18,7 +14,15 @@ import {
 import { useDisclosure } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { useState } from "react";
-import { CopyButton, RevealOnce, useManageAuth } from "mogh_ui";
+import {
+  CidrWhitelistInput,
+  CopyButton,
+  RevealOnce,
+  publicKeyError,
+  publicKeyHints,
+  publicKeyValue,
+  useManageAuth,
+} from "mogh_ui";
 import ExpirySelect from "@/components/expiry-select";
 import { API_KEY_EXPIRY_DAYS, ExpiryDays, expiresAt } from "@/lib/expiry";
 
@@ -26,6 +30,10 @@ export interface NewSigningKeyProps {
   /** For service user signing keys */
   userId?: string;
 }
+
+/** What to do about a pasted key which can't be used, naming the
+ * key file the docs' openssl commands write. */
+const KEY_HINTS = publicKeyHints("komodo.key");
 
 /** Creates a signing key over the auth api (the user's own), or
  * `CreateSigningKeyForServiceUser` (an admin, for a service user).
@@ -36,6 +44,7 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
   const [opened, { open, close: _close }] = useDisclosure();
   const [name, setName] = useState("");
   const [expires, setExpires] = useState<ExpiryDays>(90);
+  const [cidrWhitelist, setCidrWhitelist] = useState<string[]>([]);
   const [publicKey, setPublicKey] = useState("");
   const [created, setCreated] = useState<Types.CreateSigningKeyResponse>();
   const invalidate = useInvalidate();
@@ -57,12 +66,13 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
       },
     },
   );
-  const keyError = publicKeyError(publicKey);
+  const keyError = publicKeyError(publicKey, KEY_HINTS);
   const create = () => {
     if (keyError) return;
     const data = {
       name,
       expires: expiresAt(expires),
+      cidr_whitelist: cidrWhitelist,
       public_key: publicKeyValue(publicKey),
     };
     if (userId) {
@@ -78,6 +88,7 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
   const close = () => {
     setName("");
     setExpires(90);
+    setCidrWhitelist([]);
     setPublicKey("");
     setCreated(undefined);
     _close();
@@ -114,6 +125,13 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
                 options={API_KEY_EXPIRY_DAYS}
                 value={expires}
                 onChange={setExpires}
+              />
+
+              <CidrWhitelistInput
+                label="Source IP whitelist"
+                description="CIDR ranges or ips requests signed with the key are accepted from. Empty allows all ips."
+                value={cidrWhitelist}
+                onChange={setCidrWhitelist}
               />
 
               <Textarea

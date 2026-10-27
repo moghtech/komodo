@@ -102,8 +102,8 @@ mogh-signed-request-v1
 {sha256(body)}
 ```
 
-Core verifies the signature with the public key the request names, looks the key up (an unknown, expired or deleted key,
-or a user who is disabled, is refused), checks the key's and then the user's source ip whitelist, and refuses a signature
+Core verifies the signature with the public key the request names, looks the key up (an unknown, disabled, expired or deleted
+key, or a user who is disabled, is refused), checks the key's and then the user's source ip whitelist, and refuses a signature
 it has already seen: every request, a retry included, is signed anew with a nonce of its own. A timestamp outside the
 tolerance is answered `401 Signed at a time too far from the clock of this server`, a host Core isn't configured as
 `401 Signed for a host this server is not configured as`. Core reads at most 2 MB of a signed body.
@@ -138,3 +138,26 @@ curl "$address$path" \
 Signing keys are managed like api keys: `ListSigningKeys` lists the caller's own, the auth api's `CreateSigningKey` and
 `DeleteSigningKey` create and delete them (creating one needs a login session with a recent login), and admins manage
 a service user's with `ListSigningKeysForServiceUser`, `CreateSigningKeyForServiceUser` and `DeleteSigningKeyForServiceUser`.
+
+## Managing Keys
+
+`UpdateApiKey` and `UpdateSigningKey` change a key in place: rename it (`name`), disable or enable it (`enabled`), or
+change its source ip whitelist (`cidr_whitelist`). Only the fields given change, and the response is the updated key
+(an api key without its secret). The profile page's inline edits are these requests.
+
+```bash
+# Disable a key without deleting it
+curl https://komodo.example.com/write/UpdateApiKey \
+  --header "Content-Type: application/json" \
+  --header "X-API-KEY: your_api_key" \
+  --header "X-API-SECRET: your_api_secret" \
+  --data '{ "key": "K-...", "enabled": false }'
+```
+
+| Situation                                       | Result                                                                                                                                                                                                                |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Whose keys                                      | A user updates their own keys, and an admin also a service user's. Any other key is refused with `403`, whether it exists or not                                                                                        |
+| A disabled key                                  | Refused like an unknown one (`401`), and a terminal or update stream opened with it closes, until it is enabled again. It keeps its key and secret (its public key)                                                     |
+| Enabling a key again, or widening its whitelist | From a login session, needs a login within `reauthentication_window_seconds` (`403 Reauthentication required`, as creating a key does). Api keys and signing keys pass. Disabling, narrowing and renaming never ask |
+| The name                                        | Validated like the name at creation: at most 200 characters (`400`). A signing key's public key can't change: create another key                                                                                       |
+| The whitelist                                   | Trimmed and deduplicated; an entry which isn't a CIDR range or ip is a `400`. Empty means all ips are allowed                                                                                                           |

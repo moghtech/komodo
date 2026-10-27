@@ -334,7 +334,7 @@ impl Resolve<WriteArgs> for CreateGitProviderAccount {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateGitProviderAccountResponse> {
     create_account::<GitProviderAccount>(user, self.account).await
   }
@@ -354,7 +354,7 @@ impl Resolve<WriteArgs> for UpdateGitProviderAccount {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateGitProviderAccountResponse> {
     update_account::<GitProviderAccount>(user, &self.id, self.account)
       .await
@@ -372,7 +372,7 @@ impl Resolve<WriteArgs> for DeleteGitProviderAccount {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<DeleteGitProviderAccountResponse> {
     delete_account::<GitProviderAccount>(user, &self.id).await
   }
@@ -390,7 +390,7 @@ impl Resolve<WriteArgs> for CreateImageRegistryAccount {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateImageRegistryAccountResponse> {
     create_account::<ImageRegistryAccount>(user, self.account).await
   }
@@ -409,7 +409,7 @@ impl Resolve<WriteArgs> for UpdateImageRegistryAccount {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateImageRegistryAccountResponse> {
     update_account::<ImageRegistryAccount>(
       user,
@@ -431,7 +431,7 @@ impl Resolve<WriteArgs> for DeleteImageRegistryAccount {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<DeleteImageRegistryAccountResponse> {
     delete_account::<ImageRegistryAccount>(user, &self.id).await
   }

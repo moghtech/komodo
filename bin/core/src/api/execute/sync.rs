@@ -515,6 +515,7 @@ impl Resolve<ExecuteArgs> for RunSync {
     if let Err(e) = (RefreshResourceSyncPending { sync: sync.id })
       .resolve(&WriteArgs {
         user: sync_user().to_owned(),
+        authenticated_at: None,
       })
       .await
     {

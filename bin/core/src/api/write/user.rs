@@ -130,7 +130,7 @@ impl Resolve<WriteArgs> for CreateLocalUser {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateLocalUserResponse> {
     if !admin.admin {
       return Err(
@@ -198,7 +198,7 @@ impl Resolve<WriteArgs> for EndUserSessions {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<EndUserSessionsResponse> {
     let own = self.user.is_empty()
       || self.user == user.id
@@ -272,7 +272,7 @@ impl Resolve<WriteArgs> for DeleteUser {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<DeleteUserResponse> {
     if !admin.admin {
       return Err(

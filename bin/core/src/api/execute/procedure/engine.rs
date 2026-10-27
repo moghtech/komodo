@@ -273,7 +273,10 @@ async fn execute_execution(
     }
     // Special: write operation
     Execution::CommitSync(req) => req
-      .resolve(&WriteArgs { user })
+      .resolve(&WriteArgs {
+        user,
+        authenticated_at: None,
+      })
       .await
       .map_err(|e| e.error)
       .context("Failed at CommitSync")?,

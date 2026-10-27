@@ -42,7 +42,7 @@ impl Resolve<WriteArgs> for CreateTag {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Tag> {
     Ok(create_tag(self.name, self.color, user).await?)
   }
@@ -60,7 +60,7 @@ impl Resolve<WriteArgs> for RenameTag {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Tag> {
     if ObjectId::from_str(&self.name).is_ok() {
       return Err(
@@ -102,7 +102,7 @@ impl Resolve<WriteArgs> for UpdateTagColor {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Tag> {
     let tag = get_tag_check_owner(&self.tag, user).await?;
 
@@ -131,7 +131,7 @@ impl Resolve<WriteArgs> for DeleteTag {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Tag> {
     let tag = get_tag_check_owner(&self.id, user).await?;
     check_tag_use(&tag, user).await?;
