@@ -1,8 +1,15 @@
 import {
   credentialHeaders,
   fetchJson,
+  fetchSignedJson,
   MoghAuthClient,
+  requestSigner,
+  signedRequestHeaders,
+  signingKeys,
+  urlHost,
   type RequestError,
+  type RequestSigner,
+  type SigningKeys,
 } from "mogh_auth_client";
 import {
   ExecuteResponses,
@@ -32,6 +39,8 @@ import {
 
 export * as MoghAuth from "mogh_auth_client";
 export * as Types from "./types.js";
+export { generateSigningKey, signingKeys } from "mogh_auth_client";
+export type { SigningKeys } from "mogh_auth_client";
 
 export type {
   ExecuteResponses,
@@ -136,12 +145,35 @@ export type UpdateSubscriptionEnd =
   /** The socket closed, and `retry` is off. */
   | { type: "Closed" };
 
-const sleep = (ms: number) =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * The credentials of `KomodoClient`:
+ * - `jwt`: a login token, sent as `Authorization`.
+ * - `api-key`: an api key, sent as `X-API-KEY` / `X-API-SECRET`.
+ * - `signing-key`: the private key of one of the user's signing keys:
+ *   an Ed25519 key as pkcs8 (pem, or base64 der), the `private_key`
+ *   the profile page, `km create signing-key` or the auth api's
+ *   `CreateSigningKey` returned, or one of a pair generated elsewhere
+ *   whose public key was given to it. A `file:` spec isn't read: pass
+ *   the file's contents. Every request is signed with it right before
+ *   it is sent, for the host of the address (Core's `host` or one of
+ *   its `extra_hosts`), `auth.manage` and the terminal executions
+ *   included, and the key itself is never sent. A request Core
+ *   refused for its timestamp (a slow connect, clocks apart) is sent
+ *   once more, signed anew. Signing uses WebCrypto: node 22 or later,
+ *   Deno, Bun. `subscribe_to_update_websocket` logs the socket in by
+ *   its signed upgrade, which needs a `WebSocket` sending the headers
+ *   it is given (node's does, a browser's can't); `get_update_websocket`
+ *   and `connect_terminal` take the other credentials. A key which
+ *   doesn't parse rejects every request (`status: 1`, the reason as the
+ *   `trace`, never the key), and an address without a host or with
+ *   credentials throws here.
+ */
 export type InitOptions =
   | { type: "jwt"; params: { jwt: string } }
-  | { type: "api-key"; params: { key: string; secret: string } };
+  | { type: "api-key"; params: { key: string; secret: string } }
+  | { type: "signing-key"; params: { privateKey: string } };
 
 export class CancelToken {
   cancelled: boolean;
@@ -157,7 +189,23 @@ export type ClientState = {
   jwt: string | undefined;
   key: string | undefined;
   secret: string | undefined;
+  /**
+   * The signer of a `signing-key` client, signing each request for the
+   * host of the address and the path after it (`credentialSigner`
+   * finds it, so the state passes as a credential).
+   */
+  sign: RequestSigner | undefined;
+  /**
+   * The key pair of a `signing-key` client, parsed once (a key which
+   * doesn't parse rejects every request).
+   */
+  keys: Promise<SigningKeys> | undefined;
+  /** The host a `signing-key` client signs for: `urlHost` of the address. */
+  host: string | undefined;
 };
+
+/** The update websocket's path, as Core receives it. */
+const UPDATE_WS_PATH = "/ws/update";
 
 /**
  * Initialize a new client for Komodo. The url may end with `/`
@@ -166,19 +214,31 @@ export type ClientState = {
  */
 export function KomodoClient(url: string, options: InitOptions) {
   url = url.replace(/\/+$/, "");
+  const keys =
+    options.type === "signing-key"
+      ? parsedKeys(options.params.privateKey)
+      : undefined;
   const state: ClientState = {
     jwt: options.type === "jwt" ? options.params.jwt : undefined,
     key: options.type === "api-key" ? options.params.key : undefined,
     secret: options.type === "api-key" ? options.params.secret : undefined,
+    keys,
+    // Throws for an address without a host or with credentials.
+    host: keys ? urlHost(url) : undefined,
+    // Signs for the host of the address and the path after it: the
+    // path Core receives, where a reverse proxy strips a prefix.
+    sign: keys ? requestSigner(keys, { address: url }) : undefined,
   };
 
-  // The api key too: `auth.manage` works for an api key client.
+  // The api key too: `auth.manage` works for an api key client, and a
+  // signing key signs them.
   const auth = MoghAuthClient(url + "/auth", state);
 
   /**
-   * Rejects with a [RequestError] (mogh_auth_client's `fetchJson`): a
-   * request with an api key follows no redirect, the api key would go
-   * along to wherever it points.
+   * Rejects with a [RequestError] (mogh_auth_client's `fetchJson`, or
+   * `fetchSignedJson` for a signing key): a request with an api key or
+   * a signature follows no redirect, the api key would go along to
+   * wherever it points.
    */
   const request = async <Params = undefined, Res = unknown>(
     path: "/user" | "/read" | "/execute" | "/write",
@@ -186,17 +246,32 @@ export function KomodoClient(url: string, options: InitOptions) {
     params: Params,
     method = "POST",
     signal?: AbortSignal,
-  ): Promise<Res> =>
-    await fetchJson<Res>(`${url}${path}${type ? "/" + type : ""}`, {
+  ): Promise<Res> => {
+    const input = `${url}${path}${type ? "/" + type : ""}`;
+    const body = JSON.stringify(params);
+    if (state.sign) {
+      return await fetchSignedJson<Res>(
+        input,
+        {
+          method,
+          signal,
+          body,
+          headers: { "content-type": "application/json" },
+        },
+        state.sign,
+      );
+    }
+    return await fetchJson<Res>(input, {
       method,
       signal,
-      body: JSON.stringify(params),
+      body,
       headers: {
         ...credentialHeaders(state),
         "content-type": "application/json",
       },
       credentials: "include",
     });
+  };
 
   const getUser = async () =>
     await request<undefined, User>("/user", "", undefined, "GET");
@@ -264,7 +339,10 @@ export function KomodoClient(url: string, options: InitOptions) {
               // Reported with the item, the others are still followed.
               return {
                 status: "Err",
-                data: { name: item.data.target?.id ?? "", error: errorResult(error) },
+                data: {
+                  name: item.data.target?.id ?? "",
+                  error: errorResult(error),
+                },
               };
             }
           },
@@ -368,8 +446,36 @@ export function KomodoClient(url: string, options: InitOptions) {
     on_invalid_user?: (msg: any) => void;
   };
 
-  const get_update_websocket = (handlers: UpdateWebsocketHandlers) =>
-    connect_update_websocket(handlers);
+  const get_update_websocket = (handlers: UpdateWebsocketHandlers) => {
+    if (state.sign) {
+      throw new Error(
+        "get_update_websocket can't sign the websocket upgrade, which is asynchronous: a signing-key client subscribes with subscribe_to_update_websocket",
+      );
+    }
+    return connect_update_websocket(handlers);
+  };
+
+  /**
+   * The update websocket, opened: with a signing key, its upgrade is
+   * signed (node's `WebSocket` sends the headers it is given, as the
+   * Rust client's does), and Core logs the socket in from it, no login
+   * message. Otherwise the first message logs in
+   * ([attach_update_handlers]).
+   */
+  const open_update_websocket = async (): Promise<WebSocket> => {
+    const endpoint = url.replace("http", "ws") + UPDATE_WS_PATH;
+    if (!state.keys || !state.host) return new WebSocket(endpoint);
+    const headers = await signedRequestHeaders(
+      await state.keys,
+      state.host,
+      "GET",
+      UPDATE_WS_PATH,
+      "",
+    );
+    // A browser's WebSocket takes protocols here and can't send
+    // headers: the signed socket is for node.
+    return new WebSocket(endpoint, { headers } as unknown as string[]);
+  };
 
   /**
    * [get_update_websocket], also telling when Core refused the
@@ -377,21 +483,38 @@ export function KomodoClient(url: string, options: InitOptions) {
    * login reply) or the user (`INVALID_USER`), rather than failing
    * the login otherwise (eg. `[429 Too Many Requests]: ...`).
    */
-  const connect_update_websocket = ({
-    on_update,
-    on_login,
-    on_open,
-    on_close,
-    on_invalid_user,
-    on_refused,
-  }: UpdateWebsocketHandlers & {
-    on_refused?: (status: number | undefined, message: string) => void;
-  }) => {
-    const ws = new WebSocket(url.replace("http", "ws") + "/ws/update");
+  const connect_update_websocket = (
+    handlers: UpdateWebsocketHandlers & {
+      on_refused?: (status: number | undefined, message: string) => void;
+    },
+  ) =>
+    attach_update_handlers(
+      new WebSocket(url.replace("http", "ws") + UPDATE_WS_PATH),
+      handlers,
+    );
 
+  /**
+   * Logs `ws` in with its first message, unless its upgrade was signed
+   * (Core answers `LOGGED_IN` on its own then), and delivers what Core
+   * sends to the handlers.
+   */
+  const attach_update_handlers = (
+    ws: WebSocket,
+    {
+      on_update,
+      on_login,
+      on_open,
+      on_close,
+      on_invalid_user,
+      on_refused,
+    }: UpdateWebsocketHandlers & {
+      on_refused?: (status: number | undefined, message: string) => void;
+    },
+  ) => {
     // Handle login on websocket open
     ws.addEventListener("open", () => {
       on_open?.();
+      if (options.type === "signing-key") return;
       const login_msg: WsLoginMessage =
         options.type === "jwt"
           ? {
@@ -440,6 +563,31 @@ export function KomodoClient(url: string, options: InitOptions) {
     return ws;
   };
 
+  /**
+   * Why Core refused a signed upgrade, which closes the socket without
+   * a reply the client can read (unlike a refused login message): a
+   * signed probe over http asks. `undefined` when the probe passes (the
+   * socket closed for another reason) or fails otherwise (Core
+   * unreachable, rate limiting), which is retried.
+   */
+  const signed_refusal = async (): Promise<
+    { status: number; message: string } | undefined
+  > => {
+    try {
+      await read("GetVersion", {});
+      return undefined;
+    } catch (error) {
+      const e = error as Partial<RequestError> | undefined;
+      if ((e?.status === 401 || e?.status === 403) && e.server) {
+        return {
+          status: e.status,
+          message: `[${e.status}]: ${e.result?.error ?? "Unauthorized"}`,
+        };
+      }
+      return undefined;
+    }
+  };
+
   const subscribe_to_update_websocket = async ({
     on_update,
     on_open,
@@ -480,9 +628,13 @@ export function KomodoClient(url: string, options: InitOptions) {
         // against Core's per IP auth rate limit, which every client
         // on this IP shares.
         let refused: { status?: number; message: string } | undefined;
-        const ws = connect_update_websocket({
+        let logged_in = false;
+        const ws = attach_update_handlers(await open_update_websocket(), {
           on_open,
-          on_login,
+          on_login: () => {
+            logged_in = true;
+            on_login?.();
+          },
           on_update,
           on_close,
           on_invalid_user,
@@ -507,6 +659,16 @@ export function KomodoClient(url: string, options: InitOptions) {
         if (cancel.cancelled) {
           // Handled above, without waiting to retry first.
           continue;
+        }
+
+        if (!refused && state.sign && !logged_in) {
+          // A refused signed upgrade closes the socket before it
+          // opens, with nothing to read: ask over http.
+          const refusal = await signed_refusal();
+          if (refusal) {
+            on_invalid_user?.(refusal.message);
+            refused = refusal;
+          }
         }
 
         if (refused) {
@@ -885,4 +1047,15 @@ export function KomodoClient(url: string, options: InitOptions) {
      */
     execute_stack_exec,
   };
+}
+
+/**
+ * The key pair of `privateKey`, parsed once and awaited by the requests
+ * signed with it: a key which doesn't parse rejects them, not the
+ * process (the rejection is handled where it is awaited).
+ */
+function parsedKeys(privateKey: string): Promise<SigningKeys> {
+  const keys = signingKeys(privateKey);
+  keys.catch(() => {});
+  return keys;
 }

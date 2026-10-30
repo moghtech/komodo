@@ -204,10 +204,10 @@ openssl genpkey -algorithm ed25519 -out komodo.key
 openssl pkey -in komodo.key -pubout
 ```
 
-The clients which sign are `km` (`KOMODO_CLI_SIGNING_KEY`, see [CLI](../ecosystem/cli.mdx#secrets)) and the Rust client
-(`KomodoClient::new_with_signing_key`, or `KOMODO_SIGNING_KEY` in its environment). The Typescript client and the UI
-don't sign requests. See [Signed requests](../ecosystem/api.md#signing-keys) for the headers and the signed message,
-to sign from other languages.
+The clients which sign are `km` (`KOMODO_CLI_SIGNING_KEY`, see [CLI](../ecosystem/cli.mdx#secrets)), the Rust client
+(`KomodoClient::new_with_signing_key`, or `KOMODO_SIGNING_KEY` in its environment) and the
+[Typescript client](../ecosystem/api.md#typescript-client) (`type: "signing-key"`). The UI doesn't sign requests. See
+[Signed requests](../ecosystem/api.md#signing-keys) for the headers and the signed message, to sign from other languages.
 
 A request is signed for the **host** of the address the client sends it to (its lowercase `host[:port]`, without the
 port when it is the scheme's default), and Core only accepts it when that is the host of its `host` or of one of its

@@ -73,8 +73,20 @@ const update = await komodo.execute("DeployStack", {
 });
 ```
 
-The Typescript client authenticates with an api key or a login token. It does not sign requests:
-use the Rust client or `km` for a signing key, or sign as described below.
+With a signing key (the `private_key` the profile page or `km create signing-key` returned; a `file:` spec isn't read,
+pass the file's contents), every request is signed like the Rust client's, `auth.manage` and the terminal executions
+included. The key itself is never sent.
+
+```ts
+const komodo = KomodoClient("https://demo.komo.do", {
+  type: "signing-key",
+  params: { privateKey: process.env.KOMODO_SIGNING_KEY },
+});
+```
+
+Signing uses WebCrypto, so it needs Node 22 or later, Deno, or Bun. `subscribe_to_update_websocket` logs its socket in
+by signing the upgrade, which needs a `WebSocket` that sends the headers it is given, as Node's does. A browser can't,
+and `get_update_websocket` and `connect_terminal` take an api key or a login token.
 
 ## Signing Keys
 

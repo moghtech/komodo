@@ -1,6 +1,7 @@
 import {
   credentialHeaders,
   fetchResponse,
+  fetchSignedResponse,
   type RequestError,
 } from "mogh_auth_client";
 import { ClientState, Types } from "./lib.js";
@@ -54,6 +55,11 @@ export const terminal_methods = (url: string, state: ClientState) => {
   }: {
     query: ConnectTerminalQuery;
   } & TerminalCallbacks) => {
+    if (state.sign) {
+      throw new Error(
+        "connect_terminal logs in with a jwt or an api key: a signing-key client runs commands with execute_terminal, over http",
+      );
+    }
     let url_query = connect_terminal_target_query(target);
     if (terminal) {
       url_query += `&terminal=${encodeURIComponent(terminal)}`;
@@ -130,16 +136,19 @@ export const terminal_methods = (url: string, state: ClientState) => {
     path: string,
     request: any,
   ): Promise<AsyncIterable<string>> => {
-    // Rejects like the other requests; with an api key, follows no
-    // redirect.
-    const response = await fetchResponse(url + path, {
+    // Rejects like the other requests; with an api key or a signing
+    // key, follows no redirect.
+    const init = {
       method: "POST",
       body: JSON.stringify(request),
-      headers: {
-        ...credentialHeaders(state),
-        "content-type": "application/json",
-      },
-    });
+      headers: { "content-type": "application/json" },
+    };
+    const response = state.sign
+      ? await fetchSignedResponse(url + path, init, state.sign)
+      : await fetchResponse(url + path, {
+          ...init,
+          headers: { ...credentialHeaders(state), ...init.headers },
+        });
     if (!response.body) {
       throw {
         status: response.status,
@@ -413,7 +422,8 @@ const connect_terminal_target_query = (target: TerminalTarget) => {
       );
     case "Deployment":
       return (
-        base + `target[params][deployment]=${enc(target.params.deployment ?? "")}`
+        base +
+        `target[params][deployment]=${enc(target.params.deployment ?? "")}`
       );
   }
 };
