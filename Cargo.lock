@@ -378,9 +378,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ec2"
-version = "1.271.0"
+version = "1.273.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a635daf789da7d9b2a5d01a76e1cad4223a828195a9af0e67d668f3d7713394"
+checksum = "bcfb1a47a1d7e9c3b0510b5ac76393e896b46b4824cb84cd076b24d8d97d5037"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1202,7 +1202,7 @@ dependencies = [
  "futures-util",
  "http 1.5.0",
  "hyper-util",
- "mogh_auth_client",
+ "mogh_auth_client 8.0.0",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -3316,7 +3316,7 @@ dependencies = [
  "envy",
  "futures-util",
  "indexmap 2.14.2",
- "mogh_auth_client",
+ "mogh_auth_client 9.0.0",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -3377,7 +3377,7 @@ dependencies = [
  "ipnet",
  "komodo_client",
  "libc",
- "mogh_auth_client",
+ "mogh_auth_client 9.0.0",
  "mogh_auth_server",
  "mogh_cache",
  "mogh_config",
@@ -3675,6 +3675,27 @@ dependencies = [
  "sha2 0.11.1",
  "strum 0.28.0",
  "typeshare",
+ "webauthn-rs-proto",
+ "zeroize",
+]
+
+[[package]]
+name = "mogh_auth_client"
+version = "9.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fee21fb83032459ecc963a5ca962d454118947a8528fa6652760bd3a261cb8aa"
+dependencies = [
+ "anyhow",
+ "mogh_error",
+ "mogh_pki",
+ "mogh_resolver",
+ "rand 0.10.3",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "strum 0.28.0",
+ "typeshare",
  "utoipa",
  "webauthn-rs-proto",
  "zeroize",
@@ -3682,9 +3703,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "8.1.0"
+version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca443ee9c625881237fb2ac36a172afd0a1373bcf5fdcd4159e706d50f8e2bf6"
+checksum = "08b06c5fa4ec5736c9795d4661a910bf5acc0096f15fa9216e9025bc000c91b7"
 dependencies = [
  "anyhow",
  "axum",
@@ -3692,7 +3713,7 @@ dependencies = [
  "data-encoding",
  "http-body-util",
  "jsonwebtoken",
- "mogh_auth_client",
+ "mogh_auth_client 9.0.0",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -3923,9 +3944,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_supporter"
-version = "2.0.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "047626f816bbeb148a959d1fac7357dd7cff2827c135a3c39ccdbe51d45f0351"
+checksum = "57167ba1c6bf8c703c4b230bea78bc7cda8b8ee4fc6139a5906f281af1569be3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6093,9 +6114,9 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.39.6"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2071df9448915b71c4fe6d25deaf1c22f12bd234f01540b77312bb8e41361e6"
+checksum = "110e37d98880fd804cd47509b90a8444f7aaaab655ae625e83cd442a8bc2ebf2"
 dependencies = [
  "libc",
  "memchr",
