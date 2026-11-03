@@ -15,13 +15,15 @@ mod net;
 /// This should be called before starting the server in main.rs.
 /// Keeps the cached stats up to date
 pub fn spawn_polling_thread() {
+  // Initialized here rather than in the task, so that a platform
+  // sysinfo doesn't support fails startup instead of just the task.
+  let client = stats_client();
   tokio::spawn(async move {
     let polling_rate = periphery_config()
       .stats_polling_rate
       .to_string()
       .parse()
       .expect("invalid stats polling rate");
-    let client = stats_client();
     loop {
       let ts = wait_until_timelength(polling_rate, 1).await;
       let mut client = client.write().await;
@@ -50,8 +52,11 @@ const BYTES_PER_KB: f64 = 1024.0;
 
 impl Default for StatsClient {
   fn default() -> Self {
-    let system = sysinfo::System::new_all();
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    // These only fail on a platform sysinfo doesn't support.
+    let system = sysinfo::System::new_all()
+      .expect("Failed to initialize sysinfo System");
+    let disks = sysinfo::Disks::new_with_refreshed_list()
+      .expect("Failed to initialize sysinfo Disks");
     let stats = SystemStats {
       polling_rate: periphery_config().stats_polling_rate,
       ..Default::default()
@@ -85,7 +90,8 @@ impl StatsClient {
     let (network_ingress_bytes, network_egress_bytes) =
       self.network.traffic();
 
-    let load_avg = System::load_average();
+    // Zeros where unsupported (Windows).
+    let load_avg = System::load_average().unwrap_or_default();
 
     SystemStats {
       cpu_perc: self.system.global_cpu_usage(),
@@ -114,7 +120,6 @@ impl StatsClient {
     let config = periphery_config();
     self
       .disks
-      .list()
       .iter()
       .filter(|d| {
         if d.file_system() == "overlay" {
@@ -195,11 +200,11 @@ fn get_system_information(
   sys: &sysinfo::System,
 ) -> SystemInformation {
   SystemInformation {
-    name: System::name(),
-    os: System::long_os_version(),
-    kernel: System::kernel_version(),
-    host_name: System::host_name(),
-    core_count: System::physical_core_count().map(|c| c as u32),
+    name: System::name().ok(),
+    os: System::long_os_version().ok(),
+    kernel: System::kernel_version().ok(),
+    host_name: System::host_name().ok(),
+    core_count: System::physical_core_count().ok().map(|c| c as u32),
     logical_core_count: Some(sys.cpus().len() as u32),
     cpu_brand: sys
       .cpus()

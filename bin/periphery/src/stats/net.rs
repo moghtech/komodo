@@ -26,7 +26,9 @@ impl Default for NetworkTraffic {
   fn default() -> Self {
     NetworkTraffic {
       counters: Default::default(),
-      fallback: sysinfo::Networks::new_with_refreshed_list(),
+      // Only fails on a platform sysinfo doesn't support.
+      fallback: sysinfo::Networks::new_with_refreshed_list()
+        .expect("Failed to initialize sysinfo Networks"),
       traffic: (0, 0),
     }
   }
@@ -45,7 +47,7 @@ impl NetworkTraffic {
     self.traffic = self
       .fallback
       .iter()
-      .filter(|(name, _)| is_physical(name))
+      .filter(|(name, _)| is_physical(&name.to_string_lossy()))
       .fold((0, 0), |(received, transmitted), (_, network)| {
         (
           received + network.received(),
