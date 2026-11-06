@@ -16,7 +16,9 @@
 // (through Core's X-TypeScript-Types header) and the Action editor
 // resolve to the `.d.ts` next to them. Core serves exactly these names
 // (bin/core/src/ts_client.rs ALLOWED_FILES) and the editor loads the
-// declarations (ui/src/monaco.ts): keep the three lists aligned.
+// declarations (ui/src/lib/client-files.ts). The three lists are kept
+// aligned by tests: Core's against public/client (`cargo test`), the
+// editor's and public/client itself against this build (`npm test`).
 //
 // Usage, in ui/ (`runfile gen-client` runs it after building the client):
 //   node fix_public_client.mjs           rebuilds public/client

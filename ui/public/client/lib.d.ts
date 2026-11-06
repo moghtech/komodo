@@ -1,9 +1,11 @@
-import { type RequestError } from "./mogh_auth_client.lib.js";
+import { type RequestError, type RequestSigner, type SigningKeys } from "./mogh_auth_client.lib.js";
 import { ExecuteResponses, ReadResponses, WriteResponses } from "./responses.js";
 import { KOMODO_EXIT_CODE, TerminalCallbacks } from "./terminal.js";
 import { BatchExecutionResponseItem, ConnectTerminalQuery, ExecuteRequest, ExecuteTerminalBody, ReadRequest, Update, UpdateListItem, User, WriteRequest } from "./types.js";
 export * as MoghAuth from "./mogh_auth_client.lib.js";
 export * as Types from "./types.js";
+export { generateSigningKey, signingKeys } from "./mogh_auth_client.lib.js";
+export type { SigningKeys } from "./mogh_auth_client.lib.js";
 export type { ExecuteResponses, ReadResponses, WriteResponses, TerminalCallbacks, RequestError, };
 export { KOMODO_EXIT_CODE };
 /**
@@ -42,6 +44,29 @@ export type UpdateSubscriptionEnd = {
  | {
     type: "Closed";
 };
+/**
+ * The credentials of `KomodoClient`:
+ * - `jwt`: a login token, sent as `Authorization`.
+ * - `api-key`: an api key, sent as `X-API-KEY` / `X-API-SECRET`.
+ * - `signing-key`: the private key of one of the user's signing keys:
+ *   an Ed25519 key as pkcs8 (pem, or base64 der), the `private_key`
+ *   the profile page, `km create signing-key` or the auth api's
+ *   `CreateSigningKey` returned, or one of a pair generated elsewhere
+ *   whose public key was given to it. A `file:` spec isn't read: pass
+ *   the file's contents. Every request is signed with it right before
+ *   it is sent, for the host of the address (Core's `host` or one of
+ *   its `extra_hosts`), `auth.manage` and the terminal executions
+ *   included, and the key itself is never sent. A request Core
+ *   refused for its timestamp (a slow connect, clocks apart) is sent
+ *   once more, signed anew. Signing uses WebCrypto: node 22 or later,
+ *   Deno, Bun. `subscribe_to_update_websocket` logs the socket in by
+ *   its signed upgrade, which needs a `WebSocket` sending the headers
+ *   it is given (node's does, a browser's can't); `get_update_websocket`
+ *   and `connect_terminal` take the other credentials. A key which
+ *   doesn't parse rejects every request (`status: 1`, the reason as the
+ *   `trace`, never the key), and an address without a host or with
+ *   credentials throws here.
+ */
 export type InitOptions = {
     type: "jwt";
     params: {
@@ -53,6 +78,11 @@ export type InitOptions = {
         key: string;
         secret: string;
     };
+} | {
+    type: "signing-key";
+    params: {
+        privateKey: string;
+    };
 };
 export declare class CancelToken {
     cancelled: boolean;
@@ -63,6 +93,19 @@ export type ClientState = {
     jwt: string | undefined;
     key: string | undefined;
     secret: string | undefined;
+    /**
+     * The signer of a `signing-key` client, signing each request for the
+     * host of the address and the path after it (`credentialSigner`
+     * finds it, so the state passes as a credential).
+     */
+    sign: RequestSigner | undefined;
+    /**
+     * The key pair of a `signing-key` client, parsed once (a key which
+     * doesn't parse rejects every request).
+     */
+    keys: Promise<SigningKeys> | undefined;
+    /** The host a `signing-key` client signs for: `urlHost` of the address. */
+    host: string | undefined;
 };
 /**
  * Initialize a new client for Komodo. The url may end with `/`

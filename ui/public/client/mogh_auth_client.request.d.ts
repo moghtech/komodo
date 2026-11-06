@@ -1,3 +1,4 @@
+import { type RequestSigner } from "./mogh_auth_client.signature.js";
 /**
  * A failed request, as the promises of `MoghAuthClient` and
  * `fetchJson` reject.
@@ -36,6 +37,11 @@ export type RequestError = {
  * - a JWT, sent as `Authorization`. A string is the shorthand
  *   of `{ jwt }`.
  * - an api key, sent as `X-API-KEY` / `X-API-SECRET`.
+ * - a signing key, as a `RequestSigner` (`requestSigner`): every
+ *   request is signed right before it is sent (`fetchSignedJson`), the
+ *   key itself is never sent. It has no static headers:
+ *   `credentialHeaders` gives none for it, `credentialSigner` gives
+ *   the signer.
  *
  * A `jwt` is sent when set, otherwise the api key when both `key` and
  * `secret` are, otherwise nothing: the request then only carries the
@@ -48,13 +54,19 @@ export type ClientCredential = string | {
 } | {
     key: string;
     secret: string;
+} | {
+    sign: RequestSigner;
 };
 /**
- * The headers which send `credential` (see `ClientCredential`). Send a
- * request with an api key through `fetchJson` / `fetchResponse`, or
- * with `redirect: "error"` (see `fetchResponse`).
+ * The headers which send `credential` (see `ClientCredential`): none
+ * for a signing key, whose requests go through `fetchSignedJson` with
+ * `credentialSigner`. Send a request with an api key through
+ * `fetchJson` / `fetchResponse`, or with `redirect: "error"` (see
+ * `fetchResponse`).
  */
 export declare function credentialHeaders(credential: ClientCredential | undefined): Record<string, string>;
+/** The signer of a signing key credential, `undefined` for the others. */
+export declare function credentialSigner(credential: ClientCredential | undefined): RequestSigner | undefined;
 /**
  * What a request which got no response rejects with: `status: 1`, the
  * caught error and its causes as the `trace`.
@@ -80,9 +92,9 @@ export declare function responseJson<Res>(response: Response): Promise<Res>;
  * `requestFailed` when no response came, `responseError` for another
  * status.
  *
- * A request carrying an api key (`X-API-KEY` / `X-API-SECRET`) doesn't
- * follow redirects, unless `init.redirect` says otherwise: a redirect
- * rejects with `status: 1`. `fetch` outside a browser (node, Deno, a
+ * A request carrying an api key (`X-API-KEY` / `X-API-SECRET`) or a
+ * signature (`X-API-SIGNATURE`) doesn't follow redirects, unless
+ * `init.redirect` says otherwise: a redirect rejects with `status: 1`. `fetch` outside a browser (node, Deno, a
  * Komodo Action) drops only `Authorization` (and the browser's
  * cookies) on a redirect to another origin, and sends the other
  * headers on to wherever it points: the login page of an SSO proxy in
@@ -105,6 +117,53 @@ export declare function fetchResponse(input: string | URL, init?: RequestInit): 
  * ```
  */
 export declare function fetchJson<Res>(input: string | URL, init?: RequestInit): Promise<Res>;
+/**
+ * The error of a signed request which carries other credentials. The
+ * server would take those over the signature, and count what it makes
+ * of them against the client: it is not sent.
+ */
+export declare const OTHER_CREDENTIALS = "The request carries other credentials (a `user:password@` in the url, an Authorization header or an api key), which the server takes over the signature";
+/**
+ * Send a request signed with a signing key (`sign`, see
+ * `requestSigner`), and resolve with its `200` response. Rejects with a
+ * `RequestError` otherwise, like `fetchResponse`, and never with
+ * anything else: a key which doesn't parse, or a request no server
+ * could accept, reject with `status: 1` and the reason as the `trace`.
+ *
+ * The body (a string or bytes, nothing else: it is sent exactly as
+ * signed) is signed right before each attempt, with a new timestamp
+ * and nonce. The signature is made before the request is sent, so the
+ * time to connect (DNS, TCP and TLS of a new connection) counts
+ * against the timestamp tolerance of the server, a second by default:
+ * on a slow link the first request over a new connection can arrive
+ * too late. The server tells so (`401`, `SIGNED_AT_ANOTHER_TIME`),
+ * which it finds out before anything else and counts against nobody.
+ * Then the request goes out once more, signed anew, over a connection
+ * opened before it is signed: an unsigned `HEAD` to the url opens it,
+ * which carries no credentials. Only once: any other answer, a second
+ * refusal included, is the result.
+ *
+ * A signed request follows no redirect (`redirect: "error"`) and
+ * carries no cookies (`credentials: "omit"`), unless `init` sets
+ * either. Other credentials in it (an `Authorization` header, an api
+ * key, a `user:password@` in the url) are refused
+ * (`OTHER_CREDENTIALS`): the server takes them over the signature.
+ */
+export declare function fetchSignedResponse(input: string | URL, init: RequestInit, sign: RequestSigner): Promise<Response>;
+/**
+ * `fetchSignedResponse`, resolving with the json of the `200` response
+ * (`responseJson`). Rejects with a `RequestError` on any failure.
+ *
+ * ```ts
+ * const sign = requestSigner(signingKeys(privateKey));
+ * const notes = await fetchSignedJson<Note[]>(`${url}/read/ListNotes`, {
+ *   method: "POST",
+ *   body: JSON.stringify({}),
+ *   headers: { "content-type": "application/json" },
+ * }, sign);
+ * ```
+ */
+export declare function fetchSignedJson<Res>(input: string | URL, init: RequestInit, sign: RequestSigner): Promise<Res>;
 /**
  * A readable message for a caught error and its causes.
  * `JSON.stringify` gives `{}` for an `Error`.

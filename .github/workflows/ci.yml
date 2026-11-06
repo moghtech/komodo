@@ -90,3 +90,8 @@ jobs:
       - name: Build UI
         working-directory: ui
         run: npm ci && npm run build
+
+      # Run UI node tests.
+      - name: Test UI
+        working-directory: ui
+        run: npm test

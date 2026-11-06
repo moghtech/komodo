@@ -3,18 +3,30 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "fs";
 import { tmpdir } from "os";
 import path from "path";
 import { pathToFileURL } from "url";
 import {
   authClientModules,
   buildPublicClient,
+  CLIENT_MODULES,
   localizeMoghAuthClient,
   moghAuthClientVersion,
   relocateAuthClientImports,
   servedFiles,
 } from "./fix_public_client.mjs";
+import {
+  AUTH_CLIENT_MODULES as EDITOR_AUTH_CLIENT_MODULES,
+  CLIENT_MODULES as EDITOR_CLIENT_MODULES,
+  editorClientFiles,
+} from "./src/lib/client-files.ts";
 
 /** A specifier of the package itself: bare or `npm:`, any version or subpath. */
 const PACKAGE = /["'](npm:)?mogh_auth_client(["'/@])/;
@@ -136,10 +148,22 @@ test("the build has no package reference left, in code or declarations", async (
 });
 
 test("the served client is the bundle, and loads without a network", async () => {
-  const served = (file) =>
-    readFileSync(path.join("public/client", file), "utf8");
-  for (const file of servedFiles(authClientModules())) {
-    assert.doesNotMatch(served(file), PACKAGE, file);
+  // public/client is exactly what the client builds to now (as `node
+  // fix_public_client.mjs --check` tests). The images ship it as it
+  // is committed: after a change to the client, or a newer
+  // mogh_auth_client, it has to be written again, or Actions keep
+  // running the previous client.
+  const { files } = await buildPublicClient();
+  const present = readdirSync("public/client").filter(
+    (file) => file.endsWith(".js") || file.endsWith(".d.ts"),
+  );
+  assert.deepEqual(present.sort(), [...files.keys()].sort());
+  for (const [file, contents] of files) {
+    // Not `equal`: its message would print both files.
+    assert.ok(
+      readFileSync(path.join("public/client", file), "utf8") === contents,
+      `public/client/${file} is stale: run 'runfile gen-client'`,
+    );
   }
   const lib = await import(
     pathToFileURL(path.resolve("public/client/lib.js")).href
@@ -152,4 +176,25 @@ test("the served client is the bundle, and loads without a network", async () =>
     pathToFileURL(path.resolve("public/client/mogh_auth_client.lib.js")).href
   );
   assert.equal(typeof auth.fetchJson, "function");
+});
+
+test("the Action editor loads the declarations of every served module", () => {
+  // The client's declarations import mogh_auth_client's modules (eg.
+  // `./mogh_auth_client.signature.js`): one the editor doesn't load
+  // leaves the client's types unresolved in it.
+  const modules = authClientModules();
+  assert.deepEqual([...EDITOR_AUTH_CLIENT_MODULES].sort(), modules);
+  assert.deepEqual(
+    [...EDITOR_CLIENT_MODULES].sort(),
+    [...CLIENT_MODULES].sort(),
+  );
+  const served = servedFiles(modules);
+  const loaded = editorClientFiles();
+  assert.equal(new Set(loaded).size, loaded.length);
+  for (const file of loaded) {
+    assert.ok(served.includes(file), `Core serves ${file}`);
+  }
+  for (const file of served.filter((file) => file.endsWith(".d.ts"))) {
+    assert.ok(loaded.includes(file), `the editor loads ${file}`);
+  }
 });

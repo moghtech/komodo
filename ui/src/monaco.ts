@@ -1,5 +1,6 @@
 import * as monaco from "monaco-editor";
 import { configureMonacoYaml } from "monaco-yaml";
+import { editorClientFiles } from "@/lib/client-files";
 
 /**
  * Don't need to await to continue app render,
@@ -22,16 +23,7 @@ export default async function initMonaco() {
   // The client Core serves (ui/fix_public_client.mjs): its modules,
   // and mogh_auth_client's declarations beside them, which the client's
   // declarations import as `./mogh_auth_client.<module>.js`.
-  const clientFiles = [
-    ...["lib", "responses", "types", "terminal"].flatMap((file) => [
-      `${file}.js`,
-      `${file}.d.ts`,
-    ]),
-    ...["lib", "passkey", "request", "responses", "tokens", "types"].map(
-      (module) => `mogh_auth_client.${module}.d.ts`,
-    ),
-  ];
-  const promises: Promise<unknown>[] = clientFiles.map((file) =>
+  const promises: Promise<unknown>[] = editorClientFiles().map((file) =>
     fetch(`/client/${file}`)
       .then((res) => res.text())
       .then((dts) =>
