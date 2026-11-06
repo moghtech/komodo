@@ -38,8 +38,8 @@ pub(super) struct LoaderEnv {
   #[serde(default = "default_true")]
   pub merge_nested_config: bool,
   /// `PERIPHERY_EXTEND_CONFIG_ARRAYS`: extend config arrays (eg.
-  /// `allowed_ips`, `passkeys`) across the config files. Default:
-  /// `true`.
+  /// `allowed_ips`, `core_public_keys`) across the config files.
+  /// Default: `true`.
   #[serde(default = "default_true")]
   pub extend_config_arrays: bool,
 }
@@ -70,11 +70,10 @@ pub(super) fn loader_env_source() -> EnvSource {
 /// rather than derived from the config type, which doesn't
 /// serialize. `secrets`, `git_providers` and `image_registries` are
 /// only read from config files.
-const FIELDS: [&str; 38] = [
+const FIELDS: [&str; 37] = [
   "private_key",
   "onboarding_key",
   "core_public_keys",
-  "passkeys",
   "core_addresses",
   "core_tls_insecure_skip_verify",
   "connect_as",
@@ -276,7 +275,6 @@ mod tests {
     "PERIPHERY_PRIVATE_KEY" = "file:/env/periphery.key" => |c| c.private_key.as_deref() == Some("file:/env/periphery.key");
     "PERIPHERY_ONBOARDING_KEY" = "env-onboarding-key" => |c| c.onboarding_key.as_deref() == Some("env-onboarding-key");
     "PERIPHERY_CORE_PUBLIC_KEYS" = "file:/a.pub, file:/b.pub" => |c| c.core_public_keys.as_ref().is_some_and(|keys| keys == &["file:/a.pub", "file:/b.pub"]);
-    "PERIPHERY_PASSKEYS" = "first, second" => |c| c.passkeys.as_ref().is_some_and(|keys| keys == &["first", "second"]);
     "PERIPHERY_CORE_ADDRESSES" = " wss://komodo.env.example" => |c| c.core_addresses == ["wss://komodo.env.example"];
     "PERIPHERY_CORE_TLS_INSECURE_SKIP_VERIFY" = "true" => |c| c.core_tls_insecure_skip_verify;
     "PERIPHERY_CONNECT_AS" = "env-server" => |c| c.connect_as == "env-server";
@@ -361,21 +359,18 @@ mod tests {
     let dir = TestDir::new("blank");
     let file = dir.write(
       "periphery.config.toml",
-      "allowed_ips = [\"10.0.0.1\"]\npasskeys = [\"file-passkey\"]\ncore_addresses = [\"wss://komodo.file.example\"]\nport = 8125\n",
+      "allowed_ips = [\"10.0.0.1\"]\ninclude_disk_mounts = [\"/mnt/file\"]\ncore_addresses = [\"wss://komodo.file.example\"]\nport = 8125\n",
     );
     let config = load(&[
       ("PERIPHERY_CONFIG_PATHS", &file),
       ("PERIPHERY_ALLOWED_IPS", ""),
-      ("PERIPHERY_PASSKEYS", " , "),
+      ("PERIPHERY_INCLUDE_DISK_MOUNTS", " , "),
       ("PERIPHERY_CORE_ADDRESSES", ","),
       ("PERIPHERY_PORT", " "),
     ])
     .unwrap();
     assert_eq!(config.allowed_ips.networks().len(), 1);
-    assert_eq!(
-      config.passkeys.as_deref(),
-      Some(&[String::from("file-passkey")][..])
-    );
+    assert_eq!(config.include_disk_mounts, [Path::new("/mnt/file")]);
     assert_eq!(config.core_addresses, ["wss://komodo.file.example"]);
     assert_eq!(config.port, 8125);
   }

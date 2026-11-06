@@ -116,8 +116,8 @@ pub fn registry() -> Vec<SealedField> {
 }
 
 /// The resource config secrets (webhook secrets, alerter
-/// endpoint urls, server / builder passkeys), kept apart from
-/// [registry] so Core can enable them separately.
+/// endpoint urls), kept apart from [registry] so Core can
+/// enable them separately.
 pub fn resource_registry() -> Vec<SealedField> {
   vec![
     sealed(fields::BUILD_WEBHOOK_SECRET, |client| {
@@ -141,16 +141,6 @@ pub fn resource_registry() -> Vec<SealedField> {
     sealed(fields::ALERTER_ENDPOINT_URL, |client| {
       client.alerters.clone_with_type()
     }),
-    sealed(fields::SERVER_PASSKEY, |client| {
-      client.servers.clone_with_type()
-    }),
-    SealedField {
-      // Only Url builders have a passkey.
-      filter: || doc! { "config.type": "Url" },
-      ..sealed(fields::BUILDER_PASSKEY, |client| {
-        client.builders.clone_with_type()
-      })
-    },
   ]
 }
 
@@ -887,13 +877,13 @@ mod tests {
   fn get_path_walks_nested_documents() {
     let doc = doc! {
       "totp": { "secret": "s", "recovery_codes": ["a"] },
-      "config": { "params": { "passkey": "p" } },
+      "config": { "params": { "client_secret": "p" } },
       "flat": "f",
     };
     assert_eq!(get_path(&doc, "flat"), Some(&Bson::from("f")));
     assert_eq!(get_path(&doc, "totp.secret"), Some(&Bson::from("s")));
     assert_eq!(
-      get_path(&doc, "config.params.passkey"),
+      get_path(&doc, "config.params.client_secret"),
       Some(&Bson::from("p"))
     );
     assert_eq!(get_path(&doc, "totp.missing"), None);
@@ -1078,11 +1068,6 @@ mod tests {
         assert_ne!(a.field, b.field);
       }
     }
-    let builder = resource_registry()
-      .into_iter()
-      .find(|f| f.field == fields::BUILDER_PASSKEY)
-      .unwrap();
-    assert_eq!((builder.filter)(), doc! { "config.type": "Url" });
     let variable = registry()
       .into_iter()
       .find(|f| f.field == fields::VARIABLE_VALUE)

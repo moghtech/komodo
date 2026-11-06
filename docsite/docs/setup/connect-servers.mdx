@@ -314,7 +314,7 @@ Blank files and files with only comments are fine.
 
 Environment variables override the config files, by the same rules as [Core's](./advanced.mdx#config-files):
 a list in a variable is comma separated, and the entries are trimmed, with empty ones dropped, eg. `PERIPHERY_ALLOWED_IPS="10.0.0.1, 10.0.10.0/24"`.
-Every variable can be given as a file holding its value with `_FILE` appended to its name (eg. `PERIPHERY_PASSKEYS_FILE`).
+Every variable can be given as a file holding its value with `_FILE` appended to its name (eg. `PERIPHERY_ONBOARDING_KEY_FILE`).
 A variable set to nothing but spaces or commas counts as not set, except `PERIPHERY_HEALTH_FILE` (empty disables the health file)
 and `PERIPHERY_CORE_PUBLIC_KEYS` (blank stops Periphery, see [Core's public key](#cores-public-key)).
 When both the old and the current name of a variable are set, eg. `PERIPHERY_DISABLE_CONTAINER_EXEC` and

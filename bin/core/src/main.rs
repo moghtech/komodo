@@ -93,12 +93,6 @@ async fn app() -> anyhow::Result<()> {
       );
     }
 
-    if config.passkey.as_deref().is_some_and(|p| !p.is_empty()) {
-      warn!(
-        "'passkey' (KOMODO_PASSKEY) is no longer used. A Server which Periphery asks for the legacy passkey login needs its own passkey, or better, key based login: give Periphery Core's public key ('core_public_keys')."
-      );
-    }
-
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()
       .map_err(|e| anyhow!("[FATAL] Failed to install default crypto provider | {e:?}"))?;

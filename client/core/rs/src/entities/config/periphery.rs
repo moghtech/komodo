@@ -79,7 +79,7 @@ pub struct CliArgs {
   #[arg(long)]
   pub merge_nested_config: Option<bool>,
 
-  /// Extends config arrays, eg. allowed_ips, passkeys.
+  /// Extends config arrays, eg. allowed_ips, core_public_keys.
   /// Will override the equivalent env configuration.
   /// Default: true
   #[arg(long)]
@@ -158,11 +158,6 @@ pub struct PeripheryConfig {
     skip_serializing_if = "Option::is_none"
   )]
   pub core_public_keys: Option<Vec<String>>,
-  /// Deprecated. Legacy v1 compatibility.
-  /// Users should upgrade to private / public key authentication.
-  /// Can only be used with Core -> Periphery connection.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub passkeys: Option<Vec<String>>,
 
   // =======================
   // = OUTBOUND CONNECTION =
@@ -437,7 +432,6 @@ impl Default for PeripheryConfig {
       private_key: None,
       onboarding_key: None,
       core_public_keys: None,
-      passkeys: None,
       core_addresses: Default::default(),
       core_tls_insecure_skip_verify: Default::default(),
       connect_as: Default::default(),
@@ -488,9 +482,6 @@ impl PeripheryConfig {
         .as_ref()
         .map(|key| empty_or_redacted(key)),
       core_public_keys: self.core_public_keys.clone(),
-      passkeys: self.passkeys.as_ref().map(|passkeys| {
-        passkeys.iter().map(|p| empty_or_redacted(p)).collect()
-      }),
       core_addresses: self.core_addresses.clone(),
       core_tls_insecure_skip_verify: self
         .core_tls_insecure_skip_verify,

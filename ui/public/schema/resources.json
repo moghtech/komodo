@@ -366,13 +366,6 @@
             "null"
           ]
         },
-        "passkey": {
-          "description": "Deprecated. Use private / public keys instead.\nThe passkey Core sends when this Server's Periphery asks for the\nlegacy passkey login (Periphery v1). There is no fallback: the\nCore config `passkey` is no longer used. Encrypted on the\ndatabase with Core's encryption key.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "ignore_mounts": {
           "description": "Sometimes the system stats reports a mount path that is not desired.\nUse this field to filter it out from the report.",
           "type": [
@@ -6008,13 +6001,6 @@
           "description": "Whether to validate the Periphery tls certificates.",
           "type": [
             "boolean",
-            "null"
-          ]
-        },
-        "passkey": {
-          "description": "Deprecated. Use private / public keys instead.\nThe passkey Core sends when this Builder's Periphery asks for the\nlegacy passkey login (Periphery v1). There is no fallback: the\nCore config `passkey` is no longer used. Encrypted on the\ndatabase with Core's encryption key.",
-          "type": [
-            "string",
             "null"
           ]
         }

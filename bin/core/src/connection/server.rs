@@ -48,7 +48,7 @@ use crate::{
   state::{db_client, periphery_connections},
 };
 
-use super::{PeripheryConnectionArgs, server_passkey};
+use super::PeripheryConnectionArgs;
 
 pub async fn handler(
   Query(PeripheryConnectionQuery {
@@ -113,16 +113,12 @@ async fn existing_server_handler(
   identifiers: HeaderConnectionIdentifiers,
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<Response> {
-  // Decrypted the same as Core -> Periphery connections,
-  // so the args match and the connection isn't replaced.
-  let passkey = server_passkey(&server)?;
   let (connection, mut receiver) = periphery_connections()
     .insert(
       server.id.clone(),
-      PeripheryConnectionArgs::from_server(&server, &passkey),
+      PeripheryConnectionArgs::from_server(&server),
     )
     .await;
-  drop(passkey);
 
   Ok(ws.on_upgrade(|socket| async move {
     let query =

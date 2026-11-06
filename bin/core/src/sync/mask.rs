@@ -3,8 +3,8 @@
 //!
 //! After CommitSync, the file contents of a Sync hold the full admin
 //! export: the secret Variable values and the resource secrets
-//! (webhook secrets, alerter endpoint urls, Server / Url Builder
-//! passkeys) in plaintext. For users without Write on the Sync,
+//! (webhook secrets, alerter endpoint urls) in plaintext.
+//! For users without Write on the Sync,
 //! every secret value in the contents (`config.file_contents`,
 //! `info.remote_contents`), and in what is computed from them (the
 //! remote errors, the pending diffs and error), is replaced with the
@@ -495,6 +495,10 @@ name = "server"
 config.address = "https://periphery:8120"
 config.passkey = "server-passkey"
 
+[[repo]]
+name = "repo"
+config.webhook_secret = "repo-webhook"
+
 [[stack]]
 name = "stack"
 config.webhook_secret = "stack-webhook"
@@ -531,12 +535,13 @@ value = "not-a-secret"
     let contents = contents.replace("PLACEHOLDER", REDACTED);
     let mut found = secrets_in_resources_toml(&contents).unwrap();
     found.sort();
+    // The Server / Url Builder `passkey` was removed in v2.4: a file
+    // which still sets it parses, and it is no longer a secret field.
     assert_eq!(
       found,
       strings(&[
-        "builder-passkey",
         "https://hooks.slack.com/services/xyz",
-        "server-passkey",
+        "repo-webhook",
         "stack-webhook",
         "variable-secret",
       ])
@@ -547,13 +552,13 @@ value = "not-a-secret"
   #[test]
   fn collects_resource_config_secrets() {
     crate::encryption::init_test_keys();
-    let mut server = Server {
+    let mut repo = Repo {
       id: String::from("65f0c0ffee65f0c0ffee65f0"),
       ..Default::default()
     };
-    server.config.passkey = String::from("server-passkey");
-    seal_config::<Server>(&server.id, &mut server.config).unwrap();
-    assert_ne!(server.config.passkey, "server-passkey");
+    repo.config.webhook_secret = String::from("repo-webhook");
+    seal_config::<Repo>(&repo.id, &mut repo.config).unwrap();
+    assert_ne!(repo.config.webhook_secret, "repo-webhook");
     // Stored before encryption.
     let mut stack = Stack {
       id: String::from("65f0c0ffee65f0c0ffee65f1"),
@@ -566,21 +571,20 @@ value = "not-a-secret"
       ..Default::default()
     };
     sync.config.webhook_secret = String::from("sync-webhook");
-    seal_config::<ResourceSync>(&server.id, &mut sync.config)
-      .unwrap();
+    seal_config::<ResourceSync>(&repo.id, &mut sync.config).unwrap();
     let all = AllResourcesById {
-      servers: [(server.id.clone(), server)].into(),
+      repos: [(repo.id.clone(), repo)].into(),
       stacks: [(stack.id.clone(), stack)].into(),
       syncs: [(sync.id.clone(), sync)].into(),
       ..Default::default()
     };
     let mut found = resource_config_secrets(&all);
     found.sort();
-    assert_eq!(found, strings(&["server-passkey", "stack-webhook"]));
+    assert_eq!(found, strings(&["repo-webhook", "stack-webhook"]));
 
     // Masked in contents which don't parse (the export doesn't
     // escape the backslash in the variable value).
-    let contents = "[[server]]\nname = \"server\"\nconfig.passkey = \"server-passkey\"\n\n[[variable]]\nname = \"PATH\"\nvalue = \"C:\\secret\"\n";
+    let contents = "[[repo]]\nname = \"repo\"\nconfig.webhook_secret = \"repo-webhook\"\n\n[[variable]]\nname = \"PATH\"\nvalue = \"C:\\secret\"\n";
     let error = secrets_in_resources_toml(contents).unwrap_err();
     assert!(format!("{error:#}").contains("escape"), "{error:#}");
     let mut sync = ResourceSync::default();
@@ -589,7 +593,7 @@ value = "not-a-secret"
     assert_eq!(
       sync.config.file_contents,
       format!(
-        "[[server]]\nname = \"server\"\nconfig.passkey = \"{REDACTED}\"\n\n[[variable]]\nname = \"PATH\"\nvalue = \"C:\\secret\"\n"
+        "[[repo]]\nname = \"repo\"\nconfig.webhook_secret = \"{REDACTED}\"\n\n[[variable]]\nname = \"PATH\"\nvalue = \"C:\\secret\"\n"
       )
     );
   }

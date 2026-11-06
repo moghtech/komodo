@@ -306,7 +306,6 @@ impl MergePartial for BuilderConfig {
             insecure_tls: partial
               .insecure_tls
               .unwrap_or(config.insecure_tls),
-            passkey: partial.passkey.unwrap_or(config.passkey),
           };
           BuilderConfig::Url(config)
         }
@@ -400,14 +399,6 @@ pub struct UrlBuilderConfig {
   #[builder(default = default_insecure_tls())]
   #[partial_default(default_insecure_tls())]
   pub insecure_tls: bool,
-  /// Deprecated. Use private / public keys instead.
-  /// The passkey Core sends when this Builder's Periphery asks for the
-  /// legacy passkey login (Periphery v1). There is no fallback: the
-  /// Core config `passkey` is no longer used. Encrypted on the
-  /// database with Core's encryption key.
-  #[serde(default)]
-  #[builder(default)]
-  pub passkey: String,
 }
 
 fn default_address() -> String {
@@ -424,7 +415,6 @@ impl Default for UrlBuilderConfig {
       address: default_address(),
       periphery_public_key: Default::default(),
       insecure_tls: default_insecure_tls(),
-      passkey: Default::default(),
     }
   }
 }

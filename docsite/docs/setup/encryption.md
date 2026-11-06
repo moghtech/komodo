@@ -1,9 +1,6 @@
 # Encryption
 
-Starting in **v2.4**, Komodo Core encrypts the secrets it stores on the database with an **encryption key**.
-The fields listed below are stored as ciphertext, so a copy of the database made without the key, such as a leaked backup
-or a database hosted elsewhere, doesn't reveal them. Copies of these secrets in other places can still be in plaintext,
-see [What is encrypted](#what-is-encrypted) and [What stays in plaintext](#what-stays-in-plaintext).
+Starting in **v2.4**, Komodo Core encrypts the secrets it stores on the database with an **encryption key**. The fields listed below are stored as ciphertext, so a copy of the database without the key doesn't reveal any sensitive information. Copies of these secrets in Updates before **v2.4** can still be in plaintext, see [What is encrypted](#what-is-encrypted) and [What stays in plaintext](#what-stays-in-plaintext).
 
 :::note
 By default, the key is a file in the `keys` volume on the Core host, and the bundled compose files keep the database volume on the same host.
@@ -17,7 +14,7 @@ To protect against that, keep the database and the key on different disks or hos
 - **Git provider and image registry account tokens** added in `Settings / Providers`.
 - **2FA credentials**: users' TOTP secrets, TOTP recovery code hashes, and passkeys.
 - **Login provider client secrets** of the providers added in `Settings / Login`.
-- **Resource secrets**: custom webhook secrets (Builds, Repos, Stacks, Syncs, Actions, Procedures), Alerter endpoint urls, and Server / Builder passkeys.
+- **Resource secrets**: custom webhook secrets (Builds, Repos, Stacks, Syncs, Actions, Procedures) and Alerter endpoint urls.
 
 Values stored before the upgrade are **encrypted automatically on startup**.
 
@@ -54,7 +51,7 @@ The old copies then become useless. Redeploy the Stacks which use a rotated secr
 
 ### Resource Sync files
 
-Commit Sync (Managed Mode) writes the secrets **in plaintext**: custom webhook secrets, Alerter endpoint urls, Server / Builder passkeys,
+Commit Sync (Managed Mode) writes the secrets **in plaintext**: custom webhook secrets, Alerter endpoint urls,
 and with `include_variables`, the values of secret Variables. So does `Export to Toml`, for admins and users with Write access on the resource
 (secret Variable values only for admins). They end up in the sync file, and so in the git repo of a repo based sync.
 For a sync with its files in the UI, the committed file is stored on the database unencrypted.
@@ -118,6 +115,7 @@ Back up the key again after each [rotation](#rotating-the-key).
 ## Use the path of your 'encryption_key' if you moved it.
 docker cp komodo-core-1:/config/keys/encryption.key ./encryption.key
 ```
+
 :::
 
 :::warning
@@ -287,6 +285,7 @@ There are two ways to rotate the key:
 Run the `RotateEncryptionKey` execution. It is **admin only**. There are a few ways to run it:
 
 - **From a [Procedure](../automate/procedures.md#procedures)**: add a `Rotate Encryption Key` execution to a stage (it has no parameters), and run the Procedure:
+
   ```toml
   [[procedure]]
   name = "Rotate Encryption Key"
@@ -298,6 +297,7 @@ Run the `RotateEncryptionKey` execution. It is **admin only**. There are a few w
     { execution.type = "RotateEncryptionKey", execution.params = {}, enabled = true }
   ]
   ```
+
 - **With the [CLI](../ecosystem/cli.mdx)**: `km x rotate-encryption-key`.
 - **With the [API](../ecosystem/api.md)**: `komodo.execute("RotateEncryptionKey", {})`.
 

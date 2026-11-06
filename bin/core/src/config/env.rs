@@ -273,7 +273,6 @@ mod tests {
     "KOMODO_ENCRYPTION_KEY" = "file:/env/encryption.key" => |c| c.encryption_key == "file:/env/encryption.key";
     "KOMODO_LAST_ENCRYPTION_KEY" = "file:/env/encryption.old.key" => |c| c.last_encryption_key.as_deref() == Some("file:/env/encryption.old.key");
     "KOMODO_PERIPHERY_PUBLIC_KEYS" = "file:/a.pub, file:/b.pub" => |c| c.periphery_public_keys.as_ref().is_some_and(|keys| keys == &["file:/a.pub", "file:/b.pub"]);
-    "KOMODO_PASSKEY" = "env-passkey" => |c| c.passkey.as_deref() == Some("env-passkey");
     "KOMODO_TIMEZONE" = "America/New_York" => |c| c.timezone == "America/New_York";
     "KOMODO_FIRST_SERVER_NAME" = "Env Server" => |c| c.first_server_name.as_deref() == Some("Env Server");
     "KOMODO_FIRST_SERVER_ADDRESS" = "wss://periphery:8120" => |c| c.first_server_address.as_deref() == Some("wss://periphery:8120");

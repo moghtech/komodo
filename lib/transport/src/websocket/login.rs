@@ -123,21 +123,6 @@ pub trait LoginWebsocketExt: WebsocketExt {
       Ok(v1_passkey_flow)
     }
   }
-
-  fn recv_login_v1_passkey(
-    &mut self,
-  ) -> impl Future<Output = anyhow::Result<Vec<u8>>> + Send {
-    async {
-      let LoginMessage::V1Passkey(bytes) =
-        self.recv_login_message().await?
-      else {
-        return Err(anyhow!(
-          "Expected Login V1Passkey message, got other message type"
-        ));
-      };
-      Ok(bytes)
-    }
-  }
 }
 
 impl<W: Websocket> LoginWebsocketExt for W {}

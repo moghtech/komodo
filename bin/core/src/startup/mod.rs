@@ -143,6 +143,7 @@ pub async fn on_startup() {
     clean_up_server_templates(),
     v2_init_missing_resource_info(),
     dangling_references::clean_up_dangling_references(),
+    remove_legacy_passkeys(),
   );
 
   // Standard startup tasks
@@ -683,6 +684,60 @@ async fn is_example_init_admin_password(
   )
   .await
   .is_ok()
+}
+
+/// v2.4 removes the legacy passkey login to Periphery, and with it
+/// the `passkey` of Servers and Url Builders. Removes the ones still
+/// stored (in plaintext when written before v2.4), so the unused
+/// credentials don't stay on the database.
+async fn remove_legacy_passkeys() {
+  let db = db_client();
+  // Every Server / Url Builder stored the field, mostly empty:
+  // only the ones which held a passkey are worth a log line.
+  let holds_passkey = doc! { "$exists": true, "$nin": ["", null] };
+  let (servers, builders) = tokio::join!(
+    async {
+      let held = db
+        .servers
+        .count_documents(
+          doc! { "config.passkey": holds_passkey.clone() },
+        )
+        .await?;
+      db.servers
+        .update_many(
+          doc! { "config.passkey": { "$exists": true } },
+          doc! { "$unset": { "config.passkey": "" } },
+        )
+        .await?;
+      anyhow::Ok(held)
+    },
+    async {
+      let held = db
+        .builders
+        .count_documents(
+          doc! { "config.params.passkey": holds_passkey.clone() },
+        )
+        .await?;
+      db.builders
+        .update_many(
+          doc! { "config.params.passkey": { "$exists": true } },
+          doc! { "$unset": { "config.params.passkey": "" } },
+        )
+        .await?;
+      anyhow::Ok(held)
+    },
+  );
+  for (kind, held) in [("Server", servers), ("Builder", builders)] {
+    match held {
+      Ok(0) => {}
+      Ok(held) => info!(
+        "Removed the passkey of {held} {kind}(s) from the database: the passkey login to Periphery was removed in v2.4"
+      ),
+      Err(e) => error!(
+        "Failed to remove the legacy {kind} passkeys from the database | {e:#}"
+      ),
+    }
+  }
 }
 
 /// v1.17.5 removes the ServerTemplate resource.

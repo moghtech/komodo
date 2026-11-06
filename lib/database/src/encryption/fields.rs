@@ -72,11 +72,6 @@ pub const PROCEDURE_WEBHOOK_SECRET: FieldId =
 pub const ALERTER_ENDPOINT_URL: FieldId =
   FieldId::new("Alerter", "config.endpoint.params.url");
 
-pub const SERVER_PASSKEY: FieldId =
-  FieldId::new("Server", "config.passkey");
-pub const BUILDER_PASSKEY: FieldId =
-  FieldId::new("Builder", "config.params.passkey");
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -92,8 +87,8 @@ mod tests {
       "komodo:Variable.value:MY_VAR"
     );
     assert_eq!(
-      BUILDER_PASSKEY.to_string(),
-      "Builder.config.params.passkey"
+      ALERTER_ENDPOINT_URL.to_string(),
+      "Alerter.config.endpoint.params.url"
     );
   }
 }

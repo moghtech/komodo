@@ -150,7 +150,7 @@ pub struct CoreConfig {
   /// The key used to encrypt secrets stored on the database:
   /// secret Variables, git provider / image registry tokens,
   /// 2fa credentials, login provider client secrets,
-  /// webhook secrets, alerter endpoints, and passkeys.
+  /// webhook secrets, and alerter endpoints.
   ///
   /// A 32 byte key, base64 encoded. Generate one with
   /// `km encryption-key generate`, or `openssl rand -base64 32`.
@@ -193,12 +193,6 @@ pub struct CoreConfig {
     deserialize_with = "option_string_list_deserializer"
   )]
   pub periphery_public_keys: Option<Vec<String>>,
-
-  /// Deprecated, no longer used: Servers which Periphery asks for the
-  /// legacy passkey login use their own passkey. Core logs a warning
-  /// at startup when this is set.
-  /// Users should upgrade to private / public key authentication.
-  pub passkey: Option<String>,
 
   /// A TZ Identifier. If not provided, will use Core local timezone.
   /// https://en.wikipedia.org/wiki/List_of_tz_database_time_zones.
@@ -966,7 +960,6 @@ impl Default for CoreConfig {
       encryption_key: default_encryption_key(),
       last_encryption_key: Default::default(),
       periphery_public_keys: Default::default(),
-      passkey: Default::default(),
       timezone: Default::default(),
       default_pagination_limit: default_default_pagination_limit(),
       ui_write_disabled: Default::default(),
@@ -1084,7 +1077,6 @@ impl CoreConfig {
         },
       ),
       periphery_public_keys: config.periphery_public_keys,
-      passkey: config.passkey.as_deref().map(empty_or_redacted),
       timezone: config.timezone,
       default_pagination_limit: config.default_pagination_limit,
       first_server_address: config.first_server_address,

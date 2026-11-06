@@ -1,13 +1,13 @@
 //! The secrets embedded in resource configs (webhook secrets,
-//! alerter endpoint urls, server / builder passkeys), which
-//! are stored encrypted. Each resource type lists them with
+//! alerter endpoint urls), which are stored encrypted.
+//! Each resource type lists them with
 //! [KomodoResource::config_secrets] /
 //! [KomodoResource::partial_config_secrets].
 //!
 //! The secrets stay encrypted in every resource read from the
 //! database. Code which needs the plaintext (webhook verification,
-//! sending alerts, connecting to Periphery) decrypts the one value
-//! it needs, and api responses are opened or redacted for the user.
+//! sending alerts) decrypts the one value it needs, and api
+//! responses are opened or redacted for the user.
 //!
 //! A redacted secret ([REDACTED]) sent back in a config means
 //! "unchanged": updates restore the current value in its place,
@@ -286,13 +286,13 @@ mod tests {
     },
     build::{Build, BuildConfig, PartialBuildConfig},
     builder::{
-      AwsBuilderConfig, Builder, BuilderConfig, PartialBuilderConfig,
-      PartialUrlBuilderConfig, ServerBuilderConfig, UrlBuilderConfig,
+      AwsBuilderConfig, Builder, BuilderConfig, ServerBuilderConfig,
+      UrlBuilderConfig,
     },
     deployment::{Deployment, DeploymentConfig},
     procedure::{PartialProcedureConfig, Procedure, ProcedureConfig},
     repo::{PartialRepoConfig, Repo, RepoConfig},
-    server::{PartialServerConfig, Server, ServerConfig},
+    server::{Server, ServerConfig},
     stack::{PartialStackConfig, Stack, StackConfig},
     swarm::{Swarm, SwarmConfig},
     sync::{
@@ -362,13 +362,6 @@ mod tests {
     ]
   }
 
-  fn url_builder(passkey: &str) -> BuilderConfig {
-    BuilderConfig::Url(UrlBuilderConfig {
-      passkey: passkey.to_string(),
-      ..Default::default()
-    })
-  }
-
   /// Every accessor names exactly the fields the startup sweep
   /// encrypts, so values written and swept agree.
   #[test]
@@ -380,8 +373,6 @@ mod tests {
       fields_of::<ResourceSync>(ResourceSyncConfig::default()),
       fields_of::<Action>(ActionConfig::default()),
       fields_of::<Procedure>(ProcedureConfig::default()),
-      fields_of::<Server>(ServerConfig::default()),
-      fields_of::<Builder>(url_builder("")),
     ];
     for endpoint in alerter_endpoints("") {
       let fields = fields_of::<Alerter>(AlerterConfig {
@@ -400,8 +391,6 @@ mod tests {
       ResourceSync::resource_type(),
       Action::resource_type(),
       Procedure::resource_type(),
-      Server::resource_type(),
-      Builder::resource_type(),
       Alerter::resource_type(),
     ];
     for (fields, entity) in accessed.iter().zip(entities) {
@@ -420,19 +409,15 @@ mod tests {
     registry.sort_by_key(key);
     assert_eq!(accessed, registry);
 
-    // Only Url builders have a passkey, none without secrets.
-    assert!(
-      fields_of::<Builder>(BuilderConfig::Aws(
-        AwsBuilderConfig::default()
-      ))
-      .is_empty()
-    );
-    assert!(
-      fields_of::<Builder>(BuilderConfig::Server(
-        ServerBuilderConfig::default()
-      ))
-      .is_empty()
-    );
+    // The other resource types have no config secrets.
+    assert!(fields_of::<Server>(ServerConfig::default()).is_empty());
+    for config in [
+      BuilderConfig::Url(UrlBuilderConfig::default()),
+      BuilderConfig::Aws(AwsBuilderConfig::default()),
+      BuilderConfig::Server(ServerBuilderConfig::default()),
+    ] {
+      assert!(fields_of::<Builder>(config).is_empty());
+    }
     assert!(
       fields_of::<Deployment>(DeploymentConfig::default()).is_empty()
     );
@@ -487,13 +472,6 @@ mod tests {
       }),
       vec![encryption::PROCEDURE_WEBHOOK_SECRET]
     );
-    assert_eq!(
-      partial_fields_of::<Server>(PartialServerConfig {
-        passkey: Some(String::new()),
-        ..Default::default()
-      }),
-      vec![encryption::SERVER_PASSKEY]
-    );
     assert!(
       partial_fields_of::<Alerter>(PartialAlerterConfig::default())
         .is_empty()
@@ -507,27 +485,6 @@ mod tests {
         vec![encryption::ALERTER_ENDPOINT_URL]
       );
     }
-    assert!(
-      partial_fields_of::<Builder>(PartialBuilderConfig::Url(
-        Default::default()
-      ))
-      .is_empty()
-    );
-    assert_eq!(
-      partial_fields_of::<Builder>(PartialBuilderConfig::Url(
-        PartialUrlBuilderConfig {
-          passkey: Some(String::new()),
-          ..Default::default()
-        }
-      )),
-      vec![encryption::BUILDER_PASSKEY]
-    );
-    assert!(
-      partial_fields_of::<Builder>(PartialBuilderConfig::Aws(
-        Default::default()
-      ))
-      .is_empty()
-    );
   }
 
   #[test]
@@ -543,12 +500,12 @@ mod tests {
     redact_config::<Build>(&mut config);
     assert_eq!(config.webhook_secret, "");
 
-    let mut partial = PartialServerConfig {
-      passkey: Some(String::from("hunter2")),
+    let mut partial = PartialRepoConfig {
+      webhook_secret: Some(String::from("hunter2")),
       ..Default::default()
     };
-    redact_partial_config::<Server>(&mut partial);
-    assert_eq!(partial.passkey.as_deref(), Some(REDACTED));
+    redact_partial_config::<Repo>(&mut partial);
+    assert_eq!(partial.webhook_secret.as_deref(), Some(REDACTED));
 
     for endpoint in alerter_endpoints("https://hooks.example.com/abc")
     {
@@ -634,45 +591,32 @@ mod tests {
       partial_secrets_of::<Alerter>(&partial),
       vec![String::from("https://current")]
     );
-
-    // Builder: no current passkey when the type changes.
-    let current = BuilderConfig::Aws(Default::default());
-    let mut config = url_builder(REDACTED);
-    restore_redacted_config::<Builder>(&mut config, &current);
-    assert_eq!(secrets_of::<Builder>(&config), vec![String::new()]);
-    let current = url_builder("current");
-    let mut config = url_builder(REDACTED);
-    restore_redacted_config::<Builder>(&mut config, &current);
-    assert_eq!(
-      secrets_of::<Builder>(&config),
-      vec![String::from("current")]
-    );
   }
 
   #[test]
   fn changed_secrets_compares_against_current() {
-    let current = ServerConfig {
-      passkey: String::from("current"),
+    let current = RepoConfig {
+      webhook_secret: String::from("current"),
       ..Default::default()
     };
-    let mut partial = PartialServerConfig {
-      passkey: Some(String::from("current")),
+    let mut partial = PartialRepoConfig {
+      webhook_secret: Some(String::from("current")),
       ..Default::default()
     };
     assert!(
-      changed_secrets::<Server>(&mut partial, &current).is_empty()
+      changed_secrets::<Repo>(&mut partial, &current).is_empty()
     );
-    let mut partial = PartialServerConfig {
-      passkey: Some(String::from("new")),
+    let mut partial = PartialRepoConfig {
+      webhook_secret: Some(String::from("new")),
       ..Default::default()
     };
     assert_eq!(
-      changed_secrets::<Server>(&mut partial, &current),
-      vec!["passkey"]
+      changed_secrets::<Repo>(&mut partial, &current),
+      vec!["webhook_secret"]
     );
-    let mut partial = PartialServerConfig::default();
+    let mut partial = PartialRepoConfig::default();
     assert!(
-      changed_secrets::<Server>(&mut partial, &current).is_empty()
+      changed_secrets::<Repo>(&mut partial, &current).is_empty()
     );
 
     // An alerter endpoint diff from another field (the ntfy email).
@@ -771,11 +715,6 @@ mod tests {
       webhook_secret: secret.clone(),
       ..Default::default()
     });
-    round_trip::<Server>(ServerConfig {
-      passkey: secret.clone(),
-      ..Default::default()
-    });
-    round_trip::<Builder>(url_builder(&secret));
     for endpoint in alerter_endpoints("https://hooks.example.com/x") {
       round_trip::<Alerter>(AlerterConfig {
         endpoint,
@@ -789,11 +728,11 @@ mod tests {
     assert_eq!(config.webhook_secret, "");
 
     // Legacy plaintext passes through open.
-    let mut config = ServerConfig {
-      passkey: String::from("legacy"),
+    let mut config = RepoConfig {
+      webhook_secret: String::from("legacy"),
       ..Default::default()
     };
-    open_config::<Server>(ID, &mut config);
-    assert_eq!(config.passkey, "legacy");
+    open_config::<Repo>(ID, &mut config);
+    assert_eq!(config.webhook_secret, "legacy");
   }
 }

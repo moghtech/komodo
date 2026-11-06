@@ -107,7 +107,7 @@ private_key = "file:/config/keys/core.key"
 ## The key used to encrypt the secrets Komodo stores on the database:
 ## secret Variables, git provider / image registry account tokens,
 ## 2FA credentials, login provider client secrets, webhook secrets,
-## alerter endpoints, and Server / Builder passkeys.
+## and alerter endpoints.
 ## A 32 byte key, base64 encoded. Generate one with
 ## `km encryption-key generate` or `openssl rand -base64 32`.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
@@ -146,12 +146,6 @@ encryption_key = "file:/config/keys/encryption.key"
 ## Env: KOMODO_PERIPHERY_PUBLIC_KEYS (comma separated; the older KOMODO_PERIPHERY_PUBLIC_KEY works too)
 ## Default: None
 # periphery_public_keys = ["file:/config/keys/periphery.pub"]
-
-## Deprecated, no longer used. Servers which Periphery asks for the legacy
-## passkey login use their own passkey (Server config), there is no global fallback.
-## Users should upgrade to private / public key authentication.
-## Env: KOMODO_PASSKEY
-# passkey = "default-passkey"
 
 ## Give the first server a custom name.
 ## If this is set but 'first_server_address' is not,

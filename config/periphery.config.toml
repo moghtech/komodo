@@ -17,7 +17,7 @@
 ## `Env:` line. Environment variables will override values set in this file,
 ## and command line arguments override both.
 ## Every variable can also be given as a file holding its value (eg. a docker secret):
-## PERIPHERY_PASSKEYS_FILE=/run/secrets/passkeys for PERIPHERY_PASSKEYS. The file wins.
+## PERIPHERY_ONBOARDING_KEY_FILE=/run/secrets/onboarding_key for PERIPHERY_ONBOARDING_KEY. The file wins.
 ## A blank variable (empty, or only spaces or commas) counts as not set: the value of
 ## the config file stays. PERIPHERY_HEALTH_FILE set empty disables the health file,
 ## and PERIPHERY_CORE_PUBLIC_KEYS set blank stops Periphery (see `core_public_keys`).
@@ -172,12 +172,6 @@ exclude_disk_mounts = []
 ## Set but empty (`core_public_keys = ""`, or `PERIPHERY_CORE_PUBLIC_KEYS=` from an undefined
 ## compose variable) stops Periphery at startup: remove it to use the default.
 # core_public_keys = "MCowBQYDK2VuAyEATZgrjGHeF0KJUe0+n77+qAWOg3YzEzXOmQWaRgO3OGQ=, file:/path/to/key2.pub"
-
-## Deprecated. Legacy v1 compatibility.
-## Users should upgrade to private / public key authentication.
-## Only used with Core -> Periphery connection.
-## Env: PERIPHERY_PASSKEYS or PERIPHERY_PASSKEYS_FILE
-# passkeys = ["default-passkey"]
 
 #################
 # OUTBOUND MODE #

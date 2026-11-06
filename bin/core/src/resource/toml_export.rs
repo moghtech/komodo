@@ -93,7 +93,7 @@ async fn get_all_targets(
 }
 
 /// How the resource config secrets (webhook secrets, alerter
-/// endpoint urls, passkeys), the secrets in Stack file contents,
+/// endpoint urls), the secrets in Stack file contents,
 /// and secret variables are exported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportSecrets {

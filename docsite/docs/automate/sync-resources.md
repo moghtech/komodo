@@ -53,7 +53,6 @@ Komodo [encrypts](../setup/encryption.md) the secrets it stores on the database,
 
 - Custom webhook secrets of Builds, Repos, Stacks, Syncs, Actions and Procedures.
 - Alerter endpoint urls.
-- Server and Builder passkeys.
 - The values of secret [Variables](../configuration/variables.md), when the sync sets `include_variables`.
 
 They end up in the sync file, and so in the git repo (and its history) of a repo based sync.
@@ -70,7 +69,7 @@ Either treat the sync repo as secret, or keep these values out of synced resourc
 
 - Use the Core `webhook_secret` instead of custom webhook secrets on synced resources.
 - Manage secret Variables in the UI, and leave `include_variables` off.
-- Leave Alerters and Servers / Builders with passkeys out of the sync, eg. with `Match Tags`.
+- Leave Alerters out of the sync, eg. with `Match Tags`.
 - Reference secrets in the compose files and environments of Stacks with `[[SECRET_VARIABLE]]` [interpolation](../configuration/variables.md),
   instead of writing the values.
 

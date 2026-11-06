@@ -217,7 +217,7 @@ mod tests {
     let id = format!("server-{}", Uuid::new_v4());
     let config = UrlBuilderConfig::default();
     let args =
-      PeripheryConnectionArgs::from_url_builder(&id, &config, "");
+      PeripheryConnectionArgs::from_url_builder(&id, &config);
     let connections = periphery_connections();
     let (_old, _old_receiver) =
       connections.insert(id.clone(), args).await;

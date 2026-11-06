@@ -2,9 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use komodo_client::entities::server::Server;
-use periphery_client::{
-  CONNECTION_RETRY_SECONDS, transport::LoginMessage,
-};
+use periphery_client::CONNECTION_RETRY_SECONDS;
 use transport::{
   auth::{
     AddressConnectionIdentifiers, ClientLoginFlow,
@@ -12,7 +10,7 @@ use transport::{
   },
   fix_ws_address,
   websocket::{
-    Websocket, WebsocketExt as _, login::LoginWebsocketExt,
+    Websocket, login::LoginWebsocketExt,
     tungstenite::TungsteniteWebsocket,
   },
 };
@@ -113,8 +111,13 @@ impl PeripheryConnectionArgs<'_> {
 }
 
 impl PeripheryConnection {
-  /// Custom Core -> Periphery side only login wrapper
-  /// to implement passkey support for backward compatibility
+  /// The Core -> Periphery side only login wrapper.
+  ///
+  /// Periphery first sends the `V1PasskeyFlow` message, which used to
+  /// pick the legacy passkey login, removed in v2.4. A Periphery from
+  /// v2.4 on always sends `false`. One before v2.4 with `passkeys`
+  /// but no `core_public_keys` configured sends `true`, and is
+  /// refused.
   #[instrument(
     "PeripheryLogin",
     skip(self, socket, identifiers),
@@ -137,77 +140,26 @@ impl PeripheryConnection {
         .context("Failed to receive Login V1PasskeyFlow message")?;
 
     if v1_passkey_flow {
-      // The legacy passkey login only proves Core to Periphery. With a
-      // Periphery public key pinned, only the key login can prove the
-      // peer is that Periphery: sending the passkey to an unproven peer
-      // would hand it over.
-      if self.args.periphery_public_key.is_some() {
-        return Err(anyhow!(
-          "Periphery asked for the legacy passkey login, which can't verify \
-          the Periphery public key pinned on this Server. Refusing to send \
-          the passkey. Give Periphery Core's public key ('core_public_keys'), \
-          or clear the Server's Periphery public key to keep using passkey login."
-        ));
-      }
-      handle_passkey_login(
-        socket,
-        self.args.passkey.as_deref().map(String::as_str),
-      )
-      .await
-    } else {
-      self
-        .handle_login::<_, ClientLoginFlow>(socket, identifiers, true)
+      let e = anyhow!(
+        "Periphery is still configured for legacy passkey login, which Komodo v2.4 \
+        removed. Set 'core_public_keys' (PERIPHERY_CORE_PUBLIC_KEYS) instead."
+      );
+      // Periphery is waiting for the passkey: tell it why none comes.
+      if let Err(e) = socket
+        .send_login_error(&e)
         .await
+        .context("Failed to send login failed to Periphery")
+      {
+        // Log additional error
+        warn!("{e:#}");
+      }
+      // Close socket
+      let _ = socket.close().await;
+      return Err(e);
     }
-  }
-}
 
-#[instrument("V1PasskeyPeripheryLoginFlow", skip(socket, passkey))]
-async fn handle_passkey_login(
-  socket: &mut TungsteniteWebsocket,
-  // for legacy auth
-  passkey: Option<&str>,
-) -> anyhow::Result<()> {
-  let res = async {
-    // Only the Server's own passkey: the global `passkey` of the
-    // Core config is no longer a fallback.
-    let passkey = passkey
-      .context(
-        "Periphery asked for the legacy passkey login, but no passkey \
-        is set on the Server / Builder. Give Periphery Core's public key \
-        ('core_public_keys'), or set the passkey.",
-      )?
-      .as_bytes()
-      .to_vec();
-
-    socket
-      .send_message(LoginMessage::V1Passkey(passkey))
+    self
+      .handle_login::<_, ClientLoginFlow>(socket, identifiers, true)
       .await
-      .context("Failed to send Login V1Passkey message")?;
-
-    // Receive login state message and return based on value
-    socket
-      .recv_login_success()
-      .await
-      .context("Failed to receive Login Success message")?;
-
-    anyhow::Ok(())
-  }
-  .await;
-  if let Err(e) = res {
-    if let Err(e) = socket
-      .send_login_error(&e)
-      .await
-      .context("Failed to send login failed to Periphery")
-    {
-      // Log additional error
-      warn!("{e:#}");
-    }
-    // Close socket
-    let _ = socket.close().await;
-    // Return the original error
-    Err(e)
-  } else {
-    Ok(())
   }
 }

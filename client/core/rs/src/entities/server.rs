@@ -170,15 +170,6 @@ pub struct ServerConfig {
   #[partial_default(default_auto_rotate_keys())]
   pub auto_rotate_keys: bool,
 
-  /// Deprecated. Use private / public keys instead.
-  /// The passkey Core sends when this Server's Periphery asks for the
-  /// legacy passkey login (Periphery v1). There is no fallback: the
-  /// Core config `passkey` is no longer used. Encrypted on the
-  /// database with Core's encryption key.
-  #[serde(default)]
-  #[builder(default)]
-  pub passkey: String,
-
   /// Sometimes the system stats reports a mount path that is not desired.
   /// Use this field to filter it out from the report.
   #[serde(default, deserialize_with = "string_list_deserializer")]
@@ -357,7 +348,6 @@ impl Default for ServerConfig {
       send_disk_alerts: default_send_alerts(),
       send_version_mismatch_alerts: default_send_alerts(),
       region: Default::default(),
-      passkey: Default::default(),
       cpu_warning: default_cpu_warning(),
       cpu_critical: default_cpu_critical(),
       mem_warning: default_mem_warning(),

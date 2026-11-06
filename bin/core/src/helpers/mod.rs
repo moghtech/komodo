@@ -22,7 +22,7 @@ use serde::de::DeserializeOwned;
 use crate::helpers::swarm::{SwarmRequest, swarm_request};
 use crate::{
   config::core_config,
-  connection::{PeripheryConnectionArgs, server_passkey},
+  connection::PeripheryConnectionArgs,
   encryption::{self, GIT_ACCOUNT_TOKEN, REGISTRY_ACCOUNT_TOKEN},
   periphery::PeripheryClient,
   state::db_client,
@@ -184,9 +184,8 @@ pub async fn periphery_client(
   if !server.config.enabled {
     return Err(anyhow!("server not enabled"));
   }
-  let passkey = server_passkey(server)?;
   PeripheryClient::new(
-    PeripheryConnectionArgs::from_server(server, &passkey),
+    PeripheryConnectionArgs::from_server(server),
     server.config.insecure_tls,
   )
   .await

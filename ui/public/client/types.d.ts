@@ -2736,14 +2736,6 @@ export interface ServerConfig {
      */
     auto_rotate_keys: boolean;
     /**
-     * Deprecated. Use private / public keys instead.
-     * The passkey Core sends when this Server's Periphery asks for the
-     * legacy passkey login (Periphery v1). There is no fallback: the
-     * Core config `passkey` is no longer used. Encrypted on the
-     * database with Core's encryption key.
-     */
-    passkey?: string;
-    /**
      * Sometimes the system stats reports a mount path that is not desired.
      * Use this field to filter it out from the report.
      */
@@ -11916,14 +11908,6 @@ export interface UrlBuilderConfig {
     periphery_public_key?: string;
     /** Whether to validate the Periphery tls certificates. */
     insecure_tls: boolean;
-    /**
-     * Deprecated. Use private / public keys instead.
-     * The passkey Core sends when this Builder's Periphery asks for the
-     * legacy passkey login (Periphery v1). There is no fallback: the
-     * Core config `passkey` is no longer used. Encrypted on the
-     * database with Core's encryption key.
-     */
-    passkey?: string;
 }
 /** Update dockerfile contents in Files on Server or Git Repo mode. Response: [Update]. */
 export interface WriteBuildFileContents {

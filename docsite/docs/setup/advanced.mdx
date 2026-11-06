@@ -4,21 +4,18 @@ Additional configuration options for Komodo Core and Periphery, including custom
 
 ## Custom Certificate Authorities
 
-In order to communicate with companion services on private networks,
-such as OIDC and git providers,
-**Komodo Core and Periphery may both need to trust one or more custom CAs**.
+In order to communicate with companion services on some private networks, **Komodo Core and Periphery may both need to trust custom CAs**.
 
-**Starting in V2**, Both the Komodo Core and Periphery images will automatically `update-ca-certificates` on startup,
-just mount any required root certificates inside `/usr/local/share/ca-certificates`:
+**Starting in V2**, both the Komodo Core and Periphery images will automatically `update-ca-certificates` on startup, just mount any required root certificates inside `/usr/local/share/ca-certificates`:
 
 ```yaml
-    volumes:
-      ## ... (unchanged)
-      ## Mount custom root CA certificates to trust individually
-      - /path/to/root_ca1.crt:/usr/local/share/ca-certificates/root_ca1.crt
-      - /path/to/root_ca2.crt:/usr/local/share/ca-certificates/root_ca2.crt
-      ## OR the whole folder is fine too.
-      - /path/to/custom-certs:/usr/local/share/ca-certificates
+volumes:
+  ## ... (unchanged)
+  ## Mount custom root CA certificates to trust individually
+  - /path/to/root_ca1.crt:/usr/local/share/ca-certificates/root_ca1.crt
+  - /path/to/root_ca2.crt:/usr/local/share/ca-certificates/root_ca2.crt
+  ## OR the whole folder is fine too.
+  - /path/to/custom-certs:/usr/local/share/ca-certificates
 ```
 
 ## OIDC / OAuth2
@@ -31,10 +28,10 @@ Komodo also supports self hosted OAuth2 providers like [Authentik](https://docs.
 
 - Komodo uses the `web application` login flow.
 - The redirect uri is:
-	- `<KOMODO_HOST>/auth/github/callback` for GitHub.
-	- `<KOMODO_HOST>/auth/google/callback` for Google.
-	- `<KOMODO_HOST>/auth/oidc/callback` for OIDC.
-	- `<KOMODO_HOST>/auth/external/<slug>/callback` for [providers added in the UI](#more-login-providers) (shown in the UI).
+  - `<KOMODO_HOST>/auth/github/callback` for GitHub.
+  - `<KOMODO_HOST>/auth/google/callback` for Google.
+  - `<KOMODO_HOST>/auth/oidc/callback` for OIDC.
+  - `<KOMODO_HOST>/auth/external/<slug>/callback` for [providers added in the UI](#more-login-providers) (shown in the UI).
 
 The providers configured in the Core config file / environment show as read only in `Settings / Login`.
 
@@ -53,6 +50,7 @@ and the redirect uris don't change. See the [v2.4.0 upgrade notes](../releases/v
 Check out the [Authentik integration docs](https://integrations.goauthentik.io/infrastructure/komodo/).
 
 ### Keycloak
+
 - Create an [OIDC client](https://www.keycloak.org/docs/latest/server_admin/index.html#proc-creating-oidc-client_server_administration_guide) in Keycloak.
   - Note down the `Client ID` that you enter (e.g.: "komodo"), you will need it for Komodo configuration
   - `Valid Redirect URIs`: use `<KOMODO_HOST>/auth/oidc/callback` and substitute `<KOMODO_HOST>` with your Komodo url.
@@ -299,6 +297,7 @@ komodo.example.com {
 	}
 }
 ```
+
 :::note
 Your reverse proxy should set `X-FORWARDED-HOST` header to your Komodo Core domain, which caddy does by default.
 :::
@@ -443,8 +442,9 @@ write a config file on your host, and mount it to `/config/config.toml` in the K
 
 The configuration can also be passed as **YAML** or **JSON**.
 You can use it-tools to convert this TOML file to your preferred format:
-  - YAML: https://it-tools.tech/toml-to-yaml
-  - JSON: https://it-tools.tech/toml-to-json
+
+- YAML: https://it-tools.tech/toml-to-yaml
+- JSON: https://it-tools.tech/toml-to-json
 
 :::info
 Configuration can still be passed in environment variables, and will take precedent over what is passed in the file.
@@ -493,6 +493,7 @@ Environment variables override the config files. Each field's variable is named 
 Periphery loads its config files the same way, see [Passing config files](./connect-servers.mdx#passing-config-files).
 
 Quick download to `./komodo/core.config.toml`:
+
 ```bash
 wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/config/core.config.toml
 ```

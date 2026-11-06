@@ -1,9 +1,6 @@
 use std::{
   net::{IpAddr, SocketAddr},
-  sync::{
-    Arc, OnceLock,
-    atomic::{self, AtomicBool},
-  },
+  sync::{Arc, OnceLock},
   time::Duration,
 };
 
@@ -59,10 +56,10 @@ pub async fn run()
 
 /// Failed Core logins allowed from one peer (an IPv4 address, or an
 /// IPv6 /64) within [LOGIN_FAILURE_WINDOW]. Past it, the peer's logins
-/// are refused before any credential is checked until failures leave
-/// the window: a passkey (v1 login) can't be guessed online at network
-/// speed. A Core with the wrong key is refused anyway, and gets in
-/// within the window of its key being fixed.
+/// are refused before the handshake until failures leave the window,
+/// which bounds the handshakes and log lines one peer can cause.
+/// A Core with the wrong key is refused anyway, and gets in within
+/// the window of its key being fixed.
 const MAX_LOGIN_FAILURES: usize = 10;
 const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -93,12 +90,6 @@ async fn limited_login(
   async { login.await.status_code(StatusCode::UNAUTHORIZED) }
     .with_strict_failure_rate_limit_using_ip(login_limiter(), peer)
     .await
-}
-
-/// Whether the passkey (v1) login warning was logged.
-fn warned_about_passkeys() -> &'static AtomicBool {
-  static WARNED: AtomicBool = AtomicBool::new(false);
-  &WARNED
 }
 
 async fn handler(
@@ -190,8 +181,12 @@ async fn handler(
   }))
 }
 
-/// Custom Core -> Periphery side only login wrapper
-/// to implement passkey support for backward compatibility
+/// The Core -> Periphery side only login wrapper.
+///
+/// Core waits for the `V1PasskeyFlow` message before the key login.
+/// It used to pick the legacy passkey login, removed in v2.4: it is
+/// always `false`, and still sent so a Core of any v2 version can
+/// log in.
 #[instrument(
   "CoreLogin",
   skip(socket, identifiers),
@@ -201,92 +196,12 @@ async fn handle_login(
   socket: &mut AxumWebsocket,
   identifiers: ConnectionIdentifiers<'_>,
 ) -> anyhow::Result<()> {
-  let config = periphery_config();
-  match (&config.core_public_keys, &config.passkeys) {
-    (Some(_), _) | (_, None) => {
-      socket
-        .send_message(LoginMessage::V1PasskeyFlow(false))
-        .await
-        .context("Failed to send Login V1PasskeyFlow message")?;
-      super::handle_login::<_, ServerLoginFlow>(
-        socket,
-        identifiers,
-        true,
-      )
-      .await
-    }
-    (None, Some(passkeys)) => {
-      handle_passkey_login(socket, passkeys).await
-    }
-  }
-}
-
-#[instrument("V1PasskeyCoreLoginFlow", skip(socket, passkeys))]
-async fn handle_passkey_login(
-  socket: &mut AxumWebsocket,
-  passkeys: &[String],
-) -> anyhow::Result<()> {
-  if !warned_about_passkeys().swap(true, atomic::Ordering::Relaxed) {
-    warn!(
-      "Authenticating using Passkeys. Set 'core_public_key' (PERIPHERY_CORE_PUBLIC_KEY) instead to enhance security."
-    );
-  };
-  let res = async {
-    socket
-      .send_message(LoginMessage::V1PasskeyFlow(true))
-      .await
-      .context("Failed to send login type indicator")?;
-
-    // Receieve passkey
-    let passkey = socket
-      .recv_login_v1_passkey()
-      .await
-      .context("Failed to receive Login V1Passkey from Core")?;
-
-    // Every passkey is compared, each in constant time, so timing
-    // doesn't reveal how much of a guessed passkey matched.
-    if passkeys.iter().fold(false, |matched, expected_passkey| {
-      matched
-        | constant_time_eq(expected_passkey.as_bytes(), &passkey)
-    }) {
-      socket
-        .send_message(LoginMessage::Success)
-        .await
-        .context("Failed to send login type indicator")?;
-      Ok(())
-    } else {
-      let e = anyhow!("Invalid passkey");
-      if let Err(e) = socket
-        .send_login_error(&e)
-        .await
-        .context("Failed to send login failed")
-      {
-        // Log additional error
-        warn!("{e:#}");
-        // Close socket
-        let _ = socket.close().await;
-      }
-      // Return the original error
-      Err(e)
-    }
-  }
-  .await;
-  if let Err(e) = res {
-    if let Err(e) = socket
-      .send_login_error(&e)
-      .await
-      .context("Failed to send login failed to Core")
-    {
-      // Log additional error
-      warn!("{e:#}");
-    }
-    // Close socket
-    let _ = socket.close().await;
-    // Return the original error
-    Err(e)
-  } else {
-    Ok(())
-  }
+  socket
+    .send_message(LoginMessage::V1PasskeyFlow(false))
+    .await
+    .context("Failed to send Login V1PasskeyFlow message")?;
+  super::handle_login::<_, ServerLoginFlow>(socket, identifiers, true)
+    .await
 }
 
 async fn guard_request_by_ip(
@@ -314,18 +229,10 @@ async fn guard_request_by_ip(
   }
 }
 
-/// Whether `a` and `b` are equal, in time depending only on their
-/// lengths.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-  if a.len() != b.len() {
-    return false;
-  }
-  let diff = a.iter().zip(b).fold(0u8, |diff, (a, b)| diff | (a ^ b));
-  std::hint::black_box(diff) == 0
-}
-
 #[cfg(test)]
 mod tests {
+  use std::sync::atomic::{self, AtomicBool};
+
   use super::*;
 
   /// A peer's failed logins are limited: past the budget, it is
@@ -339,11 +246,13 @@ mod tests {
     for _ in 0..MAX_LOGIN_FAILURES {
       check_login_budget(&peer).await.unwrap();
       let e = limited_login(&peer, async {
-        Err(anyhow!("Invalid passkey"))
+        Err(anyhow!("Invalid public key"))
       })
       .await
       .unwrap_err();
-      assert!(format!("{:#}", e.error).contains("Invalid passkey"));
+      assert!(
+        format!("{:#}", e.error).contains("Invalid public key")
+      );
     }
     let e = check_login_budget(&peer).await.unwrap_err();
     assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
