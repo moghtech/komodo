@@ -23,15 +23,14 @@ pub const WRITTEN_BY_KOMODO: &str = "# Written by Komodo from the configured env
 /// Should ensure all logs are successful after calling.
 ///
 /// With an empty `environment`, nothing is written, and an env file
-/// already at the path is:
-/// - With `files_on_host` (Files on Server mode, where the user may
-///   write the env file themself): used as it is.
-/// - Otherwise: not used. It is normally the one Komodo wrote on an
-///   earlier run (an untracked file survives a git pull, and the run
-///   directory of a UI defined Stack is never cleaned), which would
-///   keep deploying the variables just removed, and override the
-///   additional env files with them. It is removed if Komodo wrote
-///   it ([WRITTEN_BY_KOMODO]), and left alone otherwise.
+/// already at the path is used as it is: one committed in the repo,
+/// or written on the host by the user (Files on Server mode).
+/// Except, outside Files on Server mode, one Komodo itself wrote on
+/// an earlier run ([WRITTEN_BY_KOMODO]): an untracked file survives
+/// a git pull, and the run directory of a UI defined Stack is never
+/// cleaned, so it would keep deploying the variables just removed,
+/// and override the additional env files with them. It is removed
+/// and not used.
 pub async fn write_env_file(
   environment: &[EnvironmentVar],
   folder: &Path,
@@ -93,14 +92,13 @@ fn existing_env_file(
   files_on_host: bool,
   logs: &mut Vec<Log>,
 ) -> Option<PathBuf> {
-  if files_on_host {
-    // Still want to return Some(env_file_path) if the path
-    // already exists on the host and is a file.
-    // This is for "Files on Server" mode when user writes the env file themself.
-    return env_file_path.is_file().then_some(env_file_path);
-  }
-  if !written_by_komodo(&env_file_path) {
+  if !env_file_path.is_file() {
     return None;
+  }
+  // A file the user keeps there (committed in the repo, or written
+  // on the host in Files on Server mode) is used.
+  if files_on_host || !written_by_komodo(&env_file_path) {
+    return Some(env_file_path);
   }
   match std::fs::remove_file(&env_file_path) {
     Ok(()) => logs.push(Log::simple(
@@ -214,11 +212,11 @@ mod tests {
     assert!(logs.iter().all(|log| log.success));
     assert_eq!(logs.len(), 1);
 
-    // Not used, a file Komodo didn't write is left alone.
+    // A file Komodo didn't write (eg. committed in the repo) is used.
     let mut logs = Vec::new();
     assert_eq!(
       existing_env_file(user.clone(), false, &mut logs),
-      None
+      Some(user.clone())
     );
     assert!(user.exists());
     assert!(logs.is_empty());
