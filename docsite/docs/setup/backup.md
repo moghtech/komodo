@@ -34,7 +34,7 @@ it's just created by default for guidance / convenience.
 When Komodo takes a database backup, it creates a **folder named for the time the backup was taken**,
 and dumps the gzip-compressed documents to files in this folder. 
 In order to store the backups to disk, **mount a host path to `/backups`** in the Komodo Core container.
-The bundled compose files mount `COMPOSE_KOMODO_BACKUPS_PATH` from `compose.env` there, by default `/etc/komodo/backups`.
+The bundled compose files mount `COMPOSE_KOMODO_BACKUPS_PATH` from `core.env` there, by default `/etc/komodo/backups`.
 
 The backups hold everything on the database which isn't [encrypted](./encryption.md), such as user password hashes
 and resource configs (eg. Stack and Deployment environments). So the backup folders and files are written readable
@@ -124,7 +124,7 @@ services:
 :::warning
 This needs the database port published to the remote host, which the bundled compose files don't do
 (their commented out mapping only publishes it on the local host). Anyone who can reach the port can try to log in:
-first change the database credentials from the `compose.env` defaults, and limit which hosts can reach the port.
+first change the database credentials from the `core.env` defaults, and limit which hosts can reach the port.
 :::
 
 ## Restore

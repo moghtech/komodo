@@ -3,7 +3,7 @@
 Copy the Komodo database contents between running, mongo-compatible databases.
 Can be used to move between MongoDB / FerretDB, or upgrade from FerretDB v1 to v2.
 
-The examples use the database variables of the 2.x `compose.env`, `KOMODO_DATABASE_USERNAME` / `KOMODO_DATABASE_PASSWORD`.
+The examples use the database variables of the 2.x `core.env` (`compose.env` before 2.4), `KOMODO_DATABASE_USERNAME` / `KOMODO_DATABASE_PASSWORD`.
 A `compose.env` from 1.x names them `KOMODO_DB_USERNAME` / `KOMODO_DB_PASSWORD`.
 
 ```yaml
@@ -22,10 +22,7 @@ services:
 
 ## FerretDB v2 Update Guide
 
-Up to Komodo 1.17.5, users who wanted to use Postgres / Sqlite were instructed to deploy FerretDB v1.
-Now that v2 is out however, v1 will go largely unsupported. Users are recommended to migrate to v2 for
-the best performance and ongoing support / updates, however the internal data structures
-have changed and this cannot be done in-place. 
+Up to Komodo 1.17.5, users who wanted to use Postgres / Sqlite were instructed to deploy FerretDB v1. Now that v2 is out however, v1 will go largely unsupported. Users are recommended to migrate to v2 for the best performance and ongoing support / updates, however the internal data structures have changed and this cannot be done in-place. 
 
 Also note that FerretDB v2 no longer supports Sqlite, and only supports 
 a [customized Postgres distribution](https://docs.ferretdb.io/installation/documentdb/docker/).
@@ -106,7 +103,7 @@ services:
 
 ### **Step 3**: *Compose Up* the new additions
 
-Run `docker compose -p komodo --env-file compose.env -f xxxxx.compose.yaml up -d`, filling in the name of your compose.yaml.
+Run `docker compose -p komodo --env-file core.env --env-file periphery.env -f xxxxx.compose.yaml up -d`, filling in the name of your compose.yaml.
 This will start up both the old and new database, and copy the data to the new one.
 
 Wait a few moments for the `copy_database` service to finish. When it exits,

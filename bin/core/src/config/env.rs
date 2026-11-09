@@ -713,7 +713,7 @@ mod tests {
   fn the_documented_variables_are_read() {
     let template =
       include_str!("../../../../config/core.config.toml");
-    let compose = include_str!("../../../../compose/compose.env");
+    let compose = include_str!("../../../../compose/core.env");
     let mut names = core_env_source().names().unwrap();
     names.extend(loader_env_source().names().unwrap());
     names.extend(ALIASES.iter().map(|(older, _)| older.to_string()));

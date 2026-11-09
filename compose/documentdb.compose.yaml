@@ -6,6 +6,10 @@
 ##   1. DocumentDB (https://documentdb.io) - Postgres + DocumentDB extension + Mongo wire protocol gateway, all in one container
 ##   2. Komodo Core
 ##   3. Komodo Periphery
+##
+## Pass both env files to compose, for the variables this file uses from them:
+##   docker compose -p komodo -f komodo/documentdb.compose.yaml --env-file komodo/core.env --env-file komodo/periphery.env up -d
+## (several --env-file options need Docker Compose v2.24 or newer)
 
 services:
   documentdb:
@@ -16,7 +20,7 @@ services:
       komodo.skip: # Prevent Komodo from stopping with StopAllContainers
     restart: unless-stopped
     ## Publishes the database on this host only. To reach it from other hosts (eg. remote backups),
-    ## remove '127.0.0.1:', and change the database credentials in compose.env first.
+    ## remove '127.0.0.1:', and change the database credentials in core.env first.
     # ports:
     #   - 127.0.0.1:10260:10260
     volumes:
@@ -33,7 +37,9 @@ services:
       - documentdb
     ports:
       - 9120:9120
-    env_file: ./compose.env
+    ## Core's environment. Periphery gets periphery.env instead: the secrets in core.env
+    ## would be readable in Server terminals and Stack / Repo commands on this host.
+    env_file: ./core.env
     environment:
       KOMODO_DATABASE_ADDRESS: documentdb:10260
     volumes:
@@ -52,18 +58,14 @@ services:
   ## or deploy the Periphery binary with systemd using 
   ## https://github.com/moghtech/komodo/tree/main/scripts
   periphery:
-    image: ghcr.io/moghtech/komodo-periphery:${COMPOSE_KOMODO_IMAGE_TAG:-2}
+    image: ghcr.io/moghtech/komodo-periphery:${COMPOSE_PERIPHERY_IMAGE_TAG:-2}
     init: true
     restart: unless-stopped
     depends_on:
       - core
-    ## Its own env file: compose.env holds Core's secrets, which would be readable
-    ## in Server terminals and Stack / Repo commands on this host.
+    ## Periphery's environment, never core.env (see above).
+    ## Also the same file deploys Periphery on its own with periphery.compose.yaml.
     env_file: ./periphery.env
-    environment:
-      ## From compose.env, which also uses them in this file.
-      PERIPHERY_ROOT_DIRECTORY: ${PERIPHERY_ROOT_DIRECTORY:-/etc/komodo}
-      TZ: ${TZ:-Etc/UTC}
     volumes:
       ## Attach the Core / Periphery communication keys
       - keys:/config/keys
@@ -75,7 +77,8 @@ services:
       ## All your configs / repos must be children of this directory for Periphery to be able to see it.
       ## Must be the same inside and outside the container,
       ## or docker will get confused. See https://github.com/moghtech/komodo/discussions/180.
-      ## Default: /etc/komodo.
+      ## Default: /etc/komodo. Set PERIPHERY_ROOT_DIRECTORY in periphery.env,
+      ## which is passed with --env-file as well so it is interpolated here.
       - ${PERIPHERY_ROOT_DIRECTORY:-/etc/komodo}:${PERIPHERY_ROOT_DIRECTORY:-/etc/komodo}
       ## Optionally mount a custom periphery.config.toml
       # - /path/to/periphery.config.toml:/config/config.toml

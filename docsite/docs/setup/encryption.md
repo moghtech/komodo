@@ -95,8 +95,8 @@ and only generates a missing file when nothing on the database is encrypted yet 
 
 :::warning
 Set a raw key (`KOMODO_ENCRYPTION_KEY` / `KOMODO_LAST_ENCRYPTION_KEY`) only in the Core service's `environment:`, or pass it as a
-[compose secret](#docker-compose-secret). **Never put it in `compose.env` or `periphery.env`**: the compose files before v2.4 passed `compose.env`
-to Periphery as well (now Periphery gets `periphery.env`), where it can be read from the container environment, including from Server terminals.
+[compose secret](#docker-compose-secret). **Never put it in `core.env` or `periphery.env`**: the compose files before v2.4 passed their one env file, `compose.env`,
+to Periphery as well (now Periphery gets only `periphery.env`), where it can be read from the container environment, including from Server terminals.
 :::
 
 On startup, Core logs the id of the key it is using: `Encryption key id: 5f3c...`.
@@ -388,7 +388,7 @@ Using the default key file:
    Should it restart before the next step, it refuses to start rather than generating a new key.
 2. Configure the old key as the last key:
    ```bash
-   ## compose.env
+   ## core.env
    KOMODO_LAST_ENCRYPTION_KEY_FILE=/config/keys/encryption.old.key
    ```
    or `last_encryption_key = "file:/config/keys/encryption.old.key"` in the config file.
@@ -398,7 +398,7 @@ Using the default key file:
 
 With the key in a [Core only volume](#core-only-volume), use the same steps with the `/config/secrets` paths.
 
-With keys passed directly (`KOMODO_ENCRYPTION_KEY`, set in the Core service's `environment:`, not in `compose.env`),
+With keys passed directly (`KOMODO_ENCRYPTION_KEY`, set in the Core service's `environment:`, not in `core.env`),
 move the old value to `KOMODO_LAST_ENCRYPTION_KEY`, put the new key in `KOMODO_ENCRYPTION_KEY`, redeploy, and remove the last key afterwards.
 
 With a [compose secret](#docker-compose-secret), generate the new key with `km encryption-key generate --out <file>`,

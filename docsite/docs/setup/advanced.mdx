@@ -328,7 +328,7 @@ trusted_proxies = ["private", "203.0.113.10"]
   is in front of Core, or list the exact proxy ip(s), otherwise clients can choose the ip they are rate limited
   and whitelisted as.
 - The bundled compose files publish Core's port directly. If clients use that port, with no reverse proxy in front of Core,
-  set `KOMODO_TRUSTED_PROXIES=none` in `compose.env`.
+  set `KOMODO_TRUSTED_PROXIES=none` in `core.env`.
 
 ## Auth Rate Limiting
 
@@ -451,8 +451,8 @@ Configuration can still be passed in environment variables, and will take preced
 :::
 
 :::warning
-The bundled compose files pass `compose.env` to Core, and every variable set there replaces the same setting in the config file.
-Comment out the lines in `compose.env` of the settings you move into the config file. (A variable left empty counts as not set.)
+The bundled compose files pass `core.env` to Core, and every variable set there replaces the same setting in the config file.
+Comment out the lines in `core.env` of the settings you move into the config file. (A variable left empty counts as not set.)
 :::
 
 ### Config Files

@@ -4,21 +4,24 @@
 now bundled with its own MongoDB wire protocol gateway, so Komodo can connect to it directly in a single container without a separate FerretDB service.
 It can also be run on some systems which [do not support MongoDB](https://github.com/moghtech/komodo/issues/59).
 
-1. Copy `komodo/documentdb.compose.yaml`, `komodo/compose.env` and `komodo/periphery.env` to your host:
+1. Copy `komodo/documentdb.compose.yaml`, `komodo/core.env` and `komodo/periphery.env` to your host:
 ```bash
 wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/documentdb.compose.yaml && \
-  wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/compose.env && \
+  wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/core.env && \
   wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/periphery.env
 ```
-2. Edit the variables in `komodo/compose.env`. Before the first start, change the database credentials and
+2. Edit the variables in `komodo/core.env`. Before the first start, change the database credentials and
    `KOMODO_INIT_ADMIN_PASSWORD`, and set `KOMODO_HOST`. To use [webhooks](../automate/webhooks.md), set `KOMODO_WEBHOOK_SECRET`.
-   `compose.env` is Core's environment, `komodo/periphery.env` the Periphery container's: keep Core's secrets out of it,
-   as Server terminals and Stack / Repo commands on this host run with Periphery's environment.
+   `core.env` is Core's environment, `komodo/periphery.env` the Periphery container's (`PERIPHERY_ROOT_DIRECTORY` there is
+   the directory your Stacks and Repos go in): keep Core's secrets out of it, as Server terminals and Stack / Repo commands
+   on this host run with Periphery's environment.
 3. Deploy using command:
 
 ```bash
-docker compose -p komodo -f komodo/documentdb.compose.yaml --env-file komodo/compose.env up -d
+docker compose -p komodo -f komodo/documentdb.compose.yaml --env-file komodo/core.env --env-file komodo/periphery.env up -d
 ```
+
+Both env files are passed, as the compose file uses variables of each (several `--env-file` options need Docker Compose v2.24 or newer).
 
 ```mdx-code-block
 import ComposeAndEnv from "@site/src/components/ComposeAndEnv";

@@ -108,13 +108,23 @@ An example of such a setup can be found here: https://github.com/bpbradley/ansib
 
 ### Container
 
-You can use a docker compose file:
+Download `periphery.compose.yaml` and `periphery.env`,
+set `PERIPHERY_CORE_ADDRESS`, `PERIPHERY_CONNECT_AS` and `PERIPHERY_ONBOARDING_KEY` in `periphery.env`, then deploy:
+
+```bash
+docker compose -p periphery -f periphery.compose.yaml --env-file periphery.env up -d
+```
 
 ```mdx-code-block
 <RemoteCodeFile
 	title="https://github.com/moghtech/komodo/blob/main/compose/periphery.compose.yaml"
 	url="https://raw.githubusercontent.com/moghtech/komodo/main/compose/periphery.compose.yaml"
 	language="yaml"
+/>
+<RemoteCodeFile
+	title="https://github.com/moghtech/komodo/blob/main/compose/periphery.env"
+	url="https://raw.githubusercontent.com/moghtech/komodo/main/compose/periphery.env"
+	language="bash"
 />
 ```
 

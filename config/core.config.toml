@@ -250,7 +250,7 @@ internet_interface = ""
 ## which don't set their own, eg. "America/New_York".
 ## https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
 ## Env: KOMODO_TIMEZONE, else TZ. Either one overrides this field
-## (the bundled compose.env sets TZ).
+## (the bundled core.env sets TZ).
 ## Default: empty, the local time zone of Core's host / container.
 # timezone = "America/New_York"
 

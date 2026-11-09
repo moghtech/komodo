@@ -69,7 +69,7 @@ pub mod workload_access;
 pub use action_key::ApiListener;
 pub use user::AuthUser;
 
-/// The example `jwt_secret` of the bundled `compose.env`.
+/// The example `jwt_secret` of the `compose.env` bundled before v2.4.
 const EXAMPLE_JWT_SECRET: &str = "a_random_jwt_secret";
 
 /// The provider of the app tokens, built from `jwt_secret` with
@@ -112,7 +112,7 @@ fn jwt_provider(
   } else if configured == EXAMPLE_JWT_SECRET {
     error!(
       "'jwt_secret' (KOMODO_JWT_SECRET) is the example value \
-      from compose.env, which anyone can issue tokens with. It \
+      from the example compose.env, which anyone can issue tokens with. It \
       is not used: Core uses a random secret instead, so logins \
       don't survive a restart. Set it \
       to a random secret of at least 32 bytes, eg. \
