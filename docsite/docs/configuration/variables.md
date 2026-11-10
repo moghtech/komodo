@@ -22,7 +22,7 @@ SOME_ENV_VAR = value_1
 
 - **In the UI**, you can go to `Settings` page, `Variables` tab. Here, you can create some Variables to store in the Komodo database.
   - There is a "secret" option you can check, this will **mask the value in updates / logs**, and only admins can read the value through the API.
-    Secret values are also stored [encrypted](/docs/setup/advanced#encryption) on the database.
+    Secret values are also stored [encrypted](/docs/configuration/encryption) on the database.
     The value can still be seen where it is filled in, see [Where secrets show](#where-secrets-show).
   - Variables can also be managed in ResourceSyncs (see [example](/docs/automate/sync-resources#deployments)) but should only be done for non-secret variables, to avoid committing sensitive data. You should manage secrets using one of the following options.
 
@@ -64,5 +64,5 @@ A secret is filled in where it is used, and from then on it is part of what it w
 - **Deployed Stack files.** For a Stack defined in the UI, and for the env file of a Stack's `environment` when tracked in `additional_env_files`,
   Core stores the deployed files as Periphery wrote them, unencrypted. Users with Write on the Stack (and admins) see secret Variables
   and Core config secrets there in plain text, others see them masked as `<SECRET_NAME>`. Periphery config secrets aren't masked for anyone.
-  See [Deployed Stack files](/docs/setup/advanced#deployed-stack-files).
+  See [Deployed Stack files](/docs/configuration/encryption#deployed-stack-files).
 - **Command and script output.** Logs mask the values Komodo knows, but not every form a command or script could print them in.

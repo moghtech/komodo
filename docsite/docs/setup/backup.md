@@ -34,7 +34,7 @@ When Komodo takes a database backup, it creates a **folder named for the time th
 and dumps the gzip-compressed documents to files in this folder. In order to store the backups to disk, **mount a host path to `/backups`** in the Komodo Core container. The bundled compose files mount `COMPOSE_KOMODO_BACKUPS_PATH` from `core.env` there, by default `/etc/komodo/backups`. Folders / files are written with `0700` / `0600`.
 
 :::warning Back up the encryption key
-The backups are a full dump of each collection in the database, but **do not include the encryption key**. Secrets and other sensitive data are still [encrypted](./advanced.mdx#encryption) in the backup. Komodo must be be given the same encryption key (`/config/keys/encryption.key`) used when the backup was taken or it refuses to start, so make sure to **back the key up as well**. Avoid storing the database backup and the encryption key together, as access to both reveals the secrets.
+The backups are a full dump of each collection in the database, but **do not include the encryption key**. Secrets and other sensitive data are still [encrypted](../configuration/encryption.md) in the backup. Komodo must be be given the same encryption key (`/config/keys/encryption.key`) used when the backup was taken or it refuses to start, so make sure to **back the key up as well**. Avoid storing the database backup and the encryption key together, as access to both reveals the secrets.
 :::
 
 ### Stats

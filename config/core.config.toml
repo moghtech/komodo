@@ -120,7 +120,7 @@ private_key = "file:/config/keys/core.key"
 ##
 ## WARNING. The encrypted values can't be recovered without this key.
 ## Back it up separately from the database backups.
-## Docs: https://komo.do/docs/setup/advanced#encryption
+## Docs: https://komo.do/docs/configuration/encryption
 ##
 ## Env: KOMODO_ENCRYPTION_KEY or KOMODO_ENCRYPTION_KEY_FILE
 ## Default: file:/config/keys/encryption.key

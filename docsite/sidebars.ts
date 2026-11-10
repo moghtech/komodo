@@ -49,6 +49,7 @@ const sidebars: SidebarsConfig = {
       items: [
         "configuration/providers",
         "configuration/variables",
+        "configuration/encryption",
         "configuration/permissioning",
       ],
     },

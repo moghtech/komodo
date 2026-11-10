@@ -1,6 +1,6 @@
 # Authentication
 
-Users can log in with a username and password (Local) or with an external login provider (OIDC, GitHub, or Google), plus an optional second factor (TOTP, Passkey). Machines can also log in with [API keys and signing keys](../ecosystem/api.md#authentication), or with [trusted issuer tokens](#trusted-issuers).
+Users can log in with a username and password (Local) or with an external login provider (OIDC, GitHub, or Google), plus an optional second factor (TOTP, Passkey). Machines can authenticate with [signing / API keys](../ecosystem/api.md#authentication) or [trusted issuer tokens](#trusted-issuers).
 
 :::tip
 Every configuration option on this page has a `KOMODO_*` environment variable form. See [Config files](./advanced.mdx#config-files).
@@ -60,22 +60,18 @@ google_oauth_client_secret = "..."
 ```
 
 - Register the redirect URIs ([below](#redirect-uri)) at the providers.
-- Each provider's settings are flat keys with its prefix (`oidc_enabled`, `github_oauth_enabled`). The table spelling (`[oidc]` with `enabled = true`, or `oidc.enabled`) loads the same.
+- Each provider's settings are now flat keys (`oidc_enabled`, `github_oauth_enabled`). The nested form used in v2.3 and before (`oidc.enabled = true`) is still supported as well.
 
 ### Stored on the database
 
-Any number of OIDC / GitHub / Google providers can be stored on the database. **Only super admins** can manage them on the **Settings / Login** page.
+Any number of OIDC / GitHub / Google providers can be stored on the database. **Only super admins** can manage them on the **Settings / Login** page. Any client secrets are stored [encrypted](../configuration/encryption.md) and never returned by the API.
 
 #### URL slug
 
+- Every provider must have its own unique slug. It used as an identifier in the redirect URI: `{host}/auth/external/{slug}/callback`. 
 - The slug defaults to the url-formatted name (`Company SSO` → `company-sso`).
-- Every provider has its own unique slug, used in the redirect URI: `{host}/auth/external/{slug}/callback`.
-- The config-based providers use their field name as the slug (`oidc`, `github`, `google`)
+- The config-based providers use the premade slugs `oidc`, `github`, `google`.
 - No database-sourced provider can use the the above slugs while they are taken by config-based providers.
-
-#### Client secret encryption
-
-The client secret is stored [encrypted](./advanced.mdx#encryption) and never returned by the API.
 
 ### Redirect URI
 

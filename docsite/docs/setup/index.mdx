@@ -67,7 +67,7 @@ The init admin signing key is a regular [signing key](../ecosystem/api.md#signin
 1. **Connect your servers.** Install the Periphery agent on each host Komodo should manage and add it as a Server, as described in [Connect Servers](./connect-servers.mdx). The example compose already runs one Periphery next to Core, for the Core host.
 2. **Deploy containers.** Create a [Stack](../deploy/compose.md) (compose file) or a [Deployment](../deploy/containers.md) (single container) on one of your Servers. [Resources](../resources.md) gives an overview of everything Komodo can manage.
 3. **Set up login providers and permissioning.** Add an [external login provider](./authentication.mdx#external-login) so your team can sign in, and grant users access to resources with [permissions](../configuration/permissioning.md).
-4. **Back up.** Komodo [encrypts](./advanced.mdx#encryption) the secrets it stores. Back up both the database and the [encryption key](./advanced.mdx#protecting-the-key) to seperate stores for greater security, as described in [Backup and Restore](./backup.md).
+4. **Back up.** Komodo [encrypts](../configuration/encryption.md) the secrets it stores. Back up both the database and the [encryption key](../configuration/encryption.md#protecting-the-key) to seperate stores for greater security, as described in [Backup and Restore](./backup.md).
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';
