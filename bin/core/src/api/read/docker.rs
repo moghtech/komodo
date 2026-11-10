@@ -442,7 +442,7 @@ impl Resolve<ReadArgs> for InspectNetwork {
     let server = get_check_permissions::<Server>(
       &self.server,
       user,
-      PermissionLevel::Read.into(),
+      PermissionLevel::Read.inspect(),
     )
     .await?;
     let cache = server_status_cache()
@@ -497,7 +497,7 @@ impl Resolve<ReadArgs> for InspectImage {
     let server = get_check_permissions::<Server>(
       &self.server,
       user,
-      PermissionLevel::Read.into(),
+      PermissionLevel::Read.inspect(),
     )
     .await?;
     let cache = server_status_cache()
@@ -525,7 +525,7 @@ impl Resolve<ReadArgs> for ListImageHistory {
     let server = get_check_permissions::<Server>(
       &self.server,
       user,
-      PermissionLevel::Read.into(),
+      PermissionLevel::Read.inspect(),
     )
     .await?;
     let cache = server_status_cache()
@@ -578,7 +578,7 @@ impl Resolve<ReadArgs> for InspectVolume {
     let server = get_check_permissions::<Server>(
       &self.server,
       user,
-      PermissionLevel::Read.into(),
+      PermissionLevel::Read.inspect(),
     )
     .await?;
     let cache = server_status_cache()

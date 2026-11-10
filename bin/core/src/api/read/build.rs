@@ -25,7 +25,14 @@ use mogh_resolver::Resolve;
 use serde::Deserialize;
 
 use crate::{
-  helpers::{query::get_all_tags, update::UpdateRun},
+  helpers::{
+    contents::{
+      FileContentsAccess, FileContentsPermits, strip_build_info_contents,
+      user_file_contents_access,
+    },
+    query::get_all_tags,
+    update::UpdateRun,
+  },
   permission::{
     cached_resources_for_user, get_check_permissions,
     list_resource_ids_for_user,
@@ -53,6 +60,12 @@ impl Resolve<ReadArgs> for GetBuild {
       &mut build, user,
     )
     .await?;
+    // The dockerfile contents need Write or Inspect on the Build.
+    if user_file_contents_access::<Build>(user, &build.id).await?
+      == FileContentsAccess::None
+    {
+      strip_build_info_contents(&mut build.info);
+    }
     Ok(build)
   }
 }
@@ -151,6 +164,17 @@ impl Resolve<ReadArgs> for ListFullBuilds {
       &mut resources,
       user,
     );
+    // The dockerfile contents need Write or Inspect on the Build.
+    if !user.admin {
+      let mut permits = FileContentsPermits::load::<Build>(user).await?;
+      for build in &mut resources {
+        if permits.access::<Build>(build).await?
+          == FileContentsAccess::None
+        {
+          strip_build_info_contents(&mut build.info);
+        }
+      }
+    }
     Ok(resources)
   }
 }

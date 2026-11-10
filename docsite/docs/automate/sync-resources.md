@@ -59,7 +59,8 @@ They end up in the sync file, and so in the git repo (and its history) of a repo
 For a sync with its files in the UI, the committed file is stored on the database unencrypted.
 
 Admins and users with Write on the sync see the file contents as they are. For everyone else, the UI and API show the secrets
-as `##############` in the sync's file contents, pending changes and errors. The update logs which show the file contents
+as `##############` in the sync's file contents, pending changes and errors, and the file contents themselves are only returned
+with the [`Inspect`](../configuration/permissioning.md#specific-permissions) permission on the sync. The update logs which show the file contents
 (writing a file, Commit Sync, creating a sync) are masked for everyone.
 The masked values are the secrets the file declares (secret Variable values and resource secrets), and the secrets Core knows
 (secret Variables, Core config secrets and the current resource secrets) wherever they appear, such as in a Stack's compose file.

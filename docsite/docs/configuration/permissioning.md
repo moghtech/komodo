@@ -66,12 +66,18 @@ Some features are additionally gated behind a specific permission for that featu
 - **`Logs`**: User can retrieve docker / docker compose logs on the associated resource.
   - Valid on `Server`, `Swarm`, `Stack`, `Deployment`.
   - For admins wanting this permission by default for all users with read permissions, see below on default user groups.
-- **`Inspect`**:  User can "inspect" docker containers, or the Swarm's nodes, services, tasks, configs and secrets.
-  - Valid on `Server`, `Swarm`, `Stack`, `Deployment`.
-  - **On Servers**: Access to this api will expose all container environments on the given server,
-  and can easily lead to secrets being leaked to unintended users if not protected.
+- **`Inspect`**:  User can "inspect" docker containers, images, networks and volumes, or the Swarm's nodes, services, tasks, configs and secrets.
+  - Valid on `Server`, `Swarm`, `Stack`, `Deployment`, `Build`, `ResourceSync`.
+  - **On Servers**: Covers container, image (and image history), network and volume inspect.
+  Access to this api will expose all container environments on the given server (and the environment, options and labels
+  baked into images, networks and volumes), and can easily lead to secrets being leaked to unintended users if not protected.
+  The image, network and volume pages still show their summary from the list data without it.
   - **On Swarms**: The swarm's join tokens are only included for admins and users with **Write** on the Swarm.
   Any machine which can reach a manager can join the swarm with them, and the manager token gives full control of the swarm.
+  - **On Stacks, Builds and Resource Syncs**: Also needed to see the file contents Core caches on the resource's **Info** tab:
+  a Stack's remote / deployed files and resolved compose config, a Build's dockerfile, a Sync's files
+  (`GetStack`, `GetBuild`, `GetResourceSync` and the full lists). They can hold secrets the masking doesn't know.
+  Users with **Write** on the resource see them without it.
 - **`Terminal`**: User can access the associated resource's terminal.
   - If given on a `Server`, this allows server level terminal access, and all container exec priviledges (Including attached `Stacks` / `Deployments`).
   - If given on a `Stack` or `Deployment`, this allows container exec terminal (even without `Terminal` on `Server`).

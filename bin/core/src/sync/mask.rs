@@ -52,10 +52,17 @@ use komodo_client::entities::{
 };
 
 use crate::{
-  helpers::{all_resources::AllResourcesById, mask::SecretMasker},
+  helpers::{
+    all_resources::AllResourcesById,
+    contents::{
+      FileContentsAccess, FileContentsPermits, strip_sync_info_contents,
+      user_file_contents_access,
+    },
+    mask::SecretMasker,
+  },
   resource::{
     KomodoResource,
-    secrets::{open_or_redact_config, user_can_open_secrets},
+    secrets::open_or_redact_config,
   },
   state::all_resources_cache,
   sync::deserialize_resources_toml,
@@ -64,13 +71,16 @@ use crate::{
 
 /// Opens the config secrets and leaves the file contents as they are
 /// for admins and users with Write on the Sync. Redacts the config
-/// secrets and masks the file contents ([mask_sync]) for everyone else.
+/// secrets and masks the file contents ([mask_sync]) for everyone
+/// else, and removes the file contents for users without the Inspect
+/// permission on the Sync (see [crate::helpers::contents]).
 pub async fn open_or_mask_sync_for_user(
   sync: &mut ResourceSync,
   user: &User,
 ) -> anyhow::Result<()> {
-  let open =
-    user_can_open_secrets::<ResourceSync>(user, &sync.id).await?;
+  let access =
+    user_file_contents_access::<ResourceSync>(user, &sync.id).await?;
+  let open = access == FileContentsAccess::Write;
   open_or_redact_config::<ResourceSync>(
     &sync.id,
     &mut sync.config,
@@ -78,13 +88,15 @@ pub async fn open_or_mask_sync_for_user(
   );
   if !open {
     mask_sync(sync, &known_secrets().await?);
+    if access == FileContentsAccess::None {
+      strip_sync_info_contents(&mut sync.info);
+    }
   }
   Ok(())
 }
 
-/// For full Sync lists: the file contents are masked ([mask_sync])
-/// for non admins without Write on the Sync. The permissions are only
-/// looked up for the Syncs whose contents hold a secret.
+/// For full Sync lists: the same as [open_or_mask_sync_for_user] for
+/// the file contents, with the permissions loaded once for the list.
 pub async fn mask_sync_list_for_user(
   syncs: &mut [ResourceSync],
   user: &User,
@@ -93,13 +105,16 @@ pub async fn mask_sync_list_for_user(
     return Ok(());
   }
   let known = known_secrets().await?;
+  let mut permits =
+    FileContentsPermits::load::<ResourceSync>(user).await?;
   for sync in syncs {
-    let mut masked = sync.clone();
-    if mask_sync(&mut masked, &known)
-      && !user_can_open_secrets::<ResourceSync>(user, &sync.id)
-        .await?
-    {
-      *sync = masked;
+    let access = permits.access::<ResourceSync>(sync).await?;
+    if access == FileContentsAccess::Write {
+      continue;
+    }
+    mask_sync(sync, &known);
+    if access == FileContentsAccess::None {
+      strip_sync_info_contents(&mut sync.info);
     }
   }
   Ok(())

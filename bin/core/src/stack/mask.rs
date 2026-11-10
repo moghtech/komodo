@@ -27,45 +27,45 @@
 //! is rotated, contents still holding the old value (the deployed
 //! contents, and the env file Komodo wrote, until the Stack is
 //! redeployed) show it to users without Write.
+//!
+//! Masking only covers the secrets Core knows about, so the contents
+//! on the info are only returned to users with Write or Inspect on
+//! the Stack, see [crate::helpers::contents].
 
 use komodo_client::entities::{
-  permission::PermissionLevel,
   stack::{Stack, StackInfo},
   user::User,
 };
 
-use crate::{
-  helpers::mask::SecretMasker,
-  permission::get_user_permission_on_resource,
+use crate::helpers::{
+  contents::{
+    FileContentsAccess, FileContentsPermits, strip_stack_info_contents,
+    user_file_contents_access,
+  },
+  mask::SecretMasker,
 };
 
 /// Masks the Stack file contents for a user without Write on the
-/// Stack. Admins and users with Write see them as they are.
+/// Stack, and removes the contents on the info for a user without
+/// Write or Inspect. Admins and users with Write see them as they are.
 pub async fn mask_stack_for_user(
   stack: &mut Stack,
   user: &User,
 ) -> anyhow::Result<()> {
-  if user.admin
-    || get_user_permission_on_resource::<Stack>(user, &stack.id)
-      .await?
-      .level
-      >= PermissionLevel::Write
-  {
+  if user.admin {
+    return Ok(());
+  }
+  let access = user_file_contents_access::<Stack>(user, &stack.id).await?;
+  if access == FileContentsAccess::Write {
     return Ok(());
   }
   let masker = SecretMasker::load().await?;
-  mask_stack_info(&masker, &mut stack.info);
-  stack.config.file_contents =
-    masker.mask(&stack.config.file_contents);
+  mask_stack_contents(&masker, stack, access);
   Ok(())
 }
 
-/// For full Stack lists: the file contents on the info stay as they
-/// are for admins, and are masked for everyone else (without looking
-/// up the permissions on each Stack), like the config secrets.
-/// The `config.file_contents`, which a user with Write can send back
-/// in an update, are masked for users without Write, the permissions
-/// only looked up for the Stacks whose contents hold a secret.
+/// For full Stack lists: the same as [mask_stack_for_user], with the
+/// permissions loaded once for the list.
 pub async fn mask_stack_list_for_user(
   stacks: &mut [Stack],
   user: &User,
@@ -74,19 +74,33 @@ pub async fn mask_stack_list_for_user(
     return Ok(());
   }
   let masker = SecretMasker::load().await?;
+  let mut permits = FileContentsPermits::load::<Stack>(user).await?;
   for stack in stacks {
-    mask_stack_info(&masker, &mut stack.info);
-    let file_contents = masker.mask(&stack.config.file_contents);
-    if file_contents != stack.config.file_contents
-      && get_user_permission_on_resource::<Stack>(user, &stack.id)
-        .await?
-        .level
-        < PermissionLevel::Write
-    {
-      stack.config.file_contents = file_contents;
-    }
+    let access = permits.access::<Stack>(stack).await?;
+    mask_stack_contents(&masker, stack, access);
   }
   Ok(())
+}
+
+/// Masks (with Inspect) or removes (without) the contents on the
+/// info, and masks the `config.file_contents`, which a user with
+/// Write could send back in an update.
+fn mask_stack_contents(
+  masker: &SecretMasker,
+  stack: &mut Stack,
+  access: FileContentsAccess,
+) {
+  match access {
+    FileContentsAccess::Write => return,
+    FileContentsAccess::Inspect => {
+      mask_stack_info(masker, &mut stack.info)
+    }
+    FileContentsAccess::None => {
+      strip_stack_info_contents(&mut stack.info)
+    }
+  }
+  stack.config.file_contents =
+    masker.mask(&stack.config.file_contents);
 }
 
 /// Masks the file contents on the Stack info,

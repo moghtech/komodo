@@ -2,31 +2,25 @@
 
 Starting in **v2.4**, Komodo Core encrypts the secrets it stores on the database with an **encryption key**. The fields listed below are stored as ciphertext, so a copy of the database without the key doesn't reveal any sensitive information. Copies of these secrets in Updates before **v2.4** can still be in plaintext, see [What is encrypted](#what-is-encrypted) and [What stays in plaintext](#what-stays-in-plaintext).
 
-:::note
-By default, the key is a file in the `keys` volume on the Core host, and the bundled compose files keep the database volume on the same host.
-A copy of that host's disk holds both the database and the key, so it isn't protected.
-To protect against that, keep the database and the key on different disks or hosts.
+:::info
+By default, the key is a file in the `keys` volume on the Core host (`/config/keys/encryption.key`), and the bundled compose files keep the database volume on the same host. A copy of that host's disk holds both the database and the key, so it isn't protected. To improve security, keep the database and the key on different hosts.
 :::
 
 ## What is encrypted
 
-- **Secret Variables**, ie. Variables with the `secret` option checked in `Settings / Variables`. Non-secret Variables are stored as they are.
+- **Secret Variables**, ie. Variables with the `secret` option checked in `Settings / Variables`. Non-secret Variables are stored in plaintext.
 - **Git provider and image registry account tokens** added in `Settings / Providers`.
-- **2FA credentials**: users' TOTP secrets, TOTP recovery code hashes, and passkeys.
 - **Login provider client secrets** of the providers added in `Settings / Login`.
-- **Resource secrets**: custom webhook secrets (Builds, Repos, Stacks, Syncs, Actions, Procedures) and Alerter endpoint urls.
+- **2FA credentials**: users' TOTP secrets, TOTP recovery code hashes, and passkeys.
+- **Resource secrets**: custom webhook secrets and Alerter endpoint urls.
 
 Values stored before the upgrade are **encrypted automatically on startup**.
 
 These are **not** encrypted:
 
-- Build secret args, Deployment / Stack environments, and file contents written in the UI.
-  To keep secrets out of these configs, store the secret as a secret [Variable](./variables.md) and reference it with `[[SECRET_VARIABLE]]` interpolation.
-  The value is only filled in when deploying, but a deployed Stack's contents then hold it, see [Deployed Stack files](#deployed-stack-files).
-- The Stack file contents Core keeps: the remote and deployed contents, and the resolved compose config.
-  Users without Write on the Stack see the values of secret Variables (and Core config secrets) in these, and in the file contents written in the UI, masked as `<SECRET_NAME>`.
-- Values in the Core / Periphery config files (`[secrets]`, `[[git_provider]]`, ...). Core doesn't store them on the database,
-  except where they are filled into a deployed Stack's files.
+- **Deployment / Stack environments, Build secret args, and file contents written in the UI**. To keep secrets out of these configs, store the secret as a secret [Variable](./variables.md) and reference it with `[[SECRET_VARIABLE]]` interpolation. The value is only filled in when deploying, but a deployed Stack's file contents then hold it, see [Deployed Stack files](#deployed-stack-files).
+- The Stack `remote` and `deployed` file contents Core keeps cached, plus the full resolved compose config. They are only returned to admins and users with `Write` or the [`Inspect` specific permission](./permissioning.md#specific-permissions) on the Stack. Users without Write still see the values masked as `<SECRET_NAME>`.
+- **Values in the Core / Periphery config files** (`[secrets]`, `[[git_provider]]`, ...). Core doesn't store them on the database, except where they are filled into a deployed Stack's files.
 - Copies of the secrets made before the upgrade, the files written by Resource Syncs, and deployed Stack files. See [What stays in plaintext](#what-stays-in-plaintext).
 
 Each value is envelope encrypted with **XChaCha20-Poly1305**: it gets its own data key, which is encrypted with the encryption key.
@@ -55,7 +49,8 @@ Commit Sync (Managed Mode) writes the secrets **in plaintext**: custom webhook s
 and with `include_variables`, the values of secret Variables. So does `Export to Toml`, for admins and users with Write access on the resource
 (secret Variable values only for admins). They end up in the sync file, and so in the git repo of a repo based sync.
 For a sync with its files in the UI, the committed file is stored on the database unencrypted.
-Users without Write on the sync see the secrets in its file contents masked, but treat sync repos as secret, or keep these values out of synced resources.
+The file contents are only returned to admins and users with Write or the [`Inspect`](./permissioning.md#specific-permissions) permission on the sync,
+and users without Write see the secrets in them masked, but treat sync repos as secret, or keep these values out of synced resources.
 See [Secrets in sync files](../automate/sync-resources.md#secrets-in-sync-files).
 
 ### Deployed Stack files

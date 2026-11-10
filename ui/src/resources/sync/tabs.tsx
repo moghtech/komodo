@@ -7,12 +7,21 @@ import ResourceSyncConfig from "./config";
 import { resourceSyncStateIntention } from "@/lib/color";
 import ResourceSyncInfo from "./info";
 import ResourceSyncPending from "./pending";
+import { usePermissions } from "@/lib/hooks";
+import { Types } from "komodo_client";
 
 export default function ResourceSyncTabs({ id }: { id: string }) {
   const info = useResourceSync(id)?.info;
   const sync = useFullResourceSync(id);
+  const { level, specificInspect } = usePermissions({
+    type: "ResourceSync",
+    id,
+  });
+  // Core only returns the sync files with Write or Inspect on the Sync.
+  const infoDisabled =
+    level !== Types.PermissionLevel.Write && !specificInspect;
   const { view, setView, hideInfo, showExecute, showCommit } =
-    useResourceSyncTabsView(sync);
+    useResourceSyncTabsView(sync, infoDisabled);
 
   const tabsNoContent = useMemo<TabNoContent[]>(
     () => [
@@ -22,6 +31,7 @@ export default function ResourceSyncTabs({ id }: { id: string }) {
       {
         value: "Info",
         hidden: hideInfo,
+        disabled: infoDisabled,
       },
       {
         value: "Execute",
@@ -33,7 +43,7 @@ export default function ResourceSyncTabs({ id }: { id: string }) {
         disabled: !showCommit,
       },
     ],
-    [hideInfo, sync?.config?.managed, showExecute, showCommit],
+    [hideInfo, infoDisabled, sync?.config?.managed, showExecute, showCommit],
   );
 
   const Selector = (

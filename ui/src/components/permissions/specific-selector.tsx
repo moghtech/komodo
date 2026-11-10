@@ -29,9 +29,10 @@ const ALL_PERMISSIONS_BY_TYPE: {
     Types.SpecificPermission.Logs,
     Types.SpecificPermission.Terminal,
   ],
-  Build: [Types.SpecificPermission.Attach],
+  Build: [Types.SpecificPermission.Attach, Types.SpecificPermission.Inspect],
   Repo: [Types.SpecificPermission.Attach],
   Builder: [Types.SpecificPermission.Attach],
+  ResourceSync: [Types.SpecificPermission.Inspect],
 };
 
 export interface SpecificPermissionSelectorProps extends Omit<

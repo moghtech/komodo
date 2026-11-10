@@ -172,9 +172,14 @@ pub enum SpecificPermission {
   ///   - Allowed to attach Deployments to the Build
   Attach,
   /// On **Server**
-  ///   - Access the `container inspect` apis
+  ///   - Access the `docker inspect` apis: containers, images (and their history),
+  ///     networks and volumes
   /// On **Stack / Deployment**
   ///   - Access `container inspect` apis for associated containers
+  /// On **Stack / Build / Resource Sync**
+  ///   - See the file contents cached on the info: a Stack's remote / deployed
+  ///     files and resolved compose config, a Build's dockerfile, a Sync's files
+  ///     (users with Write see them too)
   Inspect,
   /// On **Server**
   ///   - Read all container logs on the server

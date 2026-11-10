@@ -32,6 +32,7 @@ pub mod action_state;
 pub mod all_resources;
 pub mod builder;
 pub mod channel;
+pub mod contents;
 pub mod image_digest;
 #[cfg(test)]
 pub mod index_use;

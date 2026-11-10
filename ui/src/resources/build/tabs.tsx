@@ -1,6 +1,7 @@
 import TabsView, { ViewTab } from "@/components/tabs-view";
 import { buildStateIntention } from "@/lib/color";
-import { useRead } from "@/lib/hooks";
+import { usePermissions, useRead } from "@/lib/hooks";
+import { Types } from "komodo_client";
 import { useBuild } from ".";
 import BuildConfig from "./config";
 import { Section } from "mogh_ui";
@@ -12,6 +13,10 @@ type BuildTabsView = "Config" | "Info" | "Resources";
 
 export default function BuildTabs({ id }: { id: string }) {
   const info = useBuild(id)?.info;
+  const { level, specificInspect } = usePermissions({ type: "Build", id });
+  // Core only returns the dockerfile contents with Write or Inspect.
+  const infoDisabled =
+    level !== Types.PermissionLevel.Write && !specificInspect;
 
   const deployments = useRead("ListDeployments", {
     query: { specific: { build_ids: [id] } },
@@ -38,6 +43,7 @@ export default function BuildTabs({ id }: { id: string }) {
       value: "Info",
       icon: ICONS.Info,
       hidden: !showInfo,
+      disabled: infoDisabled,
       render: (selector) => <BuildInfo id={id} titleOther={selector} />,
     },
     {

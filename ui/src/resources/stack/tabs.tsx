@@ -16,10 +16,11 @@ type StackTabsView = "Config" | "Info" | "Services" | "Log" | "Terminals";
 
 export default function StackTabs({ id }: { id: string }) {
   const info = useStack(id)?.info;
-  const { specificLogs, specificTerminal } = usePermissions({
-    type: "Stack",
-    id,
-  });
+  const { level, specificInspect, specificLogs, specificTerminal } =
+    usePermissions({
+      type: "Stack",
+      id,
+    });
 
   const services = useRead("ListStackServices", { stack: id }).data;
 
@@ -29,6 +30,10 @@ export default function StackTabs({ id }: { id: string }) {
 
   const state = info?.state;
   const hideInfo = !info?.files_on_host && !info?.repo && !info?.linked_repo;
+  // Core only returns the file contents with Write or Inspect on the Stack
+  // (`ui_write_disabled` doesn't change that, so not `canWrite`).
+  const infoDisabled =
+    level !== Types.PermissionLevel.Write && !specificInspect;
   const hideLogs =
     state === undefined ||
     state === Types.StackState.Unknown ||
@@ -65,6 +70,7 @@ export default function StackTabs({ id }: { id: string }) {
     {
       value: "Info",
       hidden: hideInfo,
+      disabled: infoDisabled,
       icon: ICONS.Search,
       render: (selector) => <StackInfo id={id} titleOther={selector} />,
     },
