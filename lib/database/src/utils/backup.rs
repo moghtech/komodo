@@ -16,9 +16,10 @@ use tracing::{error, info, warn};
 
 use super::folders::{BACKUP_FOLDER_FORMAT, mark_complete};
 
-/// The backups hold everything which isn't encrypted at rest (user
-/// documents with password hashes, resource configs, update logs),
-/// so they are only readable by the user running the backup.
+/// The backups are a full dump of the database. Secrets stay
+/// ciphertext, but everything else is readable as is (user documents
+/// with password hashes, resource configs, update logs), so they are
+/// only readable by the user running the backup.
 const BACKUP_DIR_MODE: u32 = 0o700;
 const BACKUP_FILE_MODE: u32 = 0o600;
 

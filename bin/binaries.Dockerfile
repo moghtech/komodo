@@ -1,7 +1,7 @@
 ## Builds the Komodo Core, Periphery, and Util binaries
 ## for a specific architecture. Requires OpenSSL 3 or later.
 
-FROM rust:1.98.0-bookworm AS builder
+FROM rust:1.99.1-bookworm AS builder
 RUN cargo install --locked cargo-strip@0.2.3 cargo-edit@0.13.13
 
 WORKDIR /builder

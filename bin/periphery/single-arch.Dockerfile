@@ -17,6 +17,10 @@ COPY --from=binaries /periphery /usr/local/bin/periphery
 COPY ./bin/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
+# Custom root CAs mounted to /usr/local/share/ca-certificates
+ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+ENV SSL_CERT_DIR="/usr/local/share/ca-certificates"
+
 EXPOSE 8120
 
 # Config files mounted into /config are loaded when their whole name matches

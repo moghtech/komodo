@@ -1,6 +1,6 @@
 ## Build from the repo root:
 ## docker build -f example/alerter/Dockerfile -t alerter .
-FROM rust:1.98.0-trixie AS builder
+FROM rust:1.99.1-trixie AS builder
 WORKDIR /builder
 
 COPY . .

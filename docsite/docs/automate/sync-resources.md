@@ -47,7 +47,7 @@ The deletes run after every create and update, in reverse dependency order, befo
 
 ## Secrets in sync files
 
-Komodo [encrypts](../setup/encryption.md) the secrets it stores on the database, but sync files are plain TOML.
+Komodo [encrypts](../setup/advanced.mdx#encryption) the secrets it stores on the database, but sync files are plain TOML.
 **Commit to Syncs writes these values in plaintext**, and so does `Export to Toml` for admins and users with Write access on the resource
 (the values of secret Variables only for admins):
 

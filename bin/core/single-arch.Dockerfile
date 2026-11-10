@@ -29,7 +29,7 @@ COPY --from=ui-builder /builder/ui/dist /app/ui
 COPY --from=binaries /core /usr/local/bin/core
 COPY --from=binaries /km /usr/local/bin/km
 # Actions run on this Deno. Pinned, so a Deno release doesn't change it in a Komodo patch build.
-COPY --from=denoland/deno:bin-2.9.7 /deno /usr/local/bin/deno
+COPY --from=denoland/deno:bin-2.9.8 /deno /usr/local/bin/deno
 
 # Set $DENO_DIR and preload external Deno deps
 ENV DENO_DIR=/action-cache/deno
@@ -40,6 +40,10 @@ RUN mkdir /action-cache && \
 COPY ./bin/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY ./bin/core/healthcheck.sh /usr/local/bin/healthcheck.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/healthcheck.sh
+
+# Custom root CAs mounted to /usr/local/share/ca-certificates
+ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+ENV SSL_CERT_DIR="/usr/local/share/ca-certificates"
 
 # Hint at the port
 EXPOSE 9120

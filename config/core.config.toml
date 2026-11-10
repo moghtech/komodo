@@ -120,7 +120,7 @@ private_key = "file:/config/keys/core.key"
 ##
 ## WARNING. The encrypted values can't be recovered without this key.
 ## Back it up separately from the database backups.
-## Docs: https://komo.do/docs/setup/encryption
+## Docs: https://komo.do/docs/setup/advanced#encryption
 ##
 ## Env: KOMODO_ENCRYPTION_KEY or KOMODO_ENCRYPTION_KEY_FILE
 ## Default: file:/config/keys/encryption.key
@@ -296,7 +296,7 @@ init_admin_password = "changeme"
 ## (eg. `km` with KOMODO_CLI_SIGNING_KEY) then has a credential before anyone logs in.
 ## The key is created with the user: a key setting Core refuses creates neither,
 ## with the reason in the log. Needs `init_admin_username`.
-## Docs: https://komo.do/docs/setup/advanced#signing-keys
+## Docs: https://komo.do/docs/ecosystem/api#signing-keys
 ## Env: KOMODO_INIT_ADMIN_SIGNING_KEY or KOMODO_INIT_ADMIN_SIGNING_KEY_FILE
 ## Default: None
 # init_admin_signing_key = "MCowBQYDK2VwAyEA..."
@@ -411,7 +411,7 @@ reauthentication_window_seconds = 900
 ## again (Core also refuses a signature it has seen before), and how much clock
 ## difference clients may have. Raise it for clients without synchronized clocks,
 ## up to 60000 (a minute).
-## Docs: https://komo.do/docs/setup/advanced#signing-keys
+## Docs: https://komo.do/docs/setup/advanced#signed-requests
 ## Env: KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
 ## Default: 1000 (1 second)
 signed_request_timestamp_tolerance_ms = 1000
@@ -616,7 +616,7 @@ github_oauth_enabled = false
 ## Token issuers trusted for workload identity. Machines (CI jobs like Github Actions,
 ## Kubernetes service accounts, ...) exchange the token their platform issues them
 ## for a short lived Komodo token at `POST <HOST>/auth/token` (RFC 8693 Token Exchange),
-## so they don't need a long lived api key. Docs: https://komo.do/docs/setup/workload-identity
+## so they don't need a long lived api key. Docs: https://komo.do/docs/setup/authentication#trusted-issuers
 ##
 ## The first enabled rule whose `claims` all match the token decides (`*` matches any run
 ## of characters). Each rule acts as its own Komodo user, `workload-<rule name>`, created

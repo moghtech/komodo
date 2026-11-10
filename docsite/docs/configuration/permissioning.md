@@ -11,8 +11,8 @@ There is also an `Everyone` mode for User Groups, if this is enabled then **all 
 
 For permissioning at scale, users can define [**User Groups in Resource Syncs**](/docs/automate/sync-resources#user-group).
 
-User Group membership can also be managed by an OIDC provider with [**group mapping**](/docs/setup/advanced#oidc-group-mapping),
-and [**workload users**](/docs/setup/workload-identity#workload-users) are members of the User Groups their rule names.
+User Group membership can also be managed by an OIDC provider with [**group mapping**](/docs/setup/authentication#oidc-group-mapping),
+and [**workload users**](/docs/setup/authentication#workload-users) are members of the User Groups their rule names.
 
 ## Permission Levels
 

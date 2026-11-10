@@ -21,9 +21,9 @@ There is no limit to the number of servers you can connect, and there never will
 
 Komodo is composed of two components: **Core** and **Periphery**.
 
-| Component | Role |
-|---|---|
-| **Core** | Web server hosting the API and browser UI. All user interaction flows through Core. |
+| Component     | Role                                                                                                                                          |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Core**      | Web server hosting the API and browser UI. All user interaction flows through Core.                                                           |
 | **Periphery** | Small, stateless agent running on each connected server. Called by Core to perform actions, report system usage, and retrieve container logs. |
 
 ## API
@@ -39,12 +39,8 @@ Core exposes a REST and WebSocket API for programmatic access. Client libraries 
 
 Komodo has a granular, role-based permissioning system so teams of developers, operators, and administrators can collaborate safely. See [Permissioning](/docs/configuration/permissioning) for details.
 
-User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**. See [Core Setup](./setup/index.mdx).
+User sign-on supports **username/password**, **OAuth (GitHub, Google, and generic OIDC)**, and **2FA (Passkey and TOTP)**. See [Authentication](./setup/authentication.mdx).
 
-## Docker
+## Container engine
 
-Komodo uses [Docker](https://docs.docker.com/) as the container engine for building and deploying.
-
-:::info
-[Podman](https://podman.io/) is also supported via the `podman` → `docker` alias.
-:::
+Komodo targets [Docker](https://docs.docker.com/) as the container engine. [Podman](https://podman.io/) is only supported through the `podman` → `docker` alias.

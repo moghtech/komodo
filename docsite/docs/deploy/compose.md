@@ -52,7 +52,7 @@ Stacks support three ways to provide compose files:
 3. **Git repo** — Komodo clones the repo onto the host to deploy. Changes are tracked in git and you can use [webhooks](../automate/webhooks.md) to auto-redeploy on push.
    The `run_directory` is relative to the repo root, and the `file_paths` to the `run_directory`. When Core reads the files itself, to show them and to detect changes,
    it rejects paths which lead out of the repo (absolute paths, `..`, symlinks pointing outside) or into `.git`.
-   Periphery, which deploys the Stack, doesn't restrict the paths, see [Limitations](../setup/encryption.md#limitations).
+   Periphery, which deploys the Stack, doesn't restrict the paths, see [Limitations](../setup/advanced.mdx#limitations).
 
 ## Environment
 

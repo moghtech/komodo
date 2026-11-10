@@ -3,7 +3,7 @@
 
 ## Uses chef for dependency caching to help speed up back-to-back builds.
 
-FROM lukemathwalker/cargo-chef:0.1.78-rust-1.98.0-bookworm AS chef
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.99.1-bookworm AS chef
 WORKDIR /builder
 
 # Plan just the RECIPE to see if things have changed

@@ -1,7 +1,7 @@
 ## All in one, multi stage compile + runtime Docker build for your architecture.
 
 # Build Core
-FROM rust:1.98.0-trixie AS core-builder
+FROM rust:1.99.1-trixie AS core-builder
 RUN cargo install --locked cargo-strip@0.2.3 cargo-edit@0.13.13
 
 WORKDIR /builder
@@ -50,7 +50,7 @@ COPY --from=ui-builder /builder/ui/dist /app/ui
 COPY --from=core-builder /builder/target/release/core /usr/local/bin/core
 COPY --from=core-builder /builder/target/release/km /usr/local/bin/km
 # Actions run on this Deno. Pinned, so a Deno release doesn't change it in a Komodo patch build.
-COPY --from=denoland/deno:bin-2.9.7 /deno /usr/local/bin/deno
+COPY --from=denoland/deno:bin-2.9.8 /deno /usr/local/bin/deno
 
 # Set $DENO_DIR and preload external Deno deps
 ENV DENO_DIR=/action-cache/deno
@@ -61,6 +61,10 @@ RUN mkdir /action-cache && \
 COPY ./bin/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY ./bin/core/healthcheck.sh /usr/local/bin/healthcheck.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/healthcheck.sh
+
+# Custom root CAs mounted to /usr/local/share/ca-certificates
+ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+ENV SSL_CERT_DIR="/usr/local/share/ca-certificates"
 
 # Hint at the port
 EXPOSE 9120

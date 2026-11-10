@@ -26,7 +26,7 @@ database.workspace = true
 encoding.workspace = true
 command.workspace = true
 mogh_config.workspace = true
-mogh_logger = { workspace = true, features = ["init"] }
+mogh_logger = { workspace = true, features = ["init", "custom_ca"] }
 mogh_cache.workspace = true
 mogh_pki.workspace = true
 git.workspace = true

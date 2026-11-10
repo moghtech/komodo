@@ -2,26 +2,23 @@
 
 [**MongoDB**](https://www.mongodb.com) is the recommended database for Komodo. It stores all resource configuration, user accounts, audit logs, and system state. Komodo Core communicates with it directly using the MongoDB driver.
 
-## Quick Start
+1. Copy `komodo/mongo.compose.yaml`, `komodo/core.env` and `komodo/periphery.env` to your host (also shown below):
 
-1. Copy `komodo/mongo.compose.yaml`, `komodo/core.env` and `komodo/periphery.env` to your host:
 ```bash
 wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/mongo.compose.yaml && \
   wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/core.env && \
   wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/compose/periphery.env
 ```
-2. Edit the variables in `komodo/core.env`. Before the first start, change the database credentials and
-   `KOMODO_INIT_ADMIN_PASSWORD`, and set `KOMODO_HOST`. To use [webhooks](../automate/webhooks.md), set `KOMODO_WEBHOOK_SECRET`.
-   `core.env` is Core's environment, `komodo/periphery.env` the Periphery container's (`PERIPHERY_ROOT_DIRECTORY` there is
-   the directory your Stacks and Repos go in): keep Core's secrets out of it, as Server terminals and Stack / Repo commands
-   on this host run with Periphery's environment.
-3. Deploy using command:
+
+2. Edit the variables in `komodo/core.env` for Komodo Core. Before the first start, change the database credentials and `KOMODO_INIT_ADMIN_PASSWORD`, and set `KOMODO_HOST`. To use [webhooks](../automate/webhooks.md), set `KOMODO_WEBHOOK_SECRET`.
+3. Edit the variables in `komodo/periphery.env` for the Periphery container. `PERIPHERY_ROOT_DIRECTORY` must hold all Stack and Repo folders, and match the mount in the [example Periphery compose file](./connect-servers.mdx#container).
+4. Deploy using command:
 
 ```bash
 docker compose -p komodo -f komodo/mongo.compose.yaml --env-file komodo/core.env --env-file komodo/periphery.env up -d
 ```
 
-Both env files are passed, as the compose file uses variables of each (several `--env-file` options need Docker Compose v2.24 or newer).
+5. Continue with [First login](./index.mdx#first-login).
 
 ```mdx-code-block
 import ComposeAndEnv from "@site/src/components/ComposeAndEnv";

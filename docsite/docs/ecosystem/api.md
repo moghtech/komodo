@@ -8,16 +8,23 @@ The full API documentation is [**available here**](https://docs.rs/komodo_client
 
 ## Authentication
 
-Requests are authenticated with one of:
+Every request must carry some kind of credential to authenticate.
 
-| Credential      | Headers                                                                                     | Created                                                                                 |
-| --------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| **Api key**     | `X-API-KEY` and `X-API-SECRET`                                                              | The profile page, `km create api-key`, or `CreateApiKeyForServiceUser` for service users |
-| **Signing key** | `X-API-PUBLIC-KEY`, `X-API-HOST`, `X-API-TIMESTAMP`, `X-API-NONCE`, `X-API-SIGNATURE`      | The profile page, `km create signing-key`, `CreateSigningKeyForServiceUser`, or the [init admin config](../setup/advanced.mdx#init-admin) |
-| **Login token** | `Authorization: Bearer <jwt>`                                                               | A login (the UI, `/auth/login`)                                                         |
+| Credential      | Description                                                                                                                                                                                                                                                                                                                 |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Session JWT** | A login session, sent as `Authorization: Bearer <jwt>`. Only a recently-issued session JWT is accepted for the account management requests under [`/auth/manage`](#auth-and-auth-manage).                                                                                                                                   |
+| **API key**     | Created on the profile page, with `km create api-key`, or with `CreateApiKeyForServiceUser` for service users, optionally with an expiry and cidr whitelist. Sent as the `X-API-KEY` and `X-API-SECRET` headers.                                                                                                             |
+| **Signing key** | Created on the profile page, optionally with an expiry and cidr whitelist. Only the public key is stored. Requests are signed with an Ed25519 private key. The public key is transmitted through the signature for authentication, while the private key never leaves the client. See [Signing keys](#signing-keys). |
 
-An api key sends its secret with every request. A [signing key](../setup/advanced.mdx#signing-keys) sends a signature
-instead: an Ed25519 key pair whose private key never leaves the client. See [Signed requests](#signing-keys).
+### `/auth` and `/auth/manage` {#auth-and-auth-manage}
+
+Account self-service lives under **`/auth`**. That covers password changes, two-factor enrolment, linking login providers, and managing your own signing and API keys. Sensitive `/auth/manage` requests only accept **login sessions** (JWTs) with [recent logins](../setup/authentication.mdx#recent-login), with the exception of the **super admin only** login provider / trusted issuer management APIs. They will accept key authentication so login providers and trusted issuers can be managed by automation.
+
+| Surface                                                                                                                                          | Credentials accepted                                                                                                                | Used for                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/auth/manage` account requests: passwords, usernames, 2FA, `CreateApiKey`, `CreateSigningKey`, linked logins                                    | A session with a [recent login](../setup/authentication.mdx#recent-login) only                                                      | Changing how the caller can log in                                                                                                                   |
+| `/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer`                                                                | **Super admin only**. Requires a session with a recent login, or an API key or signing key for automation                           | Managing [login providers](../setup/authentication.mdx#stored-on-the-database) and [trusted issuers](../setup/authentication.mdx#trusted-issuers) |
+| `/auth/manage/GetUserId`, `DeleteApiKey`, `DeleteSigningKey`, and the `ListExternalLoginProviders` / `ListTrustedIssuers` listings (super admin) | A session, an API key, or a signing key, with no recent login needed                                                                | The caller's id, deleting one of your own keys, reading the stored providers and issuers                                                             |
 
 ## Rust Client
 
@@ -90,6 +97,19 @@ and `get_update_websocket` and `connect_terminal` take an api key or a login tok
 
 ## Signing Keys
 
+A **signing key** is an Ed25519 key pair used for signature based authentication. Komodo stores only the public key used to verify the key's signatures. The private key is never sent directly. It can be disabled, expire, and be restricted to source IPs. See [Managing keys](#managing-keys).
+
+Users create signing keys on their profile page, admins create them for service users (`CreateSigningKeyForServiceUser`), and `km create signing-key` writes one for any user through the database. Komodo generates the pair and shows the private key once, unless it is given the public key of a pair generated on the client, so the private key never crosses the network:
+
+```bash
+openssl genpkey -algorithm ed25519 -out komodo.key  # the private key, stays with the client
+openssl pkey -in komodo.key -pubout                 # the public key, give to Komodo
+```
+
+The clients which sign are [`km`](./cli.mdx#signing-keys) (`KOMODO_CLI_SIGNING_KEY`), the [Rust client](#rust-client) (`KomodoClient::new_with_signing_key`) and the [Typescript client](#typescript-client) (`type: "signing-key"`). A fresh install can create its first signing key from the config, together with the [init admin](../setup/index.mdx#init-admin). Requests are signed for the host of the address they are sent to, which has to be Core's `host` or one of its `extra_hosts`. See [Signed requests](../setup/advanced.mdx#signed-requests) in Advanced Setup for the related settings and errors.
+
+### Signed requests
+
 A request signed with a signing key carries these headers, each once. The first five are what the signature rests on.
 
 | Header             | Value                                                                                                                   |
@@ -120,22 +140,23 @@ it has already seen: every request, a retry included, is signed anew with a nonc
 tolerance is answered `401 Signed at a time too far from the clock of this server`, a host Core isn't configured as
 `401 Signed for a host this server is not configured as`. Core reads at most 2 MB of a signed body.
 
-With `curl` and OpenSSL 3, for a key file made with `openssl genpkey -algorithm ed25519 -out komodo.key`:
+This example creates a signed request using `curl` and OpenSSL 3. The private key must be available at `key_path`:
 
 ```bash
 address=https://komodo.example.com
 host=komodo.example.com  # the host of the address, as it is signed
 path=/read/GetVersion
 body='{}'
+key_path=komodo.key
 
-public_key=$(openssl pkey -in komodo.key -pubout -outform DER | openssl base64 -A)
+public_key=$(openssl pkey -in $key_path -pubout -outform DER | openssl base64 -A)
 body_sha256=$(printf '%s' "$body" | openssl dgst -sha256 -r | cut -d' ' -f1)
 # Sign right before sending: Core only accepts the timestamp for about a second.
 timestamp=$(date +%s%3N)  # unix milliseconds (GNU date)
 nonce=$(openssl rand -hex 16)
 printf 'MOGH1-ED25519\n%s\nPOST\n%s\n%s\n%s\n%s' \
   "$host" "$path" "$timestamp" "$nonce" "$body_sha256" > message
-signature=$(openssl pkeyutl -sign -rawin -inkey komodo.key -in message | openssl base64 -A)
+signature=$(openssl pkeyutl -sign -rawin -inkey $key_path -in message | openssl base64 -A)
 
 curl "$address$path" \
   --header "Content-Type: application/json" \

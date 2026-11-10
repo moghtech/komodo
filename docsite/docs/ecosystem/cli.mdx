@@ -31,9 +31,9 @@ This way, it inherits the Core database config in order to easily perform backup
   - `km connect my-server bash -n my-session`
   - `km exec my-container bash`
   - `km attach my-container -s my-server`
-  - `km encryption-key generate --out encryption.key` ([Encryption](../setup/encryption.md))
+  - `km encryption-key generate --out encryption.key` ([Encryption](../setup/advanced.mdx#encryption))
   - `km encryption-key id file:/config/keys/encryption.key`, or `km encryption-key id` to type / pipe in the key
-  - `km x rotate-encryption-key` ([Rotate while Core runs](../setup/encryption.md#rotate-while-core-runs))
+  - `km x rotate-encryption-key` ([Rotate while Core runs](../setup/advanced.mdx#rotate-while-core-runs))
   - `km key gen` generates a Core / Periphery private key and shows its public key.
   - `km key compute file:/config/keys/core.key` shows the public key of a private key file.
     Without an argument (or with `-`) it reads the private key from stdin, eg. `km key compute < core.key`,
@@ -61,7 +61,7 @@ Without an api secret anywhere, `km` asks for it on a terminal.
 
 #### Signing keys
 
-Instead of an api key, `km` can authenticate with a [signing key](../setup/advanced.mdx#signing-keys): an Ed25519 key pair
+Instead of an api key, `km` can authenticate with a [signing key](./api.md#signing-keys): an Ed25519 key pair
 whose private key signs every request (the terminals' websocket upgrade included) and is never sent. Give it the private
 key as `KOMODO_CLI_SIGNING_KEY` (or `KOMODO_CLI_SIGNING_KEY_FILE`, or `signing_key` in the config file, as the key itself or
 `file:/path/to/komodo.key`), or per run with `km x ... --signing-key -` / `--signing-key file:/path`. A configured signing key
@@ -72,7 +72,7 @@ its `extra_hosts`.
 the pair and printing the private key once; with `--public-key <key or file:/path/to/key.pub>` it stores your own public key
 instead, and the private key never leaves your machine. `km create signing-key ... --use-api` creates one for a service user
 over the API, with existing `km` credentials (an admin's). A fresh install can create the first one from the config, together
-with the [init admin](../setup/advanced.mdx#init-admin).
+with the [init admin](../setup/index.mdx#init-admin).
 
 `km update <resource> <name> <update>` takes `-` as the update to read it from stdin, for an update which holds a secret
 (eg. `webhook_secret`), and only prints the names of the fields it changes before asking to continue.
@@ -87,7 +87,7 @@ thing typed. `km` exits with `1` when the connection fails rather than being clo
 
 #### SSH / Connect
 
-The `km ssh` command (alias for `km connect`) opens an interactive shell on a server managed by Komodo Periphery. Analogous to `ssh`.
+The `km ssh` command (alias for `km connect`) opens or reconnects to an interactive shell on a server managed by Komodo Periphery.
 
 ```
 km ssh <server> [command] [options]
@@ -166,7 +166,8 @@ km config
 ```
 
 The image is distroless (Debian 13), with its CA certificates to verify an https Core. For a Core with a certificate
-from a private CA, mount a PEM bundle holding it (and any other CAs `km` needs) and point `SSL_CERT_FILE` at it.
+from a private CA, mount the root certificate into `/usr/local/share/ca-certificates`, as for
+[Core and Periphery](../setup/advanced.mdx#custom-certificate-authorities).
 
 ### Configure
 

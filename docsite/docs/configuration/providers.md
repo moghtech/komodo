@@ -14,7 +14,7 @@ The easiest way to set up providers is through the Komodo UI. Navigate to **Sett
 - **View** accounts that were added via the UI as well as those loaded from config files.
 - **Edit or delete** database-managed accounts.
 
-The tokens of accounts added in the UI are stored [encrypted](../setup/encryption.md) on the database.
+The tokens of accounts added in the UI are stored [encrypted](../setup/advanced.mdx#encryption) on the database.
 
 ## Configuring via Config Files
 
@@ -48,7 +48,7 @@ This includes GitHub, GitLab,
 Forgejo, Gitea, and many other git providers.
 
 Komodo doesn't put the token in the url: git gets it as an `Authorization` header in the environment of each command
-which reaches the remote, so it isn't saved in the clone (see [Encryption limitations](../setup/encryption.md#limitations)).
+which reaches the remote, so it isn't saved in the clone (see [Encryption limitations](../setup/advanced.mdx#limitations)).
 This needs git 2.23 or newer on the host.
 
 ### Fields

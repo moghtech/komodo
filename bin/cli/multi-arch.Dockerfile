@@ -17,12 +17,19 @@ COPY --from=aarch64 /km /arch/linux/arm64
 ARG TARGETPLATFORM
 RUN mv /arch/${TARGETPLATFORM} /km
 
-# Debian 13 (glibc 2.41), like the single-arch and aio images. The binaries are built
-# on bookworm (glibc 2.36), which runs on it. Unlike debian slim, it ships the
-# CA certificates `km` needs to verify an https Core.
+# The directory custom root CAs are mounted to.
+# It is created here as the final image has no shell.
+RUN install -d -m 0755 /dirs/usr/local/share/ca-certificates
+
+# Copy binaries to distroless base (Debian 13 to match the trixie builder)
 FROM gcr.io/distroless/cc-debian13
 
 COPY --from=select /km /usr/local/bin/km
+COPY --from=select /dirs/ /
+
+# Custom root CAs mounted to /usr/local/share/ca-certificates
+ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+ENV SSL_CERT_DIR="/usr/local/share/ca-certificates"
 
 ENV KOMODO_CLI_CONFIG_PATHS="/config"
 
