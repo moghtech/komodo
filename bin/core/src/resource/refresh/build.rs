@@ -21,13 +21,19 @@ use crate::{
     validations::{contained_path, read_capped_file},
   },
   periphery::PeripheryClient,
-  resource,
+  resource::{self, contents},
 };
 
 /// Refreshes the Build's cached Dockerfile (RefreshBuildCache, after
 /// a create / update, and the refresh loop). Writes only the info
-/// fields it computes.
-pub async fn refresh_build_cache(build: Build) -> anyhow::Result<()> {
+/// fields it computes, and only when they changed.
+pub async fn refresh_build_cache(
+  mut build: Build,
+) -> anyhow::Result<()> {
+  // The stored contents are encrypted (resource::contents): opened
+  // to compare with the fresh ones, as a sealed value never compares
+  // equal, and sealed again before the changed ones are written.
+  contents::open_info::<Build>(&build.id, &mut build.info);
   let previous_info = build.info.clone();
 
   let repo = if !build.config.files_on_host
@@ -98,8 +104,7 @@ pub async fn refresh_build_cache(build: Build) -> anyhow::Result<()> {
   // Only the fields computed by this refresh are written.
   // The `built_*` fields are owned by RunBuild, and a build
   // may have finished while the remote contents were fetched above.
-  resource::update_changed_info_fields::<Build>(
-    &build.id,
+  let changed = resource::changed_info_fields(
     &previous_info,
     &info,
     &[
@@ -109,9 +114,15 @@ pub async fn refresh_build_cache(build: Build) -> anyhow::Result<()> {
       "latest_hash",
       "latest_message",
     ],
-  )
-  .await
-  .context("failed to update build info on db")?;
+  )?;
+  if changed.is_empty() {
+    return Ok(());
+  }
+  let mut info = info;
+  contents::seal_info::<Build>(&build.id, &mut info)?;
+  resource::update_info_fields::<Build>(&build.id, &info, &changed)
+    .await
+    .context("failed to update build info on db")?;
 
   Ok(())
 }

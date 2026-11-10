@@ -26,7 +26,7 @@ use komodo_client::entities::{
 use crate::{
   alert::send_alerts,
   helpers::{all_resources::AllResourcesById, query::get_id_to_tags},
-  resource,
+  resource::{self, contents},
   state::db_client,
   sync::{
     deploy::SyncDeployParams, empty_delete_refusal,
@@ -37,12 +37,11 @@ use crate::{
 /// Refreshes the Sync's pending updates (RefreshResourceSyncPending,
 /// after a create / update, and the refresh loop), and opens /
 /// closes its pending updates alert. Writes only the info fields it
-/// computes. Returns the Sync as stored, unmasked.
+/// computes, and only when they changed. Returns the Sync as stored,
+/// unmasked (its file contents encrypted).
 pub async fn refresh_sync_pending(
   mut sync: ResourceSync,
 ) -> anyhow::Result<ResourceSync> {
-  let previous_info = sync.info.clone();
-
   let repo = if !sync.config.files_on_host
     && !sync.config.linked_repo.is_empty()
   {
@@ -56,6 +55,12 @@ pub async fn refresh_sync_pending(
   if nothing_to_refresh(&sync.config) {
     return Ok(sync);
   }
+
+  // The stored contents are encrypted (resource::contents): opened
+  // to compare with the fresh ones, as a sealed value never compares
+  // equal, and sealed again before the changed ones are written.
+  contents::open_info::<ResourceSync>(&sync.id, &mut sync.info);
+  let previous_info = sync.info.clone();
 
   let res = async {
     let RemoteResources {
@@ -228,8 +233,7 @@ pub async fn refresh_sync_pending(
   // Only the fields computed by this refresh are written.
   // The `last_sync_*` fields are owned by RunSync, which may have
   // finished while the remote resources were fetched above.
-  resource::update_changed_info_fields::<ResourceSync>(
-    &sync.id,
+  let changed = resource::changed_info_fields(
     &previous_info,
     &info,
     &[
@@ -244,9 +248,16 @@ pub async fn refresh_sync_pending(
       "user_group_updates",
       "pending_error",
     ],
-  )
-  .await
-  .context("failed to update resource sync info on db")?;
+  )?;
+  if !changed.is_empty() {
+    let mut info = info;
+    contents::seal_info::<ResourceSync>(&sync.id, &mut info)?;
+    resource::update_info_fields::<ResourceSync>(
+      &sync.id, &info, &changed,
+    )
+    .await
+    .context("failed to update resource sync info on db")?;
+  }
 
   // check to update alert
   let id = sync.id.clone();

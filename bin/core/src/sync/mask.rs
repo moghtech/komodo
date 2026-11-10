@@ -61,7 +61,7 @@ use crate::{
     mask::SecretMasker,
   },
   resource::{
-    KomodoResource,
+    KomodoResource, contents::open_info,
     secrets::open_or_redact_config,
   },
   state::all_resources_cache,
@@ -69,8 +69,8 @@ use crate::{
   variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
 
-/// Opens the config secrets and leaves the file contents as they are
-/// for admins and users with Write on the Sync. Redacts the config
+/// Opens the config secrets and the (encrypted) file contents for
+/// admins and users with Write on the Sync. Redacts the config
 /// secrets and masks the file contents ([mask_sync]) for everyone
 /// else, and removes the file contents for users without the Inspect
 /// permission on the Sync (see [crate::helpers::contents]).
@@ -78,19 +78,20 @@ pub async fn open_or_mask_sync_for_user(
   sync: &mut ResourceSync,
   user: &User,
 ) -> anyhow::Result<()> {
-  let access =
-    user_file_contents_access::<ResourceSync>(user, &sync.id).await?;
+  let access = if user.admin {
+    FileContentsAccess::Write
+  } else {
+    user_file_contents_access::<ResourceSync>(user, &sync.id).await?
+  };
   let open = access == FileContentsAccess::Write;
   open_or_redact_config::<ResourceSync>(
     &sync.id,
     &mut sync.config,
     open,
   );
+  open_or_strip_sync_contents(sync, access);
   if !open {
     mask_sync(sync, &known_secrets().await?);
-    if access == FileContentsAccess::None {
-      strip_sync_info_contents(&mut sync.info);
-    }
   }
   Ok(())
 }
@@ -101,7 +102,13 @@ pub async fn mask_sync_list_for_user(
   syncs: &mut [ResourceSync],
   user: &User,
 ) -> anyhow::Result<()> {
-  if user.admin || syncs.is_empty() {
+  if syncs.is_empty() {
+    return Ok(());
+  }
+  if user.admin {
+    for sync in syncs {
+      open_or_strip_sync_contents(sync, FileContentsAccess::Write);
+    }
     return Ok(());
   }
   let known = known_secrets().await?;
@@ -109,15 +116,28 @@ pub async fn mask_sync_list_for_user(
     FileContentsPermits::load::<ResourceSync>(user).await?;
   for sync in syncs {
     let access = permits.access::<ResourceSync>(sync).await?;
-    if access == FileContentsAccess::Write {
-      continue;
-    }
-    mask_sync(sync, &known);
-    if access == FileContentsAccess::None {
-      strip_sync_info_contents(&mut sync.info);
+    open_or_strip_sync_contents(sync, access);
+    if access != FileContentsAccess::Write {
+      mask_sync(sync, &known);
     }
   }
   Ok(())
+}
+
+/// Opens the stored (encrypted) file contents for a user who may see
+/// them, and removes them for one who may not.
+fn open_or_strip_sync_contents(
+  sync: &mut ResourceSync,
+  access: FileContentsAccess,
+) {
+  match access {
+    FileContentsAccess::Write | FileContentsAccess::Inspect => {
+      open_info::<ResourceSync>(&sync.id, &mut sync.info)
+    }
+    FileContentsAccess::None => {
+      strip_sync_info_contents(&mut sync.info)
+    }
+  }
 }
 
 /// The secret values Core knows: the (decrypted) secret Variable

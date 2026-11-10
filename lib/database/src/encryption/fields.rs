@@ -72,6 +72,29 @@ pub const PROCEDURE_WEBHOOK_SECRET: FieldId =
 pub const ALERTER_ENDPOINT_URL: FieldId =
   FieldId::new("Alerter", "config.endpoint.params.url");
 
+/// The file contents Core caches on resource infos, which can hold
+/// any secret (eg. the secret Variables interpolated into a deployed
+/// Stack's files and resolved compose config). The arrays of file
+/// documents are sealed per element (the `contents` of each file).
+pub const STACK_DEPLOYED_CONTENTS: FieldId =
+  FieldId::new("Stack", "info.deployed_contents");
+pub const STACK_DEPLOYED_CONFIG: FieldId =
+  FieldId::new("Stack", "info.deployed_config");
+pub const STACK_REMOTE_CONTENTS: FieldId =
+  FieldId::new("Stack", "info.remote_contents");
+pub const STACK_REMOTE_ERRORS: FieldId =
+  FieldId::new("Stack", "info.remote_errors");
+pub const RESOURCE_SYNC_REMOTE_CONTENTS: FieldId =
+  FieldId::new("ResourceSync", "info.remote_contents");
+pub const RESOURCE_SYNC_REMOTE_ERRORS: FieldId =
+  FieldId::new("ResourceSync", "info.remote_errors");
+pub const BUILD_BUILT_CONTENTS: FieldId =
+  FieldId::new("Build", "info.built_contents");
+pub const BUILD_REMOTE_CONTENTS: FieldId =
+  FieldId::new("Build", "info.remote_contents");
+pub const BUILD_REMOTE_ERROR: FieldId =
+  FieldId::new("Build", "info.remote_error");
+
 #[cfg(test)]
 mod tests {
   use super::*;

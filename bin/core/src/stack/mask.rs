@@ -10,8 +10,9 @@
 //! secrets) is replaced with `<SECRET_NAME>`, the same placeholder the
 //! interpolator's secret replacers put in logs.
 //!
-//! The contents are stored as read, and masked when a Stack is
-//! returned to a user without Write (see [mask_stack_for_user],
+//! The contents are stored encrypted ([crate::resource::contents]),
+//! opened when a Stack is returned to a user who may see them, and
+//! masked for one without Write (see [mask_stack_for_user],
 //! [mask_stack_list_for_user]). Users with Write see (and edit, then
 //! write back with WriteStackFileContents) the real files, and
 //! DeployStackIfChanged and the Sync deploy check compare the real
@@ -37,26 +38,31 @@ use komodo_client::entities::{
   user::User,
 };
 
-use crate::helpers::{
-  contents::{
-    FileContentsAccess, FileContentsPermits, strip_stack_info_contents,
-    user_file_contents_access,
+use crate::{
+  helpers::{
+    contents::{
+      FileContentsAccess, FileContentsPermits, strip_stack_info_contents,
+      user_file_contents_access,
+    },
+    mask::SecretMasker,
   },
-  mask::SecretMasker,
+  resource::contents::open_info,
 };
 
-/// Masks the Stack file contents for a user without Write on the
-/// Stack, and removes the contents on the info for a user without
-/// Write or Inspect. Admins and users with Write see them as they are.
+/// Opens the Stack file contents for an api response: as they are
+/// for admins and users with Write on the Stack, masked for a user
+/// with Inspect, and removed for a user with neither.
 pub async fn mask_stack_for_user(
   stack: &mut Stack,
   user: &User,
 ) -> anyhow::Result<()> {
-  if user.admin {
-    return Ok(());
-  }
-  let access = user_file_contents_access::<Stack>(user, &stack.id).await?;
+  let access = if user.admin {
+    FileContentsAccess::Write
+  } else {
+    user_file_contents_access::<Stack>(user, &stack.id).await?
+  };
   if access == FileContentsAccess::Write {
+    open_info::<Stack>(&stack.id, &mut stack.info);
     return Ok(());
   }
   let masker = SecretMasker::load().await?;
@@ -70,21 +76,31 @@ pub async fn mask_stack_list_for_user(
   stacks: &mut [Stack],
   user: &User,
 ) -> anyhow::Result<()> {
-  if user.admin || stacks.is_empty() {
+  if stacks.is_empty() {
+    return Ok(());
+  }
+  if user.admin {
+    for stack in stacks {
+      open_info::<Stack>(&stack.id, &mut stack.info);
+    }
     return Ok(());
   }
   let masker = SecretMasker::load().await?;
   let mut permits = FileContentsPermits::load::<Stack>(user).await?;
   for stack in stacks {
     let access = permits.access::<Stack>(stack).await?;
-    mask_stack_contents(&masker, stack, access);
+    if access == FileContentsAccess::Write {
+      open_info::<Stack>(&stack.id, &mut stack.info);
+    } else {
+      mask_stack_contents(&masker, stack, access);
+    }
   }
   Ok(())
 }
 
-/// Masks (with Inspect) or removes (without) the contents on the
-/// info, and masks the `config.file_contents`, which a user with
-/// Write could send back in an update.
+/// Opens and masks (with Inspect) or removes (without) the contents
+/// on the info, and masks the `config.file_contents`, which a user
+/// with Write could send back in an update.
 fn mask_stack_contents(
   masker: &SecretMasker,
   stack: &mut Stack,
@@ -93,6 +109,7 @@ fn mask_stack_contents(
   match access {
     FileContentsAccess::Write => return,
     FileContentsAccess::Inspect => {
+      open_info::<Stack>(&stack.id, &mut stack.info);
       mask_stack_info(masker, &mut stack.info)
     }
     FileContentsAccess::None => {

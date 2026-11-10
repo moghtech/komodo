@@ -65,6 +65,7 @@ use crate::{
   sync::include_resource_by_tags,
 };
 
+pub mod contents;
 pub mod secrets;
 pub mod toml_export;
 
@@ -216,6 +217,15 @@ pub trait KomodoResource {
   /// as [KomodoResource::config_secrets].
   fn partial_config_secrets(
     _config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    Vec::new()
+  }
+
+  /// The file contents cached on the info which are stored
+  /// encrypted, each with its encrypted field (for the associated
+  /// data). See [contents].
+  fn info_contents(
+    _info: &mut Self::Info,
   ) -> Vec<(FieldId, &mut String)> {
     Vec::new()
   }
@@ -1008,6 +1018,7 @@ pub async fn update<T: KomodoResource>(
     &mut updated.config,
     true,
   );
+  contents::open_info::<T>(&updated.id, &mut updated.info);
 
   Ok(updated)
 }
@@ -1453,6 +1464,7 @@ pub async fn delete<T: KomodoResource>(
     &mut resource.config,
     true,
   );
+  contents::open_info::<T>(&resource.id, &mut resource.info);
 
   Ok(resource)
 }

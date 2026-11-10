@@ -10,7 +10,10 @@ use komodo_client::entities::{
 };
 
 use crate::{
-  encryption::RESOURCE_SYNC_WEBHOOK_SECRET,
+  encryption::{
+    RESOURCE_SYNC_REMOTE_CONTENTS, RESOURCE_SYNC_REMOTE_ERRORS,
+    RESOURCE_SYNC_WEBHOOK_SECRET,
+  },
   permission::get_check_permissions,
   state::{action_states, db_client},
 };
@@ -48,6 +51,22 @@ impl super::KomodoResource for ResourceSync {
       .webhook_secret
       .iter_mut()
       .map(|secret| (RESOURCE_SYNC_WEBHOOK_SECRET, secret))
+      .collect()
+  }
+
+  fn info_contents(
+    info: &mut Self::Info,
+  ) -> Vec<(FieldId, &mut String)> {
+    info
+      .remote_contents
+      .iter_mut()
+      .map(|file| (RESOURCE_SYNC_REMOTE_CONTENTS, &mut file.contents))
+      .chain(
+        info
+          .remote_errors
+          .iter_mut()
+          .map(|file| (RESOURCE_SYNC_REMOTE_ERRORS, &mut file.contents)),
+      )
       .collect()
   }
 

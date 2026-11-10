@@ -27,7 +27,10 @@ use komodo_client::entities::{
 
 use crate::{
   config::core_config,
-  encryption::BUILD_WEBHOOK_SECRET,
+  encryption::{
+    BUILD_BUILT_CONTENTS, BUILD_REMOTE_CONTENTS, BUILD_REMOTE_ERROR,
+    BUILD_WEBHOOK_SECRET,
+  },
   helpers::{
     empty_or_only_spaces, query::StateRuns, status::bad_request,
     update::UpdateRun, validations::validate_build_secret_name,
@@ -77,6 +80,31 @@ impl super::KomodoResource for Build {
       .iter_mut()
       .map(|secret| (BUILD_WEBHOOK_SECRET, secret))
       .collect()
+  }
+
+  fn info_contents(
+    info: &mut Self::Info,
+  ) -> Vec<(FieldId, &mut String)> {
+    let mut contents = Vec::new();
+    contents.extend(
+      info
+        .built_contents
+        .iter_mut()
+        .map(|value| (BUILD_BUILT_CONTENTS, value)),
+    );
+    contents.extend(
+      info
+        .remote_contents
+        .iter_mut()
+        .map(|value| (BUILD_REMOTE_CONTENTS, value)),
+    );
+    contents.extend(
+      info
+        .remote_error
+        .iter_mut()
+        .map(|value| (BUILD_REMOTE_ERROR, value)),
+    );
+    contents
   }
 
   fn validated_name(name: &str) -> String {

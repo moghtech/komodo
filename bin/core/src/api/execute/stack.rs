@@ -254,8 +254,9 @@ impl Resolve<ExecuteArgs> for DeployStack {
     update.logs.extend(logs);
 
     // The file contents and the resolved compose config can hold
-    // secrets in plaintext. They are stored as read, and masked for
-    // users without Write on the Stack when it is read (stack::mask).
+    // secrets in plaintext. They are stored encrypted
+    // (resource::contents), and opened / masked / removed by
+    // permission when the Stack is read (stack::mask).
     let update_info = async {
       let latest_services = if services.is_empty() {
         // maybe better to do something else here for services.
@@ -300,7 +301,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
         )
       };
 
-      let info = StackInfo {
+      let mut info = StackInfo {
         missing_files,
         deployed_project_name: project_name.into(),
         deployed_services,
@@ -322,6 +323,10 @@ impl Resolve<ExecuteArgs> for DeployStack {
         latest_hash: commit_hash,
         latest_message: commit_message,
       };
+
+      // The fresh contents are sealed, the `deployed_*` carried over
+      // from the stored Stack (not written below) are sealed already.
+      resource::contents::seal_info::<Stack>(&stack.id, &mut info)?;
 
       if deployed && !partial {
         resource::update_info::<Stack>(&stack.id, &info).await
@@ -460,7 +465,9 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
     })
     .await?;
 
-    let stack = resource::get::<Stack>(&stack.id).await?;
+    let mut stack = resource::get::<Stack>(&stack.id).await?;
+    // The cached contents are stored encrypted: opened to compare.
+    resource::contents::open_info::<Stack>(&stack.id, &mut stack.info);
 
     let latest_contents = latest_stack_contents(&stack).await?;
 
@@ -814,7 +821,13 @@ async fn update_deployed_contents_with_latest(
     })
     .collect::<Vec<_>>();
   if let Err(e) = (async {
-    let contents = to_bson(&contents)
+    // Stored encrypted, under the deployed contents field.
+    let mut info = StackInfo {
+      deployed_contents: Some(contents),
+      ..Default::default()
+    };
+    resource::contents::seal_info::<Stack>(id, &mut info)?;
+    let contents = to_bson(&info.deployed_contents)
       .context("Failed to serialize contents to bson")?;
     let id =
       ObjectId::from_str(id).context("Id is not valid ObjectId")?;

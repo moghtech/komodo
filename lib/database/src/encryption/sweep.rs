@@ -32,6 +32,10 @@ pub enum Shape {
   /// A string, or (written before encryption) a JSON value
   /// stored as embedded BSON, which is sealed as its JSON text.
   JsonOrStr,
+  /// An array of documents, with the string `field` of each (eg.
+  /// the `contents` of a file) sealed on its own. An element
+  /// without the field is left as it is.
+  DocArray { field: &'static str },
 }
 
 /// Where the document key in a field's associated data
@@ -144,10 +148,46 @@ pub fn resource_registry() -> Vec<SealedField> {
   ]
 }
 
-/// [registry] and [resource_registry].
+/// The file contents Core caches on resource infos (a Stack's
+/// remote / deployed files, remote errors and resolved compose
+/// config, a Resource Sync's files and read errors, a Build's
+/// dockerfile and remote error), which can hold any secret. Kept
+/// apart from [registry] like [resource_registry].
+pub fn contents_registry() -> Vec<SealedField> {
+  let files = Shape::DocArray { field: "contents" };
+  vec![
+    SealedField {
+      shape: files,
+      ..sealed(fields::STACK_DEPLOYED_CONTENTS, stacks)
+    },
+    sealed(fields::STACK_DEPLOYED_CONFIG, stacks),
+    SealedField {
+      shape: files,
+      ..sealed(fields::STACK_REMOTE_CONTENTS, stacks)
+    },
+    SealedField {
+      shape: files,
+      ..sealed(fields::STACK_REMOTE_ERRORS, stacks)
+    },
+    SealedField {
+      shape: files,
+      ..sealed(fields::RESOURCE_SYNC_REMOTE_CONTENTS, resource_syncs)
+    },
+    SealedField {
+      shape: files,
+      ..sealed(fields::RESOURCE_SYNC_REMOTE_ERRORS, resource_syncs)
+    },
+    sealed(fields::BUILD_BUILT_CONTENTS, builds),
+    sealed(fields::BUILD_REMOTE_CONTENTS, builds),
+    sealed(fields::BUILD_REMOTE_ERROR, builds),
+  ]
+}
+
+/// [registry], [resource_registry] and [contents_registry].
 pub fn full_registry() -> Vec<SealedField> {
   let mut fields = registry();
   fields.extend(resource_registry());
+  fields.extend(contents_registry());
   fields
 }
 
@@ -170,6 +210,18 @@ fn sealed(
 
 fn users(client: &Client) -> Collection<Document> {
   client.users.clone_with_type()
+}
+
+fn stacks(client: &Client) -> Collection<Document> {
+  client.stacks.clone_with_type()
+}
+
+fn resource_syncs(client: &Client) -> Collection<Document> {
+  client.resource_syncs.clone_with_type()
+}
+
+fn builds(client: &Client) -> Collection<Document> {
+  client.builds.clone_with_type()
 }
 
 impl SealedField {
@@ -383,6 +435,17 @@ fn classify_bson(value: &Bson, shape: Shape) -> Vec<Classified> {
       .map(|value| match value {
         Bson::String(value) => classify(value),
         _ => Classified::Malformed,
+      })
+      .collect(),
+    (Shape::DocArray { field }, Bson::Array(items)) => items
+      .iter()
+      .flat_map(|item| match item {
+        Bson::Document(item) => match item.get(field) {
+          Some(Bson::String(value)) => Some(classify(value)),
+          None | Some(Bson::Null) => None,
+          Some(_) => Some(Classified::Malformed),
+        },
+        _ => Some(Classified::Malformed),
       })
       .collect(),
     _ => vec![Classified::Malformed],
@@ -692,6 +755,35 @@ impl Value<'_> {
         }
         Ok(changed.then_some(Bson::Array(new)))
       }
+      (Shape::DocArray { field }, Bson::Array(items)) => {
+        let mut changed = false;
+        let mut new = Vec::with_capacity(items.len());
+        for item in items {
+          let Bson::Document(doc) = item else {
+            self.malformed();
+            new.push(item.clone());
+            continue;
+          };
+          let value = match doc.get(field) {
+            Some(Bson::String(stored)) => self.process(stored)?,
+            None | Some(Bson::Null) => None,
+            Some(_) => {
+              self.malformed();
+              None
+            }
+          };
+          match value {
+            Some(value) => {
+              let mut doc = doc.clone();
+              doc.insert(field, value);
+              new.push(Bson::Document(doc));
+              changed = true;
+            }
+            None => new.push(item.clone()),
+          }
+        }
+        Ok(changed.then_some(Bson::Array(new)))
+      }
       _ => {
         self.malformed();
         Ok(None)
@@ -774,7 +866,7 @@ fn push_once(labels: &mut Vec<String>, label: &str) {
 mod tests {
   use mogh_encryption::Key;
 
-  use super::*;
+  use super::{super::format::is_sealed, *};
 
   fn keys(current: u8, previous: &[u8]) -> EncryptionKeys {
     let key = |byte| Key::from_bytes(&mut [byte; 32]);
@@ -929,6 +1021,35 @@ mod tests {
       ),
       vec![Classified::Plain]
     );
+    let files = Shape::DocArray { field: "contents" };
+    assert_eq!(
+      classify_bson(
+        &Bson::Array(vec![
+          Bson::Document(doc! { "path": "a", "contents": "plain" }),
+          Bson::Document(
+            doc! { "path": "b", "contents": sealed.as_str() }
+          ),
+          // Without the field, or empty: nothing to count.
+          Bson::Document(doc! { "path": "c" }),
+          Bson::Document(doc! { "path": "d", "contents": "" }),
+          Bson::Document(doc! { "path": "e", "contents": 1 }),
+          Bson::from("not a document"),
+        ]),
+        files
+      ),
+      vec![
+        Classified::Plain,
+        Classified::Sealed(kid),
+        Classified::Empty,
+        Classified::Malformed,
+        Classified::Malformed,
+      ]
+    );
+    assert_eq!(classify_bson(&Bson::Null, files), Vec::new());
+    assert_eq!(
+      classify_bson(&Bson::from("x"), files),
+      vec![Classified::Malformed]
+    );
   }
 
   /// A sweep over one document, without the database.
@@ -992,6 +1113,77 @@ mod tests {
       &keys,
     );
     assert_eq!((new, report.verified), (None, 1));
+
+    // Array of file documents: the contents of each sealed on its
+    // own, the other fields and the elements without contents kept.
+    let files = Shape::DocArray { field: "contents" };
+    let array = Bson::Array(vec![
+      Bson::Document(
+        doc! { "path": "compose.yaml", "contents": "services: {}" },
+      ),
+      Bson::Document(
+        doc! { "path": ".env", "contents": old.as_str(), "requires": "Redeploy" },
+      ),
+      Bson::Document(doc! { "path": "cur", "contents": current.as_str() }),
+      Bson::Document(doc! { "path": "none" }),
+      Bson::Document(doc! { "path": "empty", "contents": "" }),
+    ]);
+    let (new, tally, report) =
+      process(&array, files, Desired::Sealed, &keys);
+    let Some(Bson::Array(new)) = new else {
+      panic!("{new:?}")
+    };
+    let doc = |i: usize| new[i].as_document().unwrap();
+    let opened = |i: usize| {
+      keys
+        .open(doc(i).get_str("contents").unwrap(), &aad)
+        .unwrap()
+        .to_string()
+    };
+    assert!(is_sealed(doc(0).get_str("contents").unwrap()));
+    assert_eq!(opened(0), "services: {}");
+    assert_eq!(doc(0).get_str("path").unwrap(), "compose.yaml");
+    assert_eq!(opened(1), "code-1");
+    assert_eq!(doc(1).get_str("requires").unwrap(), "Redeploy");
+    assert_eq!(doc(2).get_str("contents").unwrap(), current);
+    assert_eq!(new[3], Bson::Document(doc! { "path": "none" }));
+    assert_eq!(doc(4).get_str("contents").unwrap(), "");
+    assert_eq!((tally.encrypted, tally.rotated), (1, 1));
+    assert_eq!(report.verified, 1);
+    assert!(report.malformed.is_empty());
+
+    // All sealed under the current key: nothing to write.
+    let (new, _, report) = process(
+      &Bson::Array(vec![Bson::Document(
+        doc! { "path": "cur", "contents": current.as_str() },
+      )]),
+      files,
+      Desired::Sealed,
+      &keys,
+    );
+    assert_eq!((new, report.verified), (None, 1));
+
+    // An element which isn't a document, or whose contents aren't
+    // a string, is malformed and kept as it is.
+    let (new, _, report) = process(
+      &Bson::Array(vec![
+        Bson::from("plain"),
+        Bson::Document(doc! { "path": "n", "contents": 1 }),
+        Bson::Document(doc! { "path": "p", "contents": "plain" }),
+      ]),
+      files,
+      Desired::Sealed,
+      &keys,
+    );
+    let Some(Bson::Array(new)) = new else {
+      panic!("{new:?}")
+    };
+    assert_eq!(new[0], Bson::from("plain"));
+    assert_eq!(new[1], Bson::Document(doc! { "path": "n", "contents": 1 }));
+    assert!(is_sealed(
+      new[2].as_document().unwrap().get_str("contents").unwrap()
+    ));
+    assert_eq!(report.malformed, ["id"]);
 
     // Wrong aad: auth failure, recorded once, untouched.
     let other = keys.seal("x", "komodo:elsewhere").unwrap();
@@ -1061,8 +1253,23 @@ mod tests {
     let full = full_registry();
     assert_eq!(
       full.len(),
-      registry().len() + resource_registry().len()
+      registry().len()
+        + resource_registry().len()
+        + contents_registry().len()
     );
+    // The cached file arrays are sealed per file, the rest are strings.
+    for field in contents_registry() {
+      let expected = if field.field.path.ends_with("_contents")
+        && field.field.entity != "Build"
+        || field.field.path.ends_with("_errors")
+      {
+        Shape::DocArray { field: "contents" }
+      } else {
+        Shape::Str
+      };
+      assert_eq!(field.shape, expected, "{}", field.field);
+      assert_eq!((field.desired)(&doc! {}), Desired::Sealed);
+    }
     for (i, a) in full.iter().enumerate() {
       for b in &full[i + 1..] {
         assert_ne!(a.field, b.field);

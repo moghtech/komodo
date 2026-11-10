@@ -16,7 +16,7 @@ use periphery_client::api::compose::{
 
 use crate::{
   helpers::{query::get_swarm_or_server, swarm_or_server_request},
-  resource,
+  resource::{self, contents},
   stack::{
     remote::{RemoteComposeContents, get_repo_compose_contents},
     services::extract_services_into_res,
@@ -25,8 +25,14 @@ use crate::{
 
 /// Refreshes the Stack's cached contents (RefreshStackCache, after a
 /// create / update, and the refresh loop). Writes only the info
-/// fields it computes.
-pub async fn refresh_stack_cache(stack: Stack) -> anyhow::Result<()> {
+/// fields it computes, and only when they changed.
+pub async fn refresh_stack_cache(
+  mut stack: Stack,
+) -> anyhow::Result<()> {
+  // The stored contents are encrypted (resource::contents): opened
+  // to compare with the fresh ones, as a sealed value never compares
+  // equal, and sealed again before the changed ones are written.
+  contents::open_info::<Stack>(&stack.id, &mut stack.info);
   let previous_info = stack.info.clone();
 
   let repo = if !stack.config.files_on_host
@@ -217,8 +223,7 @@ pub async fn refresh_stack_cache(stack: Stack) -> anyhow::Result<()> {
   // Only the fields computed by this refresh are written.
   // The `deployed_*` fields are owned by DeployStack, and a deploy
   // may have finished while the remote contents were fetched above.
-  resource::update_changed_info_fields::<Stack>(
-    &stack.id,
+  let changed = resource::changed_info_fields(
     &previous_info,
     &info,
     &[
@@ -229,9 +234,15 @@ pub async fn refresh_stack_cache(stack: Stack) -> anyhow::Result<()> {
       "latest_hash",
       "latest_message",
     ],
-  )
-  .await
-  .context("failed to update stack info on db")?;
+  )?;
+  if changed.is_empty() {
+    return Ok(());
+  }
+  let mut info = info;
+  contents::seal_info::<Stack>(&stack.id, &mut info)?;
+  resource::update_info_fields::<Stack>(&stack.id, &info, &changed)
+    .await
+    .context("failed to update stack info on db")?;
 
   Ok(())
 }

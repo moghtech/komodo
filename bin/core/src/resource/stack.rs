@@ -23,7 +23,10 @@ use periphery_client::api::{
 
 use crate::{
   config::core_config,
-  encryption::STACK_WEBHOOK_SECRET,
+  encryption::{
+    STACK_DEPLOYED_CONFIG, STACK_DEPLOYED_CONTENTS,
+    STACK_REMOTE_CONTENTS, STACK_REMOTE_ERRORS, STACK_WEBHOOK_SECRET,
+  },
   helpers::{
     periphery_client,
     query::{
@@ -80,6 +83,40 @@ impl super::KomodoResource for Stack {
       .iter_mut()
       .map(|secret| (STACK_WEBHOOK_SECRET, secret))
       .collect()
+  }
+
+  fn info_contents(
+    info: &mut Self::Info,
+  ) -> Vec<(FieldId, &mut String)> {
+    let mut contents = Vec::new();
+    contents.extend(
+      info
+        .deployed_contents
+        .iter_mut()
+        .flatten()
+        .map(|file| (STACK_DEPLOYED_CONTENTS, &mut file.contents)),
+    );
+    contents.extend(
+      info
+        .deployed_config
+        .iter_mut()
+        .map(|config| (STACK_DEPLOYED_CONFIG, config)),
+    );
+    contents.extend(
+      info
+        .remote_contents
+        .iter_mut()
+        .flatten()
+        .map(|file| (STACK_REMOTE_CONTENTS, &mut file.contents)),
+    );
+    contents.extend(
+      info
+        .remote_errors
+        .iter_mut()
+        .flatten()
+        .map(|file| (STACK_REMOTE_ERRORS, &mut file.contents)),
+    );
+    contents
   }
 
   fn validated_name(name: &str) -> String {

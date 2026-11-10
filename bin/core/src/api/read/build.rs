@@ -60,11 +60,16 @@ impl Resolve<ReadArgs> for GetBuild {
       &mut build, user,
     )
     .await?;
-    // The dockerfile contents need Write or Inspect on the Build.
-    if user_file_contents_access::<Build>(user, &build.id).await?
-      == FileContentsAccess::None
-    {
-      strip_build_info_contents(&mut build.info);
+    // The (encrypted) dockerfile contents need Write or Inspect on
+    // the Build.
+    match user_file_contents_access::<Build>(user, &build.id).await? {
+      FileContentsAccess::None => {
+        strip_build_info_contents(&mut build.info)
+      }
+      _ => resource::contents::open_info::<Build>(
+        &build.id,
+        &mut build.info,
+      ),
     }
     Ok(build)
   }
@@ -164,14 +169,26 @@ impl Resolve<ReadArgs> for ListFullBuilds {
       &mut resources,
       user,
     );
-    // The dockerfile contents need Write or Inspect on the Build.
-    if !user.admin {
+    // The (encrypted) dockerfile contents need Write or Inspect on
+    // the Build.
+    if user.admin {
+      for build in &mut resources {
+        resource::contents::open_info::<Build>(
+          &build.id,
+          &mut build.info,
+        );
+      }
+    } else {
       let mut permits = FileContentsPermits::load::<Build>(user).await?;
       for build in &mut resources {
-        if permits.access::<Build>(build).await?
-          == FileContentsAccess::None
-        {
-          strip_build_info_contents(&mut build.info);
+        match permits.access::<Build>(build).await? {
+          FileContentsAccess::None => {
+            strip_build_info_contents(&mut build.info)
+          }
+          _ => resource::contents::open_info::<Build>(
+            &build.id,
+            &mut build.info,
+          ),
         }
       }
     }

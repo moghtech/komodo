@@ -13,15 +13,15 @@ By default, the key is a file in the `keys` volume on the Core host (`/config/ke
 - **Login provider client secrets** of the providers added in `Settings / Login`.
 - **2FA credentials**: users' TOTP secrets, TOTP recovery code hashes, and passkeys.
 - **Resource secrets**: custom webhook secrets and Alerter endpoint urls.
+- **Cached file contents**: the Stack `remote` and `deployed` file contents Core keeps cached, plus the full resolved compose config, the Resource Sync files, and the Build dockerfile. They can hold any secret, such as the secret Variables filled into a deployed Stack's files. They are only returned to admins and users with `Write` or the [`Inspect` specific permission](./permissioning.md#specific-permissions) on the resource, and users without Write see the values masked as `<SECRET_NAME>`.
 
 Values stored before the upgrade are **encrypted automatically on startup**.
 
 These are **not** encrypted:
 
 - **Deployment / Stack environments, Build secret args, and file contents written in the UI**. To keep secrets out of these configs, store the secret as a secret [Variable](./variables.md) and reference it with `[[SECRET_VARIABLE]]` interpolation. The value is only filled in when deploying, but a deployed Stack's file contents then hold it, see [Deployed Stack files](#deployed-stack-files).
-- The Stack `remote` and `deployed` file contents Core keeps cached, plus the full resolved compose config. They are only returned to admins and users with `Write` or the [`Inspect` specific permission](./permissioning.md#specific-permissions) on the Stack. Users without Write still see the values masked as `<SECRET_NAME>`.
 - **Values in the Core / Periphery config files** (`[secrets]`, `[[git_provider]]`, ...). Core doesn't store them on the database, except where they are filled into a deployed Stack's files.
-- Copies of the secrets made before the upgrade, the files written by Resource Syncs, and deployed Stack files. See [What stays in plaintext](#what-stays-in-plaintext).
+- Copies of the secrets made before the upgrade, the files written by Resource Syncs, and deployed Stack files on the host. See [What stays in plaintext](#what-stays-in-plaintext).
 
 Each value is envelope encrypted with **XChaCha20-Poly1305**: it gets its own data key, which is encrypted with the encryption key.
 Every encrypted value records the **id** of the key it needs, and is bound to its field and document, so a value copied somewhere else fails to decrypt.
@@ -48,19 +48,19 @@ The old copies then become useless. Redeploy the Stacks which use a rotated secr
 Commit Sync (Managed Mode) writes the secrets **in plaintext**: custom webhook secrets, Alerter endpoint urls,
 and with `include_variables`, the values of secret Variables. So does `Export to Toml`, for admins and users with Write access on the resource
 (secret Variable values only for admins). They end up in the sync file, and so in the git repo of a repo based sync.
-For a sync with its files in the UI, the committed file is stored on the database unencrypted.
+For a sync with its files in the UI, the committed file is the sync's `file_contents` config, stored on the database unencrypted
+(the files Core caches from a repo or the host are encrypted).
 The file contents are only returned to admins and users with Write or the [`Inspect`](./permissioning.md#specific-permissions) permission on the sync,
 and users without Write see the secrets in them masked, but treat sync repos as secret, or keep these values out of synced resources.
 See [Secrets in sync files](../automate/sync-resources.md#secrets-in-sync-files).
 
 ### Deployed Stack files
 
-To deploy a Stack, Periphery writes its files, and Core stores the files as Periphery reads them back as the Stack's
-deployed contents (and for files from a repo or the host, remote contents), **unencrypted**.
-For a UI defined Stack, Periphery writes the compose file with `[[SECRET_VARIABLE]]` and the Core / Periphery config `[secrets]`
-already filled in, so its deployed contents hold these values in plaintext.
-So does the env file Komodo writes from the Stack `environment`, when it is tracked in `additional_env_files`,
-and any secret written in the files of a repo or on the host. They end up in database backups as well.
+To deploy a Stack, Periphery writes its files **on the host, in plaintext**. For a UI defined Stack, it writes the compose file
+with `[[SECRET_VARIABLE]]` and the Core / Periphery config `[secrets]` already filled in, and so does the env file Komodo writes
+from the Stack `environment`, when it is tracked in `additional_env_files`. Anyone who can read the Stack's directory on the host
+reads these values. Core stores the files as Periphery reads them back as the Stack's deployed contents (and for files from
+a repo or the host, remote contents) encrypted, so a database backup holds them as ciphertext.
 In the resolved compose config, Periphery replaces the filled in secrets with `<SECRET_NAME>`.
 
 Users without Write on the Stack see the secret Variables and Core config secrets in these contents masked as `<SECRET_NAME>`.

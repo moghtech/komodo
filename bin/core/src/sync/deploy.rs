@@ -16,7 +16,7 @@ use komodo_client::{
       PartialDeploymentConfig,
     },
     stack::{
-      PartialStackConfig, Stack, StackConfig,
+      PartialStackConfig, Stack, StackConfig, StackInfo,
       StackRemoteFileContents, StackState,
     },
     sync::SyncDeployTarget,
@@ -577,12 +577,19 @@ fn build_cache_for_stack<'a>(
       StackState::Running => {
         // Here can diff the changes, to see if they merit a redeploy.
 
-        // See if any remote contents don't match deployed contents
+        // See if any remote contents don't match deployed contents.
+        // The cached contents are stored encrypted: opened to compare.
+        let mut info = StackInfo {
+          deployed_contents: original.info.deployed_contents.clone(),
+          remote_contents: original.info.remote_contents.clone(),
+          ..Default::default()
+        };
+        crate::resource::contents::open_info::<Stack>(
+          &original.id,
+          &mut info,
+        );
         #[allow(clippy::single_match)]
-        match (
-          &original.info.deployed_contents,
-          &original.info.remote_contents,
-        ) {
+        match (&info.deployed_contents, &info.remote_contents) {
           (Some(deployed_contents), Some(remote_contents)) => {
             for StackRemoteFileContents {
               path,
