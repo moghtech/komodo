@@ -69,4 +69,4 @@ The **ListSchedules** API endpoint returns all configured schedules with their s
 
 ## Alerts
 
-When `schedule_alert` is enabled, Komodo sends an alert through your configured [Alerters](../resources) each time a scheduled Procedure or Action runs. If `failure_alert` is enabled, an additional alert is sent when the run fails.
+When `schedule_alert` is enabled, Komodo sends an alert through your configured [Alerters](../configuration/alerting.md#alerters) each time a scheduled Procedure or Action runs. If `failure_alert` is enabled, an additional alert is sent when the run fails.

@@ -23,7 +23,7 @@ send_unhealthy_alerts = true
 |---|---|---|
 | `servers` | List of Swarm manager Server names/IDs. Tried in order until one succeeds. | `[]` |
 | `send_unhealthy_alerts` | Send alerts when nodes or tasks are unhealthy. | `true` |
-| `maintenance_windows` | Scheduled windows during which alerts are suppressed. | `[]` |
+| `maintenance_windows` | Scheduled windows during which alerts are suppressed. See [Maintenance Windows](configuration/alerting#maintenance-windows). | `[]` |
 | `links` | Quick links displayed in the resource header. | `[]` |
 
 ## Getting Started
@@ -120,7 +120,7 @@ so the Swarm shows **Unknown** with its error rather than **Healthy** with empty
 
 The health of the services running on the Swarm is tracked by their Stacks and Deployments, see below.
 
-When `send_unhealthy_alerts` is enabled, Komodo will route alerts through your configured [Alerters](resources#alerter).
+When `send_unhealthy_alerts` is enabled, Komodo will route alerts through your configured [Alerters](configuration/alerting#alerters).
 
 Deployments and Stacks deployed to a Swarm also get the `ContainerUnhealthy` / `StackUnhealthy` alerts described in [Containers](deploy/containers.md#container-health) and [Compose](deploy/compose.md#stack-state) while their service tasks don't match the desired state, after the core `unhealthy_alert_dwell`. Disable them per resource with `send_unhealthy_alerts = false`.
 

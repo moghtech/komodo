@@ -51,6 +51,7 @@ const sidebars: SidebarsConfig = {
         "configuration/variables",
         "configuration/encryption",
         "configuration/permissioning",
+        "configuration/alerting",
       ],
     },
     {

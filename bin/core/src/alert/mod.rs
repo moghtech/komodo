@@ -385,20 +385,21 @@ fn skip_reason(
   alert: &Alert,
   ts: i64,
 ) -> Option<&'static str> {
+  let alert_variant: AlertDataVariant = (&alert.data).into();
+
+  // A test alert is sent whatever the Alerter's state and filters,
+  // to check the endpoint: an Alerter can be set up and tested
+  // before it is enabled, or during a maintenance window.
+  if alert_variant == AlertDataVariant::Test {
+    return None;
+  }
+
   if !alerter.config.enabled {
     return Some("the Alerter is disabled");
   }
 
   if is_in_maintenance(&alerter.config.maintenance_windows, ts) {
     return Some("the Alerter is in a maintenance window");
-  }
-
-  let alert_variant: AlertDataVariant = (&alert.data).into();
-
-  // A test alert is sent whatever the filters below,
-  // to check the endpoint.
-  if alert_variant == AlertDataVariant::Test {
-    return None;
   }
 
   // Don't send if alert type not configured on the alerter
@@ -696,6 +697,36 @@ mod tests {
       },
       ..Default::default()
     }
+  }
+
+  /// A Test alert checks the endpoint, so it passes a disabled
+  /// Alerter and every filter, which other alerts don't.
+  #[test]
+  fn test_alert_passes_a_disabled_or_filtering_alerter() {
+    use komodo_client::entities::ResourceTarget;
+    let mut alerter = Alerter::default();
+    alerter.config.enabled = false;
+    alerter.config.alert_types = vec![AlertDataVariant::BuildFailed];
+    alerter.config.resources =
+      vec![ResourceTarget::Server(String::from("s1"))];
+    let ts = komodo_timestamp();
+    let other = Alert {
+      data: AlertData::None {},
+      ..Default::default()
+    };
+
+    assert_eq!(skip_reason(&alerter, &test_alert(), ts), None);
+    assert_eq!(
+      skip_reason(&alerter, &other, ts),
+      Some("the Alerter is disabled")
+    );
+
+    alerter.config.enabled = true;
+    assert_eq!(skip_reason(&alerter, &test_alert(), ts), None);
+    assert_eq!(
+      skip_reason(&alerter, &other, ts),
+      Some("the alert type is not in the Alerter's alert types")
+    );
   }
 
   /// A destination of its own Alerter (id), so its queue is too.

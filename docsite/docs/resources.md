@@ -69,17 +69,9 @@ All resources which depend on git repos / docker registries are able to use thes
 - Can deploy **Deployments** and **Stacks** if changes are suggested.
 - Specify deploy ordering with `after` array. (like docker compose `depends_on` but can span across servers.).
 
-## Alerter
+## [Alerter](configuration/alerting)
 
 - Route alerts to various endpoints.
 - Can configure rules on each Alerter, such as resource whitelist, blacklist, or alert type filter.
+- Servers, Swarms and Alerters can have [maintenance windows](configuration/alerting#maintenance-windows), during which alerts are held.
 - A notification which fails with a rate limit (`429`) or a server error (`5xx`) is tried up to 3 times, 2 then 4 seconds apart.
-
-## Maintenance Windows
-
-**Servers**, **Swarms** and **Alerters** can have maintenance windows: daily, weekly or one time windows during which alerts are held.
-
-- A **Server** or **Swarm** in a window opens no new alerts for itself, nor for the **Deployments** and **Stacks** on it (state changes, unhealthy). A Swarm Deployment or Stack follows its Swarm's windows. Alerts still resolve during the window, and a Deployment or Stack still unhealthy after the window then alerts.
-- An **Alerter** in a window sends nothing.
-- Windows follow the wall clock of their `timezone` (else Core's `timezone`, else the host's). A window which spans a daylight saving change runs an hour longer or shorter that day, and one starting in a skipped hour starts at the end of the skipped hour.
-- An `hour` outside 0 - 23, a `minute` outside 0 - 59, an unknown weekly `day_of_week`, a one time `date` not in `YYYY-MM-DD`, or an unknown `timezone` is refused when saving.

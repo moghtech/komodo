@@ -53,18 +53,6 @@ impl Resolve<ExecuteArgs> for TestAlerter {
 
     let mut update = update.clone();
 
-    if !alerter.config.enabled {
-      update.push_error_log(
-        "Test Alerter",
-        String::from(
-          "Alerter is disabled. Enable the Alerter to send alerts.",
-        ),
-      );
-      update.finalize();
-      update_update(update.clone()).await?;
-      return Ok(update);
-    }
-
     let ts = komodo_timestamp();
 
     let alert = Alert {
