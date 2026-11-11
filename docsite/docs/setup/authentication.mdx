@@ -68,7 +68,7 @@ Any number of OIDC / GitHub / Google providers can be stored on the database. **
 
 #### URL slug
 
-- Every provider must have its own unique slug. It used as an identifier in the redirect URI: `{host}/auth/external/{slug}/callback`. 
+- Every provider must have its own unique slug. It used as an identifier in the redirect URI: `{host}/auth/external/{slug}/callback`.
 - The slug defaults to the url-formatted name (`Company SSO` → `company-sso`).
 - The config-based providers use the premade slugs `oidc`, `github`, `google`.
 - No database-sourced provider can use the the above slugs while they are taken by config-based providers.
@@ -127,15 +127,11 @@ oidc_additional_scopes = []
 ```
 
 - UserGroups are never created by the mapping. Only existing UserGroups with the exact same name as a group the provider reports are used.
-- A group that was granted to a user manually (inside Komodo) is never removed even when an OIDC provider later drops it, and neither is a group which a different login provider granted to the user. The same goes for admin status granted inside Komodo, and super admins are never demoted. Similarly, unlinking a login or deleting a stored provider takes away all groups and admin status that provider had previously applied.
+- A group that was granted to a user manually (inside Komodo) is never removed even when an OIDC provider later drops it, and neither is a group which a different login provider granted to the user. The same goes for admin status granted inside Komodo. Similarly, unlinking a login or deleting a stored provider takes away all groups and admin status that provider had previously applied.
 - Setting `oidc_allowed_groups` or `oidc_admin_groups` without `oidc_groups_claim` reads the `groups` claim.
 
 :::warning
-The mapping happens at login time, so a change at the provider reaches Komodo on the user's next OIDC login.
-:::
-
-:::warning
-Avoid managing the members of mapped UserGroups with a [ResourceSync](../automate/sync-resources.md) as well. The sync sets the members it declares, and the next logins change them back to what the provider reports.
+The mapping happens only at login time, so a change at the provider reaches Komodo on the user's next OIDC login. Admins can end a users sessions immediately by navigating to their user page and double clicking the "End Sessions" button.
 :::
 
 ### OIDC token exchange
@@ -356,15 +352,17 @@ claims = [
 groups = ["deployers"]
 ```
 
-Komodo refuses a rule without claims, with a pattern of only `*`, or otherwise made only of unrestrictive claims, with `400` naming the rule on the **Settings / Login** page, and Core refuses to start with one in the config file.
+:::info
+Komodo refuses a rule without claims, with a pattern of only `*`, or otherwise made only of unrestrictive claims.
+:::
 
 ### Workload users
 
 Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. The rule's groups grant a workload access just like other users, through the [permissions](../configuration/permissioning.md) of its UserGroups.
 
-- **Groups, admin status, and enabled state** are managed strictly on the rule and are re-applied on every token exchange, and on startup for the config file issuers. None can be edited on the user, and ResourceSyncs leave them alone.
-- **Cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins are allowed. They do not count as the first user of a fresh instance.
-- **An `admin = true` rule** makes the user an admin (never a super admin). An admin can create service users and API keys, and those credentials can outlive the issued tokens themselves. Grant it only to workloads that really need it.
+- **Groups, admin status, and enabled state** are managed strictly on the rule and are re-applied on every token exchange, and on startup for the config file issuers.
+- **Workload users cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins are allowed. They do not count as the first user of a fresh instance, so can be used to initialize resources a new Komodo setup before the first admin ever logs in.
+- **An `admin = true` rule** makes the user an admin. An admin can create service users and API keys, and those credentials can outlive the issued tokens themselves. Grant it only to workloads that really need it.
 - **A rule's `id`** identifies the associated user, so changing it replaces the user.
 - **Every exchange is recorded as a login** on the **Settings / Login** page.
 
@@ -377,7 +375,7 @@ Changes to an issuer rule apply immediately to already issued workload tokens.
 - **Removing a rule or an issuer** deletes any users associated with the rules. Immediately cuts off access, as above.
 - **Narrowing a rule's `claims`** only narrows the token exchanges going forward. A workload which was already issued a token but no longer matches the rule may still keep acting as its user until the token expires. Disable or remove the rule to cut them off immediately.
 
-Changes to the issuers in the config file apply the same way on the next Core startup, which also deletes the users of the issuers removed from the file.
+Changes to the issuers in the config file apply the same way on the next Core startup. This process also deletes the associated workload users of any issuers removed from the file.
 
 ## Two-factor authentication
 

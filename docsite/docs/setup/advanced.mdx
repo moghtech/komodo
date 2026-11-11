@@ -1,10 +1,6 @@
 # Advanced Setup
 
-Additional configuration for Komodo Core and Periphery: custom certificate authorities, HTTPS, reverse proxies and rate limiting,
-signed requests, connection timeouts, container healthchecks, and mounted config files. Logins, users and credentials are covered on
-[Authentication](./authentication.mdx), and the encryption of the secrets on the database on [Encryption](../configuration/encryption.md).
-
-The full annotated config files are kept in the repository at [core.config.toml](https://github.com/moghtech/komodo/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/komodo/blob/main/config/periphery.config.toml).
+Additional configuration options for Komodo Core and Periphery. The full annotated config files are kept in the repository at [core.config.toml](https://github.com/moghtech/komodo/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/komodo/blob/main/config/periphery.config.toml).
 
 ## Custom Certificate Authorities
 
@@ -22,17 +18,12 @@ volumes:
   - /path/to/custom-certs:/usr/local/share/ca-certificates
 ```
 
-- The certificates must be PEM encoded `.crt` files directly inside the folder. Restart the container after changing them.
-- Komodo Core and Periphery read the folder themselves, so trusting the certificates needs neither root nor a writable root filesystem. The files must be readable by the user the container runs as.
-- Both log the number of certificates they trust as `Custom CAs` on startup, and warn about a file they can't read, or a folder which gives them none.
-- Both also add them to the system store with `update-ca-certificates` when they run as root on a writable root filesystem, which is the default. Everything else in the container reads that store: `git`, `curl`, the Docker CLI and the commands of terminals.
-- The Docker daemon pulls images with the trust store of its own host, not the container's.
-- The database connection does not use them. To verify a MongoDB certificate from a custom CA, name the root certificate in `database.uri` with `?tls=true&tlsCAFile=/path/to/root_ca.crt`.
+- Both log the number of certificates they trust as `Custom CAs` on startup and warn about any issues.
 - The [`km` image](../ecosystem/cli.mdx#container) reads the folder the same way.
 
 ## HTTPS
 
-Core serves plain HTTP on port `9120` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly,
+Komodo Core serves plain HTTP on port `9120` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly,
 mount the key and certificate into the Core container and set:
 
 ```toml
@@ -42,7 +33,9 @@ ssl_key_file = "/config/ssl/key.pem"
 ssl_cert_file = "/config/ssl/cert.pem"
 ```
 
-`KOMODO_HOST` then has an `https://` scheme, and the [container healthcheck](#container-healthchecks) reads `KOMODO_SSL_ENABLED` from the environment.
+:::info
+When Komodo runs without a reverse proxy, set `trusted_proxies = ["none"]`. See [Trusted Proxies](#trusted-proxies).
+:::
 
 ## Limit Periphery IPs
 
@@ -71,67 +64,26 @@ Your reverse proxy should set `X-FORWARDED-HOST` header to your Komodo Core doma
 
 ## Trusted Proxies
 
-Komodo Core uses the real client ip for auth rate limiting and for api key CIDR whitelists.
-The `X-Forwarded-For` / `X-Real-IP` headers set by your reverse proxy are only trusted when the
-connecting peer is a trusted proxy. By default this is loopback and private ranges (RFC 1918 / ULA),
-which covers a reverse proxy on the same host or container network.
-
-If your reverse proxy connects to Core from a public ip, list it (or `"all"` if Core is only reachable through the proxy):
+Komodo Core uses the real client ip for rate limiting and CIDR whitelists. To prevent IP spoofing, the `X-Forwarded-For` / `X-Real-IP` headers set by your reverse proxy are only trusted when the connecting peer is a trusted proxy. By default, Komodo will trust loopback and private ranges (RFC 1918 / ULA), which covers a reverse proxy on the same host or container network. If your reverse proxy connects to Komodo from a public ip, list it in `trusted_proxies`:
 
 ```toml
 ## Env: KOMODO_TRUSTED_PROXIES="private,203.0.113.10"
+## Default: ["private"]
 trusted_proxies = ["private", "203.0.113.10"]
 ```
 
-- Every trusted proxy must **append to (or overwrite) `X-Forwarded-For`**, not only set `X-Real-IP`.
-  Caddy and Traefik do by default, for nginx use `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
-  Core walks `X-Forwarded-For` from the right, skipping trusted proxies, and takes the first untrusted ip as the client.
-  `X-Real-IP` is only read when there is no `X-Forwarded-For`, and is walked the same way. Behind a proxy which only
-  sets `X-Real-IP`, a client sending its own `X-Forwarded-For` would choose its ip.
-- The default trusts **every** loopback and private peer, which is only safe when each of them is a proxy setting `X-Forwarded-For`.
-  Public clients can also arrive from a private address through Docker's userland `docker-proxy` (published ports),
-  rootless Docker / Podman port forwarding, Docker Desktop, or a Kubernetes Service with `externalTrafficPolicy: Cluster`,
-  and other hosts on the private network or VPN may reach Core directly. In those setups use `["none"]` when nothing
-  is in front of Core, or list the exact proxy ip(s), otherwise clients can choose the ip they are rate limited
-  and whitelisted as.
-- The bundled compose files publish Core's port directly. If clients use that port, with no reverse proxy in front of Core,
-  set `KOMODO_TRUSTED_PROXIES=none` in `core.env`.
+- Every trusted proxy must **append to (or overwrite) `X-Forwarded-For`**, not only set `X-Real-IP`. Caddy and Traefik do by default, for nginx use `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
+- The default trusts **every** loopback and private peer. Public clients can also arrive from a private address through Docker's userland `docker-proxy` (published ports), rootless Docker / Podman port forwarding, Docker Desktop, a Kubernetes Service with `externalTrafficPolicy: Cluster`, and other hosts on the private network or VPN that can reach Komodo Core's API directly (at `:9120`, not through any proxy). In those setups, either use `["none"]` to force using the direct client IP, or list the exact proxy ip(s). Otherwise these clients can spoof their IP.
 
-## Auth Rate Limiting
+:::info
+The bundled compose files publish Core's port directly. If clients use that port, with no reverse proxy in front of Core, set `KOMODO_TRUSTED_PROXIES=none` in `core.env`.
+:::
 
-Failed authentication is rate limited by client ip (see [Trusted Proxies](#trusted-proxies)):
-more than `auth_rate_limit_max_attempts` failures (default `5`) within `auth_rate_limit_window_seconds` (default `15`)
-get `429 Too Many Requests` until the failures leave the window.
+## Rate Limiting
 
-- IPv6 clients are counted per `/64`, as a single client usually controls a whole `/64`.
-- Passwords, 2FA codes, passkeys and webhook secrets are limited **strictly**: attempts in flight count against the limit,
-  so a burst of concurrent attempts can't go past it. Other credentials (session tokens, api keys) can't be guessed,
-  and are counted once they fail.
-- On top of that, after 10 wrong TOTP or recovery codes for an account within 15 minutes, its 2FA login is refused
-  with `429` for the rest of that time, whatever ip the codes come from. The user or an admin can then change the password
-  (or unlink the external login) the first factor came from.
-- Core tracks at most 100,000 clients at a time.
-
-### Login starts
-
-Starting an external login (OIDC / GitHub / Google) needs no credentials,
-but holds a [login session](./authentication.mdx#sessions) until the provider's callback. So each client ip (IPv6 clients per `/64`)
-can start `auth_login_start_limit` (default `30`) of them at once, and then one more as the allowance refills
-over `auth_login_start_window_seconds` (default `60`, so one more every 2 seconds). The `/64`s of an IPv6 `/48`
-also share 16 times that allowance, as one client can hold a whole `/48` or `/56`. This keeps a flood of login starts
-from pushing the logins of other users out of the session store.
-
-- A refused start gets `429 Too Many Requests` with `Retry-After`. Browsers are sent back to the login page
-  (or the profile, for a link) with the error instead, like for other failed external logins.
-- Starting a link from the profile counts too.
-- The requests of logged in users which create a login session, to begin a link or a passkey / TOTP enrollment,
-  are limited per user instead: 10 at once, refilling over `auth_login_start_window_seconds` (one more every 6 seconds by default).
-  A refused one gets `429 Too Many Requests` with `Retry-After`.
-- A browser request to start a login which isn't a navigation to it (eg. another site loading it as an image or in a frame)
-  is refused with `403` before it counts, so other sites can't use up the allowance of their visitors' ip.
-  Browsers only tell this over https (and `localhost`).
-- `auth_login_start_limit = 0` (or `auth_rate_limit_disabled = true`) disables both.
-- Clients behind one ip (NAT, or a proxy which isn't a [trusted proxy](#trusted-proxies)) share the allowance.
+Failed authentication is rate limited by client ip, see [Trusted Proxies](#trusted-proxies).
+Clients that make more than `auth_rate_limit_max_attempts` failed attempts (default `5`) within `auth_rate_limit_window_seconds` (default `15`)
+get `429 Too Many Requests` until the window passes.
 
 ## Signed Requests
 

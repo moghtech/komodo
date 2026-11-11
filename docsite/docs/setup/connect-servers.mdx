@@ -287,6 +287,13 @@ wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/config/per
 
 ### Passing config files
 
+:::warning
+A config file which can't be read, or doesn't parse, stops Periphery at startup, with an error naming the file.
+So does an `allowed_ips` entry which isn't an ip address or subnet (CIDR), eg. a hostname or `10.0.0.*`.
+Before v2.4, these were skipped with a warning, which could leave Periphery without its `allowed_ips` or Core public keys.
+Blank files and files with only comments are fine.
+:::
+
 Either file paths or directory paths can be passed to `--config-path` (alias: `-c`), which can be given multiple times,
 or as `PERIPHERY_CONFIG_PATHS` (comma separated). By default, no paths will be used, meaning the configuration is entirely
 loaded via environment variables. The Periphery image sets `PERIPHERY_CONFIG_PATHS=/config`.
@@ -313,20 +320,4 @@ Similarly, you can specify a base Docker / GitHub account pair, and extend them 
 So an override config can't remove list entries, eg. narrow down the base config's `allowed_ips` or `core_public_keys`.
 To have the last file which sets a list replace it, pass `--extend-config-arrays false`.
 
-Values can read environment variables with `${VARIABLE}`, like [Core's config files](./advanced.mdx#config-files).
-
-:::warning
-A config file which can't be read, or doesn't parse, stops Periphery at startup, with an error naming the file.
-So does an `allowed_ips` entry which isn't an ip address or subnet (CIDR), eg. a hostname or `10.0.0.*`.
-Before v2.4, these were skipped with a warning, which could leave Periphery without its `allowed_ips` or Core public keys.
-Blank files and files with only comments are fine.
-:::
-
-Environment variables override the config files, by the same rules as [Core's](./advanced.mdx#config-files):
-a list in a variable is comma separated, and the entries are trimmed, with empty ones dropped, eg. `PERIPHERY_ALLOWED_IPS="10.0.0.1, 10.0.10.0/24"`.
-Every variable can be given as a file holding its value with `_FILE` appended to its name (eg. `PERIPHERY_ONBOARDING_KEY_FILE`).
-A variable set to nothing but spaces or commas counts as not set, except `PERIPHERY_HEALTH_FILE` (empty disables the health file)
-and `PERIPHERY_CORE_PUBLIC_KEYS` (blank stops Periphery, see [Core's public key](#cores-public-key)).
-When both the old and the current name of a variable are set, eg. `PERIPHERY_DISABLE_CONTAINER_EXEC` and
-`PERIPHERY_DISABLE_CONTAINER_TERMINALS`, the old one is ignored with a warning.
-`[secrets]`, `[[git_provider]]` and `[[image_registry]]` can only be set in config files.
+Values in a file can read environment variables with `${VARIABLE}`, and Environment variables themselves also override the config files with the same rules as for [Komodo Core](./advanced.mdx#config-files).
