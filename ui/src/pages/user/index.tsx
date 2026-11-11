@@ -113,6 +113,15 @@ export default function User() {
               <Section title="User Permissions" titleFz="h3" withBorder>
                 <Group>
                   <ConfirmButton
+                    icon={<LogOut className="w-4 h-4" />}
+                    variant="filled"
+                    color="red"
+                    loading={endingSessions}
+                    onClick={() => endSessions({ user: userId })}
+                  >
+                    End Sessions
+                  </ConfirmButton>
+                  <ConfirmButton
                     icon={
                       user?.enabled ? (
                         <UserMinus className="w-4 h-4" />
@@ -143,15 +152,6 @@ export default function User() {
                     }
                   >
                     {user?.admin ? "Take Admin" : "Make Admin"}
-                  </ConfirmButton>
-                  <ConfirmButton
-                    icon={<LogOut className="w-4 h-4" />}
-                    variant="filled"
-                    color="red"
-                    loading={endingSessions}
-                    onClick={() => endSessions({ user: userId })}
-                  >
-                    End Sessions
                   </ConfirmButton>
 
                   {!user?.admin &&
