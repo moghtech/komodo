@@ -55,8 +55,8 @@ use crate::{
   helpers::{
     all_resources::AllResourcesById,
     contents::{
-      FileContentsAccess, FileContentsPermits, strip_sync_info_contents,
-      user_file_contents_access,
+      FileContentsAccess, FileContentsPermits,
+      strip_sync_info_contents, user_file_contents_access,
     },
     mask::SecretMasker,
   },

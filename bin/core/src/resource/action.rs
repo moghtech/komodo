@@ -15,7 +15,7 @@ use komodo_client::entities::{
 };
 
 use crate::{
-  encryption::ACTION_WEBHOOK_SECRET,
+  encryption::{ACTION_FILE_CONTENTS, ACTION_WEBHOOK_SECRET},
   helpers::{
     query::{StateRuns, get_action_state, get_last_run_at},
     update::UpdateRun,
@@ -57,6 +57,24 @@ impl super::KomodoResource for Action {
       .webhook_secret
       .iter_mut()
       .map(|secret| (ACTION_WEBHOOK_SECRET, secret))
+      .collect()
+  }
+
+  /// The script, which can hold anything (and interpolates the
+  /// secret Variables when it runs).
+  fn config_contents(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(ACTION_FILE_CONTENTS, &mut config.file_contents)]
+  }
+
+  fn partial_config_contents(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .file_contents
+      .iter_mut()
+      .map(|value| (ACTION_FILE_CONTENTS, value))
       .collect()
   }
 

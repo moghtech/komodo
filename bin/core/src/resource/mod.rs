@@ -230,6 +230,25 @@ pub trait KomodoResource {
     Vec::new()
   }
 
+  /// The environments, secret args and file contents written in
+  /// the UI on the config, which are stored encrypted, each with
+  /// its encrypted field (for the associated data). Unlike the
+  /// [KomodoResource::config_secrets], they are opened on every
+  /// read, see [contents].
+  fn config_contents(
+    _config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    Vec::new()
+  }
+
+  /// The config contents present (`Some`) in a partial config,
+  /// as [KomodoResource::config_contents].
+  fn partial_config_contents(
+    _config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    Vec::new()
+  }
+
   // =======
   // CREATE
   // =======
@@ -348,13 +367,15 @@ fn cache_refresh_deferred() -> bool {
 
 /// The resource the request names by its id or name: `404` when
 /// there is none, `400` for an empty name / id (which names nothing).
+/// Its config contents are opened ([contents::open_config]), as in
+/// every resource the functions here hand out.
 pub async fn get<T: KomodoResource>(
   id_or_name: &str,
 ) -> anyhow::Result<Resource<T::Config, T::Info>> {
   if id_or_name.is_empty() {
     return Err(bad_request(empty_name_or_id::<T>()));
   }
-  T::coll()
+  let mut resource = T::coll()
     .find_one(id_or_name_filter(id_or_name))
     .await
     .context("Failed to query db for resource")?
@@ -363,7 +384,9 @@ pub async fn get<T: KomodoResource>(
         "Did not find any {} matching {id_or_name}",
         T::resource_type()
       )
-    })
+    })?;
+  contents::open_config::<T>(&resource.id, &mut resource.config);
+  Ok(resource)
 }
 
 /// [get] for an id stored on another resource, eg. a Stack's
@@ -396,11 +419,14 @@ pub async fn list_all_resources<T: KomodoResource>(
     .sort(doc! { "name": 1 })
     .limit(limit)
     .skip(skip);
-  find_collect(T::coll(), filters, options.build())
-    .await
-    .with_context(|| {
-      format!("Failed to pull {}s from mongo", T::resource_type())
-    })
+  let mut resources =
+    find_collect(T::coll(), filters, options.build())
+      .await
+      .with_context(|| {
+        format!("Failed to pull {}s from mongo", T::resource_type())
+      })?;
+  contents::open_config_list::<T>(&mut resources);
+  Ok(resources)
 }
 
 pub struct ListItemsQueryOptions<T: KomodoResource> {
@@ -468,7 +494,7 @@ pub async fn list_items_for_user<T: KomodoResource>(
   if let ListItemSort::InMemory(compare) = sort_by {
     // The sort can only be applied after all matching items
     // are collected, so pagination also happens after the sort.
-    while let Some(resource) = cursor
+    while let Some(mut resource) = cursor
       .try_next()
       .await
       .context("Failed to pull next resource from db cursor")?
@@ -476,6 +502,7 @@ pub async fn list_items_for_user<T: KomodoResource>(
       if !permits.permitted::<T>(&resource).await? {
         continue;
       }
+      contents::open_config::<T>(&resource.id, &mut resource.config);
       let item = T::to_list_item(resource).await;
       if !filter(&item) {
         continue;
@@ -492,7 +519,7 @@ pub async fn list_items_for_user<T: KomodoResource>(
     Ok(items.into_iter().skip(skip).take(take).collect())
   } else {
     let mut skipped = 0;
-    while let Some(resource) = cursor
+    while let Some(mut resource) = cursor
       .try_next()
       .await
       .context("Failed to pull next resource from db cursor")?
@@ -500,6 +527,7 @@ pub async fn list_items_for_user<T: KomodoResource>(
       if !permits.permitted::<T>(&resource).await? {
         continue;
       }
+      contents::open_config::<T>(&resource.id, &mut resource.config);
       let item = T::to_list_item(resource).await;
       if !filter(&item) {
         continue;
@@ -702,12 +730,17 @@ pub async fn list_all_resources_skipping_invalid<
 >(
   filter: impl Into<Option<Document>>,
 ) -> anyhow::Result<Vec<Resource<T::Config, T::Info>>> {
-  find_skipping_invalid::<T, _>(filter, None).await
+  let mut resources =
+    find_skipping_invalid::<T, _>(filter, None).await?;
+  contents::open_config_list::<T>(&mut resources);
+  Ok(resources)
 }
 
 /// [list_all_resources_skipping_invalid], each resource read as `D`
 /// with the `projection`: the fields `D` reads (eg. what the status
-/// refresh needs of a Stack, not its compose files).
+/// refresh needs of a Stack, not its compose files). Reads the
+/// documents as stored: a projection must leave out the encrypted
+/// config contents ([contents]), which aren't opened here.
 pub async fn find_skipping_invalid<
   T: KomodoResource,
   D: DeserializeOwned,
@@ -836,6 +869,7 @@ pub async fn create<T: KomodoResource>(
   };
 
   secrets::seal_config::<T>(&resource.id, &mut resource.config)?;
+  contents::seal_config::<T>(&resource.id, &mut resource.config)?;
 
   T::coll()
     .insert_one(&resource)
@@ -925,8 +959,9 @@ pub async fn update<T: KomodoResource>(
     return Err(busy::<T>());
   }
 
-  // The current config with its secrets decrypted,
-  // for the diff and to restore redacted secrets from.
+  // The current config with its secrets decrypted (the config
+  // contents already are), for the diff and to restore redacted
+  // secrets from.
   let mut current = resource.config.clone();
   secrets::open_config::<T>(&resource.id, &mut current);
   secrets::restore_redacted_partial::<T>(&mut config, &current);
@@ -963,6 +998,7 @@ pub async fn update<T: KomodoResource>(
   let resource_id = id.clone();
 
   secrets::seal_partial_config::<T>(&id, &mut config)?;
+  contents::seal_partial_config::<T>(&id, &mut config)?;
 
   let config_doc = T::update_document(resource, config)
     .context("failed to serialize config to bson document")?;

@@ -11,8 +11,8 @@ use komodo_client::entities::{
 
 use crate::{
   encryption::{
-    RESOURCE_SYNC_REMOTE_CONTENTS, RESOURCE_SYNC_REMOTE_ERRORS,
-    RESOURCE_SYNC_WEBHOOK_SECRET,
+    RESOURCE_SYNC_FILE_CONTENTS, RESOURCE_SYNC_REMOTE_CONTENTS,
+    RESOURCE_SYNC_REMOTE_ERRORS, RESOURCE_SYNC_WEBHOOK_SECRET,
   },
   permission::get_check_permissions,
   state::{action_states, db_client},
@@ -54,6 +54,22 @@ impl super::KomodoResource for ResourceSync {
       .collect()
   }
 
+  fn config_contents(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(RESOURCE_SYNC_FILE_CONTENTS, &mut config.file_contents)]
+  }
+
+  fn partial_config_contents(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .file_contents
+      .iter_mut()
+      .map(|value| (RESOURCE_SYNC_FILE_CONTENTS, value))
+      .collect()
+  }
+
   fn info_contents(
     info: &mut Self::Info,
   ) -> Vec<(FieldId, &mut String)> {
@@ -61,12 +77,9 @@ impl super::KomodoResource for ResourceSync {
       .remote_contents
       .iter_mut()
       .map(|file| (RESOURCE_SYNC_REMOTE_CONTENTS, &mut file.contents))
-      .chain(
-        info
-          .remote_errors
-          .iter_mut()
-          .map(|file| (RESOURCE_SYNC_REMOTE_ERRORS, &mut file.contents)),
-      )
+      .chain(info.remote_errors.iter_mut().map(|file| {
+        (RESOURCE_SYNC_REMOTE_ERRORS, &mut file.contents)
+      }))
       .collect()
   }
 

@@ -95,6 +95,28 @@ pub const BUILD_REMOTE_CONTENTS: FieldId =
 pub const BUILD_REMOTE_ERROR: FieldId =
   FieldId::new("Build", "info.remote_error");
 
+/// The environments, secret args and file contents written in the
+/// UI on resource configs, which are meant to hold secrets (the
+/// environments and secret args) or can (a compose file, a sync
+/// file, a dockerfile, an Action script). Unlike the config secrets,
+/// they are returned to everyone who can read the resource.
+pub const DEPLOYMENT_ENVIRONMENT: FieldId =
+  FieldId::new("Deployment", "config.environment");
+pub const STACK_ENVIRONMENT: FieldId =
+  FieldId::new("Stack", "config.environment");
+pub const STACK_FILE_CONTENTS: FieldId =
+  FieldId::new("Stack", "config.file_contents");
+pub const REPO_ENVIRONMENT: FieldId =
+  FieldId::new("Repo", "config.environment");
+pub const BUILD_SECRET_ARGS: FieldId =
+  FieldId::new("Build", "config.secret_args");
+pub const BUILD_DOCKERFILE: FieldId =
+  FieldId::new("Build", "config.dockerfile");
+pub const RESOURCE_SYNC_FILE_CONTENTS: FieldId =
+  FieldId::new("ResourceSync", "config.file_contents");
+pub const ACTION_FILE_CONTENTS: FieldId =
+  FieldId::new("Action", "config.file_contents");
+
 #[cfg(test)]
 mod tests {
   use super::*;

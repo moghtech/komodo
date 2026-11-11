@@ -41,8 +41,8 @@ use komodo_client::entities::{
 use crate::{
   helpers::{
     contents::{
-      FileContentsAccess, FileContentsPermits, strip_stack_info_contents,
-      user_file_contents_access,
+      FileContentsAccess, FileContentsPermits,
+      strip_stack_info_contents, user_file_contents_access,
     },
     mask::SecretMasker,
   },

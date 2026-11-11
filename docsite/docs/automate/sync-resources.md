@@ -56,7 +56,7 @@ Komodo [encrypts](../configuration/encryption.md) the secrets it stores on the d
 - The values of secret [Variables](../configuration/variables.md), when the sync sets `include_variables`.
 
 They end up in the sync file, and so in the git repo (and its history) of a repo based sync.
-For a sync with its files in the UI, the committed file is stored on the database unencrypted.
+For a sync with its files in the UI, the committed file is the sync's `file_contents` config, stored encrypted on the database.
 
 Admins and users with Write on the sync see the file contents as they are. For everyone else, the UI and API show the secrets
 as `##############` in the sync's file contents, pending changes and errors, and the file contents themselves are only returned

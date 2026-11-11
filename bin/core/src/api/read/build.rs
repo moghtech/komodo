@@ -27,8 +27,8 @@ use serde::Deserialize;
 use crate::{
   helpers::{
     contents::{
-      FileContentsAccess, FileContentsPermits, strip_build_info_contents,
-      user_file_contents_access,
+      FileContentsAccess, FileContentsPermits,
+      strip_build_info_contents, user_file_contents_access,
     },
     query::get_all_tags,
     update::UpdateRun,
@@ -179,7 +179,8 @@ impl Resolve<ReadArgs> for ListFullBuilds {
         );
       }
     } else {
-      let mut permits = FileContentsPermits::load::<Build>(user).await?;
+      let mut permits =
+        FileContentsPermits::load::<Build>(user).await?;
       for build in &mut resources {
         match permits.access::<Build>(build).await? {
           FileContentsAccess::None => {

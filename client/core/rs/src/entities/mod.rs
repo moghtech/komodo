@@ -1821,6 +1821,19 @@ pub enum FileFormat {
 /// Used with ExecuteTerminal to capture the exit code
 pub const KOMODO_EXIT_CODE: &str = "__KOMODO_EXIT_CODE:";
 
+/// Marks a value Core stores encrypted on the database (secrets,
+/// and the environments and file contents of resource configs).
+/// Core decrypts them before they reach the api, so a value with
+/// this prefix is only seen as stored. The deserializers which
+/// normalize a field (eg. add the last line break) leave such a
+/// value as it is, since it is opened after reading.
+pub const ENCRYPTED_VALUE_PREFIX: &str = "enc:v1:";
+
+/// Whether the value carries [ENCRYPTED_VALUE_PREFIX].
+pub fn is_encrypted_value(value: &str) -> bool {
+  value.starts_with(ENCRYPTED_VALUE_PREFIX)
+}
+
 /// The UI link to a resource on `host`.
 pub fn resource_link(
   host: &str,

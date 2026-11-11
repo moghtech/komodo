@@ -28,8 +28,8 @@ use komodo_client::entities::{
 use crate::{
   config::core_config,
   encryption::{
-    BUILD_BUILT_CONTENTS, BUILD_REMOTE_CONTENTS, BUILD_REMOTE_ERROR,
-    BUILD_WEBHOOK_SECRET,
+    BUILD_BUILT_CONTENTS, BUILD_DOCKERFILE, BUILD_REMOTE_CONTENTS,
+    BUILD_REMOTE_ERROR, BUILD_SECRET_ARGS, BUILD_WEBHOOK_SECRET,
   },
   helpers::{
     empty_or_only_spaces, query::StateRuns, status::bad_request,
@@ -79,6 +79,33 @@ impl super::KomodoResource for Build {
       .webhook_secret
       .iter_mut()
       .map(|secret| (BUILD_WEBHOOK_SECRET, secret))
+      .collect()
+  }
+
+  /// The secret args, and the UI defined dockerfile. The build args
+  /// are part of the image (its history), so they aren't secret.
+  fn config_contents(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![
+      (BUILD_SECRET_ARGS, &mut config.secret_args),
+      (BUILD_DOCKERFILE, &mut config.dockerfile),
+    ]
+  }
+
+  fn partial_config_contents(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .secret_args
+      .iter_mut()
+      .map(|value| (BUILD_SECRET_ARGS, value))
+      .chain(
+        config
+          .dockerfile
+          .iter_mut()
+          .map(|value| (BUILD_DOCKERFILE, value)),
+      )
       .collect()
   }
 

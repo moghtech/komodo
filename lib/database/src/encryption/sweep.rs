@@ -151,7 +151,9 @@ pub fn resource_registry() -> Vec<SealedField> {
 /// The file contents Core caches on resource infos (a Stack's
 /// remote / deployed files, remote errors and resolved compose
 /// config, a Resource Sync's files and read errors, a Build's
-/// dockerfile and remote error), which can hold any secret. Kept
+/// dockerfile and remote error), which can hold any secret, and the
+/// environments, secret args and file contents written in the UI on
+/// resource configs (see [fields::DEPLOYMENT_ENVIRONMENT]). Kept
 /// apart from [registry] like [resource_registry].
 pub fn contents_registry() -> Vec<SealedField> {
   let files = Shape::DocArray { field: "contents" };
@@ -180,6 +182,14 @@ pub fn contents_registry() -> Vec<SealedField> {
     sealed(fields::BUILD_BUILT_CONTENTS, builds),
     sealed(fields::BUILD_REMOTE_CONTENTS, builds),
     sealed(fields::BUILD_REMOTE_ERROR, builds),
+    sealed(fields::DEPLOYMENT_ENVIRONMENT, deployments),
+    sealed(fields::STACK_ENVIRONMENT, stacks),
+    sealed(fields::STACK_FILE_CONTENTS, stacks),
+    sealed(fields::REPO_ENVIRONMENT, repos),
+    sealed(fields::BUILD_SECRET_ARGS, builds),
+    sealed(fields::BUILD_DOCKERFILE, builds),
+    sealed(fields::RESOURCE_SYNC_FILE_CONTENTS, resource_syncs),
+    sealed(fields::ACTION_FILE_CONTENTS, actions),
   ]
 }
 
@@ -222,6 +232,18 @@ fn resource_syncs(client: &Client) -> Collection<Document> {
 
 fn builds(client: &Client) -> Collection<Document> {
   client.builds.clone_with_type()
+}
+
+fn deployments(client: &Client) -> Collection<Document> {
+  client.deployments.clone_with_type()
+}
+
+fn repos(client: &Client) -> Collection<Document> {
+  client.repos.clone_with_type()
+}
+
+fn actions(client: &Client) -> Collection<Document> {
+  client.actions.clone_with_type()
 }
 
 impl SealedField {
@@ -1124,7 +1146,9 @@ mod tests {
       Bson::Document(
         doc! { "path": ".env", "contents": old.as_str(), "requires": "Redeploy" },
       ),
-      Bson::Document(doc! { "path": "cur", "contents": current.as_str() }),
+      Bson::Document(
+        doc! { "path": "cur", "contents": current.as_str() },
+      ),
       Bson::Document(doc! { "path": "none" }),
       Bson::Document(doc! { "path": "empty", "contents": "" }),
     ]);
@@ -1179,7 +1203,10 @@ mod tests {
       panic!("{new:?}")
     };
     assert_eq!(new[0], Bson::from("plain"));
-    assert_eq!(new[1], Bson::Document(doc! { "path": "n", "contents": 1 }));
+    assert_eq!(
+      new[1],
+      Bson::Document(doc! { "path": "n", "contents": 1 })
+    );
     assert!(is_sealed(
       new[2].as_document().unwrap().get_str("contents").unwrap()
     ));
@@ -1257,19 +1284,35 @@ mod tests {
         + resource_registry().len()
         + contents_registry().len()
     );
-    // The cached file arrays are sealed per file, the rest are strings.
+    // The cached file arrays are sealed per file, the rest (the
+    // other caches, and the config contents) are strings.
+    let file_arrays = [
+      fields::STACK_DEPLOYED_CONTENTS,
+      fields::STACK_REMOTE_CONTENTS,
+      fields::STACK_REMOTE_ERRORS,
+      fields::RESOURCE_SYNC_REMOTE_CONTENTS,
+      fields::RESOURCE_SYNC_REMOTE_ERRORS,
+    ];
+    let mut config_contents = 0;
     for field in contents_registry() {
-      let expected = if field.field.path.ends_with("_contents")
-        && field.field.entity != "Build"
-        || field.field.path.ends_with("_errors")
-      {
+      let expected = if file_arrays.contains(&field.field) {
         Shape::DocArray { field: "contents" }
       } else {
         Shape::Str
       };
       assert_eq!(field.shape, expected, "{}", field.field);
       assert_eq!((field.desired)(&doc! {}), Desired::Sealed);
+      assert!(
+        field.field.path.starts_with("info.")
+          || field.field.path.starts_with("config."),
+        "{}",
+        field.field
+      );
+      if field.field.path.starts_with("config.") {
+        config_contents += 1;
+      }
     }
+    assert_eq!(config_contents, 8);
     for (i, a) in full.iter().enumerate() {
       for b in &full[i + 1..] {
         assert_ne!(a.field, b.field);

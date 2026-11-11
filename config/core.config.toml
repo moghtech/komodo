@@ -107,8 +107,9 @@ private_key = "file:/config/keys/core.key"
 ## The key used to encrypt the secrets Komodo stores on the database:
 ## secret Variables, git provider / image registry account tokens,
 ## 2FA credentials, login provider client secrets, webhook secrets,
-## alerter endpoints, and the file contents cached on Stacks,
-## Builds and Resource Syncs.
+## alerter endpoints, the file contents cached on Stacks, Builds and
+## Resource Syncs, and the environments, secret args and file
+## contents written in the UI.
 ## A 32 byte key, base64 encoded. Generate one with
 ## `km encryption-key generate` or `openssl rand -base64 32`.
 ## If using `file:/path/to/file` and the file doesn't exist yet,

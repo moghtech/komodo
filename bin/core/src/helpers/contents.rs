@@ -45,7 +45,9 @@ impl FileContentsAccess {
   ) -> FileContentsAccess {
     if permission.level >= PermissionLevel::Write {
       FileContentsAccess::Write
-    } else if permission.specific.contains(&SpecificPermission::Inspect)
+    } else if permission
+      .specific
+      .contains(&SpecificPermission::Inspect)
     {
       FileContentsAccess::Inspect
     } else {
@@ -76,8 +78,11 @@ impl FileContentsPermits {
     user: &User,
   ) -> anyhow::Result<FileContentsPermits> {
     Ok(FileContentsPermits {
-      write: load_list_permits::<T>(user, PermissionLevel::Write.into())
-        .await?,
+      write: load_list_permits::<T>(
+        user,
+        PermissionLevel::Write.into(),
+      )
+      .await?,
       inspect: load_list_permits::<T>(
         user,
         PermissionLevel::Read.inspect(),

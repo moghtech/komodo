@@ -12,6 +12,7 @@ use serde::{
 use crate::entities::{
   EnvironmentVar,
   deployment::{Conversion, TerminationSignalLabel},
+  is_encrypted_value,
 };
 
 /// Deserializes environment variables: a string,
@@ -186,12 +187,16 @@ impl<'de, L: PairLines> Visitor<'de> for MultilineOrPairs<L> {
     write!(formatter, "string or Vec<{}>", L::NAME)
   }
 
-  /// The string, ending with a line break.
+  /// The string, ending with a line break. A value stored
+  /// encrypted is left as it is, to be decrypted after reading.
   fn visit_string<E>(self, out: String) -> Result<Self::Value, E>
   where
     E: serde::de::Error,
   {
-    if out.is_empty() || out.ends_with('\n') {
+    if out.is_empty()
+      || out.ends_with('\n')
+      || is_encrypted_value(&out)
+    {
       Ok(out)
     } else {
       Ok(out + "\n")
@@ -319,6 +324,20 @@ mod tests {
     assert_eq!(fields.labels, "");
     assert_eq!(fields.ports, "8080:80\n");
     assert_eq!(fields.term_signal_labels, None);
+    // A value stored encrypted is left as it is.
+    let sealed = "enc:v1:0123456789abcdef:abc:$xchacha20poly1305$xyz";
+    let fields =
+      serde_json::from_value::<Fields>(serde_json::json!({
+        "environment": sealed,
+        "labels": sealed,
+        "ports": sealed,
+        "term_signal_labels": sealed,
+      }))
+      .unwrap();
+    assert_eq!(fields.environment, sealed);
+    assert_eq!(fields.labels, sealed);
+    assert_eq!(fields.ports, sealed);
+    assert_eq!(fields.term_signal_labels.as_deref(), Some(sealed));
     let e = serde_json::from_value::<Fields>(serde_json::json!({
       "environment": 1, "labels": "", "ports": "",
     }))

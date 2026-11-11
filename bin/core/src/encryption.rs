@@ -114,7 +114,8 @@ pub fn open(
 
 /// The encrypted fields the startup sweep covers: users,
 /// variables, accounts, login providers, the resource config
-/// secrets, and the file contents cached on resource infos.
+/// secrets, the file contents cached on resource infos, and the
+/// environments and file contents written on resource configs.
 fn fields() -> Vec<SealedField> {
   full_registry()
 }

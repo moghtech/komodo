@@ -12,7 +12,7 @@ use komodo_client::entities::{
 };
 use partial_derive2::MaybeNone;
 
-use crate::resource::secrets;
+use crate::resource::{contents, secrets};
 
 use super::{
   ResourceSyncTrait, SyncDeltas, ToUpdateItem, normalize_tag_names,
@@ -73,8 +73,10 @@ pub async fn compute_deltas<R: ResourceSyncTrait>(
       )
     })
     .map(|mut r| {
-      // Diffed against the proposed secrets in plaintext.
+      // Diffed against the proposed secrets and contents in
+      // plaintext.
       secrets::open_config::<R>(&r.id, &mut r.config);
+      contents::open_config::<R>(&r.id, &mut r.config);
       (r.name.clone(), r)
     })
     .collect::<HashMap<_, _>>();

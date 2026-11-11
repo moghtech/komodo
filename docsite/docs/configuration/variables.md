@@ -47,7 +47,8 @@ SOME_ENV_VAR = value_1
   - This effectively distributes your secret locations, can be good or bad depending on your security requirements. Periphery fills these secrets in itself, so Core never sends them to Periphery.
   - **Core can't mask them**, as it doesn't know them. When they are filled into a Stack's files (a Stack defined in the UI,
     or the env file of its `environment` when tracked in `additional_env_files`), Periphery sends the deployed files back to Core,
-    which stores them on the database unencrypted, and shows them in plain text to **everyone with Read on the Stack**.
+    which stores them [encrypted](./encryption.md) on the database, but shows them in plain text to **everyone with Write or
+    [`Inspect`](./permissioning.md#specific-permissions) on the Stack**.
     In a Stack, use them only in its `environment`, refer to them as `${VARIABLE}` in the compose file,
     and don't track its env file in `additional_env_files`.
 
@@ -62,7 +63,7 @@ A secret is filled in where it is used, and from then on it is part of what it w
 - **Container environments.** Users with `Inspect` on a Deployment or Stack, or on its Server, can read its containers' environment,
   and so can users with `Terminal` access there. See [Permissioning](./permissioning.md#specific-permissions).
 - **Deployed Stack files.** For a Stack defined in the UI, and for the env file of a Stack's `environment` when tracked in `additional_env_files`,
-  Core stores the deployed files as Periphery wrote them, unencrypted. Users with Write on the Stack (and admins) see secret Variables
-  and Core config secrets there in plain text, others see them masked as `<SECRET_NAME>`. Periphery config secrets aren't masked for anyone.
+  Core stores the deployed files as Periphery wrote them (encrypted on the database). Users with Write on the Stack (and admins) see secret Variables
+  and Core config secrets there in plain text, users with `Inspect` see them masked as `<SECRET_NAME>`. Periphery config secrets aren't masked for anyone.
   See [Deployed Stack files](/docs/configuration/encryption#deployed-stack-files).
 - **Command and script output.** Logs mask the values Komodo knows, but not every form a command or script could print them in.

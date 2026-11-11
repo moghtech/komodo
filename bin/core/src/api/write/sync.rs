@@ -610,14 +610,23 @@ impl Resolve<WriteArgs> for CommitSync {
 
       // ===========
       // UI DEFINED
-    } else if let Err(e) = update_one_by_id(
-      &db_client().resource_syncs,
-      &sync.id,
-      doc! { "$set": { "config.file_contents": toml } },
-      None,
-    )
+    } else if let Err(e) = async {
+      // Stored encrypted (resource::contents).
+      let sealed = crate::encryption::seal(
+        &toml,
+        crate::encryption::RESOURCE_SYNC_FILE_CONTENTS,
+        &sync.id,
+      )?;
+      update_one_by_id(
+        &db_client().resource_syncs,
+        &sync.id,
+        doc! { "$set": { "config.file_contents": sealed } },
+        None,
+      )
+      .await
+      .context("failed to update file_contents on db")
+    }
     .await
-    .context("failed to update file_contents on db")
     {
       update.push_error_log(
         "Write resource to database",

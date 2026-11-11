@@ -26,7 +26,7 @@ use periphery_client::api::git::DeleteRepo;
 
 use crate::{
   config::core_config,
-  encryption::REPO_WEBHOOK_SECRET,
+  encryption::{REPO_ENVIRONMENT, REPO_WEBHOOK_SECRET},
   helpers::{
     periphery_client, query::StateRuns, repo_link, status::NotFound,
     update::UpdateRun,
@@ -76,6 +76,22 @@ impl super::KomodoResource for Repo {
       .webhook_secret
       .iter_mut()
       .map(|secret| (REPO_WEBHOOK_SECRET, secret))
+      .collect()
+  }
+
+  fn config_contents(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(REPO_ENVIRONMENT, &mut config.environment)]
+  }
+
+  fn partial_config_contents(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .environment
+      .iter_mut()
+      .map(|value| (REPO_ENVIRONMENT, value))
       .collect()
   }
 

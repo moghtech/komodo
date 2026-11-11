@@ -126,6 +126,9 @@ async fn app() -> anyhow::Result<()> {
     startup::migrate_v2_user_logins().await.context(
       "[FATAL] Failed to migrate user logins to external logins",
     )?;
+    // Before the encryption sweep: the environments it seals
+    // must be strings, not the lists stored before v1.13.
+    startup::migrate_legacy_pair_lists().await;
     // Must run before anything reads or writes encrypted values.
     encryption::init()
       .await

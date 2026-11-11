@@ -1,4 +1,5 @@
 use anyhow::{Context, anyhow};
+use database::encryption::FieldId;
 use database::mungos::{
   by_id::update_one_by_id, mongodb::Collection, mongodb::bson::doc,
 };
@@ -30,6 +31,7 @@ use periphery_client::api::{
 
 use crate::{
   config::core_config,
+  encryption::DEPLOYMENT_ENVIRONMENT,
   helpers::{
     empty_or_only_spaces, periphery_client,
     query::{get_deployment_state, get_swarm_or_server},
@@ -64,6 +66,22 @@ impl super::KomodoResource for Deployment {
 
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::Deployment(id.into())
+  }
+
+  fn config_contents(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(DEPLOYMENT_ENVIRONMENT, &mut config.environment)]
+  }
+
+  fn partial_config_contents(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .environment
+      .iter_mut()
+      .map(|value| (DEPLOYMENT_ENVIRONMENT, value))
+      .collect()
   }
 
   fn validated_name(name: &str) -> String {

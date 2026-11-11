@@ -469,7 +469,7 @@ where
   let mut skipped = 0;
   let mut resources = Vec::new();
 
-  while let Some(resource) = cursor
+  while let Some(mut resource) = cursor
     .try_next()
     .await
     .context("Failed to pull next resource from db cursor")?
@@ -477,6 +477,10 @@ where
     if !permits.permitted::<T>(&resource).await? {
       continue;
     }
+    crate::resource::contents::open_config::<T>(
+      &resource.id,
+      &mut resource.config,
+    );
     let Some(resource) = filter(resource).await else {
       continue;
     };

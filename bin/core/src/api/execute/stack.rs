@@ -467,7 +467,10 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
 
     let mut stack = resource::get::<Stack>(&stack.id).await?;
     // The cached contents are stored encrypted: opened to compare.
-    resource::contents::open_info::<Stack>(&stack.id, &mut stack.info);
+    resource::contents::open_info::<Stack>(
+      &stack.id,
+      &mut stack.info,
+    );
 
     let latest_contents = latest_stack_contents(&stack).await?;
 

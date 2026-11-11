@@ -25,7 +25,8 @@ use crate::{
   config::core_config,
   encryption::{
     STACK_DEPLOYED_CONFIG, STACK_DEPLOYED_CONTENTS,
-    STACK_REMOTE_CONTENTS, STACK_REMOTE_ERRORS, STACK_WEBHOOK_SECRET,
+    STACK_ENVIRONMENT, STACK_FILE_CONTENTS, STACK_REMOTE_CONTENTS,
+    STACK_REMOTE_ERRORS, STACK_WEBHOOK_SECRET,
   },
   helpers::{
     periphery_client,
@@ -82,6 +83,31 @@ impl super::KomodoResource for Stack {
       .webhook_secret
       .iter_mut()
       .map(|secret| (STACK_WEBHOOK_SECRET, secret))
+      .collect()
+  }
+
+  fn config_contents(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![
+      (STACK_ENVIRONMENT, &mut config.environment),
+      (STACK_FILE_CONTENTS, &mut config.file_contents),
+    ]
+  }
+
+  fn partial_config_contents(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .environment
+      .iter_mut()
+      .map(|value| (STACK_ENVIRONMENT, value))
+      .chain(
+        config
+          .file_contents
+          .iter_mut()
+          .map(|value| (STACK_FILE_CONTENTS, value)),
+      )
       .collect()
   }
 
