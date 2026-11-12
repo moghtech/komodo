@@ -69,10 +69,8 @@ const config: Config = {
 
   themeConfig: {
     image: "img/monitor-lizard.png",
-    docs: {
-      sidebar: {
-        autoCollapseCategories: true,
-      },
+    colorMode: {
+      respectPrefersColorScheme: true,
     },
     navbar: {
       title: "KOMODO",
