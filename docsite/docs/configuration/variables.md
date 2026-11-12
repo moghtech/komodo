@@ -28,42 +28,17 @@ SOME_ENV_VAR = value_1
 
 - **Mount a config file to Core**: [Advanced Configuration](/docs/setup/advanced#mount-a-config-file)
   - In the Komodo Core config file, you can configure `secrets` using a block like:
-		```toml
-		# in core.config.toml
-		[secrets]
-		KEY_1 = "value_1"
-		KEY_2 = "value_2"
-		```
+    ```toml
+    # in core.config.toml
+    [secrets]
+    KEY_1 = "value_1"
+    KEY_2 = "value_2"
+    ```
   - `KEY_1` and `KEY_2` will be available for interpolation on all your resources, as if they were Variables set up in the UI.
-  - The keys are queryable and show up on the variable page (so you know they are available for use),
-		but the API doesn't return the values. Like secret Variables, they are masked in updates / logs,
-		and can still be seen where they are filled in: users with Write on a Stack (and admins) see them
-		in plain text in its deployed files, see [Where secrets show](#where-secrets-show).
 
 - **Mount a config file to Periphery agent**:
-
   - In the Komodo Periphery config file, you can also configure `secrets` using the same syntax as the Core config file.
   - The variable **WILL NOT be available globally to all Komodo resources**, it will only be available to the resources on the associated Server resource on which that single Periphery agent is running.
   - This effectively distributes your secret locations, can be good or bad depending on your security requirements. Periphery fills these secrets in itself, so Core never sends them to Periphery.
-  - **Core can't mask them**, as it doesn't know them. When they are filled into a Stack's files (a Stack defined in the UI,
-    or the env file of its `environment` when tracked in `additional_env_files`), Periphery sends the deployed files back to Core,
-    which stores them [encrypted](./encryption.md) on the database, but shows them in plain text to **everyone with Write or
-    [`Inspect`](./permissioning.md#specific-permissions) on the Stack**.
-    In a Stack, use them only in its `environment`, refer to them as `${VARIABLE}` in the compose file,
-    and don't track its env file in `additional_env_files`.
 
-- **Use a dedicated secret management tool** such as Hashicorp Vault, alongside Komodo
-  - Ultimately Komodo variable / secret features **may not fill enterprise level secret management requirements**, organizations of this level should still use a dedicated secret management solution. At this point Komodo is not intended as an enterprise level secret management solution.
-  - These solutions do require application level integrations, your applications should only receive credentials to access the secret management API. **Your applications will pull the actual secret values from the dedicated secret management tool, they stay out of Komodo entirely**.
-
-## Where secrets show
-
-A secret is filled in where it is used, and from then on it is part of what it was filled into:
-
-- **Container environments.** Users with `Inspect` on a Deployment or Stack, or on its Server, can read its containers' environment,
-  and so can users with `Terminal` access there. See [Permissioning](./permissioning.md#specific-permissions).
-- **Deployed Stack files.** For a Stack defined in the UI, and for the env file of a Stack's `environment` when tracked in `additional_env_files`,
-  Core stores the deployed files as Periphery wrote them (encrypted on the database). Users with Write on the Stack (and admins) see secret Variables
-  and Core config secrets there in plain text, users with `Inspect` see them masked as `<SECRET_NAME>`. Periphery config secrets aren't masked for anyone.
-  See [What is encrypted](./encryption.md#what-is-encrypted).
-- **Command and script output.** Logs mask the values Komodo knows, but not every form a command or script could print them in.
+- **Use a dedicated secret management tool**, such as [**Cicada**](https://mogh.tech/cicada/docs/intro), alongside Komodo. **Your applications will pull the actual secret values from the dedicated secret management tool, they stay out of Komodo entirely**.

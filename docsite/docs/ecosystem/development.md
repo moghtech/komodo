@@ -122,14 +122,6 @@ After API changes, rebuild the client with
 run gen-client  # Rebuild client (after API changes)
 ```
 
-## Releasing
-
-The commit which sets the version of a release (the `client/core/rs` and `client/core/ts` versions, and the
-`VERSION` the images are built with) also sets `releaseDate` in `ui/package.json` to the day of the release,
-as `YYYY-MM-DD`. The UI's supporter badge compares supporter keys with this date, so a key covering a release
-keeps showing for it, however late the release is rebuilt. A production UI build (`npm run build`, the
-Dockerfiles) fails without it; the dev server uses the day it runs.
-
 ## Docsite Development
 
 Use `run dev-docsite` to start the [Docusaurus](https://docusaurus.io/) Komodo docs site in development mode. Changes made to files in `./docsite` will be automatically reloaded by the server.
