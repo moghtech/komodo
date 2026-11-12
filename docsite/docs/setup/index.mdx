@@ -40,7 +40,7 @@ The init admin user is only created on a startup with no users in the database. 
 
 ### Init admin signing key
 
-The init admin can also be configured with a [signing public key](../ecosystem/api.md#signing-keys) usable from the first start. A bootstrap automation, such as [`km`](../ecosystem/cli.mdx#signing-keys) or a script using one of the [API clients](../ecosystem/api.md), can then be given the associated private key for a hands-free setup.
+The init admin can also be configured with a [signing public key](../ecosystem/api.md#signing-keys) usable from the first start. A bootstrap automation, such as a script using one of the [API clients](../ecosystem/api.md), can authenticate using the associated private key.
 
 ```bash
 openssl genpkey -algorithm ed25519 -out komodo.key  # the private key, give to the automation

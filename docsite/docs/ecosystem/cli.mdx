@@ -12,8 +12,7 @@ The Komodo Core image comes packaged with the Komodo CLI, and is available for u
 ## Examples
 
 - `km --help`
-- `km ls stacks -d` lists the Stacks which are down, `km ps -s 'prod-*'` the running containers on the matching Servers.
-  The filters apply to every resource, and the matches are listed 50 (containers 100) per `--page`.
+- `km ls stacks -d`
 - `km deploy stack my-stack`
 - `km run action my-action -y`
 - `km database backup`
@@ -23,20 +22,16 @@ The Komodo Core image comes packaged with the Komodo CLI, and is available for u
 - `km update build my-build "version=1.19.0&branch=release"`
 - `km x commit my-sync`
 - `km set user mbecks super-admin true`
-- `km set user mbecks password` asks for the new password (hidden, twice)
-- `km create api-key ci --for ci-bot` and `km create signing-key terraform --for mbecks` write credentials for a user
-  through the database ([Signing keys](#signing-keys))
+- `km set user mbecks password` asks for the new password (hidden)
+- `km create signing-key terraform --for mbecks`
 - `km ssh my-server`
 - `km connect my-server bash -n my-session`
 - `km exec my-container bash`
 - `km attach my-container -s my-server`
 - `km encryption-key generate --out encryption.key` ([Encryption](../configuration/encryption.md))
 - `km encryption-key id file:/config/keys/encryption.key`, or `km encryption-key id` to type / pipe in the key
-- `km x rotate-encryption-key` ([Rotating the key](../configuration/encryption.md#rotating-the-key))
-- `km key gen` generates a Core / Periphery private key and shows its public key.
-- `km key compute file:/config/keys/core.key` shows the public key of a private key file.
-  Without an argument (or with `-`) it reads the private key from stdin, eg. `km key compute < core.key`,
-  so the key doesn't show in the process list or shell history. `periphery key compute` works the same.
+- `km key gen` generates a Core / Periphery private key and shows its public key
+- `km key compute file:/config/keys/core.key` shows the public key of a private key file
 
 ## Terminals
 
