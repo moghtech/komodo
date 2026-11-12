@@ -56,6 +56,8 @@ const config: Config = {
     ],
   ],
 
+  clientModules: ["./src/clientModules/themeBfcache.ts"],
+
   themes: [
     [
       "@easyops-cn/docusaurus-search-local",
