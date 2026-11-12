@@ -60,7 +60,7 @@ curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-p
   --core-public-keys="<core-public-key>"
 ```
 
-Without `--core-public-keys`, Periphery trusts the first Core which connects, and pins its key (see [Core's public key](#cores-public-key)).
+Without `--core-public-keys`, Periphery trusts the first Core which connects, and pins its key (see [Core's public key](#komodo-core-public-key)).
 Until Core has connected, anyone who can reach port `8120` could connect first, so let only Core reach the port until then.
 
 #### Enable the Periphery service to start automatically after a reboot.
@@ -196,7 +196,7 @@ Core and Periphery authenticate each other using automatically generated public/
 The onboarding key is no longer needed after the initial connection, and the Periphery private key never leaves the server.
 Remove it from the Periphery config once the Server is onboarded: onboarding keys are reusable.
 
-### Core's public key
+### Komodo Core public key
 
 Periphery checks Core's public key on every connection, in either direction, against `core_public_keys`.
 By default, that is the key in `${root_directory}/keys/core.pub`. The bundled compose files point Periphery at
