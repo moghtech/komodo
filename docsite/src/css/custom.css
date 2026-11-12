@@ -46,6 +46,16 @@
   .navbar__search-input {
     width: 320px;
   }
+
+  /* The left items end before the centered search. The brand keeps its
+     size, so the supporter badge's name truncates instead. */
+  .navbar__items:not(.navbar__items--right) {
+    max-width: calc(50% - 160px - 1rem);
+  }
+
+  .navbar__brand {
+    flex-shrink: 0;
+  }
 }
 
 /* Search dropdowns: centered below search bar on desktop */

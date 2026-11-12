@@ -24,6 +24,7 @@ const config: Config = {
   deploymentBranch: "gh-pages-docs",
 
   onBrokenLinks: "throw",
+  onBrokenAnchors: "throw",
 
   markdown: {
     hooks: {
@@ -82,6 +83,14 @@ const config: Config = {
         width: "32px",
       },
       items: [
+        {
+          // src/theme/NavbarItem/ComponentTypes.tsx
+          type: "custom-supporterBadge",
+          position: "left",
+          label: "Mogh Technologies",
+          logo: "img/komodo-512x512.png",
+          href: "https://mogh.tech/supporter",
+        },
         {
           type: "docSidebar",
           sidebarId: "docs",

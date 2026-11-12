@@ -1,0 +1,126 @@
+/**
+ * Sizes follow the Komodo topbar's badge (mogh_ui `SupporterBadge`, a
+ * subtle Mantine button) and its hover card. Colors come from the
+ * docsite's theme.
+ */
+
+/* The navbar item holding the badge and its card. No `display` here:
+   Infima hides `.navbar__item` on small screens. */
+.item {
+  position: relative;
+  /* Lets the item shrink below its content, truncating the name. */
+  min-width: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.badge {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 18px 0 12px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--ifm-navbar-link-color);
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color var(--ifm-transition-fast)
+    var(--ifm-transition-timing-default);
+}
+
+.badge:hover {
+  color: var(--ifm-navbar-link-color);
+  background-color: var(--ifm-color-emphasis-200);
+  text-decoration: none;
+}
+
+.badge:active {
+  transform: translateY(1px);
+}
+
+.icon {
+  display: block;
+  flex-shrink: 0;
+  width: auto;
+  max-width: 240px;
+  height: 20px;
+  object-fit: contain;
+}
+
+.name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  /* The font's own height: a line height of 1 clips the descenders. */
+  line-height: normal;
+}
+
+/* Under the badge from its left edge, fading in and out. The fade out
+   keeps the card under the pointer on its way down to it. */
+.card {
+  --card-background: #f1f2f3;
+  --card-border: #d7d8d9;
+  --card-dimmed: #606770;
+  position: absolute;
+  top: calc(100% + 12px);
+  left: var(--ifm-navbar-item-padding-horizontal);
+  z-index: var(--ifm-z-index-dropdown);
+  width: 320px;
+  padding: 12px 16px;
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  background-color: var(--card-background);
+  color: var(--ifm-font-color-base);
+  font-size: 1rem;
+  font-weight: 400;
+  line-height: 1.55;
+  white-space: normal;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 150ms ease,
+    visibility 0s linear 150ms;
+}
+
+[data-theme="dark"] .card {
+  --card-background: var(--ifm-background-surface-color);
+  --card-border: #3b3d40;
+  --card-dimmed: #9a9a9a;
+}
+
+.item:hover .card,
+.badge:focus-visible + .card {
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+.cardText {
+  color: var(--card-dimmed);
+  font-size: 0.875rem;
+}
+
+/* Too narrow for even part of the name beside the centered search: the
+   icon stands alone and the link keeps the name as its label. */
+@media (max-width: 1179px) {
+  .item {
+    min-width: auto;
+  }
+
+  .badge {
+    gap: 0;
+    padding: 0 10px;
+  }
+
+  .name {
+    display: none;
+  }
+}
+
+.menuLink {
+  justify-content: flex-start;
+  gap: 10px;
+}
