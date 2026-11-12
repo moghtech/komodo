@@ -1,10 +1,53 @@
 # Advanced Setup
 
-Additional configuration options for Komodo Core and Periphery. The full annotated config files are kept in the repository at [core.config.toml](https://github.com/moghtech/komodo/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/komodo/blob/main/config/periphery.config.toml).
+The full annotated config files live in the repo at [core.config.toml](https://github.com/moghtech/komodo/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/komodo/blob/main/config/periphery.config.toml).
+
+## Client IP and trusted proxies
+
+The client IP is used with the [rate limiter](#rate-limiting) and the [source IP whitelists](../ecosystem/api.md#managing-keys) of API keys and signing keys, and is recorded on every login. Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
+
+`X-Forwarded-For` is read from the right (where the nearest proxy appended its entry) and skips the hops of additional trusted proxies. The first untrusted address is the client. `X-Real-IP` is only read when there is no `X-Forwarded-For`, and walked the same way.
+
+```toml title="core.config.toml"
+# CIDR ranges / IPs of the proxies in front of Komodo, or a keyword.
+# "private" (loopback + RFC 1918 / ULA ranges, the default when empty),
+# "none" (never trust the headers), "all" (trust every peer, only
+# when Komodo is unreachable except through the proxy).
+trusted_proxies = ["10.0.5.0/24"]
+```
+
+Every trusted proxy must append to (or overwrite) `X-Forwarded-For`, and optionally set `X-Real-IP`. For nginx, set both.
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Real-IP $remote_addr;
+```
+
+Caddy and Traefik set `X-Forwarded-For` by default.
+
+| Setup                                            | `trusted_proxies`                          |
+| ------------------------------------------------ | ------------------------------------------ |
+| Komodo is reached directly at the port, no proxy | `["none"]` (`KOMODO_TRUSTED_PROXIES=none`) |
+| A proxy within the same private network          | `["private"]`, the default when unset      |
+| A proxy on another network                       | Its exact address (`["12.34.56.78"]`)      |
+
+:::warning
+The default trusts every private peer, whether it is a proxy or not. Any client which can bypass the proxy can spoof their IP and bypass IP based rate limiting. Ideally, only the reverse proxy should be able to reach the Komodo API directly when trusting `private` proxies, otherwise an exact proxy address inside the private network should be configured instead of `private`.
+:::
+
+## Rate limiting
+
+Komodo limits failed authentication attempts per client IP inside of a rolling window. An IP over the limit is refused with `429 Too Many Requests` until its oldest failure leaves the window. A failed request due to rate limiting includes how many attempts remain in the response.
+
+```toml title="core.config.toml"
+auth_rate_limit_max_attempts = 5    # KOMODO_AUTH_RATE_LIMIT_MAX_ATTEMPTS
+auth_rate_limit_window_seconds = 15 # KOMODO_AUTH_RATE_LIMIT_WINDOW_SECONDS
+# auth_rate_limit_disabled = true   # KOMODO_AUTH_RATE_LIMIT_DISABLED
+```
 
 ## Custom Certificate Authorities
 
-In order to communicate with companion services on some private networks, **Komodo Core and Periphery may both need to trust custom CAs**.
+In order to communicate with companion services on some private networks, **Komodo Core and Periphery may need to trust custom CAs**.
 
 **Starting in V2**, both the Komodo Core and Periphery images will automatically trust the root certificates inside `/usr/local/share/ca-certificates` on startup, just mount any required ones there:
 
@@ -18,24 +61,17 @@ volumes:
   - /path/to/custom-certs:/usr/local/share/ca-certificates
 ```
 
-- Both log the number of certificates they trust as `Custom CAs` on startup and warn about any issues.
 - The [`km` image](../ecosystem/cli.mdx#container) reads the folder the same way.
 
 ## HTTPS
 
-Komodo Core serves plain HTTP on port `9120` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly,
-mount the key and certificate into the Core container and set:
+Komodo Core serves plain HTTP on port `9120` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly, set these options.
 
-```toml
-## Env: KOMODO_SSL_ENABLED, KOMODO_SSL_KEY_FILE, KOMODO_SSL_CERT_FILE
-ssl_enabled = true
-ssl_key_file = "/config/ssl/key.pem"
-ssl_cert_file = "/config/ssl/cert.pem"
+```toml title="core.config.toml"
+ssl_enabled = true                      # KOMODO_SSL_ENABLED
+ssl_key_file = "/config/ssl/key.pem"    # KOMODO_SSL_KEY_FILE
+ssl_cert_file = "/config/ssl/cert.pem"  # KOMODO_SSL_CERT_FILE
 ```
-
-:::info
-When Komodo runs without a reverse proxy, set `trusted_proxies = ["none"]`. See [Trusted Proxies](#trusted-proxies).
-:::
 
 ## Limit Periphery IPs
 
@@ -62,108 +98,74 @@ komodo.example.com {
 Your reverse proxy should set `X-FORWARDED-HOST` header to your Komodo Core domain, which caddy does by default.
 :::
 
-## Trusted Proxies
+## Signed requests
 
-Komodo Core uses the real client ip for rate limiting and CIDR whitelists. To prevent IP spoofing, the `X-Forwarded-For` / `X-Real-IP` headers set by your reverse proxy are only trusted when the connecting peer is a trusted proxy. By default, Komodo will trust loopback and private ranges (RFC 1918 / ULA), which covers a reverse proxy on the same host or container network. If your reverse proxy connects to Komodo from a public ip, list it in `trusted_proxies`:
+[Signing keys](../ecosystem/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key. Komodo stores the associated public key, which is matched against request signatures to identify the client. Two things on Komodo's side influence whether a signed request is accepted:
 
-```toml
-## Env: KOMODO_TRUSTED_PROXIES="private,203.0.113.10"
-## Default: ["private"]
-trusted_proxies = ["private", "203.0.113.10"]
-```
-
-- Every trusted proxy must **append to (or overwrite) `X-Forwarded-For`**, not only set `X-Real-IP`. Caddy and Traefik do by default, for nginx use `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
-- The default trusts **every** loopback and private peer. Public clients can also arrive from a private address through Docker's userland `docker-proxy` (published ports), rootless Docker / Podman port forwarding, Docker Desktop, a Kubernetes Service with `externalTrafficPolicy: Cluster`, and other hosts on the private network or VPN that can reach Komodo Core's API directly (at `:9120`, not through any proxy). In those setups, either use `["none"]` to force using the direct client IP, or list the exact proxy ip(s). Otherwise these clients can spoof their IP.
-
-:::info
-The bundled compose files publish Core's port directly. If clients use that port, with no reverse proxy in front of Core, set `KOMODO_TRUSTED_PROXIES=none` in `core.env`.
-:::
-
-## Rate Limiting
-
-Failed authentication is rate limited by client ip, see [Trusted Proxies](#trusted-proxies).
-Clients that make more than `auth_rate_limit_max_attempts` failed attempts (default `5`) within `auth_rate_limit_window_seconds` (default `15`)
-get `429 Too Many Requests` until the window passes.
-
-## Signed Requests
-
-[Signing keys](../ecosystem/api.md#signing-keys) authenticate requests by signing each one with an Ed25519 private key,
-and Core verifies the signature with the public key it stores. Two settings on Core's side decide whether a signed request is accepted:
-
-| Error (`401`)                                            | Cause                                                                                        | Fix                                                                                                           |
-| -------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `Signed for a host this server is not configured as`     | The client sends to a Core address whose host is neither `host` nor one of `extra_hosts`.    | Add the address to `extra_hosts`, or point the client at an address Core has.                                 |
-| `Signed at a time too far from the clock of this server` | The client's clock differs from Core's by more than `signed_request_timestamp_tolerance_ms`. | Keep the clocks synchronized with NTP, or raise the tolerance (up to `60000`) for clients whose clocks drift. |
+| Error (`401`)                                                                   | Cause                                                                                                 | Fix                                                                                                        |
+| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `Signed for a host this server is not configured as: '<host>'`                  | The client is configured with a Komodo address whose host is neither `host` nor one of `extra_hosts`. | Add the address to `extra_hosts`, or point the client at an address Komodo has.                            |
+| `Signed at a time too far from the clock of this server` (names the difference) | The client's clock differs from Komodo's by more than `signed_request_timestamp_tolerance_ms`.        | Keep the clocks synchronized with NTP. Raise the tolerance (up to `60000`) for clients whose clocks drift. |
 
 ### Signed request hosts
 
-A request is signed for the **host** of the address the client sends it to (its lowercase `host[:port]`, without the
-port when it is the scheme's default), and Core only accepts it when that is the host of its `host` or of one of its
-`extra_hosts`. So list every address clients sign requests for, eg. the address inside the docker network, and only
-addresses which are this Core's alone:
+Clients sign each request specifically for the Komodo address they are trying to reach, so a request which is accepted by one Komodo could be refused at another, even if both accept that client's signing keys. Komodo will accept a signed request only when it is signed for the address matching its `host` (`KOMODO_HOST`) or of one of its `extra_hosts` (`KOMODO_EXTRA_HOSTS`, comma separated). The usual case for `extra_hosts` is clients reaching Komodo inside a docker network or over an internal IP, while `host` is the public URL. See [trusted proxies](#client-ip-and-trusted-proxies) to prevent IP spoofing behind the reverse proxy.
 
-```bash
-KOMODO_HOST=https://komodo.example.com
-KOMODO_EXTRA_HOSTS=http://komodo-core:9120,http://10.0.0.5:9120
+```toml title="core.config.toml"
+host = "https://komodo.example.com"
+extra_hosts = ["http://komodo-core:9120", "http://10.0.0.5:9120"]
 ```
+
+- Entries take the form of `host`, an http(s) address with its scheme.
+- Komodo checks `host` and every entry at startup, and warns about any that are invalid, since requests signed for them are refused. It also warns while `host` is still the example value.
+- Requests refused because of invalid host do not count towards the [auth rate limit](#rate-limiting).
 
 ### Signed request timestamps
 
-Signatures carry a timestamp, which must be within `signed_request_timestamp_tolerance_ms` of Core's clock (default
-`1000`, a second), so keep clocks synchronized or raise it, up to a minute. Core remembers each signature it accepted for
-as long as a request carrying it could still complete, and refuses it a second time. A client whose request is refused
-for its timestamp signs it anew and sends it once more.
+Every signed request carries the time it was signed, and Komodo refuses one further than `signed_request_timestamp_tolerance_ms` (default `1000`) from its own clock. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of clients synchronized with NTP.
 
-```toml
-## Env: KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
-signed_request_timestamp_tolerance_ms = 1000
+```toml title="core.config.toml"
+signed_request_timestamp_tolerance_ms = 1000 # KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
 ```
-
-## Slow and Idle Connections
-
-Core and Periphery disconnect clients which don't send the headers of a request within `http_header_read_timeout_seconds`
-(default `30`) of connecting (after the TLS handshake), so connections can't be held open by sending nothing,
-or headers slowly (slowloris). Idle HTTP/1 keep-alive connections are closed after the same time, and HTTP/2 connections
-get keep-alive pings every 20 seconds. Websockets, once connected, are not affected.
-
-A reverse proxy which keeps idle upstream connections for longer (eg. Caddy 2 minutes, Traefik 90 seconds) may rarely send
-a request on a connection just as Core closes it, which can fail that request (eg. with a `502`). To avoid that, set it above
-the proxy's idle timeout, or lower the proxy's:
-
-```toml
-## Env: KOMODO_HTTP_HEADER_READ_TIMEOUT_SECONDS=150
-http_header_read_timeout_seconds = 150
-```
-
-`0` waits without a limit. Periphery takes `PERIPHERY_HTTP_HEADER_READ_TIMEOUT_SECONDS` / `http_header_read_timeout_seconds`
-the same way, for its inbound server.
 
 ## Container Healthchecks
 
-The Core and Periphery images both define a Docker `HEALTHCHECK`, so `docker ps` (and Komodo itself,
-when the Komodo containers are managed as a Stack or Deployment) reports them as `healthy` or `unhealthy`.
-A container only goes `unhealthy` after 3 consecutive failed checks 30 seconds apart, so a brief reconnect does not flip the state.
+Starting in **v2.4**, Core and Periphery images both define a Docker `HEALTHCHECK`:
 
-- **Core** is healthy while its `/version` route responds. The check reads `KOMODO_PORT` and `KOMODO_SSL_ENABLED`
-  from the environment. SSL enabled only through a mounted config file still works (the check falls back to https),
-  but a port changed only through the config file will not be found.
-- **Periphery** is healthy while it has an active, logged in connection to Core, in either connection direction.
-  Periphery maintains the file at `PERIPHERY_HEALTH_FILE` (`/tmp/periphery-healthy` in the image) while connected,
-  and the healthcheck tests for it. A Periphery which has not been added to Core yet, or whose Server is disabled, reports `unhealthy`.
+- **Core** is healthy while its `/version` route responds. This signals that the database is connected and the API is ready to accept requests.
+- **Periphery** is healthy while it has an active connection to Komodo Core, which is signaled by a file at `PERIPHERY_HEALTH_FILE` (`/tmp/periphery-healthy` inside the image) while connected. The healthcheck works by checking for this file.
 
-Either healthcheck can be overridden or disabled in the compose file:
+Either healthcheck can be disabled in the compose file:
 
 ```yaml
 services:
   periphery:
     healthcheck:
       disable: true
+    # .. other fields
 ```
+
+## Logging
+
+```toml title="core.config.toml"
+logging.level = "info"        # error / warn / info / debug / trace
+logging.stdio = "standard"    # standard / json / none
+logging.pretty = false        # multi-line, more readable records
+logging.location = false      # name the code each record comes from
+logging.ansi = true           # use ansi colors in logs
+logging.timestamps = true
+logging.otlp_endpoint = ""    # export traces via OpenTelemetry OTLP (http/s only)
+logging.opentelemetry_service_name = "Komodo"  # the service name traces carry
+logging.opentelemetry_scope_name = "Komodo"
+pretty_startup_config = false # multi-line startup config log
+```
+
+- `logging.otlp_endpoint` accepts a collector's OTLP/HTTP traces URL. One without an explicit path (`http://otel-collector:4318`) gets the standard `/v1/traces` appended. Komodo Core and Periphery will export any pending spans before they shut down.
+- The tracing backend lists the spans under `logging.opentelemetry_service_name`, so give each deployment its own name to tell them apart. Periphery's defaults to `Periphery`.
 
 ## Mount a Config File
 
-If you prefer to keep sensitive information out of environment variables, you can optionally
-write a config file on your host, and mount it to `/config/config.toml` in the Komodo core container.
+To pass configuration with a file, mount it to `/config/config.toml` in the Komodo Core or Periphery container.
 
 The configuration can also be passed as **YAML** or **JSON**.
 You can use it-tools to convert this TOML file to your preferred format:
@@ -182,38 +184,19 @@ Comment out the lines in `core.env` of the settings you move into the config fil
 
 ### Config Files
 
-- **Paths.** Core loads the config files at `KOMODO_CONFIG_PATHS` (comma separated files or directories, default `/config`),
-  later ones overriding earlier ones. `/config` holds the default config bundled into the image, `/config/.default.config.toml`,
-  so a mounted `/config/config.toml` overrides it.
-- **Keywords.** In a directory, Core loads the files whose **whole name** matches one of the wildcard patterns in `KOMODO_CONFIG_KEYWORDS`
-  (default `*config.*`), in name order. The default matches `config.toml` and `core.config.yaml`, but not `config_old.toml`.
+- **Paths.** Komodo Core will load the config files at `KOMODO_CONFIG_PATHS` (default `/config`). It accepts comma separated files or directories, and merges any configuration files found at the paths, with later paths winning. `/config` holds the default config bundled into the image (`/config/.default.config.toml`), so a mounted `/config/config.toml` overrides it.
+- **Keywords.** In a directory, Core loads the files whose **whole name** matches one of the wildcard patterns in `KOMODO_CONFIG_KEYWORDS`. The default (`*config.*`) matches `config.toml` and `core.config.yaml`, but not `config_old.toml`.
 - **Includes.** A `.kcoreinclude` file in a directory lists more files or directories to load after the directory's own files, one per line.
-- **Merging.** Tables (eg. `[secrets]`) are merged key by key, and lists (eg. `trusted_proxies`) are extended,
-  so a later file can add to them but not remove from them. With `KOMODO_MERGE_NESTED_CONFIG=false` / `KOMODO_EXTEND_CONFIG_ARRAYS=false`,
-  the last file setting a table / list replaces it instead.
-- **Interpolation.** Values can use `${VARIABLE}`, replaced by the environment variable (empty when it isn't set),
-  and `$(command)`, replaced by the output of a command without arguments, eg. `$(hostname)`.
-- **Errors.** A config file which can't be read, or doesn't parse, stops Core at startup, with an error naming the file.
-  (Before v2.4 it was skipped with a warning, and Core ran without its settings.) Blank files and files with only comments are fine.
-  `KOMODO_CONFIG_DEBUG=true` logs which files are loaded.
-- **Older names.** Some fields have an older name which still works, eg. `[mongo]` for `[database]`, `id` / `secret` for
-  `github_oauth_client_id` / `github_oauth_client_secret`, and the `[google_oauth]` / `[github_oauth]` tables for the flat
-  `google_oauth_*` / `github_oauth_*` keys (`[oidc]` loads for `oidc_*` too). Use one name per field in a file: a field given by both names fails to parse.
+- **Merging.** Tables (eg. `[secrets]`) are merged key by key, and lists (eg. `trusted_proxies`) are extended, so a later file can add to them but not remove from them. With `KOMODO_MERGE_NESTED_CONFIG=false` / `KOMODO_EXTEND_CONFIG_ARRAYS=false`, the last file setting a table / list replaces it instead.
+- **Interpolation.** Values can use `${VARIABLE}` to be replaced by the environment variable (empty when it isn't set), and `$(command)` to be replaced by the output of a command (eg. `$(hostname)`).
+- **Errors.** A config file which can't be read or fails to parse will prevent Core or Periphery from starting up, with an error naming the file. Blank files and files with only comments are fine. `KOMODO_CONFIG_DEBUG=true` logs which files are loaded.
 
 Environment variables override the config files. Each field's variable is named on its `Env:` line in the
 [config file](https://github.com/moghtech/komodo/blob/main/config/core.config.toml): `KOMODO_` and the field's path in uppercase.
 
-- **Lists** are comma separated, and the entries are trimmed, with empty ones dropped:
-  `KOMODO_LOCK_LOGIN_CREDENTIALS_FOR="demo, admin"` locks `demo` and `admin`.
-- **Files.** Every variable can be given as a file holding its value instead (eg. a docker secret), with `_FILE` appended to its name:
-  `KOMODO_DATABASE_PASSWORD_FILE=/run/secrets/db_password`. The file's contents are trimmed, and it wins over the variable.
-  `KOMODO_ENCRYPTION_KEY_FILE` / `KOMODO_LAST_ENCRYPTION_KEY_FILE` name the key file Core reads (and creates) itself, as `file:<path>`.
-- **Blank is unset.** A variable set to nothing but spaces or commas (eg. `KOMODO_TITLE=`, a compose file's `${TITLE:-}`) counts as not set,
-  so the config file's value stays. The security header variables (`KOMODO_X_FRAME_OPTIONS`, ...) are the exception: set empty, the header is left out.
-- **Values** are read like the config files': booleans and numbers trimmed, booleans in any case (`TRUE`). A value which doesn't parse
-  stops Core, with an error naming the variable, never the value.
-- **Older names.** When both the old and the current name of a variable are set, eg. `KOMODO_MONGO_ADDRESS` and `KOMODO_DATABASE_ADDRESS`,
-  the old one is ignored with a warning. `TZ` sets the timezone while `KOMODO_TIMEZONE` isn't set.
+- **Lists** are comma separated, and the entries are trimmed: `KOMODO_LOCK_LOGIN_CREDENTIALS_FOR="demo, admin"` locks `demo` and `admin`.
+- **Files.** Every variable can be passed with `_FILE` appended to load the value through a file.
+- **Blank is unset.** A variable set to nothing but spaces or commas (eg. `KOMODO_TITLE=`, a compose file's `${TITLE:-}`) counts as not set, so a config file's value is used underneath the variables.
 
 Periphery loads its config files the same way, see [Passing config files](./connect-servers.mdx#passing-config-files).
 

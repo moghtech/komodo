@@ -402,7 +402,7 @@ Changes to login credentials (such updating password or adding a signing key) re
 
 ### Rate limiting
 
-Login attempts are rate limited per client (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`. It can be disabled with `auth_rate_limit_disabled = true`. Second factor checks are additionally rate limited, but by the user instead of the IP. Failed token exchanges count too, and hosted CI runners share IPs, so keep the limit generous if workloads run on them. See [Auth rate limiting](./advanced.mdx#auth-rate-limiting) and the [trusted proxies](./advanced.mdx#trusted-proxies) the client IP is taken from.
+Login attempts are rate limited per client (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`. It can be disabled with `auth_rate_limit_disabled = true`. Second factor checks are additionally rate limited, but by the user instead of the IP. Failed token exchanges count too, and hosted CI runners share IPs, so keep the limit generous if workloads run on them. See [Rate limiting](./advanced.mdx#rate-limiting) and the [trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies) the client IP is taken from.
 
 ### Cross-site UI
 
