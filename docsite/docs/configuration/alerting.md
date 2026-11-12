@@ -32,7 +32,7 @@ config.except_resources = [{ type = "Stack", id = "scratch" }]
 ```
 
 :::info
-The endpoint url is stored [encrypted](./encryption.md) on the database and never returned by the API, but `CommitSync` writes it to the sync file [in plaintext](./encryption.md#what-stays-in-plaintext). Store it as a secret [Variable](./variables.md) and interpolate it with `[[SECRET_VARIABLE]]`, as shown above, to keep it out of the file.
+The endpoint url is stored [encrypted](./encryption.md) on the database and never returned by the API, but `CommitSync` writes it to the sync file [in plaintext](../automate/sync-resources.md#secrets-in-sync-files). Store it as a secret [Variable](./variables.md) and interpolate it with `[[SECRET_VARIABLE]]`, as shown above, to keep it out of the file.
 :::
 
 ### Endpoints

@@ -118,7 +118,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// once the execution started, not when it is done.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Client to interface with [Komodo](https://komo.do/docs/api#rust-client)
+/// Client to interface with [Komodo](https://komo.do/docs/ecosystem/api#rust-client)
 #[derive(Clone)]
 pub struct KomodoClient {
   #[cfg(not(feature = "blocking"))]

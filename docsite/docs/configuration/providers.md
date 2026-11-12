@@ -43,13 +43,9 @@ or, with the account's token written as `<Username>:<Token>`,
 git clone https://<Username>:<Token>@<domain>/<Owner>/<Repo>
 ```
 
-This includes GitHub, GitLab,
-[Bitbucket](https://github.com/moghtech/komodo/issues/387#issuecomment-3240726344),
-Forgejo, Gitea, and many other git providers.
+This includes GitHub, GitLab, [Bitbucket](https://github.com/moghtech/komodo/issues/387#issuecomment-3240726344), Forgejo, Gitea, and many other git providers.
 
-Komodo doesn't put the token in the url: git gets it as an `Authorization` header in the environment of each command
-which reaches the remote, so it isn't saved in the clone (see [Encryption limitations](./encryption.md#limitations)).
-This needs git 2.23 or newer on the host.
+Komodo doesn't put the token in the url, but rather uses it as the `Authorization` header of each command which reaches the remote, so it isn't saved in the clone. This needs git 2.23 or newer on the host.
 
 ### Fields
 

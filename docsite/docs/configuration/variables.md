@@ -65,5 +65,5 @@ A secret is filled in where it is used, and from then on it is part of what it w
 - **Deployed Stack files.** For a Stack defined in the UI, and for the env file of a Stack's `environment` when tracked in `additional_env_files`,
   Core stores the deployed files as Periphery wrote them (encrypted on the database). Users with Write on the Stack (and admins) see secret Variables
   and Core config secrets there in plain text, users with `Inspect` see them masked as `<SECRET_NAME>`. Periphery config secrets aren't masked for anyone.
-  See [Deployed Stack files](/docs/configuration/encryption#deployed-stack-files).
+  See [What is encrypted](./encryption.md#what-is-encrypted).
 - **Command and script output.** Logs mask the values Komodo knows, but not every form a command or script could print them in.

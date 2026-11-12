@@ -1,6 +1,6 @@
 # Encryption
 
-Starting in **v2.4**, Komodo Core encrypts the secrets it stores on the database with an **encryption key**. The fields listed below are stored as ciphertext, so a copy of the database without the key doesn't reveal any sensitive information. Copies of these secrets in Updates before **v2.4** can still be in plaintext, see [What is encrypted](#what-is-encrypted) and [What stays in plaintext](#what-stays-in-plaintext).
+Starting in **v2.4**, Komodo Core encrypts the secrets it stores on the database with an **encryption key**. The fields listed below are stored as ciphertext, so a copy of the database without the key doesn't reveal any sensitive information. Copies of these secrets in Updates before **v2.4** can still be in plaintext, see [What is encrypted](#what-is-encrypted).
 
 Values are envelope encrypted with **XChaCha20-Poly1305**. Every encrypted value records the **fingerprint** of the key it was encrypted with and is bound to its document ID and field. A value copied to another database row (ie. through direct access) fails to decrypt.
 

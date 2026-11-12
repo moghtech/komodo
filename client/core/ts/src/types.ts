@@ -2369,7 +2369,7 @@ export interface ResourceSyncConfig {
 	 * - If Git Repo based, this is relative to the root of the repo.
 	 * Can be a specific file, or a directory containing multiple files / folders.
 	 * Required for both: without a path nothing is read, which is a file error.
-	 * See [https://komo.do/docs/sync-resources](https://komo.do/docs/sync-resources) for more information.
+	 * See [https://komo.do/docs/automate/sync-resources](https://komo.do/docs/automate/sync-resources) for more information.
 	 */
 	resource_path?: string[];
 	/**

@@ -217,13 +217,8 @@ repo_directory = "/repo-cache"
 ## Default: /action-cache
 action_directory = "/action-cache"
 
-## The address of Core's Action listener: a second listener, on a loopback
-## address only, which serves the Komodo API to the scripts of Action runs.
-## The credential Core hands each run is only accepted there, never on the
-## public `port`, so a reverse proxy in front of Core can't pass it on, and one
-## which leaks is of no use from another host. Port 0 picks a free port each
-## time Core starts. Core refuses to start with an address which isn't loopback.
-## Docs: https://komo.do/docs/automate/procedures#how-actions-reach-core
+## The address of Komodo Core's Action listener.
+## Core refuses to start with an address which isn't loopback.
 ## Env: KOMODO_ACTION_LISTEN_ADDRESS
 ## Default: 127.0.0.1:0
 action_listen_address = "127.0.0.1:0"

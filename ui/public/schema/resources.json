@@ -6348,7 +6348,7 @@
           ]
         },
         "resource_path": {
-          "description": "The path of the resource file(s) to sync.\n - If Files on Host, this is relative to the configured `sync_directory` in core config.\n - If Git Repo based, this is relative to the root of the repo.\nCan be a specific file, or a directory containing multiple files / folders.\nRequired for both: without a path nothing is read, which is a file error.\nSee [https://komo.do/docs/sync-resources](https://komo.do/docs/sync-resources) for more information.",
+          "description": "The path of the resource file(s) to sync.\n - If Files on Host, this is relative to the configured `sync_directory` in core config.\n - If Git Repo based, this is relative to the root of the repo.\nCan be a specific file, or a directory containing multiple files / folders.\nRequired for both: without a path nothing is read, which is a file error.\nSee [https://komo.do/docs/automate/sync-resources](https://komo.do/docs/automate/sync-resources) for more information.",
           "type": [
             "array",
             "null"
@@ -6560,7 +6560,7 @@
           "const": "Attach"
         },
         {
-          "description": "On **Server**\n  - Access the `container inspect` apis\nOn **Stack / Deployment**\n  - Access `container inspect` apis for associated containers",
+          "description": "On **Server**\n  - Access the `docker inspect` apis: containers, images (and their history),\n    networks and volumes\nOn **Stack / Deployment**\n  - Access `container inspect` apis for associated containers\nOn **Stack / Build / Resource Sync**\n  - See the file contents cached on the info: a Stack's remote / deployed\n    files and resolved compose config, a Build's dockerfile, a Sync's files\n    (users with Write see them too)",
           "type": "string",
           "const": "Inspect"
         },
