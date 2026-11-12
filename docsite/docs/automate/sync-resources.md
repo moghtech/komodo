@@ -16,13 +16,6 @@ The UI will display the computed sync actions and only execute them upon manual 
 Or the sync execution git webhook may be configured on the git repo to
 automatically execute syncs upon pushes to the configured branch.
 
-:::warning
-A Sync which links a Komodo **Repo** reads its files from wherever that Repo points (its git provider, account, repository,
-branch and commit), which anyone with **Write on the Repo** can change. So Write on a linked Repo is equivalent to Write on the Sync,
-which is equivalent to Admin (see [Permissioning](../configuration/permissioning.md)). Give Write on such a Repo only to users
-you would give Write on the Sync, or set the repository on the Sync itself.
-:::
-
 ## Commit to Syncs
 
 If the Sync is pointing to just a single file, you can enable "Managed Mode" to allow Core to write the updates you made in UI _back to the file_.
@@ -30,55 +23,12 @@ This works no matter where the files are located, and will create a commit to yo
 
 ## Delete mode
 
-With `delete` (always on in managed mode), running the Sync also deletes the resources it includes which its files no longer declare,
-and with `include_variables` / `include_user_groups` the Variables / User Groups. Deleting a Deployment or Stack destroys its containers first.
-The deletes run after every create and update, in reverse dependency order, before the deploys.
-
-- **Files which declare nothing don't delete everything.** When the files declare nothing the Sync manages (an empty file,
-  a file renamed or moved away from the `resource_path`, an empty directory, or UI contents left empty), a delete pass would delete
-  everything the Sync includes. The run refuses the delete pass instead and logs why, whether it was started from the UI, a webhook,
-  a schedule, a Procedure, an Action or `km`, and the pending view shows the same error. Set `allow_empty_delete` on the Sync
-  to let it delete everything it includes.
-- A Sync with its files in a repo or on the Core host needs a `resource_path`: without one it reads nothing, which is a file error.
-- **Deletes and deploys wait for a run without failures.** When a create or update fails, the run holds the deletes
-  and the deploys back, and logs it as an error ("deletes held back: 1 create / update failure"). A renamed or moved resource is
-  "declare the new one, drop the old one": when the new one fails to create, the old one (and its containers) stays.
-  Fix the failure and run the Sync again to apply them.
+With `delete` (always on in managed mode), running the Sync also deletes the resources removed from the files. The deletes run after every create and update, in reverse dependency order, before any deploys.
 
 ## Secrets in sync files
 
-Komodo [encrypts](../configuration/encryption.md) the secrets it stores on the database, but sync files are plain TOML.
-**Commit to Syncs writes these values in plaintext**, and so does `Export to Toml` for admins and users with Write access on the resource
-(the values of secret Variables only for admins):
-
-- Custom webhook secrets of Builds, Repos, Stacks, Syncs, Actions and Procedures.
-- Alerter endpoint urls.
-- The values of secret [Variables](../configuration/variables.md), when the sync sets `include_variables`.
-
-They end up in the sync file, and so in the git repo (and its history) of a repo based sync.
-For a sync with its files in the UI, the committed file is the sync's `file_contents` config, stored encrypted on the database.
-
-Admins and users with Write on the sync see the file contents as they are. For everyone else, the UI and API show the secrets
-as `##############` in the sync's file contents, pending changes and errors, and the file contents themselves are only returned
-with the [`Inspect`](../configuration/permissioning.md#specific-permissions) permission on the sync. The update logs which show the file contents
-(writing a file, Commit Sync, creating a sync) are masked for everyone.
-The masked values are the secrets the file declares (secret Variable values and resource secrets), and the secrets Core knows
-(secret Variables, Core config secrets and the current resource secrets) wherever they appear, such as in a Stack's compose file.
-Masking is best effort: a secret which Core doesn't know, in a file which fails to parse, is shown as it is.
-
-Either treat the sync repo as secret, or keep these values out of synced resources:
-
-- Use the Core `webhook_secret` instead of custom webhook secrets on synced resources.
-- Manage secret Variables in the UI, and leave `include_variables` off.
-- Leave Alerters out of the sync, eg. with `Match Tags`.
-- Reference secrets in the compose files and environments of Stacks with `[[SECRET_VARIABLE]]` [interpolation](../configuration/variables.md),
-  instead of writing the values.
-
-A resource secret or secret Variable value set to `"##############"` in a sync file keeps its current value,
-so these survive contents copied from a masked view. A new resource is created without the secret, and a new Variable is **not created**
-from the placeholder: the pending view says so, and running the sync logs an error. Set the value to create it.
-Masked values elsewhere, such as in a Stack's compose file, are synced as they are.
-A Commit to Syncs replaces the placeholders with the plaintext values again.
+Komodo [encrypts](../configuration/encryption.md) the secret variables it stores on the database, but sync files are plain TOML. **Commit to Syncs writes these values in plaintext**, and so does `Export to Toml` for admins and users with Write access on the resource. For everyone else, the UI and API show the secrets
+as `##############` in the sync's file contents, pending changes and errors.
 
 ## Example Declarations
 
