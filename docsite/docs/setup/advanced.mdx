@@ -4,7 +4,7 @@ The full annotated config files live in the repo at [core.config.toml](https://g
 
 ## Client IP and trusted proxies
 
-The client IP is used with the [rate limiter](#rate-limiting) and the [source IP whitelists](../ecosystem/api.md#managing-keys) of API keys and signing keys, and is recorded on every login. Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
+The client IP is used with the [rate limiter](#rate-limiting) and the [source IP whitelists](../ecosystem/api.md#authentication) of API keys and signing keys, and is recorded on every login. Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
 
 `X-Forwarded-For` is read from the right (where the nearest proxy appended its entry) and skips the hops of additional trusted proxies. The first untrusted address is the client. `X-Real-IP` is only read when there is no `X-Forwarded-For`, and walked the same way.
 

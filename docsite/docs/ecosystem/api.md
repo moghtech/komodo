@@ -82,7 +82,7 @@ const update = await komodo.execute("DeployStack", {
 
 ## Signing Keys
 
-A **signing key** is an Ed25519 key pair used for signature based authentication. Komodo stores only the public key used to verify the key's signatures. The private key is never sent directly. It can be disabled, expire, and be restricted to source IPs. See [Managing keys](#managing-keys), and [Signed requests](../setup/advanced.mdx#signed-requests) in Advanced Setup.
+A **signing key** is an Ed25519 key pair used for signature based authentication. Komodo stores only the public key used to verify the key's signatures. The private key is never sent directly. It can be disabled, expire, and be restricted to source IPs. See [Signed requests](../setup/advanced.mdx#signed-requests).
 
 Users can create signing keys on their profile page, admins can create them for service users (`CreateSigningKeyForServiceUser`), and `km create signing-key` writes one for any user through the database instead of the API.
 
