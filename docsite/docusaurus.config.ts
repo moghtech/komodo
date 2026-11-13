@@ -144,8 +144,8 @@ const config: Config = {
         {
           title: "Project",
           items: [
+            { label: "Mogh Tech", href: "https://mogh.tech" },
             { label: "GitHub", href: "https://github.com/moghtech/komodo" },
-            { label: "Donate", href: "https://opencollective.com/komodo" },
             { label: "Demo", href: "https://demo.komo.do" },
           ],
         },

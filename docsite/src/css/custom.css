@@ -63,24 +63,15 @@ html[data-theme='dark'] {
 
   /* The site palette (dark) */
   --ifm-background-color: #0b0d12;
-  /* bg */
   --ifm-background-surface-color: #161a22;
-  /* panel */
   --ifm-color-emphasis-100: #11141b;
-  /* bg-alt */
   --ifm-color-emphasis-200: #232836;
-  /* panel-border */
   --ifm-color-emphasis-300: #232836;
   --ifm-color-content: #e8ecf3;
-  /* text */
   --ifm-color-content-secondary: #9aa3b2;
-  /* text-dim */
   --ifm-navbar-search-input-background-color: #0b0d12;
-  /* bg */
   --ifm-code-background: #161a22;
-  /* panel */
   --ifm-color-danger: #f87171;
-  /* danger */
   --ifm-color-danger-dark: #f64f4f;
   --ifm-color-danger-darker: #f53d3d;
   --ifm-color-danger-darkest: #f10c0c;
@@ -95,6 +86,12 @@ html[data-theme='dark'] {
 /* The footer shares bg-alt with the home features band above it */
 .footer {
   border-top: 1px solid var(--ifm-color-emphasis-200);
+}
+
+/* Home hero: deeper, muted orange so the banner does not glare; white text in both themes */
+.hero--primary {
+  --ifm-hero-background-color: #3f9b67;
+  --ifm-hero-text-color: #000;
 }
 
 /* Navbar title styling */
