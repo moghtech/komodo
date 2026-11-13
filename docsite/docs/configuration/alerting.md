@@ -6,9 +6,17 @@ Komodo opens an **alert** when something may need attention, like an unreachable
 
 **Alerters** deliver the alerts to various endpoints, filtering which alerts are sent based on its configuration. Every alert goes to every enabled Alerter with matching filters, unless the Alerter is in a [maintenance window](#maintenance-windows). Create Alerters on the **Alerters** page, or in a [Resource Sync](../automate/sync-resources.md) file.
 
-### Configuration
+```mermaid
+flowchart LR
+  Alert["Alert"] --> A1["Alerter 1"]
+  Alert --> A2["Alerter 2"]
+  Alert --> A3["Alerter 3"]
+  A1 -->|filters match| E1["Discord"]
+  A2 -->|filters match| E2["ntfy"]
+  A3 -.->|"filtered out, or in a maintenance window"| E3["Not sent"]
+```
 
-An Alerter has an endpoint and optional filters:
+### Configuration
 
 | Setting               | Description                                                                                      |
 | --------------------- | ------------------------------------------------------------------------------------------------ |

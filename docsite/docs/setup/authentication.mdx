@@ -138,6 +138,19 @@ The mapping happens only at login time, so a change at the provider reaches Komo
 
 With token exchange enabled for the OIDC provider (`oidc_token_exchange_enabled = true`), an external provider's token can be exchanged directly for a Komodo token. This can be used with CLIs or scripts to complete third party login without requiring any redirects or browser interaction. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` ([RFC 8693 token exchange](https://www.rfc-editor.org/rfc/rfc8693)). The same options exist for Google (`google_oauth_token_exchange_*`) and for stored providers.
 
+```mermaid
+sequenceDiagram
+  participant CLI
+  participant IdP as Identity provider
+  participant Core as Komodo Core
+  CLI->>IdP: device flow, the CLI's client id
+  IdP-->>CLI: ID token
+  CLI->>Core: POST /auth/token, subject_token = ID token
+  Core->>IdP: signing keys (discovery)
+  Core-->>CLI: Komodo token
+  CLI->>Core: API requests, Authorization: Bearer
+```
+
 ```toml title="core.config.toml"
 oidc_token_exchange_enabled = true
 oidc_token_exchange_audiences = ["komodo-cli"]   # other client ids at the provider whose tokens are accepted
@@ -183,6 +196,20 @@ Check out the [Authentik integration docs](https://integrations.goauthentik.io/i
 ## Trusted issuers
 
 A **trusted issuer** is a platform whose signed tokens Komodo trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Komodo token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what groups those tokens grant. Super admins manage trusted issuers and their rules on the **Settings / Login** page, or in the [config file](./advanced.mdx#mount-a-config-file), where they are read-only everywhere else.
+
+```mermaid
+sequenceDiagram
+  participant Job as CI job
+  participant Platform as CI platform
+  participant Core as Komodo Core
+  Job->>Platform: request a token, audience = Komodo's URL
+  Platform-->>Job: signed platform token
+  Job->>Core: POST /auth/token, subject_token = platform token
+  Core->>Platform: issuer keys (Discovery)
+  Note over Core: first enabled rule whose claims all match
+  Core-->>Job: short-lived Komodo token (token_ttl_secs)
+  Job->>Core: API requests as the rule's user
+```
 
 #### Config file example
 

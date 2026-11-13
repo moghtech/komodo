@@ -4,6 +4,13 @@ Starting in **v2.4**, Komodo Core encrypts the secrets it stores on the database
 
 Values are envelope encrypted with **XChaCha20-Poly1305**. Every encrypted value records the **fingerprint** of the key it was encrypted with and is bound to its document ID and field. A value copied to another database row (ie. through direct access) fails to decrypt.
 
+```mermaid
+flowchart LR
+  Store["Key file / config"] -->|holds| EK["Encryption key"]
+  EK -->|decrypts| Items["Raw secrets"]
+  DB[("Database")] -->|ciphertext| Items
+```
+
 :::info
 By default, the key is a file in the `keys` volume on the Core host (`/config/keys/encryption.key`), and the bundled compose files store the database volume on the same host. If a single host's disk holds both the database _and_ the key, it isn't very protected. To improve security, keep the database and the key on different hosts.
 :::

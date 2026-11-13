@@ -4,10 +4,7 @@ Komodo can manage Docker Swarm clusters through the `Swarm` resource. Connect yo
 
 ## Configuration
 
-A Swarm resource points to one or more **manager nodes**: Servers that already have Periphery installed and are part of a Docker Swarm as managers. Komodo sends every Swarm command to the first reachable Server in the list, and tries the next one if it fails. Only list managers: a worker node can't run Swarm commands, so it only adds a failed attempt. When every Server fails, the error names what went wrong with each.
-
-- **Reads and status polls** go on to the next manager after any error.
-- **Changes** (deploys, creating, removing or rotating configs and secrets, node updates) only go on to the next manager when they never reached the previous one: its Server is unreachable, disabled or not connected. A change which reached a manager and failed there may have run anyway, so Komodo stops with `Not sent to any other manager, as it may have run on this one`.
+A Swarm resource points to one or more **manager nodes**: Servers that already have Periphery installed and are part of a Docker Swarm as managers. Komodo sends every Swarm command to the first reachable Server in the list, and tries the next one if it fails.
 
 ```toml
 [[swarm]]

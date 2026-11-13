@@ -2,6 +2,16 @@
 
 Komodo has a granular, layer-based permissioning system to provide non-admin users access only to intended Resources.
 
+```mermaid
+flowchart LR
+  U["Users"] -->|group member| G["User Groups"]
+  IdP["OIDC provider"] -.->|group mapping| G
+  TI["Trusted issuer rules"] -.->|workload users| G
+  G -->|"base level by resource type"| R["Resources"]
+  G -->|"level + specific permissions"| R
+  U -.->|direct permissions| R
+```
+
 ## User Groups
 
 While Komodo can assign permissions to specific users directly, it is recommended to instead **create User Groups and assign permissions to them**, as if they were a user.

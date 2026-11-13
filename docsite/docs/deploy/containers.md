@@ -1,6 +1,14 @@
 # Containers
 
-Komodo can deploy Docker containers through the `Deployment` resource. It translates your configuration into a `docker run` command and executes it on the target Server via the Periphery agent.
+Komodo can deploy Docker containers through the `Deployment` resource. It translates your configuration into a `docker run` or `docker service create` command and executes it on the target Server or Swarm via the Periphery agent.
+
+```mermaid
+flowchart LR
+  Build["Komodo Build"] --> Dep["Deployment"]
+  Custom["Custom image"] --> Dep
+  Dep -->|docker run| C["Container on a Server"]
+  Dep -->|docker service create| S["Service on a Swarm"]
+```
 
 ## Configuration
 

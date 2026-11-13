@@ -26,6 +26,15 @@ Komodo is composed of two components: **Core** and **Periphery**.
 | **Core**      | Web server hosting the API and browser UI. All user interaction flows through Core.                                                           |
 | **Periphery** | Small, stateless agent running on each connected server. Called by Core to perform actions, report system usage, and retrieve container logs. |
 
+```mermaid
+flowchart LR
+  Core["Komodo Core"] <-->|HTTPS| Clients["Browser / CLI / API clients"]
+  Core <-->|Websocket| P1["Periphery (Server 1)"]
+  P1 -->|manages| A1["Containers, compose stacks"]
+  Core <-->|Websocket| P2["Periphery (Server 2)"]
+  P2 -->|manages| A2["Image builds, swarm services"]
+```
+
 ## API
 
 Core exposes a REST and WebSocket API for programmatic access. Client libraries are available:

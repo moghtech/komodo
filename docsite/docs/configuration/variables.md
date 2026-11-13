@@ -18,6 +18,15 @@ SOME_ENV_VAR = [[KEY_1]] # <- wrap the key in double brackets '[[]]'
 SOME_ENV_VAR = value_1
 ```
 
+```mermaid
+flowchart LR
+  V["Variables and secrets (UI)"] --> Core["Core interpolates"]
+  CS["Secrets in core.config.toml"] --> Core
+  Core --> P["Periphery interpolates"]
+  PS["Secrets in periphery.config.toml"] --> P
+  P --> R["Environments, compose files, commands"]
+```
+
 ## Defining Variables and Secrets
 
 - **In the UI**, you can go to `Settings` page, `Variables` tab. Here, you can create some Variables to store in the Komodo database.

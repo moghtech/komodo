@@ -10,6 +10,20 @@ Many resources need access to git repos / docker registries. There is an in-buil
 All resources which depend on git repos / docker registries are able to use these credentials to access private repos.
 :::
 
+```mermaid
+flowchart RL
+  Swarm --> Server
+  Builder --> Server
+  Stack --> Server
+  Deployment --> Server
+  Build -.->|image| Deployment
+  Build --> Builder
+  Deployment --> Swarm
+  Stack --> Swarm
+  Repo --> Stack
+  Repo --> Build
+```
+
 ## [Server](setup/connect-servers)
 
 - Configure the connection to periphery agents.

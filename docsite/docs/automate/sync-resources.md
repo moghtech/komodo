@@ -1,11 +1,6 @@
 # Sync Resources
 
-Komodo is able to create, update, delete, and deploy resources declared in TOML files by diffing them against the existing resources,
-and apply updates based on the diffs. Similar to Stacks, the files can be configured in UI, in a local file, or in files pushed to a remote git repo.
-The Komodo Core backend will poll the files for any updates, and alert about pending changes when diffs are detected.
-
-For files on the Core host, the resource paths are relative to the sync's directory, `<sync_directory>/<sync name>` (default `/syncs/<sync name>`),
-and for a git repo, to the repo root. Core rejects paths which lead outside of it (absolute paths, `..`, symlinks pointing outside) or into `.git`.
+Komodo is able to create, update, delete, and deploy resources declared in TOML files by diffing them against the existing resources, and apply updates based on the diffs. Similar to Stacks, the files can be configured in UI, in a local file, or in files pushed to a remote git repo. Komodo will poll the files for any updates, and alert about pending changes when diffs are detected.
 
 You can spread out your resource declarations across any number of files
 and use any nesting of folders to organize resources inside a root folder.
@@ -15,6 +10,15 @@ and each sync will be handled independently. This allows different syncs to mana
 The UI will display the computed sync actions and only execute them upon manual confirmation.
 Or the sync execution git webhook may be configured on the git repo to
 automatically execute syncs upon pushes to the configured branch.
+
+```mermaid
+flowchart TB
+  Files["TOML files"] -->|Komodo polls and diffs| Pending["Pending changes\nwith alert"]
+  Pending -->|"confirm in UI or run on webhook"| Run["Run Sync"]
+  Run --> W["Create and update"]
+  Run --> X["Delete\n(if enabled)"]
+  Run --> Y["Deploy"]
+```
 
 ## Commit to Syncs
 

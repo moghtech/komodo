@@ -2,6 +2,13 @@
 
 Providers allow Komodo to authenticate against external git providers and docker registries on behalf of your resources. Once configured, provider accounts are available to attach to Builds, Repos, Stacks, and Resource Syncs.
 
+```mermaid
+flowchart LR
+  G["Git provider accounts"] -->|pull, push| R["Builds, Repos, Stacks, Resource Syncs"]
+  I["Docker registry accounts"] -->|pull| D["Deployments, Stacks"]
+  I -->|push| B["Builds"]
+```
+
 ### Usage
 
 When configuring a Build, Repo, Stack, or Resource Sync that references a private repository, select the matching git provider and account in the resource's configuration. Komodo will use the token to authenticate the clone.

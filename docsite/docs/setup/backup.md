@@ -41,7 +41,6 @@ The backups are a full dump of each collection in the database, but **do not inc
 
 Due to its larger size and relative unimportance, the `Stats` collection (containing historical server cpu / mem / disk usage) is not included in dated backups. Just latest Stats are maintained at the top level of the backup folder.
 
-
 ### Completion
 
 Each collection is written to `<Collection>.gz.tmp` first, and renamed to `<Collection>.gz` once complete. Once every collection is complete, the backup marks its dated folder complete by writing a `COMPLETE` file which lists the documents backed up per collection. A failed backup leaves its folder with only the collections

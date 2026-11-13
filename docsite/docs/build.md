@@ -4,12 +4,19 @@ Komodo builds Docker images by running `docker build` and pushing the result to 
 
 ## Dockerfile Sources
 
+```mermaid
+flowchart LR
+  Git["Git repo"] -->|clone| Builder["Builder (Server or AWS instance)"]
+  UI["Dockerfile in UI"] -->|write| Builder
+  Host["Files on host"] --> Builder
+  Builder -->|"docker build, docker push"| Reg["Image registries"]
+```
+
 Komodo supports three ways of providing the Dockerfile and build context:
 
 1. **Write in the UI** — define the Dockerfile contents directly in Komodo. Supports variable and secret interpolation.
 2. **Files on host** — point to an existing Dockerfile and build context already present on the builder machine. Set `files_on_host = true` and use `build_path` / `dockerfile_path` to specify the paths.
 3. **Git repo** — clone a repository containing the Dockerfile. This is the default mode. Configure `repo`, `branch`, and optionally `git_account` for private repos.
-
 ## Configuration
 
 ```toml
@@ -161,6 +168,20 @@ Point the builder at an existing Server running the Periphery agent.
 ### AWS EC2 builder
 
 Komodo can launch a temporary EC2 instance for each build and shut it down when finished.
+
+```mermaid
+sequenceDiagram
+  participant Core as Komodo Core
+  participant AWS
+  participant P as Periphery (instance)
+  participant Reg as Image registry
+  Core->>AWS: launch an instance from the AMI
+  AWS-->>P: user_data installs Periphery
+  Core->>P: connect on port 8120, retry until it answers
+  Core->>P: clone the repo, run the build
+  P->>Reg: docker push
+  Core->>AWS: terminate the instance
+```
 
 ```toml
 [[builder]]
