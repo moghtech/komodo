@@ -135,11 +135,6 @@ const config: Config = {
           label: "Docs",
         },
         {
-          href: "https://opencollective.com/komodo",
-          label: "Donate",
-          position: "right",
-        },
-        {
           href: "https://docs.rs/komodo_client/latest/komodo_client",
           label: "Docs.rs",
           position: "right",
@@ -147,6 +142,11 @@ const config: Config = {
         {
           href: "https://github.com/moghtech/komodo",
           label: "GitHub",
+          position: "right",
+        },
+        {
+          href: "https://mogh.tech",
+          label: "Mogh Tech",
           position: "right",
         },
       ],
