@@ -65,15 +65,15 @@ html[data-theme='dark'] {
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
 
   /* The apps' theme (dark) */
-  --ifm-background-color: #0f1115;
-  --ifm-background-surface-color: #1a1c20;
-  --ifm-color-emphasis-100: #15171b;
-  --ifm-color-emphasis-200: #292b2e;
-  --ifm-color-emphasis-300: #292b2e;
+  --ifm-background-color: #15181e;
+  --ifm-background-surface-color: #212328;
+  --ifm-color-emphasis-100: #1c1e24;
+  --ifm-color-emphasis-200: #303336;
+  --ifm-color-emphasis-300: #303336;
   --ifm-color-content: #ffffff;
   --ifm-color-content-secondary: #b8b8b8;
-  --ifm-navbar-search-input-background-color: #0f1115;
-  --ifm-code-background: #1a1c20;
+  --ifm-navbar-search-input-background-color: #15181e;
+  --ifm-code-background: #212328;
 
   --ifm-hover-overlay: rgba(255, 255, 255, 0.05);
   --ifm-table-stripe-background: rgba(255, 255, 255, 0.07);

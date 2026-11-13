@@ -155,7 +155,7 @@ const config: Config = {
     prism: {
       // Code blocks sit on the surface color of src/css/custom.css.
       theme: onBackground(prismThemes.oneLight, "#f1f2f3"),
-      darkTheme: onBackground(prismThemes.oneDark, "#1a1c20"),
+      darkTheme: onBackground(prismThemes.oneDark, "#212328"),
       additionalLanguages: [
         "bash",
         "yaml",
