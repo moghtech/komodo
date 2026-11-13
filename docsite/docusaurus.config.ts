@@ -126,7 +126,8 @@ const config: Config = {
           position: "left",
           label: "Mogh Technologies",
           logo: "img/komodo-512x512.png",
-          href: "https://mogh.tech/supporter",
+          href:
+            (process.env.MOGH_TECH_URL || "https://mogh.tech") + "/supporter",
         },
         {
           type: "docSidebar",
@@ -145,7 +146,7 @@ const config: Config = {
           position: "right",
         },
         {
-          href: "https://mogh.tech",
+          href: process.env.MOGH_TECH_URL || "https://mogh.tech",
           label: "Mogh Tech",
           position: "right",
         },
@@ -172,7 +173,10 @@ const config: Config = {
         {
           title: "Project",
           items: [
-            { label: "Mogh Tech", href: "https://mogh.tech" },
+            {
+              label: "Mogh Tech",
+              href: process.env.MOGH_TECH_URL || "https://mogh.tech",
+            },
             { label: "GitHub", href: "https://github.com/moghtech/komodo" },
             { label: "Demo", href: "https://demo.komo.do" },
           ],
