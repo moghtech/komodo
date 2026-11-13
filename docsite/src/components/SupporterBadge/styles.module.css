@@ -61,7 +61,7 @@
 /* Under the badge from its left edge, fading in and out. The fade out
    keeps the card under the pointer on its way down to it. */
 .card {
-  --card-background: var(--ifm-color-emphasis-100);
+  --card-background: var(--ifm-background-surface-color);
   --card-border: var(--ifm-color-emphasis-200);
   --card-dimmed: var(--ifm-color-content-secondary);
   position: absolute;
@@ -83,10 +83,6 @@
   transition:
     opacity 150ms ease,
     visibility 0s linear 150ms;
-}
-
-[data-theme="dark"] .card {
-  --card-background: var(--ifm-background-surface-color);
 }
 
 .item:hover .card,

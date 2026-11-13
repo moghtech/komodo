@@ -153,10 +153,9 @@ const config: Config = {
       copyright: "© 2026 Mogh Technologies Inc. Licensed under GPL-3.0",
     },
     prism: {
-      // Code blocks sit on the site palette (src/css/custom.css): bg-alt
-      // in light, panel in dark.
-      theme: onBackground(prismThemes.oneLight, "#f5f7fa"),
-      darkTheme: onBackground(prismThemes.oneDark, "#1c212b"),
+      // Code blocks sit on the surface color of src/css/custom.css.
+      theme: onBackground(prismThemes.oneLight, "#f1f2f3"),
+      darkTheme: onBackground(prismThemes.oneDark, "#1a1c20"),
       additionalLanguages: [
         "bash",
         "yaml",

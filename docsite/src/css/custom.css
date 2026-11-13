@@ -16,25 +16,28 @@
   --ifm-code-font-size: 95%;
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.1);
 
-  /* The site palette (light), named in the comments */
-  --ifm-background-color: #ffffff; /* bg: page */
-  --ifm-background-surface-color: #ffffff; /* panel: navbar, dropdowns, cards */
-  --ifm-color-emphasis-100: #f5f7fa; /* bg-alt: home features band, footer */
-  --ifm-color-emphasis-200: #e3e6ec; /* panel-border: borders */
-  --ifm-color-emphasis-300: #e3e6ec;
-  --ifm-color-content: #0b0d12; /* text */
-  --ifm-color-content-secondary: #5a6372; /* text-dim */
-  --ifm-navbar-search-input-background-color: #f5f7fa; /* bg-alt */
-  --ifm-code-background: #f5f7fa; /* bg-alt: inline code */
-  --ifm-color-danger: #d92d20; /* danger */
-  --ifm-color-danger-dark: #c3291d;
-  --ifm-color-danger-darker: #b8261b;
-  --ifm-color-danger-darkest: #982016;
-  --ifm-color-danger-light: #e13e31;
-  --ifm-color-danger-lighter: #e2483c;
-  --ifm-color-danger-lightest: #e7665d;
+  /* The apps' theme (mogh_ui): its body and text colors, the accent shades
+     it derives from the body for the topbar and borders, and its Critical
+     red. The secondary text is one step stronger than the apps' dimmed
+     text, which is too faint for navigation links. */
+  --ifm-background-color: #f8f9fa;
+  --ifm-background-surface-color: #f1f2f3;
+  --ifm-color-emphasis-100: #f3f4f5;
+  --ifm-color-emphasis-200: #dddedf;
+  --ifm-color-emphasis-300: #dddedf;
+  --ifm-color-content: #000000;
+  --ifm-color-content-secondary: #495057;
+  --ifm-navbar-search-input-background-color: #f8f9fa;
+  --ifm-code-background: #f1f2f3;
+  --ifm-color-danger: #ef0044;
+  --ifm-color-danger-dark: #d7003d;
+  --ifm-color-danger-darker: #cb003a;
+  --ifm-color-danger-darkest: #a70030;
+  --ifm-color-danger-light: #ff084e;
+  --ifm-color-danger-lighter: #ff1457;
+  --ifm-color-danger-lightest: #ff3870;
 
-  /* These follow the palette in both themes */
+  /* These follow the theme in both modes */
   --ifm-navbar-background-color: var(--ifm-background-surface-color);
   --ifm-dropdown-background-color: var(--ifm-background-surface-color);
   --ifm-card-background-color: var(--ifm-background-surface-color);
@@ -61,29 +64,22 @@ html[data-theme='dark'] {
   --ifm-color-primary-lightest: #82d3a1;
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
 
-  /* The site palette (dark) */
-  --ifm-background-color: #11141b;
-  --ifm-background-surface-color: #1c212b;
-  --ifm-color-emphasis-100: #171b24;
-  --ifm-color-emphasis-200: #292f3f;
-  --ifm-color-emphasis-300: #292f3f;
-  --ifm-color-content: #e8ecf3;
-  --ifm-color-content-secondary: #9aa3b2;
-  --ifm-navbar-search-input-background-color: #11141b;
-  --ifm-code-background: #1c212b;
-  --ifm-color-danger: #f87171;
-  --ifm-color-danger-dark: #f64f4f;
-  --ifm-color-danger-darker: #f53d3d;
-  --ifm-color-danger-darkest: #f10c0c;
-  --ifm-color-danger-light: #fa9393;
-  --ifm-color-danger-lighter: #fba5a5;
-  --ifm-color-danger-lightest: #fdd8d8;
+  /* The apps' theme (dark) */
+  --ifm-background-color: #0f1115;
+  --ifm-background-surface-color: #1a1c20;
+  --ifm-color-emphasis-100: #15171b;
+  --ifm-color-emphasis-200: #292b2e;
+  --ifm-color-emphasis-300: #292b2e;
+  --ifm-color-content: #ffffff;
+  --ifm-color-content-secondary: #b8b8b8;
+  --ifm-navbar-search-input-background-color: #0f1115;
+  --ifm-code-background: #1a1c20;
 
   --ifm-hover-overlay: rgba(255, 255, 255, 0.05);
   --ifm-table-stripe-background: rgba(255, 255, 255, 0.07);
 }
 
-/* The footer shares bg-alt with the home features band above it */
+/* The footer shares its background with the home features band above it */
 .footer {
   border-top: 1px solid var(--ifm-color-emphasis-200);
 }
