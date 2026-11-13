@@ -1,9 +1,18 @@
-import { themes as prismThemes } from "prism-react-renderer";
+import { themes as prismThemes, type PrismTheme } from "prism-react-renderer";
 import type { Config } from "@docusaurus/types";
 import type * as Preset from "@docusaurus/preset-classic";
 
 import dotenv from "dotenv";
 dotenv.config();
+
+/** A Prism theme on another background color. */
+const onBackground = (
+  theme: PrismTheme,
+  backgroundColor: string,
+): PrismTheme => ({
+  ...theme,
+  plain: { ...theme.plain, backgroundColor },
+});
 
 const config: Config = {
   title: "Komodo",
@@ -115,7 +124,6 @@ const config: Config = {
       ],
     },
     footer: {
-      style: "dark",
       links: [
         {
           title: "Docs",
@@ -145,8 +153,10 @@ const config: Config = {
       copyright: "© 2026 Mogh Technologies Inc. Licensed under GPL-3.0",
     },
     prism: {
-      theme: prismThemes.oneLight,
-      darkTheme: prismThemes.oneDark,
+      // Code blocks sit on the site palette (src/css/custom.css): bg-alt
+      // in light, panel in dark.
+      theme: onBackground(prismThemes.oneLight, "#f5f7fa"),
+      darkTheme: onBackground(prismThemes.oneDark, "#161a22"),
       additionalLanguages: [
         "bash",
         "yaml",

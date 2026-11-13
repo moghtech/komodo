@@ -15,6 +15,86 @@
   --ifm-color-primary-lightest: #3cad6e;
   --ifm-code-font-size: 95%;
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.1);
+
+  /* The site palette (light), named in the comments */
+  --ifm-background-color: #ffffff; /* bg: page */
+  --ifm-background-surface-color: #ffffff; /* panel: navbar, dropdowns, cards */
+  --ifm-color-emphasis-100: #f5f7fa; /* bg-alt: home features band, footer */
+  --ifm-color-emphasis-200: #e3e6ec; /* panel-border: borders */
+  --ifm-color-emphasis-300: #e3e6ec;
+  --ifm-color-content: #0b0d12; /* text */
+  --ifm-color-content-secondary: #5a6372; /* text-dim */
+  --ifm-navbar-search-input-background-color: #f5f7fa; /* bg-alt */
+  --ifm-code-background: #f5f7fa; /* bg-alt: inline code */
+  --ifm-color-danger: #d92d20; /* danger */
+  --ifm-color-danger-dark: #c3291d;
+  --ifm-color-danger-darker: #b8261b;
+  --ifm-color-danger-darkest: #982016;
+  --ifm-color-danger-light: #e13e31;
+  --ifm-color-danger-lighter: #e2483c;
+  --ifm-color-danger-lightest: #e7665d;
+
+  /* These follow the palette in both themes */
+  --ifm-navbar-background-color: var(--ifm-background-surface-color);
+  --ifm-dropdown-background-color: var(--ifm-background-surface-color);
+  --ifm-card-background-color: var(--ifm-background-surface-color);
+  --ifm-footer-background-color: var(--ifm-color-emphasis-100);
+  --ifm-footer-link-color: var(--ifm-color-content-secondary);
+  --ifm-menu-color: var(--ifm-color-content-secondary); /* sidebar links */
+  --ifm-menu-color-background-active: var(--ifm-hover-overlay);
+  --ifm-menu-color-background-hover: var(--ifm-hover-overlay);
+
+  --ifm-hover-overlay: rgba(0, 0, 0, 0.05); /* hovered and active items */
+  --ifm-table-stripe-background: rgba(0, 0, 0, 0.03);
+}
+
+/* Dark mode: lighter green ramp consistent with the logo's forest green.
+   Infima sets its dark backgrounds on html[data-theme='dark'], so the
+   selector needs the html to override them. */
+html[data-theme='dark'] {
+  --ifm-color-primary: #4db87a;
+  --ifm-color-primary-dark: #44a46e;
+  --ifm-color-primary-darker: #3f9b67;
+  --ifm-color-primary-darkest: #347f55;
+  --ifm-color-primary-light: #5ec487;
+  --ifm-color-primary-lighter: #6aca90;
+  --ifm-color-primary-lightest: #82d3a1;
+  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
+
+  /* The site palette (dark) */
+  --ifm-background-color: #0b0d12;
+  /* bg */
+  --ifm-background-surface-color: #161a22;
+  /* panel */
+  --ifm-color-emphasis-100: #11141b;
+  /* bg-alt */
+  --ifm-color-emphasis-200: #232836;
+  /* panel-border */
+  --ifm-color-emphasis-300: #232836;
+  --ifm-color-content: #e8ecf3;
+  /* text */
+  --ifm-color-content-secondary: #9aa3b2;
+  /* text-dim */
+  --ifm-navbar-search-input-background-color: #0b0d12;
+  /* bg */
+  --ifm-code-background: #161a22;
+  /* panel */
+  --ifm-color-danger: #f87171;
+  /* danger */
+  --ifm-color-danger-dark: #f64f4f;
+  --ifm-color-danger-darker: #f53d3d;
+  --ifm-color-danger-darkest: #f10c0c;
+  --ifm-color-danger-light: #fa9393;
+  --ifm-color-danger-lighter: #fba5a5;
+  --ifm-color-danger-lightest: #fdd8d8;
+
+  --ifm-hover-overlay: rgba(255, 255, 255, 0.05);
+  --ifm-table-stripe-background: rgba(255, 255, 255, 0.07);
+}
+
+/* The footer shares bg-alt with the home features band above it */
+.footer {
+  border-top: 1px solid var(--ifm-color-emphasis-200);
 }
 
 /* Navbar title styling */
@@ -99,16 +179,4 @@
   color: var(--ifm-color-emphasis-700);
   border-color: var(--ifm-color-emphasis-400);
   opacity: 1;
-}
-
-/* Dark mode: lighter green ramp consistent with the logo's forest green */
-[data-theme='dark'] {
-  --ifm-color-primary: #4db87a;
-  --ifm-color-primary-dark: #44a46e;
-  --ifm-color-primary-darker: #3f9b67;
-  --ifm-color-primary-darkest: #347f55;
-  --ifm-color-primary-light: #5ec487;
-  --ifm-color-primary-lighter: #6aca90;
-  --ifm-color-primary-lightest: #82d3a1;
-  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
 }
