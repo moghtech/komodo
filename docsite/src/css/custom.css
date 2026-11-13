@@ -62,15 +62,15 @@ html[data-theme='dark'] {
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
 
   /* The site palette (dark) */
-  --ifm-background-color: #0b0d12;
-  --ifm-background-surface-color: #161a22;
-  --ifm-color-emphasis-100: #11141b;
-  --ifm-color-emphasis-200: #232836;
-  --ifm-color-emphasis-300: #232836;
+  --ifm-background-color: #11141b;
+  --ifm-background-surface-color: #1c212b;
+  --ifm-color-emphasis-100: #171b24;
+  --ifm-color-emphasis-200: #292f3f;
+  --ifm-color-emphasis-300: #292f3f;
   --ifm-color-content: #e8ecf3;
   --ifm-color-content-secondary: #9aa3b2;
-  --ifm-navbar-search-input-background-color: #0b0d12;
-  --ifm-code-background: #161a22;
+  --ifm-navbar-search-input-background-color: #11141b;
+  --ifm-code-background: #1c212b;
   --ifm-color-danger: #f87171;
   --ifm-color-danger-dark: #f64f4f;
   --ifm-color-danger-darker: #f53d3d;
