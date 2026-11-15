@@ -6,7 +6,7 @@ import ErrorBoundary from "@/components/error-boundary";
 import { ICONS } from "@/lib/icons";
 import { Clock, Link2 } from "lucide-react";
 import { CopyButton } from "mogh_ui";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { LoadingScreen } from "mogh_ui";
 import { atom, useAtom } from "jotai";
 import ResourceLink from "@/resources/link";

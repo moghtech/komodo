@@ -1,8 +1,9 @@
 import { SearchPicker } from "mogh_ui";
-import { useWrite } from "@/lib/hooks";
+import { useLocalDraft, useWrite } from "@/lib/hooks";
 import { filterBySplit } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import {
+  ActionIcon,
   Button,
   ButtonProps,
   Combobox,
@@ -11,7 +12,6 @@ import {
   Group,
   Text,
 } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "komodo_client";
 import { useState } from "react";
@@ -74,9 +74,16 @@ export default function NewTerminal({
 
   const isServer = target.type === "Server";
 
-  const [commands, setCommands] = useLocalStorage({
+  const defaultCommands = isServer
+    ? BASE_COMMANDS
+    : [...BASE_COMMANDS, "attach"];
+  // The custom commands are kept under the user, and cleared with the
+  // user's drafts on sign out (see lib/drafts.ts): a command line is
+  // where credentials get pasted (`mysql -uroot -p...`), and the list
+  // was shown to every user of the browser.
+  const [commands, setCommands] = useLocalDraft({
     key: isServer ? "server-commands-v2" : "container-commands-v2",
-    defaultValue: isServer ? BASE_COMMANDS : [...BASE_COMMANDS, "attach"],
+    defaultValue: defaultCommands,
   });
   const filtered = filterBySplit(commands, search, (item) => item);
 
@@ -130,7 +137,27 @@ export default function NewTerminal({
           )}
           {filtered.map((command) => (
             <Combobox.Option key={command} value={command}>
-              <Text>{command}</Text>
+              <Group justify="space-between" wrap="nowrap">
+                <Text>{command}</Text>
+                {!defaultCommands.includes(command) && (
+                  <ActionIcon
+                    size="sm"
+                    variant="subtle"
+                    color="red"
+                    aria-label={`Remove ${command}`}
+                    title="Remove"
+                    onClick={(e) => {
+                      // Not a pick of the option.
+                      e.stopPropagation();
+                      setCommands((commands) =>
+                        commands.filter((c) => c !== command),
+                      );
+                    }}
+                  >
+                    <ICONS.Remove size="0.9rem" />
+                  </ActionIcon>
+                )}
+              </Group>
             </Combobox.Option>
           ))}
 

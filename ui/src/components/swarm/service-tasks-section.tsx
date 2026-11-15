@@ -1,7 +1,8 @@
 import SwarmTasksSection, {
   SwarmTasksSectionProps,
 } from "@/components/swarm/tasks-section";
-import { useRead } from "@/lib/hooks";
+import { usePermissionLevel, useRead } from "@/lib/hooks";
+import { swarmTasksTab } from "@/lib/swarm-tasks";
 
 export interface SwarmServiceTasksSectionProps extends Omit<
   SwarmTasksSectionProps,
@@ -29,4 +30,25 @@ export default function SwarmServiceTasksSection({
       { enabled: !!serviceId, refetchInterval: 10_000 },
     ).data?.filter((task) => serviceId && task.ServiceID === serviceId) ?? [];
   return <SwarmTasksSection id={id} tasks={tasks} {...props} />;
+}
+
+/**
+ * The Tasks tab of a Stack service / a Deployment ([swarmTasksTab]):
+ * its lists need Read on the Swarm, which Read on the page's own
+ * resource doesn't give. The permission is only asked on a Swarm.
+ */
+export function useSwarmTasksTab({
+  swarmId,
+  onSwarm,
+  down,
+}: {
+  swarmId: string | undefined;
+  onSwarm: boolean;
+  down?: boolean;
+}) {
+  const shown = onSwarm && !!swarmId;
+  const swarmLevel = usePermissionLevel(
+    shown ? { type: "Swarm", id: swarmId } : undefined,
+  );
+  return swarmTasksTab({ onSwarm: shown, down, swarmLevel });
 }

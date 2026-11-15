@@ -6,11 +6,11 @@ import {
   type CredentialKeyColumn,
   Section,
   SectionProps,
-  credentialNameError,
   useManageAuth,
 } from "mogh_ui";
 import NewApiKey from "./new";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import { keyNameError } from "@/lib/key-name";
 import { notifications } from "@mantine/notifications";
 import { Types } from "komodo_client";
 import { useMemo } from "react";
@@ -42,11 +42,6 @@ const KEY_COLUMN: CredentialKeyColumn<ApiKeyRow> = {
   accessorKey: "key",
   cell: ({ row }) => <CopyText content={row.original.key} label="API key" />,
 };
-
-/** Komodo's keys may go unnamed (`km create api-key` without a
- * name), so a rename may clear the name too. */
-const nameError = (name: string) =>
-  credentialNameError(name, { required: false });
 
 /** The user's api keys (or a service user's, for an admin): created,
  * renamed, disabled and enabled, held to source ips, and deleted. */
@@ -89,7 +84,7 @@ export default function ApiKeysSection({
           noBorder
           data={rows}
           keyColumn={KEY_COLUMN}
-          nameError={nameError}
+          nameError={keyNameError}
           update={({ id, ...changes }) => updateKey({ key: id, ...changes })}
           onDelete={async (keys) => {
             for (const key of keys) {

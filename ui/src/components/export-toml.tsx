@@ -4,7 +4,7 @@ import { AnyResourceQuery, UsableResource } from "@/resources";
 import { Box, Button, Modal } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { Types } from "komodo_client";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { CopyButton } from "mogh_ui";
 import { LoadingScreen } from "mogh_ui";
 

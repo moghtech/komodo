@@ -1,6 +1,6 @@
 import ResourceTypeSelector from "@/components/resource-type-selector";
 import { ICONS } from "@/lib/icons";
-import { UsableResource } from "@/resources";
+import { resourceTypeParam } from "@/lib/targets";
 import ResourceSelector from "@/resources/selector";
 import { ActionIcon, Group, Pagination, Select } from "@mantine/core";
 import { fmtUpperCamelcase } from "mogh_ui";
@@ -39,7 +39,7 @@ export default function TargetFilterBar({
   setPage,
   hasNextPage,
 }: TargetFilterBarProps) {
-  const type = (params.get("type") as UsableResource | null) ?? null;
+  const type = resourceTypeParam(params) ?? null;
   const id = params.get("id");
   const value = params.get(valueKey);
   const update = (change: (params: URLSearchParams) => void) => {

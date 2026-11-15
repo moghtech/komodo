@@ -1,6 +1,6 @@
 import { Checkbox, Code, Stack, TextInput } from "@mantine/core";
 import { Types } from "komodo_client";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 
 export interface SystemCommandProps {
   value?: Types.SystemCommand;

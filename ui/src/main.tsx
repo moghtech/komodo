@@ -18,9 +18,9 @@ import "./index.scss";
 // Import mogh_ui scss
 import "mogh_ui/index.scss";
 
-// Loaded dynamically to keep monaco-editor / monaco-yaml out of the entry chunk.
-// Doesn't need to be awaited - applies in background when ready.
-import("@/monaco").then(({ default: initMonaco }) => initMonaco());
+// Monaco is configured for Komodo (`@/monaco`) when the first editor
+// mounts (components/monaco-editor.tsx), not here: every session
+// downloaded Monaco and the Action editor's declarations.
 
 // Drafts are stored under their user (`useLocalDraft`). The ones stored
 // before that don't tell whose they are: drop them rather than show them

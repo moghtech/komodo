@@ -1,4 +1,5 @@
 import { useDockerSelectionState, useRead } from "@/lib/hooks";
+import { dockerSelectKey } from "@/lib/docker-selection";
 import { filterBySplit } from "mogh_ui";
 import { Prune } from "@/resources/server/executions";
 import DockerBatchExecutions from "./batch-executions";
@@ -35,7 +36,13 @@ export default function ContainersSection({
   titleOther,
   ...sectionProps
 }: ContainersSectionProps) {
-  const selectionState = useDockerSelectionState("Container");
+  // The Server's rows only (lib/docker-selection.ts), when selectable.
+  const selectionState = useDockerSelectionState(
+    "Container",
+    selectable
+      ? containers.map(({ name }) => dockerSelectKey(serverId, name))
+      : undefined,
+  );
   const allRunning = useRead("ListContainers", {
     server: serverId,
   }).data?.every(
@@ -82,7 +89,7 @@ export default function ContainersSection({
             selectOptions={
               selectable
                 ? {
-                    selectKey: ({ name }) => `${serverId} ${name}`,
+                    selectKey: ({ name }) => dockerSelectKey(serverId, name),
                     state: selectionState,
                   }
                 : undefined

@@ -4,12 +4,18 @@ import { ReactNode } from "react";
 
 export interface TagProps extends BadgeProps {
   tag: Types.Tag | undefined;
+  /**
+   * Whether the tags are still loading. A tag not found once they
+   * loaded (eg. deleted) shows "Unknown", not a spinner forever.
+   */
+  loading?: boolean;
   icon?: ReactNode;
   onClick?: () => void;
 }
 
 export default function Tag({
   tag,
+  loading,
   icon,
   onClick,
   py = "0.3rem",
@@ -34,7 +40,7 @@ export default function Tag({
       }}
       {...badgeProps}
     >
-      {tag?.name ?? <Loader size="0.6rem" />}
+      {tag?.name ?? (loading ? <Loader size="0.6rem" /> : "Unknown")}
     </Badge>
   );
 }

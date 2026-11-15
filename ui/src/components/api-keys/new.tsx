@@ -7,6 +7,7 @@ import { useState } from "react";
 import { CidrWhitelistInput, RevealOnce, useManageAuth } from "mogh_ui";
 import ExpirySelect from "@/components/expiry-select";
 import { API_KEY_EXPIRY_DAYS, ExpiryDays, expiresAt } from "@/lib/expiry";
+import { keyNameError } from "@/lib/key-name";
 
 export interface NewApiKeyProps {
   /** For service user api keys */
@@ -38,7 +39,9 @@ export default function NewApiKey({ userId }: { userId?: string }) {
       },
     },
   );
+  const nameError = keyNameError(name);
   const create = () => {
+    if (nameError) return;
     const data = {
       name,
       expires: expiresAt(expires),
@@ -83,6 +86,7 @@ export default function NewApiKey({ userId }: { userId?: string }) {
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Optional"
+                  error={nameError}
                   w={{ base: 200, lg: 300 }}
                 />
               </Group>
@@ -107,6 +111,7 @@ export default function NewApiKey({ userId }: { userId?: string }) {
                   onClick={create}
                   leftSection={<ICONS.Check size="1rem" />}
                   loading={userId ? servicePending : regularPending}
+                  disabled={!!nameError}
                 >
                   Create
                 </Button>

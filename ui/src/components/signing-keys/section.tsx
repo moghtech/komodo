@@ -6,12 +6,12 @@ import {
   type CredentialKeyColumn,
   Section,
   SectionProps,
-  credentialNameError,
   publicKeyExcerpt,
   useManageAuth,
 } from "mogh_ui";
 import NewSigningKey from "./new";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import { keyNameError } from "@/lib/key-name";
 import { notifications } from "@mantine/notifications";
 import { Group, Text, Tooltip } from "@mantine/core";
 import { Types } from "komodo_client";
@@ -56,11 +56,6 @@ const PUBLIC_KEY_COLUMN: CredentialKeyColumn<SigningKeyRow> = {
     </Group>
   ),
 };
-
-/** Komodo's keys may go unnamed (`km create signing-key` without a
- * name), so a rename may clear the name too. */
-const nameError = (name: string) =>
-  credentialNameError(name, { required: false });
 
 /** The user's signing keys: Ed25519 key pairs whose private key
  * signs each request (`km`, the Rust client), where Core only keeps
@@ -113,7 +108,7 @@ export default function SigningKeysSection({
           noBorder
           data={rows}
           keyColumn={PUBLIC_KEY_COLUMN}
-          nameError={nameError}
+          nameError={keyNameError}
           label={(key) => key.name || publicKeyExcerpt(key.public_key)}
           update={({ id, ...changes }) =>
             updateKey({ public_key: id, ...changes })

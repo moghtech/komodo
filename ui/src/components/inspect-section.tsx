@@ -5,7 +5,7 @@ import { ShowHideButton } from "mogh_ui";
 import { Box } from "@mantine/core";
 import { Types } from "komodo_client";
 import { useReadRequest } from "@/lib/hooks";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 
 export interface InspectSectionProps extends Omit<SectionProps, "children"> {
   /* Inspect a read response */

@@ -3,8 +3,9 @@ import { configureMonacoYaml } from "monaco-yaml";
 import { editorClientFiles } from "@/lib/client-files";
 
 /**
- * Don't need to await to continue app render,
- * will apply in background when ready.
+ * Configures Monaco for Komodo. Run once, when the first editor mounts
+ * (components/monaco-editor.tsx), not awaited by it: the editor shows
+ * at once and gets the schema / declarations when they arrive.
  */
 export default async function initMonaco() {
   configureMonacoYaml(monaco, {

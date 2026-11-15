@@ -1,5 +1,5 @@
 import { availableView, tabsViewKey } from "@/lib/tabs";
-import { Tabs } from "@mantine/core";
+import { Tabs, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
 import { ReactNode } from "react";
@@ -8,6 +8,11 @@ import { ReactNode } from "react";
 export interface ViewTab<V extends string> extends TabNoContent {
   value: V;
   render: (selector: ReactNode) => ReactNode;
+  /**
+   * Why the tab is disabled (one short sentence), shown beside the
+   * tabs while it is: a disabled tab can't be opened to say so.
+   */
+  hint?: string;
 }
 
 /**
@@ -46,11 +51,21 @@ export default function TabsView<V extends string>({
   color?: string;
 }) {
   const [view, setView] = useTabsView(kind, tabs, fallback);
+  const hints = tabs
+    .filter((tab) => !tab.hidden && tab.disabled && tab.hint)
+    .map((tab) => tab.hint);
   const selector = (
     <MobileFriendlyTabsSelector
       tabs={tabs}
       value={view}
       onValueChange={(value) => setView(value as V)}
+      actions={
+        hints.length > 0 && (
+          <Text c="dimmed" fz="sm">
+            {hints.join(" ")}
+          </Text>
+        )
+      }
     />
   );
   const tab = tabs.find((tab) => tab.value === view);
