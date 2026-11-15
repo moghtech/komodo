@@ -1,6 +1,6 @@
 import ServerIdsField from "@/components/config/server-ids";
 import { linksGroup } from "@/components/config/links";
-import { usePermissions, useWrite, useLocalDraft } from "@/lib/hooks";
+import { useWrite, useLocalDraft, useConfigCanWrite } from "@/lib/hooks";
 import { ReactNode } from "react";
 import { useFullSwarm } from ".";
 import { Types } from "komodo_client";
@@ -14,12 +14,13 @@ export default function SwarmConfig({
   id: string;
   titleOther: ReactNode;
 }) {
-  const { canWrite } = usePermissions({ type: "Swarm", id });
+  const canWrite = useConfigCanWrite({ type: "Swarm", id });
   const swarm = useFullSwarm(id);
   const config = swarm?.config;
   const [update, setUpdate] = useLocalDraft<Partial<Types.SwarmConfig>>({
     key: `swarm-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateSwarm");
 

@@ -3,17 +3,17 @@ import { webhookPath } from "@/lib/webhook";
 import { AccountSelectorConfig } from "@/components/config/account-selector";
 import LinkedRepo from "@/components/config/linked-repo";
 import { ProviderSelectorConfig } from "@/components/config/provider-selector";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import WebhookBuilder from "@/components/webhook/builder";
 import CopyWebhookUrl from "@/components/webhook/copy-url";
 import { renderOnlyFields } from "@/lib/utils";
 import {
-  usePermissions,
   useRead,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
   useLocalDraft,
+  useConfigCanWrite,
 } from "@/lib/hooks";
 import {
   Config,
@@ -63,7 +63,7 @@ export default function ResourceSyncConfig({
       webhooks: true,
     },
   });
-  const { canWrite } = usePermissions({ type: "ResourceSync", id });
+  const canWrite = useConfigCanWrite({ type: "ResourceSync", id });
   const sync = useFullResourceSync(id);
   const config = sync?.config;
   const name = sync?.name;
@@ -74,6 +74,7 @@ export default function ResourceSyncConfig({
   >({
     key: `sync-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateResourceSync");
   const { getIntegration } = useWebhookIntegrations();

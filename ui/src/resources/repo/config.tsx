@@ -2,11 +2,11 @@ import { linksGroup } from "@/components/config/links";
 import { WEBHOOK_SECRET_FIELD } from "@/components/webhook/secret";
 import { webhookPath } from "@/lib/webhook";
 import {
-  usePermissions,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
   useLocalDraft,
+  useConfigCanWrite,
 } from "@/lib/hooks";
 import { Config, ConfigItem } from "mogh_ui";
 import { Types } from "komodo_client";
@@ -16,7 +16,7 @@ import { Group, Stack, Text } from "@mantine/core";
 import { ProviderSelectorConfig } from "@/components/config/provider-selector";
 import { AccountSelectorConfig } from "@/components/config/account-selector";
 import SecretsSearch from "@/components/config/secrets-search";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import SystemCommand from "@/components/config/system-command";
 import { ReactNode } from "react";
 import CopyWebhookUrl from "@/components/webhook/copy-url";
@@ -31,13 +31,14 @@ export default function RepoConfig({
   id: string;
   titleOther?: ReactNode;
 }) {
-  const { canWrite } = usePermissions({ type: "Repo", id });
+  const canWrite = useConfigCanWrite({ type: "Repo", id });
   const repo = useFullRepo(id);
   const config = repo?.config;
   const name = repo?.name;
   const [update, setUpdate] = useLocalDraft<Partial<Types.RepoConfig>>({
     key: `repo-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateRepo");
   const { getIntegration } = useWebhookIntegrations();

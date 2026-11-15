@@ -1,17 +1,16 @@
-import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
+import {
+  useRead,
+  useWrite,
+  useLocalDraft,
+  useConfigCanWrite,
+} from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
 import { ReactNode, useState } from "react";
 import { useFullResourceSync } from ".";
 import { Section } from "mogh_ui";
-import { Button, Group, Stack, Text } from "@mantine/core";
-import { ConfirmButton } from "mogh_ui";
-import { FilePlus } from "lucide-react";
-import UpdateLog from "@/components/update-log";
-import { ICONS } from "@/lib/icons";
-import { ConfirmUpdate } from "mogh_ui";
+import { Group, Text } from "@mantine/core";
 import { DividedChildren } from "mogh_ui";
-import { ShowHideButton } from "mogh_ui";
-import { MonacoEditor } from "mogh_ui";
+import { RemoteFileCard, RemoteFileErrorCard } from "../remote-file";
 
 export default function ResourceSyncInfo({
   id,
@@ -24,7 +23,7 @@ export default function ResourceSyncInfo({
     { key: `sync-${id}-edits-v1`, defaultValue: {} },
   );
   const [show, setShow] = useState<Record<string, boolean | undefined>>({});
-  const { canWrite } = usePermissions({ type: "ResourceSync", id });
+  const canWrite = useConfigCanWrite({ type: "ResourceSync", id });
   const enableFancyToml = useRead("GetCoreInfo", {}).data?.enable_fancy_toml;
 
   const { mutateAsync: writeContents, isPending } = useWrite(
@@ -46,8 +45,6 @@ export default function ResourceSyncInfo({
   const gitRepo =
     sync?.config?.repo || sync?.config?.linked_repo ? true : false;
   const canEdit = canWrite && (filesOnHost || gitRepo);
-  const editFileCallback = (keyPath: string) => (contents: string) =>
-    setEdits({ ...edits, [keyPath]: contents });
 
   const latestContents = sync?.info?.remote_contents;
   const latestErrors = sync?.info?.remote_errors;
@@ -61,78 +58,36 @@ export default function ResourceSyncInfo({
       {latestErrors &&
         latestErrors.length > 0 &&
         latestErrors.map((error) => (
-          <Stack
+          <RemoteFileErrorCard
             key={(error.resource_path ?? "") + "/" + error.path}
-            className="bordered-light"
-            bdrs="md"
-            p="xl"
-          >
-            {/* HEADER */}
-            <Group justify="space-between">
-              <Group ff="monospace">
-                <Text c="dimmed">Path:</Text>
-                {error.path}
-              </Group>
-
-              {canEdit && (
-                <ConfirmButton
-                  loading={isPending}
-                  icon={<FilePlus size="1rem" />}
-                  onClick={() => {
-                    if (sync) {
-                      writeContents({
-                        sync: sync.name,
-                        resource_path: error.resource_path ?? "",
-                        file_path: error.path,
-                        contents: "## Add resources to get started\n",
-                      });
-                    }
-                  }}
-                >
-                  Initialize File
-                </ConfirmButton>
-              )}
-            </Group>
-
-            {/* CONTENTS */}
-            <UpdateLog log={error.contents} />
-          </Stack>
+            path={error.path}
+            error={error.contents}
+            canEdit={canEdit}
+            pending={isPending}
+            initialize={() => {
+              if (sync) {
+                writeContents({
+                  sync: sync.name,
+                  resource_path: error.resource_path ?? "",
+                  file_path: error.path,
+                  contents: "## Add resources to get started\n",
+                });
+              }
+            }}
+          />
         ))}
 
       {/* Update latest contents */}
-      {latestContents &&
+      {sync &&
+        latestContents &&
         latestContents.map((content) => {
           const keyPath = content.resource_path + "/" + content.path;
-          const showContents = show[keyPath] ?? defaultShowContents;
-          const handleToggleShow = () => {
-            setShow((show) => ({
-              ...show,
-              [keyPath]: !(show[keyPath] ?? defaultShowContents),
-            }));
-          };
           return (
             // Keyed by file: a list reorder moved a file editor's state
             // (Monaco) to another file.
-            <Stack key={keyPath} className="bordered-light" bdrs="md" p="xl">
-              {/* HEADER */}
-              <Group
-                justify="space-between"
-                style={{ cursor: "pointer" }}
-                onClick={handleToggleShow}
-                tabIndex={0}
-                role="button"
-                aria-pressed={showContents}
-                onKeyDown={(e) => {
-                  if (
-                    (e.key === "Enter" || e.key === " ") &&
-                    e.target === e.currentTarget
-                  ) {
-                    if (e.key === " ") e.preventDefault();
-                    handleToggleShow();
-                  }
-                }}
-              >
-                {/* PATH */}
+            <RemoteFileCard
+              key={keyPath}
+              label={
                 <DividedChildren ff="monospace">
                   {content.resource_path && (
                     <Group gap="xs">
@@ -145,67 +100,33 @@ export default function ResourceSyncInfo({
                     {content.path}
                   </Group>
                 </DividedChildren>
-
-                {/* SAVE */}
-                <Group>
-                  {canEdit && (
-                    <>
-                      <Button
-                        variant="outline"
-                        leftSection={<ICONS.History size="1rem" />}
-                        disabled={!edits[keyPath]}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setEdits({ ...edits, [keyPath]: undefined });
-                        }}
-                      >
-                        Reset
-                      </Button>
-                      <ConfirmUpdate
-                        original={{ contents: content.contents }}
-                        update={{ contents: edits[keyPath] }}
-                        onConfirm={async () => {
-                          if (sync) {
-                            return await writeContents({
-                              sync: sync.name,
-                              resource_path: content.resource_path ?? "",
-                              file_path: content.path,
-                              contents: edits[keyPath]!,
-                            }).then((res) => {
-                              // Keep the edits if the write failed,
-                              // so it can be retried.
-                              if (res.success) {
-                                setEdits({ ...edits, [keyPath]: undefined });
-                              }
-                            });
-                          }
-                        }}
-                        disabled={!edits[keyPath]}
-                        language="fancy_toml"
-                        enableFancyToml={enableFancyToml}
-                        loading={isPending}
-                      />
-                    </>
-                  )}
-                  <ShowHideButton
-                    show={showContents}
-                    setShow={handleToggleShow}
-                  />
-                </Group>
-              </Group>
-
-              {/* CONTENTS */}
-              {showContents && (
-                <MonacoEditor
-                  value={edits[keyPath] ?? content.contents}
-                  language="fancy_toml"
-                  enableFancyToml={enableFancyToml}
-                  readOnly={!canEdit}
-                  filename={content.path}
-                  onValueChange={editFileCallback(keyPath)}
-                />
-              )}
-            </Stack>
+              }
+              contents={content.contents}
+              draft={edits[keyPath]}
+              setDraft={(contents) =>
+                setEdits((edits) => ({ ...edits, [keyPath]: contents }))
+              }
+              canEdit={canEdit}
+              show={show[keyPath] ?? defaultShowContents}
+              toggleShow={() =>
+                setShow((show) => ({
+                  ...show,
+                  [keyPath]: !(show[keyPath] ?? defaultShowContents),
+                }))
+              }
+              language="fancy_toml"
+              enableFancyToml={enableFancyToml}
+              filename={content.path}
+              write={(contents) =>
+                writeContents({
+                  sync: sync.name,
+                  resource_path: content.resource_path ?? "",
+                  file_path: content.path,
+                  contents,
+                })
+              }
+              pending={isPending}
+            />
           );
         })}
     </Section>

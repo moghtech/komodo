@@ -1,6 +1,6 @@
 import { fmtDeploymentImage } from "@/lib/docker-image";
 import { deploymentStateIntention } from "@/lib/color";
-import { useListItem, useRead } from "@/lib/hooks";
+import { useListItem, usePermissions, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
@@ -57,11 +57,8 @@ export function deploymentContainerName(
 export const DeploymentComponents: RequiredResourceComponents<
   Types.DeploymentConfig,
   Types.DeploymentInfo,
-  Types.DeploymentListItemInfo,
-  Types.DeploymentQuerySpecifics
+  Types.DeploymentListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListDeployments", { query, limit, page }).data,
   useListItem: useDeployment,
   useFull: useFullDeployment,
 
@@ -202,11 +199,6 @@ export const DeploymentComponents: RequiredResourceComponents<
     DockerResource: ({ id }) => {
       const deployment = useDeployment(id);
       const containerName = deploymentContainerName(deployment);
-      const service = useRead(
-        "ListSwarmServices",
-        { swarm: deployment?.info.swarm_id ?? "" },
-        { enabled: !!deployment?.info.swarm_id },
-      ).data?.find((service) => service.Name === containerName);
       if (
         !deployment ||
         [
@@ -218,32 +210,10 @@ export const DeploymentComponents: RequiredResourceComponents<
       }
       if (deployment.info.swarm_id) {
         return (
-          <>
-            <SwarmResourceLink
-              type="Service"
-              swarmId={deployment.info.swarm_id}
-              resourceId={containerName!}
-              name={containerName!}
-            />
-            {service?.Configs.map((config) => (
-              <SwarmResourceLink
-                key={config}
-                type="Config"
-                swarmId={deployment.info.swarm_id}
-                resourceId={config}
-                name={config}
-              />
-            ))}
-            {service?.Secrets.map((secret) => (
-              <SwarmResourceLink
-                key={secret}
-                type="Secret"
-                swarmId={deployment.info.swarm_id}
-                resourceId={secret}
-                name={secret}
-              />
-            ))}
-          </>
+          <DeploymentSwarmResources
+            swarmId={deployment.info.swarm_id}
+            serviceName={containerName!}
+          />
         );
       } else {
         return (
@@ -257,19 +227,12 @@ export const DeploymentComponents: RequiredResourceComponents<
     },
     Ports: ({ id }) => {
       const deployment = useDeployment(id);
-      const containerName = deploymentContainerName(deployment);
-      const container = useRead(
-        "ListContainers",
-        {
-          server: deployment?.info.server_id ?? "",
-        },
-        { refetchInterval: 10_000, enabled: !!deployment?.info.server_id },
-      ).data?.find((container) => container.name === containerName);
-      if (!container) return null;
+      const serverId = deployment?.info.server_id;
+      if (!serverId) return null;
       return (
-        <ContainerPorts
-          ports={container?.ports ?? []}
-          serverId={deployment?.info.server_id}
+        <DeploymentPorts
+          serverId={serverId}
+          containerName={deploymentContainerName(deployment)}
         />
       );
     },
@@ -291,6 +254,78 @@ export const DeploymentComponents: RequiredResourceComponents<
   },
 
   Config: DeploymentTabs,
-
-  Page: {},
 };
+
+/**
+ * The Swarm service of a Deployment, and its configs / secrets from the
+ * Swarm's service list, which needs Read on the Swarm: without it Core
+ * refuses the list (each time it was fetched), so it isn't asked for.
+ */
+function DeploymentSwarmResources({
+  swarmId,
+  serviceName,
+}: {
+  swarmId: string;
+  serviceName: string;
+}) {
+  const canReadSwarm =
+    usePermissions({ type: "Swarm", id: swarmId }).level !==
+    Types.PermissionLevel.None;
+  const service = useRead(
+    "ListSwarmServices",
+    { swarm: swarmId },
+    { enabled: canReadSwarm },
+  ).data?.find((service) => service.Name === serviceName);
+  return (
+    <>
+      <SwarmResourceLink
+        type="Service"
+        swarmId={swarmId}
+        resourceId={serviceName}
+        name={serviceName}
+      />
+      {service?.Configs.map((config) => (
+        <SwarmResourceLink
+          key={config}
+          type="Config"
+          swarmId={swarmId}
+          resourceId={config}
+          name={config}
+        />
+      ))}
+      {service?.Secrets.map((secret) => (
+        <SwarmResourceLink
+          key={secret}
+          type="Secret"
+          swarmId={swarmId}
+          resourceId={secret}
+          name={secret}
+        />
+      ))}
+    </>
+  );
+}
+
+/**
+ * The ports of a Deployment's container, from its Server's container
+ * list (polled), which needs Read on the Server: without it Core
+ * refused the list every 10 seconds, so it isn't asked for.
+ */
+function DeploymentPorts({
+  serverId,
+  containerName,
+}: {
+  serverId: string;
+  containerName: string | undefined;
+}) {
+  const canReadServer =
+    usePermissions({ type: "Server", id: serverId }).level !==
+    Types.PermissionLevel.None;
+  const container = useRead(
+    "ListContainers",
+    { server: serverId },
+    { refetchInterval: 10_000, enabled: canReadServer },
+  ).data?.find((container) => container.name === containerName);
+  if (!container) return null;
+  return <ContainerPorts ports={container.ports ?? []} serverId={serverId} />;
+}

@@ -28,11 +28,8 @@ export function useFullAction(id: string) {
 export const ActionComponents: RequiredResourceComponents<
   Types.ActionConfig,
   Types.NoData,
-  Types.ActionListItemInfo,
-  Types.ActionQuerySpecifics
+  Types.ActionListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListActions", { query, limit, page }).data,
   useListItem: useAction,
   useFull: useFullAction,
 
@@ -95,6 +92,4 @@ export const ActionComponents: RequiredResourceComponents<
   },
 
   Config: ActionConfig,
-
-  Page: {},
 };

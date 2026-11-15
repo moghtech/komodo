@@ -1,5 +1,5 @@
 import { linksGroup } from "@/components/config/links";
-import { usePermissions, useWrite, useLocalDraft } from "@/lib/hooks";
+import { useWrite, useLocalDraft, useConfigCanWrite } from "@/lib/hooks";
 import { useFullServer } from ".";
 import { ReactNode, useEffect, useState } from "react";
 import { Types } from "komodo_client";
@@ -9,6 +9,7 @@ import { ICONS } from "@/lib/icons";
 import { Group } from "@mantine/core";
 import { useIsServerAvailable } from "./hooks";
 import ConfigMaintenanceWindows from "@/components/maintenance-windows";
+import { PERIPHERY_PUBLIC_KEY_DESCRIPTION } from "@/lib/server-identity";
 
 export default function ServerConfig({
   id,
@@ -17,7 +18,7 @@ export default function ServerConfig({
   id: string;
   titleOther: ReactNode;
 }) {
-  const { canWrite } = usePermissions({ type: "Server", id });
+  const canWrite = useConfigCanWrite({ type: "Server", id });
   const isAvailable = useIsServerAvailable(id);
 
   const server = useFullServer(id);
@@ -32,6 +33,7 @@ export default function ServerConfig({
   const [update, setUpdate] = useLocalDraft<Partial<Types.ServerConfig>>({
     key: `server-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
 
   const { mutateAsync } = useWrite("UpdateServer");
@@ -75,7 +77,7 @@ export default function ServerConfig({
               enabled: () => (
                 <ConfigInput
                   label="Periphery Public Key"
-                  description="If provided, the associated private key must be set as Periphery 'private_key'. For Periphery -> Core connection, either this or using 'periphery_public_key' in Core config is required for Periphery to be able to connect."
+                  description={PERIPHERY_PUBLIC_KEY_DESCRIPTION}
                   placeholder="custom-public-key"
                   value={publicKey}
                   onValueChange={(publicKey) => setPublicKey(publicKey)}

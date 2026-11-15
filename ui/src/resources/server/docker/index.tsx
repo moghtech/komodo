@@ -1,3 +1,4 @@
+import { serverVersionMismatch } from "@/lib/server-version";
 import { atom, useAtom } from "jotai";
 import { ReactNode, useMemo } from "react";
 import { useServer } from "..";
@@ -104,7 +105,7 @@ export default function ServerDockerResources({
       <Tabs
         color={serverStateIntention(
           state,
-          !!coreVersion && !!info?.version && coreVersion !== info.version,
+          serverVersionMismatch(coreVersion, info?.version),
         )}
         value={view}
       >

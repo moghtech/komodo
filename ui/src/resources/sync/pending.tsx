@@ -12,7 +12,8 @@ import { UsableResource } from "@/resources";
 import { ConfirmButton, ConfirmModal } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import { SquarePlay } from "lucide-react";
-import { MonacoDiffEditor, MonacoEditor } from "mogh_ui";
+import { MonacoDiffEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { diffTypeIntention } from "@/lib/color";
 
 export default function ResourceSyncPending({

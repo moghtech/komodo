@@ -1,3 +1,4 @@
+import { serverVersionMismatch } from "@/lib/server-version";
 import TabsView, { ViewTab } from "@/components/tabs-view";
 import { usePermissions, useRead } from "@/lib/hooks";
 import { useServer } from ".";
@@ -98,9 +99,7 @@ export default function ServerTabs({ id }: { id: string }) {
       fallback="Config"
       color={serverStateIntention(
         serverInfo?.state,
-        !!coreVersion &&
-          !!serverInfo?.version &&
-          coreVersion !== serverInfo.version,
+        serverVersionMismatch(coreVersion, serverInfo?.version),
       )}
     />
   );

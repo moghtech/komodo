@@ -1,6 +1,7 @@
 import { ReactNode, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useRead, useWrite } from "@/lib/hooks";
+import { usePermissionLevel, useRead, useWrite } from "@/lib/hooks";
+import { copyServerNote } from "@/lib/server-identity";
 import { UsableResource } from ".";
 import { notifications } from "@mantine/notifications";
 import { usableResourcePath } from "@/lib/utils";
@@ -145,11 +146,31 @@ export default function NewResource<Config>({
               />
             </>
           )}
+
+          {type === "Server" && templateId && (
+            <CopyServerNote sourceId={templateId} />
+          )}
         </Stack>
       )}
     >
       {copyId ? "Copy" : null}
     </CreateModal>
+  );
+}
+
+/**
+ * What a copy of the Server `sourceId` (or a Server made from it as a
+ * template) won't get ([copyServerNote]).
+ */
+function CopyServerNote({ sourceId }: { sourceId: string }) {
+  const note = copyServerNote(
+    usePermissionLevel({ type: "Server", id: sourceId }),
+  );
+  if (!note) return null;
+  return (
+    <Text c="dimmed" fz="sm">
+      {note}
+    </Text>
   );
 }
 

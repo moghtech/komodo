@@ -1,7 +1,9 @@
 import ContainerSelector from "@/components/docker/container-selector";
-import { ConfigNumberInput, fmtUpperCamelcase, MonacoEditor } from "mogh_ui";
+import { ConfigNumberInput, fmtUpperCamelcase } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import StackServiceSelector from "@/components/stack-service-selector";
-import { useRead } from "@/lib/hooks";
+import { useRead, useUser } from "@/lib/hooks";
+import { sendAlertAlertersRequired } from "@/lib/procedure";
 import { multiSelectStyles } from "@/lib/utils";
 import { envToText, parseCommandArgs, textToEnv } from "@/lib/parse";
 import ResourceSelector from "@/resources/selector";
@@ -840,51 +842,65 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
 
   SendAlert: {
     params: { message: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <Select
-          aria-label="Alert level"
-          value={params.level ?? Types.SeverityLevel.Ok}
-          onChange={(level) =>
-            level &&
-            setParams({ ...params, level: level as Types.SeverityLevel })
-          }
-          data={Object.values(Types.SeverityLevel)}
-          disabled={disabled}
-          w={130}
-        />
-        <TextUpdateModal
-          title="Alert message"
-          value={params.message}
-          placeholder="Configure custom alert message"
-          onUpdate={(message) => setParams({ ...params, message })}
-          disabled={disabled}
-          useMonaco
-          monacoLanguage={undefined}
-        />
-        <TextUpdateModal
-          title="Alert details"
-          value={params.details}
-          placeholder="Optional details"
-          onUpdate={(details) => setParams({ ...params, details })}
-          disabled={disabled}
-          useMonaco
-          monacoLanguage={undefined}
-          target={(open) => (
-            <Button variant="outline" onClick={open}>
-              Details
-            </Button>
-          )}
-        />
-        <ResourceMultiSelector
-          type="Alerter"
-          value={params.alerters ?? []}
-          onChange={(alerters) => setParams({ ...params, alerters })}
-          placeholder="Alerters with Custom alerts"
-          disabled={disabled}
-        />
-      </Group>
-    ),
+    Component: ({ params, setParams, disabled }) => {
+      const admin = !!useUser().data?.admin;
+      return (
+        <Group>
+          <Select
+            aria-label="Alert level"
+            value={params.level ?? Types.SeverityLevel.Ok}
+            onChange={(level) =>
+              level &&
+              setParams({ ...params, level: level as Types.SeverityLevel })
+            }
+            data={Object.values(Types.SeverityLevel)}
+            disabled={disabled}
+            w={130}
+          />
+          <TextUpdateModal
+            title="Alert message"
+            value={params.message}
+            placeholder="Configure custom alert message"
+            onUpdate={(message) => setParams({ ...params, message })}
+            disabled={disabled}
+            useMonaco
+            monacoLanguage={undefined}
+          />
+          <TextUpdateModal
+            title="Alert details"
+            value={params.details}
+            placeholder="Optional details"
+            onUpdate={(details) => setParams({ ...params, details })}
+            disabled={disabled}
+            useMonaco
+            monacoLanguage={undefined}
+            target={(open) => (
+              <Button variant="outline" onClick={open}>
+                Details
+              </Button>
+            )}
+          />
+          {/* Core stores the Alerters by id: shown by name. */}
+          <ResourceMultiSelector
+            type="Alerter"
+            value={params.alerters ?? []}
+            onChange={(alerters) => setParams({ ...params, alerters })}
+            placeholder={
+              admin ? "Alerters with Custom alerts" : "Alerters to send to"
+            }
+            disabled={disabled}
+            byId
+            // Empty sends to every Alerter, which only an admin may
+            // configure: Core refuses the save.
+            error={
+              sendAlertAlertersRequired(params.alerters, admin)
+                ? "Required"
+                : undefined
+            }
+          />
+        </Group>
+      );
+    },
   },
 
   Sleep: {

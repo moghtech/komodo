@@ -8,18 +8,17 @@ import { resourceSyncStateIntention } from "@/lib/color";
 import ResourceSyncInfo from "./info";
 import ResourceSyncPending from "./pending";
 import { usePermissions } from "@/lib/hooks";
-import { Types } from "komodo_client";
+import { syncFilesHidden } from "@/lib/sync";
 
 export default function ResourceSyncTabs({ id }: { id: string }) {
   const info = useResourceSync(id)?.info;
   const sync = useFullResourceSync(id);
-  const { level, specificInspect } = usePermissions({
+  const { level, specific } = usePermissions({
     type: "ResourceSync",
     id,
   });
   // Core only returns the sync files with Write or Inspect on the Sync.
-  const infoDisabled =
-    level !== Types.PermissionLevel.Write && !specificInspect;
+  const infoDisabled = syncFilesHidden(level, specific);
   const { view, setView, hideInfo, showExecute, showCommit } =
     useResourceSyncTabsView(sync, infoDisabled);
 

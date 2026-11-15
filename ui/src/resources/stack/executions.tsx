@@ -1,22 +1,15 @@
 import { serviceContainerActions } from "@/lib/stack-actions";
-import { useExecute, useInvalidate, useRead } from "@/lib/hooks";
+import {
+  useExecute,
+  useInvalidateActionStateAfter,
+  useRead,
+} from "@/lib/hooks";
 import { Types } from "komodo_client";
 import { useStack } from ".";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
-import { EXECUTION_ACTION_STATE_REQUERY_MS, stackIsUp } from "@/lib/utils";
-
-const useInvalidateActionState = () => {
-  const invalidate = useInvalidate();
-  return {
-    onSuccess: () =>
-      setTimeout(
-        () => invalidate(["GetStackActionState"]),
-        EXECUTION_ACTION_STATE_REQUERY_MS,
-      ),
-  };
-};
+import { stackIsUp } from "@/lib/utils";
 
 export const DeployStack = ({
   id,
@@ -29,7 +22,7 @@ export const DeployStack = ({
   const state = stack?.info.state;
   const { mutateAsync: deploy, isPending } = useExecute(
     "DeployStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const deploying = useRead(
     "GetStackActionState",
@@ -101,7 +94,7 @@ export const DestroyStack = ({
   const state = stack?.info.state;
   const { mutateAsync: destroy, isPending } = useExecute(
     "DestroyStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const destroying = useRead(
     "GetStackActionState",
@@ -149,7 +142,7 @@ export const PullStack = ({
   const stack = useStack(id);
   const { mutate: pull, isPending: pullPending } = useExecute(
     "PullStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const actionState = useRead(
     "GetStackActionState",
@@ -188,7 +181,7 @@ export const RestartStack = ({
   const state = stack?.info.state;
   const { mutateAsync: restart, isPending: restartPending } = useExecute(
     "RestartStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const actionState = useRead(
     "GetStackActionState",
@@ -238,11 +231,11 @@ export const StartStopStack = ({
   const state = stack?.info.state ?? Types.StackState.Unknown;
   const { mutate: start, isPending: startPending } = useExecute(
     "StartStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const { mutateAsync: stop, isPending: stopPending } = useExecute(
     "StopStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const actionState = useRead(
     "GetStackActionState",
@@ -313,11 +306,11 @@ export const PauseUnpauseStack = ({
   const state = stack?.info.state;
   const { mutate: unpause, isPending: unpausePending } = useExecute(
     "UnpauseStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const { mutateAsync: pause, isPending: pausePending } = useExecute(
     "PauseStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const actionState = useRead(
     "GetStackActionState",

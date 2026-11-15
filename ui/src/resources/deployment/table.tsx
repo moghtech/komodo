@@ -7,7 +7,7 @@ import TableTags from "@/components/tags/table";
 import { SortableHeader } from "mogh_ui";
 import { DeploymentComponents } from ".";
 import ResourceLink from "@/resources/link";
-import DeploymentUpdateAvailable from "./update-available";
+import { DeploymentUpdateAvailableBadge } from "./update-available";
 
 const SORT_KEYS = ["Name", "Image", "Host", "State"];
 
@@ -39,7 +39,7 @@ export default function DeploymentTable({
           cell: ({ row }) => (
             <Group wrap="nowrap">
               <ResourceLink type="Deployment" id={row.original.id} />
-              <DeploymentUpdateAvailable id={row.original.id} small />
+              <DeploymentUpdateAvailableBadge id={row.original.id} />
             </Group>
           ),
         },

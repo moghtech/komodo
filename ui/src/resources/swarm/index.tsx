@@ -35,11 +35,8 @@ export function useFullSwarm(id: string) {
 export const SwarmComponents: RequiredResourceComponents<
   Types.SwarmConfig,
   Types.SwarmInfo,
-  Types.SwarmListItemInfo,
-  Types.SwarmQuerySpecifics
+  Types.SwarmListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListSwarms", { query, limit, page }).data,
   useListItem: useSwarm,
   useFull: useFullSwarm,
 
@@ -224,6 +221,4 @@ export const SwarmComponents: RequiredResourceComponents<
   Executions: {},
 
   Config: SwarmTabs,
-
-  Page: {},
 };

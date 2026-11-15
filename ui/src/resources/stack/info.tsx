@@ -1,18 +1,14 @@
-import { usePermissions, useWrite, useLocalDraft } from "@/lib/hooks";
+import { useWrite, useLocalDraft, useConfigCanWrite } from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
 import { ReactNode, useState } from "react";
 import { DEFAULT_STACK_FILE_CONTENTS, useFullStack, useStack } from ".";
 import { Types } from "komodo_client";
 import { Section } from "mogh_ui";
-import { Button, Group, Stack, Text } from "@mantine/core";
-import { ConfirmButton } from "mogh_ui";
-import { FilePlus } from "lucide-react";
-import UpdateLog from "@/components/update-log";
+import { Group, Stack, Text } from "@mantine/core";
 import { CopyButton } from "mogh_ui";
-import { ICONS } from "@/lib/icons";
-import { ConfirmUpdate } from "mogh_ui";
-import { ShowHideButton } from "mogh_ui";
-import { languageFromPath, MonacoEditor } from "mogh_ui";
+import { languageFromPath } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
+import { RemoteFileCard, RemoteFileErrorCard } from "../remote-file";
 
 export default function StackInfo({
   id,
@@ -25,7 +21,7 @@ export default function StackInfo({
     { key: `stack-${id}-edits`, defaultValue: {} },
   );
   const [show, setShow] = useState<Record<string, boolean | undefined>>({});
-  const { canWrite } = usePermissions({ type: "Stack", id });
+  const canWrite = useConfigCanWrite({ type: "Stack", id });
 
   const { mutateAsync, isPending } = useWrite("WriteStackFileContents", {
     onSuccess: (res) => {
@@ -44,8 +40,6 @@ export default function StackInfo({
   const filesOnHost = stack?.config?.files_on_host ?? false;
   const gitRepo = !!(stack?.config?.repo || stack?.config?.linked_repo);
   const canEdit = canWrite && (filesOnHost || gitRepo);
-  const editFileCallback = (path: string) => (contents: string) =>
-    setEdits({ ...edits, [path]: contents });
 
   const latestContents = stack?.info?.remote_contents;
   const latestErrors = stack?.info?.remote_errors;
@@ -59,139 +53,63 @@ export default function StackInfo({
       {latestErrors &&
         latestErrors.length > 0 &&
         latestErrors.map((error) => (
-          <Stack key={error.path} className="bordered-light" bdrs="md" p="xl">
-            {/* HEADER */}
-            <Group justify="space-between">
-              <Group ff="monospace">
-                <Text c="dimmed">Path:</Text>
-                {error.path}
-              </Group>
-
-              {canEdit && (
-                <ConfirmButton
-                  loading={isPending}
-                  icon={<FilePlus size="1rem" />}
-                  onClick={() => {
-                    if (stack) {
-                      mutateAsync({
-                        stack: stack.name,
-                        file_path: error.path,
-                        contents: DEFAULT_STACK_FILE_CONTENTS,
-                      });
-                    }
-                  }}
-                >
-                  Initialize File
-                </ConfirmButton>
-              )}
-            </Group>
-
-            {/* CONTENTS */}
-            <UpdateLog log={error.contents} />
-          </Stack>
+          <RemoteFileErrorCard
+            key={error.path}
+            path={error.path}
+            error={error.contents}
+            canEdit={canEdit}
+            pending={isPending}
+            initialize={() => {
+              if (stack) {
+                mutateAsync({
+                  stack: stack.name,
+                  file_path: error.path,
+                  contents: DEFAULT_STACK_FILE_CONTENTS,
+                });
+              }
+            }}
+          />
         ))}
 
       {/* Update latest contents */}
-      {latestContents &&
-        latestContents.map((content) => {
-          const showContents = show[content.path] ?? defaultShowContents;
-          const handleToggleShow = () => {
-            setShow((show) => ({
-              ...show,
-              [content.path]: !(show[content.path] ?? defaultShowContents),
-            }));
-          };
-          return (
-            <Stack
-              key={content.path}
-              className="bordered-light"
-              bdrs="md"
-              p="xl"
-            >
-              {/* HEADER */}
-              <Group
-                justify="space-between"
-                style={{ cursor: "pointer" }}
-                onClick={handleToggleShow}
-                tabIndex={0}
-                role="button"
-                aria-pressed={showContents}
-                onKeyDown={(e) => {
-                  if (
-                    (e.key === "Enter" || e.key === " ") &&
-                    e.target === e.currentTarget
-                  ) {
-                    if (e.key === " ") e.preventDefault();
-                    handleToggleShow();
-                  }
-                }}
-              >
-                {/* PATH */}
-                <Group ff="monospace">
-                  <Text c="dimmed">File:</Text>
-                  {content.path}
-                  <CopyButton label="file path" content={content.path} />
-                </Group>
-
-                {/* SAVE */}
-                <Group>
-                  {canEdit && (
-                    <>
-                      <Button
-                        variant="outline"
-                        leftSection={<ICONS.History size="1rem" />}
-                        disabled={!edits[content.path]}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setEdits({ ...edits, [content.path]: undefined });
-                        }}
-                      >
-                        Reset
-                      </Button>
-                      <ConfirmUpdate
-                        original={{ contents: content.contents }}
-                        update={{ contents: edits[content.path] }}
-                        onConfirm={async () => {
-                          if (stack) {
-                            return await mutateAsync({
-                              stack: stack.name,
-                              file_path: content.path,
-                              contents: edits[content.path]!,
-                            }).then((res) => {
-                              // Keep the edits if the write failed,
-                              // so it can be retried.
-                              if (res.success) {
-                                setEdits({
-                                  ...edits,
-                                  [content.path]: undefined,
-                                });
-                              }
-                            });
-                          }
-                        }}
-                        disabled={!edits[content.path]}
-                        language="yaml"
-                        loading={isPending}
-                      />
-                    </>
-                  )}
-                  <ShowHideButton show={showContents} setShow={handleToggleShow} />
-                </Group>
+      {stack &&
+        latestContents &&
+        latestContents.map((content) => (
+          <RemoteFileCard
+            key={content.path}
+            label={
+              <Group ff="monospace">
+                <Text c="dimmed">File:</Text>
+                {content.path}
+                <CopyButton label="file path" content={content.path} />
               </Group>
-
-              {/* CONTENTS */}
-              {showContents && (
-                <MonacoEditor
-                  value={edits[content.path] ?? content.contents}
-                  language={languageFromPath(content.path)}
-                  readOnly={!canEdit}
-                  filename={content.path}
-                  onValueChange={editFileCallback(content.path)}
-                />
-              )}
-            </Stack>
-          );
-        })}
+            }
+            contents={content.contents}
+            draft={edits[content.path]}
+            setDraft={(contents) =>
+              setEdits((edits) => ({ ...edits, [content.path]: contents }))
+            }
+            canEdit={canEdit}
+            show={show[content.path] ?? defaultShowContents}
+            toggleShow={() =>
+              setShow((show) => ({
+                ...show,
+                [content.path]: !(show[content.path] ?? defaultShowContents),
+              }))
+            }
+            // Compose files: yaml unless the name says otherwise.
+            language={languageFromPath(content.path) ?? "yaml"}
+            filename={content.path}
+            write={(contents) =>
+              mutateAsync({
+                stack: stack.name,
+                file_path: content.path,
+                contents,
+              })
+            }
+            pending={isPending}
+          />
+        ))}
 
       {stack?.info?.deployed_config && notDown && (
         <Stack className="bordered-light" bdrs="md" p="xl">

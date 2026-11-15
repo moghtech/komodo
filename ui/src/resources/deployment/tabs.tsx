@@ -10,9 +10,10 @@ import { deploymentIsUp } from "@/lib/utils";
 import DeploymentConfig from "./config";
 import LogSection from "@/components/log-section";
 import TerminalSection from "@/components/terminal/section";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { Section } from "mogh_ui";
 import DeploymentTasksSection from "./tasks";
+import { useSwarmTasksTab } from "@/components/swarm/service-tasks-section";
 
 type DeploymentTabsView = "Config" | "Tasks" | "Log" | "Inspect" | "Terminals";
 
@@ -31,6 +32,13 @@ export default function DeploymentTabs({ id }: { id: string }) {
     state === undefined ||
     state === Types.DeploymentState.Unknown ||
     state === Types.DeploymentState.NotDeployed;
+
+  // The tasks are Swarm reads: Read on the Deployment isn't enough.
+  const tasksTab = useSwarmTasksTab({
+    swarmId: info?.swarm_id,
+    onSwarm: !!info?.swarm_id,
+    down: downOrUnknown,
+  });
 
   const logsDisabled = !specificLogs || downOrUnknown;
   const inspectDisabled = !specificInspect || downOrUnknown;
@@ -60,8 +68,7 @@ export default function DeploymentTabs({ id }: { id: string }) {
     {
       value: "Tasks",
       icon: ICONS.SwarmTask,
-      disabled: downOrUnknown,
-      hidden: !info?.swarm_id,
+      ...tasksTab,
       render: (selector) => (
         <DeploymentTasksSection deploymentId={id} titleOther={selector} />
       ),

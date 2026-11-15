@@ -32,11 +32,8 @@ export function useFullResourceSync(id: string) {
 export const ResourceSyncComponents: RequiredResourceComponents<
   Types.ResourceSyncConfig,
   Types.ResourceSyncInfo,
-  Types.ResourceSyncListItemInfo,
-  Types.ResourceSyncQuerySpecifics
+  Types.ResourceSyncListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListResourceSyncs", { query, limit, page }).data,
   useListItem: useResourceSync,
   useFull: useFullResourceSync,
 
@@ -166,6 +163,4 @@ export const ResourceSyncComponents: RequiredResourceComponents<
   },
 
   Config: ResourceSyncTabs,
-
-  Page: {},
 };

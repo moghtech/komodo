@@ -6,6 +6,8 @@ import { Button, ButtonProps, Combobox, ComboboxProps } from "@mantine/core";
 import { ChevronsUpDown } from "lucide-react";
 import { fmtUpperCamelcase } from "mogh_ui";
 import { useSearchCombobox } from "mogh_ui";
+import { useUser } from "@/lib/hooks";
+import { stageExecutionTypes } from "@/lib/procedure";
 
 export interface ProcedureExecutionSelectorProps extends ComboboxProps {
   type: Types.Execution["type"];
@@ -23,8 +25,11 @@ export default function ProcedureExecutionSelector({
   targetProps,
   ...comboboxProps
 }: ProcedureExecutionSelectorProps) {
-  const executionTypes = Object.keys(PROCEDURE_EXECUTIONS).filter(
-    (c) => !["None"].includes(c),
+  // Not the ones Core refuses a non admin's save with (lib/procedure.ts).
+  const admin = !!useUser().data?.admin;
+  const executionTypes = stageExecutionTypes(
+    Object.keys(PROCEDURE_EXECUTIONS),
+    admin,
   );
 
   const picker = useSearchCombobox();

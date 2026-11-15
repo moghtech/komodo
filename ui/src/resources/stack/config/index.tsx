@@ -3,12 +3,12 @@ import { linksGroup } from "@/components/config/links";
 import { WEBHOOK_SECRET_FIELD } from "@/components/webhook/secret";
 import { webhookPath } from "@/lib/webhook";
 import {
-  usePermissions,
   useRead,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
   useLocalDraft,
+  useConfigCanWrite,
 } from "@/lib/hooks";
 import { multiSelectStyles, renderOnlyFields } from "@/lib/utils";
 import { ICONS } from "@/lib/icons";
@@ -34,7 +34,7 @@ import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { ShowHideButton } from "mogh_ui";
 import SecretsSearch from "@/components/config/secrets-search";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { EnableSwitch } from "mogh_ui";
 import StackConfigFiles from "./config-files";
 import SystemCommand from "@/components/config/system-command";
@@ -81,7 +81,7 @@ export default function StackConfig({
       webhooks: true,
     },
   });
-  const { canWrite } = usePermissions({ type: "Stack", id });
+  const canWrite = useConfigCanWrite({ type: "Stack", id });
   const stack = useFullStack(id);
   const allServices =
     (stack?.info?.deployed_services ?? stack?.info?.latest_services)?.map(
@@ -93,6 +93,7 @@ export default function StackConfig({
   const [update, setUpdate] = useLocalDraft<Partial<Types.StackConfig>>({
     key: `stack-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateStack");
   const { getIntegration } = useWebhookIntegrations();
@@ -528,9 +529,9 @@ export default function StackConfig({
       fields: {
         force_recreate: {
           label: "Force Recreate",
-          hidden: !!currSwarmId,
-          description:
-            "Add '--force-recreate' to 'docker compose up', recreating the containers even when the compose config and images are unchanged. Unlike Destroy Before Deploy, the network and anonymous volumes are kept.",
+          description: currSwarmId
+            ? "Run 'docker service update --force' on every service after the deploy, restarting them (rolling) even when their spec is unchanged."
+            : "Add '--force-recreate' to 'docker compose up', recreating the containers even when the compose config and images are unchanged. Unlike Destroy Before Deploy, the network and anonymous volumes are kept.",
         },
         destroy_before_deploy: {
           label: "Destroy Before Deploy",

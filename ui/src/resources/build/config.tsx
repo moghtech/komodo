@@ -2,11 +2,11 @@ import { linksGroup } from "@/components/config/links";
 import { WEBHOOK_SECRET_FIELD } from "@/components/webhook/secret";
 import { webhookPath } from "@/lib/webhook";
 import {
-  usePermissions,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
   useLocalDraft,
+  useConfigCanWrite,
 } from "@/lib/hooks";
 import {
   Config,
@@ -23,7 +23,7 @@ import { Button, Group, Select, Stack, Text } from "@mantine/core";
 import { ICONS } from "@/lib/icons";
 import ImageRegistryConfig from "@/components/config/image-registry-config";
 import SystemCommand from "@/components/config/system-command";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import SecretsSearch from "@/components/config/secrets-search";
 import { Link } from "react-router-dom";
 import AddExtraArg from "@/components/config/add-extra-arg";
@@ -75,13 +75,14 @@ export default function BuildConfig({
       webhooks: true,
     },
   });
-  const { canWrite } = usePermissions({ type: "Build", id });
+  const canWrite = useConfigCanWrite({ type: "Build", id });
   const build = useFullBuild(id);
   const config = build?.config;
   const name = build?.name;
   const [update, setUpdate] = useLocalDraft<Partial<Types.BuildConfig>>({
     key: `build-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateBuild");
   const { getIntegration } = useWebhookIntegrations();

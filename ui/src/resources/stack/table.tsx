@@ -6,7 +6,7 @@ import ResourceLink from "@/resources/link";
 import { StackComponents } from ".";
 import TableTags from "@/components/tags/table";
 import FileSource from "@/components/file-source";
-import StackUpdateAvailable from "./update-available";
+import { StackUpdateAvailableBadge } from "./update-available";
 
 const SORT_KEYS = ["Name", "Source", "Host", "State"];
 
@@ -39,7 +39,7 @@ export default function StackTable({
             return (
               <Group wrap="nowrap">
                 <ResourceLink type="Stack" id={row.original.id} />
-                <StackUpdateAvailable id={row.original.id} small />
+                <StackUpdateAvailableBadge id={row.original.id} />
               </Group>
             );
           },

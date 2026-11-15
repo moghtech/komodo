@@ -1,4 +1,4 @@
-import { usePermissions, useWrite, useLocalDraft } from "@/lib/hooks";
+import { useWrite, useLocalDraft, useConfigCanWrite } from "@/lib/hooks";
 import { Config } from "mogh_ui";
 import { Types } from "komodo_client";
 import AlerterConfigEndpoint from "./endpoint";
@@ -8,12 +8,13 @@ import ConfigMaintenanceWindows from "@/components/maintenance-windows";
 import { useFullAlerter } from "..";
 
 export default function AlerterConfig({ id }: { id: string }) {
-  const { canWrite } = usePermissions({ type: "Alerter", id });
+  const canWrite = useConfigCanWrite({ type: "Alerter", id });
   const config = useFullAlerter(id)?.config;
   const { mutateAsync } = useWrite("UpdateAlerter");
   const [update, setUpdate] = useLocalDraft<Partial<Types.AlerterConfig>>({
     key: `alerter-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
 
   if (!config) return null;

@@ -13,6 +13,7 @@ import { ResourceSyncComponents } from "./sync";
 import { BuilderComponents } from "./builder";
 import { AlerterComponents } from "./alerter";
 import { BoxProps, TableProps } from "@mantine/core";
+import { RESOURCE_TARGETS } from "@/lib/targets";
 
 export type UsableResourceTarget = Exclude<
   Types.ResourceTarget,
@@ -20,19 +21,9 @@ export type UsableResourceTarget = Exclude<
 >;
 export type UsableResource = Exclude<Types.ResourceTarget["type"], "System">;
 
-export const RESOURCE_TARGETS = [
-  "Server",
-  "Swarm",
-  "Stack",
-  "Deployment",
-  "Build",
-  "Repo",
-  "Procedure",
-  "Action",
-  "Builder",
-  "Alerter",
-  "ResourceSync",
-] as const;
+// Kept in lib/targets.ts (no `@/` imports), where the node tests check
+// the list against the generated types.
+export { RESOURCE_TARGETS, isResourceType } from "@/lib/targets";
 
 export const SETTINGS_RESOURCES: UsableResource[] = ["Builder", "Alerter"];
 
@@ -74,13 +65,7 @@ export interface RequiredResourceComponents<
   Config = ResourceTypeDependent,
   Info = ResourceTypeDependent,
   ListItemInfo = ResourceTypeDependent,
-  ResourceQuerySpecifics = ResourceTypeDependent,
 > {
-  useList: (
-    query?: Types.ResourceQuery<ResourceQuerySpecifics>,
-    limit?: number,
-    page?: number,
-  ) => Types.ResourceListItem<ListItemInfo>[] | undefined;
   useListItem: (
     id: string | undefined,
     useName?: boolean,
@@ -95,9 +80,6 @@ export interface RequiredResourceComponents<
 
   /** Header for individual resource pages */
   ResourcePageHeader: IdComponent;
-
-  /** Alternate summary card for use in dashboard */
-  DashboardSummary?: React.FC;
 
   /** New resource button / dialog */
   New: React.FC<{
@@ -142,7 +124,4 @@ export interface RequiredResourceComponents<
 
   /** Execution buttons */
   Executions: { [action: string]: IdComponent };
-
-  /** Resource specific sections */
-  Page: { [section: string]: IdComponent };
 }

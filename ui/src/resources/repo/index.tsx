@@ -32,11 +32,8 @@ export function useFullRepo(id: string) {
 export const RepoComponents: RequiredResourceComponents<
   Types.RepoConfig,
   Types.RepoInfo,
-  Types.RepoListItemInfo,
-  Types.RepoQuerySpecifics
+  Types.RepoListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListRepos", { query, limit, page }).data,
   useListItem: useRepo,
   useFull: useFullRepo,
 
@@ -166,6 +163,4 @@ export const RepoComponents: RequiredResourceComponents<
   },
 
   Config: RepoTabs,
-
-  Page: {},
 };

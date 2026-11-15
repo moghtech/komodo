@@ -30,11 +30,8 @@ export function useFullProcedure(id: string) {
 export const ProcedureComponents: RequiredResourceComponents<
   Types.ProcedureConfig,
   undefined,
-  Types.ProcedureListItemInfo,
-  Types.ProcedureQuerySpecifics
+  Types.ProcedureListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListProcedures", { query, limit, page }).data,
   useListItem: useProcedure,
   useFull: useFullProcedure,
 
@@ -100,6 +97,4 @@ export const ProcedureComponents: RequiredResourceComponents<
   },
 
   Config: ProcedureConfig,
-
-  Page: {},
 };

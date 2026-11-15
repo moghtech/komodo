@@ -1,6 +1,7 @@
 import { ReactNode } from "react";
 import { useServerDockerSearch } from ".";
 import { useDockerSelectionState, useRead } from "@/lib/hooks";
+import { dockerSelectKey } from "@/lib/docker-selection";
 import DockerBatchExecutions from "@/components/docker/batch-executions";
 import { filterBySplit } from "mogh_ui";
 import { Section } from "mogh_ui";
@@ -18,10 +19,14 @@ export default function ServerVolumes({
   titleOther: ReactNode;
 }) {
   const [search, setSearch] = useServerDockerSearch();
-  const selectionState = useDockerSelectionState("Volume");
   const volumes =
     useRead("ListVolumes", { server: id }, { refetchInterval: 10_000 }).data ??
     [];
+  // This Server's rows only (lib/docker-selection.ts).
+  const selectionState = useDockerSelectionState(
+    "Volume",
+    volumes.map(({ name }) => dockerSelectKey(id, name)),
+  );
 
   const allInUse = volumes.every((volume) => volume.in_use);
 
@@ -43,7 +48,7 @@ export default function ServerVolumes({
         tableKey="server-volumes"
         data={filtered}
         selectOptions={{
-          selectKey: ({ name }) => `${id} ${name}`,
+          selectKey: ({ name }) => dockerSelectKey(id, name),
           state: selectionState,
         }}
         columns={[

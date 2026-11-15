@@ -1,10 +1,10 @@
 import { runWebhookGroup, scheduleGroup } from "@/components/config/run-groups";
 import {
-  usePermissions,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
   useLocalDraft,
+  useConfigCanWrite,
 } from "@/lib/hooks";
 import { Config } from "mogh_ui";
 import { Types } from "komodo_client";
@@ -37,13 +37,14 @@ export function defaultEnabledExecution(): Types.EnabledExecution {
 
 export default function ProcedureConfig({ id }: { id: string }) {
   const [branch, setBranch] = useState("main");
-  const { canWrite } = usePermissions({ type: "Procedure", id });
+  const canWrite = useConfigCanWrite({ type: "Procedure", id });
   const procedure = useFullProcedure(id);
   const config = procedure?.config;
   const name = procedure?.name;
   const [update, setUpdate] = useLocalDraft<Partial<Types.ProcedureConfig>>({
     key: `procedure-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateProcedure");
   const { integrations } = useWebhookIntegrations();

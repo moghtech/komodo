@@ -1,15 +1,21 @@
-import { MonacoEditor } from "mogh_ui";
-import { usePermissions, useRead, useWrite, useLocalDraft } from "@/lib/hooks";
+import { MonacoEditor } from "@/components/monaco-editor";
+import {
+  useRead,
+  useWrite,
+  useLocalDraft,
+  useConfigCanWrite,
+} from "@/lib/hooks";
 import { Config, ConfigList } from "mogh_ui";
 import { Types } from "komodo_client";
 
 export default function AwsBuilderConfig({ id }: { id: string }) {
-  const { canWrite } = usePermissions({ type: "Builder", id });
+  const canWrite = useConfigCanWrite({ type: "Builder", id });
   const config = useRead("GetBuilder", { builder: id }).data?.config
     ?.params as Types.AwsBuilderConfig;
   const [update, setUpdate] = useLocalDraft<Partial<Types.AwsBuilderConfig>>({
     key: `aws-builder-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateBuilder");
   if (!config) return null;

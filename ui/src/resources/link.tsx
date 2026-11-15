@@ -1,11 +1,17 @@
 import { usableResourcePath } from "@/lib/utils";
-import { ResourceComponents, UsableResource } from ".";
+import { ResourceComponents, UsableResource, isResourceType } from ".";
 import { Group, GroupProps, Text, TextProps } from "@mantine/core";
 import { Link } from "react-router-dom";
 import { TemplateMarker } from "@/components/template-marker";
+import { ICONS } from "@/lib/icons";
+import { Types } from "komodo_client";
 
 export interface ResourceLinkProps extends TextProps {
-  type: UsableResource;
+  /**
+   * Any target type: System (eg. an alert / update target) shows as
+   * plain "System", another type that is no resource as nothing.
+   */
+  type: Types.ResourceTarget["type"];
   id: string;
   onClick?: () => void;
   noColor?: boolean;
@@ -15,7 +21,27 @@ export interface ResourceLinkProps extends TextProps {
   useName?: boolean;
 }
 
-export default function ResourceLink({
+export default function ResourceLink(props: ResourceLinkProps) {
+  // The components are looked up by type, and the lookup of a type
+  // that is no resource crashed the whole page while rendering (the
+  // Alerts page once a System alert was listed).
+  if (isResourceType(props.type)) {
+    return <UsableResourceLink {...props} type={props.type} />;
+  }
+  return props.type === "System" ? <SystemTarget /> : null;
+}
+
+/** A System target (not a resource, so no link), as the tables show it. */
+export function SystemTarget({ label }: { label?: string }) {
+  return (
+    <Group gap="xs" wrap="nowrap">
+      <ICONS.System size="1rem" />
+      <Text style={{ textWrap: "nowrap" }}>{label ?? "System"}</Text>
+    </Group>
+  );
+}
+
+function UsableResourceLink({
   type,
   id,
   onClick,
@@ -24,7 +50,7 @@ export default function ResourceLink({
   iconSize,
   useName,
   ...textProps
-}: ResourceLinkProps) {
+}: ResourceLinkProps & { type: UsableResource }) {
   const RC = ResourceComponents[type];
   const resource = RC.useListItem(id, useName);
   // The resource page shows its resource by id: link to the id also

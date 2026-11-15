@@ -3,17 +3,22 @@ import { linksField } from "@/components/config/links";
 import {
   useListItem,
   useLocalDraft,
-  usePermissions,
   useRead,
   useWrite,
+  useConfigCanWrite,
 } from "@/lib/hooks";
-import { Config, ConfigItem, ConfigSwitch } from "mogh_ui";
+import {
+  Config,
+  ConfigItem,
+  ConfigNumberInput,
+  ConfigSwitch,
+} from "mogh_ui";
 import { Group, Stack, Text } from "@mantine/core";
 import { Types } from "komodo_client";
 import { AccountSelectorConfig } from "@/components/config/account-selector";
 import { extractRegistryDomain } from "@/lib/utils";
 import DeploymentImageConfig from "./image";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import DeploymentNetworkSelector from "./network";
 import SecretsSearch from "@/components/config/secrets-search";
 import DeploymentRestartSelector from "./restart";
@@ -24,6 +29,9 @@ import { TerminationSignal, TerminationTimeout } from "./termination";
 import { ReactNode } from "react";
 import { useFullDeployment } from "..";
 
+/** Core's `replicas` is an i32. */
+const MAX_REPLICAS = 2_147_483_647;
+
 export default function DeploymentConfig({
   id,
   titleOther,
@@ -31,12 +39,13 @@ export default function DeploymentConfig({
   id: string;
   titleOther?: ReactNode;
 }) {
-  const { canWrite } = usePermissions({ type: "Deployment", id });
+  const canWrite = useConfigCanWrite({ type: "Deployment", id });
   const config = useFullDeployment(id)?.config;
   const swarmsExist = useRead("ListSwarms", {}).data?.length ? true : false;
   const [update, setUpdate] = useLocalDraft<Partial<Types.DeploymentConfig>>({
     key: `deployment-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateDeployment");
   // The attached Build (for its registry domain), not every Build.
@@ -153,6 +162,32 @@ export default function DeploymentConfig({
                   </ConfigItem>
                 )),
               links: linksField<Types.DeploymentConfig>(disabled),
+            },
+          },
+          {
+            label: "Replicas",
+            hidden: !currSwarmId,
+            labelHidden: true,
+            fields: {
+              // Periphery creates the Swarm service with `--replicas`,
+              // so a hand scaled service goes back to it on redeploy.
+              replicas: (value, set) => (
+                <ConfigItem
+                  label="Replicas"
+                  description="The number of tasks the Swarm service runs, unless Extra Args set '--replicas' or a global '--mode'."
+                >
+                  <ConfigNumberInput
+                    w={160}
+                    value={value}
+                    onValueChange={(replicas) => set({ replicas })}
+                    min={0}
+                    max={MAX_REPLICAS}
+                    allowDecimal={false}
+                    aria-label="Replicas"
+                    disabled={disabled}
+                  />
+                </ConfigItem>
+              ),
             },
           },
           {

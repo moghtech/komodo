@@ -1,6 +1,7 @@
 import {
   useExecute,
   useInvalidate,
+  useInvalidateActionStateAfter,
   usePermissions,
   useRead,
   useWrite,
@@ -10,14 +11,11 @@ import { ICONS } from "@/lib/icons";
 import { ConfirmButton } from "mogh_ui";
 import { useFullResourceSync } from ".";
 import { useResourceSyncTabsView } from "./hooks";
+import { resourceSyncNoChanges } from "@/lib/utils";
 import {
-  EXECUTION_ACTION_STATE_REQUERY_MS,
-  resourceSyncNoChanges,
-} from "@/lib/utils";
-import {
-  emptyDeleteRefused,
   fileContentsEmpty,
-  syncFilesDeclareNothing,
+  syncExecuteView,
+  syncFilesHidden,
 } from "@/lib/sync";
 import { sanitizeOnlySpan } from "@/lib/log-html";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
@@ -48,21 +46,22 @@ export function RefreshSync({ id }: { id: string }) {
 }
 
 export function ExecuteSync({ id }: { id: string }) {
-  const invalidate = useInvalidate();
-  const { mutateAsync: execute, isPending } = useExecute("RunSync", {
-    onSuccess: () =>
-      setTimeout(
-        () => invalidate(["GetResourceSyncActionState"]),
-        EXECUTION_ACTION_STATE_REQUERY_MS,
-      ),
-  });
+  const { mutateAsync: execute, isPending } = useExecute(
+    "RunSync",
+    useInvalidateActionStateAfter("GetResourceSyncActionState"),
+  );
   const syncing = useRead(
     "GetResourceSyncActionState",
     { sync: id },
     { refetchInterval: 5_000 },
   ).data?.syncing;
   const sync = useFullResourceSync(id);
-  const { view } = useResourceSyncTabsView(sync);
+  // Core hides the files from a user who may run the sync but not read
+  // them (Execute without Write or Inspect): their emptied list must not
+  // read as "the files declare nothing" (see lib/sync.ts).
+  const { level, specific } = usePermissions({ type: "ResourceSync", id });
+  const filesHidden = syncFilesHidden(level, specific);
+  const { view } = useResourceSyncTabsView(sync, filesHidden);
 
   if (view !== "Execute" || !sync) {
     return null;
@@ -73,22 +72,11 @@ export function ExecuteSync({ id }: { id: string }) {
   // refuses its delete pass, and its pending error says why, shown in
   // place of the button. Allowed to delete everything
   // (`allow_empty_delete`), the button runs it, after its confirm.
-  if (emptyDeleteRefused(sync)) {
+  const executeView = syncExecuteView(sync, filesHidden);
+  if (executeView === "refused") {
     return <EmptyDeleteRefused error={sync.info?.pending_error} />;
   }
-
-  if (
-    (resourceSyncNoChanges(sync) && !sync.info?.pending_deploys?.length) ||
-    !sync.info?.remote_contents
-  ) {
-    return null;
-  }
-
-  // Without deletes, files which declare nothing change nothing.
-  if (
-    syncFilesDeclareNothing(sync.info.remote_contents) &&
-    !sync.config?.allow_empty_delete
-  ) {
+  if (executeView === "none") {
     return null;
   }
 

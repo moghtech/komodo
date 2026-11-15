@@ -1,16 +1,14 @@
 import {
   useExecute,
-  useInvalidate,
+  useInvalidateActionStateAfter,
   useIsCancelling,
   useRead,
 } from "@/lib/hooks";
 import { useProcedure } from ".";
 import { RunWithCancel } from "@/components/runnable";
 import { Types } from "komodo_client";
-import { EXECUTION_ACTION_STATE_REQUERY_MS } from "@/lib/utils";
 
 export function RunProcedure({ id }: { id: string }) {
-  const invalidate = useInvalidate();
   const running = useRead(
     "GetProcedureActionState",
     { procedure: id },
@@ -18,23 +16,11 @@ export function RunProcedure({ id }: { id: string }) {
   ).data?.running;
   const { mutateAsync: run, isPending: runPending } = useExecute(
     "RunProcedure",
-    {
-      onSuccess: () =>
-        setTimeout(
-          () => invalidate(["GetProcedureActionState"]),
-          EXECUTION_ACTION_STATE_REQUERY_MS,
-        ),
-    },
+    useInvalidateActionStateAfter("GetProcedureActionState"),
   );
   const { mutateAsync: cancel, isPending: cancelPending } = useExecute(
     "CancelProcedure",
-    {
-      onSuccess: () =>
-        setTimeout(
-          () => invalidate(["GetProcedureActionState"]),
-          EXECUTION_ACTION_STATE_REQUERY_MS,
-        ),
-    },
+    useInvalidateActionStateAfter("GetProcedureActionState"),
   );
   const procedure = useProcedure(id);
   const cancelling = useIsCancelling(

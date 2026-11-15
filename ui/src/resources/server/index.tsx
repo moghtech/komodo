@@ -1,3 +1,4 @@
+import { serverVersionMismatch } from "@/lib/server-version";
 import { serverStateIntention } from "@/lib/color";
 import { useExecute, useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
@@ -42,11 +43,8 @@ export function useFullServer(id: string | undefined) {
 export const ServerComponents: RequiredResourceComponents<
   Types.ServerConfig,
   Types.ServerInfo,
-  Types.ServerListItemInfo,
-  Types.ServerQuerySpecifics
+  Types.ServerListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListServers", { query, limit, page }).data,
   useListItem: useServer,
   useFull: useFullServer,
 
@@ -111,8 +109,7 @@ export const ServerComponents: RequiredResourceComponents<
         hexColorByIntention(
           serverStateIntention(
             state,
-            (info.version && coreVersion && info.version !== coreVersion) ||
-              false,
+            serverVersionMismatch(coreVersion, info.version),
           ),
         );
     return <ICONS.Server size={size} color={color} />;
@@ -121,21 +118,16 @@ export const ServerComponents: RequiredResourceComponents<
   ResourcePageHeader: ({ id }) => {
     const coreVersion = useRead("GetVersion", {}).data?.version;
     const server = useServer(id);
-    const versionMismatch =
-      !!coreVersion &&
-      !!server?.info.version &&
-      coreVersion !== server.info.version;
+    const versionMismatch = serverVersionMismatch(
+      coreVersion,
+      server?.info.version,
+    );
     return (
       <ResourceHeader
         type="Server"
         id={id}
         resource={server}
-        intent={serverStateIntention(
-          server?.info.state,
-          !!coreVersion &&
-            !!server?.info.version &&
-            coreVersion !== server.info.version,
-        )}
+        intent={serverStateIntention(server?.info.state, versionMismatch)}
         icon={ICONS.Server}
         name={server?.name}
         state={
@@ -156,7 +148,7 @@ export const ServerComponents: RequiredResourceComponents<
         text={info?.state}
         intent={serverStateIntention(
           info?.state,
-          !!coreVersion && !!info?.version && coreVersion !== info.version,
+          serverVersionMismatch(coreVersion, info?.version),
         )}
       />
     );
@@ -457,6 +449,4 @@ export const ServerComponents: RequiredResourceComponents<
   },
 
   Config: ServerTabs,
-
-  Page: {},
 };

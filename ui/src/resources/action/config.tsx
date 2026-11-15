@@ -3,14 +3,14 @@ import { Anchor, Group, Select, Stack, Text } from "@mantine/core";
 import { useState } from "react";
 import { Types } from "komodo_client";
 import {
-  usePermissions,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
   useLocalDraft,
+  useConfigCanWrite,
 } from "@/lib/hooks";
 import { fmtSnakeCaseToUpperSpaceCase } from "mogh_ui";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { Config } from "mogh_ui";
 import ActionLastRun from "./last-run";
 import SecretsSearch from "@/components/config/secrets-search";
@@ -28,13 +28,14 @@ const ACTION_RUN_VALUES = [
 
 export default function ActionConfig({ id }: { id: string }) {
   const [branch, setBranch] = useState("main");
-  const { canWrite } = usePermissions({ type: "Action", id });
+  const canWrite = useConfigCanWrite({ type: "Action", id });
   const action = useFullAction(id);
   const config = action?.config;
   const name = action?.name;
   const [update, setUpdate] = useLocalDraft<Partial<Types.ActionConfig>>({
     key: `action-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateAction");
   const { integrations } = useWebhookIntegrations();

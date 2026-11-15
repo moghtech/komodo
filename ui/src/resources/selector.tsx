@@ -16,6 +16,10 @@ import { SearchPicker, pickerTargetProps } from "mogh_ui";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { useRead } from "@/lib/hooks";
+import {
+  SELECTOR_LIMIT,
+  resourceSelectorParams,
+} from "@/lib/resource-options";
 
 export interface ResourceSelectorProps extends ComboboxProps {
   type: UsableResource;
@@ -62,12 +66,13 @@ export default function ResourceSelector({
   const Components = ResourceComponents[type];
   const selectedResource = Components.useListItem(selected);
 
+  // The `state` filter goes to Core where the query takes it, and
+  // enough rows come to leave 10 after the filters here
+  // (lib/resource-options.ts): filtering the first 10 rows could leave
+  // none while matching resources existed.
   const { data: __resources } = useRead(
     `List${type}s`,
-    {
-      query: { templates, terms },
-      limit: 10,
-    },
+    resourceSelectorParams(type, { templates, terms }, { state, excludeIds }),
     // Keep the previous options visible while the
     // next search fetches, to prevent flashing.
     { placeholderData: keepPreviousData },
@@ -75,12 +80,14 @@ export default function ResourceSelector({
 
   const resources = useMemo(
     (): Types.ResourceListItem<unknown>[] =>
-      __resources?.filter(
-        (r) =>
-          // Only the infos of some resource types have a state.
-          (!state || (r.info as { state?: unknown }).state === state) &&
-          (!excludeIds || r.id === selected || !excludeIds?.includes(r.id)),
-      ) ?? [],
+      __resources
+        ?.filter(
+          (r) =>
+            // Only the infos of some resource types have a state.
+            (!state || (r.info as { state?: unknown }).state === state) &&
+            (!excludeIds || r.id === selected || !excludeIds?.includes(r.id)),
+        )
+        .slice(0, SELECTOR_LIMIT) ?? [],
     [__resources, state, excludeIds, selected],
   );
 
