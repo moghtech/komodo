@@ -26,7 +26,6 @@ impl PeripheryConnectionArgs<'_> {
   pub async fn spawn_client_connection(
     self,
     id: String,
-    insecure: bool,
   ) -> anyhow::Result<PeripheryClient> {
     let Some(address) = self.address else {
       return Err(anyhow!(
@@ -39,6 +38,7 @@ impl PeripheryConnectionArgs<'_> {
       AddressConnectionIdentifiers::extract(&address)?;
     let query = core_connection_query()?;
     let endpoint = format!("{address}/?{query}");
+    let insecure = self.insecure_tls();
 
     let (connection, mut receiver) =
       periphery_connections().insert(id.clone(), self).await;

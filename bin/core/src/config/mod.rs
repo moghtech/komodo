@@ -10,7 +10,10 @@ use std::{
 use anyhow::Context;
 use colored::Colorize;
 use komodo_client::entities::config::core::CoreConfig;
-use mogh_config::{ConfigLoader, EnvSource};
+use mogh_config::{
+  ConfigLoader, EnvSource, Loaded, LoaderEnv, LoaderSettings,
+  UnknownKey,
+};
 use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
 
 mod env;
@@ -145,12 +148,16 @@ const INCLUDE_FILE_NAME: &str = ".kcoreinclude";
 /// variable which doesn't is an error naming it, never a value in
 /// them (mogh_config): Core doesn't start without the settings they
 /// hold, eg. a 'disable_user_registration' or 'trusted_proxies'.
+///
+/// A key of a config file no config field takes (a typo, a renamed
+/// or removed field) is returned beside the config, for Core to log
+/// once its logger is up ([log_unknown_config_keys]).
 fn load_config_files(
   paths: &[&Path],
   keywords: &[&str],
-  loader: &env::LoaderEnv,
+  loader: &LoaderSettings,
   env: &EnvSource,
-) -> mogh_config::Result<CoreConfig> {
+) -> mogh_config::Result<Loaded<CoreConfig>> {
   ConfigLoader {
     paths,
     match_wildcards: keywords,
@@ -159,40 +166,71 @@ fn load_config_files(
     extend_array: loader.extend_config_arrays,
     debug_print: loader.config_debug,
   }
-  .load_with_env(env)
+  .load_with_env_reporting(env)
 }
 
-/// The settings of the config loading, from `vars` (the environment).
-fn loader_env(
-  vars: Vec<(OsString, OsString)>,
-) -> mogh_config::Result<env::LoaderEnv> {
-  ConfigLoader {
-    paths: &[],
-    match_wildcards: &[],
-    include_file_name: "",
-    merge_nested: true,
-    extend_array: false,
-    debug_print: false,
-  }
-  .load_with_env(&env::loader_env_source().with_vars(vars))
+/// The variables of the config loading itself, read from the
+/// environment before the config files (they say which files), the
+/// table every app of mogh_config reads ([LoaderEnv]):
+///
+/// - `KOMODO_CONFIG_PATHS` (or `KOMODO_CONFIG_PATH`): the config
+///   files or directories, merged in order (later ones override
+///   earlier ones). Default: `/config`, which in the image holds the
+///   bundled default config (`/config/.default.config.toml`). Blank
+///   loads no file: the defaults, with the environment.
+/// - `KOMODO_CONFIG_KEYWORDS` (or `KOMODO_CONFIG_KEYWORD`): the files
+///   of the config directories which are loaded, those whose whole
+///   name matches one of these wildcard patterns. Default:
+///   `*config.*`.
+/// - `KOMODO_MERGE_NESTED_CONFIG`, `KOMODO_EXTEND_CONFIG_ARRAYS`:
+///   merge nested config objects / extend arrays across the config
+///   files. Default: `true`.
+/// - `KOMODO_CONFIG_DEBUG`: print which files and variables the config
+///   is loaded from.
+fn loader_env() -> LoaderEnv {
+  LoaderEnv::new("KOMODO_")
+    .default_paths(["/config"])
+    .allow_empty_paths()
 }
 
 pub fn core_config() -> &'static CoreConfig {
   static CORE_CONFIG: OnceLock<CoreConfig> = OnceLock::new();
   CORE_CONFIG.get_or_init(|| {
-    load_core_config(std::env::vars_os().collect()).unwrap_or_else(
-      |e| panic!("Failed to load the Core config | {e:#}"),
-    )
+    let (config, unknown_keys) =
+      load_core_config(std::env::vars_os().collect()).unwrap_or_else(
+        |e| panic!("Failed to load the Core config | {e:#}"),
+      );
+    let _ = UNKNOWN_CONFIG_KEYS.set(unknown_keys);
+    config
   })
+}
+
+/// The keys of the config files no config field takes, found when
+/// [core_config] loaded. The config sets up the logger, so they are
+/// logged after it ([log_unknown_config_keys]).
+static UNKNOWN_CONFIG_KEYS: OnceLock<Vec<UnknownKey>> =
+  OnceLock::new();
+
+/// Warns about each key of the config files no config field takes
+/// (a typo such as `disable_user_registraton`, a field renamed or
+/// removed), naming the file and the key, never the value: the
+/// setting it was meant for has its default. Called once logging is
+/// set up.
+pub fn log_unknown_config_keys() {
+  for key in UNKNOWN_CONFIG_KEYS.get().into_iter().flatten() {
+    warn!("{key}");
+  }
 }
 
 /// Core's config: the config files at KOMODO_CONFIG_PATHS, with the
 /// variables of `vars` (the process environment) over them, see
-/// [env::core_env_source].
+/// [env::core_env_source], and the keys of the config files no
+/// config field takes ([UnknownKey]).
 fn load_core_config(
   vars: Vec<(OsString, OsString)>,
-) -> anyhow::Result<CoreConfig> {
-  let loader = loader_env(vars.clone())?;
+) -> anyhow::Result<(CoreConfig, Vec<UnknownKey>)> {
+  env::refuse_short_raw_key_file(&vars)?;
+  let loader = loader_env().read_vars(vars.clone())?;
   if loader.config_paths.is_empty() {
     println!(
       "{}: No config paths found, using the default config with the environment",
@@ -216,7 +254,11 @@ fn load_core_config(
     .iter()
     .map(String::as_str)
     .collect::<Vec<_>>();
-  let mut config = load_config_files(
+  let Loaded {
+    mut config,
+    unknown_keys,
+    ..
+  } = load_config_files(
     &paths,
     &keywords,
     &loader,
@@ -237,7 +279,7 @@ fn load_core_config(
     .map(|host| host.trim().to_string())
     .filter(|host| !host.is_empty())
     .collect();
-  Ok(config)
+  Ok((config, unknown_keys))
 }
 
 #[cfg(test)]
@@ -276,7 +318,9 @@ mod tests {
   #[test]
   fn config_files_which_do_not_parse_fail_the_load() {
     let dir = TestDir::new("unloadable");
-    let loader = loader_env(Vec::new()).unwrap();
+    let loader = loader_env()
+      .read_vars(Vec::<(OsString, OsString)>::new())
+      .unwrap();
     let env =
       env::core_env_source().with_vars(Vec::<(&str, &str)>::new());
     dir.write(".default.config.toml", "title = \"Komodo\"");
@@ -345,7 +389,7 @@ mod tests {
       env.extend(
         vars.iter().map(|(name, value)| (name.into(), value.into())),
       );
-      load_core_config(env).unwrap_or_else(|e| panic!("{e:#}"))
+      load_core_config(env).unwrap_or_else(|e| panic!("{e:#}")).0
     };
     let config = load("", &[]);
     assert_eq!(config.init_admin_signing_key, None);
@@ -389,6 +433,102 @@ mod tests {
     );
     let config = load("", &[("KOMODO_INIT_ADMIN_SIGNING_KEY", " ")]);
     assert_eq!(config.init_admin_signing_key, None);
+  }
+
+  /// The config template the image ships (config/core.config.toml,
+  /// `/config/.default.config.toml` in the image) holds no key Core
+  /// doesn't take, loaded as Core loads it (D-L9); a typo in a config
+  /// file is reported, naming the file and the key, never the value
+  /// (it was dropped silently, then printed by mogh_config before
+  /// the logger ran).
+  #[test]
+  fn config_file_keys_core_does_not_take_are_reported() {
+    let dir = TestDir::new("unknown_keys");
+    let template =
+      include_str!("../../../../config/core.config.toml");
+    dir.write(".default.config.toml", template);
+    let load = || {
+      load_core_config(vec![(
+        OsString::from("KOMODO_CONFIG_PATHS"),
+        OsString::from(dir.0.as_os_str()),
+      )])
+      .unwrap_or_else(|e| panic!("{e:#}"))
+    };
+    let (_, unknown_keys) = load();
+    assert!(unknown_keys.is_empty(), "{unknown_keys:#?}");
+
+    let file = dir.write(
+      "config.toml",
+      "disable_user_registraton = true
+       oidc_enabeld = true
+       [database]
+       pasword = \"hunter2\"
+",
+    );
+    let (config, unknown_keys) = load();
+    assert!(!config.disable_user_registration);
+    let mut unknown = unknown_keys
+      .iter()
+      .map(|key| (key.file.as_path(), key.path.as_str()))
+      .collect::<Vec<_>>();
+    unknown.sort();
+    assert_eq!(
+      unknown,
+      [
+        (file.as_path(), "database.pasword"),
+        (file.as_path(), "disable_user_registraton"),
+        (file.as_path(), "oidc.enabeld"),
+      ]
+    );
+    for key in &unknown_keys {
+      let line = key.to_string();
+      assert!(line.contains("is no config field"), "{line}");
+      assert!(!line.contains("hunter2"), "{line}");
+    }
+  }
+
+  /// Core's security headers default to mogh_server's (D-L11):
+  /// `X-XSS-Protection: 0` (it was `1; mode=block`, which Core
+  /// set itself over the lib's default), and the config template
+  /// states that default.
+  #[test]
+  fn security_header_defaults_are_mogh_servers() {
+    use mogh_server::ServerConfig;
+    struct LibDefaults;
+    impl ServerConfig for LibDefaults {
+      fn port(&self) -> u16 {
+        0
+      }
+    }
+    let config = CoreConfig::default();
+    let core = &config;
+    assert_eq!(core.x_xss_protection(), "0");
+    for (core, lib) in [
+      (core.x_xss_protection(), LibDefaults.x_xss_protection()),
+      (
+        core.x_content_type_options(),
+        LibDefaults.x_content_type_options(),
+      ),
+      (core.x_frame_options(), LibDefaults.x_frame_options()),
+      (core.referrer_policy(), LibDefaults.referrer_policy()),
+      (
+        core.content_security_policy(),
+        LibDefaults.content_security_policy(),
+      ),
+    ] {
+      assert_eq!(core, lib);
+    }
+    let dir = TestDir::new("security_headers");
+    dir.write(
+      ".default.config.toml",
+      include_str!("../../../../config/core.config.toml"),
+    );
+    let (template, _) = load_core_config(vec![(
+      OsString::from("KOMODO_CONFIG_PATHS"),
+      OsString::from(dir.0.as_os_str()),
+    )])
+    .unwrap();
+    assert_eq!(template.x_xss_protection, "0");
   }
 
   #[test]

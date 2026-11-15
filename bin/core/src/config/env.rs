@@ -7,87 +7,33 @@
 //! warning when the current name is set too), errors naming the
 //! variable and never its value.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
 
+use anyhow::anyhow;
 use komodo_client::entities::config::core::CoreConfig;
 use mogh_config::EnvSource;
-use serde::Deserialize;
-
-/// The settings of the config loading itself, read from the
-/// environment before the config files (they say which files).
-#[derive(Debug, Deserialize)]
-pub(super) struct LoaderEnv {
-  /// `KOMODO_CONFIG_PATHS` (or `KOMODO_CONFIG_PATH`): the config
-  /// files or directories, merged in order (later ones override
-  /// earlier ones). Default: `/config`, which in the image holds the
-  /// bundled default config (`/config/.default.config.toml`). Blank
-  /// loads no file: the defaults, with the environment.
-  #[serde(default = "default_config_paths")]
-  pub config_paths: Vec<PathBuf>,
-  /// `KOMODO_CONFIG_KEYWORDS` (or `KOMODO_CONFIG_KEYWORD`): the
-  /// files of the config directories which are loaded, those whose
-  /// whole name matches one of these wildcard patterns (`*` matches
-  /// any sequence, `?` one character). Default: `*config.*`, which
-  /// matches eg. `config.toml` and `core.config.yaml`, but not
-  /// `config_a.toml`.
-  #[serde(default = "default_config_keywords")]
-  pub config_keywords: Vec<String>,
-  /// `KOMODO_MERGE_NESTED_CONFIG`: merge nested config objects (eg.
-  /// secrets, providers) across the config files. Default: `true`.
-  #[serde(default = "default_true")]
-  pub merge_nested_config: bool,
-  /// `KOMODO_EXTEND_CONFIG_ARRAYS`: extend config arrays across the
-  /// config files. Default: `true`.
-  #[serde(default = "default_true")]
-  pub extend_config_arrays: bool,
-  /// `KOMODO_CONFIG_DEBUG`: print which files and variables the
-  /// config is loaded from.
-  #[serde(default)]
-  pub config_debug: bool,
-}
-
-fn default_config_paths() -> Vec<PathBuf> {
-  vec![PathBuf::from("/config")]
-}
-
-fn default_config_keywords() -> Vec<String> {
-  vec![String::from("*config.*")]
-}
-
-fn default_true() -> bool {
-  true
-}
-
-/// The variables of [LoaderEnv].
-pub(super) fn loader_env_source() -> EnvSource {
-  EnvSource::new("KOMODO_")
-    .fields([
-      "config_paths",
-      "config_keywords",
-      "merge_nested_config",
-      "extend_config_arrays",
-      "config_debug",
-    ])
-    .alias("KOMODO_CONFIG_PATH", "KOMODO_CONFIG_PATHS")
-    .alias("KOMODO_CONFIG_KEYWORD", "KOMODO_CONFIG_KEYWORDS")
-    // Blank: no config file at all, rather than the default path.
-    .allow_empty(["KOMODO_CONFIG_PATHS"])
-}
-
-/// The variables named otherwise than after their field: the OAuth
-/// client credentials, whose fields were `id` / `secret` when the
-/// variables were named.
-const VARS: [(&str, &str); 4] = [
-  ("KOMODO_GOOGLE_OAUTH_ID", "google_oauth.client_id"),
-  ("KOMODO_GOOGLE_OAUTH_SECRET", "google_oauth.client_secret"),
-  ("KOMODO_GITHUB_OAUTH_ID", "github_oauth.client_id"),
-  ("KOMODO_GITHUB_OAUTH_SECRET", "github_oauth.client_secret"),
-];
+use zeroize::Zeroizing;
 
 /// The older names of variables, still read: `(older, current)`.
 /// With both set, the current one is used and the older one ignored
 /// with a warning.
-pub(super) const ALIASES: [(&str, &str); 8] = [
+///
+/// The OAuth client credentials were named when their fields were
+/// `id` / `secret` (`KOMODO_GITHUB_OAUTH_ID`). They are read under
+/// the names of their fields too (`KOMODO_GITHUB_OAUTH_CLIENT_ID`),
+/// the form of `KOMODO_OIDC_CLIENT_ID` and of Cicada's variables, as
+/// the current ones.
+pub(super) const ALIASES: [(&str, &str); 12] = [
+  ("KOMODO_GITHUB_OAUTH_ID", "KOMODO_GITHUB_OAUTH_CLIENT_ID"),
+  (
+    "KOMODO_GITHUB_OAUTH_SECRET",
+    "KOMODO_GITHUB_OAUTH_CLIENT_SECRET",
+  ),
+  ("KOMODO_GOOGLE_OAUTH_ID", "KOMODO_GOOGLE_OAUTH_CLIENT_ID"),
+  (
+    "KOMODO_GOOGLE_OAUTH_SECRET",
+    "KOMODO_GOOGLE_OAUTH_CLIENT_SECRET",
+  ),
   (
     "KOMODO_PERIPHERY_PUBLIC_KEY",
     "KOMODO_PERIPHERY_PUBLIC_KEYS",
@@ -136,25 +82,20 @@ const FLAT_PREFIXES: [(&str, &str); 5] = [
 /// (as it serializes, so a field added to the config gets its
 /// variable with it), named `KOMODO_` and its path uppercased, but
 /// for the lists of tables and the map read from config files only
-/// (`git_providers`, `image_registries`, `secrets`) and the fields
-/// with a name of their own ([VARS]). The older names, the keys a
-/// field is also read under and the tables spelled flat are listed
-/// here, as the type doesn't carry them.
+/// (`git_providers`, `image_registries`, `secrets`). The older names,
+/// the keys a field is also read under and the tables spelled flat
+/// are listed here, as the type doesn't carry them.
 pub(super) fn core_env_source() -> EnvSource {
-  let env = VARS.into_iter().fold(
-    EnvSource::new("KOMODO_")
-      .fields_of(&CoreConfig::default())
-      .without(["git_providers", "image_registries", "secrets"])
-      .without(VARS.map(|(_, path)| path))
-      // Empty in the default, which `DatabaseConfig` leaves out as
-      // it serializes (it serializes elsewhere too, the skips stay).
-      .fields([
-        "database.uri",
-        "database.username",
-        "database.password",
-      ]),
-    |env, (name, path)| env.var(name, path),
-  );
+  let env = EnvSource::new("KOMODO_")
+    .fields_of(&CoreConfig::default())
+    .without(["git_providers", "image_registries", "secrets"])
+    // Empty in the default, which `DatabaseConfig` leaves out as
+    // it serializes (it serializes elsewhere too, the skips stay).
+    .fields([
+      "database.uri",
+      "database.username",
+      "database.password",
+    ]);
   let env = ALIASES
     .into_iter()
     .fold(env, |env, (older, current)| env.alias(older, current));
@@ -168,11 +109,13 @@ pub(super) fn core_env_source() -> EnvSource {
     // other programs of the container: read when KOMODO_TIMEZONE
     // isn't set, without a warning when both are.
     .fallback("TZ", "KOMODO_TIMEZONE")
-    // The key file Core reads itself, and creates when there is none
-    // (or rotates the key in): the field gets `file:<path>`.
+    // The key files Core reads itself, and creates when there is
+    // none (or rotates the key in): the field gets `file:<path>`, as
+    // mogh_pki's / the encryption key's `file:` spec.
     .file_spec([
       "KOMODO_ENCRYPTION_KEY",
       "KOMODO_LAST_ENCRYPTION_KEY",
+      "KOMODO_PRIVATE_KEY",
     ])
     // A security header is left out when empty, which these
     // variables must be able to say.
@@ -183,6 +126,54 @@ pub(super) fn core_env_source() -> EnvSource {
       "KOMODO_REFERRER_POLICY",
       "KOMODO_CONTENT_SECURITY_POLICY",
     ])
+}
+
+/// Refuses (stops Core at startup) `KOMODO_PRIVATE_KEY_FILE`
+/// naming an existing key file which holds a raw private key shorter
+/// than 32 bytes, once the one line break after it is removed
+/// (D-X2). Before 2.4 the variable held the key: its value was
+/// trimmed and zero padded into one. 2.4 refuses a key that short
+/// given inline, and as a key file (what the variable names now)
+/// mogh_pki would load it silently: as another key (a line break
+/// left in is a key byte), or as the guessable key it was. PEM and
+/// base64 DER files are longer, a file of exactly 32 raw bytes (with
+/// or without one line break) is the key, a missing file is created
+/// with a new key, a file which can't be read or holds nothing is
+/// left to the key loading, which names it. The error names the
+/// variable and the file, never the value.
+pub(super) fn refuse_short_raw_key_file(
+  vars: &[(OsString, OsString)],
+) -> anyhow::Result<()> {
+  for (name, value) in vars {
+    let Some(name) = name.to_str() else {
+      continue;
+    };
+    if !name.eq_ignore_ascii_case("KOMODO_PRIVATE_KEY_FILE") {
+      continue;
+    }
+    let path = value.to_string_lossy();
+    let path = path.trim();
+    if path.is_empty() {
+      continue;
+    }
+    let Ok(contents) = std::fs::read(path) else {
+      continue;
+    };
+    let contents = Zeroizing::new(contents);
+    let key = contents
+      .strip_suffix(b"\r\n")
+      .or_else(|| contents.strip_suffix(b"\n"))
+      .unwrap_or(&contents);
+    if !key.iter().all(u8::is_ascii_whitespace) && key.len() < 32 {
+      return Err(anyhow!(
+        "{name} names the key file {path:?}, which holds a raw private key shorter than 32 bytes. \
+        A private key must be pkcs8 encoded (pem, or base64 der) or exactly 32 raw bytes: a shorter raw \
+        value would be used as the key itself, which anybody can find from the public key. Before v2.4 the \
+        variable held the key, trimmed and zero padded. Generate a key (`km key gen`) and write it to the file."
+      ));
+    }
+  }
+  Ok(())
 }
 
 #[cfg(test)]
@@ -196,8 +187,8 @@ mod tests {
   };
 
   use super::{
-    super::load_core_config, ALIASES, core_env_source,
-    loader_env_source,
+    super::{load_core_config, loader_env},
+    ALIASES, core_env_source,
   };
 
   /// A temporary directory, removed on drop.
@@ -243,7 +234,7 @@ mod tests {
     {
       env.push(("KOMODO_CONFIG_PATHS".into(), "".into()));
     }
-    load_core_config(env)
+    load_core_config(env).map(|(config, _)| config)
   }
 
   /// A variable, a value of it, and whether the config holds it.
@@ -262,7 +253,9 @@ mod tests {
   /// Every variable Core reads, by the name it had before the
   /// environment became a mogh_config source (the fields of the
   /// `Env` struct it was read into, and the config template's `Env:`
-  /// lines): each keeps working under that name.
+  /// lines): each keeps working under that name. The OAuth client
+  /// credentials are here under their current names, their earlier
+  /// ones in [OLD_NAME_ROWS].
   const ROWS: &[Row] = rows! {
     "KOMODO_TITLE" = "Env Title" => |c| c.title == "Env Title";
     "KOMODO_HOST" = "https://komodo.env.example" => |c| c.host == "https://komodo.env.example";
@@ -327,14 +320,14 @@ mod tests {
     "KOMODO_OIDC_TOKEN_EXCHANGE_AUDIENCES" = "cli" => |c| c.oidc_token_exchange.audiences == ["cli"];
     "KOMODO_OIDC_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS" = "300" => |c| c.oidc_token_exchange.max_token_age_secs == 300;
     "KOMODO_GOOGLE_OAUTH_ENABLED" = "true" => |c| c.google_oauth.enabled;
-    "KOMODO_GOOGLE_OAUTH_ID" = "env-google-id" => |c| c.google_oauth.client_id == "env-google-id";
-    "KOMODO_GOOGLE_OAUTH_SECRET" = "env-google-secret" => |c| c.google_oauth.client_secret == "env-google-secret";
+    "KOMODO_GOOGLE_OAUTH_CLIENT_ID" = "env-google-id" => |c| c.google_oauth.client_id == "env-google-id";
+    "KOMODO_GOOGLE_OAUTH_CLIENT_SECRET" = "env-google-secret" => |c| c.google_oauth.client_secret == "env-google-secret";
     "KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_ENABLED" = "true" => |c| c.google_oauth_token_exchange.enabled;
     "KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_AUDIENCES" = "a, b" => |c| c.google_oauth_token_exchange.audiences == ["a", "b"];
     "KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS" = "120" => |c| c.google_oauth_token_exchange.max_token_age_secs == 120;
     "KOMODO_GITHUB_OAUTH_ENABLED" = "true" => |c| c.github_oauth.enabled;
-    "KOMODO_GITHUB_OAUTH_ID" = "env-github-id" => |c| c.github_oauth.client_id == "env-github-id";
-    "KOMODO_GITHUB_OAUTH_SECRET" = "env-github-secret" => |c| c.github_oauth.client_secret == "env-github-secret";
+    "KOMODO_GITHUB_OAUTH_CLIENT_ID" = "env-github-id" => |c| c.github_oauth.client_id == "env-github-id";
+    "KOMODO_GITHUB_OAUTH_CLIENT_SECRET" = "env-github-secret" => |c| c.github_oauth.client_secret == "env-github-secret";
     "KOMODO_AUTH_RATE_LIMIT_DISABLED" = "true" => |c| c.auth_rate_limit_disabled;
     "KOMODO_AUTH_RATE_LIMIT_MAX_ATTEMPTS" = "9" => |c| c.auth_rate_limit_max_attempts == 9;
     "KOMODO_AUTH_RATE_LIMIT_WINDOW_SECONDS" = "45" => |c| c.auth_rate_limit_window_seconds == 45;
@@ -347,7 +340,7 @@ mod tests {
     "KOMODO_HTTP_HEADER_READ_TIMEOUT_SECONDS" = "0" => |c| c.http_header_read_timeout_seconds == 0;
     "KOMODO_X_CONTENT_TYPE_OPTIONS" = "nosniff, other" => |c| c.x_content_type_options == "nosniff, other";
     "KOMODO_X_FRAME_OPTIONS" = "SAMEORIGIN" => |c| c.x_frame_options == "SAMEORIGIN";
-    "KOMODO_X_XSS_PROTECTION" = "0" => |c| c.x_xss_protection == "0";
+    "KOMODO_X_XSS_PROTECTION" = "1; mode=block" => |c| c.x_xss_protection == "1; mode=block";
     "KOMODO_REFERRER_POLICY" = "no-referrer" => |c| c.referrer_policy == "no-referrer";
     "KOMODO_CONTENT_SECURITY_POLICY" = "default-src 'self'" => |c| c.content_security_policy == "default-src 'self'";
     "KOMODO_DATABASE_URI" = "mongodb://env:27017" => |c| c.database.uri == "mongodb://env:27017";
@@ -392,13 +385,20 @@ mod tests {
     "KOMODO_MONGO_PASSWORD" = "old-password" => |c| c.database.password == "old-password";
     "KOMODO_MONGO_APP_NAME" = "old_app" => |c| c.database.app_name == "old_app";
     "KOMODO_MONGO_DB_NAME" = "old_db" => |c| c.database.db_name == "old_db";
+    "KOMODO_GOOGLE_OAUTH_ID" = "old-google-id" => |c| c.google_oauth.client_id == "old-google-id";
+    "KOMODO_GOOGLE_OAUTH_SECRET" = "old-google-secret" => |c| c.google_oauth.client_secret == "old-google-secret";
+    "KOMODO_GITHUB_OAUTH_ID" = "old-github-id" => |c| c.github_oauth.client_id == "old-github-id";
+    "KOMODO_GITHUB_OAUTH_SECRET" = "old-github-secret" => |c| c.github_oauth.client_secret == "old-github-secret";
     "TZ" = "Europe/Berlin" => |c| c.timezone == "Europe/Berlin";
   };
 
   /// The variables whose `_FILE` names a file Core reads itself (a
   /// key file it may create): `file:<path>`, the file unread.
-  const FILE_SPECS: [&str; 2] =
-    ["KOMODO_ENCRYPTION_KEY", "KOMODO_LAST_ENCRYPTION_KEY"];
+  const FILE_SPECS: [&str; 3] = [
+    "KOMODO_ENCRYPTION_KEY",
+    "KOMODO_LAST_ENCRYPTION_KEY",
+    "KOMODO_PRIVATE_KEY",
+  ];
 
   fn check_rows(rows: &[Row], dir: &TestDir) {
     for (index, Row { var, value, check }) in rows.iter().enumerate()
@@ -438,6 +438,30 @@ mod tests {
     .unwrap();
     assert_eq!(config.database.address, "current:27017");
     assert_eq!(config.timezone, "America/New_York");
+    // The OAuth client credentials under the names of their fields
+    // (KOMODO_GITHUB_OAUTH_CLIENT_ID, as KOMODO_OIDC_CLIENT_ID) are
+    // the current names.
+    let config = load(&[
+      ("KOMODO_GITHUB_OAUTH_CLIENT_ID", "current-github-id"),
+      ("KOMODO_GITHUB_OAUTH_ID", "old-github-id"),
+      ("KOMODO_GITHUB_OAUTH_CLIENT_SECRET", "current-github-secret"),
+      ("KOMODO_GITHUB_OAUTH_SECRET", "old-github-secret"),
+      ("KOMODO_GOOGLE_OAUTH_CLIENT_ID", "current-google-id"),
+      ("KOMODO_GOOGLE_OAUTH_ID", "old-google-id"),
+      ("KOMODO_GOOGLE_OAUTH_CLIENT_SECRET", "current-google-secret"),
+      ("KOMODO_GOOGLE_OAUTH_SECRET", "old-google-secret"),
+    ])
+    .unwrap();
+    assert_eq!(config.github_oauth.client_id, "current-github-id");
+    assert_eq!(
+      config.github_oauth.client_secret,
+      "current-github-secret"
+    );
+    assert_eq!(config.google_oauth.client_id, "current-google-id");
+    assert_eq!(
+      config.google_oauth.client_secret,
+      "current-google-secret"
+    );
   }
 
   /// A key file variable gives the field `file:<path>`, which Core
@@ -457,6 +481,140 @@ mod tests {
       config.last_encryption_key.as_deref(),
       Some("file:/secrets/encryption.old.key")
     );
+  }
+
+  /// D-X2: KOMODO_PRIVATE_KEY_FILE names Core's key file (a
+  /// `file:` spec Core creates when missing and rotates), as
+  /// KOMODO_ENCRYPTION_KEY_FILE does, rather than holding the key.
+  /// A file holding what the inline key accepts still loads, as the
+  /// same key (32 raw bytes and the line break `echo` writes too,
+  /// mogh_pki 4.1); a raw value shorter than 32 bytes, which the old
+  /// variable trimmed and zero padded into a key, stops Core naming
+  /// the variable and the file, never the value (it would load as
+  /// another, or a guessable, key). A read-only key file loads, and
+  /// its rotation fails before anything changes.
+  #[test]
+  fn the_private_key_file_is_the_key_file() {
+    use mogh_pki::{EncodedKeyPair, PkiKind, RotatableKeyPair};
+    let config =
+      load(&[("KOMODO_PRIVATE_KEY_FILE", "/secrets/core.key")])
+        .unwrap();
+    assert_eq!(config.private_key, "file:/secrets/core.key");
+    // The file wins over the plain variable, as for every `_FILE`.
+    let config = load(&[
+      ("KOMODO_PRIVATE_KEY", "file:/config/keys/core.key"),
+      ("KOMODO_PRIVATE_KEY_FILE", "/secrets/core.key"),
+    ])
+    .unwrap();
+    assert_eq!(config.private_key, "file:/secrets/core.key");
+
+    let dir = TestDir::new("private_key_file");
+    let pair = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let raw = "0123456789abcdefghijklmnopqrstuv";
+    let raw_public =
+      RotatableKeyPair::from_private_key_spec(PkiKind::Mutual, raw)
+        .unwrap()
+        .load()
+        .public
+        .clone();
+    let loaded = |contents: &str, name: &str| {
+      let path = dir.write(name, contents);
+      let config =
+        load(&[("KOMODO_PRIVATE_KEY_FILE", &path)]).unwrap();
+      RotatableKeyPair::from_private_key_spec(
+        PkiKind::Mutual,
+        &config.private_key,
+      )
+      .map(|keys| keys.load().public.clone())
+    };
+    // PKCS#8: pem (with its trailing newline) and base64 der.
+    let pem = format!("{}\n", pair.private.as_pem());
+    assert_eq!(loaded(&pem, "pem.key").unwrap(), pair.public);
+    assert_eq!(
+      loaded(&format!("{}\n", pair.private()), "der.key").unwrap(),
+      pair.public
+    );
+    // Exactly 32 raw bytes, as written with `printf %s`, and with
+    // the one line break `echo` (or an editor) writes: the same key.
+    assert_eq!(loaded(raw, "raw.key").unwrap(), raw_public);
+    assert_eq!(
+      loaded(&format!("{raw}\n"), "raw-newline.key").unwrap(),
+      raw_public
+    );
+    assert_eq!(
+      loaded(&format!("{raw}\r\n"), "raw-crlf.key").unwrap(),
+      raw_public
+    );
+    // A raw value shorter than 32 bytes stops Core, whatever the case
+    // of the variable's name. A file holding nothing is the key
+    // loading's error, a missing file is created (as before).
+    for (contents, name) in [
+      ("hunter2", "short.key"),
+      ("hunter2\n", "short-newline.key"),
+      ("  hunter2  \n", "short-spaces.key"),
+      (&raw[..31], "31.key"),
+    ] {
+      let path = dir.write(name, contents);
+      for variable in
+        ["KOMODO_PRIVATE_KEY_FILE", "komodo_private_key_file"]
+      {
+        let e = load(&[(variable, &path)]).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains(variable), "{e}");
+        assert!(e.contains(&path), "{e}");
+        assert!(e.contains("shorter than 32 bytes"), "{e}");
+        assert!(e.contains("km key gen"), "{e}");
+        assert!(!e.contains("hunter2"), "{e}");
+        assert!(!e.contains(&raw[..31]), "{e}");
+      }
+    }
+    let blank = dir.write("blank.key", " \n");
+    let config =
+      load(&[("KOMODO_PRIVATE_KEY_FILE", &blank)]).unwrap();
+    assert!(
+      RotatableKeyPair::from_private_key_spec(
+        PkiKind::Mutual,
+        &config.private_key
+      )
+      .is_err()
+    );
+    let missing = dir.0.join("missing.key").display().to_string();
+    let config =
+      load(&[("KOMODO_PRIVATE_KEY_FILE", &missing)]).unwrap();
+    assert_eq!(config.private_key, format!("file:{missing}"));
+
+    // A read-only key file in a read-only directory (a mounted
+    // secret) loads; its rotation fails, changing nothing.
+    let secrets = dir.0.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    let path = secrets.join("core.key");
+    std::fs::write(&path, &pem).unwrap();
+    let read_only = |path: &std::path::Path, mode| {
+      use std::os::unix::fs::PermissionsExt as _;
+      std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(mode),
+      )
+      .unwrap();
+    };
+    read_only(&path, 0o400);
+    read_only(&secrets, 0o500);
+    let keys = RotatableKeyPair::from_private_key_spec(
+      PkiKind::Mutual,
+      &format!("file:{}", path.display()),
+    )
+    .unwrap();
+    assert_eq!(keys.load().public, pair.public);
+    // Root writes a read-only directory anyway: nothing to check.
+    let writable = std::fs::write(secrets.join("probe"), "").is_ok();
+    if !writable {
+      let e = keys.begin_rotation().err().unwrap();
+      let e = format!("{e:#}");
+      assert!(e.contains("core.key.next"), "{e}");
+      assert!(e.contains("Permission denied"), "{e}");
+      assert_eq!(keys.load().public, pair.public);
+    }
+    read_only(&secrets, 0o700);
   }
 
   /// Compose files template optional variables as `${X:-}`, which
@@ -715,12 +873,9 @@ mod tests {
       include_str!("../../../../config/core.config.toml");
     let compose = include_str!("../../../../compose/core.env");
     let mut names = core_env_source().names().unwrap();
-    names.extend(loader_env_source().names().unwrap());
+    names.extend(loader_env().names().unwrap());
     names.extend(ALIASES.iter().map(|(older, _)| older.to_string()));
-    names.extend(
-      ["KOMODO_CONFIG_PATH", "KOMODO_CONFIG_KEYWORD"]
-        .map(String::from),
-    );
+    names.extend(loader_env().alias_names());
     let is_read = |var: &str| {
       var == "TZ"
         || names.iter().any(|name| {

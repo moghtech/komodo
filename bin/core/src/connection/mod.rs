@@ -1,13 +1,13 @@
 use std::{
   str::FromStr as _,
   sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{self, AtomicBool},
   },
   time::Duration,
 };
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 
 use database::mungos::{
   by_id::update_one_by_id,
@@ -20,10 +20,11 @@ use encoding::{
 use komodo_client::entities::{
   builder::{AwsBuilderConfig, UrlBuilderConfig},
   optional_str,
-  server::Server,
+  server::{Server, ServerListItem},
+  user::User,
 };
 use mogh_cache::CloneCache;
-use mogh_error::serror_into_anyhow_error;
+use mogh_error::{Serror, serror_into_anyhow_error};
 use periphery_client::transport::{
   EncodedTransportMessage, ResponseMessage, TransportMessage,
 };
@@ -47,6 +48,7 @@ use uuid::Uuid;
 
 use crate::{
   config::{core_keys, periphery_public_keys},
+  resource::{key_pin_lock, may_name_server, server_with_key},
   state::db_client,
 };
 
@@ -123,7 +125,16 @@ impl PeripheryConnections {
 pub struct PeripheryConnectionArgs<'a> {
   /// Usually the server id
   pub id: &'a str,
+  /// Whether these are the args of a Server (`id`), whose Periphery
+  /// is its identity: the key of its first login is pinned on it.
+  /// A Builder's connection pins nothing.
+  of_server: bool,
   pub address: Option<&'a str>,
+  /// Skip the TLS certificate check of an outbound (`wss`) connection.
+  /// Compared like the address: a change replaces the connection loop,
+  /// which takes it once when spawned. Always false for an inbound
+  /// connection, which has no TLS of its own to check.
+  insecure_tls: bool,
   periphery_public_key: Option<&'a str>,
   /// The next key of a Server key rotation in progress, accepted
   /// too (see [crate::resource::rotate_server_keys]).
@@ -132,61 +143,219 @@ pub struct PeripheryConnectionArgs<'a> {
 
 impl PublicKeyValidator for PeripheryConnectionArgs<'_> {
   type ValidationResult = String;
+  /// [key_verdict], with its side effects. A refused key is recorded
+  /// as the Server's `attempted_public_key`, for an admin to accept by
+  /// hand. A key pinned is pinned here, once Periphery proved it holds
+  /// it (the handshake read: Periphery's `m2` / `m3`), under
+  /// [key_pin_lock] with the check that no other Server has it.
   #[instrument("ValidatePeripheryPublicKey", skip(self))]
   async fn validate(
     &self,
     public_key: String,
   ) -> anyhow::Result<Self::ValidationResult> {
-    let invalid_error = || {
-      spawn_update_attempted_public_key(
-        self.id.to_string(),
-        Some(public_key.clone()),
-      );
-      anyhow!("{public_key} is invalid")
-        .context(
-          "Ensure public key matches configured Periphery Public Key",
-        )
-        .context("Core failed to validate Periphery public key")
+    let listed = periphery_public_keys().map(|keys| {
+      keys.iter().map(|key| key.as_str()).collect::<Vec<_>>()
+    });
+    // Only a login which would pin looks for a Server with the key:
+    // Servers which share a pinned key already keep logging in, and a
+    // refused key needs no lookup.
+    let would_pin =
+      key_verdict(*self, &public_key, listed.as_deref(), false)
+        == KeyVerdict::AcceptAndPin;
+    let (_pin, holder) = if would_pin {
+      let pin = key_pin_lock().lock().await;
+      let holder = server_with_key(&public_key, Some(self.id))
+        .await
+        .context("Core failed to validate Periphery public key")?;
+      (Some(pin), holder.map(|holder| holder.id))
+    } else {
+      (None, None)
     };
-    let core_to_periphery = self.address.is_some();
-    match (self.periphery_public_key, core_to_periphery) {
-      // The key matches expected.
-      (Some(expected), _) if public_key == expected => Ok(public_key),
-      // The next key of a key rotation in progress: Periphery
-      // switched to it, and the rotation didn't hear back.
-      _ if self.pending_public_key == Some(public_key.as_str()) => {
+    match key_verdict(
+      *self,
+      &public_key,
+      listed.as_deref(),
+      holder.is_some(),
+    ) {
+      KeyVerdict::Accept => {
+        key_holders().remove(&self.id.to_string()).await;
         Ok(public_key)
       }
-      // Explicit auth failed.
-      (Some(_), _) => Err(invalid_error()),
-      // Core -> Periphery connections with no explicit
-      // Periphery public key are not validated.
-      (None, true) => Ok(public_key),
-      // Periphery -> Core connections with no explicit
-      // Periphery public key can fall back to Core config `periphery_public_keys` if defined.
-      // The key it logs in with is then pinned on the Server
-      // ([PeripheryConnection::handle_login]).
-      (None, false) => {
-        let expected =
-          periphery_public_keys().ok_or_else(invalid_error)?;
-        if expected
-          .iter()
-          .any(|expected| public_key == expected.as_str())
-        {
-          Ok(public_key)
-        } else {
-          Err(invalid_error())
-        }
+      KeyVerdict::AcceptAndPin => {
+        key_holders().remove(&self.id.to_string()).await;
+        pin_public_key(self.id, &public_key, self.address.is_some())
+          .await;
+        Ok(public_key)
       }
+      KeyVerdict::Refuse => {
+        spawn_update_attempted_public_key(
+          self.id.to_string(),
+          Some(public_key.clone()),
+        );
+        Err(
+          anyhow!("{public_key} is invalid")
+            .context(
+              "Ensure public key matches configured Periphery Public Key",
+            )
+            .context("Core failed to validate Periphery public key"),
+        )
+      }
+      KeyVerdict::RefuseTaken => {
+        if let Some(holder) = holder {
+          key_holders().insert(self.id.to_string(), holder).await;
+        }
+        spawn_update_attempted_public_key(
+          self.id.to_string(),
+          Some(public_key.clone()),
+        );
+        Err(key_taken_login_error(&public_key))
+      }
+    }
+  }
+}
+
+/// What Core's login gate does with the Periphery public key a
+/// connection logs in with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KeyVerdict {
+  Accept,
+  /// Accepted, and pinned on the Server ([pins_logged_in_key]).
+  AcceptAndPin,
+  Refuse,
+  /// Refused: it would be pinned, but another Server has the key. A
+  /// Periphery is the identity of one Server.
+  RefuseTaken,
+}
+
+/// The verdict on the Periphery `public_key` a connection with `args`
+/// logs in with. `listed` is the Core config's
+/// `periphery_public_keys`, if set. `taken`: whether another Server
+/// has the key, looked up only for a login which pins
+/// ([pins_logged_in_key]).
+pub fn key_verdict(
+  args: PeripheryConnectionArgs<'_>,
+  public_key: &str,
+  listed: Option<&[&str]>,
+  taken: bool,
+) -> KeyVerdict {
+  let core_to_periphery = args.address.is_some();
+  let accepted = match (args.periphery_public_key, core_to_periphery)
+  {
+    // The key matches expected.
+    (Some(expected), _) if public_key == expected => true,
+    // The next key of a key rotation in progress: Periphery
+    // switched to it, and the rotation didn't hear back.
+    _ if args.pending_public_key == Some(public_key) => true,
+    // Explicit auth failed.
+    (Some(_), _) => false,
+    // Core -> Periphery connections with no explicit Periphery
+    // public key trust the key of their first login (a Server pins
+    // it).
+    (None, true) => true,
+    // Periphery -> Core connections with no explicit Periphery
+    // public key can fall back to Core config
+    // `periphery_public_keys` if defined. The key it logs in with
+    // is then pinned on the Server.
+    (None, false) => {
+      listed.is_some_and(|listed| listed.contains(&public_key))
+    }
+  };
+  if !accepted {
+    KeyVerdict::Refuse
+  } else if !pins_logged_in_key(args) {
+    KeyVerdict::Accept
+  } else if taken {
+    KeyVerdict::RefuseTaken
+  } else {
+    KeyVerdict::AcceptAndPin
+  }
+}
+
+/// Whether a login with `args` pins the key it logged in with: a
+/// Server without a key of its own. Outbound, its first login is
+/// trusted (the Periphery answering at its address); inbound, a key
+/// of the Core config's `periphery_public_keys` let it in. From then
+/// on the Server accepts only that key.
+fn pins_logged_in_key(args: PeripheryConnectionArgs<'_>) -> bool {
+  args.of_server && args.periphery_public_key.is_none()
+}
+
+/// The part of the error of a login refused as another Server has
+/// the key ([key_taken_login_error]) which [name_key_holders] names
+/// that Server in.
+const KEY_TAKEN_BY: &str = "which another Server has already";
+
+/// The error of a login refused as another Server has the key
+/// (`RefuseTaken`). It names no Server: every reader of the refused
+/// Server reads it, and Periphery is sent it.
+fn key_taken_login_error(public_key: &str) -> anyhow::Error {
+  anyhow!(
+    "Periphery logged in with the public key {public_key}, {KEY_TAKEN_BY}. A Periphery is the identity of one Server, so it can't log in as this one too. If it is another host, give its Periphery a key of its own (move its key file away and restart it to generate a new one). If it is the same Periphery, use the Server which has its key."
+  )
+  .context("Core failed to validate Periphery public key")
+}
+
+/// The Servers whose last login was refused as another Server has the
+/// key it logged in with (`RefuseTaken`): Server id -> the id of the
+/// Server with the key. Read by [name_key_holders].
+fn key_holders() -> &'static CloneCache<String, String> {
+  static KEY_HOLDERS: OnceLock<CloneCache<String, String>> =
+    OnceLock::new();
+  KEY_HOLDERS.get_or_init(Default::default)
+}
+
+/// Names the Server which has the key in the error of each listed
+/// Server whose login was refused for it, for a `user` who can read
+/// that Server ([may_name_server]). The stored error names none, as
+/// every reader of the refused Server sees it.
+pub async fn name_key_holders(
+  servers: &mut [ServerListItem],
+  user: &User,
+) {
+  for server in servers {
+    let Some(err) = server.info.err.as_mut() else {
+      continue;
+    };
+    if !mentions_key_holder(err) {
+      continue;
+    }
+    let Some(holder) = key_holders().get(&server.id).await else {
+      continue;
+    };
+    if !may_name_server(user, &holder).await {
+      continue;
+    }
+    if let Ok(holder) = crate::resource::get::<Server>(&holder).await
+    {
+      name_key_holder(err, &holder.name);
+    }
+  }
+}
+
+fn mentions_key_holder(err: &Serror) -> bool {
+  err.error.contains(KEY_TAKEN_BY)
+    || err.trace.iter().any(|line| line.contains(KEY_TAKEN_BY))
+}
+
+/// Names the Server `name` in the error of a login refused as it has
+/// the key ([KEY_TAKEN_BY]).
+fn name_key_holder(err: &mut Serror, name: &str) {
+  let named = format!("which the Server '{name}' has already");
+  for line in std::iter::once(&mut err.error).chain(&mut err.trace) {
+    if line.contains(KEY_TAKEN_BY) {
+      *line = line.replacen(KEY_TAKEN_BY, &named, 1);
     }
   }
 }
 
 impl<'a> PeripheryConnectionArgs<'a> {
   pub fn from_server(server: &'a Server) -> Self {
+    let address = optional_str(&server.config.address);
     Self {
       id: &server.id,
-      address: optional_str(&server.config.address),
+      of_server: true,
+      address,
+      insecure_tls: address.is_some() && server.config.insecure_tls,
       periphery_public_key: optional_str(&server.info.public_key),
       pending_public_key: optional_str(
         &server.info.pending_public_key,
@@ -198,9 +367,12 @@ impl<'a> PeripheryConnectionArgs<'a> {
     id: &'a str,
     config: &'a UrlBuilderConfig,
   ) -> Self {
+    let address = optional_str(&config.address);
     Self {
       id,
-      address: optional_str(&config.address),
+      of_server: false,
+      address,
+      insecure_tls: address.is_some() && config.insecure_tls,
       periphery_public_key: optional_str(
         &config.periphery_public_key,
       ),
@@ -215,7 +387,9 @@ impl<'a> PeripheryConnectionArgs<'a> {
   ) -> Self {
     Self {
       id,
+      of_server: false,
       address: Some(address),
+      insecure_tls: config.insecure_tls,
       periphery_public_key: optional_str(
         &config.periphery_public_key,
       ),
@@ -223,10 +397,16 @@ impl<'a> PeripheryConnectionArgs<'a> {
     }
   }
 
+  pub fn insecure_tls(&self) -> bool {
+    self.insecure_tls
+  }
+
   pub fn to_owned(self) -> OwnedPeripheryConnectionArgs {
     OwnedPeripheryConnectionArgs {
       id: self.id.to_string(),
+      of_server: self.of_server,
       address: self.address.map(str::to_string),
+      insecure_tls: self.insecure_tls,
       periphery_public_key: self
         .periphery_public_key
         .map(str::to_string),
@@ -246,9 +426,14 @@ impl<'a> PeripheryConnectionArgs<'a> {
 pub struct OwnedPeripheryConnectionArgs {
   /// Usually the Server id.
   pub id: String,
+  /// Whether these are a Server's args, see
+  /// [PeripheryConnectionArgs].
+  of_server: bool,
   /// Specify outbound connection address.
   /// Inbound connections have this as None
   pub address: Option<String>,
+  /// Skip the TLS certificate check of the outbound connection.
+  pub insecure_tls: bool,
   /// The public key to expect Periphery to have.
   /// If None, must have 'periphery_public_keys' set
   /// in Core config, or will error
@@ -261,7 +446,9 @@ impl OwnedPeripheryConnectionArgs {
   pub fn borrow(&self) -> PeripheryConnectionArgs<'_> {
     PeripheryConnectionArgs {
       id: &self.id,
+      of_server: self.of_server,
       address: self.address.as_deref(),
+      insecure_tls: self.insecure_tls,
       periphery_public_key: self.periphery_public_key.as_deref(),
       pending_public_key: self.pending_public_key.as_deref(),
     }
@@ -384,17 +571,8 @@ impl PeripheryConnection {
     .await?;
     // Clear attempted public key after successful login
     spawn_update_attempted_public_key(self.args.id.clone(), None);
-    // An inbound Server without a key of its own was let in by any
-    // key of the Core config's `periphery_public_keys`. The one it
-    // logged in with is pinned on it, so the list admits new
-    // Servers, but a Periphery holding another listed key can't log
-    // in as this Server (its login then takes the attempted key
-    // flow, to be accepted by hand).
-    if self.args.address.is_none()
-      && self.args.periphery_public_key.is_none()
-    {
-      spawn_pin_public_key(self.args.id.clone(), public_key.clone());
-    }
+    // A Server without a key of its own pinned the key it logged in
+    // with, while validating it (see the validator).
     // Logged in with the next key of a key rotation: Periphery
     // switched to it, so it is the Server's key from now on, and the
     // previous one is no longer accepted.
@@ -413,6 +591,17 @@ impl PeripheryConnection {
     Ok(())
   }
 
+  /// The Periphery public key the connection logged in with: the
+  /// key Periphery proved it holds in the handshake. None before the
+  /// login.
+  pub fn logged_in_key(&self) -> Option<String> {
+    self
+      .logged_in_key
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
   /// Whether `args` differ from the connection's only in the
   /// Periphery public keys they accept, and accept the key the
   /// connection logged in with: then it is that Periphery's
@@ -427,11 +616,7 @@ impl PeripheryConnection {
     &self,
     args: PeripheryConnectionArgs<'_>,
   ) -> bool {
-    let logged_in = self
-      .logged_in_key
-      .read()
-      .unwrap_or_else(|e| e.into_inner())
-      .clone();
+    let logged_in = self.logged_in_key();
     let Some(logged_in) = logged_in.as_deref() else {
       return false;
     };
@@ -750,25 +935,34 @@ fn pin_public_key_update(
   )
 }
 
-/// Spawns the task pinning the Periphery public key an inbound
-/// Server logged in with ([pin_public_key_update]).
-fn spawn_pin_public_key(id: String, public_key: String) {
-  tokio::spawn(async move {
-    let Ok(object_id) = ObjectId::from_str(&id) else {
-      return;
-    };
-    let (filter, update) =
-      pin_public_key_update(object_id, &public_key);
-    match db_client().servers.update_one(filter, update).await {
-      Ok(res) if res.modified_count > 0 => info!(
-        "Server {id} logged in with a key of 'periphery_public_keys', pinned it as its Periphery public key"
-      ),
-      Ok(_) => {}
-      Err(e) => warn!(
-        "Failed to pin the Periphery public key of Server {id} | {e:#}"
-      ),
+/// Pins the Periphery public key a Server without one logged in with
+/// ([pin_public_key_update]): its first `outbound` login, or an
+/// inbound one with a key of 'periphery_public_keys'. Called under
+/// [key_pin_lock], after the check that no other Server has the key.
+/// A failed write is logged, the login goes on (and the next one pins
+/// the key).
+async fn pin_public_key(id: &str, public_key: &str, outbound: bool) {
+  let Ok(object_id) = ObjectId::from_str(id) else {
+    return;
+  };
+  let (filter, update) = pin_public_key_update(object_id, public_key);
+  match db_client().servers.update_one(filter, update).await {
+    Ok(res) if res.modified_count > 0 => {
+      if outbound {
+        info!(
+          "Server {id} logged in for the first time, pinned the key of the Periphery at its address as its Periphery public key"
+        )
+      } else {
+        info!(
+          "Server {id} logged in with a key of 'periphery_public_keys', pinned it as its Periphery public key"
+        )
+      }
     }
-  });
+    Ok(_) => {}
+    Err(e) => warn!(
+      "Failed to pin the Periphery public key of Server {id} | {e:#}"
+    ),
+  }
 }
 
 /// Spawns the task making the next key of a key rotation, which an
@@ -832,7 +1026,9 @@ mod tests {
   ) {
     PeripheryConnection::new(OwnedPeripheryConnectionArgs {
       id: String::from("server-id"),
+      of_server: true,
       address: None,
+      insecure_tls: false,
       periphery_public_key: None,
       pending_public_key: None,
     })
@@ -1078,7 +1274,9 @@ mod tests {
       Some(String::from("logged-in-key"));
     let args = |key| PeripheryConnectionArgs {
       id: "server-id",
+      of_server: true,
       address: None,
+      insecure_tls: false,
       periphery_public_key: key,
       pending_public_key: None,
     };
@@ -1100,6 +1298,60 @@ mod tests {
     assert!(!connection.logged_in_key_still_accepted(moved));
   }
 
+  /// K4-5: `insecure_tls` is compared like the address, so turning
+  /// it on or off replaces the outbound connection loop, which takes
+  /// it once when spawned. Inbound Servers have no TLS of their own:
+  /// the flag never changes their args.
+  #[test]
+  fn insecure_tls_changes_replace_the_outbound_connection() {
+    let mut server = Server {
+      id: ObjectId::new().to_hex(),
+      ..Default::default()
+    };
+    server.config.address = String::from("https://periphery:8120");
+    server.config.insecure_tls = true;
+    let insecure = PeripheryConnectionArgs::from_server(&server);
+    assert!(insecure.insecure_tls());
+    let mut secure_server = server.clone();
+    secure_server.config.insecure_tls = false;
+    let secure = PeripheryConnectionArgs::from_server(&secure_server);
+    assert!(!secure.insecure_tls());
+    assert!(!secure.matches(insecure));
+    assert!(insecure.matches(insecure.to_owned().borrow()));
+
+    // Logged in with a key both accept: still a change to replace.
+    let (connection, _receiver) = PeripheryConnection::new(insecure);
+    *connection.logged_in_key.write().unwrap() =
+      Some(String::from("key"));
+    fn with_key(
+      args: PeripheryConnectionArgs<'_>,
+    ) -> PeripheryConnectionArgs<'_> {
+      PeripheryConnectionArgs {
+        periphery_public_key: Some("key"),
+        ..args
+      }
+    }
+    assert!(
+      !connection.logged_in_key_still_accepted(with_key(secure))
+    );
+    assert!(
+      connection.logged_in_key_still_accepted(with_key(insecure))
+    );
+
+    // Inbound: no address, the flag is ignored.
+    let mut inbound = server.clone();
+    inbound.config.address = String::new();
+    let inbound_insecure =
+      PeripheryConnectionArgs::from_server(&inbound);
+    let mut inbound_secure = inbound.clone();
+    inbound_secure.config.insecure_tls = false;
+    assert!(!inbound_insecure.insecure_tls());
+    assert!(
+      PeripheryConnectionArgs::from_server(&inbound_secure)
+        .matches(inbound_insecure)
+    );
+  }
+
   /// A key rotation's steps: storing the next key keeps the
   /// connection, which logged in with the current one, and so does
   /// making the next key the key when the connection logged in with
@@ -1109,7 +1361,9 @@ mod tests {
   fn a_key_rotation_keeps_the_connections_it_still_accepts() {
     let args = |key, pending| PeripheryConnectionArgs {
       id: "server-id",
+      of_server: true,
       address: Some("wss://periphery:8120"),
+      insecure_tls: false,
       periphery_public_key: key,
       pending_public_key: pending,
     };
@@ -1139,6 +1393,181 @@ mod tests {
     );
   }
 
+  /// K4-12, D-K7: Core's Periphery key gate over its whole table, in
+  /// both connection directions.
+  #[test]
+  fn the_key_gate_refuses_every_key_it_does_not_know() {
+    use KeyVerdict::*;
+    let args = |address, key, pending| PeripheryConnectionArgs {
+      id: "server-id",
+      of_server: true,
+      address,
+      insecure_tls: false,
+      periphery_public_key: key,
+      pending_public_key: pending,
+    };
+    let listed: &[&str] = &["listed-1", "listed-2"];
+    for address in [None, Some("wss://periphery:8120")] {
+      let pinned = args(address, Some("pinned"), None);
+      let rotating = args(address, Some("pinned"), Some("next"));
+      for list in [None, Some(listed)] {
+        // Whether another Server has the key too doesn't matter to a
+        // Server which has it: Servers sharing a pinned key (from
+        // before the check) keep logging in.
+        for taken in [false, true] {
+          // Matching key, the pending key of a rotation.
+          assert_eq!(
+            key_verdict(pinned, "pinned", list, taken),
+            Accept
+          );
+          assert_eq!(
+            key_verdict(rotating, "pinned", list, taken),
+            Accept
+          );
+          assert_eq!(
+            key_verdict(rotating, "next", list, taken),
+            Accept
+          );
+          // Any other key, also one of the list or a stale pending
+          // one, is refused while the Server has a key.
+          for wrong in ["other", "listed-1", "next"] {
+            assert_eq!(
+              key_verdict(pinned, wrong, list, taken),
+              Refuse,
+              "{wrong}"
+            );
+          }
+          assert_eq!(
+            key_verdict(rotating, "other", list, taken),
+            Refuse
+          );
+          assert_eq!(
+            key_verdict(rotating, "listed-2", list, taken),
+            Refuse
+          );
+        }
+      }
+    }
+    // Unpinned outbound: the first login is trusted, and its key
+    // pinned (D-K7), unless another Server has the key.
+    let outbound = args(Some("wss://periphery:8120"), None, None);
+    for list in [None, Some(listed)] {
+      assert_eq!(
+        key_verdict(outbound, "anything", list, false),
+        AcceptAndPin
+      );
+      assert_eq!(
+        key_verdict(outbound, "anything", list, true),
+        RefuseTaken
+      );
+    }
+    // Unpinned inbound: only a listed key, pinned at login, unless
+    // another Server has it.
+    let inbound = args(None, None, None);
+    for taken in [false, true] {
+      assert_eq!(
+        key_verdict(inbound, "anything", None, taken),
+        Refuse
+      );
+      assert_eq!(
+        key_verdict(inbound, "listed-1", None, taken),
+        Refuse
+      );
+      assert_eq!(
+        key_verdict(inbound, "other", Some(listed), taken),
+        Refuse
+      );
+      assert_eq!(
+        key_verdict(inbound, "anything", Some(&[]), taken),
+        Refuse
+      );
+    }
+    assert_eq!(
+      key_verdict(inbound, "listed-2", Some(listed), false),
+      AcceptAndPin
+    );
+    assert_eq!(
+      key_verdict(inbound, "listed-2", Some(listed), true),
+      RefuseTaken
+    );
+    // A Builder's connection pins nothing (its id is no Server's).
+    let builder = PeripheryConnectionArgs {
+      of_server: false,
+      ..outbound
+    };
+    for taken in [false, true] {
+      assert_eq!(
+        key_verdict(builder, "anything", None, taken),
+        Accept
+      );
+    }
+  }
+
+  /// D-K7: a Server pointed at the address of a Periphery another
+  /// Server has, its own key cleared, can't take that Periphery over:
+  /// its first login, with that Periphery's key, is refused (and
+  /// nothing pinned), while the Server with the key logs in as
+  /// before. A Periphery with a key of its own at that address is
+  /// pinned.
+  #[test]
+  fn a_retargeted_server_cannot_take_over_a_pinned_periphery() {
+    let mut prod = Server {
+      id: ObjectId::new().to_hex(),
+      ..Default::default()
+    };
+    prod.config.address = String::from("https://10.0.0.5:8120");
+    prod.info.public_key = String::from("prod-key");
+    let mut mine = prod.clone();
+    mine.id = ObjectId::new().to_hex();
+    mine.info.public_key = String::new();
+
+    let prod_args = PeripheryConnectionArgs::from_server(&prod);
+    let mine_args = PeripheryConnectionArgs::from_server(&mine);
+    // `taken` as the validator looks it up: prod has "prod-key".
+    assert_eq!(
+      key_verdict(prod_args, "prod-key", None, false),
+      KeyVerdict::Accept
+    );
+    assert_eq!(
+      key_verdict(mine_args, "prod-key", None, true),
+      KeyVerdict::RefuseTaken
+    );
+    assert_eq!(
+      key_verdict(mine_args, "own-key", None, false),
+      KeyVerdict::AcceptAndPin
+    );
+  }
+
+  /// D-K7: the error of a login refused as another Server has the
+  /// key names no Server; it is named in it for a user who can read
+  /// that Server.
+  #[test]
+  fn a_taken_key_error_names_the_server_only_when_asked() {
+    let e = key_taken_login_error("MCowBQ...");
+    let mut err = Serror::from(&e);
+    let text = format!("{err:?}");
+    assert!(text.contains("MCowBQ..."), "{text}");
+    assert!(text.contains("another Server has already"), "{text}");
+    assert!(mentions_key_holder(&err));
+    let other = Serror::from(&anyhow!("Connection refused"));
+    assert!(!mentions_key_holder(&other));
+
+    name_key_holder(&mut err, "prod-db");
+    let named = format!("{err:?}");
+    assert!(
+      named.contains(
+        "MCowBQ..., which the Server 'prod-db' has already."
+      ),
+      "{named}"
+    );
+    assert!(!mentions_key_holder(&err));
+    // The rest is kept.
+    assert_eq!(
+      err.error,
+      "Core failed to validate Periphery public key"
+    );
+  }
+
   /// The next key of a rotation is accepted as well as the Server's
   /// key, in both connection directions: Periphery switches to it
   /// before Core hears back.
@@ -1147,7 +1576,9 @@ mod tests {
     for address in [None, Some("wss://periphery:8120")] {
       let args = PeripheryConnectionArgs {
         id: &ObjectId::new().to_hex(),
+        of_server: true,
         address,
+        insecure_tls: false,
         periphery_public_key: Some("current"),
         pending_public_key: Some("next"),
       };
