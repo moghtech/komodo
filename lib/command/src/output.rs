@@ -42,6 +42,26 @@ impl CommandOutput {
     }
   }
 
+  /// A command killed by its timeout or cancel token: what it
+  /// printed until then, with the reason it was killed appended to
+  /// stderr.
+  pub(crate) fn killed(
+    stdout: Capture,
+    stderr: Capture,
+    reason: &str,
+  ) -> Self {
+    let mut stderr = stderr.into_string();
+    if !stderr.is_empty() && !stderr.ends_with('\n') {
+      stderr.push('\n');
+    }
+    stderr.push_str(reason);
+    Self {
+      status: ExitStatus::from_raw(1),
+      stdout: stdout.into_string(),
+      stderr,
+    }
+  }
+
   pub fn from_err(e: io::Error) -> Self {
     Self {
       status: ExitStatus::from_raw(1),

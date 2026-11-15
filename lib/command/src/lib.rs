@@ -1,4 +1,6 @@
-use std::{path::PathBuf, process::Stdio, sync::OnceLock};
+use std::{
+  path::PathBuf, process::Stdio, sync::OnceLock, time::Duration,
+};
 
 use komodo_client::{
   entities::{komodo_timestamp, update::Log},
@@ -8,6 +10,7 @@ use tokio::{
   io::{AsyncRead, AsyncReadExt as _},
   process::Command,
 };
+use tokio_util::sync::CancellationToken;
 
 mod options;
 mod output;
@@ -219,6 +222,8 @@ pub async fn run_shell_command(
 /// `SIGKILL` — not just the direct child — so any descendants the command
 /// spawned (e.g. processes started by a `sh -c` wrapper) are torn down too.
 /// `kill_on_drop(true)` remains set as a backstop to reap the direct child.
+/// A killed command fails with what it printed until then, the reason
+/// it was killed appended to its stderr.
 async fn run_command(
   mut cmd: Command,
   options: CommandOptions<'_>,
@@ -281,65 +286,120 @@ async fn run_command(
   // Because of `process_group(0)`, the child's pid equals its pgid.
   let pid = child.id();
 
+  // Read both while waiting: a full pipe would block the child. The
+  // reads live out here, not in the future raced against the timeout
+  // / cancel below, so a killed command still returns what it printed
+  // until then: the step a cancelled build was stuck on, git's own
+  // error lines of a clone killed by its timeout.
+  let stop_reading = CancellationToken::new();
   let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-  let output = async {
-    // Read both while waiting: a full pipe would block the child.
-    let (status, stdout, stderr) =
-      tokio::join!(child.wait(), capture(stdout), capture(stderr));
-    match status {
-      Ok(status) => CommandOutput::captured(status, stdout, stderr),
-      Err(e) => CommandOutput::from_err(e),
-    }
-  };
+  let mut reads = std::pin::pin!(async {
+    tokio::join!(
+      capture(stdout, &stop_reading),
+      capture(stderr, &stop_reading)
+    )
+  });
+  let mut wait = std::pin::pin!(child.wait());
 
   // Nothing to signal on, so just wait for it to finish.
   if timeout.is_none() && cancel.is_none() {
-    return output.await;
+    let (status, (stdout, stderr)) = tokio::join!(wait, reads);
+    return match status {
+      Ok(status) => CommandOutput::captured(status, stdout, stderr),
+      Err(e) => CommandOutput::from_err(e),
+    };
   }
 
   // Resolve to `()` only when the relevant control fires; otherwise stay
   // pending forever so it never wins the `select!`.
-  let on_timeout = async {
+  let mut on_timeout = std::pin::pin!(async {
     match timeout {
       Some(timeout) => tokio::time::sleep(timeout).await,
       None => std::future::pending().await,
     }
-  };
-  let on_cancel = async {
+  });
+  let mut on_cancel = std::pin::pin!(async {
     match &cancel {
       Some(cancel) => cancel.cancelled().await,
       None => std::future::pending().await,
     }
-  };
+  });
 
-  let killed_reason = tokio::select! {
-    output = output => {
-      return output;
+  // Each of `wait` and `reads` is polled until it is done and never
+  // after, so neither result is lost when a control fires in between.
+  let mut status = None;
+  let mut output = None;
+  let killed_reason = loop {
+    tokio::select! {
+      res = &mut wait, if status.is_none() => status = Some(res),
+      res = &mut reads, if output.is_none() => output = Some(res),
+      _ = &mut on_timeout => break format!(
+        "Command timed out after {:.1}s (process group killed)",
+        // `timeout` is `Some` here, since `on_timeout` only fires when set.
+        timeout.map(|t| t.as_secs_f64()).unwrap_or_default(),
+      ),
+      _ = &mut on_cancel => {
+        break "Command cancelled (process group killed)".to_string()
+      }
     }
-    _ = on_timeout => format!(
-      "Command timed out after {:.1}s (process group killed)",
-      // `timeout` is `Some` here, since `on_timeout` only fires when set.
-      timeout.map(|t| t.as_secs_f64()).unwrap_or_default(),
-    ),
-    _ = on_cancel => {
-      "Command cancelled (process group killed)".to_string()
+    match (status.take(), output.take()) {
+      (Some(Ok(status)), Some((stdout, stderr))) => {
+        return CommandOutput::captured(status, stdout, stderr);
+      }
+      (Some(Err(e)), _) => return CommandOutput::from_err(e),
+      // Not both done yet.
+      (still_waiting, still_reading) => {
+        status = still_waiting;
+        output = still_reading;
+      }
     }
   };
 
   kill_process_group(pid);
-  CommandOutput::from_err_message(killed_reason)
+
+  // The pipes close once the killed group is gone. A process which
+  // left the group (eg. through `setsid`) may hold them open: read
+  // for a moment more at most, then keep what was read.
+  let (stdout, stderr) = match output {
+    Some(output) => output,
+    None => {
+      match tokio::time::timeout(KILLED_OUTPUT_GRACE, &mut reads)
+        .await
+      {
+        Ok(output) => output,
+        Err(_) => {
+          stop_reading.cancel();
+          reads.await
+        }
+      }
+    }
+  };
+  CommandOutput::killed(stdout, stderr, &killed_reason)
 }
 
-/// Reads the pipe to its end into a [Capture]. A read error ends
-/// the capture with what was read.
-async fn capture(pipe: Option<impl AsyncRead + Unpin>) -> Capture {
+/// How long the output of a killed command is read on for, waiting
+/// for its pipes to close.
+const KILLED_OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+/// Reads the pipe to its end into a [Capture]. A read error, or
+/// `stop`, ends the capture with what was read.
+async fn capture(
+  pipe: Option<impl AsyncRead + Unpin>,
+  stop: &CancellationToken,
+) -> Capture {
   let mut capture = Capture::default();
   let Some(mut pipe) = pipe else {
     return capture;
   };
   let mut buf = vec![0u8; 64 * 1024];
   loop {
-    match pipe.read(&mut buf).await {
+    let read = tokio::select! {
+      // First, so a pipe which always has more to read still stops.
+      biased;
+      _ = stop.cancelled() => return capture,
+      read = pipe.read(&mut buf) => read,
+    };
+    match read {
       Ok(0) | Err(_) => return capture,
       Ok(n) => capture.push(&buf[..n]),
     }
@@ -612,6 +672,98 @@ mod tests {
     assert!(
       via_command,
       "control failed: interpolated secret should be visible in ps"
+    );
+  }
+
+  /// A command killed by its timeout or its cancel token returns
+  /// what it printed until then, the reason appended to stderr.
+  #[tokio::test]
+  async fn a_killed_command_keeps_its_output() {
+    let command = "echo out-before; echo err-before >&2; sleep 30";
+    let out = run_shell_command(
+      command,
+      CommandOptions::default().timeout(Duration::from_millis(500)),
+    )
+    .await;
+    assert!(!out.success(), "{out:?}");
+    assert_eq!(out.stdout, "out-before\n");
+    assert_eq!(
+      out.stderr,
+      "err-before\nCommand timed out after 0.5s (process group killed)"
+    );
+
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+      let cancel = cancel.clone();
+      async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+      }
+    });
+    let out = run_shell_command(
+      command,
+      CommandOptions::default().cancel(cancel),
+    )
+    .await;
+    assert!(!out.success(), "{out:?}");
+    assert_eq!(out.stdout, "out-before\n");
+    assert_eq!(
+      out.stderr,
+      "err-before\nCommand cancelled (process group killed)"
+    );
+
+    // Nothing printed: the reason alone.
+    let out = run_shell_command(
+      "sleep 30",
+      CommandOptions::default().timeout(Duration::from_millis(100)),
+    )
+    .await;
+    assert_eq!(out.stdout, "");
+    assert_eq!(
+      out.stderr,
+      "Command timed out after 0.1s (process group killed)"
+    );
+  }
+
+  /// The output of a killed command stays capped like any other.
+  #[tokio::test]
+  async fn a_killed_command_keeps_its_output_capped() {
+    let out = run_shell_command(
+      "echo START; head -c 5242880 /dev/zero | tr '\\0' a; echo; echo END; sleep 30",
+      CommandOptions::default().timeout(Duration::from_secs(2)),
+    )
+    .await;
+    assert!(!out.success());
+    assert!(out.stdout.starts_with("START\n"));
+    assert!(out.stdout.ends_with("\nEND\n"));
+    assert!(out.stdout.contains("bytes of output omitted"));
+    assert!(
+      out.stdout.len()
+        < CAPTURE_HEAD_BYTES + CAPTURE_TAIL_BYTES + 200
+    );
+    assert!(out.stderr.contains("timed out"), "{}", out.stderr);
+  }
+
+  /// A process which left the killed group (`setsid`) keeps the
+  /// pipes open: the command still returns, shortly after the kill,
+  /// with what was printed.
+  #[tokio::test]
+  async fn a_killed_command_returns_while_its_pipes_stay_open() {
+    let start = std::time::Instant::now();
+    let out = run_shell_command(
+      "setsid sleep 4 & echo out-before; sleep 30",
+      CommandOptions::default().timeout(Duration::from_millis(500)),
+    )
+    .await;
+    let elapsed = start.elapsed();
+    assert!(
+      elapsed < Duration::from_millis(500) + KILLED_OUTPUT_GRACE * 2,
+      "{elapsed:?}"
+    );
+    assert_eq!(out.stdout, "out-before\n");
+    assert!(
+      out.stderr.ends_with("(process group killed)"),
+      "{out:?}"
     );
   }
 
