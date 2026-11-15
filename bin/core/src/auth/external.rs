@@ -188,7 +188,20 @@ pub async fn sign_up_external_user(
     .users
     .insert_one(&user)
     .await
-    .context("Failed to create user on database")?
+    .map_err(|e| {
+      // The auth server picked a free name, which a sign up of
+      // another user took meanwhile: the next login picks another.
+      super::username_write_error(
+        e,
+        "Failed to create user on database",
+        || {
+          anyhow!(
+            "Another sign up took this username at the same time, log in again."
+          )
+          .status_code(StatusCode::CONFLICT)
+        },
+      )
+    })?
     .inserted_id
     .as_object_id()
     .context("The 'inserted_id' is not ObjectId")?

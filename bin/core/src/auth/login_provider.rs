@@ -21,9 +21,10 @@ use komodo_client::entities::{
   Operation, komodo_timestamp, login_provider::LoginProvider,
 };
 use mogh_auth_client::config::{
-  ExternalLoginProvider, ExternalLoginProviderConfig,
+  ExternalLoginProvider, ExternalLoginProviderConfig, OidcConfig,
   TokenExchangeConfig,
 };
+use mogh_auth_server::validations::validate_http_url_without_userinfo;
 use mogh_cache::LoadCache;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
@@ -86,6 +87,35 @@ pub fn static_providers() -> Vec<ExternalLoginProvider> {
       .collect()
     });
   STATIC_PROVIDERS.clone()
+}
+
+/// Refuses a Core config whose OIDC urls (`oidc_provider`,
+/// `oidc_redirect_host`) carry credentials
+/// (`https://user:password@host`), as the auth api refuses them for
+/// a stored provider (mogh_auth_server's
+/// `validate_http_url_without_userinfo`): they would be sent along
+/// with every request to the provider, the redirect host put into
+/// every user's browser, and both shown wherever the url is. Run at
+/// startup before the config is logged, whether or not the provider
+/// is enabled. The error names the setting, never the url.
+///
+/// Only credentials are refused: a url which isn't an http(s) url at
+/// all is left to fail the OIDC login as it did, so a config which
+/// started Core before still does.
+pub fn check_static_provider_urls(
+  oidc: &OidcConfig,
+) -> anyhow::Result<()> {
+  for (field, url) in [
+    ("oidc_provider", &oidc.provider),
+    ("oidc_redirect_host", &oidc.redirect_host),
+  ] {
+    let http_url = url::Url::parse(url)
+      .is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+    if http_url {
+      validate_http_url_without_userinfo(field, url)?;
+    }
+  }
+  Ok(())
 }
 
 /// Whether the id is one of the reserved ids of the static
@@ -396,4 +426,62 @@ pub async fn remove_provider_links(
     }
   }
   Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The config's OIDC urls with credentials in their userinfo stop
+  /// Core, with an error naming the setting and nothing of the url.
+  /// Empty urls, urls without credentials and urls which are no
+  /// http(s) url at all pass, as they did.
+  #[test]
+  fn static_provider_urls_with_credentials_are_refused() {
+    let oidc = |provider: &str, redirect_host: &str| OidcConfig {
+      provider: provider.to_string(),
+      redirect_host: redirect_host.to_string(),
+      ..Default::default()
+    };
+    for (config, field) in [
+      (
+        oidc(
+          "https://svc:hunter2@idp.internal/application/o/komodo",
+          "",
+        ),
+        "oidc_provider",
+      ),
+      (
+        oidc("http:svc:hunter2@idp.internal/app", ""),
+        "oidc_provider",
+      ),
+      (
+        oidc(
+          "https://idp.internal/application/o/komodo",
+          "https://user@idp.example.com",
+        ),
+        "oidc_redirect_host",
+      ),
+    ] {
+      let e = check_static_provider_urls(&config).unwrap_err();
+      let e = format!("{e:#}");
+      assert!(e.contains(&format!("'{field}'")), "{e}");
+      assert!(e.contains("credentials"), "{e}");
+      assert!(!e.contains("hunter2"), "{e}");
+      assert!(!e.contains("idp."), "{e}");
+    }
+    for config in [
+      oidc("", ""),
+      oidc(
+        "https://idp.internal/application/o/komodo",
+        "https://idp.example.com",
+      ),
+      // The path and query may hold an `@`.
+      oidc("https://idp.internal/users/@me?login=a@b", ""),
+      // No http(s) url: left for the OIDC login to report.
+      oidc("idp.internal", "not a url"),
+    ] {
+      check_static_provider_urls(&config).unwrap();
+    }
+  }
 }

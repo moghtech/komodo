@@ -28,14 +28,16 @@
 //!   ([OutOfSync]: a `503`, marked uncounted), it can last minutes.
 //! - **The rule, on every request**: the issuer and the rule of the
 //!   user must still exist and be enabled, and the user can only be
-//!   an admin if the rule makes it one (`401` otherwise). This reads
-//!   the issuers of the Core config and the cached stored issuers
-//!   (see [super::trusted_issuer]), so it costs no database query
-//!   while the cache is fresh, and fails closed (`500`) when they
-//!   can't be loaded. It refuses the users of rules or issuers which
-//!   were removed while deleting their users failed (their users
-//!   are deleted again in the background). Changes made directly on
-//!   the database reach it within the cache's 30 seconds.
+//!   an admin if the rule makes it one (`401` otherwise, uncounted
+//!   against the auth rate limit: [Revoked::error]). This reads
+//!   the cached stored issuers (see [super::trusted_issuer]: the
+//!   `TrustedIssuer` collection, the only source of issuers), so it
+//!   costs no database query while the cache is fresh, and fails
+//!   closed (`500`) when they can't be loaded. It refuses the users
+//!   of rules or issuers which were removed while deleting their
+//!   users failed (their users are deleted again in the background).
+//!   Changes made directly on the database reach it within the
+//!   cache's 30 seconds.
 //!
 //! Workload users whose issuer or rule no longer exists are deleted
 //! on startup, and in the background after that fails
@@ -209,14 +211,12 @@ pub async fn check_workload_user(
   })
   .await
   .map_err(|e| authentication_failed(e.error))?
-  .map_err(|revoked| {
-    anyhow::Error::from(revoked).status_code(StatusCode::UNAUTHORIZED)
-  })
+  .map_err(Revoked::error)
 }
 
 /// Why a workload user's rule no longer lets it authenticate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Revoked {
+pub(crate) enum Revoked {
   IssuerRemoved,
   IssuerDisabled,
   RuleRemoved,
@@ -247,6 +247,21 @@ impl fmt::Display for Revoked {
 }
 
 impl std::error::Error for Revoked {}
+
+impl Revoked {
+  /// The refusal (`401`) of a workload user whose rule no longer lets
+  /// it authenticate. Not counted against the auth rate limit
+  /// (uncounted): the token is authentic, Core issued it and the rule
+  /// or issuer was disabled or removed after, so it is no guess.
+  /// Counted, the retries of a CI matrix still holding such tokens
+  /// behind one NAT would lock every client sharing its ip out until
+  /// the tokens expire. The user is refused all the same.
+  pub(crate) fn error(self) -> mogh_error::Error {
+    anyhow::Error::from(self)
+      .status_code(StatusCode::UNAUTHORIZED)
+      .uncounted()
+  }
+}
 
 /// Whether the rule (`issuer_id`, `rule_id`) of a workload user still
 /// lets it authenticate, and as an admin if it is one. The issuer is
@@ -331,13 +346,15 @@ pub fn issuer_deleted(issuer_id: &str) {
   state().record(issuer_id, true);
 }
 
-/// Brings the workload users in line with the trusted issuers at
-/// startup, before Core serves requests. Changes to the issuers of
-/// the Core config are only seen here: each issuer's rules are synced
-/// to their users ([workload::sync_workload_users], under the
+/// Brings the workload users in line with the stored trusted issuers
+/// at startup, before Core serves requests: each issuer's rules are
+/// synced to their users ([workload::sync_workload_users], under the
 /// issuer's lock), which deletes the users of rules taken out of it,
 /// and disables those of disabled rules. Then the users of issuers
-/// which are gone (eg. removed from the Core config) are deleted.
+/// which are gone are deleted. An update of an issuer over the auth
+/// api syncs its users itself, so this catches what those syncs
+/// didn't: one which Core stopping cut short, or issuers changed or
+/// deleted directly on the database.
 ///
 /// An issuer failing doesn't stop the others. Core starts either
 /// way, refusing the tokens and exchanges of the workload users of
@@ -714,5 +731,23 @@ mod tests {
     assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(e.is_uncounted());
     assert_eq!(e.error.to_string(), OutOfSync.to_string());
+  }
+
+  /// A revoked rule's refusal is a 401 marked uncounted, whatever was
+  /// revoked: its token is authentic (K1-2).
+  #[test]
+  fn revoked_access_refusals_are_uncounted() {
+    for revoked in [
+      Revoked::IssuerRemoved,
+      Revoked::IssuerDisabled,
+      Revoked::RuleRemoved,
+      Revoked::RuleDisabled,
+      Revoked::NotAdmin,
+    ] {
+      let e = revoked.error();
+      assert_eq!(e.status, StatusCode::UNAUTHORIZED, "{revoked}");
+      assert!(e.is_uncounted(), "{revoked}");
+      assert_eq!(e.error.to_string(), revoked.to_string());
+    }
   }
 }

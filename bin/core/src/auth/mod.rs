@@ -21,11 +21,9 @@ use mogh_auth_client::config::{
 use mogh_auth_server::{
   AcceptedSignature, AuthImpl, CredentialChange, DynFuture, Login,
   RequestAuthentication,
-  api_key::{
-    AuthApiKey, BoxAuthApiKey, StoredApiKey, StoredSigningKey,
-  },
+  api_key::{StoredApiKey, StoredSigningKey},
   login_start::LoginStartLimiter,
-  middleware::{get_key_user_id, verify_api_key, verify_signing_key},
+  middleware::get_key_user_id,
   passkey::Passkey,
   provider::{
     external::ExternalLoginInfo,
@@ -34,6 +32,7 @@ use mogh_auth_server::{
     workload::{WorkloadAccess, WorkloadIdentity},
   },
   rand::random_string,
+  replay::SeenSignatures,
   user::BoxAuthUser,
 };
 use mogh_error::{AddStatusCode, AddStatusCodeError, StatusCode};
@@ -46,6 +45,8 @@ use crate::{
   },
   helpers::{
     query::{find_user, get_user},
+    status::is_duplicate_key_error,
+    user::username_taken,
     validations::validate_password,
   },
   state::db_client,
@@ -61,12 +62,12 @@ mod workload;
 pub mod action_key;
 pub mod audit;
 pub mod middleware;
-pub mod replay;
 pub mod session;
 pub mod signing_key;
 pub mod workload_access;
 
 pub use action_key::ApiListener;
+pub use login_provider::check_static_provider_urls;
 pub use user::AuthUser;
 
 /// The example `jwt_secret` of the `compose.env` bundled before v2.4.
@@ -130,6 +131,49 @@ fn jwt_provider(
       .with_iss("Komodo")
       .with_aud("Komodo"),
   )
+}
+
+/// The startup check of the settings the general and the local login
+/// limiters are built from ([GENERAL_RATE_LIMITER],
+/// [LOCAL_LOGIN_RATE_LIMITER]). With `auth_rate_limit_disabled` the
+/// limiters are off, and the other two settings count for nothing.
+/// Else:
+///
+/// - Zero `auth_rate_limit_max_attempts` refuses every authentication
+///   attempt, locking the instance out: an `Err`, which stops Core (in
+///   2.3 the same setting refused every login, so no working install
+///   has it).
+/// - A zero `auth_rate_limit_window_seconds` forgets every failure at
+///   once: the limiters are off in effect, while the config says they
+///   are on. The warning, logged once at startup. Core still starts,
+///   as it did with it before.
+pub fn check_auth_rate_limit(
+  disabled: bool,
+  max_attempts: u16,
+  window_seconds: u64,
+) -> anyhow::Result<Option<&'static str>> {
+  if disabled {
+    return Ok(None);
+  }
+  if max_attempts < 1 {
+    return Err(anyhow!(
+      "must be at least 1 (use 'auth_rate_limit_disabled' to turn \
+      the limiter off)"
+    ));
+  }
+  if window_seconds < 1 {
+    return Ok(Some(
+      "The auth rate limiter is off in effect: \
+      'auth_rate_limit_window_seconds' \
+      (KOMODO_AUTH_RATE_LIMIT_WINDOW_SECONDS) is 0, which forgets \
+      every failed attempt at once, so passwords, 2fa codes and api \
+      key secrets can be guessed without a limit. Set a window of at \
+      least 1 second to limit them, or 'auth_rate_limit_disabled' \
+      (KOMODO_AUTH_RATE_LIMIT_DISABLED) to turn the limiter off on \
+      purpose.",
+    ));
+  }
+  Ok(None)
 }
 
 pub static GENERAL_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
@@ -196,11 +240,18 @@ pub enum Credential {
     session: session::Session,
   },
   /// The user on the database with this `id`, by an api key (its
-  /// public `key`).
-  ApiKey { id: String, key: String },
+  /// public `key`), from the client `ip` the key's whitelist accepted:
+  /// a connection opened with it checks the whitelist against it again
+  /// ([check_credential]).
+  ApiKey { id: String, key: String, ip: IpAddr },
   /// The user on the database with this `id`, by a request signed
-  /// with a signing key (its `public_key`, see [signing_key]).
-  SigningKey { id: String, public_key: String },
+  /// with a signing key (its `public_key`, see [signing_key]), from
+  /// the client `ip`, as for an api key.
+  SigningKey {
+    id: String,
+    public_key: String,
+    ip: IpAddr,
+  },
   /// A running Action ([action_key]) by its `key`, which
   /// authenticates as the built in Action user, never loaded from the
   /// database. Only accepted on the Action listener
@@ -224,10 +275,12 @@ impl Credential {
 /// the credential which opened it still authenticates, besides the
 /// user it names ([session::check], the user checks). Refused once a
 /// login token expired (its `exp`), an api key or signing key was
-/// disabled, deleted or expired, or an Action's run ended (its
-/// credential dropped): an attacker holding a leaked one keeps no
-/// open shell or update stream after the owner disables or deletes
-/// the key. A deleted key costs one indexed query.
+/// disabled, deleted or expired, or its cidr whitelist no longer
+/// accepts the ip the connection came from ([api_key::usable]), or an
+/// Action's run ended (its credential dropped): an attacker holding a
+/// leaked one keeps no open shell or update stream after the owner
+/// disables or deletes the key, or narrows its whitelist to hold it
+/// to other source ips. A deleted key costs one indexed query.
 pub async fn check_credential(
   credential: &Credential,
 ) -> anyhow::Result<()> {
@@ -237,20 +290,24 @@ pub async fn check_credential(
         return Err(anyhow!("The login has expired. Log in again."));
       }
     }
-    Credential::ApiKey { key, .. } => {
+    Credential::ApiKey { key, ip, .. } => {
       let api_key = api_key::find_api_key(key).await?;
-      if !api_key.as_ref().is_some_and(api_key::usable) {
+      if !api_key.is_some_and(|key| api_key::usable(&key, *ip)) {
         return Err(anyhow!(
-          "The api key was disabled or deleted, or has expired"
+          "The api key was disabled or deleted, has expired, \
+          or no longer accepts this connection's ip"
         ));
       }
     }
-    Credential::SigningKey { public_key, .. } => {
+    Credential::SigningKey { public_key, ip, .. } => {
       let signing_key =
         signing_key::find_signing_key(public_key).await?;
-      if !signing_key.as_ref().is_some_and(signing_key::usable) {
+      if !signing_key
+        .is_some_and(|key| signing_key::usable(&key, *ip))
+      {
         return Err(anyhow!(
-          "The signing key was disabled or deleted, or has expired"
+          "The signing key was disabled or deleted, has expired, \
+          or no longer accepts this connection's ip"
         ));
       }
     }
@@ -277,20 +334,26 @@ fn unix_seconds() -> u64 {
 /// - Jwt: validated (signature, expiry, iss / aud). An authentic
 ///   token which only expired is refused uncounted (the auth server's
 ///   jwt provider).
-/// - Api key: one on the database ([KomodoAuthImpl::get_api_key]),
-///   which the auth server authenticates (`get_key_user_id`): secret
-///   bcrypt verified, expiry checked, the key enabled, and the api
-///   key cidr whitelist enforced against `ip`. A running Action's key
-///   is refused up front, with the `401` of any key which doesn't
+/// - Api key: one on the database ([KomodoAuthImpl::find_api_key]),
+///   which the auth server authenticates (`get_key_user_id`, through
+///   its default `get_api_key`): the key enabled and unexpired (a
+///   disabled or expired key is refused before its secret is checked,
+///   uncounted whatever the secret: it costs no bcrypt, and its owner
+///   turned it off rather than someone guessing), then the secret
+///   bcrypt verified, and the api key cidr whitelist enforced against
+///   `ip`. A running Action's key is
+///   refused up front, with the `401` of any key which doesn't
 ///   authenticate.
 /// - Public key (a request signed with a signing key, whose
 ///   signature the auth server verified with it): a signing key on
-///   the database ([KomodoAuthImpl::get_signing_key]), which the
-///   auth server authenticates (`get_key_user_id`): expiry checked,
-///   the key enabled, and the key's cidr whitelist enforced against
-///   `ip`. Its
-///   signature is refused a second time ([replay], the auth server's
-///   `accept_signed_request`), once the user authenticated.
+///   the database ([KomodoAuthImpl::find_signing_key]), which the
+///   auth server authenticates (`get_key_user_id`, through its
+///   default `get_signing_key`): the key enabled and unexpired
+///   (refused uncounted otherwise, as an api key), and the key's cidr
+///   whitelist enforced against `ip`. Its signature is refused a
+///   second time ([mogh_auth_server::replay], through
+///   [KomodoAuthImpl::accept_signed_request]), once the user
+///   authenticated.
 ///
 /// A jwt or database key must name the id of a user on the
 /// database ([is_credential_user_id]), never a built in admin user.
@@ -333,12 +396,12 @@ pub async fn resolve_credential(
         secret,
       };
       let id = get_key_user_id(&KomodoAuthImpl, auth, ip).await?;
-      Credential::ApiKey { id, key }
+      Credential::ApiKey { id, key, ip }
     }
     RequestAuthentication::PublicKey(public_key) => {
       let auth = RequestAuthentication::PublicKey(public_key.clone());
       let id = get_key_user_id(&KomodoAuthImpl, auth, ip).await?;
-      Credential::SigningKey { id, public_key }
+      Credential::SigningKey { id, public_key, ip }
     }
   };
   // Whichever credential named it, the user id must be one of a
@@ -405,7 +468,8 @@ fn check_credential_user_id(user_id: &str) -> mogh_error::Result<()> {
 /// Its failures count against the auth rate limit, except the
 /// refusals which are no guesses, marked uncounted: an ended login
 /// session ([session::SessionEnded]), a workload user whose trusted
-/// issuer is out of sync ([workload_access::OutOfSync]), a disabled
+/// issuer is out of sync ([workload_access::OutOfSync]) or whose rule
+/// was disabled or removed ([workload_access::Revoked]), a disabled
 /// user ([middleware::user_not_enabled]), and server errors.
 pub fn authenticated<const REQUIRE_USER_ENABLED: bool>(
   router: axum::Router,
@@ -422,15 +486,6 @@ pub fn authenticated<const REQUIRE_USER_ENABLED: bool>(
 /// a request, whose caller isn't known yet: logged, and answered
 /// with a bare 500, without the details (which can name internal
 /// hosts).
-/// The auth server's refusal of a key which doesn't authenticate
-/// (`401 Invalid client credentials`): the same for a disabled key as
-/// for an unknown or expired one, or a wrong secret, so a request
-/// can't tell them apart.
-pub fn invalid_client_credentials() -> mogh_error::Error {
-  anyhow!("Invalid client credentials")
-    .status_code(StatusCode::UNAUTHORIZED)
-}
-
 pub fn authentication_failed(e: anyhow::Error) -> mogh_error::Error {
   error!("Failed to authenticate request | {e:#}");
   anyhow!("Failed to authenticate request").into()
@@ -446,6 +501,32 @@ pub fn check_signed_request_hosts() -> anyhow::Result<Vec<String>> {
   mogh_auth_server::middleware::check_signed_request_hosts(
     &KomodoAuthImpl,
   )
+}
+
+/// Whether a change of how the user logs in ends the user's other
+/// login sessions ([KomodoAuthImpl]'s `credentials_changed`). Every
+/// change does which a user makes to shut someone out: someone
+/// changing the password or 2FA because a token leaked expects it to
+/// stop working, removing a linked login is how a user takes back
+/// access an attacker linked (K1-15), and turning off the 2FA skip of
+/// external logins makes a provider login alone no longer enough, so
+/// a session from such a login (a leaked provider account or ID
+/// token) ends. Turning the skip on only makes logins weaker: no
+/// session has to end for it.
+fn ends_other_sessions(change: &CredentialChange) -> bool {
+  // Exhaustive: a new kind of change is a decision to make here.
+  match change {
+    CredentialChange::Password
+    | CredentialChange::TotpEnrolled
+    | CredentialChange::TotpUnenrolled
+    | CredentialChange::PasskeyEnrolled
+    | CredentialChange::PasskeyUnenrolled
+    | CredentialChange::LocalLoginUnlinked
+    | CredentialChange::ExternalLoginUnlinked { .. } => true,
+    CredentialChange::ExternalSkip2faChanged {
+      external_skip_2fa,
+    } => !external_skip_2fa,
+  }
 }
 
 /// Loads the user a credential (or a login in progress) names.
@@ -501,6 +582,25 @@ fn registration_disabled() -> mogh_error::Error {
     .status_code(StatusCode::FORBIDDEN)
 }
 
+/// The error of writing a username: inserting a new user (a sign up)
+/// or renaming one. The auth server checked the name was free, but
+/// two sign ups (or renames) of the same name at the same time both
+/// pass that check, and the unique index on the username refuses the
+/// later write: that is answered `taken` (a `409`), not a `500`.
+/// Any other error is a server error, with `context`.
+fn username_write_error(
+  e: impl Into<anyhow::Error>,
+  context: &'static str,
+  taken: impl FnOnce() -> mogh_error::Error,
+) -> mogh_error::Error {
+  let e = e.into();
+  if is_duplicate_key_error(&e) {
+    taken()
+  } else {
+    e.context(context).into()
+  }
+}
+
 /// Loads the user with decrypted 2fa credentials for the auth server.
 async fn load_auth_user(
   user: User,
@@ -516,6 +616,23 @@ async fn load_auth_user(
     )
     .status_code(StatusCode::INTERNAL_SERVER_ERROR)?;
   Ok(Box::new(user) as BoxAuthUser)
+}
+
+/// The user a local login names (`find_user_with_username`), as the
+/// database `found` it, loaded for the auth server: `None` when there
+/// is none. A failed query is answered "Failed to query database for
+/// user" (what the `/auth` routes show of it, the driver's message
+/// can name the database host), a user whose 2fa credentials can't
+/// be decrypted with [load_auth_user]'s hint.
+pub(crate) async fn login_user(
+  found: database::mungos::mongodb::error::Result<Option<User>>,
+) -> mogh_error::Result<Option<BoxAuthUser>> {
+  let Some(user) =
+    found.context("Failed to query database for user")?
+  else {
+    return Ok(None);
+  };
+  load_auth_user(user).await.map(Some)
 }
 
 /// Runs the startup maintenance of the auth state:
@@ -703,7 +820,8 @@ impl AuthImpl for KomodoAuthImpl {
         db_client()
           .users
           .find_one(doc! { "config.type": { "$ne": "Workload" } })
-          .await?
+          .await
+          .context("Failed to query database for users")?
           .is_none(),
       )
     })
@@ -784,27 +902,18 @@ impl AuthImpl for KomodoAuthImpl {
     })
   }
 
-  /// Every change of how the user logs in ends the user's other login
-  /// sessions, keeping the one which made it ([session]): someone
-  /// changing the password or 2FA because a token leaked expects it to
-  /// stop working, and removing a linked login is how a user takes
-  /// back access an attacker linked (K1-15). Api keys and signing
-  /// keys are separate credentials, untouched.
+  /// The changes of how the user logs in which end the user's other
+  /// login sessions ([ends_other_sessions]), keeping the one which
+  /// made it ([session]). Api keys and signing keys are separate
+  /// credentials, untouched.
   fn credentials_changed(
     &self,
     user_id: String,
     change: CredentialChange,
     kept_jwt: Option<String>,
   ) -> DynFuture<mogh_error::Result<()>> {
-    // Exhaustive: a new kind of change is a decision to make here.
-    match change {
-      CredentialChange::Password
-      | CredentialChange::TotpEnrolled
-      | CredentialChange::TotpUnenrolled
-      | CredentialChange::PasskeyEnrolled
-      | CredentialChange::PasskeyUnenrolled
-      | CredentialChange::LocalLoginUnlinked
-      | CredentialChange::ExternalLoginUnlinked { .. } => {}
+    if !ends_other_sessions(&change) {
+      return Box::pin(async { Ok(()) });
     }
     Box::pin(async move {
       session::end_other_sessions(&user_id, kept_jwt.as_deref())
@@ -853,7 +962,13 @@ impl AuthImpl for KomodoAuthImpl {
         .users
         .insert_one(user)
         .await
-        .context("Failed to create user on database")?
+        .map_err(|e| {
+          username_write_error(
+            e,
+            "Failed to create user on database",
+            username_taken,
+          )
+        })?
         .inserted_id
         .as_object_id()
         .context("The 'inserted_id' is not ObjectId")?
@@ -869,14 +984,11 @@ impl AuthImpl for KomodoAuthImpl {
     mogh_error::Result<Option<BoxAuthUser>>,
   > {
     Box::pin(async move {
-      let Some(user) = db_client()
+      let found = db_client()
         .users
         .find_one(doc! { "username": &username })
-        .await?
-      else {
-        return Ok(None);
-      };
-      load_auth_user(user).await.map(Some)
+        .await;
+      login_user(found).await
     })
   }
 
@@ -890,7 +1002,13 @@ impl AuthImpl for KomodoAuthImpl {
 
       update_one_by_id(&db_client().users, &user_id, update, None)
         .await
-        .context("Failed to update user username on database.")?;
+        .map_err(|e| {
+          username_write_error(
+            e,
+            "Failed to update user username on database.",
+            username_taken,
+          )
+        })?;
 
       Ok(())
     })
@@ -1355,11 +1473,18 @@ impl AuthImpl for KomodoAuthImpl {
   // = API KEYS =
   // ============
   /// The api keys on the database, expired and disabled ones
-  /// included: [Self::get_api_key] refuses those to requests, and
-  /// their owners delete them (the auth server's default
-  /// `get_api_key_owner_id`, the ownership check of its
-  /// `DeleteApiKey`, answers from this: 404 when there is none).
-  /// Failing to query them is [authentication_failed].
+  /// included, with their enabled state
+  /// ([stored_api_key](api_key::stored_api_key)). The auth server's
+  /// default `get_api_key` authenticates a request's X-API-KEY and
+  /// X-API-SECRET with this: a disabled (`UpdateApiKey` disables and
+  /// enables keys) or expired key is refused first with a `401`
+  /// uncounted by the rate limiter, whatever the secret (no bcrypt
+  /// spent on it), then the secret checked against the stored hash on
+  /// its bounded bcrypt pool; an unknown key or a wrong secret of a
+  /// usable key is the same `401`, counted. Their owners
+  /// delete them (the default `get_api_key_owner_id`, the ownership
+  /// check of its `DeleteApiKey`, answers from this: 404 when there
+  /// is none). Failing to query them is [authentication_failed].
   fn find_api_key(
     &self,
     key: String,
@@ -1369,42 +1494,6 @@ impl AuthImpl for KomodoAuthImpl {
         .await
         .map_err(authentication_failed)?;
       Ok(api_key.map(api_key::stored_api_key))
-    })
-  }
-
-  /// The api key a request's X-API-KEY and X-API-SECRET authenticate:
-  /// the auth server's check ([verify_api_key]: the secret against
-  /// the stored hash on its bounded bcrypt pool, then the expiry),
-  /// then Komodo's own, the key enabled (`UpdateApiKey` disables and
-  /// enables keys). Every refusal is the same `401`, a disabled key's
-  /// included ([invalid_client_credentials]).
-  fn get_api_key(
-    &self,
-    key: String,
-    secret: String,
-  ) -> DynFuture<mogh_error::Result<BoxAuthApiKey>> {
-    Box::pin(async move {
-      let api_key = api_key::find_api_key(&key)
-        .await
-        .map_err(authentication_failed)?;
-      let stored = verify_api_key(
-        &KomodoAuthImpl,
-        api_key
-          .as_ref()
-          .map(|api_key| api_key::stored_api_key(api_key.clone())),
-        secret,
-      )
-      .await?;
-      if !api_key.is_some_and(|api_key| api_key.enabled) {
-        return Err(invalid_client_credentials());
-      }
-      Ok(
-        AuthApiKey {
-          user_id: stored.user_id,
-          cidr_whitelist: stored.cidr_whitelist,
-        }
-        .into(),
-      )
     })
   }
 
@@ -1438,7 +1527,10 @@ impl AuthImpl for KomodoAuthImpl {
     key: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
-      api_key::delete_api_key(&key).await.map_err(Into::into)
+      // The auth server checked the caller owns the key.
+      api_key::delete_api_key(&key, None)
+        .await
+        .map_err(Into::into)
     })
   }
 
@@ -1456,33 +1548,35 @@ impl AuthImpl for KomodoAuthImpl {
     true
   }
 
-  /// `signed_request_timestamp_tolerance_ms` (default 1 second).
+  /// `signed_request_timestamp_tolerance_ms` (default 1 second, at
+  /// most a minute: [check_timestamp_tolerance] at startup).
+  ///
+  /// The body of a signed request may take the auth server's default
+  /// `signed_request_body_timeout` (30 seconds) once its headers
+  /// arrived, so a signature is remembered for this plus that
+  /// ([accept_signed_request](Self::accept_signed_request)).
+  ///
+  /// [check_timestamp_tolerance]: mogh_auth_server::replay::check_timestamp_tolerance
   fn signing_key_timestamp_tolerance_ms(&self) -> u64 {
     core_config().signed_request_timestamp_tolerance_ms
   }
 
-  /// How long the body of a signed request may take once its
-  /// headers arrived (408 after):
-  /// [MAX_SIGNED_BODY_WAIT_MS](replay::MAX_SIGNED_BODY_WAIT_MS). The
-  /// headers arrive within the timestamp tolerance of the request's
-  /// own timestamp, so its body is in within the tolerance plus this
-  /// of it, the window [replay::check_fresh] holds a signature to.
-  fn signed_request_body_timeout(&self) -> Duration {
-    Duration::from_millis(replay::MAX_SIGNED_BODY_WAIT_MS)
-  }
-
   /// A signed request whose signer authenticated, right before it is
   /// handled: a second one with its signature is a replay, refused
-  /// (401, see [replay]). The auth server calls this once for every
-  /// signed request, on the request apis, the auth management api
-  /// and the supporter api alike, and the websockets' signed upgrade
-  /// does too.
+  /// (401), and one completed later than the timestamp tolerance plus
+  /// the body timeout after its timestamp is refused for its time
+  /// ([mogh_auth_server::replay], in the memory of this Core
+  /// process: right after a restart a replay can land where the
+  /// signature wasn't seen, TLS stays the primary protection). The
+  /// auth server calls this once for every signed request, on the
+  /// request apis, the auth management api and the supporter api
+  /// alike, and the websockets' signed upgrade does too.
   fn accept_signed_request(
     &self,
     accepted: AcceptedSignature,
   ) -> DynFuture<mogh_error::Result<()>> {
-    let res =
-      replay::check_fresh(&accepted.signature, accepted.timestamp);
+    static SEEN: SeenSignatures = SeenSignatures::new();
+    let res = SEEN.accept_once(self, &accepted);
     Box::pin(async move { res })
   }
 
@@ -1511,8 +1605,14 @@ impl AuthImpl for KomodoAuthImpl {
   }
 
   /// The signing keys on the database, expired and disabled ones
-  /// included: [Self::get_signing_key] refuses those to requests,
-  /// and their owners delete them (the auth server's default
+  /// included, with their enabled state
+  /// ([stored_signing_key](signing_key::stored_signing_key)). The
+  /// auth server's default `get_signing_key` authenticates the signer
+  /// of a request whose signature verified with `public_key` with
+  /// this: a disabled (`UpdateSigningKey` disables and enables keys)
+  /// or expired key is refused with a `401` uncounted by the rate
+  /// limiter (the signature verified: no guess), an unknown one with
+  /// the same `401`, counted. Their owners delete them (the default
   /// `get_signing_key_owner_id` answers from this: `DeleteSigningKey`,
   /// the create's pre-check, 404 when there is none). Failing to
   /// query them is [authentication_failed].
@@ -1528,44 +1628,13 @@ impl AuthImpl for KomodoAuthImpl {
     })
   }
 
-  /// The signing key of a request whose signature verified with
-  /// `public_key`: the auth server's check ([verify_signing_key]:
-  /// found, unexpired), then Komodo's own, the key enabled
-  /// (`UpdateSigningKey` disables and enables keys). Every refusal is
-  /// the same `401`, a disabled key's included
-  /// ([invalid_client_credentials]).
-  fn get_signing_key(
-    &self,
-    public_key: String,
-  ) -> DynFuture<mogh_error::Result<BoxAuthApiKey>> {
-    Box::pin(async move {
-      let signing_key = signing_key::find_signing_key(&public_key)
-        .await
-        .map_err(authentication_failed)?;
-      let stored = verify_signing_key(
-        signing_key
-          .as_ref()
-          .map(|key| signing_key::stored_signing_key(key.clone())),
-      )?;
-      if !signing_key.is_some_and(|key| key.enabled) {
-        return Err(invalid_client_credentials());
-      }
-      Ok(
-        AuthApiKey {
-          user_id: stored.user_id,
-          cidr_whitelist: stored.cidr_whitelist,
-        }
-        .into(),
-      )
-    })
-  }
-
   fn delete_signing_key(
     &self,
     public_key: String,
   ) -> DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
-      signing_key::delete_signing_key(&public_key)
+      // The auth server checked the caller owns the key.
+      signing_key::delete_signing_key(&public_key, None)
         .await
         .map_err(Into::into)
     })
@@ -1576,62 +1645,157 @@ impl AuthImpl for KomodoAuthImpl {
 mod tests {
   use super::*;
 
+  /// Zero attempts with the limiter on stops Core (a lockout), a zero
+  /// window is warned about once (the limiter off in effect) and
+  /// starts, and `auth_rate_limit_disabled` makes both count for
+  /// nothing.
+  #[test]
+  fn auth_rate_limit_settings_are_checked_at_startup() {
+    // The defaults.
+    assert_eq!(check_auth_rate_limit(false, 5, 15).unwrap(), None);
+    let warning =
+      check_auth_rate_limit(false, 5, 0).unwrap().unwrap();
+    assert!(warning.contains("off in effect"), "{warning}");
+    assert!(
+      warning.contains("'auth_rate_limit_disabled'"),
+      "{warning}"
+    );
+    let e = check_auth_rate_limit(false, 0, 15).unwrap_err();
+    assert!(e.to_string().contains("at least 1"), "{e}");
+    assert!(check_auth_rate_limit(false, 0, 0).is_err());
+    for (max_attempts, window_seconds) in
+      [(5, 15), (5, 0), (0, 15), (0, 0)]
+    {
+      assert_eq!(
+        check_auth_rate_limit(true, max_attempts, window_seconds)
+          .unwrap(),
+        None
+      );
+    }
+  }
+
   /// A signing key stored as Core stores one (the public key the
   /// auth server normalized) authenticates through the auth server's
-  /// verification while it hasn't expired, and the credential names
-  /// its owner. The whitelist is the key's.
+  /// verification while it is enabled and hasn't expired, and the
+  /// credential names its owner. The whitelist is the key's. A
+  /// disabled or expired key is refused uncounted (its signature
+  /// verified: no guess), an unknown one counted.
   #[test]
-  fn signing_keys_authenticate_while_unexpired() {
+  fn signing_keys_authenticate_while_enabled_and_unexpired() {
     use komodo_client::entities::signing_key::SigningKey;
     use mogh_auth_server::middleware::verify_signing_key;
     let owner = ObjectId::new().to_hex();
-    let stored = |expires| {
+    let stored = |enabled, expires| {
       signing_key::stored_signing_key(SigningKey {
         public_key: String::from("MCowBQYDK2VwAyEApublic"),
         user_id: owner.clone(),
         name: String::from("ci"),
-        enabled: true,
+        enabled,
         created_at: 1,
         updated_at: 1,
         expires,
         cidr_whitelist: vec![String::from("10.0.0.0/8")],
       })
     };
-    let verified = verify_signing_key(Some(stored(0))).unwrap();
+    let verified = verify_signing_key(Some(stored(true, 0))).unwrap();
     assert_eq!(verified.user_id, owner);
     assert_eq!(verified.cidr_whitelist, ["10.0.0.0/8"]);
-    verify_signing_key(Some(stored(komodo_timestamp() + 60_000)))
-      .unwrap();
-    let e = verify_signing_key(Some(stored(komodo_timestamp() - 1)))
-      .unwrap_err();
-    assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    verify_signing_key(Some(stored(
+      true,
+      komodo_timestamp() + 60_000,
+    )))
+    .unwrap();
+    for unusable in
+      [stored(true, komodo_timestamp() - 1), stored(false, 0)]
+    {
+      let e = verify_signing_key(Some(unusable)).unwrap_err();
+      assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+      assert!(e.is_uncounted());
+    }
     let e = verify_signing_key(None).unwrap_err();
     assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    assert!(!e.is_uncounted());
     // The credential of a signed request names the key's owner.
     let credential = Credential::SigningKey {
       id: owner.clone(),
       public_key: String::from("MCowBQYDK2VwAyEApublic"),
+      ip: LOCALHOST,
     };
     assert_eq!(credential.user_id(), Some(owner.as_str()));
   }
 
+  /// Every change of how a user logs in ends the user's other
+  /// sessions, except turning on the 2FA skip of external logins:
+  /// turning it off does (a provider login alone no longer logs in).
+  #[test]
+  fn credential_changes_end_the_other_sessions() {
+    for change in [
+      CredentialChange::Password,
+      CredentialChange::TotpEnrolled,
+      CredentialChange::TotpUnenrolled,
+      CredentialChange::PasskeyEnrolled,
+      CredentialChange::PasskeyUnenrolled,
+      CredentialChange::LocalLoginUnlinked,
+      CredentialChange::ExternalLoginUnlinked {
+        provider_id: String::from("github"),
+      },
+      CredentialChange::ExternalSkip2faChanged {
+        external_skip_2fa: false,
+      },
+    ] {
+      assert!(ends_other_sessions(&change), "{change:?}");
+    }
+    assert!(!ends_other_sessions(
+      &CredentialChange::ExternalSkip2faChanged {
+        external_skip_2fa: true,
+      }
+    ));
+  }
+
   /// Signed requests are on: the auth server reads their body and
-  /// verifies the signature, within the configured tolerance, and
-  /// Core refuses a signature the second time it sees it.
+  /// verifies the signature, within the configured tolerance (which
+  /// Core starts with), and Core refuses a signature the second time
+  /// it sees it, or once its request completed later than the
+  /// tolerance plus the 30 second body timeout after its timestamp.
   #[tokio::test]
   async fn signed_requests_are_accepted_once() {
     assert!(KomodoAuthImpl.signing_keys_enabled());
+    mogh_auth_server::replay::check_timestamp_tolerance(
+      &KomodoAuthImpl,
+    )
+    .unwrap();
     assert_eq!(
       KomodoAuthImpl.signed_request_body_timeout(),
-      Duration::from_millis(replay::MAX_SIGNED_BODY_WAIT_MS)
+      Duration::from_secs(30)
     );
-    let accepted = AcceptedSignature {
+    let window_ms =
+      KomodoAuthImpl.signing_key_timestamp_tolerance_ms() as i64
+        + 30_000;
+    let signed_ago = |ago_ms: i64| AcceptedSignature {
       public_key: String::from("MCowBQYDK2VwAyEApublic"),
       host: String::from("komodo.example.com"),
-      timestamp: komodo_timestamp(),
+      timestamp: komodo_timestamp() - ago_ms,
       nonce: String::from("0123456789abcdef0123456789abcdef"),
       signature: format!("replay-test-{}", uuid::Uuid::new_v4()),
     };
+    // A slow body, within the window: accepted.
+    KomodoAuthImpl
+      .accept_signed_request(signed_ago(window_ms - 5_000))
+      .await
+      .unwrap();
+    let e = KomodoAuthImpl
+      .accept_signed_request(signed_ago(window_ms + 5_000))
+      .await
+      .unwrap_err();
+    assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    assert!(
+      e.error.to_string().starts_with(
+        mogh_auth_client::signature::SIGNED_AT_ANOTHER_TIME
+      ),
+      "{:#}",
+      e.error
+    );
+    let accepted = signed_ago(0);
     KomodoAuthImpl
       .accept_signed_request(accepted.clone())
       .await
@@ -1641,6 +1805,7 @@ mod tests {
       .await
       .unwrap_err();
     assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(e.error.to_string(), "Invalid client credentials");
   }
 
   /// A jwt subject or api key owner must be a database user id:
@@ -1810,10 +1975,11 @@ mod tests {
   }
 
   /// The refusals which are no guesses (an ended login session, an
-  /// out of sync workload user, a disabled user) never use up the
-  /// client's auth rate limit budget, while a bad credential does.
-  /// Counted, a log out everywhere or a disabled user's cron job
-  /// would lock everyone behind the ip out.
+  /// out of sync workload user, a workload user whose rule was
+  /// disabled or removed, a disabled user) never use up the client's
+  /// auth rate limit budget, while a bad credential does. Counted, a
+  /// log out everywhere, a disabled user's cron job or the CI jobs of
+  /// a disabled rule would lock everyone behind the ip out.
   #[tokio::test]
   async fn refusals_which_are_no_guesses_are_not_counted() {
     use komodo_client::entities::user::UserSessions;
@@ -1846,6 +2012,13 @@ mod tests {
           .await
           .unwrap_err();
       assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+      let e = async {
+        Err::<(), _>(workload_access::Revoked::RuleDisabled.error())
+      }
+      .with_failure_rate_limit_using_ip(&limiter, &LOCALHOST)
+      .await
+      .unwrap_err();
+      assert_eq!(e.status, StatusCode::UNAUTHORIZED);
     }
     // A bad credential uses up the budget.
     let bad = || async {
@@ -1869,7 +2042,9 @@ mod tests {
 
   /// A socket opened with a login token closes once the token
   /// expired, one opened with an Action's key once the run ended (its
-  /// credential dropped).
+  /// credential dropped), and one opened with an api key or signing
+  /// key once the key's whitelist no longer accepts the ip the socket
+  /// came from (K1-1).
   #[tokio::test]
   async fn socket_credentials_end_with_their_login() {
     let session = |expires| Credential::Session {
@@ -1892,6 +2067,87 @@ mod tests {
     drop(run);
     let e = check_credential(&action).await.unwrap_err();
     assert!(e.to_string().contains("run has ended"), "{e:#}");
+
+    // A key's credential keeps the ip it authenticated from, which
+    // the re-check runs the key's whitelist against, as found on the
+    // database again: the owner narrowing it to 10.0.0.0/8 ends the
+    // socket opened from 203.0.113.9, not one opened from 10.1.2.3.
+    use komodo_client::entities::{
+      api_key::ApiKey, signing_key::SigningKey,
+    };
+    let leaked_from = IpAddr::from([203, 0, 113, 9]);
+    let inside = IpAddr::from([10, 1, 2, 3]);
+    let mut key = ApiKey {
+      key: String::from("K-abc"),
+      enabled: true,
+      ..Default::default()
+    };
+    assert!(api_key::usable(&key, leaked_from));
+    key.cidr_whitelist = vec![String::from("10.0.0.0/8")];
+    assert!(!api_key::usable(&key, leaked_from));
+    assert!(api_key::usable(&key, inside));
+    let mut key = SigningKey {
+      public_key: String::from("MCowBQYDK2VwAyEApublic"),
+      enabled: true,
+      ..Default::default()
+    };
+    assert!(signing_key::usable(&key, leaked_from));
+    key.cidr_whitelist = vec![String::from("10.0.0.0/8")];
+    assert!(!signing_key::usable(&key, leaked_from));
+    assert!(signing_key::usable(&key, inside));
+    // A whitelist which can't be parsed accepts no ip.
+    key.cidr_whitelist = vec![String::from("not-a-cidr")];
+    assert!(!signing_key::usable(&key, inside));
+  }
+
+  /// Two sign ups (or renames) of one username at the same time both
+  /// pass the auth server's check that it is free, and the unique
+  /// index refuses the later write: answered `409` as a taken name,
+  /// not a `500`, also through a context; other errors stay `500`.
+  #[test]
+  fn concurrent_usernames_are_conflicts() {
+    use database::mungos::mongodb::error::{
+      Error as DbError, ErrorKind, WriteError, WriteFailure,
+    };
+    let duplicate = || {
+      let write_error: WriteError =
+        serde_json::from_value(serde_json::json!({
+          "code": 11000,
+          "errmsg": "E11000 duplicate key error collection: komodo.User index: username_1",
+        }))
+        .unwrap();
+      DbError::from(ErrorKind::Write(WriteFailure::WriteError(
+        write_error,
+      )))
+    };
+    let e = username_write_error(
+      duplicate(),
+      "Failed to create user on database",
+      username_taken,
+    );
+    assert_eq!(e.status, StatusCode::CONFLICT);
+    assert_eq!(
+      e.error.to_string(),
+      username_taken().error.to_string()
+    );
+    // As update_one_by_id returns it.
+    let e = username_write_error(
+      anyhow::Error::from(duplicate())
+        .context("failed at mongo update_one"),
+      "Failed to update user username on database.",
+      username_taken,
+    );
+    assert_eq!(e.status, StatusCode::CONFLICT);
+    let e = username_write_error(
+      anyhow!("connection refused"),
+      "Failed to create user on database",
+      username_taken,
+    );
+    assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+      e.error.to_string(),
+      "Failed to create user on database"
+    );
   }
 
   /// New usernames can't be the name of a built in user (`System`,
@@ -1913,12 +2169,16 @@ mod tests {
   }
 
   /// An api key made with Core's parameters (the ones km mints with)
-  /// authenticates through the auth server's verification, another
-  /// secret doesn't.
+  /// and stored as Core stores one authenticates through the auth
+  /// server's verification, another secret doesn't (counted).
+  /// Disabled (`UpdateApiKey`), the key is refused whatever the
+  /// secret, uncounted: mogh_auth_server 10 refuses it before the
+  /// bcrypt (D-L2; a wrong secret of a disabled key was counted).
   #[tokio::test]
   async fn api_keys_made_with_cores_parameters_authenticate() {
+    use komodo_client::entities::api_key::ApiKey;
     use mogh_auth_server::{
-      api_key::{ApiKeyParts, StoredApiKey, generate_api_key_parts},
+      api_key::{ApiKeyParts, generate_api_key_parts},
       middleware::verify_api_key,
     };
     assert_eq!(
@@ -1938,23 +2198,41 @@ mod tests {
       KomodoAuthImpl.api_secret_bcrypt_cost(),
     )
     .unwrap();
-    let stored = || StoredApiKey {
-      user_id: ObjectId::new().to_hex(),
-      hashed_secret: hashed_secret.clone(),
-      expires: 0,
-      cidr_whitelist: Vec::new(),
+    let stored = |enabled| {
+      api_key::stored_api_key(ApiKey {
+        name: String::from("ci"),
+        key: String::from("K-abc"),
+        secret: hashed_secret.clone(),
+        user_id: ObjectId::new().to_hex(),
+        enabled,
+        ..Default::default()
+      })
     };
-    verify_api_key(&KomodoAuthImpl, Some(stored()), secret)
-      .await
-      .unwrap();
-    let e = verify_api_key(
+    verify_api_key(
       &KomodoAuthImpl,
-      Some(stored()),
-      String::from("S_other_S"),
+      Some(stored(true)),
+      secret.clone(),
     )
     .await
-    .unwrap_err();
+    .unwrap();
+    let e =
+      verify_api_key(&KomodoAuthImpl, Some(stored(false)), secret)
+        .await
+        .unwrap_err();
     assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    assert!(e.is_uncounted());
+    for enabled in [true, false] {
+      let e = verify_api_key(
+        &KomodoAuthImpl,
+        Some(stored(enabled)),
+        String::from("S_other_S"),
+      )
+      .await
+      .unwrap_err();
+      assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+      // A wrong secret is a guess at a usable key only.
+      assert_eq!(e.is_uncounted(), !enabled);
+    }
   }
 
   /// A configured `jwt_secret` under 32 bytes stops Core, the error
