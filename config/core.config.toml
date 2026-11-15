@@ -21,6 +21,9 @@
 ## `Env:` line. Environment variables will override values set in this file.
 ## Every variable can also be given as a file holding its value (eg. a docker secret):
 ## KOMODO_TITLE_FILE=/run/secrets/title for KOMODO_TITLE. The file wins over the variable.
+## Except the key files: KOMODO_PRIVATE_KEY_FILE, KOMODO_ENCRYPTION_KEY_FILE and
+## KOMODO_LAST_ENCRYPTION_KEY_FILE name the key file itself (`file:<path>`), which Core
+## reads, creates when missing, and rotates.
 ## A blank variable (empty, or only spaces or commas) counts as not set: the value of
 ## the config file stays. Only the security header variables (KOMODO_X_FRAME_OPTIONS, ...)
 ## can be set empty, which leaves the header out.
@@ -78,6 +81,9 @@ bind_ip = "[::]"
 ## Which connecting peers are trusted to set the real client ip through
 ## the `X-Forwarded-For` / `X-Real-IP` headers, ie the reverse proxies in front of Core.
 ## The client ip is used for auth rate limiting and api key CIDR whitelists.
+## A trusted proxy's `X-Forwarded-Host` / `X-Forwarded-Proto` also name the host which
+## Periphery logins (Periphery -> Core) bind their handshake to; from any other peer
+## Core binds the `Host` header. A proxy which isn't trusted must pass `Host` through.
 ## Every trusted proxy must append to (or overwrite) X-Forwarded-For, not only set
 ## X-Real-IP (only read without X-Forwarded-For): otherwise clients can choose their ip.
 ##  - List of CIDR ranges / ips, where the keyword "private" expands to the private ranges.
@@ -97,9 +103,14 @@ trusted_proxies = []
 ## Default private key to use with Noise handshake to authenticate with Periphery agents.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Core will generate and write new key to the path.
-## A key given inline (also the contents of KOMODO_PRIVATE_KEY_FILE) must be PKCS#8,
-## PEM or base64 DER as `km key gen` / `openssl genpkey -algorithm X25519` write it,
-## or exactly 32 raw bytes: a shorter value would make a guessable key, and stops Core.
+## KOMODO_PRIVATE_KEY_FILE=/path/to/file is the same as KOMODO_PRIVATE_KEY=file:/path/to/file.
+## RotateCoreKeys writes beside the file (`.next`, `.old`), so its directory must be
+## writable for a rotation (a read-only mounted secret loads, but can't be rotated).
+## A key given inline must be PKCS#8, PEM or base64 DER as `km key gen` /
+## `openssl genpkey -algorithm X25519` write it, or exactly 32 raw bytes: a shorter value
+## would make a guessable key, and stops Core. A key file holds PEM or base64 DER, or
+## exactly 32 raw bytes (one trailing line break allowed). A KOMODO_PRIVATE_KEY_FILE
+## holding a shorter raw value (before v2.4 it was trimmed and zero padded) stops Core.
 ## Env: KOMODO_PRIVATE_KEY or KOMODO_PRIVATE_KEY_FILE
 ## Default: file:/config/keys/core.key
 private_key = "file:/config/keys/core.key"
@@ -259,7 +270,7 @@ internet_interface = ""
 ## The password will be hashed and stored in the db for login comparison.
 ##
 ## NOTE:
-## To recover a login, run `km` with the database config (eg. `docker exec -it komodo-core km ...` in the Core container):
+## To recover a login, run `km` with the database config (eg. `docker exec -it komodo-core-1 km ...` in the Core container):
 ## `km set user <username> password` sets a new password (asked for, hidden), `km set user <username> clear2fa`
 ## removes the user's 2FA methods, and `km set user <username> super-admin` makes them a super admin.
 ##
@@ -331,6 +342,8 @@ disable_user_registration = false
 ## Disable OIDC user registration only.
 ## When set to true, new users cannot register via OIDC,
 ## but local and other provider signups may still be allowed.
+## This is applicable to the OIDC provider in this file. A provider stored on the
+## database (Settings / Login) uses the registration setting of that provider.
 ## If not set, falls back to `disable_user_registration`.
 ## Env: KOMODO_DISABLE_OIDC_USER_REGISTRATION
 # disable_oidc_user_registration = true
@@ -357,8 +370,9 @@ disable_non_admin_create = false
 
 ## Normally users can update their username / password using the API.
 ## This will disable this ability for specific users or all users.
-## A locked user can't end the account's sessions either (an admin can):
-## on a shared account (eg. a demo), it would log everyone using it out.
+## A locked user can't create API keys / signing keys of their own either (admins
+## still create them for Service Users), nor end the account's sessions (an admin
+## can): on a shared account (eg. a demo), it would log everyone using it out.
 ## Example:
 ##  - `lock_login_credentials_for = []` will allow all users to update username / password.
 ##  - `lock_login_credentials_for = ["demo"]` will block the demo user from doing so.
@@ -393,8 +407,9 @@ jwt_ttl = "1-day"
 ## Admin writes minting lasting credentials (CreateServiceUser,
 ## CreateApiKeyForServiceUser, CreateLocalUser, CreateOnboardingKey) need the
 ## same recent login when made with a login token, and so do UpdateApiKey /
-## UpdateSigningKey enabling a key again or widening its cidr_whitelist.
-## API keys and Actions make them as before.
+## UpdateSigningKey enabling a key again or widening its cidr_whitelist,
+## UpdateUserAdmin making a user an admin, and UpdateUserBasePermissions
+## enabling a disabled user. API keys and Actions make them as before.
 ## A token from token exchange (`/auth/token`, `ExchangeExternalForJwt`) counts
 ## from when the provider authenticated the user (its `auth_time`, else its `iat`),
 ## not from the exchange. Providers with single sign-on can issue fresh tokens for
@@ -438,6 +453,8 @@ oidc_enabled = false
 ##
 ## Note. this address must be reachable from Komodo Core container.
 ## Example: `https://oidc.provider.internal/application/o/komodo`
+## Core refuses to start when it (or `oidc_redirect_host`) carries
+## credentials (`https://user:password@host`).
 ##
 ## Env: KOMODO_OIDC_PROVIDER
 ## Optional, no default.
@@ -570,11 +587,13 @@ oidc_token_exchange_max_token_age_secs = 0
 ## Default: false
 google_oauth_enabled = false
 
-## Env: KOMODO_GOOGLE_OAUTH_ID or KOMODO_GOOGLE_OAUTH_ID_FILE
+## Env: KOMODO_GOOGLE_OAUTH_CLIENT_ID or KOMODO_GOOGLE_OAUTH_CLIENT_ID_FILE
+## (or the older KOMODO_GOOGLE_OAUTH_ID / KOMODO_GOOGLE_OAUTH_ID_FILE)
 ## Required if google_oauth is enabled.
 # google_oauth_client_id = ""
 
-## Env: KOMODO_GOOGLE_OAUTH_SECRET or KOMODO_GOOGLE_OAUTH_SECRET_FILE
+## Env: KOMODO_GOOGLE_OAUTH_CLIENT_SECRET or KOMODO_GOOGLE_OAUTH_CLIENT_SECRET_FILE
+## (or the older KOMODO_GOOGLE_OAUTH_SECRET / KOMODO_GOOGLE_OAUTH_SECRET_FILE)
 ## Required if google_oauth is enabled.
 # google_oauth_client_secret = ""
 
@@ -598,69 +617,15 @@ google_oauth_token_exchange_max_token_age_secs = 0
 ## Default: false
 github_oauth_enabled = false
 
-## Env: KOMODO_GITHUB_OAUTH_ID or KOMODO_GITHUB_OAUTH_ID_FILE
+## Env: KOMODO_GITHUB_OAUTH_CLIENT_ID or KOMODO_GITHUB_OAUTH_CLIENT_ID_FILE
+## (or the older KOMODO_GITHUB_OAUTH_ID / KOMODO_GITHUB_OAUTH_ID_FILE)
 ## Required if github_oauth is enabled.
 # github_oauth_client_id = ""
 
-## Env: KOMODO_GITHUB_OAUTH_SECRET or KOMODO_GITHUB_OAUTH_SECRET_FILE
+## Env: KOMODO_GITHUB_OAUTH_CLIENT_SECRET or KOMODO_GITHUB_OAUTH_CLIENT_SECRET_FILE
+## (or the older KOMODO_GITHUB_OAUTH_SECRET / KOMODO_GITHUB_OAUTH_SECRET_FILE)
 ## Required if github_oauth is enabled.
 # github_oauth_client_secret = ""
-
-#####################
-# WORKLOAD IDENTITY #
-#####################
-
-## Token issuers trusted for workload identity. Machines (CI jobs like Github Actions,
-## Kubernetes service accounts, ...) exchange the token their platform issues them
-## for a short lived Komodo token at `POST <HOST>/auth/token` (RFC 8693 Token Exchange),
-## so they don't need a long lived api key. Docs: https://komo.do/docs/setup/authentication#trusted-issuers
-##
-## The first enabled rule whose `claims` all match the token decides (`*` matches any run
-## of characters). Each rule acts as its own Komodo user, `workload-<rule name>`, created
-## on first use. Its admin status and UserGroups (by name) are fully defined by the rule,
-## and applied again on every exchange and on startup. Disable the rule (or issuer) to stop
-## the rule's workloads: its user is disabled, which also refuses the tokens already issued.
-##
-## - Every issuer and rule needs an `id` (a-z A-Z 0-9 - _), unique within its issuer
-##   for rules. The rule id identifies its user: changing it starts a new user.
-## - Use an audience specific to this Komodo, eg. its url. A platform's default audience
-##   is shared with every other service trusting the platform.
-## - Prefer claims which can't be renamed or reused, eg. Github's `repository_id`
-##   over `repository`, and keep wildcards narrow.
-## - Every rule must match a claim besides the ones every accepted token has
-##   (iss, aud, exp, iat, nbf, jti), with a pattern other than `*`: matching the
-##   audience alone accepts everybody's tokens on a public platform. Core refuses to
-##   start with an issuer the Login settings would refuse.
-## - `keys`: `{ source = "Discovery", params = {} }` (default), `{ source = "JwksUri", params = "https://..." }`,
-##   or `{ source = "Static", params = "<jwks json>" }` for issuers Core can't reach.
-##
-## Config file only (no environment variables). On startup, users of rules (or issuers)
-## removed from the config are deleted, and the remaining rules are applied to their users.
-## More issuers can be managed by super admins in Settings / Login.
-##
-## NOTE. In TOML every key after a `[[table]]` header belongs to that table,
-## so uncommented blocks must be moved to the END of the file (after any other keys).
-##
-## Default: none
-# [[trusted_issuer]]
-# id = "github-actions"
-# name = "Github Actions"
-# enabled = true
-# issuer = "https://token.actions.githubusercontent.com"
-# audiences = ["https://komodo.example.com"]
-# max_token_age_secs = 300
-#
-# [[trusted_issuer.rules]]
-# id = "deploy"
-# name = "deploy"
-# enabled = true
-# claims = [
-#   { claim = "repository_id", pattern = "123456789" },
-#   { claim = "ref", pattern = "refs/heads/main" },
-# ]
-# groups = ["deployers"]
-# admin = false
-# token_ttl_secs = 900
 
 ######################
 # AUTH RATE LIMITING #
@@ -779,11 +744,13 @@ x_content_type_options = "nosniff"
 ## Default: "DENY"
 x_frame_options = "DENY"
 
-## `X-Xss-Protection` header value.
-## Set as empty string to omit the header.
+## `X-Xss-Protection` header value. "0" turns off the XSS auditor of the old
+## browsers which have one (current browsers have none): "1; mode=block", the
+## default before v2.4, let other sites probe pages by what got blocked. Use
+## content_security_policy against XSS. Set as empty string to omit the header.
 ## Env: KOMODO_X_XSS_PROTECTION
-## Default: "1; mode=block"
-x_xss_protection = "1; mode=block"
+## Default: "0"
+x_xss_protection = "0"
 
 ## Apply Referrer Policy directives.
 ## If empty string, no header is applied.
@@ -795,12 +762,6 @@ referrer_policy = "strict-origin-when-cross-origin"
 ## If empty string, no header is applied.
 ## Env: KOMODO_CONTENT_SECURITY_POLICY
 ## Default: ""
-##
-## A policy the UI works under (mogh_ui's README explains each source):
-## `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'`
-## Mantine and the editor set inline styles, the TOTP QR code is a `data:` image,
-## provider avatars and supporter branding icons are https images, the editor
-## runs `blob:` workers. A stricter `default-src 'self'` alone renders the UI unstyled.
 content_security_policy = ""
 
 ##################
@@ -843,6 +804,8 @@ ssl_enabled = false
 ssl_key_file = "/config/ssl/key.pem"
 
 ## Path to the ssl cert.
+## A renewed key / cert written to these paths is served within a minute, no
+## restart needed (open connections keep the one they started with).
 ## Env: KOMODO_SSL_CERT_FILE
 ## Default: /config/ssl/cert.pem
 ssl_cert_file = "/config/ssl/cert.pem"

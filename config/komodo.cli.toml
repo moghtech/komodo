@@ -21,7 +21,7 @@ default_profile = "Default"
 # Default: 14
 max_backups = 7
 
-# Options: Horizontal, Veritical, Outside, Inside, All
+# Options: Horizontal, Vertical, Outside, Inside, All
 # Default: Horizontal
 table_borders = "Horizontal"
 
@@ -45,6 +45,9 @@ secret = "S-..."
 #
 # Env: KOMODO_CLI_BACKUPS_FOLDER
 backups_folder = "/backups"
+# The newest `max_backups` complete backups are kept, and the newest
+# `max_backups` failed ones. Backups made before v2.4 go once `max_backups`
+# complete backups are newer. 0 disables pruning.
 # Env: KOMODO_CLI_MAX_BACKUPS
 max_backups = 14
 #
