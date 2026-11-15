@@ -5,7 +5,7 @@ use komodo_client::{
   entities::{
     Operation,
     permission::PermissionLevel,
-    server::{Server, ServerInfo},
+    server::{PartialServerConfig, Server, ServerConfig, ServerInfo},
     to_docker_compatible_name,
     update::{Update, UpdateStatus},
   },
@@ -18,13 +18,15 @@ use reqwest::StatusCode;
 
 use crate::{
   helpers::{
-    periphery_client,
+    reachable_periphery_client,
     update::{add_update, make_update, update_update},
   },
-  permission::get_check_permissions,
+  permission::{
+    get_check_permissions, get_user_permission_on_resource,
+  },
   resource::{
-    self, ServerKeyRotation, key_rotation_lock, rotate_server_keys,
-    update_server_public_key,
+    self, ServerKeyRotation, check_key_free, key_pin_lock,
+    lock_key_rotation, rotate_server_keys, update_server_public_key,
   },
 };
 
@@ -71,6 +73,9 @@ impl Resolve<WriteArgs> for CreateServer {
       .as_deref()
       .map(normalize_public_key)
       .transpose()?;
+    if let Some(public_key) = &public_key {
+      check_key_free(public_key, None, user).await?;
+    }
     resource::create::<Server>(
       &self.name,
       self.config,
@@ -82,6 +87,24 @@ impl Resolve<WriteArgs> for CreateServer {
     )
     .await
   }
+}
+
+/// The config of a Server copied from `source`. Its `address` only
+/// for a user who can write to the source (`can_write`): the copy of
+/// an outbound Server is another handle on the Periphery at that
+/// address, with the Terminal and the rest its creator gets. Without
+/// it, the copy is an inbound Server (no address). The Periphery
+/// public key is never copied either (it isn't config): a Periphery
+/// is the identity of one Server.
+fn copied_config(
+  source: ServerConfig,
+  can_write: bool,
+) -> PartialServerConfig {
+  let mut config = PartialServerConfig::from(source);
+  if !can_write {
+    config.address = None;
+  }
+  config
 }
 
 impl Resolve<WriteArgs> for CopyServer {
@@ -116,11 +139,18 @@ impl Resolve<WriteArgs> for CopyServer {
       user,
     )
     .await?;
-    let Server { config, .. } = source;
+    let can_write =
+      get_user_permission_on_resource::<Server>(user, &source.id)
+        .await?
+        .level
+        >= PermissionLevel::Write;
+    if let Some(public_key) = &public_key {
+      check_key_free(public_key, None, user).await?;
+    }
 
     resource::create::<Server>(
       &self.name,
-      config.into(),
+      copied_config(source.config, can_write),
       public_key.map(|public_key| ServerInfo {
         public_key,
         ..Default::default()
@@ -207,7 +237,8 @@ impl Resolve<WriteArgs> for CreateNetwork {
     )
     .await?;
 
-    let periphery = periphery_client(&server).await?;
+    let periphery =
+      reachable_periphery_client(&server, "create network").await?;
 
     let mut update =
       make_update(&server, Operation::CreateNetwork, user);
@@ -256,7 +287,18 @@ impl Resolve<WriteArgs> for UpdateServerPublicKey {
 
     let public_key = normalize_public_key(&self.public_key)?;
 
-    update_server_public_key(&server.id, &public_key).await?;
+    {
+      // The check and the write under one lock, as a first login's
+      // pin does: a key can't be given to two Servers at once.
+      let _pin = key_pin_lock().lock().await;
+      // Saving the key the Server has is no change, also when another
+      // Server shares it (pinned before the check existed).
+      if public_key != server.info.public_key {
+        check_key_free(&public_key, Some(&server.id), &args.user)
+          .await?;
+      }
+      update_server_public_key(&server.id, &public_key).await?;
+    }
 
     let mut update =
       make_update(&server, Operation::UpdateServerKey, &args.user);
@@ -296,9 +338,7 @@ impl Resolve<WriteArgs> for RotateServerKeys {
 
     // Held until the new public key is stored, so overlapping
     // rotations can't store a key the Periphery no longer holds.
-    let _lock = key_rotation_lock()
-      .try_lock()
-      .context("Key rotation already in progress...")?;
+    let _lock = lock_key_rotation()?;
 
     let rotation = rotate_server_keys(&server).await?;
 
@@ -331,6 +371,27 @@ mod tests {
   use mogh_pki::EncodedKeyPair;
 
   use super::*;
+
+  /// D-K7: a Server copy has the source's address only for a user
+  /// who can write to the source; without it the copy is an inbound
+  /// Server. The rest of the config is copied either way.
+  #[test]
+  fn copies_have_the_address_only_with_write_on_the_source() {
+    let source = ServerConfig {
+      address: String::from("https://10.0.0.5:8120"),
+      region: String::from("eu"),
+      ..ServerConfig::default()
+    };
+    let copy = copied_config(source.clone(), true);
+    assert_eq!(
+      copy.address.as_deref(),
+      Some("https://10.0.0.5:8120")
+    );
+    assert_eq!(copy.region.as_deref(), Some("eu"));
+    let copy = copied_config(source, false);
+    assert_eq!(copy.address, None);
+    assert_eq!(copy.region.as_deref(), Some("eu"));
+  }
 
   /// A Server public key is stored in the one form the Periphery
   /// login compares by, whichever form it is given in.

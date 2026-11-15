@@ -1,13 +1,11 @@
 use anyhow::Context as _;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use komodo_client::{
-  api::write::*,
+  api::{terminal::InitTerminal, write::*},
   entities::{
     NoData,
-    deployment::Deployment,
     permission::PermissionLevel,
     server::Server,
-    stack::Stack,
     terminal::{Terminal, TerminalTarget},
     user::User,
   },
@@ -19,12 +17,13 @@ use reqwest::StatusCode;
 
 use crate::{
   helpers::{
-    periphery_client,
     query::get_all_tags,
+    reachable_periphery_client,
     terminal::{
       create_container_terminal_inner,
       get_deployment_periphery_container,
-      get_stack_service_periphery_container,
+      get_stack_service_periphery_container, target_by_id,
+      terminal_host,
     },
   },
   permission::get_check_permissions,
@@ -101,7 +100,8 @@ async fn create_server_terminal(
   )
   .await?;
 
-  let periphery = periphery_client(&server).await?;
+  let periphery =
+    reachable_periphery_client(&server, "create a terminal").await?;
 
   let mut terminal = periphery
     .request(api::terminal::CreateServerTerminal {
@@ -132,8 +132,14 @@ async fn create_container_terminal(
     PermissionLevel::Read.terminal(),
   )
   .await?;
-  let periphery = periphery_client(&server).await?;
-  create_container_terminal_inner(req, &periphery, container).await
+  let periphery =
+    reachable_periphery_client(&server, "create a terminal").await?;
+  let target = target_by_id(req.target.clone(), server.id);
+  let (name, init) = name_and_init(req);
+  create_container_terminal_inner(
+    target, container, name, init, &periphery,
+  )
+  .await
 }
 
 async fn create_stack_service_terminal(
@@ -142,10 +148,14 @@ async fn create_stack_service_terminal(
   service: String,
   user: &User,
 ) -> anyhow::Result<Terminal> {
-  let (_, periphery, container) =
+  let (target, periphery, container) =
     get_stack_service_periphery_container(&stack, &service, user)
       .await?;
-  create_container_terminal_inner(req, &periphery, container).await
+  let (name, init) = name_and_init(req);
+  create_container_terminal_inner(
+    target, container, name, init, &periphery,
+  )
+  .await
 }
 
 async fn create_deployment_terminal(
@@ -153,9 +163,35 @@ async fn create_deployment_terminal(
   deployment: String,
   user: &User,
 ) -> anyhow::Result<Terminal> {
-  let (_, periphery, container) =
+  let (target, periphery, container) =
     get_deployment_periphery_container(&deployment, user).await?;
-  create_container_terminal_inner(req, &periphery, container).await
+  let (name, init) = name_and_init(req);
+  create_container_terminal_inner(
+    target, container, name, init, &periphery,
+  )
+  .await
+}
+
+/// The name and the start of a container terminal of the request.
+/// Its target is left out: Periphery gets the resolved one (by the
+/// resource ids, see [create_container_terminal_inner]).
+fn name_and_init(
+  CreateTerminal {
+    name,
+    command,
+    mode,
+    recreate,
+    target: _,
+  }: CreateTerminal,
+) -> (Option<String>, InitTerminal) {
+  (
+    name,
+    InitTerminal {
+      command,
+      recreate,
+      mode,
+    },
+  )
 }
 
 //
@@ -171,65 +207,20 @@ impl Resolve<WriteArgs> for DeleteTerminal {
     )
   )]
   async fn resolve(
-    mut self,
+    self,
     WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<NoData> {
-    let server = match &mut self.target {
-      TerminalTarget::Server { server } => {
-        let server = server
-          .as_ref()
-          .context("Must provide 'target.params.server'")
-          .status_code(StatusCode::BAD_REQUEST)?;
-        get_check_permissions::<Server>(
-          server,
-          user,
-          PermissionLevel::Read.terminal(),
-        )
-        .await?
-      }
-      TerminalTarget::Container { server, .. } => {
-        get_check_permissions::<Server>(
-          server,
-          user,
-          PermissionLevel::Read.terminal(),
-        )
-        .await?
-      }
-      TerminalTarget::Stack {
-        stack: stack_id, ..
-      } => {
-        let stack = get_check_permissions::<Stack>(
-          stack_id,
-          user,
-          PermissionLevel::Read.terminal(),
-        )
-        .await?;
-        // Must fix any incoming stack name to id
-        *stack_id = stack.id;
-        resource::get_stored::<Server>(&stack.config.server_id)
-          .await?
-      }
-      TerminalTarget::Deployment {
-        deployment: deployment_id,
-      } => {
-        let deployment = get_check_permissions::<Deployment>(
-          deployment_id,
-          user,
-          PermissionLevel::Read.terminal(),
-        )
-        .await?;
-        // Must fix any incoming deployment name to id
-        *deployment_id = deployment.id;
-        resource::get_stored::<Server>(&deployment.config.server_id)
-          .await?
-      }
-    };
+    // The target by the ids, as Periphery keys the terminals,
+    // whatever the request named.
+    let (target, server) = terminal_host(self.target, user).await?;
 
-    let periphery = periphery_client(&server).await?;
+    let periphery =
+      reachable_periphery_client(&server, "delete a terminal")
+        .await?;
 
     periphery
       .request(api::terminal::DeleteTerminal {
-        target: self.target,
+        target,
         terminal: self.terminal,
       })
       .await
@@ -261,7 +252,8 @@ impl Resolve<WriteArgs> for DeleteAllTerminals {
     )
     .await?;
 
-    let periphery = periphery_client(&server).await?;
+    let periphery =
+      reachable_periphery_client(&server, "delete terminals").await?;
 
     periphery
       .request(api::terminal::DeleteAllTerminals {})
@@ -305,7 +297,9 @@ impl Resolve<WriteArgs> for BatchDeleteAllTerminals {
     .into_iter()
     .map(|server| async move {
       let res = async {
-        let periphery = periphery_client(&server).await?;
+        let periphery =
+          reachable_periphery_client(&server, "delete terminals")
+            .await?;
 
         periphery
           .request(api::terminal::DeleteAllTerminals {})

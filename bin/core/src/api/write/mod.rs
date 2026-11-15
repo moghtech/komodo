@@ -53,10 +53,12 @@ pub struct WriteArgs {
   /// (the auth server's [AuthenticatedAt]). `None` for the
   /// credentials without a login: api keys, signing keys, Action
   /// runs, and the writes Core makes itself (a sync, a webhook). The
-  /// writes which widen what a credential lets in need a recent one
-  /// (`UpdateApiKey` / `UpdateSigningKey` enabling a key again, or
-  /// widening its whitelist: [require_recent_login]), as the
-  /// dispatcher asks of the writes minting credentials
+  /// writes which widen what a credential or an account lets in need
+  /// a recent one (`UpdateApiKey` / `UpdateSigningKey` enabling a key
+  /// again, or widening its whitelist; `UpdateUserAdmin` making a
+  /// user an admin; `UpdateUserBasePermissions` enabling a disabled
+  /// user: [require_recent_login], judged on the stored state), as
+  /// the dispatcher asks of the writes minting credentials
   /// ([check_recent_login]).
   pub authenticated_at: Option<u64>,
 }

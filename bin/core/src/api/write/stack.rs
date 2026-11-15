@@ -3,7 +3,7 @@ use std::{
   sync::OnceLock, time::Duration,
 };
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use database::{
   bson::{Document, from_bson, oid::ObjectId, to_bson},
   mungos::mongodb::{Collection, bson::doc},
@@ -25,12 +25,11 @@ use komodo_client::{
     stack::{
       Stack, StackServiceNames, StackServiceWithUpdate, StackState,
     },
-    update::Update,
+    update::{Update, file_contents_stage},
     user::{auto_redeploy_user, stack_user, system_user},
   },
 };
 use mogh_cache::SetCache;
-use mogh_error::{AddStatusCode as _, StatusCode};
 use mogh_resolver::Resolve;
 use periphery_client::api::compose::WriteComposeContentsToHost;
 
@@ -38,13 +37,12 @@ use crate::helpers::mask::SecretMasker;
 use crate::{
   alert::send_alerts,
   api::execute::{self, ExecuteRequest, ExecutionResult},
-  config::core_config,
   helpers::{
-    git_token_for,
     query::{get_all_tags, get_swarm_or_server},
+    source_file::SourceFileCommit,
+    status::bad_request,
     swarm_or_server_request,
     update::{add_update, make_update, poll_update_until_complete},
-    validations::contained_write_path,
   },
   permission::get_check_permissions,
   resource::{self, list_full_for_user_using_pattern},
@@ -104,24 +102,15 @@ impl Resolve<WriteArgs> for CopyStack {
       PermissionLevel::Read.into(),
     )
     .await?;
-    // The secrets and file contents are copied if the user can write
-    // to the source. Otherwise the secrets are redacted (and cleared on
-    // create), and the secrets in the compose file contents masked.
-    let open = resource::secrets::user_can_open_secrets::<Stack>(
-      user, &source.id,
+    // The secrets, environment and file contents are copied if the
+    // user can write to the source. Otherwise the secrets are redacted
+    // (and cleared on create), and the environment and compose file
+    // masked.
+    resource::secrets::open_or_redact_for_user::<Stack>(
+      &mut source,
+      user,
     )
     .await?;
-    resource::secrets::open_or_redact_config::<Stack>(
-      &source.id,
-      &mut source.config,
-      open,
-    );
-    if !open && !source.config.file_contents.is_empty() {
-      source.config.file_contents = SecretMasker::load()
-        .await
-        .context("Failed to load secrets to mask the file contents")?
-        .mask(&source.config.file_contents);
-    }
     let Stack { config, .. } = source;
 
     resource::create::<Stack>(&self.name, config.into(), None, user)
@@ -238,7 +227,7 @@ impl Resolve<WriteArgs> for WriteStackFileContents {
       && stack.config.repo.is_empty()
       && stack.config.linked_repo.is_empty()
     {
-      return Err(anyhow!(
+      return Err(bad_request(
         "Stack is not configured to use Files on Host, Git Repo, or Linked Repo, can't write file contents"
       ).into());
     }
@@ -251,7 +240,10 @@ impl Resolve<WriteArgs> for WriteStackFileContents {
       .await
       .context("Failed to load secrets to mask the file contents")?
       .mask(&contents);
-    update.push_simple_log("File contents to write", masked);
+    update.push_simple_log(
+      file_contents_stage::STACK_FILE_TO_WRITE,
+      masked,
+    );
 
     let id = stack.id.clone();
 
@@ -357,118 +349,46 @@ async fn write_stack_file_contents_on_host(
 
 #[instrument("WriteStackFileContentsGit", skip_all)]
 async fn write_stack_file_contents_git(
-  mut stack: Stack,
+  stack: Stack,
   file_path: &str,
   contents: &str,
   username: &str,
   mut update: Update,
 ) -> mogh_error::Result<Update> {
-  let mut repo = if !stack.config.linked_repo.is_empty() {
-    crate::resource::get_stored::<Repo>(&stack.config.linked_repo)
-      .await?
-      .into()
-  } else {
-    None
-  };
-  let git_token = git_token_for(
-    &stack.config.git_provider,
-    &stack.config.git_account,
-    &mut stack.config.git_https,
-    repo.as_mut(),
-  )
-  .await?;
+  let source: RepoExecutionArgs =
+    if stack.config.linked_repo.is_empty() {
+      (&stack).into()
+    } else {
+      (&crate::resource::get_stored::<Repo>(
+        &stack.config.linked_repo,
+      )
+      .await?)
+        .into()
+    };
+  let file_path =
+    PathBuf::from(&stack.config.run_directory).join(file_path);
+  let write = SourceFileCommit::prepare(source, file_path).await?;
 
-  let mut repo_args: RepoExecutionArgs = if let Some(repo) = &repo {
-    repo.into()
-  } else {
-    (&stack).into()
-  };
-  let root = repo_args.unique_path(&core_config().repo_directory)?;
-  repo_args.destination = Some(root.display().to_string());
-
-  let file_path = stack
-    .config
-    .run_directory
-    .parse::<PathBuf>()
-    .context("Run directory is not a valid path")?
-    .join(file_path);
-
-  // Fail before touching the repo. The write
-  // checks it again after the pull below.
-  contained_write_path(&root, &file_path)
-    .status_code(StatusCode::BAD_REQUEST)?;
-
-  // The token for the push, given to git per command.
-  let auth = git_token
-    .as_deref()
-    .map(|token| git::GitAuth::new(&repo_args, token))
-    .transpose()?;
-
-  // Ensure the folder is initialized as git repo.
-  // This allows a new file to be committed on a branch that may not exist.
-  if !root.join(".git").exists() {
-    git::init_folder_as_repo(&root, &repo_args, &mut update.logs)
-      .await;
-
-    if !all_logs_success(&update.logs) {
-      update.finalize();
-      update.id = add_update(update.clone()).await?;
-      return Ok(update);
-    }
-  }
-
-  // Save this for later -- repo_args moved next.
-  let branch = repo_args.branch.clone();
-  // Pull latest changes to repo to ensure linear commit history
-  match git::pull_or_clone(
-    repo_args,
-    &core_config().repo_directory,
-    git_token,
-  )
-  .await
-  .context("Failed to pull latest changes before commit")
-  {
-    Ok((res, _)) => update.logs.extend(res.logs),
-    Err(e) => {
-      update.push_error_log("Pull Repo", format_serror(&e.into()));
-      update.finalize();
-      update.id = add_update(update.clone()).await?;
-      return Ok(update);
-    }
-  };
-
-  if !all_logs_success(&update.logs) {
-    update.finalize();
-    update.id = add_update(update.clone()).await?;
-    return Ok(update);
-  }
-
-  // This resets the local repo if the write / commit / push fails, so
-  // the local changes don't mask the remote contents
-  // when the stack cache is refreshed after.
-  let commit_res = git::write_commit_file_or_reset(
-    &format!("{username}: Write Stack File"),
-    &root,
-    &file_path,
-    contents,
-    &branch,
-    auth.as_ref(),
-  )
-  .await;
-
-  update.logs.extend(commit_res.logs);
+  let written = write
+    .commit(
+      &format!("{username}: Write Stack File"),
+      contents,
+      &mut update.logs,
+    )
+    .await;
 
   // Finish with a cache refresh
-  if let Err(e) = (RefreshStackCache { stack: stack.id })
-    .resolve(&WriteArgs {
-      user: stack_user().to_owned(),
-      authenticated_at: None,
-    })
-    .await
-    .map_err(|e| e.error)
-    .context(
-      "Failed to refresh stack cache after writing file contents",
-    )
+  if written
+    && let Err(e) = (RefreshStackCache { stack: stack.id })
+      .resolve(&WriteArgs {
+        user: stack_user().to_owned(),
+        authenticated_at: None,
+      })
+      .await
+      .map_err(|e| e.error)
+      .context(
+        "Failed to refresh stack cache after writing file contents",
+      )
   {
     update.push_error_log(
       "Refresh stack cache",

@@ -1,11 +1,10 @@
 use anyhow::Context;
-use database::mongo_indexed::doc;
-use database::mungos::by_id::update_one_by_id;
+use database::bson::Document;
 use formatting::format_serror;
 use komodo_client::{
   api::write::*,
   entities::{
-    NoData, Operation, komodo_timestamp,
+    NoData, Operation,
     permission::PermissionLevel,
     repo::Repo,
     server::Server,
@@ -18,12 +17,12 @@ use periphery_client::api;
 
 use crate::{
   helpers::{
-    periphery_client,
+    reachable_periphery_client,
     update::{add_update, make_update},
   },
   permission::get_check_permissions,
   resource,
-  state::{action_states, db_client},
+  state::action_states,
 };
 
 use super::WriteArgs;
@@ -157,27 +156,22 @@ impl Resolve<WriteArgs> for RenameRepo {
     let _action_guard =
       action_state.update(|state| state.renaming = true)?;
 
-    let name = to_path_compatible_name(&self.name);
-    resource::check_new_name(&name)?;
+    let name = resource::validated_new_name::<Repo>(&self.name)?;
 
     // Resolved before the name is written, so a missing
     // or unreachable Server leaves the Repo unchanged.
     let server =
       resource::get_stored::<Server>(&repo.config.server_id).await?;
-    let periphery = periphery_client(&server).await?;
+    let periphery =
+      reachable_periphery_client(&server, "rename repo").await?;
 
     let mut update = make_update(&repo, Operation::RenameRepo, user);
 
-    update_one_by_id(
-      &db_client().repos,
-      &repo.id,
-      database::mungos::update::Update::Set(
-        doc! { "name": &name, "updated_at": komodo_timestamp() },
-      ),
-      None,
-    )
-    .await
-    .context("Failed to update Repo name on db")?;
+    // A taken name is refused here (409), before the directory is
+    // renamed.
+    resource::write_name::<Repo>(&repo.id, &name, Document::new())
+      .await?;
+    resource::refresh_cache_after_write().await;
 
     let log = match periphery
       .request(api::git::RenameRepo {

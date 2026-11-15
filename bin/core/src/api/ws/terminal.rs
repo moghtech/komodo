@@ -93,7 +93,8 @@ async fn setup_forwarding(
 /// The socket outlives the login which opened it, and every
 /// keystroke acts on the target. Checked again on every keep-alive
 /// ping: a credential which no longer authenticates (a login token
-/// expired, an api key deleted, an Action's run over), a user deleted
+/// expired, an api key deleted or its whitelist narrowed past the
+/// socket's ip, an Action's run over), a user deleted
 /// or disabled (eg. the workload user of a disabled trusted issuer
 /// rule), whose login session ended, or no longer permitted to use
 /// the target's terminals, is disconnected.

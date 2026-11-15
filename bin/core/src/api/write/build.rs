@@ -1,25 +1,26 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use formatting::format_serror;
 use komodo_client::{
   api::write::*,
   entities::{
     NoData, Operation, RepoExecutionArgs, all_logs_success,
-    build::Build, permission::PermissionLevel, repo::Repo,
-    update::Update,
+    build::Build,
+    permission::PermissionLevel,
+    repo::Repo,
+    update::{Log, Update, file_contents_stage},
   },
 };
-use mogh_error::{AddStatusCode as _, StatusCode};
 use mogh_resolver::Resolve;
 use periphery_client::api::build::WriteDockerfileContentsToHost;
 
 use crate::{
-  config::core_config,
   helpers::{
-    git_token,
+    mask::SecretMasker,
+    source_file::SourceFileCommit,
+    status::bad_request,
     update::{add_update, make_update},
-    validations::contained_write_path,
   },
   permission::get_check_permissions,
   resource,
@@ -138,6 +139,21 @@ impl Resolve<WriteArgs> for RenameBuild {
   }
 }
 
+/// The log of the dockerfile WriteBuildFileContents writes. Anyone
+/// who can read the Build sees the Update (with the Inspect
+/// permission: the log is hidden without it, see
+/// [file_contents_stage]), so the secrets Core knows are masked, as
+/// in the Stack and Sync file logs.
+fn dockerfile_to_write_log(
+  masker: &SecretMasker,
+  contents: &str,
+) -> Log {
+  Log::simple(
+    file_contents_stage::DOCKERFILE_TO_WRITE,
+    masker.mask(contents),
+  )
+}
+
 impl Resolve<WriteArgs> for WriteBuildFileContents {
   #[instrument(
     "WriteBuildFileContents",
@@ -162,7 +178,7 @@ impl Resolve<WriteArgs> for WriteBuildFileContents {
       && build.config.repo.is_empty()
       && build.config.linked_repo.is_empty()
     {
-      return Err(anyhow!(
+      return Err(bad_request(
         "Build is not configured to use Files on Host or Git Repo, can't write dockerfile contents"
       ).into());
     }
@@ -170,19 +186,28 @@ impl Resolve<WriteArgs> for WriteBuildFileContents {
     let mut update =
       make_update(&build, Operation::WriteDockerfile, &args.user);
 
-    update.push_simple_log("Dockerfile to write", &self.contents);
+    let masker = SecretMasker::load()
+      .await
+      .context("Failed to load secrets to mask the dockerfile")?;
+    update
+      .logs
+      .push(dockerfile_to_write_log(&masker, &self.contents));
 
     if build.config.files_on_host {
-      match resource::get_on_host_periphery(&build)
-        .await?
-        .request(WriteDockerfileContentsToHost {
-          name: build.name,
-          build_path: build.config.build_path,
-          dockerfile_path: build.config.dockerfile_path,
-          contents: self.contents,
-        })
-        .await
-        .context("Failed to write dockerfile contents to host")
+      let request = WriteDockerfileContentsToHost {
+        name: build.name.clone(),
+        build_path: build.config.build_path.clone(),
+        dockerfile_path: build.config.dockerfile_path.clone(),
+        contents: self.contents,
+      };
+      // Failing to reach the builder fails the call (no Update), a
+      // failed write is logged on the Update.
+      match resource::with_on_host_periphery(
+        &build,
+        async move |periphery| periphery.request(request).await,
+      )
+      .await?
+      .context("Failed to write dockerfile contents to host")
       {
         Ok(log) => {
           update.logs.push(log);
@@ -230,112 +255,31 @@ async fn write_dockerfile_contents_git(
 ) -> mogh_error::Result<Update> {
   let WriteBuildFileContents { build: _, contents } = req;
 
-  let mut repo_args: RepoExecutionArgs = if !build
-    .config
-    .files_on_host
-    && !build.config.linked_repo.is_empty()
-  {
-    (&crate::resource::get_stored::<Repo>(&build.config.linked_repo)
+  let source: RepoExecutionArgs =
+    if build.config.linked_repo.is_empty() {
+      (&build).into()
+    } else {
+      (&crate::resource::get_stored::<Repo>(
+        &build.config.linked_repo,
+      )
       .await?)
-      .into()
-  } else {
-    (&build).into()
-  };
-  let root = repo_args.unique_path(&core_config().repo_directory)?;
-  repo_args.destination = Some(root.display().to_string());
+        .into()
+    };
+  let file_path = PathBuf::from(&build.config.build_path)
+    .join(&build.config.dockerfile_path);
+  let write = SourceFileCommit::prepare(source, file_path).await?;
 
-  let build_path = build
-    .config
-    .build_path
-    .parse::<PathBuf>()
-    .context("Invalid build path")?;
-  let dockerfile_path = build
-    .config
-    .dockerfile_path
-    .parse::<PathBuf>()
-    .context("Invalid dockerfile path")?;
-  let file_path = build_path.join(&dockerfile_path);
+  let written = write
+    .commit(
+      &format!("{}: Commit Dockerfile", args.user.username),
+      &contents,
+      &mut update.logs,
+    )
+    .await;
 
-  // Fail before touching the repo. The write
-  // checks it again after the pull below.
-  contained_write_path(&root, &file_path)
-    .status_code(StatusCode::BAD_REQUEST)?;
-
-  let access_token = if let Some(account) = &repo_args.account {
-    git_token(&repo_args.provider, account, |https| repo_args.https = https)
-    .await
-    .with_context(
-      || format!("Failed to get git token in call to db. Stopping run. | {} | {account}", repo_args.provider),
-    )?
-  } else {
-    None
-  };
-
-  // The token for the push, given to git per command.
-  let auth = access_token
-    .as_deref()
-    .map(|token| git::GitAuth::new(&repo_args, token))
-    .transpose()?;
-
-  // Ensure the folder is initialized as git repo.
-  // This allows a new file to be committed on a branch that may not exist.
-  if !root.join(".git").exists() {
-    git::init_folder_as_repo(&root, &repo_args, &mut update.logs)
-      .await;
-
-    if !all_logs_success(&update.logs) {
-      update.finalize();
-      update.id = add_update(update.clone()).await?;
-
-      return Ok(update);
-    }
-  }
-
-  // Save this for later -- repo_args moved next.
-  let branch = repo_args.branch.clone();
-  // Pull latest changes to repo to ensure linear commit history
-  match git::pull_or_clone(
-    repo_args,
-    &core_config().repo_directory,
-    access_token,
-  )
-  .await
-  .context("Failed to pull latest changes before commit")
-  {
-    Ok((res, _)) => update.logs.extend(res.logs),
-    Err(e) => {
-      update.push_error_log("Pull Repo", format_serror(&e.into()));
-      update.finalize();
-      update.id = add_update(update.clone()).await?;
-      return Ok(update);
-    }
-  };
-
-  if !all_logs_success(&update.logs) {
-    update.finalize();
-    update.id = add_update(update.clone()).await?;
-
-    return Ok(update);
-  }
-
-  // This resets the local repo if the write / commit / push fails, so
-  // the local changes don't mask the remote contents
-  // when the build cache is refreshed after.
-  let commit_res = git::write_commit_file_or_reset(
-    &format!("{}: Commit Dockerfile", args.user.username),
-    &root,
-    &file_path,
-    &contents,
-    &branch,
-    auth.as_ref(),
-  )
-  .await;
-
-  update.logs.extend(commit_res.logs);
-
-  if let Err(e) = (RefreshBuildCache { build: build.name })
-    .resolve(args)
-    .await
+  if written
+    && let Err(e) =
+      (RefreshBuildCache { build: build.id }).resolve(args).await
   {
     update.push_error_log(
       "Refresh build cache",
@@ -364,5 +308,27 @@ impl Resolve<WriteArgs> for RefreshBuildCache {
     .await?;
     resource::refresh_build_cache(build).await?;
     Ok(NoData {})
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// K10-3: the dockerfile written is logged with the secrets Core
+  /// knows masked, under the stage hidden without Inspect.
+  #[test]
+  fn dockerfile_to_write_is_masked() {
+    let masker = SecretMasker::new(
+      &[(String::from("TOKEN"), String::from("ghp_hunter2"))].into(),
+    );
+    let log = dockerfile_to_write_log(
+      &masker,
+      "FROM alpine\nARG TOKEN=ghp_hunter2\n",
+    );
+    assert_eq!(log.stage, file_contents_stage::DOCKERFILE_TO_WRITE);
+    assert!(file_contents_stage::ALL.contains(&log.stage.as_str()));
+    assert_eq!(log.stdout, "FROM alpine\nARG TOKEN=<TOKEN>\n");
+    assert!(log.success);
   }
 }

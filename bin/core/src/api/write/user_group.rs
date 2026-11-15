@@ -23,6 +23,7 @@ use crate::{
     status::{
       NotFoundContext as _, conflict_on_duplicate, request_object_id,
     },
+    validations::validated_user_group_name,
   },
   state::db_client,
 };
@@ -49,7 +50,7 @@ impl Resolve<WriteArgs> for CreateUserGroup {
       );
     }
     let user_group = UserGroup {
-      name: self.name,
+      name: validated_user_group_name(&self.name)?,
       id: Default::default(),
       everyone: Default::default(),
       users: Default::default(),
@@ -100,17 +101,18 @@ impl Resolve<WriteArgs> for RenameUserGroup {
       );
     }
     request_object_id(&self.id)?;
+    let name = validated_user_group_name(&self.name)?;
     let db = db_client();
     update_one_by_id(
       &db.user_groups,
       &self.id,
-      doc! { "$set": { "name": &self.name } },
+      doc! { "$set": { "name": &name } },
       None,
     )
     .await
     .map_err(|e| {
       conflict_on_duplicate(e, || {
-        format!("User group '{}' already exists", self.name)
+        format!("User group '{name}' already exists")
       })
     })
     .context("failed to rename UserGroup on db")?;

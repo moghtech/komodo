@@ -1,6 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use database::mungos::{by_id::update_one_by_id, mongodb::bson::doc};
 use formatting::format_serror;
 use komodo_client::{
@@ -11,7 +11,7 @@ use komodo_client::{
     repo::Repo,
     sync::ResourceSync,
     to_path_compatible_name,
-    update::{Log, Update},
+    update::{Log, Update, file_contents_stage},
     user::sync_user,
   },
 };
@@ -22,7 +22,8 @@ use tracing::Instrument;
 use crate::{
   config::core_config,
   helpers::{
-    git_token,
+    source_file::SourceFileCommit,
+    status::{bad_request, conflict},
     update::{add_update, make_update, update_update},
     validations::contained_write_path,
   },
@@ -200,8 +201,8 @@ impl Resolve<WriteArgs> for WriteSyncFileContents {
       && sync.config.linked_repo.is_empty()
     {
       return Err(
-        anyhow!(
-          "This method is only for 'files on host' or 'repo' based syncs."
+        bad_request(
+          "This method is only for 'files on host' or 'repo' based syncs.",
         )
         .into(),
       );
@@ -216,7 +217,7 @@ impl Resolve<WriteArgs> for WriteSyncFileContents {
       .await
       .context("Failed to load secrets to mask the file contents")?
       .mask(&self.contents);
-    update.push_simple_log("File contents", masked);
+    update.push_simple_log(file_contents_stage::SYNC_FILE, masked);
 
     if sync.config.files_on_host {
       write_sync_file_contents_on_host(self, args, sync, update).await
@@ -276,7 +277,7 @@ async fn write_sync_file_contents_on_host(
     return Ok(update);
   }
 
-  if let Err(e) = (RefreshResourceSyncPending { sync: sync.name })
+  if let Err(e) = (RefreshResourceSyncPending { sync: sync.id })
     .resolve(args)
     .await
   {
@@ -307,106 +308,30 @@ async fn write_sync_file_contents_git(
     contents,
   } = req;
 
-  let mut repo_args: RepoExecutionArgs = if let Some(repo) = &repo {
+  let source: RepoExecutionArgs = if let Some(repo) = &repo {
     repo.into()
   } else {
     (&sync).into()
   };
-  let root = repo_args.unique_path(&core_config().repo_directory)?;
-  repo_args.destination = Some(root.display().to_string());
+  let file_path = PathBuf::from(resource_path).join(file_path);
+  let write = SourceFileCommit::prepare(source, file_path).await?;
 
-  let git_token = if let Some(account) = &repo_args.account {
-    git_token(&repo_args.provider, account, |https| repo_args.https = https)
-    .await
-    .with_context(
-      || format!("Failed to get git token in call to db. Stopping run. | {} | {account}", repo_args.provider),
-    )?
-  } else {
-    None
-  };
-
-  let file_path =
-    file_path.parse::<PathBuf>().with_context(|| {
-      format!("File path is not a valid path: {file_path}")
-    })?;
-  let resource_path =
-    resource_path.parse::<PathBuf>().with_context(|| {
-      format!("Resource path is not a valid path: {resource_path}")
-    })?;
-  let file_path = resource_path.join(&file_path);
-
-  // Fail before touching the repo. The write
-  // checks it again after the pull below.
-  contained_write_path(&root, &file_path)
-    .status_code(StatusCode::BAD_REQUEST)?;
-
-  // The token for the push, given to git per command.
-  let auth = git_token
-    .as_deref()
-    .map(|token| git::GitAuth::new(&repo_args, token))
-    .transpose()?;
-
-  // Ensure the folder is initialized as git repo.
-  // This allows a new file to be committed on a branch that may not exist.
-  if !root.join(".git").exists() {
-    git::init_folder_as_repo(&root, &repo_args, &mut update.logs)
-      .await;
-
-    if !all_logs_success(&update.logs) {
-      update.finalize();
-      update.id = add_update(update.clone()).await?;
-      return Ok(update);
-    }
-  }
-
-  // Save this for later -- repo_args moved next.
-  let branch = repo_args.branch.clone();
-  // Pull latest changes to repo to ensure linear commit history
-  match git::pull_or_clone(
-    repo_args,
-    &core_config().repo_directory,
-    git_token,
-  )
-  .await
-  .context("Failed to pull latest changes before commit")
-  {
-    Ok((res, _)) => update.logs.extend(res.logs),
-    Err(e) => {
-      update.push_error_log("Pull Repo", format_serror(&e.into()));
-      update.finalize();
-      update.id = add_update(update.clone()).await?;
-      return Ok(update);
-    }
-  };
-
-  if !all_logs_success(&update.logs) {
-    update.finalize();
-    update.id = add_update(update.clone()).await?;
-    return Ok(update);
-  }
-
-  // This resets the local repo if the write / commit / push fails, so
-  // the local changes don't mask the pending remote contents
-  // when the sync is refreshed after.
-  let commit_res = git::write_commit_file_or_reset(
-    &format!("{}: Commit Resource File", args.user.username),
-    &root,
-    &file_path,
-    &contents,
-    &branch,
-    auth.as_ref(),
-  )
-  .await;
-
-  update.logs.extend(commit_res.logs);
-
-  if let Err(e) = (RefreshResourceSyncPending { sync: sync.name })
-    .resolve(args)
-    .await
-    .map_err(|e| e.error)
-    .context(
-      "Failed to refresh sync pending after writing file contents",
+  let written = write
+    .commit(
+      &format!("{}: Commit Resource File", args.user.username),
+      &contents,
+      &mut update.logs,
     )
+    .await;
+
+  if written
+    && let Err(e) = (RefreshResourceSyncPending { sync: sync.id })
+      .resolve(args)
+      .await
+      .map_err(|e| e.error)
+      .context(
+        "Failed to refresh sync pending after writing file contents",
+      )
   {
     update.push_error_log(
       "Refresh sync pending",
@@ -418,6 +343,41 @@ async fn write_sync_file_contents_git(
   update.id = add_update(update.clone()).await?;
 
   Ok(update)
+}
+
+/// Where CommitSync writes the resources of a Sync with this
+/// `config` (`linked_repo`: it has a linked Repo, outside files on
+/// host mode): its first resource path for a files on host or git
+/// Sync, `None` for one defined in the UI (the contents are stored on
+/// the Sync). Refused, before any Update is made: a Sync not in
+/// managed mode (`409`), unless it is a fresh UI Sync which takes its
+/// first commit, and a files on host / git Sync without a `.toml`
+/// resource path (`400`).
+fn commit_resource_path(
+  config: &entities::sync::ResourceSyncConfig,
+  linked_repo: bool,
+) -> anyhow::Result<Option<PathBuf>> {
+  let file_based =
+    config.files_on_host || !config.repo.is_empty() || linked_repo;
+  let fresh_sync = !file_based && config.file_contents_empty();
+  if !config.managed && !fresh_sync {
+    return Err(conflict(
+      "Cannot commit to sync. Enabled 'managed' mode.",
+    ));
+  }
+  if !file_based {
+    return Ok(None);
+  }
+  let resource_path =
+    config.resource_path.first().map(PathBuf::from).ok_or_else(
+      || bad_request("Sync does not have resource path configured."),
+    )?;
+  if resource_path.extension().is_none_or(|ext| ext != "toml") {
+    return Err(bad_request(
+      "Resource path missing '.toml' extension",
+    ));
+  }
+  Ok(Some(resource_path))
 }
 
 impl Resolve<WriteArgs> for CommitSync {
@@ -452,45 +412,28 @@ impl Resolve<WriteArgs> for CommitSync {
       None
     };
 
-    let file_contents_empty = sync.config.file_contents_empty();
-
-    let fresh_sync = !sync.config.files_on_host
-      && sync.config.repo.is_empty()
-      && repo.is_none()
-      && file_contents_empty;
-
-    if !sync.config.managed && !fresh_sync {
-      return Err(
-        anyhow!("Cannot commit to sync. Enabled 'managed' mode.")
-          .into(),
-      );
-    }
-
     // Get this here so it can fail before update created.
-    let resource_path = if sync.config.files_on_host
-      || !sync.config.repo.is_empty()
-      || repo.is_some()
-    {
-      let resource_path = sync
-        .config
-        .resource_path
-        .first()
-        .context("Sync does not have resource path configured.")?
-        .parse::<PathBuf>()
-        .context("Invalid resource path")?;
-
-      if resource_path
-        .extension()
-        .context("Resource path missing '.toml' extension")?
-        != "toml"
-      {
-        return Err(
-          anyhow!("Resource path missing '.toml' extension").into(),
-        );
-      }
-      Some(resource_path)
-    } else {
-      None
+    let resource_path =
+      commit_resource_path(&sync.config, repo.is_some())?;
+    // A git Sync's write is prepared here too, so a resource path
+    // outside the checkout is refused (400) like the other file
+    // writes, before the Update.
+    let git_source: Option<RepoExecutionArgs> =
+      if sync.config.files_on_host {
+        None
+      } else if let Some(repo) = &repo {
+        Some(repo.into())
+      } else if !sync.config.repo.is_empty() {
+        Some((&sync).into())
+      } else {
+        None
+      };
+    let git_write = match (git_source, &resource_path) {
+      (Some(source), Some(resource_path)) => Some(
+        SourceFileCommit::prepare(source, resource_path.clone())
+          .await?,
+      ),
+      _ => None,
     };
 
     // Get the latest existing resources to preserve any meta values
@@ -571,38 +514,12 @@ impl Resolve<WriteArgs> for CommitSync {
           return Ok(update);
         }
       }
-    } else if let Some(repo) = &repo {
-      let Some(resource_path) = resource_path else {
-        // Resource path checked above for repo mode.
-        unreachable!()
-      };
-      let args: RepoExecutionArgs = repo.into();
-      if let Err(e) =
-        commit_git_sync(args, &resource_path, &toml, &mut update)
-          .await
+    } else if let Some(git_write) = git_write {
+      // The pull failed: nothing written, nothing to refresh.
+      if !git_write
+        .commit("Commit Sync", &toml, &mut update.logs)
+        .await
       {
-        update.push_error_log(
-          "Write resource file",
-          format_serror(&e.into()),
-        );
-        update.finalize();
-        update_update(update.clone()).await?;
-        return Ok(update);
-      }
-    } else if !sync.config.repo.is_empty() {
-      let Some(resource_path) = resource_path else {
-        // Resource path checked above for repo mode.
-        unreachable!()
-      };
-      let args: RepoExecutionArgs = (&sync).into();
-      if let Err(e) =
-        commit_git_sync(args, &resource_path, &toml, &mut update)
-          .await
-      {
-        update.push_error_log(
-          "Write resource file",
-          format_serror(&e.into()),
-        );
         update.finalize();
         update_update(update.clone()).await?;
         return Ok(update);
@@ -656,60 +573,6 @@ impl Resolve<WriteArgs> for CommitSync {
   }
 }
 
-#[instrument("CommitSyncGit", skip_all)]
-async fn commit_git_sync(
-  mut args: RepoExecutionArgs,
-  resource_path: &Path,
-  toml: &str,
-  update: &mut Update,
-) -> anyhow::Result<()> {
-  let root = args.unique_path(&core_config().repo_directory)?;
-  args.destination = Some(root.display().to_string());
-
-  let access_token = if let Some(account) = &args.account {
-    git_token(&args.provider, account, |https| args.https = https)
-      .await
-      .with_context(
-        || format!("Failed to get git token in call to db. Stopping run. | {} | {account}", args.provider),
-      )?
-  } else {
-    None
-  };
-
-  // The token for the push, given to git per command.
-  let auth = access_token
-    .as_deref()
-    .map(|token| git::GitAuth::new(&args, token))
-    .transpose()?;
-
-  let (pull_res, _) = git::pull_or_clone(
-    args.clone(),
-    &core_config().repo_directory,
-    access_token,
-  )
-  .await?;
-  update.logs.extend(pull_res.logs);
-  if !all_logs_success(&update.logs) {
-    return Ok(());
-  }
-
-  // This resets the local repo if the commit / push fails,
-  // so the local changes don't mask the pending remote contents
-  // when the sync is refreshed after.
-  let res = git::write_commit_file_or_reset(
-    "Commit Sync",
-    &root,
-    resource_path,
-    toml,
-    &args.branch,
-    auth.as_ref(),
-  )
-  .await;
-  update.logs.extend(res.logs);
-
-  Ok(())
-}
-
 impl Resolve<WriteArgs> for RefreshResourceSyncPending {
   async fn resolve(
     self,
@@ -727,5 +590,81 @@ impl Resolve<WriteArgs> for RefreshResourceSyncPending {
     // Stored as computed, masked for users without Write.
     open_or_mask_sync_for_user(&mut sync, user).await?;
     Ok(sync)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use entities::sync::ResourceSyncConfig;
+
+  use crate::helpers::status::marked_status;
+
+  use super::*;
+
+  fn status(e: anyhow::Error) -> StatusCode {
+    marked_status(e.into()).status
+  }
+
+  /// K2-4: CommitSync's refusals are the caller's (a Sync not in
+  /// managed mode `409`, a missing or non `.toml` resource path
+  /// `400`), never a `500`; a fresh UI Sync takes its first commit
+  /// without managed mode.
+  #[test]
+  fn commits_need_a_managed_sync_with_a_toml_path() {
+    let ui = ResourceSyncConfig {
+      file_contents: String::from("[[stack]]\nname = \"web\""),
+      ..Default::default()
+    };
+    let e = commit_resource_path(&ui, false).unwrap_err();
+    assert_eq!(status(e), StatusCode::CONFLICT);
+    let fresh = ResourceSyncConfig {
+      file_contents: String::from("# nothing yet\n"),
+      ..Default::default()
+    };
+    assert_eq!(commit_resource_path(&fresh, false).unwrap(), None);
+    let managed_ui = ResourceSyncConfig {
+      managed: true,
+      ..ui
+    };
+    assert_eq!(
+      commit_resource_path(&managed_ui, false).unwrap(),
+      None
+    );
+
+    let git = |resource_path: &[&str]| ResourceSyncConfig {
+      managed: true,
+      repo: String::from("org/infra"),
+      resource_path: resource_path
+        .iter()
+        .map(|path| path.to_string())
+        .collect(),
+      ..Default::default()
+    };
+    for missing in [git(&[]), git(&["resources"]), git(&["a.yaml"])] {
+      let e = commit_resource_path(&missing, false).unwrap_err();
+      assert_eq!(status(e), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+      commit_resource_path(
+        &git(&["infra/sync.toml", "b.toml"]),
+        false
+      )
+      .unwrap(),
+      Some(PathBuf::from("infra/sync.toml"))
+    );
+    // A linked Repo makes it a git Sync, also without `repo`.
+    let linked = ResourceSyncConfig {
+      managed: true,
+      ..Default::default()
+    };
+    let e = commit_resource_path(&linked, true).unwrap_err();
+    assert_eq!(status(e), StatusCode::BAD_REQUEST);
+    // Not managed: refused whatever the path.
+    let unmanaged = ResourceSyncConfig {
+      managed: false,
+      ..git(&["infra/sync.toml"])
+    };
+    let e = commit_resource_path(&unmanaged, false).unwrap_err();
+    assert_eq!(status(e), StatusCode::CONFLICT);
   }
 }

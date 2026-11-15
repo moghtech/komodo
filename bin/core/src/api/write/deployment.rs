@@ -1,10 +1,13 @@
 use std::{sync::OnceLock, time::Duration};
 
 use anyhow::{Context, anyhow};
-use database::mungos::{by_id::update_one_by_id, mongodb::bson::doc};
+use database::mungos::{
+  by_id::update_one_by_id,
+  mongodb::bson::{Document, doc},
+};
 use futures_util::{StreamExt as _, stream::FuturesOrdered};
 use komodo_client::{
-  api::{execute::Deploy, write::*},
+  api::write::*,
   entities::{
     Operation, ResourceTarget, SwarmOrServer,
     alert::{Alert, AlertData, SeverityLevel},
@@ -16,10 +19,9 @@ use komodo_client::{
     komodo_timestamp, optional_string,
     permission::PermissionLevel,
     resource::ResourceQuery,
-    server::{Server, ServerState},
-    to_container_compatible_name,
+    server::Server,
     update::Update,
-    user::{auto_redeploy_user, system_user},
+    user::system_user,
   },
 };
 use mogh_cache::SetCache;
@@ -28,13 +30,15 @@ use periphery_client::api::{self, container::InspectContainer};
 
 use crate::{
   alert::send_alerts,
-  api::execute::{self, ExecuteRequest, ExecutionResult},
+  api::execute,
   helpers::{
     periphery_client,
     query::{
-      get_all_tags, get_deployment_state, get_swarm_or_server,
+      check_server_reachable, get_all_tags, get_deployment_state,
+      get_swarm_or_server,
     },
     registry_token,
+    status::conflict,
     update::{add_update, make_update, poll_update_until_complete},
   },
   permission::get_check_permissions,
@@ -44,7 +48,7 @@ use crate::{
   },
   state::{
     action_states, db_client, deployment_status_cache,
-    image_digest_cache, server_status_cache,
+    image_digest_cache,
   },
 };
 
@@ -88,13 +92,20 @@ impl Resolve<WriteArgs> for CopyDeployment {
     self,
     WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Deployment> {
-    let Deployment { config, .. } =
-      get_check_permissions::<Deployment>(
-        &self.id,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?;
+    let mut source = get_check_permissions::<Deployment>(
+      &self.id,
+      user,
+      PermissionLevel::Read.into(),
+    )
+    .await?;
+    // The environment is copied as the user can read it: as it is
+    // with Write on the source, otherwise masked.
+    resource::secrets::open_or_redact_for_user::<Deployment>(
+      &mut source,
+      user,
+    )
+    .await?;
+    let Deployment { config, .. } = source;
     resource::create::<Deployment>(
       &self.name,
       config.into(),
@@ -125,18 +136,7 @@ impl Resolve<WriteArgs> for CreateDeploymentFromContainer {
       PermissionLevel::Read.inspect().attach(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!(
-          "Cannot inspect container: server is {:?}",
-          cache.state
-        )
-        .into(),
-      );
-    }
+    check_server_reachable(&server, "inspect container").await?;
     let container = periphery_client(&server)
       .await?
       .request(InspectContainer {
@@ -302,8 +302,8 @@ impl Resolve<WriteArgs> for RenameDeployment {
     let _action_guard =
       action_state.update(|state| state.renaming = true)?;
 
-    let name = to_container_compatible_name(&self.name);
-    resource::check_new_name(&name)?;
+    let name =
+      resource::validated_new_name::<Deployment>(&self.name)?;
 
     let state = get_deployment_state(&deployment).await?;
 
@@ -329,8 +329,8 @@ impl Resolve<WriteArgs> for RenameDeployment {
 
     if rename_container && state == DeploymentState::Unknown {
       return Err(
-        anyhow!(
-          "Cannot rename Deployment when container status is unknown"
+        conflict(
+          "Cannot rename Deployment when container status is unknown",
         )
         .into(),
       );
@@ -342,6 +342,7 @@ impl Resolve<WriteArgs> for RenameDeployment {
       let server =
         resource::get_stored::<Server>(&deployment.config.server_id)
           .await?;
+      check_server_reachable(&server, "rename container").await?;
       Some(periphery_client(&server).await?)
     } else {
       None
@@ -357,8 +358,7 @@ impl Resolve<WriteArgs> for RenameDeployment {
     let mut update =
       make_update(&deployment, Operation::RenameDeployment, user);
 
-    let mut set =
-      doc! { "name": &name, "updated_at": komodo_timestamp() };
+    let mut set = Document::new();
     if rename_container {
       // Container is renamed to the new name below.
       set.insert("info.deployed_name", name.as_str());
@@ -366,14 +366,10 @@ impl Resolve<WriteArgs> for RenameDeployment {
       set.insert("info.deployed_name", deployment.deployed_name());
     }
 
-    update_one_by_id(
-      &db_client().deployments,
-      &deployment.id,
-      database::mungos::update::Update::Set(set),
-      None,
-    )
-    .await
-    .context("Failed to update Deployment name on db")?;
+    // A taken name is refused here (409), before the container is
+    // renamed.
+    resource::write_name::<Deployment>(&deployment.id, &name, set)
+      .await?;
 
     if pin_deployed_name {
       update.push_simple_log(
@@ -442,11 +438,14 @@ impl Resolve<WriteArgs> for RenameDeployment {
               );
             }
           }
+          resource::refresh_cache_after_write().await;
           return Err(e.into());
         }
       };
       update.logs.push(log);
     }
+
+    resource::refresh_cache_after_write().await;
 
     update.push_simple_log(
       "Rename Deployment",
@@ -634,22 +633,12 @@ pub async fn check_deployment_for_update_inner(
     let image = image.clone();
 
     let run = async move {
-      match execute::inner_handler(
-        // By id: by name, a rename meanwhile (the registry check
-        // takes a while) would deploy whichever Deployment has it.
-        ExecuteRequest::Deploy(Deploy {
-          deployment: id.clone(),
-          stop_signal: None,
-          stop_time: None,
-        }),
-        auto_redeploy_user().to_owned(),
-      )
-      .await
-      {
-        Ok(res) => {
-          let ExecutionResult::Single(update) = res else {
-            unreachable!()
-          };
+      // By id: by name, a rename meanwhile (the registry check takes
+      // a while) would deploy whichever Deployment has it. The auto
+      // update deploy (unlike a Deploy request) leaves the running
+      // container as is when the image pull fails.
+      match execute::spawn_auto_update_deploy(id.clone()).await {
+        Ok(update) => {
           let update = match tokio::time::timeout(
             AUTO_UPDATE_WAIT,
             poll_update_until_complete(&update.id),

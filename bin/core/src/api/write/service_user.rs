@@ -16,7 +16,10 @@ use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
-  auth::KomodoAuthImpl,
+  auth::{
+    KomodoAuthImpl, api_key::delete_api_key,
+    signing_key::delete_signing_key,
+  },
   helpers::{
     status::{
       NotFoundContext as _, is_duplicate_key, request_object_id,
@@ -28,7 +31,7 @@ use crate::{
   state::db_client,
 };
 
-use super::WriteArgs;
+use super::{WriteArgs, credential::service_user_key};
 
 impl Resolve<WriteArgs> for CreateServiceUser {
   #[instrument(
@@ -216,32 +219,15 @@ impl Resolve<WriteArgs> for DeleteApiKeyForServiceUser {
       );
     }
 
-    let db = db_client();
-
-    let api_key = db
+    let api_key = db_client()
       .api_keys
       .find_one(doc! { "key": &self.key })
       .await
-      .context("failed to query db for api key")?
-      .not_found_context("did not find matching api key")?;
-
-    let service_user =
-      find_one_by_id(&db_client().users, &api_key.user_id)
-        .await
-        .context("failed to query db for user")?
-        .context("no user found with id")?;
-
-    let UserConfig::Service { .. } = &service_user.config else {
-      return Err(
-        anyhow!("Target user is not Service User")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    };
-
-    db.api_keys
-      .delete_one(doc! { "key": self.key })
-      .await
-      .context("failed to delete api key on db")?;
+      .context("Failed to query db for api key")?;
+    let api_key =
+      service_user_key(api_key, |key| &key.user_id, "api key")
+        .await?;
+    delete_api_key(&api_key.key, Some(user)).await?;
     Ok(DeleteApiKeyForServiceUserResponse {})
   }
 }
@@ -322,32 +308,18 @@ impl Resolve<WriteArgs> for DeleteSigningKeyForServiceUser {
       );
     }
 
-    let db = db_client();
-
-    let signing_key = db
+    let signing_key = db_client()
       .signing_keys
       .find_one(doc! { "public_key": &self.public_key })
       .await
-      .context("failed to query db for signing key")?
-      .not_found_context("did not find matching signing key")?;
-
-    let service_user =
-      find_one_by_id(&db_client().users, &signing_key.user_id)
-        .await
-        .context("failed to query db for user")?
-        .context("no user found with id")?;
-
-    let UserConfig::Service { .. } = &service_user.config else {
-      return Err(
-        anyhow!("Target user is not Service User")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    };
-
-    db.signing_keys
-      .delete_one(doc! { "public_key": self.public_key })
-      .await
-      .context("failed to delete signing key on db")?;
+      .context("Failed to query db for signing key")?;
+    let signing_key = service_user_key(
+      signing_key,
+      |key| &key.user_id,
+      "signing key",
+    )
+    .await?;
+    delete_signing_key(&signing_key.public_key, Some(user)).await?;
     Ok(DeleteSigningKeyForServiceUserResponse {})
   }
 }

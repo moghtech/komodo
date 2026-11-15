@@ -7,7 +7,7 @@ use axum::{
     FromRequestParts, OriginalUri, Request,
     ws::{self, WebSocket},
   },
-  http::request::Parts,
+  http::{Uri, request::Parts},
   middleware::Next,
   response::Response,
   routing::get,
@@ -116,29 +116,56 @@ async fn signed_upgrade(
   if !req.headers().contains_key(API_SIGNATURE_HEADER) {
     return Ok(next.run(req).await);
   }
-  let auth = KomodoAuthImpl;
   let listener = ApiListener::of(req.extensions());
+  let req = authenticate_signed_upgrade(
+    ip,
+    &uri,
+    listener,
+    req,
+    authenticate_session,
+  )
+  .await?;
+  Ok(next.run(req).await)
+}
+
+/// The authentication of a signed upgrade ([signed_upgrade]), up to
+/// the request carrying its [SignedLogin]: a refusal is answered
+/// before the switch. `authenticate` looks the signer up on the
+/// database and loads the user ([authenticate_session]), taking
+/// whether the user must be enabled: given, so a test can run the
+/// rest without a database.
+async fn authenticate_signed_upgrade<A, F>(
+  ip: IpAddr,
+  uri: &Uri,
+  listener: ApiListener,
+  req: Request,
+  authenticate: A,
+) -> mogh_error::Result<Request>
+where
+  A: FnOnce(RequestAuthentication, IpAddr, ApiListener, bool) -> F,
+  F: Future<Output = mogh_error::Result<(User, Credential)>>,
+{
+  let auth = KomodoAuthImpl;
   let (mut req, body) =
     read_signed_request_body(&auth, ip, req).await?;
   let req_auth = extract_request_authentication_rate_limited(
     &auth,
     ip,
     req.method(),
-    &uri,
+    uri,
     req.headers(),
     &body,
   )
   .await?;
   let accepted = accepted_signature(&req_auth, req.headers())?;
-  let (user, credential) =
-    authenticate_session(req_auth, ip, listener, true)
-      .with_failure_rate_limit_using_ip(&GENERAL_RATE_LIMITER, &ip)
-      .await?;
+  let (user, credential) = authenticate(req_auth, ip, listener, true)
+    .with_failure_rate_limit_using_ip(&GENERAL_RATE_LIMITER, &ip)
+    .await?;
   accept_signed_request(&auth, ip, accepted, &mut req).await?;
   req
     .extensions_mut()
     .insert(SignedLogin { user, credential });
-  Ok(next.run(req).await)
+  Ok(req)
 }
 
 /// Logs the socket in with its first message, unless its upgrade
@@ -191,8 +218,9 @@ async fn user_ws_login(
   // Best effort, like the auth server counts request authentication:
   // jwts and api key secrets can't be guessed, and a UI opens
   // several sockets at once. The refusals which are no guesses (an
-  // ended session, an out of sync workload user, a disabled user)
-  // are marked uncounted, server errors are never counted.
+  // ended session, an out of sync workload user or one of a disabled
+  // or removed rule, a disabled user) are marked uncounted, server
+  // errors are never counted.
   .with_failure_rate_limit_using_ip(&GENERAL_RATE_LIMITER, &ip)
   .await;
   match res {
@@ -228,9 +256,10 @@ async fn user_ws_login(
 /// Checks the credential which opened a socket and its user again,
 /// while the socket is open: its login token expired or its session
 /// ended (log out everywhere, a credential change elsewhere), its api
-/// key deleted or expired, its Action's run ended, the user deleted
-/// or disabled, or a workload user's rule no longer granting it
-/// access. The socket closes on an error.
+/// key or signing key disabled, deleted or expired, or its whitelist
+/// no longer accepting the socket's ip, its Action's run ended, the
+/// user deleted or disabled, or a workload user's rule no longer
+/// granting it access. The socket closes on an error.
 async fn check_user_valid(
   credential: &Credential,
 ) -> anyhow::Result<User> {
@@ -294,6 +323,123 @@ mod tests {
     };
     server.abort();
     reply
+  }
+
+  /// The request of a signed upgrade to `/ws/update`, with the
+  /// signature `headers`.
+  fn signed_upgrade_request(
+    headers: &[(&'static str, String)],
+  ) -> Request {
+    let mut req = Request::get("/ws/update")
+      .body(axum::body::Body::empty())
+      .unwrap();
+    for (name, value) in headers {
+      req.headers_mut().insert(*name, value.parse().unwrap());
+    }
+    req
+  }
+
+  /// A signed upgrade logs the socket in once: the same signed
+  /// upgrade again (a replay within the timestamp window, eg. a
+  /// captured `GET /ws/terminal?...`) is refused `401`, and so is a
+  /// disabled user's (`403`), by [authenticate_signed_upgrade], whose
+  /// refusals [signed_upgrade] answers before the switch (K1-7). The
+  /// signer's lookup is a stub with [authenticate_session]'s contract
+  /// (there is no database here); the signature, the replay check and
+  /// the enabled requirement are Core's.
+  #[tokio::test]
+  async fn signed_upgrades_log_in_once_and_only_enabled_users() {
+    use mogh_auth_client::signature::{
+      signed_request_headers_with_keys, url_host,
+    };
+    use mogh_auth_server::AuthImpl as _;
+
+    let keys = mogh_pki::EncodedKeyPair::generate(
+      mogh_pki::PkiKind::Signature,
+    )
+    .unwrap();
+    let host = url_host(KomodoAuthImpl.host()).unwrap();
+    let sign = || {
+      signed_request_headers_with_keys(
+        &keys,
+        &host,
+        "GET",
+        "/ws/update",
+        &[],
+      )
+      .unwrap()
+    };
+    let uri: Uri = "/ws/update".parse().unwrap();
+    // The replay counts against the auth rate limit of the ip: one no
+    // other test uses.
+    let ip = IpAddr::from([192, 0, 2, 71]);
+    let listener = ApiListener::Action;
+    let signer = |enabled: bool| {
+      move |auth: RequestAuthentication,
+            ip: IpAddr,
+            on: ApiListener,
+            require_user_enabled: bool| async move {
+        assert_eq!(on, listener);
+        let RequestAuthentication::PublicKey(public_key) = auth
+        else {
+          panic!("not authenticated by its signature");
+        };
+        let user = User {
+          id: String::from("65f1c0ffee0000000000abcd"),
+          enabled,
+          ..Default::default()
+        };
+        if require_user_enabled && !user.enabled {
+          return Err(crate::auth::middleware::user_not_enabled());
+        }
+        let credential = Credential::SigningKey {
+          id: user.id.clone(),
+          public_key,
+          ip,
+        };
+        Ok((user, credential))
+      }
+    };
+
+    let headers = sign();
+    let req = authenticate_signed_upgrade(
+      ip,
+      &uri,
+      listener,
+      signed_upgrade_request(&headers),
+      signer(true),
+    )
+    .await
+    .unwrap();
+    let login = req.extensions().get::<SignedLogin>().unwrap();
+    assert!(login.user.enabled);
+    assert!(matches!(
+      &login.credential,
+      Credential::SigningKey { public_key, .. } if public_key == keys.public()
+    ));
+    // The same signed upgrade again.
+    let e = authenticate_signed_upgrade(
+      ip,
+      &uri,
+      listener,
+      signed_upgrade_request(&headers),
+      signer(true),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+
+    // A disabled user's, freshly signed.
+    let e = authenticate_signed_upgrade(
+      ip,
+      &uri,
+      listener,
+      signed_upgrade_request(&sign()),
+      signer(false),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.status, StatusCode::FORBIDDEN);
   }
 
   /// The login message is read before any credential is checked: a
