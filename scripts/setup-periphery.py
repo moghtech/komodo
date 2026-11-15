@@ -43,7 +43,16 @@ def parse_args():
 
 	p.add_argument(
 		"--onboarding-key", "-k",
-		help="Give an onboarding key for automatic Server onboarding into Komodo Core."
+		help=(
+			"Give an onboarding key for automatic Server onboarding into Komodo Core. "
+			"It stays in the shell history and shows in 'ps' while the installer runs: "
+			f"prefer '--onboarding-key-file' or the {ONBOARDING_KEY_ENV} environment variable."
+		)
+	)
+
+	p.add_argument(
+		"--onboarding-key-file",
+		help="Read the onboarding key from this file (surrounding whitespace is ignored)."
 	)
 
 	p.add_argument(
@@ -75,6 +84,54 @@ def parse_args():
 	)
 
 	return p.parse_args()
+
+ONBOARDING_KEY_ENV = "PERIPHERY_ONBOARDING_KEY"
+
+def resolve_onboarding_key(arg_key, key_file, env_key, read_file):
+	"""
+	The onboarding key, from one of '--onboarding-key' (arg_key),
+	'--onboarding-key-file' (key_file, read with read_file) and the
+	PERIPHERY_ONBOARDING_KEY environment variable (env_key), or None.
+	An empty argument or variable counts as not given, as an empty
+	'--onboarding-key' always did. More than one source is a ValueError
+	which names them, as is a key file which can't be read or is empty.
+	No error holds the key, or any part of it.
+	"""
+	if arg_key is not None and not arg_key.strip():
+		arg_key = None
+	if env_key is not None and not env_key.strip():
+		env_key = None
+	sources = [
+		name for name, value in [
+			("--onboarding-key", arg_key),
+			("--onboarding-key-file", key_file),
+			(ONBOARDING_KEY_ENV, env_key),
+		]
+		if value is not None
+	]
+	if len(sources) > 1:
+		raise ValueError(
+			f"The onboarding key is given more than once ({', '.join(sources)}). Give it one way only."
+		)
+	if arg_key is not None:
+		return arg_key.strip()
+	if env_key is not None:
+		return env_key.strip()
+	if key_file is None:
+		return None
+	try:
+		key = read_file(key_file).strip()
+	except OSError as e:
+		raise ValueError(f"Failed to read the onboarding key file {key_file}: {e.strerror or type(e).__name__}") from None
+	except UnicodeDecodeError:
+		raise ValueError(f"The onboarding key file {key_file} isn't UTF-8 text.") from None
+	if not key:
+		raise ValueError(f"The onboarding key file {key_file} is empty.")
+	return key
+
+def read_text_file(path):
+	with open(path, encoding="utf-8") as f:
+		return f.read()
 
 def latest_version():
 	try:
@@ -293,6 +350,18 @@ def uses_systemd():
 
 def main():
 	args = parse_args()
+
+	# Before anything is installed. The key itself is never printed.
+	try:
+		args.onboarding_key = resolve_onboarding_key(
+			args.onboarding_key,
+			args.onboarding_key_file,
+			os.environ.get(ONBOARDING_KEY_ENV),
+			read_text_file,
+		)
+	except ValueError as e:
+		print(f"ERROR: {e}")
+		sys.exit(1)
 
 	print("=====================")
 	print(" PERIPHERY INSTALLER ")
