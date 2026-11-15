@@ -6,8 +6,9 @@ import { type RequestSigner } from "./mogh_auth_client.signature.js";
 export type RequestError = {
     /**
      * The http status. `1` when the server wasn't reached (network /
-     * CORS failure), or answered with a redirect which a request
-     * carrying an api key doesn't follow.
+     * CORS failure), or answered with a redirect which the request
+     * doesn't follow: one carrying an api key or a signature, and every
+     * request of `MoghAuthClient`.
      */
     status: number;
     /**
@@ -92,15 +93,17 @@ export declare function responseJson<Res>(response: Response): Promise<Res>;
  * `requestFailed` when no response came, `responseError` for another
  * status.
  *
- * A request carrying an api key (`X-API-KEY` / `X-API-SECRET`) or a
- * signature (`X-API-SIGNATURE`) doesn't follow redirects, unless
- * `init.redirect` says otherwise: a redirect rejects with `status: 1`. `fetch` outside a browser (node, Deno, a
- * Komodo Action) drops only `Authorization` (and the browser's
- * cookies) on a redirect to another origin, and sends the other
- * headers on to wherever it points: the login page of an SSO proxy in
- * front of the server, or the new address of a server which moved,
- * would get the api key, and a `307` / `308` sends the body again too.
- * A JWT in `Authorization` is safe to follow with.
+ * A request carrying a credential (an api key `X-API-KEY` /
+ * `X-API-SECRET`, a signature `X-API-SIGNATURE`, or a JWT in
+ * `Authorization`) doesn't follow redirects, unless `init.redirect`
+ * says otherwise: a redirect rejects with `status: 1`. One rule for
+ * every credential. `fetch` outside a browser (node, Deno, a Komodo
+ * Action) drops only `Authorization` (and the browser's cookies) on a
+ * redirect to another origin, and sends the other headers on to
+ * wherever it points: the login page of an SSO proxy in front of the
+ * server, or the new address of a server which moved, would get the
+ * api key. And whatever the header, a `307` / `308` sends the body
+ * again, which carries secret values in the apps' apis.
  */
 export declare function fetchResponse(input: string | URL, init?: RequestInit): Promise<Response>;
 /**
@@ -140,8 +143,9 @@ export declare const OTHER_CREDENTIALS = "The request carries other credentials 
  * which it finds out before anything else and counts against nobody.
  * Then the request goes out once more, signed anew, over a connection
  * opened before it is signed: an unsigned `HEAD` to the url opens it,
- * which carries no credentials. Only once: any other answer, a second
- * refusal included, is the result.
+ * which carries no credentials, and `init.signal` stops like the
+ * request. Only once: any other answer, a second refusal included, is
+ * the result.
  *
  * A signed request follows no redirect (`redirect: "error"`) and
  * carries no cookies (`credentials: "omit"`), unless `init` sets
@@ -164,6 +168,48 @@ export declare function fetchSignedResponse(input: string | URL, init: RequestIn
  * ```
  */
 export declare function fetchSignedJson<Res>(input: string | URL, init: RequestInit, sign: RequestSigner): Promise<Res>;
+/**
+ * Send a request with `credential` (see `ClientCredential`), and
+ * resolve with its `200` response: the way every client sends its
+ * requests, so the policy lives in one place.
+ * - A signing key (`credentialSigner`): the request is signed
+ *   (`fetchSignedResponse`), without cookies and following no
+ *   redirect unless `init` sets either.
+ * - Any other credential: its headers (`credentialHeaders`; a header of
+ *   `init` of the same name wins) and the session cookie
+ *   (`credentials: "include"`, unless `init` sets it), through
+ *   `fetchResponse`: a request with an api key or a JWT follows no
+ *   redirect.
+ *
+ * Rejects with a `RequestError` only, like both.
+ *
+ * ```ts
+ * const response = await fetchResponseWithCredential(
+ *   `${url}/terminal/execute`,
+ *   { method: "POST", body, headers: { "content-type": "application/json" } },
+ *   state,
+ * );
+ * ```
+ */
+export declare function fetchResponseWithCredential(input: string | URL, init: RequestInit, credential: ClientCredential | undefined): Promise<Response>;
+/**
+ * `fetchResponseWithCredential`, resolving with the json of the `200`
+ * response (`responseJson`). Rejects with a `RequestError` on any
+ * failure.
+ *
+ * ```ts
+ * const notes = await fetchJsonWithCredential<Note[]>(
+ *   `${url}/read/ListNotes`,
+ *   {
+ *     method: "POST",
+ *     body: JSON.stringify({}),
+ *     headers: { "content-type": "application/json" },
+ *   },
+ *   credential,
+ * );
+ * ```
+ */
+export declare function fetchJsonWithCredential<Res>(input: string | URL, init: RequestInit, credential: ClientCredential | undefined): Promise<Res>;
 /**
  * A readable message for a caught error and its causes.
  * `JSON.stringify` gives `{}` for an `Error`.

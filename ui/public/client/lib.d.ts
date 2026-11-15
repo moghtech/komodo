@@ -61,9 +61,10 @@ export type UpdateSubscriptionEnd = {
  *   once more, signed anew. Signing uses WebCrypto: node 22 or later,
  *   Deno, Bun. `subscribe_to_update_websocket` logs the socket in by
  *   its signed upgrade, which needs a `WebSocket` sending the headers
- *   it is given (node's does, a browser's can't); `get_update_websocket`
- *   and `connect_terminal` take the other credentials. A key which
- *   doesn't parse rejects every request (`status: 1`, the reason as the
+ *   it is given (node's does, a browser's can't: the subscription
+ *   rejects there); `get_update_websocket` and `connect_terminal` take
+ *   the other credentials. A key which doesn't parse rejects every
+ *   request and the subscription (`status: 1`, the reason as the
  *   `trace`, never the key), and an address without a host or with
  *   credentials throws here.
  */
@@ -144,7 +145,7 @@ export declare function KomodoClient(url: string, options: InitOptions): {
      * const user = await komodo.getUser();
      * ```
      *
-     * https://docs.rs/komodo_client/latest/komodo_client/api/user/index.html
+     * https://docs.rs/komodo_client/latest/komodo_client/entities/user/struct.User.html
      */
     getUser: () => Promise<User>;
     /**
@@ -251,6 +252,12 @@ export declare function KomodoClient(url: string, options: InitOptions): {
      * again would only be refused again, and count against Core's auth
      * rate limit. It resolves with the reason ([UpdateSubscriptionEnd]),
      * the refusal included.
+     *
+     * It rejects at once, trying nothing more, when no try could
+     * succeed: a signing key which doesn't parse (with the
+     * [RequestError] the client's requests reject with, `status: 1`),
+     * a `WebSocket` which can't send the signed upgrade's headers (a
+     * browser's, for a signing key) or a url it refuses.
      */
     subscribe_to_update_websocket: ({ on_update, on_open, on_login, on_close, on_invalid_user, retry, retry_timeout_ms, cancel, on_cancel, }: {
         on_update: (update: UpdateListItem) => void;

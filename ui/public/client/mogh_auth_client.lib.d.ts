@@ -5,7 +5,7 @@ export * as Types from "./mogh_auth_client.types.js";
 export * as Passkey from "./mogh_auth_client.passkey.js";
 export { LOGIN_TOKENS, createLoginTokens, extractUserIdFromJwt, isTokenRefusal, } from "./mogh_auth_client.tokens.js";
 export type { LoginToken, LoginTokensStore } from "./mogh_auth_client.tokens.js";
-export { OTHER_CREDENTIALS, credentialHeaders, credentialSigner, fetchJson, fetchResponse, fetchSignedJson, fetchSignedResponse, requestFailed, responseError, responseJson, } from "./mogh_auth_client.request.js";
+export { OTHER_CREDENTIALS, credentialHeaders, credentialSigner, fetchJson, fetchJsonWithCredential, fetchResponse, fetchResponseWithCredential, fetchSignedJson, fetchSignedResponse, requestFailed, responseError, responseJson, } from "./mogh_auth_client.request.js";
 export type { ClientCredential, RequestError } from "./mogh_auth_client.request.js";
 export { API_HOST_HEADER, API_NONCE_HEADER, API_PUBLIC_KEY_HEADER, API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, SIGNED_AT_ANOTHER_TIME, SIGNED_FOR_ANOTHER_HOST, SIGNED_REQUEST_VERSION, bodySha256, checkSignedRequest, generateSigningKey, looksLikeAPath, randomNonce, requestSigner, signRequest, signedMessage, signedRequestHeaders, signedRequestHeadersForUrl, signingKeys, urlHost, urlPathAndQuery, validHost, validNonce, } from "./mogh_auth_client.signature.js";
 export type { RequestSigner, SignedRequest, SigningKeys } from "./mogh_auth_client.signature.js";
@@ -59,6 +59,11 @@ export declare function safeBackto(backto?: string | null, origin?: string): str
  * takes like an api key. An app client passes the credential it was
  * created with, its `{ jwt, key, secret }` as is. Without one the
  * requests only carry the session cookie.
+ *
+ * Its requests (`tokenExchange` too) follow no redirect, whatever the
+ * credential: their bodies carry passwords, 2fa codes and provider
+ * tokens, which a `307` / `308` sends on to wherever it points. A
+ * redirect rejects with `status: 1`.
  */
 export declare function MoghAuthClient(url: string, credential?: ClientCredential): {
     login: <T extends LoginRequest["type"], Req extends Extract<LoginRequest, {

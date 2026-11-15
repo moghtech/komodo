@@ -42,6 +42,31 @@ export default defineConfig([
         "error",
         { allowShortCircuit: true, allowTernary: true },
       ],
+      // A plain `useMutation` keeps its params and answer in the hook
+      // and the mutation cache after it settled: the app's requests go
+      // through `useWrite` / `useExecute` (lib/hooks.ts) or mogh_ui's
+      // `useSecretMutation`, which forget them. The editors are
+      // components/monaco-editor.tsx's, which configures Monaco for
+      // Komodo when the first one mounts.
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            {
+              name: "@tanstack/react-query",
+              importNames: ["useMutation"],
+              message:
+                "Use useWrite / useExecute (lib/hooks.ts) or mogh_ui's useSecretMutation, which forget a settled request's params and answer.",
+            },
+            {
+              name: "mogh_ui",
+              importNames: ["MonacoEditor"],
+              message:
+                "Use MonacoEditor from @/components/monaco-editor, which configures Monaco for Komodo (compose schema, Action declarations) when the first editor mounts.",
+            },
+          ],
+        },
+      ],
     },
   },
 ]);

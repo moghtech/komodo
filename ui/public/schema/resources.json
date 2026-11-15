@@ -874,14 +874,14 @@
           }
         },
         "file_contents": {
-          "description": "The contents of the file directly, for management in the UI.\nIf this is empty, it will fall back to checking git config for\nrepo based compose file.\nSupports variable / secret interpolation.",
+          "description": "The contents of the file directly, for management in the UI.\nIf this is empty, it will fall back to checking git config for\nrepo based compose file.\nSupports variable / secret interpolation.\n\nReturned as is to users with Write on the Stack, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
           ]
         },
         "environment": {
-          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.\n\nIn Swarm mode they are used for interpolation the same way,\nsee `env_file_path`.",
+          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.\n\nIn Swarm mode they are used for interpolation the same way,\nsee `env_file_path`.\n\nReturned as is to users with Write on the Stack, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -1195,7 +1195,7 @@
           ]
         },
         "environment": {
-          "description": "The environment variables passed to the container / service.",
+          "description": "The environment variables passed to the container / service.\n\nReturned as is to users with Write on the Deployment, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -1532,7 +1532,7 @@
           }
         },
         "skip_secret_interp": {
-          "description": "Whether to skip secret interpolation in the build_args.",
+          "description": "Whether to skip the interpolation of Variables and secrets into\nthe Build fields (build args, secret args, labels, the Dockerfile,\nthe pre build command, and extra args).",
           "type": [
             "boolean",
             "null"
@@ -1567,7 +1567,7 @@
           ]
         },
         "dockerfile": {
-          "description": "UI defined dockerfile contents.\nSupports variable / secret interpolation.",
+          "description": "UI defined dockerfile contents.\nSupports variable / secret interpolation.\n\nReturned as is to users with Write on the Build, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -1581,7 +1581,7 @@
           ]
         },
         "secret_args": {
-          "description": "Secret arguments.\n\nThese values remain hidden in the final image by using\ndocker secret mounts. See <https://docs.docker.com/build/building/secrets>.\n\nThe values can be used in RUN commands:\n```sh\nRUN --mount=type=secret,id=SECRET_KEY \\\n  SECRET_KEY=$(cat /run/secrets/SECRET_KEY) ...\n```",
+          "description": "Secret arguments.\n\nThese values remain hidden in the final image by using\ndocker secret mounts. See <https://docs.docker.com/build/building/secrets>.\n\nThe values can be used in RUN commands:\n```sh\nRUN --mount=type=secret,id=SECRET_KEY \\\n  SECRET_KEY=$(cat /run/secrets/SECRET_KEY) ...\n```\n\nReturned as is to users with Write on the Build. Everyone else\ngets them redacted (`##############`), and they are redacted in\nthe Update logs and a Sync's pending view, like a secret.",
           "type": [
             "string",
             "null"
@@ -1776,7 +1776,7 @@
           }
         },
         "environment": {
-          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.",
+          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.\n\nReturned as is to users with Write on the Repo, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -5108,7 +5108,7 @@
       "type": "object"
     },
     "RotateCoreKeys": {
-      "description": "**Admin only.** Rotates the Core private key,\nand all Server public keys.\nResponse: [Update].\n\nIf any Server is `NotOk`, this will fail.\nTo proceed anyways, pass `force: true`.",
+      "description": "**Admin only.** Rotates the Core private key, in two phases: every\nreachable Server's Periphery first accepts Core's next public key\ntoo, then Core switches to it, and the Peripheries drop the\nprevious one. A reachable Server which can't take the next key (an\nerror, or a Periphery older than Core) aborts the rotation: Core\nkeeps its key. A Core restart at any point leaves every Periphery\nable to log in.\nResponse: [Update].\n\nIf any Server is `NotOk`, this will fail before anything changes.\nTo proceed anyways, pass `force: true`: the Servers not reached are\nnamed in the Update, their Peripheries need the new key by hand.",
       "type": "object",
       "properties": {
         "force": {
@@ -5264,7 +5264,7 @@
           ]
         },
         "file_contents": {
-          "description": "Typescript file contents using pre-initialized `komodo` client.\nSupports variable / secret interpolation.",
+          "description": "Typescript file contents using pre-initialized `komodo` client.\nSupports variable / secret interpolation.\n\nReturned as is to users with Write on the Action, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -5377,7 +5377,7 @@
           }
         },
         "resources": {
-          "description": "Only send alerts on specific resources.\nIf empty, will send alerts for all resources.",
+          "description": "Only send alerts on specific resources.\nIf empty, will send alerts for all resources.\nListing a resource needs Read on it.",
           "type": [
             "array",
             "null"
@@ -5387,7 +5387,7 @@
           }
         },
         "except_resources": {
-          "description": "DON'T send alerts on these resources.",
+          "description": "DON'T send alerts on these resources.\nListing a resource needs Read on it.",
           "type": [
             "array",
             "null"
@@ -6348,7 +6348,7 @@
           ]
         },
         "resource_path": {
-          "description": "The path of the resource file(s) to sync.\n - If Files on Host, this is relative to the configured `sync_directory` in core config.\n - If Git Repo based, this is relative to the root of the repo.\nCan be a specific file, or a directory containing multiple files / folders.\nRequired for both: without a path nothing is read, which is a file error.\nSee [https://komo.do/docs/automate/sync-resources](https://komo.do/docs/automate/sync-resources) for more information.",
+          "description": "The path of the resource file(s) to sync.\n - If Files on Host, this is relative to the directory of the Sync, `<sync_directory>/<sync name>` (default `/syncs/<sync name>`).\n - If Git Repo based, this is relative to the root of the repo.\nCan be a specific file, or a directory containing multiple files / folders.\nRequired for both: without a path nothing is read, which is a file error.\nSee [https://komo.do/docs/automate/sync-resources](https://komo.do/docs/automate/sync-resources) for more information.",
           "type": [
             "array",
             "null"
@@ -6417,7 +6417,7 @@
           ]
         },
         "file_contents": {
-          "description": "Manage the file contents in the UI.",
+          "description": "Manage the file contents in the UI.\n\nReturned as is to users with Write on the Sync, masked for\neveryone else (the secrets Komodo knows, and the ones the file\ndeclares, shown as `##############`).",
           "type": [
             "string",
             "null"

@@ -111,6 +111,9 @@ export interface ActionConfig {
     /**
      * Typescript file contents using pre-initialized `komodo` client.
      * Supports variable / secret interpolation.
+     *
+     * Returned as is to users with Write on the Action, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     file_contents?: string;
     /**
@@ -333,9 +336,13 @@ export interface AlerterConfig {
     /**
      * Only send alerts on specific resources.
      * If empty, will send alerts for all resources.
+     * Listing a resource needs Read on it.
      */
     resources?: ResourceTarget[];
-    /** DON'T send alerts on these resources. */
+    /**
+     * DON'T send alerts on these resources.
+     * Listing a resource needs Read on it.
+     */
     except_resources?: ResourceTarget[];
     /** Scheduled maintenance windows during which alerts will be suppressed. */
     maintenance_windows?: MaintenanceWindow[];
@@ -526,6 +533,11 @@ export declare enum Operation {
     RotateEncryptionKey = "RotateEncryptionKey",
     CreateVariable = "CreateVariable",
     UpdateVariableValue = "UpdateVariableValue",
+    /**
+     * A Variable made secret, or no longer secret (which discloses
+     * its value to every user from then on).
+     */
+    UpdateVariableIsSecret = "UpdateVariableIsSecret",
     DeleteVariable = "DeleteVariable",
     CreateGitProviderAccount = "CreateGitProviderAccount",
     UpdateGitProviderAccount = "UpdateGitProviderAccount",
@@ -735,7 +747,11 @@ export interface BuildConfig {
      * The first registry in this list will be used with attached Deployments.
      */
     image_registry?: ImageRegistryConfig[];
-    /** Whether to skip secret interpolation in the build_args. */
+    /**
+     * Whether to skip the interpolation of Variables and secrets into
+     * the Build fields (build args, secret args, labels, the Dockerfile,
+     * the pre build command, and extra args).
+     */
     skip_secret_interp?: boolean;
     /** Whether to use buildx to build (eg `docker buildx build ...`) */
     use_buildx?: boolean;
@@ -746,6 +762,9 @@ export interface BuildConfig {
     /**
      * UI defined dockerfile contents.
      * Supports variable / secret interpolation.
+     *
+     * Returned as is to users with Write on the Build, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     dockerfile?: string;
     /**
@@ -765,6 +784,10 @@ export interface BuildConfig {
      * RUN --mount=type=secret,id=SECRET_KEY \
      * SECRET_KEY=$(cat /run/secrets/SECRET_KEY) ...
      * ```
+     *
+     * Returned as is to users with Write on the Build. Everyone else
+     * gets them redacted (`##############`), and they are redacted in
+     * the Update logs and a Sync's pending view, like a secret.
      */
     secret_args?: string;
     /** Docker labels */
@@ -779,7 +802,13 @@ export interface BuildInfo {
     built_message?: string;
     /**
      * The last built dockerfile contents.
-     * This is updated whenever Komodo successfully runs the build.
+     * This is updated whenever Komodo successfully runs the build: the
+     * UI defined dockerfile, or the one on the host / in the repo as
+     * read right after the build (null when the repo had moved on to
+     * another commit by then).
+     * Returned as is with Write on the Build, masked with only the
+     * Inspect permission, null without either (see
+     * [GetBuild][crate::api::read::GetBuild]).
      */
     built_contents?: string;
     /** The absolute path to the file */
@@ -788,9 +817,17 @@ export interface BuildInfo {
      * The remote dockerfile contents, whether on host or in repo.
      * This is updated whenever Komodo refreshes the build cache.
      * It will be empty if the dockerfile is defined directly in the build config.
+     * Returned as is with Write on the Build, masked with only the
+     * Inspect permission, null without either (see
+     * [GetBuild][crate::api::read::GetBuild]).
      */
     remote_contents?: string;
-    /** If there was an error in getting the remote contents, it will be here. */
+    /**
+     * If there was an error in getting the remote contents, it will be here.
+     * Returned as is with Write on the Build, masked with only the
+     * Inspect permission, null without either (see
+     * [GetBuild][crate::api::read::GetBuild]).
+     */
     remote_error?: string;
     /** Latest remote short commit hash, or null. */
     latest_hash?: string;
@@ -1534,7 +1571,10 @@ export interface OnboardingKey {
     onboarded?: string[];
     /** Timestamp of key creation */
     created_at?: I64;
-    /** Default tags to give to Servers created with this key. */
+    /**
+     * Default tags to give to Servers created with this key, by name
+     * (renaming a tag renames it here, deleting one removes it).
+     */
     tags?: string[];
     /**
      * Allows the Onboarding Key to be used to:
@@ -1697,7 +1737,12 @@ export interface DeploymentConfig {
      * Maps files / folders on host to files / folders in container.
      */
     volumes?: string;
-    /** The environment variables passed to the container / service. */
+    /**
+     * The environment variables passed to the container / service.
+     *
+     * Returned as is to users with Write on the Deployment, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
+     */
     environment?: string;
     /** The docker labels given to the container. */
     labels?: string;
@@ -2358,7 +2403,10 @@ export declare enum Timelength {
 export interface PeripheryInformation {
     /** The Periphery version. */
     version: string;
-    /** The public key of Periphery */
+    /**
+     * The public key of Periphery, as it reports it (its claim). The
+     * key it logged in with is the Server list item's `public_key`.
+     */
     public_key: string;
     /** Whether terminals are disabled on this Periphery server */
     terminals_disabled: boolean;
@@ -2449,6 +2497,9 @@ export interface RepoConfig {
      * which is given relative to the run directory.
      *
      * If it is empty, no file will be written.
+     *
+     * Returned as is to users with Write on the Repo, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     environment?: string;
     /**
@@ -2525,7 +2576,7 @@ export interface ResourceSyncConfig {
     files_on_host?: boolean;
     /**
      * The path of the resource file(s) to sync.
-     * - If Files on Host, this is relative to the configured `sync_directory` in core config.
+     * - If Files on Host, this is relative to the directory of the Sync, `<sync_directory>/<sync name>` (default `/syncs/<sync name>`).
      * - If Git Repo based, this is relative to the root of the repo.
      * Can be a specific file, or a directory containing multiple files / folders.
      * Required for both: without a path nothing is read, which is a file error.
@@ -2575,7 +2626,13 @@ export interface ResourceSyncConfig {
      * Default: true
      */
     pending_alert: boolean;
-    /** Manage the file contents in the UI. */
+    /**
+     * Manage the file contents in the UI.
+     *
+     * Returned as is to users with Write on the Sync, masked for
+     * everyone else (the secrets Komodo knows, and the ones the file
+     * declares, shown as `##############`).
+     */
     file_contents?: string;
 }
 export type DiffData = 
@@ -2648,9 +2705,19 @@ export interface ResourceSyncInfo {
     pending_hash?: string;
     /** The commit message which produced these pending updates. */
     pending_message?: string;
-    /** The current sync files */
+    /**
+     * The current sync files.
+     * Returned as is with Write on the Sync, masked with only the
+     * Inspect permission, empty without either (see
+     * [GetResourceSync][crate::api::read::GetResourceSync]).
+     */
     remote_contents?: SyncFileContents[];
-    /** Any read errors in files by path */
+    /**
+     * Any read errors in files by path.
+     * Returned as is with Write on the Sync, masked with only the
+     * Inspect permission, empty without either (see
+     * [GetResourceSync][crate::api::read::GetResourceSync]).
+     */
     remote_errors?: SyncFileContents[];
 }
 export type ResourceSync = Resource<ResourceSyncConfig, ResourceSyncInfo>;
@@ -2786,7 +2853,11 @@ export interface ServerInfo {
     attempted_public_key?: string;
     /**
      * The expected public key associated with
-     * private key of the periphery agent.
+     * private key of the periphery agent. When empty, the key of the
+     * Server's first login is pinned here (outbound: the Periphery
+     * answering at its address; inbound: a key of the Core config's
+     * `periphery_public_keys`), unless another Server has that key: a
+     * Periphery is the identity of one Server.
      */
     public_key?: string;
     /**
@@ -3112,6 +3183,9 @@ export interface StackConfig {
      * If this is empty, it will fall back to checking git config for
      * repo based compose file.
      * Supports variable / secret interpolation.
+     *
+     * Returned as is to users with Write on the Stack, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     file_contents?: string;
     /**
@@ -3123,6 +3197,9 @@ export interface StackConfig {
      *
      * In Swarm mode they are used for interpolation the same way,
      * see `env_file_path`.
+     *
+     * Returned as is to users with Write on the Stack, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     environment?: string;
 }
@@ -3202,6 +3279,9 @@ export interface StackInfo {
     /**
      * The deployed compose / additional file contents.
      * This is updated whenever Komodo successfully deploys the stack.
+     * Returned as is with Write on the Stack, masked with only the
+     * Inspect permission, null without either (see
+     * [GetStack][crate::api::read::GetStack]).
      */
     deployed_contents?: FileContents[];
     /**
@@ -3212,6 +3292,9 @@ export interface StackInfo {
     /**
      * The output of `docker compose config`.
      * This is updated whenever Komodo successfully deploys the stack.
+     * Returned as is with Write on the Stack, masked with only the
+     * Inspect permission, null without either (see
+     * [GetStack][crate::api::read::GetStack]).
      */
     deployed_config?: string;
     /**
@@ -3223,9 +3306,17 @@ export interface StackInfo {
      * The remote compose / additional file contents, whether on host or in repo.
      * This is updated whenever Komodo refreshes the stack cache.
      * It will be empty if the file is defined directly in the stack config.
+     * Returned as is with Write on the Stack, masked with only the
+     * Inspect permission, null without either (see
+     * [GetStack][crate::api::read::GetStack]).
      */
     remote_contents?: StackRemoteFileContents[];
-    /** If there was an error in getting the remote contents, it will be here. */
+    /**
+     * If there was an error in getting the remote contents, it will be here.
+     * Returned as is with Write on the Stack, masked with only the
+     * Inspect permission, null without either (see
+     * [GetStack][crate::api::read::GetStack]).
+     */
     remote_errors?: FileContents[];
     /** Latest commit hash, or null */
     latest_hash?: string;
@@ -5003,6 +5094,12 @@ export interface SwarmInspectInfo {
     DefaultAddrPool?: string[];
     /** SubnetSize specifies the subnet size of the networks created from the default subnet pool. */
     SubnetSize?: number;
+    /**
+     * The tokens to join the swarm as a worker or a manager. Komodo
+     * returns them ([InspectSwarm][crate::api::read::InspectSwarm])
+     * only to admins and users with Write on the Swarm: null for
+     * everyone else.
+     */
     JoinTokens?: JoinTokens;
 }
 export type InspectSwarmResponse = SwarmInspectInfo;
@@ -5345,7 +5442,8 @@ export interface ApiKey {
     name: string;
     /**
      * Whether the api key authenticates requests. A disabled key is
-     * refused like an unknown one (`401`), and keeps its secret:
+     * refused like an unknown one (`401`, uncounted by the auth rate
+     * limit once its secret verified), and keeps its secret:
      * `UpdateApiKey` enables it again.
      */
     enabled: boolean;
@@ -5732,8 +5830,10 @@ export interface ServerListItemInfo {
     /** The server's state. */
     state: ServerState;
     /**
-     * If there is an error reaching
-     * the server, message will be given here.
+     * The error reaching the server (its state is then `NotOk`), or
+     * the error of its Docker failing to list the containers: the
+     * server is then still `Ok` (its stats and the rest still work),
+     * while its Stacks / Deployments are `Unknown`.
      */
     err?: _Serror;
     /** System stats, if available */
@@ -5767,7 +5867,11 @@ export interface ServerListItemInfo {
     send_version_mismatch_alerts: boolean;
     /** The Komodo Periphery version. */
     version?: string;
-    /** The public key of Periphery */
+    /**
+     * The Periphery public key the Server's connection logged in
+     * with (the key Periphery proved it holds), else the one pinned on
+     * the Server. Never the key Periphery reports of itself.
+     */
     public_key?: string;
     /**
      * If a Periphery fails to authenticate to Core with invalid Periphery public key,
@@ -5807,7 +5911,8 @@ export interface SigningKey {
     name: string;
     /**
      * Whether the signing key authenticates requests. A disabled key
-     * is refused like an unknown one (`401`): `UpdateSigningKey`
+     * is refused like an unknown one (`401`, uncounted by the auth
+     * rate limit once its signature verified): `UpdateSigningKey`
      * enables it again.
      */
     enabled: boolean;
@@ -7161,14 +7266,20 @@ export interface CopyResourceSync {
 }
 /**
  * Creates a new server with given `name` and the configuration
- * of the server at the given `id`. Response: [Server].
+ * of the server at the given `id`. The `address` is copied only for
+ * a user with Write on the source, otherwise the copy has none (an
+ * inbound Server). The Periphery public key is never copied.
+ * Response: [Server].
  */
 export interface CopyServer {
     /** The name of the new server. */
     name: string;
     /** The id of the server to copy. */
     id: string;
-    /** Initial public key to assign to Server. */
+    /**
+     * Initial public key to assign to Server. A key another Server
+     * has already is refused (`409`).
+     */
     public_key?: string;
 }
 /**
@@ -7329,7 +7440,10 @@ export interface CreateOnboardingKey {
     expires?: I64;
     /**
      * Optionally specify an existing private key, otherwise
-     * generate fresh key. This key is not stored directly,
+     * generate fresh key (also when empty). It must be PKCS#8 (PEM
+     * or base64 DER, as `km key gen` writes it) or exactly 32 raw
+     * bytes, else the request is refused (400): a shorter value would
+     * be a key anyone can guess. This key is not stored directly,
      * only the public key.
      */
     private_key?: string;
@@ -7382,7 +7496,12 @@ export interface CreateServer {
     name: string;
     /** Optional partial config to initialize the server with. */
     config?: _PartialServerConfig;
-    /** Initial public key to assign to Server. */
+    /**
+     * Initial public key to assign to Server. A key another Server
+     * has already is refused (`409`): a Periphery is the identity of
+     * one Server. Without one, the key of the Server's first login is
+     * pinned.
+     */
     public_key?: string;
 }
 /**
@@ -8166,7 +8285,16 @@ export interface GetAlertersSummary {
 export interface GetAlertersSummaryResponse {
     total: number;
 }
-/** Get a specific build. Response: [Build]. */
+/**
+ * Get a specific build. Response: [Build].
+ *
+ * The cached dockerfile contents on `info` (`built_contents`,
+ * `remote_contents`, `remote_error`) are a permission outcome: as
+ * they are for admins and users with Write on the Build, masked for
+ * users with only the Inspect permission (the secrets Komodo knows
+ * replaced by their `<NAME>`, so not to be written back as they
+ * are), and null for everyone else.
+ */
 export interface GetBuild {
     /** Id or name */
     build: string;
@@ -8558,7 +8686,16 @@ export interface GetResourceMatchingContainer {
 export interface GetResourceMatchingContainerResponse {
     resource?: ResourceTarget;
 }
-/** Get a specific sync. Response: [ResourceSync]. */
+/**
+ * Get a specific sync. Response: [ResourceSync].
+ *
+ * The cached sync files on `info` (`remote_contents`,
+ * `remote_errors`) are a permission outcome: as they are for admins
+ * and users with Write on the Sync, masked for users with only the
+ * Inspect permission (secret values as `[REDACTED]`, so not to be
+ * written back as they are), and empty for everyone else. The
+ * pending changes are masked the same way without Write.
+ */
 export interface GetResourceSync {
     /** Id or name */
     sync: string;
@@ -8639,7 +8776,16 @@ export interface GetServersSummaryResponse {
     /** The number of disabled servers. */
     disabled: I64;
 }
-/** Get a specific stack. Response: [Stack]. */
+/**
+ * Get a specific stack. Response: [Stack].
+ *
+ * The cached file contents on `info` (`deployed_contents`,
+ * `deployed_config`, `remote_contents`, `remote_errors`) are a
+ * permission outcome: as they are for admins and users with Write
+ * on the Stack, masked for users with only the Inspect permission
+ * (the secrets Komodo knows replaced by their `<NAME>`, so not to be
+ * written back as they are), and null for everyone else.
+ */
 export interface GetStack {
     /** Id or name */
     stack: string;
@@ -8921,6 +9067,12 @@ export interface InspectStackSwarmService {
 /**
  * Inspect information about the swarm.
  * Response: [SwarmInspectInfo].
+ *
+ * Needs Read and the Inspect permission on the Swarm. The
+ * `JoinTokens`, which let a machine join the swarm (as a manager
+ * with the manager token), are only returned to admins and users
+ * with Write on the Swarm: for everyone else they are null, which
+ * says nothing about the swarm's tokens.
  */
 export interface InspectSwarm {
     /** Id or name */
@@ -9550,7 +9702,12 @@ export interface ListFullBuilders {
      */
     limit?: U64;
 }
-/** List builds matching optional query. Response: [ListFullBuildsResponse]. */
+/**
+ * List builds matching optional query. Response: [ListFullBuildsResponse].
+ *
+ * As [GetBuild], each one's cached file contents on `info`
+ * depend on the user's permission on it.
+ */
 export interface ListFullBuilds {
     /** optional structured query to filter builds. */
     query?: BuildQuery;
@@ -9637,7 +9794,12 @@ export interface ListFullRepos {
      */
     limit?: U64;
 }
-/** List syncs matching optional query. Response: [ListFullResourceSyncsResponse]. */
+/**
+ * List syncs matching optional query. Response: [ListFullResourceSyncsResponse].
+ *
+ * As [GetResourceSync], each one's cached sync files on `info`
+ * depend on the user's permission on it.
+ */
 export interface ListFullResourceSyncs {
     /** optional structured query to filter syncs. */
     query?: ResourceSyncQuery;
@@ -9679,7 +9841,12 @@ export interface ListFullServers {
      */
     limit?: U64;
 }
-/** List stacks matching optional query. Response: [ListFullStacksResponse]. */
+/**
+ * List stacks matching optional query. Response: [ListFullStacksResponse].
+ *
+ * As [GetStack], each one's cached file contents on `info`
+ * depend on the user's permission on it.
+ */
 export interface ListFullStacks {
     /** optional structured query to filter stacks. */
     query?: StackQuery;
@@ -9732,13 +9899,16 @@ export interface ListGitProviderAccounts {
     username?: string;
 }
 /**
- * List the git providers available in Core / Periphery config files.
+ * List the git providers available in Core / Periphery config files,
+ * and the stored git provider accounts. Open to every user: the
+ * accounts are listed by username, never with a token.
  * Response: [ListGitProvidersFromConfigResponse].
  *
  * Includes:
  * - providers in core config
- * - providers configured on builds, repos, syncs
  * - providers on the optional Server or Builder
+ * - the stored accounts (Settings > Providers, `ListGitProviderAccounts`)
+ * - providers configured on builds, repos, syncs
  */
 export interface ListGitProvidersFromConfig {
     /**
@@ -9759,13 +9929,15 @@ export interface ListImageHistory {
     image: string;
 }
 /**
- * List the image registry providers available in Core / Periphery config files.
+ * List the image registry providers available in Core / Periphery config files,
+ * and the stored image registry accounts. Open to every user: the
+ * accounts are listed by username, never with a token.
  * Response: [ListImageRegistriesFromConfigResponse].
  *
  * Includes:
  * - registries in core config
- * - registries configured on builds, deployments
  * - registries on the optional Server or Builder
+ * - the stored accounts (Settings > Providers, `ListImageRegistryAccounts`)
  *
  * Pre v2.3.0, called `ListDockerRegistriesFromConfig`
  */
@@ -10899,12 +11071,18 @@ export interface RestartStack {
 export interface RotateAllServerKeys {
 }
 /**
- * **Admin only.** Rotates the Core private key,
- * and all Server public keys.
+ * **Admin only.** Rotates the Core private key, in two phases: every
+ * reachable Server's Periphery first accepts Core's next public key
+ * too, then Core switches to it, and the Peripheries drop the
+ * previous one. A reachable Server which can't take the next key (an
+ * error, or a Periphery older than Core) aborts the rotation: Core
+ * keeps its key. A Core restart at any point leaves every Periphery
+ * able to log in.
  * Response: [Update].
  *
- * If any Server is `NotOk`, this will fail.
- * To proceed anyways, pass `force: true`.
+ * If any Server is `NotOk`, this will fail before anything changes.
+ * To proceed anyways, pass `force: true`: the Servers not reached are
+ * named in the Update, their Peripheries need the new key by hand.
  */
 export interface RotateCoreKeys {
     /**
@@ -11478,14 +11656,16 @@ export interface UpdateAlerter {
  * user's keys. Any other key is refused (`403`), whether it exists
  * or not.
  *
- * A disabled key is refused like an unknown one, and a connection
- * opened with it (a terminal, the update stream) closes; enabling
- * it brings it back, with the same key and secret. Enabling a key
- * again, or a whitelist letting in addresses the stored one does
- * not, needs, from a login session, a login within
- * `reauthentication_window_seconds` (`403 Reauthentication
- * required ...`, as creating a key does); api keys and signing
- * keys pass, and disabling, narrowing and renaming never ask.
+ * A disabled key is refused (`401`) like an unknown one, though
+ * not counted against the client's auth rate limit (its secret
+ * verified: no guess), and a connection opened with it (a terminal,
+ * the update stream) closes; enabling it brings it back, with the
+ * same key and secret. Enabling a key again, or a whitelist letting
+ * in addresses the stored one does not, needs, from a login
+ * session, a login within `reauthentication_window_seconds` (`403
+ * Reauthentication required ...`, as creating a key does); api keys
+ * and signing keys pass, and disabling, narrowing and renaming never
+ * ask.
  */
 export interface UpdateApiKey {
     /** The api key to update (its `key`). */
@@ -11724,7 +11904,10 @@ export interface UpdateServer {
     config: _PartialServerConfig;
 }
 /**
- * Updates the Server with an explicit Public Key.
+ * Updates the Server with an explicit Public Key. A key another
+ * Server has already (as its key, or the next key of its rotation)
+ * is refused (`409`): a Periphery is the identity of one Server. The
+ * other Server is named only to a user who can read it.
  * Response: [Update]
  */
 export interface UpdateServerPublicKey {
@@ -11753,14 +11936,15 @@ export interface UpdateServiceUserDescription {
  * user's keys. Any other key is refused (`403`), whether it exists
  * or not.
  *
- * A disabled key is refused like an unknown one, and a connection
- * opened with it (a terminal, the update stream) closes; enabling
- * it brings it back. Enabling a key again, or a whitelist letting
- * in addresses the stored one does not, needs, from a login
- * session, a login within `reauthentication_window_seconds` (`403
- * Reauthentication required ...`, as creating a key does); api
- * keys and signing keys pass, and disabling, narrowing and renaming
- * never ask.
+ * A disabled key is refused (`401`) like an unknown one, though
+ * not counted against the client's auth rate limit (its signature
+ * verified: no guess), and a connection opened with it (a terminal,
+ * the update stream) closes; enabling it brings it back. Enabling a
+ * key again, or a whitelist letting in addresses the stored one
+ * does not, needs, from a login session, a login within
+ * `reauthentication_window_seconds` (`403 Reauthentication required
+ * ...`, as creating a key does); api keys and signing keys pass, and
+ * disabling, narrowing and renaming never ask.
  */
 export interface UpdateSigningKey {
     /**
@@ -11850,6 +12034,9 @@ export interface UpdateTagColor {
 }
 /**
  * **Super Admin only.** Update's whether a user is admin.
+ * Making a user an admin with a login token needs a recent login
+ * (`reauthentication_window_seconds`, else `403 Reauthentication
+ * required`); taking it away never does.
  * Response: [NoData].
  */
 export interface UpdateUserAdmin {
@@ -11860,6 +12047,9 @@ export interface UpdateUserAdmin {
 }
 /**
  * **Admin only.** Update a user's "base" permissions, eg. "enabled".
+ * Enabling a disabled user with a login token needs a recent login
+ * (`reauthentication_window_seconds`, else `403 Reauthentication
+ * required`); disabling never does.
  * Response: [NoData].
  */
 export interface UpdateUserBasePermissions {

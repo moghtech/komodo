@@ -69,3 +69,43 @@ test("a production build without a releaseDate fails", async () => {
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+// mogh_ui, mogh_supporter and komodo_client may be linked (`file:`):
+// their imports then resolve from their own node_modules, unless the
+// package is deduped. Two copies of react / Mantine / react-query break
+// the hooks and contexts, two of mogh_auth_client split the store of
+// the current login.
+test("every package the app shares with a linked package is deduped", async () => {
+  const { config } = await load("production");
+  const dedupe = new Set(config.resolve.dedupe);
+  const appPackages = new Set([
+    ...Object.keys(packageJson.dependencies ?? {}),
+    ...Object.keys(packageJson.devDependencies ?? {}),
+  ]);
+  const missing = [];
+  for (const linked of [
+    "mogh_ui",
+    "mogh_supporter",
+    "mogh_auth_client",
+    "komodo_client",
+  ]) {
+    const manifest = JSON.parse(
+      readFileSync(
+        path.join(dir, "node_modules", linked, "package.json"),
+        "utf8",
+      ),
+    );
+    const shared = [
+      ...Object.keys(manifest.dependencies ?? {}),
+      ...Object.keys(manifest.peerDependencies ?? {}).filter(
+        // sass / sass-embedded: optional peers the build itself runs
+        // (scss), never bundled.
+        (name) => !manifest.peerDependenciesMeta?.[name]?.optional,
+      ),
+    ].filter((name) => appPackages.has(name));
+    for (const name of shared) {
+      if (!dedupe.has(name)) missing.push(`${name} (of ${linked})`);
+    }
+  }
+  assert.deepEqual(missing, []);
+});

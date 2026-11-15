@@ -205,10 +205,15 @@ export type RequestSigner = (request: {
  * request, nothing else). Every request is signed for the host of its
  * url and its path and query, as they are sent, unless:
  * - `address`: the server's address, which every request url has to
- *   start with. The request is then signed for the host of the address
- *   and the path after it, the one the server receives where a proxy
- *   strips a prefix (`https://example.com/app` makes a request to
- *   `https://example.com/app/read` sign `/read`).
+ *   be under: the same origin, and a path at or below the address's.
+ *   The request is then signed for the host of the address and the
+ *   path after it, the one the server receives where a proxy strips a
+ *   prefix (`https://example.com/app` makes a request to
+ *   `https://example.com/app/read` sign `/read`). Both are taken as
+ *   `fetch` sends them (`/app/x/../read` is `/app/read`, `{` is
+ *   `%7B`), not as the text of the url. An address which isn't an
+ *   `http(s)` url, carries credentials, or has a query or a fragment,
+ *   throws here.
  * - `host`: the host to sign for instead of the url's (or the
  *   address's), one of the hosts the server is configured with: the
  *   server knows itself by another host than the url has.

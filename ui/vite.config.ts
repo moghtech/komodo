@@ -18,12 +18,13 @@ const CONFIG: UserConfig = {
         replacement: "monaco-editor/$1",
       },
     ],
-    // One copy of each package shared with mogh_ui and komodo_client,
-    // also while they are linked (npm link / file:), whose own
-    // node_modules would otherwise be used for their imports. This
-    // matters most for mogh_auth_client: its `LOGIN_TOKENS` store keeps
-    // this tab's current user in memory, so the app, komodo_client and
-    // mogh_ui have to share the one instance.
+    // One copy of each package shared with mogh_ui, mogh_supporter and
+    // komodo_client, also while they are linked (npm link / file:),
+    // whose own node_modules would otherwise be used for their imports
+    // (vite.config.test.mjs checks the list against their manifests).
+    // This matters most for mogh_auth_client: its `LOGIN_TOKENS` store
+    // keeps this tab's current user in memory, so the app,
+    // komodo_client and mogh_ui have to share the one instance.
     dedupe: [
       "@mantine/core",
       "@mantine/form",
@@ -34,6 +35,7 @@ const CONFIG: UserConfig = {
       "@tanstack/react-query",
       "lucide-react",
       "mogh_auth_client",
+      "mogh_supporter",
       "monaco-editor",
       "monaco-yaml",
       "prettier",
@@ -63,8 +65,11 @@ const CONFIG: UserConfig = {
     // The only chunks above the default 500 kB warning limit are
     // monaco-editor's core (~2.7 MB) and prettier's typescript parser
     // (~900 kB). Both are already async — mogh_ui lazy-loads the editor
-    // implementation, so they only download when an editor mounts — and
-    // neither can be split further (each is one static import graph).
+    // implementation, and Komodo's Monaco setup (src/monaco.ts) is
+    // imported by the first editor mounting
+    // (src/components/monaco-editor.tsx), so they only download when an
+    // editor mounts — and neither can be split further (each is one
+    // static import graph).
     // Raise the limit above them so the warning still catches an eager
     // chunk regression instead of firing on every build.
     chunkSizeWarningLimit: 2800,
