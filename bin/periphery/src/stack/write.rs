@@ -111,8 +111,6 @@ async fn write_stack_files_on_host<'a>(
     &stack.config.env_vars()?,
     run_directory.as_path(),
     &stack.config.env_file_path,
-    // The user may keep the env file on the host themself.
-    true,
     res.logs(),
   )
   .await;
@@ -228,7 +226,6 @@ async fn write_stack_linked_repo<'a>(
       &environment,
       run_directory.as_path(),
       &stack.config.env_file_path,
-      false,
       res.logs(),
     )
     .await
@@ -315,7 +312,6 @@ async fn write_stack_inline_repo<'a>(
     &stack.config.env_vars()?,
     run_directory.as_path(),
     &stack.config.env_file_path,
-    false,
     res.logs(),
   )
   .await;
@@ -363,7 +359,6 @@ async fn write_stack_ui_defined<'a>(
     &stack.config.env_vars()?,
     run_directory.as_path(),
     &stack.config.env_file_path,
-    false,
     res.logs(),
   )
   .await;

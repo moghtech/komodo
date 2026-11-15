@@ -5,7 +5,10 @@ use komodo_client::entities::stats::{
   SingleDiskUsage, SystemInformation, SystemLoadAverage,
   SystemProcess, SystemStats,
 };
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{
+  CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind,
+  ProcessesToUpdate, RefreshKind, System, UpdateKind,
+};
 
 use crate::{config::periphery_config, state::stats_client};
 
@@ -53,8 +56,13 @@ const BYTES_PER_KB: f64 = 1024.0;
 impl Default for StatsClient {
   fn default() -> Self {
     // These only fail on a platform sysinfo doesn't support.
-    let system = sysinfo::System::new_all()
-      .expect("Failed to initialize sysinfo System");
+    let system = sysinfo::System::new_with_specifics(
+      RefreshKind::nothing()
+        .with_cpu(CpuRefreshKind::everything())
+        .with_memory(MemoryRefreshKind::everything())
+        .with_processes(process_refresh_kind()),
+    )
+    .expect("Failed to initialize sysinfo System");
     let disks = sysinfo::Disks::new_with_refreshed_list()
       .expect("Failed to initialize sysinfo Disks");
     let stats = SystemStats {
@@ -78,7 +86,7 @@ impl StatsClient {
     self.system.refresh_processes_specifics(
       ProcessesToUpdate::All,
       true,
-      ProcessRefreshKind::everything().without_tasks(),
+      process_refresh_kind(),
     );
     self.disks.refresh(true);
     self.network.refresh();
@@ -196,6 +204,25 @@ impl StatsClient {
   }
 }
 
+/// What a stats tick refreshes of each process: what
+/// [StatsClient::get_processes] reads (the name and start time come
+/// with every refresh), nothing more.
+///
+/// `ProcessRefreshKind::everything()` also read each new process's
+/// environment, cwd, root and user (kept in Periphery's memory, the
+/// environment of every process on the host, never read), and since
+/// sysinfo 0.40 its GPU usage: on Linux a walk of `/proc/<pid>/fd`
+/// with a `statx` per descriptor, of every process, on every tick.
+fn process_refresh_kind() -> ProcessRefreshKind {
+  ProcessRefreshKind::nothing()
+    .without_tasks()
+    .with_cpu()
+    .with_memory()
+    .with_disk_usage()
+    .with_exe(UpdateKind::OnlyIfNotSet)
+    .with_cmd(UpdateKind::OnlyIfNotSet)
+}
+
 fn get_system_information(
   sys: &sysinfo::System,
 ) -> SystemInformation {
@@ -213,5 +240,58 @@ fn get_system_information(
       .map(|cpu| cpu.brand().to_string())
       .unwrap_or_default(),
     cpu_arch: System::cpu_arch(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A tick refreshes what the process list shows, and none of the
+  /// rest: no GPU pass, no environment / cwd / root / user.
+  #[test]
+  fn processes_refresh_only_what_periphery_reads() {
+    let kind = process_refresh_kind();
+    assert!(kind.cpu() && kind.memory() && kind.disk_usage());
+    assert_eq!(kind.exe(), UpdateKind::OnlyIfNotSet);
+    assert_eq!(kind.cmd(), UpdateKind::OnlyIfNotSet);
+    assert!(!kind.gpu_usage() && !kind.gpu_memory());
+    assert!(!kind.tasks());
+    for unread in
+      [kind.environ(), kind.cwd(), kind.root(), kind.user()]
+    {
+      assert_eq!(unread, UpdateKind::Never);
+    }
+
+    let mut system = System::new().unwrap();
+    system.refresh_processes_specifics(
+      ProcessesToUpdate::All,
+      true,
+      kind,
+    );
+    let pid = sysinfo::get_current_pid().unwrap();
+    // Nothing unread is held.
+    let own = system.process(pid).unwrap();
+    assert!(own.environ().is_empty());
+    assert!(own.cwd().is_none());
+
+    // What the process list shows is there, for this process.
+    let client = StatsClient {
+      stats: Default::default(),
+      info: Default::default(),
+      system,
+      disks: sysinfo::Disks::new().unwrap(),
+      network: Default::default(),
+    };
+    let processes = client.get_processes();
+    let own = processes
+      .iter()
+      .find(|process| process.pid == pid.as_u32())
+      .unwrap();
+    assert!(!own.name.is_empty(), "{own:?}");
+    assert!(!own.exe.is_empty(), "{own:?}");
+    assert!(!own.cmd.is_empty(), "{own:?}");
+    assert!(own.start_time > 0.0, "{own:?}");
+    assert!(own.mem_mb > 0.0, "{own:?}");
   }
 }

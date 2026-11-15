@@ -37,6 +37,8 @@ async fn app() -> anyhow::Result<()> {
     } else {
       info!("{:?}", config.sanitized());
     }
+    // Loaded before the logger (the config sets it up).
+    config::log_unknown_config_keys();
 
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", periphery_keys().load().public);

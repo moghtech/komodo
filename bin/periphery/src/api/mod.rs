@@ -174,6 +174,9 @@ pub enum PeripheryRequest {
   BeginPrivateKeyRotation(BeginPrivateKeyRotation),
   CommitPrivateKeyRotation(CommitPrivateKeyRotation),
   RotateCorePublicKey(RotateCorePublicKey),
+  PrepareCorePublicKeyRotation(PrepareCorePublicKeyRotation),
+  CommitCorePublicKeyRotation(CommitCorePublicKeyRotation),
+  AbortCorePublicKeyRotation(AbortCorePublicKeyRotation),
 }
 
 //

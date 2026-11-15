@@ -102,50 +102,55 @@ impl Resolve<crate::api::Args> for GetSwarmServiceLogSearch {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<Log> {
-    let GetSwarmServiceLogSearch {
-      service,
-      terms,
-      combinator,
-      invert,
-      timestamps,
-      no_task_ids,
-      no_resolve,
-      details,
-    } = self;
-    let timestamps = if timestamps {
-      " --timestamps"
-    } else {
-      Default::default()
-    };
-    let no_task_ids = if no_task_ids {
-      " --no-task-ids"
-    } else {
-      Default::default()
-    };
-    let no_resolve = if no_resolve {
-      " --no-resolve"
-    } else {
-      Default::default()
-    };
-    let details = if details {
-      " --details"
-    } else {
-      Default::default()
-    };
-    let grep = format_log_grep(&terms, combinator, invert);
-    let service = escape(service.into());
-    let command = format!(
-      "docker service logs --tail 5000{timestamps}{no_task_ids}{no_resolve}{details} {service} 2>&1 | {grep}",
-    );
     Ok(
       run_komodo_shell_command(
         "Search Swarm Service Log",
-        command,
+        service_log_search_command(self),
         CommandOptions::default().timeout(Duration::from_secs(10)),
       )
       .await,
     )
   }
+}
+
+fn service_log_search_command(
+  GetSwarmServiceLogSearch {
+    service,
+    terms,
+    combinator,
+    invert,
+    timestamps,
+    no_task_ids,
+    no_resolve,
+    details,
+  }: GetSwarmServiceLogSearch,
+) -> String {
+  let timestamps = if timestamps {
+    " --timestamps"
+  } else {
+    Default::default()
+  };
+  let no_task_ids = if no_task_ids {
+    " --no-task-ids"
+  } else {
+    Default::default()
+  };
+  let no_resolve = if no_resolve {
+    " --no-resolve"
+  } else {
+    Default::default()
+  };
+  let details = if details {
+    " --details"
+  } else {
+    Default::default()
+  };
+  let grep = format_log_grep(&terms, combinator, invert);
+  let service = escape(service.into());
+  // `--` so a name beginning with `-` is not parsed as a flag.
+  format!(
+    "docker service logs --tail 5000{timestamps}{no_task_ids}{no_resolve}{details} -- {service} 2>&1 | {grep}",
+  )
 }
 
 impl Resolve<crate::api::Args> for RemoveSwarmServices {
@@ -417,6 +422,8 @@ pub fn push_mounts(
 
 #[cfg(test)]
 mod tests {
+  use komodo_client::entities::SearchCombinator;
+
   use super::*;
 
   fn args(args: &[&str]) -> Vec<String> {
@@ -493,6 +500,39 @@ mod tests {
     )
     .unwrap();
     assert!(!command.contains("--replicas"), "{command}");
+  }
+
+  /// The service name of a log search comes behind `--`, as in
+  /// GetSwarmServiceLog, so `docker service logs` never takes it as
+  /// a flag.
+  #[test]
+  fn service_log_search_ends_the_docker_flags() {
+    let command =
+      service_log_search_command(GetSwarmServiceLogSearch {
+        service: String::from("--raw"),
+        terms: vec![String::from("-rIetoken")],
+        combinator: SearchCombinator::Or,
+        invert: true,
+        timestamps: false,
+        no_task_ids: true,
+        no_resolve: false,
+        details: false,
+      });
+    let (docker, grep) = command.split_once(" 2>&1 | ").unwrap();
+    assert_eq!(
+      shlex::split(docker).unwrap(),
+      [
+        "docker",
+        "service",
+        "logs",
+        "--tail",
+        "5000",
+        "--no-task-ids",
+        "--",
+        "--raw"
+      ]
+    );
+    assert_eq!(grep, "grep -v -E -e -rIetoken");
   }
 
   #[test]

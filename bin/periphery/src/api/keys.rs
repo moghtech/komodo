@@ -3,8 +3,10 @@ use komodo_client::entities::NoData;
 use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
 use mogh_resolver::Resolve;
 use periphery_client::api::keys::{
-  BeginPrivateKeyRotation, BeginPrivateKeyRotationResponse,
-  CommitPrivateKeyRotation, RotateCorePublicKey,
+  AbortCorePublicKeyRotation, BeginPrivateKeyRotation,
+  BeginPrivateKeyRotationResponse, CommitCorePublicKeyRotation,
+  CommitPrivateKeyRotation, PrepareCorePublicKeyRotation,
+  RotateCorePublicKey,
 };
 
 use crate::{
@@ -184,12 +186,102 @@ impl Resolve<crate::api::Args> for RotateCorePublicKey {
   }
 }
 
+//
+
+/// A Core public key a Core key rotation request names.
+fn core_key(
+  public_key: &str,
+  what: &str,
+) -> anyhow::Result<SpkiPublicKey> {
+  SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, public_key)
+    .with_context(|| format!("Invalid {what} Core public key"))
+}
+
+impl Resolve<crate::api::Args> for PrepareCorePublicKeyRotation {
+  #[instrument(
+    "PrepareCorePublicKeyRotation",
+    skip_all,
+    fields(
+      id = args.id.to_string(),
+      core = args.core,
+      public_key = self.public_key,
+    )
+  )]
+  async fn resolve(
+    self,
+    args: &crate::api::Args,
+  ) -> anyhow::Result<NoData> {
+    let next = core_key(&self.public_key, "next")?;
+    let previous = core_key(&self.previous_public_key, "previous")?;
+    let pin = core_public_keys()
+      .prepare_rotation(&next, &previous)
+      .await?;
+    info!(
+      "Core is rotating its key: its next public key {next} is accepted too (beside {pin:?}) until the rotation is committed"
+    );
+    Ok(NoData {})
+  }
+}
+
+impl Resolve<crate::api::Args> for CommitCorePublicKeyRotation {
+  #[instrument(
+    "CommitCorePublicKeyRotation",
+    skip_all,
+    fields(
+      id = args.id.to_string(),
+      core = args.core,
+      public_key = self.public_key,
+    )
+  )]
+  async fn resolve(
+    self,
+    args: &crate::api::Args,
+  ) -> anyhow::Result<NoData> {
+    let next = core_key(&self.public_key, "new")?;
+    if core_public_keys().commit_rotation(&next).await? {
+      info!(
+        "Core switched to its new public key {next}: pinned it, the previous Core key is no longer accepted"
+      );
+    }
+    Ok(NoData {})
+  }
+}
+
+impl Resolve<crate::api::Args> for AbortCorePublicKeyRotation {
+  #[instrument(
+    "AbortCorePublicKeyRotation",
+    skip_all,
+    fields(
+      id = args.id.to_string(),
+      core = args.core,
+      public_key = self.public_key,
+    )
+  )]
+  async fn resolve(
+    self,
+    args: &crate::api::Args,
+  ) -> anyhow::Result<NoData> {
+    let candidate = core_key(&self.public_key, "next")?;
+    if core_public_keys().abort_rotation(&candidate).await? {
+      info!(
+        "Core aborted its key rotation: its next public key {candidate} is no longer accepted"
+      );
+    }
+    Ok(NoData {})
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use std::path::{Path, PathBuf};
 
   use komodo_client::entities::config::periphery::PeripheryConfig;
   use mogh_pki::EncodedKeyPair;
+
+  use crate::state::{
+    abort_core_rotation, candidate_keys, candidate_pin,
+    commit_core_rotation, prepare_core_rotation,
+  };
 
   use super::*;
 
@@ -340,6 +432,144 @@ mod tests {
     let spec = [file(&pin_a), file(&pending)];
     assert_eq!(rotation_pin(&spec, Some(&core_b)).unwrap(), pending);
 
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// The Core keys a Periphery accepts with the pin files of `spec`
+  /// (as a start, or [crate::state::CorePublicKeys::refresh], reads
+  /// them): the pins, then the next keys of rotations in progress.
+  fn accepted(spec: &[String]) -> Vec<SpkiPublicKey> {
+    let mut keys = spec
+      .iter()
+      .filter_map(|entry| {
+        let path = mogh_pki::key_spec_path(entry).ok().flatten()?;
+        SpkiPublicKey::from_file(PkiKind::Mutual, path).ok()
+      })
+      .collect::<Vec<_>>();
+    keys.extend(candidate_keys(spec).into_iter().map(|(_, key)| key));
+    keys
+  }
+
+  fn pin_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+      "komodo-core-rotation-{}-{name}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  /// D-K12: Periphery's Core keys through a two phase Core key
+  /// rotation. Prepared, the current and the next key are accepted,
+  /// so a Core (re)starting on either logs in, also after a Periphery
+  /// restart (the keys are read from the files). Committed, only the
+  /// new one; aborted, only the current one. Repeating a step changes
+  /// nothing, and nothing is committed which wasn't prepared.
+  #[test]
+  fn a_core_key_rotation_prepares_then_commits_or_aborts() {
+    let dir = pin_dir("phases");
+    let pin = dir.join("core.pub");
+    let current = key();
+    current.write_pem_sync(&pin).unwrap();
+    let spec = [file(&pin)];
+    assert_eq!(accepted(&spec), std::slice::from_ref(&current));
+
+    let next = key();
+    assert_eq!(
+      prepare_core_rotation(&spec, &next, &current).unwrap(),
+      pin
+    );
+    assert_eq!(accepted(&spec), [current.clone(), next.clone()]);
+    assert_eq!(
+      std::fs::read_dir(&dir).unwrap().count(),
+      2,
+      "the pin and its next key"
+    );
+    // Prepared again (the response didn't arrive): the same.
+    prepare_core_rotation(&spec, &next, &current).unwrap();
+    assert_eq!(accepted(&spec), [current.clone(), next.clone()]);
+    // Nothing which wasn't prepared is committed.
+    assert!(commit_core_rotation(&spec, &key()).is_err());
+    assert_eq!(accepted(&spec), [current.clone(), next.clone()]);
+
+    assert!(commit_core_rotation(&spec, &next).unwrap());
+    assert_eq!(accepted(&spec), std::slice::from_ref(&next));
+    assert!(!candidate_pin(&pin).exists());
+    // Committed again (the response didn't arrive, or Core logged in
+    // with the new key first): done already.
+    assert!(!commit_core_rotation(&spec, &next).unwrap());
+    assert_eq!(accepted(&spec), std::slice::from_ref(&next));
+
+    // The next rotation, aborted: back to the key in use.
+    let aborted = key();
+    prepare_core_rotation(&spec, &aborted, &next).unwrap();
+    assert_eq!(accepted(&spec), [next.clone(), aborted.clone()]);
+    assert!(abort_core_rotation(&spec, &aborted).unwrap());
+    assert_eq!(accepted(&spec), std::slice::from_ref(&next));
+    assert!(!abort_core_rotation(&spec, &aborted).unwrap());
+    // An abort of another key leaves a prepared one alone.
+    let prepared = key();
+    prepare_core_rotation(&spec, &prepared, &next).unwrap();
+    assert!(!abort_core_rotation(&spec, &key()).unwrap());
+    assert_eq!(accepted(&spec), [next.clone(), prepared.clone()]);
+    // A later prepare replaces a next key left there.
+    let replacing = key();
+    prepare_core_rotation(&spec, &replacing, &next).unwrap();
+    assert_eq!(accepted(&spec), [next, replacing]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// D-K12: a Periphery the commit didn't reach (eg. not connected
+  /// then) still accepts the Core's new key, and the Core's next
+  /// rotation, naming that key as the one it replaces, finishes the
+  /// missed commit first.
+  #[test]
+  fn a_missed_commit_is_finished_by_the_next_rotation() {
+    let dir = pin_dir("missed");
+    let pin = dir.join("core.pub");
+    let (current, first, second) = (key(), key(), key());
+    current.write_pem_sync(&pin).unwrap();
+    let spec = [file(&pin)];
+    prepare_core_rotation(&spec, &first, &current).unwrap();
+    // Core committed `first`, the commit never arrived.
+    assert!(accepted(&spec).contains(&first));
+
+    prepare_core_rotation(&spec, &second, &first).unwrap();
+    assert_eq!(accepted(&spec), [first.clone(), second.clone()]);
+    assert_eq!(
+      SpkiPublicKey::from_file(PkiKind::Mutual, &pin).unwrap(),
+      first
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// D-K12: a Periphery trusting two Cores: a rotation prepares,
+  /// commits and aborts beside the pin of the Core rotating, never
+  /// the other one. An inline pin can't be prepared (the rotation is
+  /// aborted, the key added in the config by hand).
+  #[test]
+  fn a_core_key_rotation_touches_the_rotating_core_only() {
+    let dir = pin_dir("two-cores");
+    let (core_a, core_b) = (key(), key());
+    let (pin_a, pin_b) =
+      (dir.join("core-a.pub"), dir.join("core-b.pub"));
+    core_a.write_pem_sync(&pin_a).unwrap();
+    core_b.write_pem_sync(&pin_b).unwrap();
+    let spec = [file(&pin_a), file(&pin_b)];
+    let next_b = key();
+    assert_eq!(
+      prepare_core_rotation(&spec, &next_b, &core_b).unwrap(),
+      pin_b
+    );
+    assert!(!candidate_pin(&pin_a).exists());
+    assert!(commit_core_rotation(&spec, &next_b).unwrap());
+    assert_eq!(accepted(&spec), [core_a.clone(), next_b.clone()]);
+
+    let inline = [core_a.to_string(), file(&pin_b)];
+    assert!(prepare_core_rotation(&inline, &key(), &core_a).is_err());
+    assert_eq!(candidate_keys(&inline), []);
     let _ = std::fs::remove_dir_all(&dir);
   }
 

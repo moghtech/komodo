@@ -80,32 +80,37 @@ impl Resolve<crate::api::Args> for GetContainerLogSearch {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<Log> {
-    let GetContainerLogSearch {
-      name,
-      terms,
-      combinator,
-      invert,
-      timestamps,
-    } = self;
-    let grep = format_log_grep(&terms, combinator, invert);
-    let timestamps = if timestamps {
-      " --timestamps"
-    } else {
-      Default::default()
-    };
-    let name = escape(name.into());
-    let command = format!(
-      "docker logs {name} --tail 5000{timestamps} 2>&1 | {grep}"
-    );
     Ok(
       run_komodo_shell_command(
         "Get container log grep",
-        command,
+        container_log_search_command(self),
         CommandOptions::default().timeout(Duration::from_secs(10)),
       )
       .await,
     )
   }
+}
+
+fn container_log_search_command(
+  GetContainerLogSearch {
+    name,
+    terms,
+    combinator,
+    invert,
+    timestamps,
+  }: GetContainerLogSearch,
+) -> String {
+  let grep = format_log_grep(&terms, combinator, invert);
+  let timestamps = if timestamps {
+    " --timestamps"
+  } else {
+    Default::default()
+  };
+  let name = escape(name.into());
+  // `--` so a name beginning with `-` is not parsed as a flag.
+  format!(
+    "docker logs --tail 5000{timestamps} -- {name} 2>&1 | {grep}"
+  )
 }
 
 //
@@ -544,5 +549,40 @@ impl Resolve<crate::api::Args> for StopAllContainers {
       },
     );
     Ok(join_all(futures).await)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::SearchCombinator;
+
+  use super::*;
+
+  /// The container name of a log search comes behind `--`, as in
+  /// GetContainerLog, so `docker logs` never takes it as a flag.
+  #[test]
+  fn container_log_search_ends_the_docker_flags() {
+    let command =
+      container_log_search_command(GetContainerLogSearch {
+        name: String::from("--details"),
+        terms: vec![String::from("-rIetoken")],
+        combinator: SearchCombinator::Or,
+        invert: false,
+        timestamps: true,
+      });
+    let (docker, grep) = command.split_once(" 2>&1 | ").unwrap();
+    assert_eq!(
+      shlex::split(docker).unwrap(),
+      [
+        "docker",
+        "logs",
+        "--tail",
+        "5000",
+        "--timestamps",
+        "--",
+        "--details"
+      ]
+    );
+    assert_eq!(grep, "grep -E -e -rIetoken");
   }
 }

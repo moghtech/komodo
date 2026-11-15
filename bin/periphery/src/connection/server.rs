@@ -22,7 +22,7 @@ use periphery_client::{
 use transport::{
   auth::{
     ConnectionIdentifiers, HeaderConnectionIdentifiers,
-    ServerLoginFlow,
+    ServerLoginFlow, is_binding_failure,
   },
   websocket::{
     Websocket, WebsocketExt,
@@ -103,11 +103,9 @@ async fn handler(
     debug!("Refused Core login from {peer} | {:#}", e.error)
   })?;
 
-  let identifiers = HeaderConnectionIdentifiers::extract(
-    &mut headers,
-    periphery_config().ssl_enabled,
-  )
-  .status_code(StatusCode::UNAUTHORIZED)?;
+  let identifiers =
+    login_identifiers(&mut headers, periphery_config().ssl_enabled)
+      .status_code(StatusCode::UNAUTHORIZED)?;
   let ws = limit_message_size(ws);
 
   let channel = core_connections().get_or_insert_default(&core).await;
@@ -166,7 +164,15 @@ async fn handler(
     )
     .await;
     if let Err(e) = login {
-      warn!("Core login from {peer} failed | {:#}", e.error);
+      if is_binding_failure(&e.error) {
+        warn!(
+          "Core login from {peer} failed on the host the handshake binds: {} | {:#} | Periphery reads the host from the Host header only: if Core connects through a reverse proxy, have it pass the Host header through unchanged (eg. nginx 'proxy_set_header Host $host;')",
+          identifiers.binding_hint(),
+          e.error
+        );
+      } else {
+        warn!("Core login from {peer} failed | {:#}", e.error);
+      }
       // End the connection
       return;
     }
@@ -179,6 +185,18 @@ async fn handler(
     )
     .await
   }))
+}
+
+/// The connection identifiers of a Core login: the host bound is the
+/// `Host` header, never `X-Forwarded-Host` / `X-Forwarded-Proto`.
+/// Periphery has no trusted proxies setting, so whoever sent those
+/// could choose the host: a server Core connects to by mistake could
+/// relay Core's handshake on to this Periphery.
+fn login_identifiers(
+  headers: &mut HeaderMap,
+  tls: bool,
+) -> anyhow::Result<HeaderConnectionIdentifiers> {
+  HeaderConnectionIdentifiers::extract(headers, tls, false)
 }
 
 /// The Core -> Periphery side only login wrapper.
@@ -268,5 +286,29 @@ mod tests {
 
     check_login_budget(&other).await.unwrap();
     limited_login(&other, async { Ok(()) }).await.unwrap();
+  }
+
+  /// D-K13: Periphery binds the Host header, whatever forwarded
+  /// headers a peer sends: it has no trusted proxies.
+  #[test]
+  fn core_logins_bind_the_host_header_only() {
+    for tls in [false, true] {
+      let mut headers = HeaderMap::new();
+      for (name, value) in [
+        ("host", "periphery.lan:8120"),
+        ("x-forwarded-host", "relay.example.net"),
+        ("x-forwarded-proto", "https"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+      ] {
+        headers.insert(name, value.parse().unwrap());
+      }
+      let identifiers = login_identifiers(&mut headers, tls).unwrap();
+      assert_eq!(identifiers.host(), "periphery.lan:8120");
+      assert!(
+        identifiers
+          .binding_hint()
+          .contains("ignored X-Forwarded-Host \"relay.example.net\"")
+      );
+    }
   }
 }

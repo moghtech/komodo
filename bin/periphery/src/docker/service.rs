@@ -70,7 +70,7 @@ impl DockerClient {
     self
       .docker
       .inspect_service(
-        service_name,
+        url_path_name("service", service_name)?,
         Some(InspectServiceOptions {
           insert_defaults: true,
         }),

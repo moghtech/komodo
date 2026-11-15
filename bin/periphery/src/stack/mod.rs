@@ -39,6 +39,13 @@ pub struct StackRun {
   pub run_directory: PathBuf,
   /// The env file Komodo wrote, relative to the run directory.
   pub env_file_path: Option<String>,
+  /// Periphery's own secrets (value, name) interpolated into the
+  /// compose file written from a UI defined Stack's
+  /// `file_contents`, which [validate_files] puts back as
+  /// `[[NAME]]` in what it returns to Core. Empty for a repo /
+  /// files on host Stack: Periphery doesn't interpolate those files,
+  /// and Core compares their text as it reads it itself.
+  pub written_secrets: Vec<(String, String)>,
 }
 
 /// The start of every Stack run (ComposePull, ComposeUp, ComposeRun,
@@ -63,6 +70,15 @@ pub async fn prepare_stack(
   let mut interpolator =
     Interpolator::new(None, &periphery_config().secrets);
   interpolator.interpolate_stack(stack)?.push_logs(res.logs());
+  // Mirrors the source `write_stack` picks.
+  let ui_defined = !stack.config.files_on_host
+    && repo.is_none()
+    && stack.config.repo.is_empty();
+  let written_secrets = if ui_defined {
+    interpolator.secret_replacers.iter().cloned().collect()
+  } else {
+    Vec::new()
+  };
   replacers.extend(interpolator.secret_replacers);
 
   let (run_directory, env_file_path) = match write_stack(
@@ -94,6 +110,7 @@ pub async fn prepare_stack(
   Ok(Some(StackRun {
     run_directory,
     env_file_path,
+    written_secrets,
   }))
 }
 
@@ -257,16 +274,26 @@ pub async fn maybe_login_registry(
   }
 }
 
+/// Checks every file the Stack depends on exists after the write,
+/// and reads them into `res.file_contents`, which Core records as the
+/// deployed contents. Periphery's own secrets interpolated into the
+/// compose file it wrote (`written_secrets`, see [StackRun]) are put
+/// back as `[[NAME]]` in that file's contents: Core never gets their
+/// values (as the resolved config is sanitized), and the contents
+/// read as Core sent them.
 #[instrument(
   "ValidateStackFiles",
-  skip(stack, res),
+  skip(stack, written_secrets, res),
   fields(stack = stack.name)
 )]
 pub async fn validate_files(
   stack: &Stack,
   run_directory: &Path,
+  written_secrets: &[(String, String)],
   res: &mut DeployStackResponse,
 ) {
+  // The one file written from `file_contents` (write_stack).
+  let written_file = stack.compose_file_paths().first().cloned();
   let file_paths = stack
     .all_file_dependencies()
     .into_iter()
@@ -311,6 +338,13 @@ pub async fn validate_files(
         return;
       }
     };
+    let file_contents = if !written_secrets.is_empty()
+      && written_file.as_ref() == Some(&file.path)
+    {
+      restore_secret_placeholders(&file_contents, written_secrets)
+    } else {
+      file_contents
+    };
     res.file_contents.push(StackRemoteFileContents {
       path: file.path,
       contents: file_contents,
@@ -318,6 +352,43 @@ pub async fn validate_files(
       requires: file.requires,
     });
   }
+}
+
+/// Replaces each secret value (of `secrets`, value -> name) in
+/// `contents` with its `[[NAME]]` placeholder, undoing the
+/// interpolation. One pass, the longest value first at each position,
+/// so a placeholder put back is never matched again by a shorter
+/// value (which replacing one value after the other would do).
+/// Empty values are left out: they match everywhere.
+fn restore_secret_placeholders(
+  contents: &str,
+  secrets: &[(String, String)],
+) -> String {
+  let mut secrets = secrets
+    .iter()
+    .filter(|(value, _)| !value.is_empty())
+    .collect::<Vec<_>>();
+  if secrets.is_empty() {
+    return contents.to_string();
+  }
+  secrets
+    .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+  let mut restored = String::with_capacity(contents.len());
+  let mut rest = contents;
+  'rest: while let Some(next) = rest.chars().next() {
+    for (value, name) in &secrets {
+      if let Some(after) = rest.strip_prefix(value.as_str()) {
+        restored.push_str("[[");
+        restored.push_str(name);
+        restored.push_str("]]");
+        rest = after;
+        continue 'rest;
+      }
+    }
+    restored.push(next);
+    rest = &rest[next.len_utf8()..];
+  }
+  restored
 }
 
 /// Apply compose_cmd_wrapper to command if the subcommand is in wrapper_include list.
@@ -387,7 +458,9 @@ pub fn log_missing_files(
 
 #[cfg(test)]
 mod tests {
-  use komodo_client::entities::stack::StackConfig;
+  use komodo_client::entities::stack::{
+    StackConfig, StackFileDependency,
+  };
 
   use super::*;
 
@@ -521,7 +594,7 @@ mod tests {
       ..Default::default()
     };
     let mut res = DeployStackResponse::default();
-    validate_files(&stack, &dir, &mut res).await;
+    validate_files(&stack, &dir, &[], &mut res).await;
     std::fs::remove_dir_all(&dir).unwrap();
 
     assert!(res.missing_files.is_empty(), "{:?}", res.missing_files);
@@ -538,5 +611,80 @@ mod tests {
     assert!(
       res.file_contents.iter().all(|file| file.path != "big.yaml")
     );
+  }
+
+  /// Periphery's own secrets interpolated into the compose file it
+  /// wrote go back to Core as `[[NAME]]` (K3-1): Core never gets
+  /// their values, and the deployed contents read as Core sent them.
+  /// The Stack's other files are returned as they are.
+  #[tokio::test]
+  async fn written_compose_file_returns_secrets_as_placeholders() {
+    let dir = std::env::temp_dir()
+      .join(format!("komodo-written-secrets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // As written: Core's secret (CORE_TOKEN) was interpolated by
+    // Core and stays, Periphery's (DB_PASS) by Periphery.
+    std::fs::write(
+      dir.join("compose.yaml"),
+      "services:\n  db:\n    environment:\n      PASSWORD: hunter2\n      TOKEN: core-value\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("app.conf"), "password = hunter2\n")
+      .unwrap();
+    let stack = Stack {
+      config: StackConfig {
+        file_contents: String::from("services: {}"),
+        config_files: vec![StackFileDependency::full_redeploy(
+          String::from("app.conf"),
+        )],
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let written_secrets =
+      [(String::from("hunter2"), String::from("DB_PASS"))];
+    let mut res = DeployStackResponse::default();
+    validate_files(&stack, &dir, &written_secrets, &mut res).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert!(
+      komodo_client::entities::all_logs_success(&res.logs),
+      "{:?}",
+      res.logs
+    );
+    let contents = |path: &str| {
+      res
+        .file_contents
+        .iter()
+        .find(|file| file.path == path)
+        .map(|file| file.contents.as_str())
+        .unwrap()
+    };
+    assert_eq!(
+      contents("compose.yaml"),
+      "services:\n  db:\n    environment:\n      PASSWORD: [[DB_PASS]]\n      TOKEN: core-value\n"
+    );
+    assert_eq!(contents("app.conf"), "password = hunter2\n");
+  }
+
+  #[test]
+  fn secret_placeholders_are_restored_in_one_pass() {
+    let secrets = [
+      (String::from("ab"), String::from("SHORT")),
+      (String::from("abcd"), String::from("LONG")),
+      // Would match inside a placeholder put back before it.
+      (String::from("L"), String::from("LETTER")),
+      (String::new(), String::from("EMPTY")),
+      (String::from("пароль"), String::from("UNICODE")),
+    ];
+    assert_eq!(
+      restore_secret_placeholders(
+        "x=abcd y=ab z=abc L пароль!",
+        &secrets
+      ),
+      "x=[[LONG]] y=[[SHORT]] z=[[SHORT]]c [[LETTER]] [[UNICODE]]!"
+    );
+    assert_eq!(restore_secret_placeholders("abcd", &[]), "abcd");
   }
 }

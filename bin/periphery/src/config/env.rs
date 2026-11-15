@@ -7,63 +7,11 @@
 //! older names still read (with a warning when the current name is
 //! set too), errors naming the variable and never its value.
 
-use std::{ffi::OsString, path::PathBuf};
+use std::ffi::OsString;
 
 use anyhow::anyhow;
 use mogh_config::{EnvSource, FILE_SUFFIX};
-use serde::Deserialize;
-
-/// The settings of the config loading itself, read from the
-/// environment before the config files (they say which files). The
-/// command line arguments of the same name win over them.
-#[derive(Debug, Deserialize)]
-pub(super) struct LoaderEnv {
-  /// `PERIPHERY_CONFIG_PATHS` (or `PERIPHERY_CONFIG_PATH`): the
-  /// config files or directories, merged in order (later ones
-  /// override earlier ones). Default: none, the defaults with the
-  /// environment.
-  #[serde(default)]
-  pub config_paths: Vec<PathBuf>,
-  /// `PERIPHERY_CONFIG_KEYWORDS` (or `PERIPHERY_CONFIG_KEYWORD`):
-  /// the files of the config directories which are loaded, those
-  /// whose whole name matches one of these wildcard patterns (`*`
-  /// matches any sequence, `?` one character). Default: `*config.*`,
-  /// which matches eg. `config.toml` and `periphery.config.yaml`, but
-  /// not `config_a.toml`.
-  #[serde(default = "default_config_keywords")]
-  pub config_keywords: Vec<String>,
-  /// `PERIPHERY_MERGE_NESTED_CONFIG`: merge nested config objects
-  /// (eg. secrets, providers) across the config files. Default:
-  /// `true`.
-  #[serde(default = "default_true")]
-  pub merge_nested_config: bool,
-  /// `PERIPHERY_EXTEND_CONFIG_ARRAYS`: extend config arrays (eg.
-  /// `allowed_ips`, `core_public_keys`) across the config files.
-  /// Default: `true`.
-  #[serde(default = "default_true")]
-  pub extend_config_arrays: bool,
-}
-
-fn default_config_keywords() -> Vec<String> {
-  vec![String::from("*config.*")]
-}
-
-fn default_true() -> bool {
-  true
-}
-
-/// The variables of [LoaderEnv].
-pub(super) fn loader_env_source() -> EnvSource {
-  EnvSource::new("PERIPHERY_")
-    .fields([
-      "config_paths",
-      "config_keywords",
-      "merge_nested_config",
-      "extend_config_arrays",
-    ])
-    .alias("PERIPHERY_CONFIG_PATH", "PERIPHERY_CONFIG_PATHS")
-    .alias("PERIPHERY_CONFIG_KEYWORD", "PERIPHERY_CONFIG_KEYWORDS")
-}
+use zeroize::Zeroizing;
 
 /// The config fields with a variable: `PERIPHERY_` and the path,
 /// uppercased (`logging.level` is `PERIPHERY_LOGGING_LEVEL`). Listed
@@ -142,6 +90,10 @@ pub(super) fn periphery_env_source() -> EnvSource {
     // `PERIPHERY_HEALTH_FILE=` disables the health file, also one a
     // config file sets (the image sets the variable).
     .allow_empty(["PERIPHERY_HEALTH_FILE"])
+    // The key file Periphery reads itself, creates when there is none
+    // and rotates the key in: the field gets `file:<path>`, mogh_pki's
+    // key spec (as CICADA_PRIVATE_KEY_FILE).
+    .file_spec(["PERIPHERY_PRIVATE_KEY"])
 }
 
 /// What to do about a `core_public_keys` which holds no key, appended
@@ -193,6 +145,54 @@ pub(super) fn refuse_blank_core_public_keys(
   Ok(())
 }
 
+/// Refuses (stops Periphery at startup) `PERIPHERY_PRIVATE_KEY_FILE`
+/// naming an existing key file which holds a raw private key shorter
+/// than 32 bytes, once the one line break after it is removed
+/// (D-X2). Before 2.4 the variable held the key: its value was
+/// trimmed and zero padded into one. 2.4 refuses a key that short
+/// given inline, and as a key file (what the variable names now)
+/// mogh_pki would load it silently: as another key (a line break
+/// left in is a key byte), or as the guessable key it was. PEM and
+/// base64 DER files are longer, a file of exactly 32 raw bytes (with
+/// or without one line break) is the key, a missing file is created
+/// with a new key, a file which can't be read or holds nothing is
+/// left to the key loading, which names it. The error names the
+/// variable and the file, never the value.
+pub(super) fn refuse_short_raw_key_file(
+  vars: &[(OsString, OsString)],
+) -> anyhow::Result<()> {
+  for (name, value) in vars {
+    let Some(name) = name.to_str() else {
+      continue;
+    };
+    if !name.eq_ignore_ascii_case("PERIPHERY_PRIVATE_KEY_FILE") {
+      continue;
+    }
+    let path = value.to_string_lossy();
+    let path = path.trim();
+    if path.is_empty() {
+      continue;
+    }
+    let Ok(contents) = std::fs::read(path) else {
+      continue;
+    };
+    let contents = Zeroizing::new(contents);
+    let key = contents
+      .strip_suffix(b"\r\n")
+      .or_else(|| contents.strip_suffix(b"\n"))
+      .unwrap_or(&contents);
+    if !key.iter().all(u8::is_ascii_whitespace) && key.len() < 32 {
+      return Err(anyhow!(
+        "{name} names the key file {path:?}, which holds a raw private key shorter than 32 bytes. \
+        A private key must be pkcs8 encoded (pem, or base64 der) or exactly 32 raw bytes: a shorter raw \
+        value would be used as the key itself, which anybody can find from the public key. Before v2.4 the \
+        variable held the key, trimmed and zero padded. Generate a key (`periphery key gen`) and write it to the file."
+      ));
+    }
+  }
+  Ok(())
+}
+
 #[cfg(test)]
 mod tests {
   use std::{ffi::OsString, path::Path};
@@ -205,8 +205,8 @@ mod tests {
   };
 
   use super::{
-    super::load_periphery_config, ALIASES, loader_env_source,
-    periphery_env_source,
+    super::{load_periphery_config, loader_env},
+    ALIASES, periphery_env_source,
   };
 
   /// A temporary directory, removed on drop.
@@ -252,6 +252,7 @@ mod tests {
       &CliArgs::parse_from(["periphery"]),
       vars(vars_),
     )
+    .map(|(config, _)| config)
   }
 
   /// A variable, a value of it, and whether the config holds it.
@@ -324,7 +325,11 @@ mod tests {
       let config = load(&[(var, value)])
         .unwrap_or_else(|e| panic!("{var} | {e:#}"));
       assert!(check(&config), "{var}={value}");
-      // Every variable can be given as a file (a docker secret).
+      // Every variable can be given as a file (a docker secret), but
+      // the key file, whose `_FILE` names it.
+      if *var == "PERIPHERY_PRIVATE_KEY" {
+        continue;
+      }
       let path = dir.write(&format!("{var}.{index}"), value);
       let file_var = format!("{var}_FILE");
       let config = load(&[(&file_var, &path)])
@@ -336,6 +341,83 @@ mod tests {
   #[test]
   fn every_variable_sets_its_field_also_from_a_file() {
     check_rows(ROWS, &TestDir::new("rows"));
+  }
+
+  /// D-X2: PERIPHERY_PRIVATE_KEY_FILE names Periphery's key file (a
+  /// `file:` spec Periphery creates when missing and rotates), as
+  /// CICADA_PRIVATE_KEY_FILE does, rather than holding the key. It
+  /// wins over the PERIPHERY_PRIVATE_KEY the image sets. A mounted
+  /// secret holding a PKCS#8 key loads as the same key, and so does
+  /// one of 32 raw bytes with or without the line break `echo`
+  /// writes (mogh_pki 4.1); a raw value shorter than 32 bytes, which
+  /// the old variable trimmed and zero padded into a key, stops
+  /// Periphery naming the variable and the file, never the value.
+  #[test]
+  fn the_private_key_file_is_the_key_file() {
+    use mogh_pki::{EncodedKeyPair, PkiKind, RotatableKeyPair};
+    let config = load(&[
+      ("PERIPHERY_PRIVATE_KEY", "file:/config/keys/periphery.key"),
+      ("PERIPHERY_PRIVATE_KEY_FILE", "/run/secrets/periphery_key"),
+    ])
+    .unwrap();
+    assert_eq!(
+      config.private_key.as_deref(),
+      Some("file:/run/secrets/periphery_key")
+    );
+
+    let dir = TestDir::new("private_key_file");
+    let pair = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let path = dir.write(
+      "periphery_key",
+      &format!("{}\n", pair.private.as_pem()),
+    );
+    let config =
+      load(&[("PERIPHERY_PRIVATE_KEY_FILE", &path)]).unwrap();
+    let spec = config.private_key.unwrap();
+    assert_eq!(spec, format!("file:{path}"));
+    let keys =
+      RotatableKeyPair::from_private_key_spec(PkiKind::Mutual, &spec)
+        .unwrap();
+    assert_eq!(keys.load().public, pair.public);
+    // A key file: rotatable (a key given inline isn't).
+    assert!(keys.rotatable());
+
+    let raw = "0123456789abcdefghijklmnopqrstuv";
+    let raw_public =
+      RotatableKeyPair::from_private_key_spec(PkiKind::Mutual, raw)
+        .unwrap()
+        .load()
+        .public
+        .clone();
+    for (contents, name) in [
+      (raw.to_string(), "raw"),
+      (format!("{raw}\n"), "raw-newline"),
+    ] {
+      let path = dir.write(name, &contents);
+      let spec = load(&[("PERIPHERY_PRIVATE_KEY_FILE", &path)])
+        .unwrap()
+        .private_key
+        .unwrap();
+      let keys = RotatableKeyPair::from_private_key_spec(
+        PkiKind::Mutual,
+        &spec,
+      )
+      .unwrap();
+      assert_eq!(keys.load().public, raw_public, "{name}");
+    }
+    for (contents, name) in
+      [("hunter2\n", "short-newline"), ("hunter2", "short")]
+    {
+      let path = dir.write(name, contents);
+      let e =
+        load(&[("PERIPHERY_PRIVATE_KEY_FILE", &path)]).unwrap_err();
+      let e = format!("{e:#}");
+      assert!(e.contains("PERIPHERY_PRIVATE_KEY_FILE"), "{e}");
+      assert!(e.contains(&path), "{e}");
+      assert!(e.contains("shorter than 32 bytes"), "{e}");
+      assert!(e.contains("periphery key gen"), "{e}");
+      assert!(!e.contains("hunter2"), "{e}");
+    }
   }
 
   #[test]
@@ -445,7 +527,8 @@ mod tests {
     ] {
       let args =
         CliArgs::parse_from(["periphery", "--log-level", arg]);
-      let config = load_periphery_config(&args, vars(&env)).unwrap();
+      let (config, _) =
+        load_periphery_config(&args, vars(&env)).unwrap();
       assert_eq!(config.logging.level, level, "{arg}");
     }
     let config = load(&env).unwrap();
@@ -471,7 +554,8 @@ mod tests {
       "--config-keyword",
       "periphery.*",
     ]);
-    let config = load_periphery_config(&args, vars(&env)).unwrap();
+    let (config, _) =
+      load_periphery_config(&args, vars(&env)).unwrap();
     assert_eq!(config.port, 8122);
     // Without paths: the defaults, with the environment.
     let config = load(&[("PERIPHERY_PORT", "8124")]).unwrap();
@@ -571,12 +655,9 @@ mod tests {
       include_str!("../../../../config/periphery.config.toml");
     let compose = include_str!("../../../../compose/periphery.env");
     let mut names = periphery_env_source().names().unwrap();
-    names.extend(loader_env_source().names().unwrap());
+    names.extend(loader_env().names().unwrap());
     names.extend(ALIASES.iter().map(|(older, _)| older.to_string()));
-    names.extend(
-      ["PERIPHERY_CONFIG_PATH", "PERIPHERY_CONFIG_KEYWORD"]
-        .map(String::from),
-    );
+    names.extend(loader_env().alias_names());
     let is_read = |var: &str| {
       names.iter().any(|name| {
         name == var

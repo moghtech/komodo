@@ -10,7 +10,7 @@ use crate::state::container_stats;
 
 use super::{
   DockerClient, convert_health_config, convert_mount,
-  convert_resources_ulimits,
+  convert_resources_ulimits, url_path_name,
 };
 
 impl DockerClient {
@@ -131,7 +131,7 @@ impl DockerClient {
     let container = self
       .docker
       .inspect_container(
-        container_name,
+        url_path_name("container", container_name)?,
         InspectContainerOptions { size: true }.into(),
       )
       .await?;

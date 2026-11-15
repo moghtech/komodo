@@ -439,11 +439,16 @@ async fn handle_terminal_forwarding(
   }
 
   // Forward stdout -> WS
-  let mut stdout = terminal.stdout.resubscribe();
+  let Some(mut stdout) = terminal.subscribe() else {
+    let _ = sender.send_terminal_exited(channel).await;
+    terminal_channels().remove(&channel).await;
+    clean_up_terminals().await;
+    return;
+  };
 
   loop {
     let res = tokio::select! {
-      res = stdout.recv() => res,
+      res = next_output(&mut stdout) => res,
       _ = terminal.cancel.cancelled() => {
         let _ = sender.send_terminal_exited(channel).await;
         break
@@ -453,12 +458,11 @@ async fn handle_terminal_forwarding(
       }
     };
 
-    let bytes = match res {
-      Ok(bytes) => bytes,
-      Err(_e) => {
-        let _ = sender.send_terminal_exited(channel).await;
-        break;
-      }
+    // A connection which fell behind skips ahead in `next_output`,
+    // None is the end of the output: the shell exited.
+    let Some(bytes) = res else {
+      let _ = sender.send_terminal_exited(channel).await;
+      break;
     };
 
     if let Err(e) =
@@ -508,15 +512,25 @@ async fn setup_execute_command_on_terminal(
     }
   };
 
+  let Some(output) = terminal.subscribe() else {
+    return Err(anyhow!(
+      "Terminal exited before the command started"
+    ));
+  };
+  // The output as a stream which ends with the terminal's output. A
+  // subscriber which fell behind skips ahead (see [next_output])
+  // rather than failing the execution.
+  let output = Box::pin(futures_util::stream::unfold(
+    output,
+    |mut output| async move {
+      let bytes = next_output(&mut output).await?;
+      Some((Ok::<_, std::io::Error>(bytes), output))
+    },
+  ));
   // Read the bytes into lines
   // This is done to check the lines for the EOF sentinal
   let mut stdout = tokio_util::codec::FramedRead::new(
-    tokio_util::io::StreamReader::new(
-      tokio_stream::wrappers::BroadcastStream::new(
-        terminal.stdout.resubscribe(),
-      )
-      .map(|res| res.map_err(std::io::Error::other)),
-    ),
+    tokio_util::io::StreamReader::new(output),
     tokio_util::codec::LinesCodec::new(),
   );
 
@@ -712,7 +726,7 @@ mod tests {
   #[tokio::test]
   async fn an_execution_forwards_only_its_own_output() {
     let (stdin, mut stdin_read) = mpsc::channel(8);
-    let (shell_output, stdout) = broadcast::channel::<Bytes>(64);
+    let (shell_output, _) = broadcast::channel::<Bytes>(64);
     let terminal = Arc::new(PeripheryTerminal {
       name: String::from("fake"),
       target: TerminalTarget::Server { server: None },
@@ -720,7 +734,7 @@ mod tests {
       created_at: 0,
       cancel: CancellationToken::new(),
       stdin,
-      stdout,
+      stdout: shell_output.downgrade(),
       history: Default::default(),
       executions: Default::default(),
     });
@@ -818,6 +832,84 @@ mod tests {
       "k5-7-concurrent-executions",
     )
     .await;
+  }
+
+  /// A connection which fell behind the terminal's output skips
+  /// ahead and goes on forwarding: it is not told the terminal
+  /// exited. The end of the output is.
+  #[tokio::test]
+  async fn a_connection_behind_skips_ahead() {
+    let (stdin, _stdin_read) = mpsc::channel(8);
+    let (shell_output, _) = broadcast::channel::<Bytes>(4);
+    let terminal = Arc::new(PeripheryTerminal {
+      name: String::from("fake"),
+      target: TerminalTarget::Server { server: None },
+      command: String::from("sh"),
+      created_at: 0,
+      cancel: CancellationToken::new(),
+      stdin,
+      stdout: shell_output.downgrade(),
+      history: Default::default(),
+      executions: Default::default(),
+    });
+    let channel = Uuid::new_v4();
+    let cancel = CancellationToken::new();
+    terminal_triggers().insert(channel).await;
+    let (sender, mut receiver) = transport::channel::channel();
+    let forward = tokio::spawn({
+      let terminal = terminal.clone();
+      let cancel = cancel.clone();
+      async move {
+        handle_terminal_forwarding(&sender, channel, terminal, cancel)
+          .await
+      }
+    });
+    terminal_triggers().send(&channel).await.unwrap();
+    // Subscribed.
+    tokio::time::timeout(Duration::from_secs(10), async {
+      while shell_output.receiver_count() == 0 {
+        tokio::task::yield_now().await;
+      }
+    })
+    .await
+    .unwrap();
+
+    // The forwarding task can't run in between (one thread):
+    // it is 96 chunks behind when it reads again.
+    for i in 0..100 {
+      shell_output.send(Bytes::from(format!("{i},"))).unwrap();
+    }
+    let mut next = async || {
+      let message = receiver.recv().await.unwrap();
+      let TransportMessage::Terminal(message) =
+        message.decode().unwrap()
+      else {
+        panic!("not a terminal message");
+      };
+      let WithChannel {
+        channel: message_channel,
+        data,
+      } = message.decode().unwrap();
+      assert_eq!(message_channel, channel);
+      String::from_utf8(data.expect("reported as exited")).unwrap()
+    };
+    for expected in ["96,", "97,", "98,", "99,"] {
+      assert_eq!(next().await, expected);
+    }
+    shell_output.send(Bytes::from("after")).unwrap();
+    assert_eq!(next().await, "after");
+
+    // The end of the output is reported as exited.
+    drop(shell_output);
+    let message = receiver.recv().await.unwrap();
+    let TransportMessage::Terminal(message) =
+      message.decode().unwrap()
+    else {
+      panic!("not a terminal message");
+    };
+    let WithChannel { data, .. } = message.decode().unwrap();
+    assert!(data.is_err());
+    forward.await.unwrap();
   }
 
   #[test]

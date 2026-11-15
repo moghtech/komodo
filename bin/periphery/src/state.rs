@@ -58,6 +58,9 @@ pub fn core_public_keys() -> &'static CorePublicKeys {
 
 pub struct CorePublicKeys {
   keys: ArcSwap<Vec<SpkiPublicKey>>,
+  /// The next keys of the Core key rotations in progress, each with
+  /// its pin file ([candidate_keys]): accepted as well as `keys`.
+  candidates: ArcSwap<Vec<(PathBuf, SpkiPublicKey)>>,
   /// The pin files which don't hold a key yet: the key of the
   /// next Core which connects is written there (pinned).
   to_write: ArcSwap<Vec<PathBuf>>,
@@ -71,6 +74,7 @@ impl Default for CorePublicKeys {
   fn default() -> Self {
     let keys = CorePublicKeys {
       keys: Default::default(),
+      candidates: Default::default(),
       to_write: Default::default(),
       pin_lock: Default::default(),
     };
@@ -90,7 +94,101 @@ impl CorePublicKeys {
     self.maybe_write(public_key).await;
     // Fails closed: with no key pinned (eg. the first Core's key
     // didn't parse, so nothing was pinned), no Core is accepted.
-    self.keys.load().iter().any(|pk| pk.as_str() == public_key)
+    if self.keys.load().iter().any(|pk| pk.as_str() == public_key) {
+      return true;
+    }
+    // The next key of a Core key rotation: Core switched to it, so
+    // the rotation's commit is done here (its request didn't arrive,
+    // eg. Core restarted, or this Periphery wasn't connected then).
+    if self
+      .candidates
+      .load()
+      .iter()
+      .any(|(_, key)| key.as_str() == public_key)
+    {
+      self.promote(public_key).await;
+      return true;
+    }
+    false
+  }
+
+  /// Whether `public_key` is accepted: pinned, or the next key of a
+  /// Core key rotation.
+  pub fn accepts(&self, public_key: &SpkiPublicKey) -> bool {
+    self.keys.load().contains(public_key)
+      || self
+        .candidates
+        .load()
+        .iter()
+        .any(|(_, key)| key == public_key)
+  }
+
+  /// Commits the Core key rotation whose next key Core logged in with
+  /// (see [commit_core_rotation]). A failure is logged: the key stays
+  /// accepted as the next key, and the commit is tried again at
+  /// Core's next login.
+  async fn promote(&self, public_key: &str) {
+    let Ok(public_key) =
+      SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, public_key)
+    else {
+      return;
+    };
+    match self.commit_rotation(&public_key).await {
+      Ok(true) => info!(
+        "Core logged in with the next key of its key rotation, {public_key}: pinned it, the previous Core key is no longer accepted"
+      ),
+      Ok(false) => {}
+      Err(e) => warn!(
+        "Core logged in with the next key of its key rotation, but pinning it failed | {e:#}"
+      ),
+    }
+  }
+
+  /// Phase 1 of a Core key rotation ([prepare_core_rotation]) on the
+  /// `core_public_keys` in use: `next` is accepted from here on, as
+  /// well as `previous`.
+  pub async fn prepare_rotation(
+    &self,
+    next: &SpkiPublicKey,
+    previous: &SpkiPublicKey,
+  ) -> anyhow::Result<PathBuf> {
+    let _pin = self.pin_lock.lock().await;
+    let spec = core_public_keys_spec();
+    let pin = prepare_core_rotation(&spec, next, previous);
+    self.refresh();
+    let pin = pin?;
+    if !self.accepts(next) {
+      return Err(anyhow!(
+        "Wrote Core's next public key beside {pin:?}, but it isn't accepted after reloading the Core public keys"
+      ));
+    }
+    Ok(pin)
+  }
+
+  /// Phase 2 of a Core key rotation ([commit_core_rotation]) on the
+  /// `core_public_keys` in use. Whether it changed anything.
+  pub async fn commit_rotation(
+    &self,
+    next: &SpkiPublicKey,
+  ) -> anyhow::Result<bool> {
+    let _pin = self.pin_lock.lock().await;
+    let committed =
+      commit_core_rotation(&core_public_keys_spec(), next);
+    self.refresh();
+    committed
+  }
+
+  /// An aborted Core key rotation ([abort_core_rotation]) on the
+  /// `core_public_keys` in use. Whether it removed a next key.
+  pub async fn abort_rotation(
+    &self,
+    candidate: &SpkiPublicKey,
+  ) -> anyhow::Result<bool> {
+    let _pin = self.pin_lock.lock().await;
+    let aborted =
+      abort_core_rotation(&core_public_keys_spec(), candidate);
+    self.refresh();
+    aborted
   }
 
   async fn maybe_write(&self, public_key: &str) {
@@ -200,7 +298,7 @@ impl CorePublicKeys {
                 None
               } else {
                 // This is too dangerous to allow if server_enabled.
-                error!("{e:#}");
+                error!("{}", unpinned_key_error(config, path, &e));
                 std::process::exit(1)
               }
             }
@@ -218,6 +316,165 @@ impl CorePublicKeys {
       .collect::<Vec<_>>();
     self.keys.store(Arc::new(core_public_keys));
     self.to_write.store(Arc::new(to_write));
+    self
+      .candidates
+      .store(Arc::new(candidate_keys(&core_public_keys_spec)));
+  }
+}
+
+/// The `core_public_keys` in use.
+fn core_public_keys_spec() -> Vec<String> {
+  periphery_config()
+    .core_public_keys_spec()
+    .unwrap_or_default()
+}
+
+/// The pin files of the `core_public_keys` `spec`: its `file:`
+/// entries.
+fn pin_files(spec: &[String]) -> Vec<PathBuf> {
+  spec
+    .iter()
+    .filter_map(|entry| mogh_pki::key_spec_path(entry).ok().flatten())
+    .map(PathBuf::from)
+    .collect()
+}
+
+/// Where the next key of a Core key rotation in progress is pinned,
+/// beside the pin file `pin`: `<pin>.next`, beside the file `pin`
+/// points to (as a rotation writes the pin there, see
+/// [resolve_pin_path]).
+pub fn candidate_pin(pin: &Path) -> PathBuf {
+  let resolved =
+    std::fs::canonicalize(pin).unwrap_or_else(|_| pin.to_path_buf());
+  let mut path = resolved.into_os_string();
+  path.push(".next");
+  PathBuf::from(path)
+}
+
+/// The key the file at `path` pins, if it holds one.
+fn pinned_at(path: &Path) -> Option<SpkiPublicKey> {
+  SpkiPublicKey::from_file(PkiKind::Mutual, path).ok()
+}
+
+/// The next keys of the Core key rotations in progress, beside the
+/// pin files of `spec` ([candidate_pin]), each with its pin file:
+/// accepted as well as the pins. One which doesn't load is left out,
+/// with a warning: no Core logs in with it.
+pub fn candidate_keys(
+  spec: &[String],
+) -> Vec<(PathBuf, SpkiPublicKey)> {
+  pin_files(spec)
+    .into_iter()
+    .filter_map(|pin| {
+      let candidate = candidate_pin(&pin);
+      if !candidate.exists() {
+        return None;
+      }
+      match SpkiPublicKey::from_file(PkiKind::Mutual, &candidate) {
+        Ok(key) => Some((pin, key)),
+        Err(e) => {
+          warn!(
+            "Ignoring the next Core public key at {candidate:?} | {e:#}"
+          );
+          None
+        }
+      }
+    })
+    .collect()
+}
+
+/// Phase 1 of a two phase Core key rotation, on the pin files of the
+/// `core_public_keys` `spec`: the Core whose key is `previous` will
+/// switch to `next`. `next` is written beside the pin holding
+/// `previous` ([rotation_pin], [candidate_pin]), so both are accepted
+/// until the commit: a Core restarted on either key logs in. Repeated,
+/// it changes nothing; the next key of an earlier rotation which wasn't
+/// committed there is replaced. The pin file is returned.
+///
+/// When `previous` is itself the next key of an earlier rotation (the
+/// Core switched to it, and its commit never arrived here), that
+/// rotation is committed first ([commit_core_rotation]).
+pub fn prepare_core_rotation(
+  spec: &[String],
+  next: &SpkiPublicKey,
+  previous: &SpkiPublicKey,
+) -> anyhow::Result<PathBuf> {
+  if candidate_keys(spec).iter().any(|(_, key)| key == previous) {
+    commit_core_rotation(spec, previous)?;
+  }
+  let pin = rotation_pin(spec, Some(previous))?;
+  let candidate = candidate_pin(&pin);
+  if pinned_at(&candidate).is_some_and(|key| key == *next) {
+    return Ok(pin);
+  }
+  next.write_pem_sync(&candidate).with_context(|| {
+    format!("Failed to write Core's next public key to {candidate:?}")
+  })?;
+  Ok(pin)
+}
+
+/// Phase 2 of a two phase Core key rotation, on the pin files of the
+/// `core_public_keys` `spec`: `next`, prepared beside a pin
+/// ([prepare_core_rotation]), is written to that pin, and its `.next`
+/// removed: the previous key is no longer accepted. Whether it changed
+/// anything: a pin holding `next` already is done (a repeated commit).
+/// A key neither prepared nor pinned is an error, changing nothing.
+pub fn commit_core_rotation(
+  spec: &[String],
+  next: &SpkiPublicKey,
+) -> anyhow::Result<bool> {
+  let pins = pin_files(spec);
+  for pin in &pins {
+    let candidate = candidate_pin(pin);
+    if !pinned_at(&candidate).is_some_and(|key| key == *next) {
+      continue;
+    }
+    if !pinned_at(pin).is_some_and(|key| key == *next) {
+      next.write_pem_sync(resolve_pin_path(pin)?).with_context(
+        || {
+          format!("Failed to write Core's new public key to {pin:?}")
+        },
+      )?;
+    }
+    remove_candidate(&candidate)?;
+    return Ok(true);
+  }
+  if pins
+    .iter()
+    .any(|pin| pinned_at(pin).is_some_and(|key| key == *next))
+  {
+    return Ok(false);
+  }
+  Err(anyhow!(
+    "{next} is not the next key of a Core key rotation on this Periphery (not prepared, or aborted), nor a Core public key it pins"
+  ))
+}
+
+/// An aborted Core key rotation, on the pin files of the
+/// `core_public_keys` `spec`: the next key `candidate` is no longer
+/// accepted (its `.next` is removed). Whether one was there.
+pub fn abort_core_rotation(
+  spec: &[String],
+  candidate: &SpkiPublicKey,
+) -> anyhow::Result<bool> {
+  let mut removed = false;
+  for pin in pin_files(spec) {
+    let path = candidate_pin(&pin);
+    if pinned_at(&path).is_some_and(|key| key == *candidate) {
+      remove_candidate(&path)?;
+      removed = true;
+    }
+  }
+  Ok(removed)
+}
+
+fn remove_candidate(path: &Path) -> anyhow::Result<()> {
+  match std::fs::remove_file(path) {
+    Ok(()) => Ok(()),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(e).with_context(|| {
+      format!("Failed to remove the next Core public key at {path:?}")
+    }),
   }
 }
 
@@ -317,6 +574,27 @@ fn resolve_pin_path(path: &Path) -> anyhow::Result<PathBuf> {
 fn pins_first_core(config: &PeripheryConfig, path: &Path) -> bool {
   !config.server_enabled()
     || (config.core_public_keys.is_none() && !path.exists())
+}
+
+/// The startup error for a `file:` Core public key `path` which
+/// doesn't load (`e`) and doesn't pin the first Core either (see
+/// [pins_first_core]). For a file set in 'core_public_keys' which
+/// doesn't exist, it says what to do: the read error alone left an
+/// inbound Periphery (eg. the bundled compose file with its
+/// PERIPHERY_CORE_ADDRESS left out) restarting in a loop, never
+/// saying the file has to be there first.
+fn unpinned_key_error(
+  config: &PeripheryConfig,
+  path: &Path,
+  e: &anyhow::Error,
+) -> String {
+  if config.core_public_keys.is_none() || path.exists() {
+    return format!("{e:#}");
+  }
+  let default = config.root_directory.join("keys/core.pub");
+  format!(
+    "{e:#} | Periphery accepts inbound connections, and doesn't trust the first Core which connects for a key file set in 'core_public_keys' (PERIPHERY_CORE_PUBLIC_KEYS): any client reaching it could be the first. Put Core's public key (on the Komodo Settings page) at {path:?} first, or remove 'core_public_keys' to pin the first Core which connects at the default {default:?}."
+  )
 }
 
 /// Core Address / Host -> Channel
@@ -528,6 +806,7 @@ mod tests {
   ) -> CorePublicKeys {
     CorePublicKeys {
       keys: ArcSwap::new(Arc::new(keys)),
+      candidates: Default::default(),
       to_write: Default::default(),
       pin_lock: Default::default(),
     }
@@ -594,6 +873,65 @@ mod tests {
       ..Default::default()
     };
     assert!(!pins_first_core(&inbound_configured, &missing));
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// An inbound Periphery refusing a 'core_public_keys' file which
+  /// doesn't exist says what to do, next to the read error. A file
+  /// which exists but holds no key gets the read error alone.
+  #[test]
+  fn a_missing_configured_key_file_says_what_to_do() {
+    let dir = std::env::temp_dir().join(format!(
+      "komodo_periphery_missing_pin_test_{}",
+      std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("core.pub");
+    let existing = dir.join("invalid.pub");
+    std::fs::write(&existing, "not a key").unwrap();
+    let inbound_configured = PeripheryConfig {
+      core_public_keys: Some(vec![format!(
+        "file:{}",
+        missing.display()
+      )]),
+      root_directory: dir.join("root"),
+      ..Default::default()
+    };
+    assert!(!pins_first_core(&inbound_configured, &missing));
+
+    let e = SpkiPublicKey::from_file(PkiKind::Mutual, &missing)
+      .unwrap_err();
+    let message =
+      unpinned_key_error(&inbound_configured, &missing, &e);
+    assert!(message.starts_with(&format!("{e:#} | ")), "{message}");
+    assert!(
+      message.contains(&format!("at {missing:?} first")),
+      "{message}"
+    );
+    assert!(
+      message.contains("remove 'core_public_keys'"),
+      "{message}"
+    );
+    assert!(
+      message.contains(&format!(
+        "{:?}",
+        dir.join("root").join("keys/core.pub")
+      )),
+      "{message}"
+    );
+
+    let e = SpkiPublicKey::from_file(PkiKind::Mutual, &existing)
+      .unwrap_err();
+    assert_eq!(
+      unpinned_key_error(&inbound_configured, &existing, &e),
+      format!("{e:#}")
+    );
+    // The default pin file which holds no key: the read error alone.
+    assert_eq!(
+      unpinned_key_error(&PeripheryConfig::default(), &existing, &e),
+      format!("{e:#}")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
   }

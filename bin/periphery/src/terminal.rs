@@ -332,6 +332,11 @@ pub async fn delete_all_terminals() {
 pub type StdinSender = mpsc::Sender<TerminalStdinMessage>;
 pub type StdoutReceiver = broadcast::Receiver<Bytes>;
 
+/// How many chunks of output (one PTY read each, up to 8 KiB) a
+/// subscriber may fall behind before it skips ahead, see
+/// [next_output].
+const STDOUT_CAPACITY: usize = 8192;
+
 pub struct PeripheryTerminal {
   /// The name of the terminal.
   pub name: String,
@@ -344,7 +349,16 @@ pub struct PeripheryTerminal {
 
   pub cancel: CancellationToken,
   pub stdin: StdinSender,
-  pub stdout: StdoutReceiver,
+  /// The output broadcast, which each connection / execution
+  /// subscribes to (see [PeripheryTerminal::subscribe]).
+  ///
+  /// The terminal holds no receiver of its own: a broadcast keeps
+  /// each chunk until every receiver read it, and the never read
+  /// receiver it held kept the last 8192 chunks (up to 64 MiB) alive
+  /// for the terminal's whole life, connected or not. Weak, so the
+  /// output task holds the only sender: when the PTY output ends,
+  /// every subscriber reads what was sent and then sees the end.
+  pub stdout: broadcast::WeakSender<Bytes>,
   pub history: Arc<History>,
   /// Executions on the terminal run one at a time: a command is only
   /// sent to the shell once the one before it ended, so it starts right
@@ -439,7 +453,9 @@ impl PeripheryTerminal {
 
     // PTY -> WS (channel)
     // Uses broadcast to output to multiple client simultaneously
-    let (write_stdout, stdout) = broadcast::channel::<Bytes>(8192);
+    let (write_stdout, _) =
+      broadcast::channel::<Bytes>(STDOUT_CAPACITY);
+    let stdout = write_stdout.downgrade();
     let history = Arc::new(History::default());
     tokio::spawn(read_output(
       pty,
@@ -466,6 +482,35 @@ impl PeripheryTerminal {
   pub fn cancel(&self) {
     trace!("Cancel called");
     self.cancel.cancel();
+  }
+
+  /// A receiver of the output from now on, read with [next_output].
+  /// None once the output ended: the shell exited.
+  pub fn subscribe(&self) -> Option<StdoutReceiver> {
+    self.stdout.upgrade().map(|stdout| stdout.subscribe())
+  }
+}
+
+/// The next chunk of a terminal's output, or None once the output
+/// ended (the shell exited) and everything sent was read.
+///
+/// A subscriber which fell behind by more than [STDOUT_CAPACITY]
+/// chunks (a slow Core connection under a lot of output) skips ahead
+/// to the oldest chunk still held and goes on: the terminal is still
+/// running, it is not reported as exited.
+pub async fn next_output(
+  stdout: &mut StdoutReceiver,
+) -> Option<Bytes> {
+  loop {
+    match stdout.recv().await {
+      Ok(bytes) => return Some(bytes),
+      Err(broadcast::error::RecvError::Lagged(skipped)) => {
+        debug!(
+          "Terminal output subscriber fell behind, skipped {skipped} chunks"
+        );
+      }
+      Err(broadcast::error::RecvError::Closed) => return None,
+    }
   }
 }
 
@@ -586,10 +631,9 @@ async fn read_output(
       Ok(n) => {
         let slice = &buf[..n];
         history.push(slice);
-        if let Err(e) = stdout.send(Bytes::copy_from_slice(slice)) {
-          debug!("PTY -> WS channel send error: {e:?}");
-          break;
-        }
+        // Fails only when nobody is subscribed, which is fine: the
+        // output is in the history for whoever connects next.
+        let _ = stdout.send(Bytes::copy_from_slice(slice));
       }
       // EIO: nothing has the terminal open any more, the shell exited.
       Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
@@ -756,7 +800,7 @@ mod tests {
       .unwrap();
 
       for (i, terminal) in terminals.iter().enumerate() {
-        let mut output = terminal.stdout.resubscribe();
+        let mut output = terminal.subscribe().unwrap();
         // The echo of the input shows `$((40 + i))`, not the result.
         terminal
           .stdin
@@ -794,5 +838,102 @@ mod tests {
       }
     });
     runtime.shutdown_timeout(Duration::from_secs(5));
+  }
+
+  /// Waits up to 10 s for `done`.
+  async fn wait_for(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+      while !done() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+      }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+  }
+
+  /// Output nobody is subscribed to goes to the history only: the
+  /// terminal keeps running, and the broadcast holds no chunk. A
+  /// subscriber holds the chunks it didn't read yet, until it reads
+  /// them or is dropped.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn only_subscribers_hold_output() {
+    let target = TerminalTarget::Server { server: None };
+    let terminal = create_terminal(
+      String::from("k5-2-output"),
+      target.clone(),
+      Some(String::from("sh")),
+      TerminalRecreateMode::Always,
+    )
+    .await
+    .unwrap();
+    let history = || {
+      let (a, b) = terminal.history.bytes_parts();
+      String::from_utf8_lossy(&[a, b].concat()).into_owned()
+    };
+    let held = || terminal.stdout.upgrade().unwrap().len();
+
+    // No subscriber.
+    terminal
+      .stdin
+      .send(TerminalStdinMessage::forward(
+        "echo k5-2-a-$((1 + 1))\n".into(),
+      ))
+      .await
+      .unwrap();
+    wait_for("the output in the history", || {
+      history().contains("k5-2-a-2")
+    })
+    .await;
+    assert!(!terminal.cancel.is_cancelled());
+    assert_eq!(held(), 0);
+
+    // A subscriber which doesn't read holds the chunks.
+    let mut output = terminal.subscribe().unwrap();
+    terminal
+      .stdin
+      .send(TerminalStdinMessage::forward(
+        "echo k5-2-b-$((2 + 2))\n".into(),
+      ))
+      .await
+      .unwrap();
+    wait_for("the output in the history", || {
+      history().contains("k5-2-b-4")
+    })
+    .await;
+    wait_for("the output in the broadcast", || held() > 0).await;
+    // Reading them out releases them.
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+      while !seen.contains("k5-2-b-4") {
+        let bytes = next_output(&mut output).await.unwrap();
+        seen.push_str(&String::from_utf8_lossy(&bytes));
+      }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no output | {seen}"));
+    // Dropping it releases the rest.
+    drop(output);
+    assert_eq!(held(), 0);
+    assert!(!terminal.cancel.is_cancelled());
+
+    delete_terminal(&target, "k5-2-output").await;
+  }
+
+  /// A subscriber which fell behind skips ahead to the oldest chunk
+  /// still held and goes on, and sees the end once the output ended
+  /// and it read everything sent.
+  #[tokio::test]
+  async fn a_subscriber_behind_skips_ahead() {
+    let (stdout, _) = broadcast::channel::<Bytes>(2);
+    let mut output = stdout.subscribe();
+    for i in 0..5 {
+      stdout.send(Bytes::from(format!("{i}"))).unwrap();
+    }
+    assert_eq!(next_output(&mut output).await.unwrap(), "3");
+    assert_eq!(next_output(&mut output).await.unwrap(), "4");
+    stdout.send(Bytes::from("5")).unwrap();
+    drop(stdout);
+    assert_eq!(next_output(&mut output).await.unwrap(), "5");
+    assert!(next_output(&mut output).await.is_none());
   }
 }

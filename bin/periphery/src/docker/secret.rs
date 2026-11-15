@@ -16,6 +16,7 @@ use shell_escape::unix::escape;
 use super::{
   DockerClient,
   rotation::{SwarmObject, rotate_swarm_object, service_files},
+  url_path_name,
 };
 
 impl DockerClient {
@@ -47,7 +48,7 @@ impl DockerClient {
   ) -> anyhow::Result<SwarmSecret> {
     self
       .docker
-      .inspect_secret(secret_id)
+      .inspect_secret(url_path_name("secret", secret_id)?)
       .await
       .map(convert_secret)
       .with_context(|| {

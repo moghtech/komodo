@@ -114,6 +114,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
     let Some(StackRun {
       run_directory,
       env_file_path,
+      written_secrets,
     }) = prepare_stack(
       &mut stack,
       repo.as_ref(),
@@ -132,7 +133,13 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
     // goes in the logs rather than returning Err, which would only
     // carry its message and lose the logs of what ran.
 
-    validate_files(&stack, &run_directory, &mut res).await;
+    validate_files(
+      &stack,
+      &run_directory,
+      &written_secrets,
+      &mut res,
+    )
+    .await;
     if !all_logs_success(&res.logs) {
       return Ok(res);
     }

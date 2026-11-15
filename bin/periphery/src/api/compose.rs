@@ -13,7 +13,7 @@ use komodo_client::entities::{
   FileContents, all_logs_success, random_string,
   stack::{AdditionalEnvFile, StackRemoteFileContents},
   to_path_compatible_name,
-  update::Log,
+  update::{Log, file_contents_stage},
 };
 use mogh_resolver::Resolve;
 use periphery_client::api::{DeployStackResponse, compose::*};
@@ -220,6 +220,7 @@ impl Resolve<crate::api::Args> for ComposePull {
       core = args.core,
       stack = &self.stack.name,
       services = format!("{:?}", self.services),
+      write_only = self.write_only,
     )
   )]
   async fn resolve(
@@ -233,6 +234,7 @@ impl Resolve<crate::api::Args> for ComposePull {
       git_token,
       registry_token,
       mut replacers,
+      write_only,
     } = self;
 
     let mut res = ComposePullResponse::default();
@@ -240,6 +242,7 @@ impl Resolve<crate::api::Args> for ComposePull {
     let Some(StackRun {
       run_directory,
       env_file_path,
+      ..
     }) = prepare_stack(
       &mut stack,
       repo.as_ref(),
@@ -272,6 +275,11 @@ impl Resolve<crate::api::Args> for ComposePull {
       }
     }
     if log_missing_files(&res.missing_files, &mut res.logs) {
+      return Ok(res);
+    }
+
+    // The Stack is written, which is all a write only run is for.
+    if write_only {
       return Ok(res);
     }
 
@@ -353,6 +361,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
     let Some(StackRun {
       run_directory,
       env_file_path,
+      written_secrets,
     }) = prepare_stack(
       &mut stack,
       repo.as_ref(),
@@ -371,7 +380,13 @@ impl Resolve<crate::api::Args> for ComposeUp {
     // goes in the logs rather than returning Err, which would only
     // carry its message and lose the logs of what ran.
 
-    validate_files(&stack, &run_directory, &mut res).await;
+    validate_files(
+      &stack,
+      &run_directory,
+      &written_secrets,
+      &mut res,
+    )
+    .await;
     if !all_logs_success(&res.logs) {
       return Ok(res);
     }
@@ -453,7 +468,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       let span = info_span!("GetComposeConfig", command);
       let mut config_log = if wrapped {
         run_komodo_shell_command(
-          "Compose Config",
+          file_contents_stage::COMPOSE_CONFIG,
           command,
           CommandOptions::default().path(run_directory.as_path()),
         )
@@ -461,7 +476,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
         .await
       } else {
         run_komodo_standard_command(
-          "Compose Config",
+          file_contents_stage::COMPOSE_CONFIG,
           command,
           CommandOptions::default().path(run_directory.as_path()),
         )
@@ -688,6 +703,7 @@ impl Resolve<crate::api::Args> for ComposeRun {
     let Some(StackRun {
       run_directory,
       env_file_path,
+      ..
     }) = run.filter(|_| all_logs_success(&res.logs))
     else {
       let failed = res
@@ -1081,6 +1097,59 @@ mod tests {
     assert_eq!(last.stage, "Validate Run Directory");
     assert!(!last.success);
     assert!(!res.deployed);
+  }
+
+  /// A write only ComposePull (the restart of DeployStackIfChanged)
+  /// writes the Stack and stops there: no registry login, no
+  /// `docker compose pull`, whose failure would cancel the restart
+  /// (K3-8). Without it the images are pulled as before.
+  #[tokio::test]
+  async fn write_only_compose_pull_skips_the_image_pull() {
+    let dir = std::env::temp_dir()
+      .join(format!("komodo-write-only-pull-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("compose.yaml"), "services: {}\n")
+      .unwrap();
+    let pull = |write_only| ComposePull {
+      stack: Stack {
+        name: String::from("komodo-k3-8-write-only"),
+        config: StackConfig {
+          files_on_host: true,
+          // Absolute, so it replaces the stack directory.
+          run_directory: dir.display().to_string(),
+          ..Default::default()
+        },
+        ..Default::default()
+      },
+      services: Vec::new(),
+      repo: None,
+      git_token: None,
+      registry_token: None,
+      replacers: Vec::new(),
+      write_only,
+    };
+    let args = crate::api::Args {
+      core: String::from("test"),
+      id: Uuid::new_v4(),
+    };
+    let written = pull(true).resolve(&args).await.unwrap();
+    let pulled = pull(false).resolve(&args).await.unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert!(written.missing_files.is_empty());
+    assert!(all_logs_success(&written.logs), "{:?}", written.logs);
+    assert!(
+      written.logs.iter().all(|log| log.stage != "Compose Pull"),
+      "{:?}",
+      written.logs
+    );
+    // Succeeds or fails with the host's docker, but runs.
+    assert!(
+      pulled.logs.iter().any(|log| log.stage == "Compose Pull"),
+      "{:?}",
+      pulled.logs
+    );
   }
 
   /// ComposeRun shares the preparation: the same failure is the
