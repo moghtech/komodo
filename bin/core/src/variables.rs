@@ -78,18 +78,30 @@ pub fn open_variable_or_redact(variable: &mut Variable) -> bool {
 }
 
 /// Decrypts the value of a variable read from the database.
+///
+/// A variable whose stored value is encrypted is read as secret
+/// ([stored_is_secret]), whatever its flag says: the flag is outside
+/// the value's associated data, so one flipped on the database
+/// (without the key) would otherwise show the value to every user
+/// and in the logs. Only UpdateVariableIsSecret stores it in
+/// plaintext again. Such a value which fails to decrypt is an error,
+/// like a secret one.
 pub fn open_variable(variable: &mut Variable) -> anyhow::Result<()> {
-  match encryption::open(
+  variable.is_secret = stored_is_secret(variable);
+  let value = encryption::open(
     &variable.value,
     VARIABLE_VALUE,
     &variable.name,
-  ) {
-    Ok(value) => variable.value = value.to_string(),
-    Err(e) if variable.is_secret => return Err(e),
-    // A non secret value which only looks encrypted.
-    Err(_) => {}
-  }
+  )?;
+  variable.value = value.to_string();
   Ok(())
+}
+
+/// Whether a variable read from the database (as stored) is secret:
+/// flagged secret, or holding an encrypted value (see
+/// [open_variable]).
+pub fn stored_is_secret(stored: &Variable) -> bool {
+  stored.is_secret || database::encryption::is_sealed(&stored.value)
 }
 
 /// The value of the variable as stored:
@@ -113,17 +125,28 @@ pub struct VariablesAndSecrets {
 
 pub async fn get_variables_and_secrets()
 -> anyhow::Result<VariablesAndSecrets> {
+  let stored = find_collect(&db_client().variables, None, None)
+    .await
+    .context("Failed to query database for variables")?;
+  Ok(variables_and_secrets(stored, core_config().secrets.clone()))
+}
+
+/// The stored variables opened and split into the variables and the
+/// secrets (with the Core config `secrets`): a variable is secret when
+/// [open_variable] reads it so, also when only its stored value is
+/// encrypted, so its value is masked in logs like any secret.
+fn variables_and_secrets(
+  stored: Vec<Variable>,
+  mut secrets: HashMap<String, String>,
+) -> VariablesAndSecrets {
   // A secret which can't be decrypted is left out, so it is never
   // interpolated as the placeholder. Its '[[NAME]]' stays unresolved.
-  let variables = find_collect(&db_client().variables, None, None)
-    .await
-    .context("Failed to query database for variables")?
+  let variables = stored
     .into_iter()
     .filter_map(|mut variable| {
       open_variable_or_redact(&mut variable).then_some(variable)
     })
     .collect::<Vec<_>>();
-  let mut secrets = core_config().secrets.clone();
 
   // extend secrets with secret variables
   secrets.extend(
@@ -139,5 +162,85 @@ pub async fn get_variables_and_secrets()
     .map(|variable| (variable.name, variable.value))
     .collect();
 
-  Ok(VariablesAndSecrets { variables, secrets })
+  VariablesAndSecrets { variables, secrets }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn variable(name: &str, value: &str, is_secret: bool) -> Variable {
+    Variable {
+      name: name.to_string(),
+      value: value.to_string(),
+      is_secret,
+      ..Default::default()
+    }
+  }
+
+  /// K10-10 / D-K4: a variable whose stored value is encrypted is read
+  /// as secret, whatever its flag says (eg. flipped on the database):
+  /// masked for those who can't see secrets, and masked in logs.
+  #[test]
+  fn sealed_values_are_read_as_secret() {
+    encryption::init_test_keys();
+    let sealed =
+      encryption::seal("hunter2", VARIABLE_VALUE, "DB_PASSWORD")
+        .unwrap();
+
+    // Flagged non secret on the database, the value still sealed.
+    let flipped = variable("DB_PASSWORD", &sealed, false);
+    assert!(stored_is_secret(&flipped));
+    let mut read = flipped.clone();
+    open_variable(&mut read).unwrap();
+    assert!(read.is_secret);
+    assert_eq!(read.value, "hunter2");
+
+    // As it was: secret.
+    assert!(stored_is_secret(&variable(
+      "DB_PASSWORD",
+      &sealed,
+      true
+    )));
+    // A plain value: as flagged.
+    let plain = variable("HOST", "example.com", false);
+    assert!(!stored_is_secret(&plain));
+    let mut read = plain.clone();
+    open_variable(&mut read).unwrap();
+    assert!(!read.is_secret);
+    assert_eq!(read.value, "example.com");
+    // Stored before encryption, flagged secret: secret, as it is.
+    let mut read = variable("TOKEN", "abc", true);
+    open_variable(&mut read).unwrap();
+    assert!(read.is_secret);
+    assert_eq!(read.value, "abc");
+
+    // A value sealed for another variable, flagged non secret: secret,
+    // and failing to decrypt, never shown.
+    let mut moved = variable("OTHER", &sealed, false);
+    assert!(!open_variable_or_redact(&mut moved));
+    assert!(moved.is_secret);
+    assert_eq!(moved.value, database::encryption::REDACTED);
+
+    // Interpolation and log masking: among the secrets.
+    let VariablesAndSecrets { variables, secrets } =
+      variables_and_secrets(
+        vec![flipped, plain, variable("OTHER", &sealed, false)],
+        HashMap::new(),
+      );
+    assert_eq!(
+      secrets,
+      HashMap::from([(
+        String::from("DB_PASSWORD"),
+        String::from("hunter2")
+      )])
+    );
+    assert_eq!(
+      variables,
+      HashMap::from([(
+        String::from("HOST"),
+        String::from("example.com")
+      )])
+    );
+  }
 }

@@ -38,11 +38,24 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long connecting to an alert endpoint may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How much of a failed answer's body is read into the send error.
+/// The rest is never read: an endpoint answering an error with an
+/// endless body would otherwise have Core buffer all it can download
+/// in the request timeout (on every retry), then log it and write it
+/// into an Update.
+const ERROR_BODY_LIMIT: usize = 4 * 1024;
+
 /// The http client every endpoint type sends with. reqwest sets no
 /// timeouts by default: a send to an endpoint which accepts the
 /// connection and never answers, or to a firewalled address which
 /// drops the SYNs, would otherwise wait forever (or for the OS's TCP
 /// timeouts).
+///
+/// It follows no redirects: webhook endpoints don't redirect, and
+/// following them (as GET after a 301 / 302 / 303) would let an
+/// endpoint url send Core's requests on to any other address, with
+/// the answer read into the error. A redirect answer is a failed send
+/// instead, which shows its status.
 fn http_client() -> &'static reqwest::Client {
   static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
   CLIENT.get_or_init(|| {
@@ -57,6 +70,7 @@ fn build_http_client(
   reqwest::Client::builder()
     .timeout(timeout)
     .connect_timeout(connect_timeout)
+    .redirect(reqwest::redirect::Policy::none())
     .build()
     .unwrap_or_else(|e| {
       // Only fails when the TLS backend can't be set up,
@@ -537,7 +551,7 @@ async fn send_request(
   request: reqwest::RequestBuilder,
   destination: &str,
 ) -> anyhow::Result<()> {
-  let response = request.send().await.map_err(|e| {
+  let mut response = request.send().await.map_err(|e| {
     url.sanitize_error(
       &format!("Error with request to {destination}"),
       e.without_url(),
@@ -549,8 +563,9 @@ async fn send_request(
     return Ok(());
   }
   let retry_after = retry_after(response.headers());
-  let text = match response.text().await {
-    Ok(text) => url.redact(&text),
+  let text = match read_capped(&mut response, ERROR_BODY_LIMIT).await
+  {
+    Ok((body, cut)) => url.redact_body(&body, cut),
     Err(e) => format!(
       "{:#}",
       url.sanitize_error(
@@ -566,6 +581,24 @@ async fn send_request(
     ),
     retry_after,
   ))
+}
+
+/// Reads the response body up to `limit` bytes, then stops reading.
+/// Whether the body was cut there.
+async fn read_capped(
+  response: &mut reqwest::Response,
+  limit: usize,
+) -> reqwest::Result<(Vec<u8>, bool)> {
+  let mut body = Vec::new();
+  while let Some(chunk) = response.chunk().await? {
+    let room = limit - body.len();
+    if chunk.len() > room {
+      body.extend_from_slice(&chunk[..room]);
+      return Ok((body, true));
+    }
+    body.extend_from_slice(&chunk);
+  }
+  Ok((body, false))
 }
 
 async fn send_custom_alert(
@@ -626,6 +659,30 @@ impl EndpointUrl {
     command::replace_secrets(&text, &self.secret_replacers)
   }
 
+  /// A failed answer's body, read up to [ERROR_BODY_LIMIT]
+  /// ([read_capped]), redacted. A body `cut` there may end in the
+  /// start of the url or of a secret, too short for [Self::redact] to
+  /// find: so it also loses as many chars as the longest of them
+  /// holds, which leaves no part of one.
+  fn redact_body(&self, body: &[u8], cut: bool) -> String {
+    let text = self.redact(&String::from_utf8_lossy(body));
+    if !cut {
+      return text;
+    }
+    let longest = url_targets(&[&self.raw, &self.interpolated])
+      .iter()
+      .map(String::len)
+      .chain(
+        self.secret_replacers.iter().map(|(value, _)| value.len()),
+      )
+      .max()
+      .unwrap_or_default();
+    let keep = text.chars().count().saturating_sub(longest);
+    let mut text = text.chars().take(keep).collect::<String>();
+    text.push_str(" ... (cut)");
+    text
+  }
+
   /// An error sending to the url, redacted, as
   /// `{context}: {error:?}`.
   fn sanitize_error(
@@ -645,6 +702,15 @@ impl EndpointUrl {
 /// may show up on their own (eg. echoed in a response body, or in
 /// the url of a redirect from http to https).
 fn redact_urls(text: &str, urls: &[&str]) -> String {
+  let mut text = text.to_string();
+  for target in url_targets(urls) {
+    text = text.replace(&target, REDACTED_URL);
+  }
+  text
+}
+
+/// What [redact_urls] replaces, longest first.
+fn url_targets(urls: &[&str]) -> Vec<String> {
   let mut targets = Vec::new();
   for url in urls {
     let url = url.trim();
@@ -667,11 +733,7 @@ fn redact_urls(text: &str, urls: &[&str]) -> String {
   // replaced by one of its parts.
   targets.sort_by_key(|target| std::cmp::Reverse(target.len()));
   targets.dedup();
-  let mut text = text.to_string();
-  for target in targets {
-    text = text.replace(&target, REDACTED_URL);
-  }
-  text
+  targets
 }
 
 #[cfg(test)]
@@ -1005,6 +1067,114 @@ mod tests {
     let e = client.post(&url).send().await.unwrap_err();
     assert!(e.is_timeout(), "{e:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
+  }
+
+  /// K4-3: a redirect is a failed send, which shows its status, and
+  /// is never followed.
+  #[tokio::test]
+  async fn redirects_are_not_followed() {
+    let elsewhere = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let location =
+      format!("http://{}/internal", elsewhere.local_addr().unwrap());
+    for status in [
+      "301 Moved Permanently",
+      "302 Found",
+      "307 Temporary Redirect",
+    ] {
+      let response: &'static str = format!(
+        "HTTP/1.1 {status}\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+      )
+      .leak();
+      let (url, request) = endpoint_answering(response).await;
+      let e = destination(DestinationKind::Custom, &url)
+        .send(&test_alert())
+        .await
+        .unwrap_err();
+      let message = format!("{e:#}");
+      assert!(message.contains(status), "{message}");
+      assert!(!is_retryable(&e), "{message}");
+      request.await.unwrap();
+    }
+    assert!(
+      tokio::time::timeout(
+        Duration::from_millis(200),
+        elsewhere.accept()
+      )
+      .await
+      .is_err(),
+      "a redirect was followed"
+    );
+  }
+
+  /// K4-3: an error answer's body is read up to 4 KiB, then the read
+  /// stops, also when the body never ends.
+  #[tokio::test]
+  async fn long_error_bodies_are_cut() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url =
+      format!("http://{}/hook", listener.local_addr().unwrap());
+    let endpoint = tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.unwrap();
+      read_request(&mut socket).await;
+      socket
+        .write_all(
+          b"HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+      // Endless, until the client stops reading.
+      let chunk = [b'x'; 16 * 1024];
+      let mut sent = 0usize;
+      while socket.write_all(&chunk).await.is_ok() {
+        sent += chunk.len();
+        if sent > 512 * 1024 * 1024 {
+          panic!("the client kept reading");
+        }
+      }
+    });
+    let started = Instant::now();
+    let e = destination(DestinationKind::Custom, &url)
+      .send(&test_alert())
+      .await
+      .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let message = format!("{e:#}");
+    assert!(message.contains("500 Internal Server Error"));
+    assert!(message.ends_with(" ... (cut)"), "{}", &message[..200]);
+    assert!(
+      message.len() < ERROR_BODY_LIMIT + 200,
+      "{}",
+      message.len()
+    );
+    tokio::time::timeout(Duration::from_secs(5), endpoint)
+      .await
+      .expect("the client never stopped reading")
+      .unwrap();
+  }
+
+  /// A body cut in the middle of the url (eg. echoed back) keeps no
+  /// part of it: the redaction can't find a partial url.
+  #[test]
+  fn cut_error_bodies_keep_no_part_of_the_url() {
+    let url = endpoint(RAW);
+    let a = "a".repeat(100);
+    let b = "b".repeat(3_000);
+    // The read stopped in the url's secret.
+    assert_eq!(&RAW[44..50], "/XXSEC");
+    let read = format!("{a} {RAW} {b} {}", &RAW[..50]);
+    let text = url.redact_body(read.as_bytes(), true);
+    no_secret(&text);
+    assert!(!text.contains("https://hooks"), "{text}");
+    assert!(!text.contains("XXSE"), "{text}");
+    // The url in full earlier in the body is redacted.
+    assert!(text.starts_with(&format!("{a} {REDACTED_URL} bbb")));
+    assert!(text.ends_with(" ... (cut)"));
+    // Not cut: only redacted.
+    let read = format!("{a} {RAW} {b}");
+    assert_eq!(
+      url.redact_body(read.as_bytes(), false),
+      format!("{a} {REDACTED_URL} {b}")
+    );
   }
 
   #[tokio::test]

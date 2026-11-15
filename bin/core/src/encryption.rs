@@ -13,6 +13,11 @@
 //!   `encryption_key`.
 //! - Values under any other key stop Core from starting,
 //!   rather than leaving secrets it can't read.
+//! - The texts of the Updates, which no sweep reads (the collection
+//!   grows without bound), are rewrapped from the previous keys in the
+//!   background once Core is up ([spawn_update_rewrap]), and by a
+//!   runtime rotation, before replacing the key it keeps and after
+//!   rotating.
 //!
 //! The key can be rotated two ways:
 //!
@@ -35,9 +40,16 @@ use std::{
 
 use anyhow::{Context as _, anyhow};
 use arc_swap::ArcSwap;
-use database::encryption::{
-  Census, EncryptionKeys, FieldId, KeyId, SealedField, SweepReport,
-  census, full_registry, key_id, sweep,
+use database::{
+  bson::Document,
+  encryption::{
+    Census, EncryptionKeys, FieldId, KeyId, SEALED_PREFIX,
+    SealedField, SweepReport, census, full_registry, key_id, sweep,
+    updates::{
+      UpdatesRewrap, rewrap_updates, updates_sealed_outside,
+    },
+  },
+  mungos::mongodb::Collection,
 };
 use mogh_encryption::Key;
 use tokio::sync::Mutex;
@@ -45,7 +57,9 @@ use zeroize::Zeroizing;
 
 pub use database::encryption::fields::*;
 
-use crate::{config::core_config, state::db_client};
+use crate::{
+  config::core_config, helpers::status::bad_request, state::db_client,
+};
 
 /// Swapped as a whole by a rotation. Readers take one snapshot per
 /// operation ([keys]), so a value is always sealed and opened
@@ -88,16 +102,60 @@ pub fn init_test_keys() {
 
 /// Encrypts the value of the field on the document with `doc_key`.
 /// Empty values stay empty.
+///
+/// A value which already looks encrypted (it starts with `enc:v1:`)
+/// is refused as a bad request (`400`), naming the field: the values
+/// sealed here come from requests (a config's secrets and contents,
+/// a Variable, an account token, a client secret, ...), and one in
+/// that form was copied from an encrypted field (eg. one which
+/// failed to decrypt), it is no plaintext to store. Values Core
+/// takes as they are from elsewhere use [seal_any].
 pub fn seal(
   plaintext: &str,
   field: FieldId,
   doc_key: &str,
 ) -> anyhow::Result<String> {
+  if database::encryption::is_sealed(plaintext) {
+    return Err(bad_request(format!(
+      "{field} looks like an already encrypted value (it starts with '{SEALED_PREFIX}'), which can't be stored. Enter the plaintext value."
+    )));
+  }
   keys()
     .seal(plaintext, &field.aad(doc_key))
     .with_context(|| {
       format!("Failed to encrypt {}.{}", field.entity, field.path)
     })
+}
+
+/// [seal] for a value Core takes as it is from elsewhere (eg. a file
+/// read from a repo or a host), which can hold anything: one which
+/// only looks encrypted is encrypted too, rather than refused, and
+/// opens back to that text. Check a value which may be one Core
+/// sealed itself first ([sealed_for]).
+pub fn seal_any(
+  plaintext: &str,
+  field: FieldId,
+  doc_key: &str,
+) -> anyhow::Result<String> {
+  keys()
+    .seal_any(plaintext, &field.aad(doc_key))
+    .with_context(|| {
+      format!("Failed to encrypt {}.{}", field.entity, field.path)
+    })
+}
+
+/// Whether `stored` is a value Core sealed for the field of the
+/// document with `doc_key`: it opens under a configured key with
+/// the field's associated data. A value which only carries the
+/// sealed prefix (eg. a file holding such text, or a value sealed
+/// for another field or document) is not.
+pub fn sealed_for(
+  stored: &str,
+  field: FieldId,
+  doc_key: &str,
+) -> bool {
+  database::encryption::is_sealed(stored)
+    && keys().verify(stored, &field.aad(doc_key)).is_ok()
 }
 
 /// Decrypts the value of the field on the document with `doc_key`.
@@ -113,9 +171,13 @@ pub fn open(
 }
 
 /// The encrypted fields the startup sweep covers: users,
-/// variables, accounts, login providers, the resource config
-/// secrets, the file contents cached on resource infos, and the
-/// environments and file contents written on resource configs.
+/// variables, accounts, login providers, trusted issuers, the
+/// supporter key, the resource config secrets, the file contents
+/// cached on resource infos, a Resource Sync's pending view, and the
+/// environments and file contents written on resource configs. Not
+/// the texts of the Updates ([UPDATE_FIELDS]), sealed where they are
+/// written and rewrapped by a pass of their own after a rotation
+/// ([spawn_update_rewrap], [rewrap_updates_after_rotation]).
 fn fields() -> Vec<SealedField> {
   full_registry()
 }
@@ -177,8 +239,24 @@ pub async fn init() -> anyhow::Result<()> {
 
   let previous = last.into_iter().chain(old).collect::<Vec<_>>();
   let previous_ids = previous.iter().map(key_id).collect::<Vec<_>>();
-  let current =
-    load_current_key(&config.encryption_key, &found, &previous_ids)?;
+  // The Updates are no field of the census (no sweep reads them),
+  // but a key file generated while they hold texts under another key
+  // would leave them unreadable too. Only asked when it would be
+  // generated.
+  let updates_sealed = match &files {
+    Some(files) if !files.current.exists() => {
+      updates_sealed_outside(&updates_collection(), &previous_ids)
+        .await
+        .context("Failed to check the Updates for encrypted texts")?
+    }
+    _ => false,
+  };
+  let current = load_current_key(
+    &config.encryption_key,
+    &found,
+    &previous_ids,
+    updates_sealed,
+  )?;
   let current_id = key_id(&current);
   if last_id == Some(current_id) {
     warn!(
@@ -243,7 +321,7 @@ fn log_previous_keys(
   if let Some(last) = last {
     match census.count_for(last) {
       0 => info!(
-        "No values remain encrypted with 'last_encryption_key' (id {last}), it can be removed from the config."
+        "No values remain encrypted with 'last_encryption_key' (id {last}). Once the texts of the Updates are re-encrypted in the background (logged when done), it can be removed from the config."
       ),
       count => warn!(
         "{count} values remain encrypted with 'last_encryption_key' (id {last}): {}. \
@@ -256,8 +334,9 @@ fn log_previous_keys(
     match census.count_for(old) {
       0 => info!(
         "No values remain encrypted with the previous encryption key (id {old}) \
-        kept at {path:?}. It is only needed to restore database backups taken \
-        before the rotation: delete it once those are no longer needed."
+        kept at {path:?}, but for the texts of Updates being re-encrypted in the \
+        background (logged when done). Then it is only needed to restore database \
+        backups taken before the rotation: delete it once those are no longer needed."
       ),
       count => warn!(
         "{count} values remain encrypted with the previous encryption key (id {old}) \
@@ -375,17 +454,22 @@ enum CurrentKeyPlan {
 }
 
 /// A missing key file is only generated when nothing on the
-/// database needs a key other than a previous one. Otherwise the
-/// key was lost (or the path is wrong), and a new one would leave
+/// database needs a key other than a previous one: neither a value
+/// of the census (`sealed`) nor an Update text (`updates_sealed`:
+/// one is encrypted under a key which is not `previous`). Otherwise
+/// the key was lost (or the path is wrong), and a new one would leave
 /// those values unreadable for good.
 fn plan_current_key(
   file_exists: bool,
   sealed: &BTreeSet<KeyId>,
   previous: &[KeyId],
+  updates_sealed: bool,
 ) -> CurrentKeyPlan {
   if file_exists {
     CurrentKeyPlan::Load
-  } else if sealed.iter().all(|kid| previous.contains(kid)) {
+  } else if !updates_sealed
+    && sealed.iter().all(|kid| previous.contains(kid))
+  {
     CurrentKeyPlan::Generate
   } else {
     CurrentKeyPlan::Refuse
@@ -396,6 +480,7 @@ fn load_current_key(
   spec: &str,
   census: &Census,
   previous: &[KeyId],
+  updates_sealed: bool,
 ) -> anyhow::Result<Key> {
   let spec = spec.trim();
   if spec.is_empty() {
@@ -414,7 +499,12 @@ fn load_current_key(
   }
   let path = Path::new(path);
   let sealed = census.sealed_kids();
-  match plan_current_key(path.exists(), &sealed, previous) {
+  match plan_current_key(
+    path.exists(),
+    &sealed,
+    previous,
+    updates_sealed,
+  ) {
     CurrentKeyPlan::Load => read_key_file(path),
     CurrentKeyPlan::Generate => {
       let (key, generated) = generate_key_file(path)?;
@@ -435,14 +525,20 @@ fn load_current_key(
       Ok(key)
     }
     CurrentKeyPlan::Refuse => {
-      let held = sealed
+      let mut held = sealed
         .iter()
+        .filter(|kid| !previous.contains(kid))
         .map(|kid| format!("{kid} ({})", census.describe(*kid)))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
+      if updates_sealed {
+        held.push(String::from(
+          "the texts of Updates (their tomls and logs)",
+        ));
+      }
+      let held = held.join(", ");
       Err(anyhow!(
         "The 'encryption_key' file {path:?} does not exist, but the database \
-        holds values encrypted with key id(s): {held}. \
+        holds values encrypted with keys which are not configured: {held}. \
         Refusing to generate a new key, which couldn't decrypt them. \
         Restore the key file, or configure the key as 'encryption_key'."
       ))
@@ -465,6 +561,170 @@ fn generate_key_file(path: &Path) -> anyhow::Result<(Key, bool)> {
     }
     Err(e) => Err(e),
   }
+}
+
+// =================
+// = UPDATE TEXTS
+// =================
+
+/// The Updates as raw documents, for the passes over their texts.
+fn updates_collection() -> Collection<Document> {
+  db_client().updates.clone_with_type()
+}
+
+/// How many Updates a pass reads at once. Small: an Update can hold
+/// megabytes of logs.
+const UPDATE_BATCH: usize = 32;
+
+/// How often a running pass over the Updates logs its progress.
+const UPDATE_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Rewraps the Update texts sealed under one of `kids` under the
+/// current key of `keys` (see [database::encryption::updates]).
+/// `label` names the pass in the progress lines, logged every
+/// [UPDATE_PROGRESS_INTERVAL].
+async fn rewrap_update_texts(
+  keys: &EncryptionKeys,
+  kids: &[KeyId],
+  label: &str,
+) -> anyhow::Result<UpdatesRewrap> {
+  let mut logged = Instant::now();
+  rewrap_updates(
+    &updates_collection(),
+    keys,
+    kids,
+    UPDATE_BATCH,
+    |report| {
+      if logged.elapsed() >= UPDATE_PROGRESS_INTERVAL {
+        logged = Instant::now();
+        info!(
+          "{label} | {} texts of {} Updates re-encrypted so far",
+          report.rewrapped_total(),
+          report.documents
+        );
+      }
+    },
+  )
+  .await
+}
+
+/// The ids of the previous keys which Updates may be encrypted
+/// with, for the logs.
+fn ids_list(kids: &[KeyId]) -> String {
+  kids
+    .iter()
+    .map(KeyId::to_string)
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// After a rotation (RotateEncryptionKey): rewraps the Update texts
+/// still under a previous key under the new one, as a step of its
+/// own after the rotation (its Update reports it, see
+/// [rotate_file_key] for the other values). Under the rotation lock,
+/// so no other rotation starts meanwhile. What it leaves (a restart
+/// in between, a write racing it) the next startup ([spawn_update_rewrap])
+/// or the next rotation's prepare step finishes: the previous key is
+/// kept at `.old` until then.
+pub async fn rewrap_updates_after_rotation()
+-> anyhow::Result<UpdatesRewrap> {
+  let _lock = rotation_lock().lock().await;
+  let keys = keys();
+  rewrap_update_texts(
+    &keys,
+    &keys.previous_ids(),
+    "Re-encrypting the Updates after the key rotation",
+  )
+  .await
+}
+
+/// At startup, when previous keys are configured (`last_encryption_key`,
+/// the key kept at `.old`): rewraps the Update texts still under them
+/// under the current key in the background, once Core is up. Reads
+/// open them through the previous key meanwhile. Logs when it starts,
+/// its progress, and when it is done; an error stops it until the
+/// next startup or rotation, which goes on where it stopped.
+pub fn spawn_update_rewrap() {
+  let keys = keys();
+  let previous = keys.previous_ids();
+  if previous.is_empty() {
+    return;
+  }
+  tokio::spawn(async move {
+    // No rotation while this runs: one would replace the key kept at
+    // `.old` only after finishing this pass itself.
+    let _lock = rotation_lock().lock().await;
+    let keys = self::keys();
+    let previous = keys.previous_ids();
+    let current = keys.current_id();
+    info!(
+      "Re-encrypting the texts of the Updates encrypted with previous key id(s) {} under key id {current}, in the background",
+      ids_list(&previous)
+    );
+    match rewrap_update_texts(
+      &keys,
+      &previous,
+      "Re-encrypting the Updates",
+    )
+    .await
+    {
+      Ok(report) => log_update_rewrap(&report, &previous),
+      Err(e) => warn!(
+        "Re-encrypting the texts of the Updates stopped, it goes on at the next startup or key rotation | {e:#}"
+      ),
+    }
+  });
+}
+
+/// The outcome of a background pass over the Updates.
+fn log_update_rewrap(report: &UpdatesRewrap, previous: &[KeyId]) {
+  if report.documents == 0 {
+    info!(
+      "Re-encrypting the Updates done: no Update text is encrypted with previous key id(s) {}",
+      ids_list(previous)
+    );
+    return;
+  }
+  info!(
+    "Re-encrypting the Updates done: {} texts of {} Updates re-encrypted ({})",
+    report.rewrapped_total(),
+    report.documents,
+    UpdatesRewrap::describe(&report.rewrapped)
+  );
+  if report.failed_total() > 0 || report.malformed > 0 {
+    warn!(
+      "{} Update texts failed to decrypt with the key their id names ({}), {} are malformed: left as they are, they show encrypted",
+      report.failed_total(),
+      UpdatesRewrap::describe(&report.failed),
+      report.malformed
+    );
+  }
+}
+
+/// Whether the rotation may replace the key kept at `.old` (id
+/// `old`) as far as the Updates go, given the pass of its prepare
+/// step from the previous keys (`pass`). Done, every text left under
+/// a previous key failed to open even with it (counted in the
+/// report), so no Update needs the key any more. Failed, the Updates
+/// may still need it: refused, saying what is pending.
+fn updates_allow_replacing_old(
+  old: Option<KeyId>,
+  previous: &[KeyId],
+  pass: anyhow::Result<UpdatesRewrap>,
+) -> anyhow::Result<UpdatesRewrap> {
+  pass.map_err(|e| {
+    let kept = old
+      .map(|old| {
+        format!(" The rotation would replace the key kept at '.old' (id {old}).")
+      })
+      .unwrap_or_default();
+    anyhow!(
+      "Updates may still hold texts encrypted with previous key id(s) {}, \
+      and re-encrypting them under the current key failed: {e:#}.{kept} \
+      Retry the rotation once the database is reachable.",
+      ids_list(previous)
+    )
+  })
 }
 
 // =================
@@ -501,7 +761,12 @@ fn generate_key_file(path: &Path) -> anyhow::Result<(Key, bool)> {
 ///
 /// 0. Prepare: sweep the database under the current keys, and
 ///    check nothing remains under a previous key, so K0 is not
-///    needed. Disk: `<path>`=K1, `.old`=K0. Values under K1.
+///    needed. The Update texts, which the sweep doesn't read, still
+///    under K0 (the pass after the rotation to K1 was interrupted)
+///    are rewrapped to K1 too: a text left under K0 then failed to
+///    open even with it, so K0 is not needed for it either; a pass
+///    which fails refuses the rotation ([updates_allow_replacing_old]).
+///    Disk: `<path>`=K1, `.old`=K0. Values under K1.
 ///    Startup: as usual. Then, under the lock: check `<path>`
 ///    still holds K1, there is no `.next`, and `<path>` can be
 ///    replaced (it is not a mount point of its own).
@@ -524,6 +789,16 @@ fn generate_key_file(path: &Path) -> anyhow::Result<(Key, bool)> {
 /// 5. Sweep K1 -> K2, and repeat while values sealed from a key
 ///    snapshot taken before the swap remain under K1. Startup after
 ///    a crash: as for 3.
+/// 6. Rewrap the Update texts K1 -> K2 ([rewrap_updates_after_rotation],
+///    a step of its own the rotation's Update reports). Startup after
+///    a crash, or with texts left by writes racing it: rewrapped in
+///    the background ([spawn_update_rewrap]), K1 being at `.old`; the
+///    next rotation finishes them in its step 0 before replacing it.
+///
+/// Completing an interrupted rotation (`.next` exists) keeps the key
+/// at `<path>` at `.old`, replacing the key there only when no value
+/// of the census needs it. The Updates need not be asked: `.next` is
+/// only written after step 0 rewrapped their texts from that key.
 ///
 /// Every step which can fail (1 - 3) comes before anything is
 /// sealed under K2, so K2 can always be dropped, while K1 must stay
@@ -1199,6 +1474,11 @@ pub struct RotationReport {
   /// The sweep bringing the database under the current key before
   /// rotating (plaintext encrypted, previous keys rotated).
   pub prepared: SweepReport,
+  /// The Update texts brought under the current key before rotating
+  /// (left under a previous key by an earlier rotation). Those under
+  /// the key rotated from are rewrapped after the rotation, as a step
+  /// of its own ([rewrap_updates_after_rotation]).
+  pub prepared_updates: UpdatesRewrap,
   /// Values rewrapped under `to`, by field.
   pub rotated: Vec<(FieldId, u64)>,
   /// The sweeps run after the rotation.
@@ -1303,7 +1583,11 @@ fn rotation_lock() -> &'static Mutex<()> {
 /// crash at each is recovered.
 pub async fn rotate_file_key() -> anyhow::Result<RotationReport> {
   let _lock = rotation_lock().try_lock().map_err(|_| {
-    anyhow!("An encryption key rotation is already in progress")
+    anyhow!(
+      "An encryption key rotation is already in progress, or the texts of \
+      the Updates are being re-encrypted after an earlier one (see the Core \
+      log). Retry once it is done."
+    )
   })?;
 
   let Some(files) =
@@ -1386,6 +1670,22 @@ pub async fn rotate_file_key() -> anyhow::Result<RotationReport> {
       retry.join(" "),
     ));
   }
+  // The Updates aren't in the census: their texts still under a
+  // previous key (the pass after the previous rotation was
+  // interrupted, or hasn't finished since a restart) are rewrapped
+  // now, before the key kept at `.old` is replaced below.
+  let previous = before.previous_ids();
+  let prepared_updates = updates_allow_replacing_old(
+    files.old_id()?,
+    &previous,
+    rewrap_update_texts(
+      &before,
+      &previous,
+      "Re-encrypting the Updates before the key rotation",
+    )
+    .await,
+  )
+  .context("Rotation abandoned, nothing changed")?;
 
   // 1 - 3. The files, under the key files lock, after checking
   //        they still match the keys in use. Nothing is sealed
@@ -1424,6 +1724,7 @@ pub async fn rotate_file_key() -> anyhow::Result<RotationReport> {
     old_key_file: files.old.clone(),
     replaced_old,
     prepared,
+    prepared_updates,
     rotated: fields.iter().map(|field| (field.field, 0)).collect(),
     passes: 0,
     // Until a sweep says otherwise.
@@ -1527,6 +1828,50 @@ mod tests {
     .unwrap();
   }
 
+  /// D-K1: a rotation replaces the key kept at `.old` only once its
+  /// prepare step re-encrypted the Update texts still under a previous
+  /// key; texts which failed to open even with it don't hold it back.
+  /// A pass which failed refuses, naming what is pending.
+  #[test]
+  fn the_kept_key_is_only_replaced_after_the_update_pass() {
+    let old = kid(&Key::generate());
+    let last = kid(&Key::generate());
+    let done = UpdatesRewrap {
+      documents: 3,
+      rewrapped: [(old, 5)].into(),
+      failed: [(old, 1)].into(),
+      ..Default::default()
+    };
+    assert_eq!(
+      updates_allow_replacing_old(
+        Some(old),
+        &[old],
+        Ok(done.clone())
+      )
+      .unwrap(),
+      done
+    );
+    assert_eq!(
+      updates_allow_replacing_old(None, &[], Ok(Default::default()))
+        .unwrap(),
+      UpdatesRewrap::default()
+    );
+    let refused = updates_allow_replacing_old(
+      Some(old),
+      &[last, old],
+      Err(anyhow!("server selection timeout")),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains(&old.to_string()), "{refused}");
+    assert!(refused.contains(&last.to_string()), "{refused}");
+    assert!(
+      refused.contains("server selection timeout"),
+      "{refused}"
+    );
+    assert!(refused.contains("Retry the rotation"), "{refused}");
+  }
+
   #[test]
   fn current_key_is_only_generated_when_nothing_needs_another() {
     let a = Key::generate();
@@ -1537,36 +1882,51 @@ mod tests {
     let under_a_b = BTreeSet::from([kid(&a), kid(&b)]);
 
     assert_eq!(
-      plan_current_key(true, &under_a, &[]),
+      plan_current_key(true, &under_a, &[], false),
+      CurrentKeyPlan::Load
+    );
+    assert_eq!(
+      plan_current_key(true, &none, &[], true),
       CurrentKeyPlan::Load
     );
     // Fresh install.
     assert_eq!(
-      plan_current_key(false, &none, &[]),
+      plan_current_key(false, &none, &[], false),
       CurrentKeyPlan::Generate
     );
-    // Rotation: the old key file was moved to 'last_encryption_key'.
+    // Rotation: the old key file was moved to 'last_encryption_key'
+    // (the Updates' texts are under it too, or plaintext).
     assert_eq!(
-      plan_current_key(false, &under_a, &[kid(&a)]),
+      plan_current_key(false, &under_a, &[kid(&a)], false),
       CurrentKeyPlan::Generate
     );
     // Several previous keys: every sealed kid is one of them.
     assert_eq!(
-      plan_current_key(false, &under_a_b, &[kid(&b), kid(&a)]),
+      plan_current_key(false, &under_a_b, &[kid(&b), kid(&a)], false),
       CurrentKeyPlan::Generate
     );
     // Lost key file.
     assert_eq!(
-      plan_current_key(false, &under_a, &[]),
+      plan_current_key(false, &under_a, &[], false),
       CurrentKeyPlan::Refuse
     );
     assert_eq!(
-      plan_current_key(false, &under_a, &[kid(&b)]),
+      plan_current_key(false, &under_a, &[kid(&b)], false),
       CurrentKeyPlan::Refuse
     );
     // One sealed kid is not a previous key.
     assert_eq!(
-      plan_current_key(false, &under_a_b, &[kid(&a), kid(&c)]),
+      plan_current_key(false, &under_a_b, &[kid(&a), kid(&c)], false),
+      CurrentKeyPlan::Refuse
+    );
+    // Only Updates hold texts under a key which is not a previous
+    // one (eg. every other value was removed): lost too (D-K1).
+    assert_eq!(
+      plan_current_key(false, &none, &[], true),
+      CurrentKeyPlan::Refuse
+    );
+    assert_eq!(
+      plan_current_key(false, &under_a, &[kid(&a)], true),
       CurrentKeyPlan::Refuse
     );
   }
@@ -2631,6 +2991,37 @@ mod tests {
       }],
     };
     assert!(remaining_values(&only_new, k2, k1, None).is_empty());
+  }
+
+  /// A value in the encrypted form sent to be stored is a bad
+  /// request (`400`, not a hidden `500`), naming the field, without
+  /// echoing the value. [seal_any] seals it.
+  #[test]
+  fn sealing_an_encrypted_looking_value_is_a_bad_request() {
+    use crate::helpers::status::marked_status;
+    init_test_keys();
+    let value = "enc:v1:0123456789abcdef:AA:AA:AA:AA";
+    let e = seal(value, STACK_ENVIRONMENT, "id").unwrap_err();
+    let message = format!("{e:#}");
+    assert!(
+      message.contains("Stack.config.environment"),
+      "{message}"
+    );
+    assert!(message.contains("already encrypted value"), "{message}");
+    assert!(!message.contains("0123456789abcdef"), "{message}");
+    assert_eq!(
+      marked_status(e.context("Failed to update Stack").into())
+        .status,
+      mogh_error::StatusCode::BAD_REQUEST
+    );
+    let sealed = seal_any(value, STACK_ENVIRONMENT, "id").unwrap();
+    assert_eq!(
+      open(&sealed, STACK_ENVIRONMENT, "id").unwrap().as_str(),
+      value
+    );
+    assert!(sealed_for(&sealed, STACK_ENVIRONMENT, "id"));
+    assert!(!sealed_for(&sealed, STACK_ENVIRONMENT, "other"));
+    assert!(!sealed_for(value, STACK_ENVIRONMENT, "id"));
   }
 
   #[test]

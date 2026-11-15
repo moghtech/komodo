@@ -41,6 +41,12 @@ async fn app() -> anyhow::Result<()> {
   async {
     info!("Komodo Core version: v{}", env!("CARGO_PKG_VERSION"));
 
+    // Login provider urls carrying credentials are refused over the
+    // auth api, and here for the Core config: before the config is
+    // logged below.
+    auth::check_static_provider_urls(&config.oidc)
+      .context("[FATAL] Invalid OIDC config")?;
+
     match (
       config.pretty_startup_config,
       config.unsafe_unsanitized_startup_config,
@@ -50,15 +56,20 @@ async fn app() -> anyhow::Result<()> {
       (false, true) => info!("{:?}", config),
       (false, false) => info!("{:?}", config.sanitized()),
     }
+    // Loaded before the logger (the config sets it up).
+    config::log_unknown_config_keys();
 
-    // Setting zero for max attempts would refuse every
-    // authentication attempt, locking the instance out.
-    if config.auth_rate_limit_max_attempts < 1 {
-      return Err(anyhow::Error::msg(
-        "[FATAL] Invalid 'auth_rate_limit_max_attempts' config: must be at \
-         least 1 (use 'auth_rate_limit_disabled' to turn the \
-         limiter off)",
-      ));
+    // Zero max attempts would refuse every authentication attempt,
+    // locking the instance out. A zero window turns the limiter off
+    // while the config says it is on: warned about.
+    if let Some(warning) = auth::check_auth_rate_limit(
+      config.auth_rate_limit_disabled,
+      config.auth_rate_limit_max_attempts,
+      config.auth_rate_limit_window_seconds,
+    )
+    .context("[FATAL] Invalid 'auth_rate_limit_max_attempts' config")?
+    {
+      warn!("{warning}");
     }
 
     // The session store would hold a single session,
@@ -71,6 +82,7 @@ async fn app() -> anyhow::Result<()> {
 
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", core_keys().load().public);
+    resolve_interrupted_core_key_rotation();
 
     if config::example_webhook_secret_dropped() {
       error!(
@@ -103,15 +115,13 @@ async fn app() -> anyhow::Result<()> {
       .context("[FATAL] Invalid 'jwt_secret'")?;
 
     // The tolerance is the replay window of a captured signed
-    // request as much as the clock skew allowed.
-    if config.signed_request_timestamp_tolerance_ms
-      > auth::replay::MAX_TIMESTAMP_TOLERANCE_MS
-    {
-      return Err(anyhow!(
-        "[FATAL] Invalid 'signed_request_timestamp_tolerance_ms' config: at most {} (a minute)",
-        auth::replay::MAX_TIMESTAMP_TOLERANCE_MS
-      ));
-    }
+    // request as much as the clock skew allowed: at most a minute.
+    mogh_auth_server::replay::check_timestamp_tolerance(
+      &auth::KomodoAuthImpl,
+    )
+    .context(
+      "[FATAL] Invalid 'signed_request_timestamp_tolerance_ms' config",
+    )?;
     // The hosts requests signed with a signing key are accepted for
     // ('host' and 'extra_hosts'): one no host can be read from only
     // shows once clients sign requests for it (refused, 401).
@@ -174,6 +184,15 @@ async fn app() -> anyhow::Result<()> {
       startup::run_startup_actions().await;
     }
   });
+  tokio::spawn({
+    // The texts of Updates still encrypted with a previous key,
+    // re-encrypted in the background once Core is up.
+    let handle = handle.clone();
+    async move {
+      handle.listening().await;
+      encryption::spawn_update_rewrap();
+    }
+  });
 
   mogh_server::serve_app(api::app(), config, handle).await
 }
@@ -188,6 +207,27 @@ fn main() -> anyhow::Result<()> {
     .enable_all()
     .build()?
     .block_on(run())
+}
+
+/// Resolves a Core key rotation (RotateCoreKeys) a restart
+/// interrupted: Core runs on whichever key its key file holds, which
+/// every Periphery accepts (see [helpers::core_key_rotation]).
+fn resolve_interrupted_core_key_rotation() {
+  use helpers::core_key_rotation::{
+    InterruptedRotation, resolve_interrupted_rotation,
+  };
+  match resolve_interrupted_rotation(core_keys()) {
+    Ok(InterruptedRotation::None) => {}
+    Ok(InterruptedRotation::Committed) => warn!(
+      "A Core key rotation was interrupted after Core switched to its new key: removed the previous key. The Peripheries which prepared the rotation accept the new key, and drop the previous one at Core's first login"
+    ),
+    Ok(InterruptedRotation::Aborted) => warn!(
+      "A Core key rotation was interrupted before Core switched keys: aborted it, Core keeps its key, which every Periphery accepts. Run RotateCoreKeys again to rotate it"
+    ),
+    Err(e) => warn!(
+      "Failed to resolve an interrupted Core key rotation (RotateCoreKeys finishes it) | {e:#}"
+    ),
+  }
 }
 
 async fn run() -> anyhow::Result<()> {
