@@ -338,6 +338,61 @@ mod tests {
     CliArgs::command().debug_assert();
   }
 
+  /// mogh_pki's key subcommands say nothing of what the keys are
+  /// for: `km key` says they are Core - Periphery keys.
+  #[test]
+  fn key_help_names_core_periphery_keys() {
+    let cli = CliArgs::command();
+    let key = cli.find_subcommand("key").unwrap();
+    let about = key.get_about().unwrap().to_string();
+    assert!(about.contains("Core - Periphery"), "{about}");
+  }
+
+  /// `km key compute` reads the private key from stdin (`-`, the
+  /// default) or a key file (`file:<path>`), as its help says: the
+  /// key itself as the argument is refused (mogh_pki 4.1, D-L13;
+  /// it was used, visible in the process list and the shell
+  /// history), the error naming no part of it.
+  #[tokio::test]
+  async fn key_compute_refuses_the_key_on_the_command_line() {
+    let cli = CliArgs::command();
+    let compute = cli
+      .find_subcommand("key")
+      .and_then(|key| key.find_subcommand("compute"))
+      .unwrap();
+    let help = compute
+      .get_arguments()
+      .find(|arg| arg.get_id() == "private_key")
+      .and_then(|arg| arg.get_help())
+      .unwrap()
+      .to_string();
+    for says in ["`-`", "stdin", "`file:", "refused"] {
+      assert!(help.contains(says), "{help}");
+    }
+    let compute = async |argument: &str| {
+      let args =
+        CliArgs::try_parse_from(["km", "key", "compute", argument])
+          .unwrap();
+      let Command::Key { command } = &args.command else {
+        unreachable!()
+      };
+      mogh_pki::cli::handle(command, mogh_pki::PkiKind::Mutual).await
+    };
+    let keys =
+      mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Mutual)
+        .unwrap();
+    let e = compute(keys.private.as_str()).await.unwrap_err();
+    let e = format!("{e:#} | {e:?}");
+    assert!(e.contains("isn't taken on the command line"), "{e}");
+    assert!(!e.contains(keys.private.as_str()), "{e}");
+    // A key file is read.
+    let file = std::env::temp_dir()
+      .join(format!("km-key-compute-{}.key", std::process::id()));
+    std::fs::write(&file, keys.private.as_str()).unwrap();
+    compute(&format!("file:{}", file.display())).await.unwrap();
+    let _ = std::fs::remove_file(&file);
+  }
+
   fn profiles(
     profiles: serde_json::Value,
   ) -> serde_json::Map<String, serde_json::Value> {
@@ -442,5 +497,47 @@ mod tests {
       panic!("not a variable update: {:?}", args.command);
     };
     assert_eq!(value, "-");
+  }
+
+  /// `km database restore / copy` index the target unless told
+  /// `--index false` / `-i false`. `--index` alone means true, as
+  /// before.
+  #[test]
+  fn database_index_can_be_turned_off() {
+    let index = |args: &[&str]| {
+      let args = CliArgs::try_parse_from(
+        ["km", "database"].iter().chain(args).copied(),
+      )?;
+      match args.command {
+        Command::Database {
+          command:
+            DatabaseCommand::Restore { index, .. }
+            | DatabaseCommand::Copy { index, .. },
+        } => Ok::<_, clap::Error>(index),
+        command => panic!("not a restore / copy: {command:?}"),
+      }
+    };
+    for command in ["restore", "copy"] {
+      assert!(index(&[command, "-y"]).unwrap(), "{command}");
+      for off in [
+        &["--index", "false"][..],
+        &["--index=false"],
+        &["-i", "false"],
+        &["-i=false"],
+      ] {
+        let args = [&[command, "-y"][..], off].concat();
+        assert!(!index(&args).unwrap(), "{args:?}");
+      }
+      for on in [
+        &["--index", "true"][..],
+        &["-i", "true"],
+        &["--index"],
+        &["-i"],
+      ] {
+        let args = [&[command][..], on, &["-y"]].concat();
+        assert!(index(&args).unwrap(), "{args:?}");
+      }
+      assert!(index(&[command, "--index", "maybe"]).is_err());
+    }
   }
 }

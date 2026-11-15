@@ -1,6 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use colored::Colorize;
 use database::mungos::mongodb::bson::{Document, doc};
 use komodo_client::entities::config::cli::args::database::DatabaseCommand;
@@ -63,22 +63,41 @@ async fn backup(yes: bool) -> anyhow::Result<()> {
   crate::command::wait_for_enter("start backup", yes)?;
 
   crate::unfinished(
-    "The backup is unfinished: its folder isn't marked complete, so restore and prune skip it.",
+    "The backup is unfinished: its folder isn't marked complete, so restore skips it and prune counts it as a failed backup.",
   );
 
-  let db = database::init(&config.database).await?;
-
-  database::utils::backup(&db, &config.backups_folder).await?;
-
-  // Early return if backup pruning disabled
-  if config.max_backups == 0 {
-    return Ok(());
+  let backup = async {
+    let db = database::init(&config.database).await?;
+    database::utils::backup(&db, &config.backups_folder).await
   }
+  .await;
 
-  // Know that new backup was taken successfully at this point,
-  // safe to prune old backup folders
+  prune_after_backup(backup, config.max_backups, prune_inner).await
+}
 
-  prune_inner().await
+/// Prunes after the backup, a failed one too (K9-4): a backup failing
+/// every night leaves a failed folder each time, which only a prune
+/// caps ([database::utils::prune_plan]). The prune never removes
+/// a complete backup a failed one would have replaced: failed backups
+/// don't count towards the complete ones kept. Answers the backup's
+/// result, after the prune.
+async fn prune_after_backup(
+  backup: anyhow::Result<()>,
+  max_backups: u16,
+  prune: impl AsyncFnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+  // Backup pruning disabled.
+  if max_backups == 0 {
+    return backup;
+  }
+  if let Err(e) = &backup {
+    warn!(
+      "The backup failed, pruning the backups folder anyway | {e:#}"
+    );
+  }
+  let pruned = prune().await;
+  backup?;
+  pruned
 }
 
 async fn restore(
@@ -111,43 +130,33 @@ async fn restore(
     " - Backups Folder".dimmed(),
     config.backups_folder
   );
-  let restore_folder = match restore_folder {
-    Some(restore_folder) => {
-      println!(
-        "{}: {restore_folder:?}",
-        " - Restore Folder".dimmed()
-      );
-      let marker = config
-        .backups_folder
-        .join(restore_folder)
-        .join(database::utils::COMPLETE_MARKER);
-      if !tokio::fs::try_exists(marker).await.unwrap_or(false) {
-        println!(
-          "{}: {restore_folder:?} isn't marked complete: the backup failed or was stopped \
-          half way (or was taken before backups were marked complete), so it may hold \
-          only some of the collections",
-          "WARN".yellow()
-        );
-      }
-      restore_folder.to_path_buf()
+  // Picked by the database lib, the one place restores pick it, and
+  // shown before the confirmation, which is the moment to call off a
+  // restore of an incomplete backup.
+  let picked = database::utils::pick_restore_folder(
+    &config.backups_folder,
+    restore_folder,
+  )
+  .await?;
+  println!(
+    "{}: {:?}{}",
+    " - Restore Folder".dimmed(),
+    picked.path,
+    if restore_folder.is_none() {
+      " (the newest complete backup)"
+    } else {
+      ""
     }
-    None => {
-      let folders =
-        database::utils::backup_folders(&config.backups_folder)
-          .await?;
-      let Some(latest) =
-        folders.iter().rev().find(|folder| folder.complete)
-      else {
-        return Err(no_complete_backup(&folders));
-      };
-      let latest = folder_name(latest);
-      println!(
-        "{}: {latest} (the newest complete backup)",
-        " - Restore Folder".dimmed(),
-      );
-      PathBuf::from(latest)
-    }
-  };
+  );
+  if !picked.complete {
+    println!(
+      "{}: {:?} isn't marked complete: the backup failed or was stopped half way \
+      (or was taken before backups were marked complete, in v2.4), so it may hold \
+      only some of the collections",
+      "WARN".yellow(),
+      picked.path
+    );
+  }
 
   crate::command::wait_for_enter("start restore", yes)?;
 
@@ -162,39 +171,8 @@ async fn restore(
     database::init(&config.database_target).await?
   };
 
-  database::utils::restore(
-    &db,
-    &config.backups_folder,
-    Some(&restore_folder),
-  )
-  .await
-}
-
-/// The error of a restore without a given folder, when there is no
-/// complete backup to restore.
-fn no_complete_backup(
-  folders: &[database::utils::BackupFolder],
-) -> anyhow::Error {
-  let backups_folder = &cli_config().backups_folder;
-  match folders.last() {
-    Some(newest) => anyhow!(
-      "No backup in {backups_folder:?} is marked complete. The newest backup folder, '{}', \
-      failed or was stopped half way (or was taken before backups were marked complete). \
-      Pass `--restore-folder {}` to restore it anyway",
-      folder_name(newest),
-      folder_name(newest),
-    ),
-    None => anyhow!("No backups found in {backups_folder:?}"),
-  }
-}
-
-/// The name of a backup folder (its dated directory name).
-fn folder_name(folder: &database::utils::BackupFolder) -> String {
-  folder
-    .path
-    .file_name()
-    .map(|name| name.to_string_lossy().into_owned())
-    .unwrap_or_else(|| folder.path.display().to_string())
+  database::utils::restore(&db, &config.backups_folder, &picked.path)
+    .await
 }
 
 async fn prune(yes: bool) -> anyhow::Result<()> {
@@ -238,9 +216,11 @@ async fn prune(yes: bool) -> anyhow::Result<()> {
   prune_inner().await
 }
 
-/// Keeps the newest `max_backups` complete backups, see
-/// [database::utils::prune_plan]: only dated backup folders count,
-/// incomplete ones (a failed backup) don't.
+/// Keeps the newest `max_backups` complete backups and the newest
+/// `max_backups` failed ones, see [database::utils::prune_plan]: only
+/// dated backup folders count, failed ones never push a complete one
+/// out, and backups made before v2.4 (no marker) go only once
+/// `max_backups` complete ones are newer.
 async fn prune_inner() -> anyhow::Result<()> {
   let config = cli_config();
 
@@ -378,4 +358,33 @@ async fn v1_downgrade(yes: bool) -> anyhow::Result<()> {
   );
 
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use std::cell::Cell;
+
+  use super::*;
+
+  /// The prune runs after a failed backup too (it didn't: the
+  /// backup's error returned first), and the backup's error is what
+  /// km answers. Pruning disabled: no prune either way.
+  #[tokio::test]
+  async fn a_failed_backup_is_pruned_after_too() {
+    let prunes = Cell::new(0);
+    let prune = async || {
+      prunes.set(prunes.get() + 1);
+      Ok(())
+    };
+    let failed = || Err(anyhow::anyhow!("Failed to backup Update"));
+    let e =
+      prune_after_backup(failed(), 14, prune).await.unwrap_err();
+    assert_eq!(e.to_string(), "Failed to backup Update");
+    assert_eq!(prunes.get(), 1);
+    prune_after_backup(Ok(()), 14, prune).await.unwrap();
+    assert_eq!(prunes.get(), 2);
+    prune_after_backup(failed(), 0, prune).await.unwrap_err();
+    prune_after_backup(Ok(()), 0, prune).await.unwrap();
+    assert_eq!(prunes.get(), 2);
+  }
 }

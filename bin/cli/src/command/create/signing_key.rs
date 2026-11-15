@@ -20,12 +20,7 @@ pub async fn create(
     use_api,
   }: &CreateSigningKey,
 ) -> anyhow::Result<()> {
-  let expires = if let Some(expires_days) = expires {
-    // now + expires in ms
-    komodo_timestamp() + expires_days * 24 * 60 * 60 * 1000
-  } else {
-    0
-  };
+  let expires = super::expires_at(*expires)?;
 
   // The public key of a pair kept elsewhere, read like Core reads a
   // public key: inline (pem or base64 spki) or `file:/path`. An
@@ -221,11 +216,18 @@ mod tests {
   }
 
   /// Names are refused like the auth server's `CreateSigningKey`
-  /// refuses them (over 200 characters).
+  /// refuses them (over 200 characters, control characters).
   #[test]
   fn names_are_validated_like_the_auth_servers() {
     let max = mogh_auth_server::validations::MAX_API_KEY_NAME_LENGTH;
-    for name in ["x".repeat(max), "x".repeat(max + 1)] {
+    for name in [
+      "x".repeat(max),
+      "x".repeat(max + 1),
+      String::from("ci\n"),
+      String::from("\u{1b}[2J"),
+      String::from("ci\r\nkey"),
+      String::from("ci key ✓"),
+    ] {
       assert_eq!(
         new_signing_key(
           name.clone(),
@@ -236,9 +238,17 @@ mod tests {
         .is_ok(),
         mogh_auth_server::validations::validate_api_key_name(&name)
           .is_ok(),
-        "{} characters",
-        name.chars().count()
+        "{name:?}"
       );
     }
+    assert!(
+      new_signing_key(
+        String::from("ci\n"),
+        String::from("user-id"),
+        0,
+        None
+      )
+      .is_err()
+    );
   }
 }

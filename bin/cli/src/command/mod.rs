@@ -38,25 +38,47 @@ async fn komodo_client() -> anyhow::Result<&'static KomodoClient> {
     OnceCell::const_new();
   KOMODO_CLIENT
     .get_or_try_init(|| async {
-      let config = cli_config();
-      let client = match credentials().await? {
-        CliCredentials::SigningKey(private_key) => {
-          KomodoClient::new_with_signing_key(
-            &config.host,
-            &private_key,
-          )
-          .context(
-            "Invalid signing key: expected the private key of a signing key \
-            (an Ed25519 key, pkcs8 pem or base64 der), or `file:/path/to/key`",
-          )?
-        }
-        CliCredentials::ApiKey { key, secret } => {
-          KomodoClient::new(&config.host, key, secret)
-        }
-      };
-      client.with_healthcheck().await
+      new_client(&cli_config().host, credentials().await?)?
+        .with_healthcheck()
+        .await
     })
     .await
+}
+
+/// The client for Core at `host`. The host is checked first: a
+/// signing key client fails on an address it can't sign requests for
+/// too, which would read as a bad key under the key's error.
+fn new_client(
+  host: &str,
+  credentials: CliCredentials,
+) -> anyhow::Result<KomodoClient> {
+  if host.trim().is_empty() {
+    return Err(anyhow!(
+      "No host configured: set `host` in the config, KOMODO_CLI_HOST, or pass `--host` \
+      (eg. https://komodo.example.com)"
+    ));
+  }
+  match credentials {
+    CliCredentials::SigningKey(private_key) => {
+      // Credentials in the host (`user:password@`) are refused, and
+      // left out of the error.
+      mogh_auth_client::signature::url_host(host).with_context(
+        || {
+          format!(
+            "Invalid host '{}' to sign requests for: expected eg. https://komodo.example.com",
+            mogh_logger::redact_url_credentials(host)
+          )
+        },
+      )?;
+      KomodoClient::new_with_signing_key(host, &private_key).context(
+        "Invalid signing key: expected the private key of a signing key \
+        (an Ed25519 key, pkcs8 pem or base64 der), or `file:/path/to/key`",
+      )
+    }
+    CliCredentials::ApiKey { key, secret } => {
+      Ok(KomodoClient::new(host, key, secret))
+    }
+  }
 }
 
 /// What km authenticates with.
@@ -407,6 +429,58 @@ mod tests {
     assert_eq!(
       sanitize_uri("mongodb://mongo:27017"),
       "mongodb://mongo:27017"
+    );
+  }
+
+  /// A host the client can't sign requests for is reported as a bad
+  /// host, not as a bad signing key, and a missing one as missing.
+  #[test]
+  fn bad_hosts_are_not_blamed_on_the_key() {
+    let private_key = || {
+      CliCredentials::SigningKey(
+        mogh_pki::EncodedKeyPair::generate(
+          mogh_pki::PkiKind::Signature,
+        )
+        .unwrap()
+        .private
+        .into_inner(),
+      )
+    };
+    let error = |host: &str, credentials| {
+      format!("{:#}", new_client(host, credentials).err().unwrap())
+    };
+    for host in [
+      "komodo.example.com",
+      "ftp://komodo.example.com",
+      "https://admin:hunter2@komodo.example.com",
+    ] {
+      let e = error(host, private_key());
+      assert!(e.starts_with("Invalid host"), "{e}");
+      assert!(!e.contains("signing key"), "{e}");
+      assert!(!e.contains("hunter2"), "{e}");
+    }
+    for credentials in [
+      private_key(),
+      CliCredentials::ApiKey {
+        key: String::from("K_k_K"),
+        secret: String::from("S_s_S"),
+      },
+    ] {
+      let e = error(" ", credentials);
+      assert!(e.starts_with("No host configured"), "{e}");
+    }
+    // A good host and a bad key: the key is to blame.
+    let e = error(
+      "https://komodo.example.com",
+      CliCredentials::SigningKey(String::from(
+        "-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----",
+      )),
+    );
+    assert!(e.starts_with("Invalid signing key"), "{e}");
+    assert!(
+      new_client("https://komodo.example.com/", private_key())
+        .unwrap()
+        .uses_signing_key()
     );
   }
 

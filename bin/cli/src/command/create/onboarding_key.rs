@@ -1,7 +1,5 @@
 use anyhow::Context as _;
-use komodo_client::entities::{
-  config::cli::args::create::CreateOnboardingKey, komodo_timestamp,
-};
+use komodo_client::entities::config::cli::args::create::CreateOnboardingKey;
 
 pub async fn create(
   CreateOnboardingKey {
@@ -14,12 +12,7 @@ pub async fn create(
     create_builder,
   }: &CreateOnboardingKey,
 ) -> anyhow::Result<()> {
-  let expires = if let Some(expires_days) = expires {
-    // now + expires in ms
-    komodo_timestamp() + expires_days * 24 * 60 * 60 * 1000
-  } else {
-    0
-  };
+  let expires = super::expires_at(*expires)?;
 
   let private_key = private_key
     .as_deref()

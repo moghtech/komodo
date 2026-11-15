@@ -17,10 +17,19 @@ komodo_client = { workspace = true, features = ["cli"] }
 mogh_secret_file = { workspace = true, features = ["write"] }
 mogh_encryption.workspace = true
 mogh_pki.workspace = true
+# The host a signing key client signs for (`url_host`), checked
+# before the client is made.
+mogh_auth_client.workspace = true
+# The validator of mogh_auth_server's api key name rule.
+mogh_validations.workspace = true
 database.workspace = true
 mogh_config.workspace = true
 mogh_logger = { workspace = true, features = ["init"] }
+# The redaction of serde's messages (as mogh_config reads a config
+# with it), and the env file grammar.
+mogh_env_parser.workspace = true
 # external
+serde_path_to_error.workspace = true
 futures-util.workspace = true
 comfy-table.workspace = true
 tokio-util.workspace = true

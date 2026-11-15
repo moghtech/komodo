@@ -18,12 +18,7 @@ pub async fn create(
     use_api,
   }: &CreateApiKey,
 ) -> anyhow::Result<()> {
-  let expires = if let Some(expires_days) = expires {
-    // now + expires in ms
-    komodo_timestamp() + expires_days * 24 * 60 * 60 * 1000
-  } else {
-    0
-  };
+  let expires = super::expires_at(*expires)?;
 
   if *use_api {
     // USE API
@@ -124,19 +119,19 @@ fn new_api_key(
 /// `MAX_API_KEY_NAME_LENGTH`, which its `CreateApiKey` enforces.
 const MAX_API_KEY_NAME_LENGTH: usize = 200;
 
-/// The rule of mogh_auth_server's `validate_api_key_name`, which
-/// `CreateApiKey` and `CreateSigningKey` run (the tests compare
-/// them).
+/// mogh_auth_server's `validate_api_key_name`, which `CreateApiKey`
+/// and `CreateSigningKey` run, with the same validator (the tests
+/// compare them): at most [MAX_API_KEY_NAME_LENGTH] characters, and
+/// no control characters (a line break or an escape sequence would
+/// reach Core's key audit logs and the key tables). The error names
+/// what is wrong, never the name.
 pub(super) fn validate_api_key_name(
   name: &str,
 ) -> anyhow::Result<()> {
-  let length = name.chars().count();
-  if length > MAX_API_KEY_NAME_LENGTH {
-    return Err(anyhow!(
-      "The api key name is {length} characters, more than the {MAX_API_KEY_NAME_LENGTH} allowed"
-    ));
-  }
-  Ok(())
+  mogh_validations::StringValidator::default()
+    .max_length(MAX_API_KEY_NAME_LENGTH)
+    .validate(name)
+    .context("Failed to validate api key name")
 }
 
 struct ApiKeyParts {
@@ -219,7 +214,7 @@ mod tests {
   }
 
   /// Names are refused like the auth server's `CreateApiKey` refuses
-  /// them (over 200 characters).
+  /// them (over 200 characters, control characters).
   #[test]
   fn names_are_validated_like_the_auth_servers() {
     let max = mogh_auth_server::validations::MAX_API_KEY_NAME_LENGTH;
@@ -231,14 +226,30 @@ mod tests {
       "x".repeat(max + 1),
       "é".repeat(max),
       "é".repeat(max + 1),
+      String::from("ci\n"),
+      String::from("\u{1b}[2J"),
+      String::from("ci\tkey"),
+      String::from("ci\u{7f}"),
+      String::from("ci key ✓"),
     ] {
       assert_eq!(
         new_api_key(name.clone(), String::from("user-id"), 0).is_ok(),
         mogh_auth_server::validations::validate_api_key_name(&name)
           .is_ok(),
-        "{} characters",
-        name.chars().count()
+        "{name:?}"
       );
     }
+    // Refused, without repeating the name.
+    let e = format!(
+      "{:#}",
+      new_api_key(
+        String::from("ci\u{1b}[2J"),
+        String::from("user-id"),
+        0
+      )
+      .unwrap_err()
+    );
+    assert!(e.contains("Control character"), "{e}");
+    assert!(!e.contains("[2J"), "{e}");
   }
 }

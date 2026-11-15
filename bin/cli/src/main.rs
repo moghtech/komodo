@@ -103,13 +103,19 @@ async fn run() -> anyhow::Result<()> {
   let mut interrupt_signal = signal(SignalKind::interrupt())?;
   tokio::select! {
     res = tokio::spawn(app()) => match res {
+      // The whole chain: Core's reason for refusing a request, the
+      // network / TLS cause of a failed connection are its sources.
+      // No source km can print holds a secret value: the errors of
+      // the secret sources, keys and parsers km reads them with
+      // never repeat one (see `parse_update`, and the database
+      // lib's `redact_uri_parse_error`).
       Ok(Err(e)) => {
-        eprintln!("{}: {e}", "ERROR".red());
+        eprintln!("{}: {e:#}", "ERROR".red());
         flush_traces().await;
         std::process::exit(1)
       }
       Err(e) => {
-        eprintln!("{}: {e}", "ERROR".red());
+        eprintln!("{}: {e:#}", "ERROR".red());
         flush_traces().await;
         std::process::exit(1)
       },

@@ -6,7 +6,7 @@ use komodo_client::{
   DEFAULT_POLL_TIMEOUT,
   api::execute::{
     BatchExecutionResponse, BatchExecutionResponseItem,
-    CreateSwarmSecret, Execution, RotateSwarmSecret,
+    CreateSwarmSecret, Execution, RotateSwarmSecret, RunStackService,
   },
   entities::update::Update,
 };
@@ -32,7 +32,8 @@ pub async fn handle(
   println!("\n{}: Execution", "Mode".dimmed());
 
   // Before the confirmation, which reads stdin too: the api secret
-  // (`--secret -`) and the swarm secret data may come from it.
+  // (`--secret -`), the swarm secret data and a run env may come
+  // from it.
   let client = crate::command::komodo_client().await?;
   let mut execution = execution.clone();
   read_secret_data(&mut execution)?;
@@ -207,7 +208,8 @@ pub async fn handle(
 /// Reads the data of a swarm secret from where its argument points
 /// (`-` or `file:/path`, see [crate::secret]): km never takes the
 /// secret itself from the command line. Empty data (a secret with a
-/// driver) is sent as it is.
+/// driver) is sent as it is. The same for the run env of
+/// `run-stack-service --env -` / `--env file:/path` ([read_run_env]).
 fn read_secret_data(execution: &mut Execution) -> anyhow::Result<()> {
   let data = match execution {
     Execution::CreateSwarmSecret(CreateSwarmSecret {
@@ -216,11 +218,34 @@ fn read_secret_data(execution: &mut Execution) -> anyhow::Result<()> {
     | Execution::RotateSwarmSecret(RotateSwarmSecret {
       data, ..
     }) => data,
+    Execution::RunStackService(run) => return read_run_env(run),
     _ => return Ok(()),
   };
   if !data.is_empty() {
     *data = crate::secret::read_secret(data, "secret data", true)?;
   }
+  Ok(())
+}
+
+/// Replaces the source `--env` names (`-` or `file:/path/to/env`,
+/// [RunStackService::env_source]) with the KEY=VALUE lines read there:
+/// env file syntax (`#` comments, quoted values, `export ` allowed),
+/// each name at most once. The errors name a line, never a value.
+fn read_run_env(run: &mut RunStackService) -> anyhow::Result<()> {
+  let Some(source) = run.env_source() else {
+    return Ok(());
+  };
+  let contents = zeroize::Zeroizing::new(crate::secret::read_secret(
+    source, "run env", false,
+  )?);
+  let entries = mogh_env_parser::parse_env_file(&contents)
+    .map_err(|e| anyhow!("Invalid run env: {e}"))?;
+  run.env = Some(
+    entries
+      .into_iter()
+      .map(|entry| (entry.name, entry.value))
+      .collect(),
+  );
   Ok(())
 }
 
@@ -323,6 +348,8 @@ async fn poll_update_until_complete(
 
 #[cfg(test)]
 mod tests {
+  use std::collections::HashMap;
+
   use super::*;
 
   /// The data of a swarm secret is never taken from the
@@ -369,5 +396,85 @@ mod tests {
         template_driver: None,
       });
     read_secret_data(&mut driver).unwrap();
+  }
+
+  /// `km x run-stack-service <stack> <service> --env ..` as km
+  /// parses it.
+  fn run_stack_service(env: &str) -> Execution {
+    use clap::Parser as _;
+    use komodo_client::entities::config::cli::args::{
+      CliArgs, Command,
+    };
+    let args = CliArgs::try_parse_from([
+      "km",
+      "x",
+      "run-stack-service",
+      "app",
+      "migrate",
+      "--env",
+      env,
+    ])
+    .unwrap();
+    let Command::Execute(execute) = args.command else {
+      panic!("not an execution: {:?}", args.command);
+    };
+    execute.execution
+  }
+
+  fn run_env(execution: &Execution) -> HashMap<String, String> {
+    let Execution::RunStackService(run) = execution else {
+      panic!("not a RunStackService: {execution:?}");
+    };
+    run.env.clone().unwrap()
+  }
+
+  /// The run env of `--env file:` is read from the file (env file
+  /// lines), like the other secrets km takes; an inline env is sent
+  /// as given; a file which doesn't parse is an error without its
+  /// values.
+  #[test]
+  fn run_env_is_read_from_its_source() {
+    let path = std::env::temp_dir()
+      .join(format!("km-run-env-test-{}", std::process::id()));
+    std::fs::write(
+      &path,
+      "# the database\nDB_PASSWORD=hunter2\nexport MODE='a b'\n\nQUOTED=\"line 1\\nline 2\"\n",
+    )
+    .unwrap();
+    let mut execution =
+      run_stack_service(&format!("file:{}", path.display()));
+    let res = read_secret_data(&mut execution);
+    std::fs::remove_file(&path).unwrap();
+    res.unwrap();
+    assert_eq!(
+      run_env(&execution),
+      HashMap::from(
+        [
+          ("DB_PASSWORD", "hunter2"),
+          ("MODE", "a b"),
+          ("QUOTED", "line 1\nline 2")
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+      )
+    );
+
+    let mut inline = run_stack_service("LOG_LEVEL=debug");
+    read_secret_data(&mut inline).unwrap();
+    assert_eq!(
+      run_env(&inline),
+      HashMap::from([(
+        String::from("LOG_LEVEL"),
+        String::from("debug")
+      )])
+    );
+
+    std::fs::write(&path, "DB_PASSWORD=\"hunter2\nMODE=x\n").unwrap();
+    let mut broken =
+      run_stack_service(&format!("file:{}", path.display()));
+    let res = read_secret_data(&mut broken);
+    std::fs::remove_file(&path).unwrap();
+    let e = format!("{:#}", res.unwrap_err());
+    assert!(e.contains("line 1"), "{e}");
+    assert!(!e.contains("hunter2"), "{e}");
   }
 }
