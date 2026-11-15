@@ -51,6 +51,14 @@ pub const USER_PASSKEY: FieldId =
 pub const LOGIN_PROVIDER_CLIENT_SECRET: FieldId =
   FieldId::new("LoginProvider", "config.params.client_secret");
 
+/// The reviewer credential of a trusted issuer verifying tokens with
+/// a cluster's TokenReview API (a Kubernetes service account bearer
+/// token), bound to the issuer's id (`issuer_id`, which the auth
+/// server generates and never changes). Absent for the other key
+/// sources, where `params` is no document.
+pub const TRUSTED_ISSUER_REVIEW_TOKEN: FieldId =
+  FieldId::new("TrustedIssuer", "issuer.keys.params.token");
+
 /// The Mogh supporter key a super admin set in the UI: one
 /// document, holding the key's instance private key.
 pub const SUPPORTER_KEY: FieldId =
@@ -95,11 +103,27 @@ pub const BUILD_REMOTE_CONTENTS: FieldId =
 pub const BUILD_REMOTE_ERROR: FieldId =
   FieldId::new("Build", "info.remote_error");
 
+/// The pending view of a Resource Sync: the TOML of each resource and
+/// Variable a run would create, update or delete (current and
+/// proposed), which quotes their configs (environments, compose files,
+/// dockerfiles, ...), and the pending error, which can quote the sync
+/// files. Sealed per text, like the cached files: `data.data.proposed`
+/// / `data.data.current` of each resource diff, `data.proposed` /
+/// `data.current` of each Variable diff.
+pub const RESOURCE_SYNC_RESOURCE_UPDATES: FieldId =
+  FieldId::new("ResourceSync", "info.resource_updates");
+pub const RESOURCE_SYNC_VARIABLE_UPDATES: FieldId =
+  FieldId::new("ResourceSync", "info.variable_updates");
+pub const RESOURCE_SYNC_PENDING_ERROR: FieldId =
+  FieldId::new("ResourceSync", "info.pending_error");
+
 /// The environments, secret args and file contents written in the
 /// UI on resource configs, which are meant to hold secrets (the
 /// environments and secret args) or can (a compose file, a sync
 /// file, a dockerfile, an Action script). Unlike the config secrets,
-/// they are returned to everyone who can read the resource.
+/// they are returned to everyone who can read the resource: as they
+/// are with Write on it, otherwise masked with the secrets Core knows
+/// (the secret args withheld).
 pub const DEPLOYMENT_ENVIRONMENT: FieldId =
   FieldId::new("Deployment", "config.environment");
 pub const STACK_ENVIRONMENT: FieldId =
@@ -116,6 +140,42 @@ pub const RESOURCE_SYNC_FILE_CONTENTS: FieldId =
   FieldId::new("ResourceSync", "config.file_contents");
 pub const ACTION_FILE_CONTENTS: FieldId =
   FieldId::new("Action", "config.file_contents");
+
+/// The texts of an Update, which quote what the operation worked on:
+/// the TOML of a resource before and after a config change, and each
+/// log's command and output (eg. a create's config, the `docker run`
+/// command line with the environment, a deploy's resolved compose
+/// config, a written file). Sealed where Core writes Updates, bound to
+/// the Update's id, and opened where it reads them back; an Update
+/// written before 2.4 (or a log pushed without sealing) reads as it is
+/// stored.
+///
+/// Unlike the fields of the registries, they are not swept (the
+/// collection grows without bound): a key rotation rewraps the ones
+/// under the previous keys in a pass of its own, in batches
+/// ([crate::encryption::updates]), so an Update never needs a key
+/// which is discarded. Only one tampered with, or sealed under a key
+/// which was lost, shows its texts as stored.
+pub const UPDATE_PREV_TOML: FieldId =
+  FieldId::new("Update", "prev_toml");
+pub const UPDATE_CURRENT_TOML: FieldId =
+  FieldId::new("Update", "current_toml");
+/// The log fields are sealed per log: `logs.<field>` of each.
+pub const UPDATE_LOG_COMMAND: FieldId =
+  FieldId::new("Update", "logs.command");
+pub const UPDATE_LOG_STDOUT: FieldId =
+  FieldId::new("Update", "logs.stdout");
+pub const UPDATE_LOG_STDERR: FieldId =
+  FieldId::new("Update", "logs.stderr");
+
+/// Every sealed field of an Update (see [UPDATE_PREV_TOML]).
+pub const UPDATE_FIELDS: [FieldId; 5] = [
+  UPDATE_PREV_TOML,
+  UPDATE_CURRENT_TOML,
+  UPDATE_LOG_COMMAND,
+  UPDATE_LOG_STDOUT,
+  UPDATE_LOG_STDERR,
+];
 
 #[cfg(test)]
 mod tests {
@@ -134,6 +194,10 @@ mod tests {
     assert_eq!(
       ALERTER_ENDPOINT_URL.to_string(),
       "Alerter.config.endpoint.params.url"
+    );
+    assert_eq!(
+      TRUSTED_ISSUER_REVIEW_TOKEN.aad("aB3dE5fG7h"),
+      "komodo:TrustedIssuer.issuer.keys.params.token:aB3dE5fG7h"
     );
   }
 }

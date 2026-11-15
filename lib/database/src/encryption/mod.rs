@@ -13,10 +13,13 @@
 //! - [fields]: the encrypted fields and their associated data.
 //! - `sweep`: census and migration of the stored values
 //!   ([census], [sweep()]).
+//! - [updates]: the texts of the Updates, rewrapped by a rotation
+//!   ([updates::rewrap_updates]).
 
 pub mod fields;
 mod format;
 mod sweep;
+pub mod updates;
 
 pub use fields::FieldId;
 pub use format::*;

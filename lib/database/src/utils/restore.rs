@@ -21,39 +21,45 @@ use tracing::{error, info, warn};
 
 use super::{
   bulk::check_bulk_write_result,
-  folders::{COMPLETE_MARKER, backup_folders},
+  folders::{BackupFolder, backup_folders},
 };
 
-/// Restores the backup in `restore_folder` (relative to
-/// `backups_folder`), or without it, the newest complete one.
+/// The backup folder a restore reads, the one place it is picked:
+/// `restore_folder` when given (relative to `backups_folder`, or
+/// absolute), complete or not, otherwise the newest complete backup
+/// ([COMPLETE_MARKER](super::COMPLETE_MARKER)). A failed backup
+/// leaves a dated folder with only some collections: picked as "the
+/// latest", it restored a partial database.
+///
+/// An incomplete folder given on purpose is restored all the same
+/// ([BackupFolder::complete] false): the caller tells the operator
+/// before the restore starts, while it can still be called off.
+pub async fn pick_restore_folder(
+  backups_folder: &Path,
+  restore_folder: Option<&Path>,
+) -> anyhow::Result<BackupFolder> {
+  let Some(restore_folder) = restore_folder else {
+    return latest_restore_folder(backups_folder).await;
+  };
+  let path = backups_folder
+    .join(restore_folder)
+    .components()
+    .collect::<PathBuf>();
+  Ok(BackupFolder::read(path).await)
+}
+
+/// Restores the backup in `restore_folder`, the dated folder
+/// [pick_restore_folder] picked (its `path`), and the Stats kept next
+/// to the dated folders in `backups_folder`.
 pub async fn restore(
   db: &Database,
   backups_folder: &Path,
-  restore_folder: Option<&Path>,
+  restore_folder: &Path,
 ) -> anyhow::Result<()> {
-  // Get the specific dated folder to restore contents of
-  let restore_folder = if let Some(restore_folder) = restore_folder {
-    let restore_folder = backups_folder
-      .join(restore_folder)
-      .components()
-      .collect::<PathBuf>();
-    if !tokio::fs::try_exists(restore_folder.join(COMPLETE_MARKER))
-      .await
-      .unwrap_or(false)
-    {
-      warn!(
-        "{restore_folder:?} isn't marked complete: its backup may have failed part way (or been made before v2.4). Restoring the collections it has."
-      );
-    }
-    restore_folder
-  } else {
-    latest_restore_folder(backups_folder).await?
-  };
-
   info!("Restore folder: {restore_folder:?}");
 
   let restore_files =
-    get_restore_files(backups_folder, &restore_folder).await?;
+    get_restore_files(backups_folder, restore_folder).await?;
 
   let has_error = Arc::new(atomic::AtomicBool::new(false));
 
@@ -163,21 +169,29 @@ pub async fn restore(
   }
 }
 
-/// The newest complete backup folder (see [COMPLETE_MARKER]). A
-/// failed backup leaves a dated folder with only some collections:
-/// picked as "the latest", it restored a partial database.
+/// The newest complete backup folder (see
+/// [COMPLETE_MARKER](super::COMPLETE_MARKER)), for
+/// [pick_restore_folder].
 async fn latest_restore_folder(
   backups_folder: &Path,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<BackupFolder> {
   let folders = backup_folders(backups_folder).await?;
   if let Some(latest) = folders.iter().rev().find(|f| f.complete) {
-    return Ok(latest.path.clone());
+    return Ok(latest.clone());
   }
   match folders.last() {
-    Some(newest) => Err(anyhow!(
-      "No backup in {backups_folder:?} is marked complete (backups made before v2.4 aren't). Pass the folder to restore with --restore-folder (-r), eg. the newest: {:?}",
-      newest.path.file_name().unwrap_or_default()
-    )),
+    Some(newest) => {
+      let name = newest
+        .path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+      Err(anyhow!(
+        "No backup in {backups_folder:?} is marked complete. The newest backup folder, '{name}', \
+        failed or was stopped half way (or was taken before backups were marked complete, in v2.4). \
+        Pass `--restore-folder {name}` to restore it anyway"
+      ))
+    }
     None => {
       Err(anyhow!("No backup folders found in {backups_folder:?}"))
     }
@@ -275,22 +289,32 @@ mod tests {
     assert!(upsert_by_id(doc! { "name": "no id" }).is_none());
   }
 
+  fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("komodo-restore-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
   /// The newest complete backup is restored by default, never a
   /// newer one which failed part way.
   #[tokio::test]
   async fn the_latest_restore_folder_is_complete() {
-    let dir = std::env::temp_dir()
-      .join(format!("komodo-restore-latest-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    assert!(latest_restore_folder(&dir).await.is_err());
+    let dir = temp_dir("latest");
+    let e = pick_restore_folder(&dir, None).await.unwrap_err();
+    assert!(e.to_string().contains("No backup folders"), "{e}");
 
     for name in ["2026-10-01_01-00-00", "2026-10-02_01-00-00"] {
       std::fs::create_dir_all(dir.join(name)).unwrap();
     }
     // Only backups before the marker: restore says to pick one.
-    let e = latest_restore_folder(&dir).await.unwrap_err();
-    assert!(e.to_string().contains("2026-10-02_01-00-00"), "{e}");
+    let e = pick_restore_folder(&dir, None).await.unwrap_err();
+    assert!(
+      e.to_string()
+        .contains("`--restore-folder 2026-10-02_01-00-00`"),
+      "{e}"
+    );
 
     super::super::folders::mark_complete(
       &dir.join("2026-10-01_01-00-00"),
@@ -300,9 +324,61 @@ mod tests {
     .unwrap();
     std::fs::create_dir_all(dir.join("lost+found")).unwrap();
     assert_eq!(
-      latest_restore_folder(&dir).await.unwrap(),
-      dir.join("2026-10-01_01-00-00")
+      pick_restore_folder(&dir, None).await.unwrap(),
+      BackupFolder {
+        path: dir.join("2026-10-01_01-00-00"),
+        complete: true,
+        started: false,
+      }
     );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// A folder given is the one restored, relative to the backups
+  /// folder or absolute, complete or not: the caller warns about an
+  /// incomplete one.
+  #[tokio::test]
+  async fn a_given_restore_folder_is_taken_as_given() {
+    let dir = temp_dir("given");
+    for name in ["2026-10-01_01-00-00", "2026-10-02_01-00-00"] {
+      std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    super::super::folders::mark_complete(
+      &dir.join("2026-10-01_01-00-00"),
+      &[],
+    )
+    .await
+    .unwrap();
+    let pick = async |folder: &Path| {
+      pick_restore_folder(&dir, Some(folder)).await.unwrap()
+    };
+    assert_eq!(
+      pick(Path::new("2026-10-02_01-00-00")).await,
+      BackupFolder {
+        path: dir.join("2026-10-02_01-00-00"),
+        complete: false,
+        started: false,
+      }
+    );
+    assert_eq!(
+      pick(Path::new("./2026-10-01_01-00-00")).await,
+      BackupFolder {
+        path: dir.join("2026-10-01_01-00-00"),
+        complete: true,
+        started: false,
+      }
+    );
+    assert_eq!(
+      pick(&dir.join("2026-10-01_01-00-00")).await,
+      BackupFolder {
+        path: dir.join("2026-10-01_01-00-00"),
+        complete: true,
+        started: false,
+      }
+    );
+    // One which doesn't exist is no complete backup either (the
+    // restore then fails to read it).
+    assert!(!pick(Path::new("2026-10-03_01-00-00")).await.complete);
     let _ = std::fs::remove_dir_all(&dir);
   }
 }

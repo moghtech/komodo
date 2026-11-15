@@ -27,3 +27,6 @@ hmac.workspace = true
 sha2.workspace = true
 hex.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+regex.workspace = true

@@ -178,13 +178,31 @@ impl EncryptionKeys {
     plaintext: &str,
     aad: &str,
   ) -> anyhow::Result<String> {
-    if plaintext.is_empty() {
-      return Ok(String::new());
-    }
     if is_sealed(plaintext) {
       return Err(anyhow!(
         "value looks like an already encrypted value"
       ));
+    }
+    self.seal_any(plaintext, aad)
+  }
+
+  /// [seal] without the refusal: a plaintext which carries
+  /// [SEALED_PREFIX] is sealed like any other, and opens back to
+  /// that text. For values Core takes as they are from elsewhere,
+  /// eg. a file read from a repo or a host, which can hold anything:
+  /// such a value which merely looks sealed must not be stored as
+  /// it is, where it would read as sealed (under a key id it
+  /// names). Unlike [seal], nothing stops a value Core sealed itself
+  /// from being sealed again: check it first ([verify]).
+  ///
+  /// [verify]: EncryptionKeys::verify
+  pub fn seal_any(
+    &self,
+    plaintext: &str,
+    aad: &str,
+  ) -> anyhow::Result<String> {
+    if plaintext.is_empty() {
+      return Ok(String::new());
     }
     let envelope = aead::envelope_encrypt(
       plaintext.as_bytes(),
@@ -523,6 +541,35 @@ mod tests {
     let err = keys.seal(&sealed, "aad").unwrap_err().to_string();
     assert!(err.contains("already encrypted"), "{err}");
     assert!(keys.seal("enc:v1:whatever", "aad").is_err());
+  }
+
+  /// A plaintext which only looks sealed (a well formed envelope
+  /// under an unknown key id, or under the current id but not made
+  /// by it) is sealed under the current key by [seal_any], and opens
+  /// back to exactly that text.
+  #[test]
+  fn seal_any_seals_values_which_look_sealed() {
+    let keys = keys(1, &[]);
+    assert_eq!(keys.seal_any("", "aad").unwrap(), "");
+    let looks_sealed = [
+      String::from("enc:v1:0123456789abcdef:AA:AA:AA:AA"),
+      format!("{SEALED_PREFIX}{}:AA:AA:AA:AA", keys.current_id()),
+      String::from("enc:v1:garbage"),
+      String::from("plain"),
+    ];
+    for plaintext in looks_sealed {
+      assert!(keys.verify(&plaintext, "aad").is_err());
+      let sealed = keys.seal_any(&plaintext, "aad").unwrap();
+      assert_eq!(
+        classify(&sealed),
+        Classified::Sealed(keys.current_id())
+      );
+      assert_eq!(
+        keys.open(&sealed, "aad").unwrap().as_str(),
+        plaintext
+      );
+      keys.verify(&sealed, "aad").unwrap();
+    }
   }
 
   #[test]

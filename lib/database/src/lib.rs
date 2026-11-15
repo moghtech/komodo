@@ -432,9 +432,55 @@ pub async fn init(
   let client = client
     .build()
     .await
-    .context("Failed to initialize database connection.")?;
+    .context("Failed to initialize database connection.")
+    .map_err(|e| redact_uri_parse_error(e, !uri.is_empty()))?;
 
   Ok(client.database(db_name))
+}
+
+/// km prints and Core logs the whole chain of an error, and the
+/// mongodb driver's message for a connection string which doesn't
+/// parse quotes parts of it: a password with an unencoded `?` ends up
+/// in the "invalid server address" or "invalid option" it makes of
+/// the rest, and the options may hold secrets too (eg.
+/// `tlsCertificateKeyFilePassword`). For a configured `uri`
+/// (`from_uri`), that message is replaced by one which names the
+/// problem only. The address / username / password form can't leak:
+/// the driver gets them url encoded.
+fn redact_uri_parse_error(
+  e: anyhow::Error,
+  from_uri: bool,
+) -> anyhow::Error {
+  use mungos::mongodb::error::Error as MongoError;
+  let is_driver_error =
+    |cause: &&(dyn std::error::Error + 'static)| {
+      cause.downcast_ref::<MongoError>().is_some()
+    };
+  let parse_error = e
+    .chain()
+    .find(is_driver_error)
+    .and_then(|cause| cause.downcast_ref::<MongoError>())
+    .is_some_and(|e| {
+      matches!(*e.kind, ErrorKind::InvalidArgument { .. })
+    });
+  if !from_uri || !parse_error {
+    return e;
+  }
+  // The contexts above the driver's error are this lib's / mungos'
+  // own words.
+  let contexts = e
+    .chain()
+    .take_while(|cause| !is_driver_error(cause))
+    .map(|cause| cause.to_string())
+    .collect::<Vec<_>>();
+  contexts.into_iter().rev().fold(
+    anyhow!(
+      "The database uri doesn't parse. The driver's reason is left out, as it can quote \
+      parts of the uri, credentials included: check that a username or password in it \
+      is url encoded (eg. '%3F' for '?', '%40' for '@')"
+    ),
+    |e, context| e.context(context),
+  )
 }
 
 /// Creates the collection along with all indexes declared
@@ -972,5 +1018,61 @@ mod tests {
     assert!(is_index_not_found(&command(27)));
     assert!(is_index_not_found(&command(26)));
     assert!(!is_index_not_found(&command(13)));
+  }
+
+  /// A uri which doesn't parse (a password with an unencoded `?`)
+  /// fails without any part of it in the error km prints and Core
+  /// logs: the driver's own message quotes them.
+  #[tokio::test]
+  async fn database_uri_errors_leave_out_the_uri() {
+    let uri = "mongodb://admin:hunter?2secret@mongo:27017";
+    let driver = format!(
+      "{:#}",
+      MongoBuilder::default()
+        .uri(uri)
+        .build()
+        .await
+        .err()
+        .unwrap()
+    );
+    assert!(driver.contains("hunter"), "{driver}");
+    let config = DatabaseConfig {
+      uri: String::from(uri),
+      ..Default::default()
+    };
+    let e = format!("{:#}", init(&config).await.err().unwrap());
+    assert!(!e.contains("hunter"), "{e}");
+    assert!(!e.contains("2secret"), "{e}");
+    assert!(e.contains("url encoded"), "{e}");
+    // The contexts above the driver's error stay, and so do the
+    // ones a caller adds (Core's).
+    assert!(
+      e.starts_with("Failed to initialize database connection."),
+      "{e}"
+    );
+    let e = format!(
+      "{:#}",
+      Client::new(&config)
+        .await
+        .context("failed to initialize database client")
+        .err()
+        .unwrap()
+    );
+    assert!(
+      e.starts_with("failed to initialize database client: "),
+      "{e}"
+    );
+    assert!(!e.contains("hunter"), "{e}");
+    // The address form gets the password url encoded: nothing to
+    // hide, the driver's message stays.
+    let config = DatabaseConfig {
+      address: String::from("mongo:27x17"),
+      username: String::from("admin"),
+      password: String::from("hunter?2secret"),
+      ..Default::default()
+    };
+    let e = format!("{:#}", init(&config).await.err().unwrap());
+    assert!(e.contains("27x17"), "{e}");
+    assert!(!e.contains("hunter"), "{e}");
   }
 }

@@ -14,7 +14,9 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::codec::{FramedWrite, LinesCodec};
 use tracing::{error, info, warn};
 
-use super::folders::{BACKUP_FOLDER_FORMAT, mark_complete};
+use super::folders::{
+  BACKUP_FOLDER_FORMAT, mark_complete, mark_started,
+};
 
 /// The backups are a full dump of the database. Secrets stay
 /// ciphertext, but everything else is readable as is (user documents
@@ -41,6 +43,15 @@ pub async fn backup(
     .create(&now_backups_folder)
     .await
     .context("Failed to create backup folder")?;
+
+  // Before any collection: a folder this backup leaves without the
+  // completion marker is then told apart from a backup made before
+  // the markers existed, which prune keeps (see prune_plan).
+  if let Err(e) = mark_started(&now_backups_folder).await {
+    // Nothing else is in it yet.
+    let _ = tokio::fs::remove_dir(&now_backups_folder).await;
+    return Err(e.context("Failed to mark the backup started"));
+  }
 
   info!("Backing up to {now_backups_folder:?}...");
 

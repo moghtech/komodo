@@ -1,9 +1,11 @@
 //! Brings the stored values of the encrypted fields to their
 //! desired state under the configured keys: plaintext secrets
 //! sealed, values under a previous key rewrapped, values under the
-//! current key verified, non secret values opened back to
-//! plaintext. Works on raw documents, so it runs before (and
-//! regardless of) the typed entities.
+//! current key verified. A sealed value which should be plaintext
+//! (a non secret Variable) is reported and kept sealed, never opened
+//! back to plaintext ([ValueAction::ReportSealed]). Works on raw
+//! documents, so it runs before (and regardless of) the typed
+//! entities.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,10 +34,12 @@ pub enum Shape {
   /// A string, or (written before encryption) a JSON value
   /// stored as embedded BSON, which is sealed as its JSON text.
   JsonOrStr,
-  /// An array of documents, with the string `field` of each (eg.
-  /// the `contents` of a file) sealed on its own. An element
-  /// without the field is left as it is.
-  DocArray { field: &'static str },
+  /// An array of documents, with the string at each of `fields` in
+  /// each element sealed on its own: a field (eg. the `contents` of a
+  /// file), or a dotted path within the element (eg. the
+  /// `data.data.proposed` of a Sync's pending resource diff). An
+  /// element without one of them is left as it is there.
+  DocArray { fields: &'static [&'static str] },
 }
 
 /// Where the document key in a field's associated data
@@ -72,9 +76,9 @@ pub struct SealedField {
 }
 
 /// The fields Core encrypts (users, variables, accounts, login
-/// providers, the supporter key). The collection handles keep
-/// their physical names (eg. the legacy registry account
-/// collection).
+/// providers, trusted issuers, the supporter key). The collection
+/// handles keep their physical names (eg. the legacy registry
+/// account collection).
 pub fn registry() -> Vec<SealedField> {
   vec![
     SealedField {
@@ -111,6 +115,14 @@ pub fn registry() -> Vec<SealedField> {
       doc_key: DocKey::Field("provider_id"),
       ..sealed(fields::LOGIN_PROVIDER_CLIENT_SECRET, |client| {
         client.db.collection("LoginProvider")
+      })
+    },
+    // Only TokenReview issuers have the field (with `url`: the
+    // other TokenReview modes store an empty one).
+    SealedField {
+      doc_key: DocKey::Field("issuer_id"),
+      ..sealed(fields::TRUSTED_ISSUER_REVIEW_TOKEN, |client| {
+        client.trusted_issuers.clone_with_type()
       })
     },
     sealed(fields::SUPPORTER_KEY, |client| {
@@ -151,12 +163,16 @@ pub fn resource_registry() -> Vec<SealedField> {
 /// The file contents Core caches on resource infos (a Stack's
 /// remote / deployed files, remote errors and resolved compose
 /// config, a Resource Sync's files and read errors, a Build's
-/// dockerfile and remote error), which can hold any secret, and the
+/// dockerfile and remote error), which can hold any secret, a
+/// Resource Sync's pending view, which quotes the configs it would
+/// change (see [fields::RESOURCE_SYNC_RESOURCE_UPDATES]), and the
 /// environments, secret args and file contents written in the UI on
 /// resource configs (see [fields::DEPLOYMENT_ENVIRONMENT]). Kept
 /// apart from [registry] like [resource_registry].
 pub fn contents_registry() -> Vec<SealedField> {
-  let files = Shape::DocArray { field: "contents" };
+  let files = Shape::DocArray {
+    fields: &["contents"],
+  };
   vec![
     SealedField {
       shape: files,
@@ -179,6 +195,17 @@ pub fn contents_registry() -> Vec<SealedField> {
       shape: files,
       ..sealed(fields::RESOURCE_SYNC_REMOTE_ERRORS, resource_syncs)
     },
+    SealedField {
+      shape: Shape::DocArray {
+        fields: RESOURCE_DIFF_TEXTS,
+      },
+      ..sealed(fields::RESOURCE_SYNC_RESOURCE_UPDATES, resource_syncs)
+    },
+    SealedField {
+      shape: Shape::DocArray { fields: DIFF_TEXTS },
+      ..sealed(fields::RESOURCE_SYNC_VARIABLE_UPDATES, resource_syncs)
+    },
+    sealed(fields::RESOURCE_SYNC_PENDING_ERROR, resource_syncs),
     sealed(fields::BUILD_BUILT_CONTENTS, builds),
     sealed(fields::BUILD_REMOTE_CONTENTS, builds),
     sealed(fields::BUILD_REMOTE_ERROR, builds),
@@ -192,6 +219,17 @@ pub fn contents_registry() -> Vec<SealedField> {
     sealed(fields::ACTION_FILE_CONTENTS, actions),
   ]
 }
+
+/// The texts of a pending diff (`DiffData`, stored as
+/// `{ type, data: { proposed, current } }`, a Create without
+/// `current`, a Delete without `proposed`), as a Resource Sync's
+/// pending Variable diffs are stored.
+const DIFF_TEXTS: &[&str] = &["data.proposed", "data.current"];
+
+/// [DIFF_TEXTS] within a pending resource diff
+/// (`{ target, data: <DiffData> }`).
+const RESOURCE_DIFF_TEXTS: &[&str] =
+  &["data.data.proposed", "data.data.current"];
 
 /// [registry], [resource_registry] and [contents_registry].
 pub fn full_registry() -> Vec<SealedField> {
@@ -335,6 +373,21 @@ pub fn get_path<'a>(
   Some(value)
 }
 
+/// Sets the value at a (possibly dotted) path whose parent documents
+/// exist, eg. one [get_path] found.
+fn set_path(doc: &mut Document, path: &str, value: Bson) {
+  match path.split_once('.') {
+    None => {
+      doc.insert(path, value);
+    }
+    Some((first, rest)) => {
+      if let Some(Bson::Document(inner)) = doc.get_mut(first) {
+        set_path(inner, rest, value);
+      }
+    }
+  }
+}
+
 /// The JSON text of a value stored as embedded BSON, as the typed
 /// entities would read it (through a `serde_json::Value`).
 pub fn bson_to_json_string(value: &Bson) -> anyhow::Result<String> {
@@ -459,15 +512,18 @@ fn classify_bson(value: &Bson, shape: Shape) -> Vec<Classified> {
         _ => Classified::Malformed,
       })
       .collect(),
-    (Shape::DocArray { field }, Bson::Array(items)) => items
+    (Shape::DocArray { fields }, Bson::Array(items)) => items
       .iter()
       .flat_map(|item| match item {
-        Bson::Document(item) => match item.get(field) {
-          Some(Bson::String(value)) => Some(classify(value)),
-          None | Some(Bson::Null) => None,
-          Some(_) => Some(Classified::Malformed),
-        },
-        _ => Some(Classified::Malformed),
+        Bson::Document(item) => fields
+          .iter()
+          .filter_map(|field| match get_path(item, field) {
+            Some(Bson::String(value)) => Some(classify(value)),
+            None | Some(Bson::Null) => None,
+            Some(_) => Some(Classified::Malformed),
+          })
+          .collect(),
+        _ => vec![Classified::Malformed],
       })
       .collect(),
     _ => vec![Classified::Malformed],
@@ -483,8 +539,15 @@ pub enum ValueAction {
   Seal,
   /// Sealed under a previous key: rewrap under the current key.
   Rewrap,
-  /// Sealed under a configured key, but should be plaintext.
-  OpenToPlain,
+  /// Sealed under a configured key, but should be plaintext (a
+  /// Variable which isn't secret): reported, and kept sealed, rewrapped
+  /// under the current key (`rewrap`) or verified like any sealed
+  /// value. Never opened to plaintext on the database: the flag lives
+  /// outside the value's associated data, so a database writer without
+  /// the key could flip it and have Core decrypt the value for them.
+  /// Only Core's own conversion (UpdateVariableIsSecret) makes a
+  /// sealed value plaintext, and Core reads such a value as secret.
+  ReportSealed { rewrap: bool },
   /// Sealed under the current key: check it opens.
   Verify,
   /// Sealed under a key which is not configured.
@@ -510,12 +573,11 @@ pub fn plan_value(
       if !keys.knows(kid) {
         return ValueAction::Unknown(kid);
       }
+      let rewrap = kid != keys.current_id();
       match desired {
-        Desired::Plain => ValueAction::OpenToPlain,
-        Desired::Sealed if kid == keys.current_id() => {
-          ValueAction::Verify
-        }
-        Desired::Sealed => ValueAction::Rewrap,
+        Desired::Plain => ValueAction::ReportSealed { rewrap },
+        Desired::Sealed if rewrap => ValueAction::Rewrap,
+        Desired::Sealed => ValueAction::Verify,
       }
     }
     Classified::Malformed => ValueAction::Malformed,
@@ -531,8 +593,6 @@ pub struct FieldSweep {
   pub encrypted: u64,
   /// Values rewrapped from a previous key to the current one.
   pub rotated: u64,
-  /// Sealed values of non secret documents opened to plaintext.
-  pub decrypted: u64,
   /// Values under the current key which opened.
   pub verified: u64,
   /// Documents changed between read and write, left for the
@@ -543,6 +603,10 @@ pub struct FieldSweep {
   pub auth_failures: Vec<String>,
   /// Documents with a malformed value. Left as is.
   pub malformed: Vec<String>,
+  /// Documents with a sealed value which should be plaintext (eg. a
+  /// Variable made non secret on the database), by doc key. Left
+  /// sealed ([ValueAction::ReportSealed]).
+  pub sealed_not_desired: Vec<String>,
 }
 
 impl FieldSweep {
@@ -551,11 +615,11 @@ impl FieldSweep {
       field,
       encrypted: 0,
       rotated: 0,
-      decrypted: 0,
       verified: 0,
       conflicts: 0,
       auth_failures: Vec::new(),
       malformed: Vec::new(),
+      sealed_not_desired: Vec::new(),
     }
   }
 }
@@ -573,10 +637,6 @@ impl SweepReport {
 
   pub fn rotated_total(&self) -> u64 {
     self.by_field.iter().map(|f| f.rotated).sum()
-  }
-
-  pub fn decrypted_total(&self) -> u64 {
-    self.by_field.iter().map(|f| f.decrypted).sum()
   }
 
   pub fn verified_total(&self) -> u64 {
@@ -602,7 +662,6 @@ impl SweepReport {
       let counts = [
         ("encrypted", field.encrypted),
         ("rotated", field.rotated),
-        ("decrypted", field.decrypted),
         ("verified", field.verified),
       ]
       .into_iter()
@@ -631,6 +690,12 @@ impl SweepReport {
       for key in &field.malformed {
         error!(
           "Encryption sweep | {} | {key} | value is malformed, left as is",
+          field.field
+        );
+      }
+      for key in &field.sealed_not_desired {
+        warn!(
+          "Encryption sweep | {} | {key} | value is encrypted although it should be plaintext (a Variable which isn't secret, eg. changed on the database): left encrypted, and read as secret. Make it non secret through Komodo to store it in plaintext.",
           field.field
         );
       }
@@ -709,7 +774,6 @@ async fn sweep_field(
     } else {
       report.encrypted += tally.encrypted;
       report.rotated += tally.rotated;
-      report.decrypted += tally.decrypted;
     }
   }
   Ok(report)
@@ -720,7 +784,6 @@ async fn sweep_field(
 struct Tally {
   encrypted: u64,
   rotated: u64,
-  decrypted: u64,
 }
 
 /// One document's value being swept.
@@ -777,7 +840,7 @@ impl Value<'_> {
         }
         Ok(changed.then_some(Bson::Array(new)))
       }
-      (Shape::DocArray { field }, Bson::Array(items)) => {
+      (Shape::DocArray { fields }, Bson::Array(items)) => {
         let mut changed = false;
         let mut new = Vec::with_capacity(items.len());
         for item in items {
@@ -786,22 +849,27 @@ impl Value<'_> {
             new.push(item.clone());
             continue;
           };
-          let value = match doc.get(field) {
-            Some(Bson::String(stored)) => self.process(stored)?,
-            None | Some(Bson::Null) => None,
-            Some(_) => {
-              self.malformed();
-              None
+          let mut doc = doc.clone();
+          let mut item_changed = false;
+          for field in fields.iter() {
+            let value = match get_path(&doc, field) {
+              Some(Bson::String(stored)) => self.process(stored)?,
+              None | Some(Bson::Null) => None,
+              Some(_) => {
+                self.malformed();
+                None
+              }
+            };
+            if let Some(value) = value {
+              set_path(&mut doc, field, Bson::String(value));
+              item_changed = true;
             }
-          };
-          match value {
-            Some(value) => {
-              let mut doc = doc.clone();
-              doc.insert(field, value);
-              new.push(Bson::Document(doc));
-              changed = true;
-            }
-            None => new.push(item.clone()),
+          }
+          if item_changed {
+            new.push(Bson::Document(doc));
+            changed = true;
+          } else {
+            new.push(item.clone());
           }
         }
         Ok(changed.then_some(Bson::Array(new)))
@@ -826,33 +894,18 @@ impl Value<'_> {
         self.tally.encrypted += 1;
         Ok(Some(sealed))
       }
-      ValueAction::Rewrap => match keys.rewrap(stored, &self.aad) {
-        Ok(rewrapped) => {
-          self.tally.rotated += 1;
-          Ok(Some(rewrapped))
-        }
-        Err(_) => {
-          self.auth_failure();
+      ValueAction::Rewrap => self.rewrap(stored),
+      ValueAction::ReportSealed { rewrap } => {
+        push_once(&mut self.report.sealed_not_desired, self.label);
+        if rewrap {
+          self.rewrap(stored)
+        } else {
+          self.verify(stored);
           Ok(None)
-        }
-      },
-      ValueAction::OpenToPlain => {
-        match keys.open(stored, &self.aad) {
-          Ok(plain) => {
-            self.tally.decrypted += 1;
-            Ok(Some(plain.to_string()))
-          }
-          Err(_) => {
-            self.auth_failure();
-            Ok(None)
-          }
         }
       }
       ValueAction::Verify => {
-        match keys.verify(stored, &self.aad) {
-          Ok(()) => self.report.verified += 1,
-          Err(_) => self.auth_failure(),
-        }
+        self.verify(stored);
         Ok(None)
       }
       ValueAction::Unknown(kid) => Err(anyhow!(
@@ -864,6 +917,30 @@ impl Value<'_> {
         self.malformed();
         Ok(None)
       }
+    }
+  }
+
+  /// The value rewrapped under the current key, or a failure.
+  fn rewrap(
+    &mut self,
+    stored: &str,
+  ) -> anyhow::Result<Option<String>> {
+    match self.keys.rewrap(stored, &self.aad) {
+      Ok(rewrapped) => {
+        self.tally.rotated += 1;
+        Ok(Some(rewrapped))
+      }
+      Err(_) => {
+        self.auth_failure();
+        Ok(None)
+      }
+    }
+  }
+
+  fn verify(&mut self, stored: &str) {
+    match self.keys.verify(stored, &self.aad) {
+      Ok(()) => self.report.verified += 1,
+      Err(_) => self.auth_failure(),
     }
   }
 
@@ -917,9 +994,9 @@ mod tests {
       ("plaintext", Sealed, Seal),
       ("plaintext", Plain, Skip),
       (current.as_str(), Sealed, Verify),
-      (current.as_str(), Plain, OpenToPlain),
+      (current.as_str(), Plain, ReportSealed { rewrap: false }),
       (old.as_str(), Sealed, Rewrap),
-      (old.as_str(), Plain, OpenToPlain),
+      (old.as_str(), Plain, ReportSealed { rewrap: true }),
       (unknown.as_str(), Sealed, Unknown(unknown_kid)),
       (unknown.as_str(), Plain, Unknown(unknown_kid)),
       (malformed, Sealed, Malformed),
@@ -942,10 +1019,16 @@ mod tests {
     use ValueAction::*;
     for byte in [1, 2, 3] {
       assert_eq!(plan_value(&under(byte), Sealed, &keys), Rewrap);
-      assert_eq!(plan_value(&under(byte), Plain, &keys), OpenToPlain);
+      assert_eq!(
+        plan_value(&under(byte), Plain, &keys),
+        ReportSealed { rewrap: true }
+      );
     }
     assert_eq!(plan_value(&under(4), Sealed, &keys), Verify);
-    assert_eq!(plan_value(&under(4), Plain, &keys), OpenToPlain);
+    assert_eq!(
+      plan_value(&under(4), Plain, &keys),
+      ReportSealed { rewrap: false }
+    );
     let unknown = under(5);
     let Classified::Sealed(unknown_kid) = classify(&unknown) else {
       panic!("not sealed")
@@ -1043,7 +1126,9 @@ mod tests {
       ),
       vec![Classified::Plain]
     );
-    let files = Shape::DocArray { field: "contents" };
+    let files = Shape::DocArray {
+      fields: &["contents"],
+    };
     assert_eq!(
       classify_bson(
         &Bson::Array(vec![
@@ -1138,7 +1223,9 @@ mod tests {
 
     // Array of file documents: the contents of each sealed on its
     // own, the other fields and the elements without contents kept.
-    let files = Shape::DocArray { field: "contents" };
+    let files = Shape::DocArray {
+      fields: &["contents"],
+    };
     let array = Bson::Array(vec![
       Bson::Document(
         doc! { "path": "compose.yaml", "contents": "services: {}" },
@@ -1236,15 +1323,48 @@ mod tests {
     );
     assert_eq!(tally.encrypted, 1);
 
-    // Open to plain.
-    let (new, tally, _) = process(
+    // K10-10 / D-K4: sealed but desired plaintext (a Variable made non
+    // secret on the database): reported and kept sealed, rewrapped
+    // from a previous key, verified under the current one, never
+    // opened to plaintext.
+    let (new, tally, report) = process(
       &Bson::from(old.as_str()),
       Shape::Str,
       Desired::Plain,
       &keys,
     );
-    assert_eq!(new, Some(Bson::from("code-1")));
-    assert_eq!(tally.decrypted, 1);
+    let Some(Bson::String(rewrapped)) = new else {
+      panic!("{new:?}")
+    };
+    assert_ne!(rewrapped, old);
+    assert_eq!(
+      classify(&rewrapped),
+      Classified::Sealed(keys.current_id())
+    );
+    assert_eq!(
+      keys.open(&rewrapped, &aad).unwrap().as_str(),
+      "code-1"
+    );
+    assert_eq!((tally.encrypted, tally.rotated), (0, 1));
+    assert_eq!(report.sealed_not_desired, ["id"]);
+    let (new, _, report) = process(
+      &Bson::from(current.as_str()),
+      Shape::Str,
+      Desired::Plain,
+      &keys,
+    );
+    assert_eq!(new, None);
+    assert_eq!(report.verified, 1);
+    assert_eq!(report.sealed_not_desired, ["id"]);
+    // Plaintext which should stay plaintext: nothing to report.
+    let (new, _, report) = process(
+      &Bson::from("plain"),
+      Shape::Str,
+      Desired::Plain,
+      &keys,
+    );
+    assert_eq!(new, None);
+    assert!(report.sealed_not_desired.is_empty());
 
     // Wrong type: malformed.
     let (new, _, report) =
@@ -1275,6 +1395,121 @@ mod tests {
     keys(byte, &[])
   }
 
+  /// A Sync's pending view as Core stores it (the client's
+  /// `ResourceDiff` / `DiffData`): each proposed / current text sealed
+  /// on its own, the rest (the target, the diff type, a created
+  /// resource's name) left as it is, and counted by the census.
+  #[test]
+  fn pending_view_texts_are_sealed_per_text() {
+    use komodo_client::entities::{
+      ResourceTarget,
+      sync::{DiffData, ResourceDiff},
+    };
+    let registry = contents_registry();
+    let shape_of = |field: FieldId| {
+      registry.iter().find(|f| f.field == field).unwrap().shape
+    };
+    let keys = keys_of(2);
+    let aad = fields::USER_TOTP_SECRET.aad("id");
+    let open = |value: &Bson| {
+      keys
+        .open(value.as_str().unwrap(), &aad)
+        .unwrap()
+        .to_string()
+    };
+
+    let resource_diffs = vec![
+      ResourceDiff {
+        target: ResourceTarget::Deployment(String::new()),
+        data: DiffData::Create {
+          name: String::from("api"),
+          proposed: String::from("environment = \"DB=hunter2\""),
+        },
+      },
+      ResourceDiff {
+        target: ResourceTarget::Stack(String::from("stack-id")),
+        data: DiffData::Update {
+          proposed: String::from("file_contents = \"new\""),
+          current: String::from("file_contents = \"old\""),
+        },
+      },
+      ResourceDiff {
+        target: ResourceTarget::Build(String::from("build-id")),
+        data: DiffData::Delete {
+          current: String::from("dockerfile = \"FROM x\""),
+        },
+      },
+    ];
+    let stored = bson::to_bson(&resource_diffs).unwrap();
+    let shape = shape_of(fields::RESOURCE_SYNC_RESOURCE_UPDATES);
+    let (new, tally, report) =
+      process(&stored, shape, Desired::Sealed, &keys);
+    let Some(Bson::Array(new)) = new else {
+      panic!("{new:?}")
+    };
+    assert_eq!(tally.encrypted, 4);
+    assert!(report.malformed.is_empty());
+    let text = |i: usize, path: &str| {
+      get_path(new[i].as_document().unwrap(), path)
+        .unwrap()
+        .clone()
+    };
+    for (i, path, plain) in [
+      (0, "data.data.proposed", "environment = \"DB=hunter2\""),
+      (1, "data.data.proposed", "file_contents = \"new\""),
+      (1, "data.data.current", "file_contents = \"old\""),
+      (2, "data.data.current", "dockerfile = \"FROM x\""),
+    ] {
+      assert!(is_sealed(text(i, path).as_str().unwrap()), "{path}");
+      assert_eq!(open(&text(i, path)), plain);
+    }
+    assert_eq!(text(0, "data.data.name"), Bson::from("api"));
+    assert_eq!(text(1, "data.type"), Bson::from("Update"));
+    assert_eq!(text(1, "target.id"), Bson::from("stack-id"));
+    // The census counts every sealed text, under the current key.
+    assert_eq!(
+      classify_bson(&Bson::Array(new.clone()), shape),
+      vec![Classified::Sealed(keys.current_id()); 4]
+    );
+    // Sealed already: nothing to write.
+    let (again, _, report) =
+      process(&Bson::Array(new), shape, Desired::Sealed, &keys);
+    assert_eq!((again, report.verified), (None, 4));
+
+    let variable_diffs = vec![
+      DiffData::Create {
+        name: String::from("VAR"),
+        proposed: String::from("value = \"plain\""),
+      },
+      DiffData::Update {
+        proposed: String::from("value = \"b\""),
+        current: String::from("value = \"a\""),
+      },
+    ];
+    let stored = bson::to_bson(&variable_diffs).unwrap();
+    let shape = shape_of(fields::RESOURCE_SYNC_VARIABLE_UPDATES);
+    let (new, tally, _) =
+      process(&stored, shape, Desired::Sealed, &keys);
+    let Some(Bson::Array(new)) = new else {
+      panic!("{new:?}")
+    };
+    assert_eq!(tally.encrypted, 3);
+    let text = |i: usize, path: &str| {
+      get_path(new[i].as_document().unwrap(), path)
+        .unwrap()
+        .clone()
+    };
+    assert_eq!(open(&text(0, "data.proposed")), "value = \"plain\"");
+    assert_eq!(open(&text(1, "data.proposed")), "value = \"b\"");
+    assert_eq!(open(&text(1, "data.current")), "value = \"a\"");
+    assert_eq!(text(0, "data.name"), Bson::from("VAR"));
+
+    assert_eq!(
+      shape_of(fields::RESOURCE_SYNC_PENDING_ERROR),
+      Shape::Str
+    );
+  }
+
   #[test]
   fn registries_are_distinct_and_complete() {
     let full = full_registry();
@@ -1296,7 +1531,19 @@ mod tests {
     let mut config_contents = 0;
     for field in contents_registry() {
       let expected = if file_arrays.contains(&field.field) {
-        Shape::DocArray { field: "contents" }
+        Shape::DocArray {
+          fields: &["contents"],
+        }
+      } else if field.field == fields::RESOURCE_SYNC_RESOURCE_UPDATES
+      {
+        Shape::DocArray {
+          fields: &["data.data.proposed", "data.data.current"],
+        }
+      } else if field.field == fields::RESOURCE_SYNC_VARIABLE_UPDATES
+      {
+        Shape::DocArray {
+          fields: &["data.proposed", "data.current"],
+        }
       } else {
         Shape::Str
       };
@@ -1327,6 +1574,41 @@ mod tests {
       Desired::Sealed
     );
     assert_eq!((variable.desired)(&doc! {}), Desired::Plain);
+
+    // The TokenReview reviewer credential: always sealed, bound to
+    // the issuer id. Only a TokenReview source has the field: the
+    // others store `params` as a string or an empty document.
+    let review_token = registry()
+      .into_iter()
+      .find(|f| f.field == fields::TRUSTED_ISSUER_REVIEW_TOKEN)
+      .unwrap();
+    assert_eq!(review_token.shape, Shape::Str);
+    assert_eq!(review_token.doc_key, DocKey::Field("issuer_id"));
+    assert_eq!((review_token.desired)(&doc! {}), Desired::Sealed);
+    let issuer = |keys: Document| {
+      doc! { "_id": "x", "issuer_id": "aB3dE5fG7h", "issuer": { "keys": keys } }
+    };
+    let token_review = issuer(doc! {
+      "source": "TokenReview",
+      "params": { "url": "https://10.0.0.1:6443", "token": "reviewer" },
+    });
+    assert_eq!(
+      get_path(&token_review, review_token.field.path),
+      Some(&Bson::from("reviewer"))
+    );
+    assert_eq!(
+      review_token.doc_key(&token_review).unwrap(),
+      "aB3dE5fG7h"
+    );
+    for other in [
+      doc! { "source": "JwksUri", "params": "https://issuer/jwks" },
+      doc! { "source": "Discovery", "params": {} },
+    ] {
+      assert_eq!(
+        get_path(&issuer(other), review_token.field.path),
+        None
+      );
+    }
   }
 
   #[test]
