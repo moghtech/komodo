@@ -26,7 +26,7 @@ cd ../ui && npm install --prefer-online
 
 [gen-resource-schema]
 alias = "grs"
-description = "generates resource toml definitions for edition autosuggest"
+description = "generates JSON schema for the resource toml files (/schema/resources.json)"
 cmd = """
 cargo xtask generate resource-schema --pretty --file=./ui/public/schema/resources.json
 """

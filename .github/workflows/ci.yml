@@ -50,6 +50,12 @@ jobs:
       - name: Run tests
         run: cargo test --locked --verbose
 
+      # The client's `blocking` feature (its own request and poll
+      # paths, published on crates.io) is enabled by no workspace
+      # member, so the build above never compiles it.
+      - name: Check blocking client
+        run: cargo check --locked --verbose -p komodo_client --features blocking
+
   fmt:
     name: Format
     runs-on: ubuntu-latest
@@ -83,9 +89,11 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       # Like the image builds: the TS client first, which the UI links to.
-      - name: Build TS client
+      # `npm test` builds it (tsc), then runs its own node tests: how it
+      # signs requests and websocket upgrades and handles refusals.
+      - name: Build & test TS client
         working-directory: client/core/ts
-        run: npm ci && npm run build
+        run: npm ci && npm test
 
       - name: Build UI
         working-directory: ui
