@@ -5,16 +5,17 @@
   "homepage": "https://komo.do",
   "main": "dist/lib.js",
   "type": "module",
-  "license": "GPL-3.0",
+  "license": "GPL-3.0-or-later",
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
     "build": "tsc",
+    "prepublishOnly": "npm run build",
     "test": "tsc && node --test \"test/*.test.mjs\""
   },
   "dependencies": {
-    "mogh_auth_client": "^9.2.0"
+    "mogh_auth_client": "^10.0.0"
   },
   "devDependencies": {
     "typescript": "^7.0.2"

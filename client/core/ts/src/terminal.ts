@@ -1,7 +1,5 @@
 import {
-  credentialHeaders,
-  fetchResponse,
-  fetchSignedResponse,
+  fetchResponseWithCredential,
   type RequestError,
 } from "mogh_auth_client";
 import { ClientState, Types } from "./lib.js";
@@ -28,11 +26,11 @@ export type ExecuteCallbacks = {
 // ============== REQUEST ERRORS ==============
 // The client rejects with mogh_auth_client's `RequestError`: its
 // `status` is the http status, `1` when Core wasn't reached (network /
-// CORS failure, no answer in time, or a redirect a request with an api
-// key doesn't follow), and `0` when the client gave up on its own (eg.
-// polling an Update past the given deadline). `server` is set when the
-// error body is Core's own (not a proxy's page, nor an auth gateway's
-// `401` / `403` in front of Core).
+// CORS failure, no answer in time, or a redirect, which a request with
+// a credential doesn't follow), and `0` when the client gave up
+// on its own (eg. polling an Update past the given deadline). `server`
+// is set when the error body is Core's own (not a proxy's page, nor an
+// auth gateway's `401` / `403` in front of Core).
 
 /** What the client rejects with when it gives up on its own (`status: 0`). */
 export function clientError(error: string, trace: string[] = []): RequestError {
@@ -136,19 +134,19 @@ export const terminal_methods = (url: string, state: ClientState) => {
     path: string,
     request: any,
   ): Promise<AsyncIterable<string>> => {
-    // Rejects like the other requests; with an api key or a signing
-    // key, follows no redirect.
-    const init = {
-      method: "POST",
-      body: JSON.stringify(request),
-      headers: { "content-type": "application/json" },
-    };
-    const response = state.sign
-      ? await fetchSignedResponse(url + path, init, state.sign)
-      : await fetchResponse(url + path, {
-          ...init,
-          headers: { ...credentialHeaders(state), ...init.headers },
-        });
+    // Sent and rejected like the other requests (the client's
+    // `request`): signed with a signing key, otherwise with the
+    // credential headers and `credentials: "include"`; it follows no
+    // redirect, whatever the credential.
+    const response = await fetchResponseWithCredential(
+      url + path,
+      {
+        method: "POST",
+        body: JSON.stringify(request),
+        headers: { "content-type": "application/json" },
+      },
+      state,
+    );
     if (!response.body) {
       throw {
         status: response.status,

@@ -27,6 +27,81 @@ const apiKey = (url) =>
   });
 
 /**
+ * `globalThis.fetch` replaced while `run` runs: every call is recorded
+ * as `{ url, init }` and answered with `answer(url)`.
+ */
+async function recordingFetch(answer, run) {
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    calls.push({ url: String(input), init });
+    return answer(String(input));
+  };
+  try {
+    await run();
+  } finally {
+    globalThis.fetch = original;
+  }
+  return calls;
+}
+
+/**
+ * The api requests and the terminal executions go out the same way (one
+ * helper of mogh_auth_client): the credential's headers, cookies
+ * included (`credentials: "include"`, which the terminal stream once
+ * left out), and no redirect followed, whatever the credential (a
+ * 307 / 308 would send the body again).
+ */
+test("the terminal stream is sent like the api requests", async () => {
+  const answer = (url) =>
+    url.endsWith("/terminal/execute")
+      ? new Response("line 1\n__KOMODO_EXIT_CODE:0\n")
+      : Response.json({ version: "2.4.0" });
+  for (const [client, credential, redirect] of [
+    [
+      KomodoClient("http://komodo.test", {
+        type: "jwt",
+        params: { jwt: "J-jwt" },
+      }),
+      { authorization: "J-jwt" },
+      "error",
+    ],
+    [
+      apiKey("http://komodo.test"),
+      { "x-api-key": "K-key", "x-api-secret": "S-secret" },
+      "error",
+    ],
+  ]) {
+    const lines = [];
+    const calls = await recordingFetch(answer, async () => {
+      assert.equal(await client.core_version(), "2.4.0");
+      await client.execute_server_terminal(
+        { server: "srv", command: "echo 1" },
+        { onLine: (line) => lines.push(line) },
+      );
+    });
+    assert.deepEqual(lines, ["line 1"]);
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      [
+        "http://komodo.test/read/GetVersion",
+        "http://komodo.test/terminal/execute",
+      ],
+    );
+    for (const { url, init } of calls) {
+      assert.equal(init.method, "POST", url);
+      assert.equal(init.credentials, "include", url);
+      assert.equal(init.redirect, redirect, url);
+      assert.deepEqual(
+        Object.fromEntries(new Headers(init.headers)),
+        { ...credential, "content-type": "application/json" },
+        url,
+      );
+    }
+  }
+});
+
+/**
  * A request with an api key follows no redirect: the key would go
  * along to wherever it points (fetch outside a browser keeps every
  * header but `Authorization` on a redirect to another origin).

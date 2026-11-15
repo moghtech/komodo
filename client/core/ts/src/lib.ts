@@ -1,8 +1,7 @@
 import {
-  credentialHeaders,
-  fetchJson,
-  fetchSignedJson,
+  fetchJsonWithCredential,
   MoghAuthClient,
+  requestFailed,
   requestSigner,
   signedRequestHeaders,
   signingKeys,
@@ -164,9 +163,10 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  *   once more, signed anew. Signing uses WebCrypto: node 22 or later,
  *   Deno, Bun. `subscribe_to_update_websocket` logs the socket in by
  *   its signed upgrade, which needs a `WebSocket` sending the headers
- *   it is given (node's does, a browser's can't); `get_update_websocket`
- *   and `connect_terminal` take the other credentials. A key which
- *   doesn't parse rejects every request (`status: 1`, the reason as the
+ *   it is given (node's does, a browser's can't: the subscription
+ *   rejects there); `get_update_websocket` and `connect_terminal` take
+ *   the other credentials. A key which doesn't parse rejects every
+ *   request and the subscription (`status: 1`, the reason as the
  *   `trace`, never the key), and an address without a host or with
  *   credentials throws here.
  */
@@ -208,6 +208,13 @@ export type ClientState = {
 const UPDATE_WS_PATH = "/ws/update";
 
 /**
+ * Why a signing-key client's [subscribe_to_update_websocket] rejects
+ * where the `WebSocket` can't send the signed upgrade's headers.
+ */
+const SIGNED_UPDATE_WEBSOCKET_UNSUPPORTED =
+  "subscribe_to_update_websocket signs the websocket upgrade, which needs a WebSocket sending the headers it is given (node's does, a browser's can't): this one refused them";
+
+/**
  * Initialize a new client for Komodo. The url may end with `/`
  * (eg. `https://komodo.example.com/`): it is trimmed, the paths
  * start with one.
@@ -235,10 +242,12 @@ export function KomodoClient(url: string, options: InitOptions) {
   const auth = MoghAuthClient(url + "/auth", state);
 
   /**
-   * Rejects with a [RequestError] (mogh_auth_client's `fetchJson`, or
-   * `fetchSignedJson` for a signing key): a request with an api key or
-   * a signature follows no redirect, the api key would go along to
-   * wherever it points.
+   * Rejects with a [RequestError]. Sent by mogh_auth_client's
+   * `fetchJsonWithCredential`, as the terminal executions are: signed
+   * with a signing key (`state.sign`), otherwise with the jwt / api key
+   * headers and `credentials: "include"`. A request with a credential
+   * (a jwt, an api key or a signature) follows no redirect: the
+   * credential or the body would go along to wherever it points.
    */
   const request = async <Params = undefined, Res = unknown>(
     path: "/user" | "/read" | "/execute" | "/write",
@@ -246,32 +255,17 @@ export function KomodoClient(url: string, options: InitOptions) {
     params: Params,
     method = "POST",
     signal?: AbortSignal,
-  ): Promise<Res> => {
-    const input = `${url}${path}${type ? "/" + type : ""}`;
-    const body = JSON.stringify(params);
-    if (state.sign) {
-      return await fetchSignedJson<Res>(
-        input,
-        {
-          method,
-          signal,
-          body,
-          headers: { "content-type": "application/json" },
-        },
-        state.sign,
-      );
-    }
-    return await fetchJson<Res>(input, {
-      method,
-      signal,
-      body,
-      headers: {
-        ...credentialHeaders(state),
-        "content-type": "application/json",
+  ): Promise<Res> =>
+    await fetchJsonWithCredential<Res>(
+      `${url}${path}${type ? "/" + type : ""}`,
+      {
+        method,
+        signal,
+        body: JSON.stringify(params),
+        headers: { "content-type": "application/json" },
       },
-      credentials: "include",
-    });
-  };
+      state,
+    );
 
   const getUser = async () =>
     await request<undefined, User>("/user", "", undefined, "GET");
@@ -472,9 +466,14 @@ export function KomodoClient(url: string, options: InitOptions) {
       UPDATE_WS_PATH,
       "",
     );
-    // A browser's WebSocket takes protocols here and can't send
-    // headers: the signed socket is for node.
-    return new WebSocket(endpoint, { headers } as unknown as string[]);
+    try {
+      // A browser's WebSocket takes protocols here and can't send
+      // headers (the object is no protocol: a SyntaxError): the signed
+      // socket is for node.
+      return new WebSocket(endpoint, { headers } as unknown as string[]);
+    } catch (error) {
+      throw new Error(SIGNED_UPDATE_WEBSOCKET_UNSUPPORTED, { cause: error });
+    }
   };
 
   /**
@@ -615,11 +614,29 @@ export function KomodoClient(url: string, options: InitOptions) {
     cancel?: CancelToken;
     on_cancel?: () => void;
   }): Promise<UpdateSubscriptionEnd> => {
+    // What fails every try the same way ends the subscription at once,
+    // rejecting as the client's other calls do, rather than being
+    // retried (and logged) forever. A key which doesn't parse: the
+    // RequestError its requests reject with (`status: 1`, the reason
+    // as the `trace`, never the key).
+    if (state.keys) {
+      try {
+        await state.keys;
+      } catch (error) {
+        throw requestFailed(error);
+      }
+    }
     while (true) {
       if (cancel.cancelled) {
         on_cancel?.();
         return { type: "Cancelled" };
       }
+
+      // Also a socket the runtime won't make: a browser's `WebSocket`,
+      // which can't send the signed upgrade's headers, or a url it
+      // doesn't take. Making one reaches nothing yet: Core being down
+      // shows as the socket closing, which is retried below.
+      const socket = await open_update_websocket();
 
       try {
         // Whether Core refused the credentials (`[401 Unauthorized]`
@@ -629,7 +646,7 @@ export function KomodoClient(url: string, options: InitOptions) {
         // on this IP shares.
         let refused: { status?: number; message: string } | undefined;
         let logged_in = false;
-        const ws = attach_update_handlers(await open_update_websocket(), {
+        const ws = attach_update_handlers(socket, {
           on_open,
           on_login: () => {
             logged_in = true;
@@ -684,7 +701,7 @@ export function KomodoClient(url: string, options: InitOptions) {
       } catch (error) {
         console.error(error);
         if (retry) {
-          // Sleep for a bit before retrying, maybe Komodo Core is down temporarily.
+          // Sleep for a bit before retrying (eg. a handler threw).
           await new Promise((resolve) => setTimeout(resolve, retry_timeout_ms));
         } else {
           return { type: "Closed" };
@@ -727,7 +744,7 @@ export function KomodoClient(url: string, options: InitOptions) {
      * const user = await komodo.getUser();
      * ```
      *
-     * https://docs.rs/komodo_client/latest/komodo_client/api/user/index.html
+     * https://docs.rs/komodo_client/latest/komodo_client/entities/user/struct.User.html
      */
     getUser,
     /**
@@ -819,6 +836,12 @@ export function KomodoClient(url: string, options: InitOptions) {
      * again would only be refused again, and count against Core's auth
      * rate limit. It resolves with the reason ([UpdateSubscriptionEnd]),
      * the refusal included.
+     *
+     * It rejects at once, trying nothing more, when no try could
+     * succeed: a signing key which doesn't parse (with the
+     * [RequestError] the client's requests reject with, `status: 1`),
+     * a `WebSocket` which can't send the signed upgrade's headers (a
+     * browser's, for a signing key) or a url it refuses.
      */
     subscribe_to_update_websocket,
     /**
