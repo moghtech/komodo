@@ -34,6 +34,14 @@ With `delete` (always on in managed mode), running the Sync also deletes the res
 Komodo [encrypts](../configuration/encryption.md) the secret variables it stores on the database, but sync files are plain TOML. **Commit to Syncs writes these values in plaintext**, and so does `Export to Toml` for admins and users with Write access on the resource. For everyone else, the UI and API show the secrets
 as `##############` in the sync's file contents, pending changes and errors.
 
+## TOML schema
+
+Komodo Core supplies a JSON schema of the resource files at `https://<HOST>/schema/resources.json`. Use the schema with a TOML linter to find errors in the files. For example, [Taplo](https://taplo.tamasfe.dev) reads the schema from this line at the top of a file:
+
+```toml
+#:schema https://<HOST>/schema/resources.json
+```
+
 ## Example Declarations
 
 ### Server
@@ -99,15 +107,14 @@ builder = "builder-01"
 repo = "mbecker20/test_logger"
 branch = "master"
 git_account = "mbecker20"
-image_registry.type = "Standard"
-image_registry.params.domain = "github.com" # or your custom domain
-image_registry.params.account = "your_username"
-image_registry.params.organization = "your_organization" # optional
+image_registry = [
+  { domain = "ghcr.io", account = "your_username", organization = "your_organization" }, # organization is optional
+]
 # Set docker labels
 labels = """
 org.opencontainers.image.source = https://github.com/mbecker20/test_logger
 org.opencontainers.image.description = Logs randomly at INFO, WARN, ERROR levels to test logging setups
-org.opencontainers.image.licenses = GPL-3.0
+org.opencontainers.image.licenses = GPL-3.0-or-later
 """
 ```
 

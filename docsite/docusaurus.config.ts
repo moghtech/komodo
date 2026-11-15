@@ -182,7 +182,7 @@ const config: Config = {
           ],
         },
       ],
-      copyright: "© 2026 Mogh Technologies Inc. Licensed under GPL-3.0",
+      copyright: "© 2026 Mogh Technologies Inc. Licensed under GPL-3.0-or-later",
     },
     prism: {
       // Code blocks sit on the surface color of src/css/custom.css.

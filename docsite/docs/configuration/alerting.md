@@ -27,6 +27,8 @@ flowchart LR
 | `maintenance_windows` | Windows during which the Alerter sends nothing. See [Maintenance Windows](#maintenance-windows). |
 | `enabled`             | A disabled Alerter sends nothing.                                                                |
 
+If you delete the last resource of the `resources` list, Komodo disables the Alerter. It does not start to send alerts about every resource.
+
 #### TOML Example
 
 ```toml
@@ -55,7 +57,7 @@ The endpoint url is stored [encrypted](./encryption.md) on the database and neve
 
 ### Delivery
 
-A delivery answered with a rate limit (`429`) or a server error (`5xx`) is retried up to 3 times with exponential backoff, or after the `Retry-After` the endpoint asks for (up to a minute). Failed sends are logged by Komodo with the url redacted.
+A delivery answered with a rate limit (`429`) or a server error (`5xx`) is sent up to 3 times in total, with exponential backoff, or after the `Retry-After` the endpoint asks for (up to a minute). Failed sends are logged by Komodo with the url redacted.
 
 Use the **Test Alerter** execution on the Alerter page to send a `Test` alert through the Alerter. It is sent whatever the Alerter's filters, so an Alerter can be set up and tested before it is enabled.
 

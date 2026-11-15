@@ -4,7 +4,7 @@ Komodo can manage Docker Swarm clusters through the `Swarm` resource. Connect yo
 
 ## Configuration
 
-A Swarm resource points to one or more **manager nodes**: Servers that already have Periphery installed and are part of a Docker Swarm as managers. Komodo sends every Swarm command to the first reachable Server in the list, and tries the next one if it fails.
+A Swarm resource points to one or more **manager nodes**: Servers that already have Periphery installed and are part of a Docker Swarm as managers. Komodo sends each Swarm command to the first reachable Server in the list. If a Server is not reachable, Komodo tries the next Server.
 
 ```toml
 [[swarm]]
@@ -18,7 +18,7 @@ send_unhealthy_alerts = true
 
 | Field                   | Description                                                                                                                  | Default |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `servers`               | List of Swarm manager Server names/IDs. Tried in order until one succeeds.                                                   | `[]`    |
+| `servers`               | List of Swarm manager Server names/IDs. Komodo uses the first reachable Server.                                               | `[]`    |
 | `send_unhealthy_alerts` | Send alerts when nodes or tasks are unhealthy.                                                                               | `true`  |
 | `maintenance_windows`   | Scheduled windows during which alerts are suppressed. See [Maintenance Windows](configuration/alerting#maintenance-windows). | `[]`    |
 | `links`                 | Quick links displayed in the resource header.                                                                                | `[]`    |

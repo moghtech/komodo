@@ -26,7 +26,7 @@ https://<HOST>/listener/<AUTH_TYPE>/<RESOURCE_TYPE>/<ID_OR_NAME>/<EXECUTION>
 
 | Resource                | Available executions                                                                    |
 | ----------------------- | --------------------------------------------------------------------------------------- |
-| Build                   | `/build`                                                                                |
+| Build                   | None. The URL ends with `<ID_OR_NAME>`.                                                 |
 | Repo                    | `/pull`, `/clone`, `/build`                                                             |
 | Stack                   | `/deploy`, `/refresh`                                                                   |
 | Resource Sync           | `/sync`, `/refresh`                                                                     |
