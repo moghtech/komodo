@@ -19,7 +19,7 @@ mod repo;
 mod stack;
 mod sync;
 
-pub use build::{get_on_host_periphery, refresh_build_cache};
+pub use build::{refresh_build_cache, with_on_host_periphery};
 pub use repo::refresh_repo_cache;
 pub use stack::refresh_stack_cache;
 pub use sync::refresh_sync_pending;

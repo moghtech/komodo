@@ -9,7 +9,7 @@ use indexmap::IndexSet;
 use komodo_client::entities::{
   Operation, ResourceTarget, ResourceTargetVariant, komodo_timestamp,
   optional_string,
-  permission::SpecificPermission,
+  permission::{PermissionLevel, SpecificPermission},
   resource::Resource,
   server::{
     PartialServerConfig, Server, ServerConfig, ServerConfigDiff,
@@ -17,13 +17,13 @@ use komodo_client::entities::{
     ServerQuerySpecifics,
   },
   update::Update,
-  user::User,
+  user::{User, system_user},
 };
 use periphery_client::api;
 
 use crate::{
   config::core_config,
-  helpers::periphery_client,
+  helpers::{periphery_client, status::conflict},
   monitor::{forget_server, refresh_server_cache},
   state::{
     action_states, db_client, periphery_connections,
@@ -89,20 +89,25 @@ impl super::KomodoResource for Server {
       .unwrap_or_default();
     let (
       version,
-      public_key,
       public_ip,
       terminals_disabled,
       container_terminals_disabled,
     ) = match periphery_info {
       Some(info) => (
         Some(info.version.clone()),
-        Some(info.public_key.clone()),
         info.public_ip.clone(),
         info.terminals_disabled,
         info.container_terminals_disabled,
       ),
-      None => (None, None, None, true, true),
+      None => (None, None, true, true),
     };
+    let public_key = shown_public_key(
+      periphery_connections()
+        .get(&server.id)
+        .await
+        .and_then(|connection| connection.logged_in_key()),
+      &server.info,
+    );
     ServerListItem {
       name: server.name,
       id: server.id,
@@ -345,6 +350,144 @@ impl super::KomodoResource for Server {
   }
 }
 
+/// The Periphery public key shown for a Server: the one its
+/// connection logged in with (Periphery proved it holds it), else the
+/// one pinned on it. Never the key Periphery reports in its status,
+/// which is only its claim.
+fn shown_public_key(
+  logged_in: Option<String>,
+  info: &ServerInfo,
+) -> Option<String> {
+  logged_in.or_else(|| optional_string(&info.public_key))
+}
+
+/// Serializes giving a Server its Periphery public key with the check
+/// that no other Server has that key ([check_key_free]): the pin of a
+/// Server's first login ([crate::connection]) and
+/// UpdateServerPublicKey. Two Servers logging in with one key at once
+/// (eg. two Peripheries sharing a key file, reconnecting together
+/// after Core restarts) must not both pin it. Held for the check and
+/// the write only, never across a round trip to a Periphery.
+pub fn key_pin_lock() -> &'static tokio::sync::Mutex<()> {
+  static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+  LOCK.get_or_init(Default::default)
+}
+
+/// The Servers other than `except` which have `public_key`, as their
+/// key or as the next key of their key rotation (the key their
+/// Periphery switches to).
+fn servers_with_key_filter(
+  public_key: &str,
+  except: Option<ObjectId>,
+) -> Document {
+  let mut filter = doc! {
+    "$or": [
+      { "info.public_key": public_key },
+      { "info.pending_public_key": public_key },
+    ]
+  };
+  if let Some(except) = except {
+    filter.insert("_id", doc! { "$ne": except });
+  }
+  filter
+}
+
+/// A Server other than `except` which has the Periphery `public_key`
+/// ([servers_with_key_filter]), in `servers`. None for no key.
+pub async fn server_with_key_in(
+  servers: &Collection<Server>,
+  public_key: &str,
+  except: Option<&str>,
+) -> anyhow::Result<Option<Server>> {
+  if public_key.is_empty() {
+    return Ok(None);
+  }
+  let except = except
+    .map(ObjectId::from_str)
+    .transpose()
+    .context("Invalid Server id")?;
+  servers
+    .find_one(servers_with_key_filter(public_key, except))
+    .await
+    .context("Failed to query the database for a Server with the key")
+}
+
+/// [server_with_key_in] Core's Servers.
+pub async fn server_with_key(
+  public_key: &str,
+  except: Option<&str>,
+) -> anyhow::Result<Option<Server>> {
+  server_with_key_in(&db_client().servers, public_key, except).await
+}
+
+/// The refusal (`409`) of a write giving a Server the Periphery
+/// `public_key`, which another Server has: a Periphery is the identity
+/// of one Server. That Server is named (`holder`) only for a user who
+/// can read it ([may_name_server]).
+pub fn key_taken(
+  public_key: &str,
+  holder: Option<&str>,
+) -> anyhow::Error {
+  let holder = match holder {
+    Some(name) => format!("the Server '{name}'"),
+    None => String::from("another Server"),
+  };
+  conflict(format!(
+    "The Periphery public key {public_key} is the key of {holder} already. A Periphery is the identity of one Server: give each Periphery a key of its own"
+  ))
+}
+
+/// Whether the name of the Server `id` may be given to `user` in an
+/// error: when they can read it (an admin can). Never to the System
+/// user, whose errors (a Server onboarding) go to the Periphery
+/// onboarding.
+pub async fn may_name_server(user: &User, id: &str) -> bool {
+  user.id != system_user().id
+    && crate::permission::get_check_permissions::<Server>(
+      id,
+      user,
+      PermissionLevel::Read.into(),
+    )
+    .await
+    .is_ok()
+}
+
+/// Refuses ([key_taken], `409`) to give the Server `except` (None for
+/// a Server being created) the Periphery `public_key` when another
+/// Server in `servers` has it already. `may_name` tells whether the
+/// error names that Server. Servers which share a key already (pinned
+/// before this check existed) keep it: only setting a key is checked.
+pub async fn check_key_free_in(
+  servers: &Collection<Server>,
+  public_key: &str,
+  except: Option<&str>,
+  may_name: impl AsyncFnOnce(&Server) -> bool,
+) -> anyhow::Result<()> {
+  let Some(holder) =
+    server_with_key_in(servers, public_key, except).await?
+  else {
+    return Ok(());
+  };
+  let named = may_name(&holder).await;
+  Err(key_taken(public_key, named.then_some(holder.name.as_str())))
+}
+
+/// [check_key_free_in] Core's Servers, for a write by `user`.
+pub async fn check_key_free(
+  public_key: &str,
+  except: Option<&str>,
+  user: &User,
+) -> anyhow::Result<()> {
+  check_key_free_in(
+    &db_client().servers,
+    public_key,
+    except,
+    async |holder: &Server| may_name_server(user, &holder.id).await,
+  )
+  .await
+}
+
 /// Sets the Periphery public key of the Server by hand (or from its
 /// onboarding): only this key is accepted from now on, also over the
 /// next key of a key rotation in progress.
@@ -370,10 +513,23 @@ pub async fn update_server_public_key(
 /// (RotateCoreKeys, RotateAllServerKeys, RotateServerKeys).
 /// Overlapping rotations can store a Server public key which
 /// isn't the one its Periphery ends up with, disconnecting it.
-pub fn key_rotation_lock() -> &'static tokio::sync::Mutex<()> {
+fn key_rotation_lock() -> &'static tokio::sync::Mutex<()> {
   static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
   LOCK.get_or_init(Default::default)
+}
+
+/// Takes the [key_rotation_lock] for a rotation, held until its new
+/// public key is stored. While another rotation holds it, the
+/// rotation is refused with a [conflict] (`409`): nothing failed, a
+/// retry once the other finishes goes through.
+pub fn lock_key_rotation()
+-> anyhow::Result<tokio::sync::MutexGuard<'static, ()>> {
+  key_rotation_lock().try_lock().map_err(|_| {
+    conflict(
+      "Key rotation already in progress, try again once it finishes",
+    )
+  })
 }
 
 /// What a Server key rotation did, see [rotate_server_keys].
@@ -429,6 +585,12 @@ pub(crate) trait KeyRotationSteps {
       api::keys::BeginPrivateKeyRotationResponse,
     >,
   > + Send;
+  /// The key the connection logged in with, the one Periphery proved
+  /// it holds. The `current` key Periphery answers `begin` with is
+  /// only its claim.
+  fn logged_in_key(
+    &self,
+  ) -> impl Future<Output = Option<String>> + Send;
   /// Step 2: Core accepts `public_key` and `pending`.
   fn store_pending(
     &self,
@@ -460,6 +622,13 @@ impl KeyRotationSteps for ServerKeyRotationSteps<'_> {
       .periphery
       .request(api::keys::BeginPrivateKeyRotation {})
       .await
+  }
+
+  async fn logged_in_key(&self) -> Option<String> {
+    periphery_connections()
+      .get(&self.periphery.id)
+      .await?
+      .logged_in_key()
   }
 
   async fn store_pending(
@@ -503,6 +672,16 @@ pub(crate) async fn rotate_keys(
   } = steps.begin().await.context(
     "Failed to begin the Periphery key rotation (nothing changed)",
   )?;
+  // The key stored as the Server's is the one Periphery logged in
+  // with, not the one it reports: for a Server without a key pinned
+  // yet, the reported one would be stored unchecked.
+  let logged_in = steps.logged_in_key().await;
+  if logged_in.as_deref() != Some(current.as_str()) {
+    return Err(anyhow::anyhow!(
+      "Periphery reports {current} as its key, but its connection logged in with {}: the key wasn't rotated",
+      logged_in.as_deref().unwrap_or("no key")
+    ));
+  }
   if next == current {
     return Ok(ServerKeyRotation::NotRotatable);
   }
@@ -610,6 +789,9 @@ mod tests {
     stored: Mutex<(String, String)>,
     failure: Mutex<Failure>,
     keys: Mutex<u32>,
+    /// The current key `begin` reports, when not the one it logged
+    /// in with.
+    reported: Mutex<Option<String>>,
   }
 
   impl Fake {
@@ -620,6 +802,7 @@ mod tests {
         stored: Mutex::new((key.to_string(), String::new())),
         failure: Mutex::new(Failure::None),
         keys: Mutex::new(0),
+        reported: Mutex::new(None),
       }
     }
 
@@ -672,10 +855,15 @@ mod tests {
       if self.fails(Failure::BeginResponse) {
         return Err(anyhow::anyhow!("no response"));
       }
+      let reported = self.reported.lock().unwrap().clone();
       Ok(api::keys::BeginPrivateKeyRotationResponse {
-        public_key: self.periphery_key(),
+        public_key: reported.unwrap_or_else(|| self.periphery_key()),
         next_public_key: next,
       })
+    }
+
+    async fn logged_in_key(&self) -> Option<String> {
+      Some(self.periphery_key())
     }
 
     async fn store_pending(
@@ -813,6 +1001,9 @@ mod tests {
           next_public_key: String::from("inline"),
         })
       }
+      async fn logged_in_key(&self) -> Option<String> {
+        Some(String::from("inline"))
+      }
       async fn store_pending(
         &self,
         _: &str,
@@ -847,6 +1038,44 @@ mod tests {
     assert_eq!(fake.periphery_key(), "periphery");
   }
 
+  /// K4-2: the key stored is the one the connection logged in with.
+  /// A Periphery reporting another one as its current key isn't
+  /// rotated, whether the Server has a key pinned or not.
+  #[tokio::test]
+  async fn a_reported_key_other_than_the_logged_in_one_is_refused() {
+    let pinned = || (String::from("periphery"), String::new());
+    // Without a pinned key, the reported key would be stored as is.
+    for stored in [pinned(), (String::new(), String::new())] {
+      let fake = Fake::new("periphery");
+      *fake.stored.lock().unwrap() = stored.clone();
+      *fake.reported.lock().unwrap() = Some(String::from("attacker"));
+      let e = rotate(&fake).await.unwrap_err();
+      assert_eq!(
+        e.to_string(),
+        "Periphery reports attacker as its key, but its connection logged in with periphery: the key wasn't rotated"
+      );
+      assert_eq!(*fake.stored.lock().unwrap(), stored);
+      assert_eq!(fake.periphery_key(), "periphery");
+      // Reporting the key it logged in with, it is rotated.
+      *fake.reported.lock().unwrap() = None;
+      assert_eq!(
+        rotate(&fake).await.unwrap(),
+        ServerKeyRotation::Rotated(String::from("key-1"))
+      );
+    }
+    // A pending key accepted at login, while the pinned one is
+    // reported: refused too.
+    let fake = Fake::new("pending");
+    *fake.stored.lock().unwrap() =
+      (String::from("pinned"), String::from("pending"));
+    *fake.reported.lock().unwrap() = Some(String::from("pinned"));
+    assert!(rotate(&fake).await.is_err());
+    assert_eq!(
+      *fake.stored.lock().unwrap(),
+      (String::from("pinned"), String::from("pending"))
+    );
+  }
+
   #[test]
   fn the_pending_key_is_promoted_only_while_pending() {
     let id = ObjectId::new();
@@ -873,5 +1102,171 @@ mod tests {
         "info.pending_public_key": "next",
       } }
     );
+  }
+
+  /// D-K7, K4-2: the public key shown for a Server is the one its
+  /// connection logged in with, else the one pinned on it.
+  #[test]
+  fn the_shown_key_is_the_one_logged_in_with() {
+    let info = ServerInfo {
+      public_key: String::from("pinned"),
+      ..Default::default()
+    };
+    assert_eq!(
+      shown_public_key(Some(String::from("logged-in")), &info)
+        .as_deref(),
+      Some("logged-in")
+    );
+    assert_eq!(
+      shown_public_key(None, &info).as_deref(),
+      Some("pinned")
+    );
+    assert_eq!(shown_public_key(None, &ServerInfo::default()), None);
+  }
+
+  /// D-K7: the Servers which have a key: as their key, or as the
+  /// next key of their rotation, other than the one being given it.
+  #[test]
+  fn a_key_is_looked_up_on_every_other_server() {
+    let id = ObjectId::new();
+    assert_eq!(
+      servers_with_key_filter("key", Some(id)),
+      doc! {
+        "$or": [
+          { "info.public_key": "key" },
+          { "info.pending_public_key": "key" },
+        ],
+        "_id": { "$ne": id },
+      }
+    );
+    assert_eq!(
+      servers_with_key_filter("key", None),
+      doc! {
+        "$or": [
+          { "info.public_key": "key" },
+          { "info.pending_public_key": "key" },
+        ],
+      }
+    );
+  }
+
+  /// D-K7: a write giving a Server a key another Server has is a
+  /// `409`, naming that Server only when asked to.
+  #[test]
+  fn a_taken_key_is_a_conflict() {
+    for (holder, named) in [
+      (None, "another Server"),
+      (Some("prod-db"), "the Server 'prod-db'"),
+    ] {
+      let e = key_taken("MCowBQ...", holder);
+      assert_eq!(
+        e.to_string(),
+        format!(
+          "The Periphery public key MCowBQ... is the key of {named} already. A Periphery is the identity of one Server: give each Periphery a key of its own"
+        )
+      );
+      assert_eq!(
+        crate::helpers::status::marked_status(e.into()).status,
+        mogh_error::StatusCode::CONFLICT
+      );
+    }
+  }
+
+  /// D-K7 on a real MongoDB: a key another Server has (as its key or
+  /// its pending one) is refused with a `409`, which names that
+  /// Server only when `may_name` says so; the Server's own key, no
+  /// key, and a key nobody has are free. Servers sharing a key
+  /// already are left as they are.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn taken_keys_are_refused_on_mongodb() {
+    let db =
+      crate::helpers::index_use::live_database("server_keys").await;
+    let client =
+      database::Client::from_database(db.clone()).await.unwrap();
+    let insert = async |name: &str, key: &str, pending: &str| {
+      client
+        .servers
+        .insert_one(Server {
+          name: name.to_string(),
+          info: ServerInfo {
+            public_key: key.to_string(),
+            pending_public_key: pending.to_string(),
+            ..Default::default()
+          },
+          ..Default::default()
+        })
+        .await
+        .unwrap()
+        .inserted_id
+        .as_object_id()
+        .unwrap()
+        .to_hex()
+    };
+    let prod = insert("prod-db", "prod-key", "").await;
+    let rotating = insert("rotating", "old-key", "next-key").await;
+    let mine = insert("mine", "", "").await;
+    // Shared before the check: both keep it.
+    let shared_a = insert("shared-a", "shared-key", "").await;
+    let shared_b = insert("shared-b", "shared-key", "").await;
+
+    let check = async |key: &str,
+                       except: Option<&str>,
+                       name: bool| {
+      check_key_free_in(&client.servers, key, except, async |_| name)
+        .await
+    };
+    // Another Server's key, or the next key of its rotation.
+    for (key, holder) in
+      [("prod-key", "prod-db"), ("next-key", "rotating")]
+    {
+      for except in [None, Some(mine.as_str())] {
+        let e = check(key, except, false).await.unwrap_err();
+        assert!(e.to_string().contains("another Server"), "{e}");
+        assert!(!e.to_string().contains(holder), "{e}");
+        let e = check(key, except, true).await.unwrap_err();
+        assert!(
+          e.to_string().contains(&format!("the Server '{holder}'")),
+          "{e}"
+        );
+      }
+    }
+    // The Server's own keys, no key, a key nobody has.
+    check("prod-key", Some(&prod), true).await.unwrap();
+    check("next-key", Some(&rotating), true).await.unwrap();
+    check("", Some(&mine), true).await.unwrap();
+    check("", None, true).await.unwrap();
+    check("new-key", Some(&mine), true).await.unwrap();
+    // A shared key is still refused to a third Server, and each of
+    // the two finds the other.
+    assert!(check("shared-key", Some(&mine), false).await.is_err());
+    let found = server_with_key_in(
+      &client.servers,
+      "shared-key",
+      Some(&shared_a),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(found.id, shared_b);
+  }
+
+  /// K2-4: a rotation while another one holds the lock is a `409`
+  /// (nothing failed, a retry goes through), and the lock is free
+  /// again once the rotation holding it ends.
+  #[test]
+  fn overlapping_key_rotations_are_conflicts() {
+    let held = lock_key_rotation().unwrap();
+    let e = lock_key_rotation().unwrap_err();
+    assert_eq!(
+      e.to_string(),
+      "Key rotation already in progress, try again once it finishes"
+    );
+    assert_eq!(
+      crate::helpers::status::marked_status(e.into()).status,
+      mogh_error::StatusCode::CONFLICT
+    );
+    drop(held);
+    drop(lock_key_rotation().unwrap());
   }
 }

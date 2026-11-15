@@ -8,9 +8,12 @@ use futures_util::{
   stream::{self, FuturesUnordered},
 };
 use komodo_client::entities::{
+  deployment::Deployment,
+  docker::DockerLists,
   komodo_timestamp, optional_string,
   repo::Repo,
   server::{Server, ServerState},
+  stack::Stack,
   stats::SystemStats,
 };
 use mogh_cache::{CacheEntry, TimeoutCache};
@@ -32,7 +35,13 @@ use crate::{
   },
 };
 
-use self::{helpers::insert_server_status, hosted::HostedResources};
+use self::{
+  helpers::{
+    insert_deployments_status_unknown, insert_server_status,
+    insert_stacks_status_unknown,
+  },
+  hosted::HostedResources,
+};
 
 mod alert;
 mod helpers;
@@ -289,6 +298,7 @@ fn refresh_server_cache_with(
       system_info,
       system_stats,
       mut docker,
+      docker_error,
     } = match periphery
       .request(api::poll::PollStatus {
         include_stats: server.config.stats_monitoring,
@@ -320,27 +330,21 @@ fn refresh_server_cache_with(
       });
     }
 
-    let containers = docker
-      .as_ref()
-      .map(|docker| docker.containers.as_slice())
-      .unwrap_or(&[]);
-    let images = docker
-      .as_ref()
-      .map(|docker| docker.images.as_slice())
-      .unwrap_or(&[]);
+    update_hosted_status(
+      resources.stacks,
+      resources.deployments,
+      docker.as_ref(),
+    )
+    .await;
 
-    tokio::join!(
-      resources::update_server_stack_cache(
-        resources.stacks,
-        containers,
-        images
-      ),
-      resources::update_server_deployment_cache(
-        resources.deployments,
-        containers,
-        images,
-      ),
-    );
+    // Reached, but its Docker didn't list the containers: shown on
+    // the Server, which stays Ok (its stats and the rest still work).
+    let docker_error = docker_error.map(|e| {
+      Serror::from(
+        &anyhow::Error::msg(e)
+          .context("Periphery failed to list the Docker containers"),
+      )
+    });
 
     insert_server_status(
       server,
@@ -349,7 +353,7 @@ fn refresh_server_cache_with(
       Some(system_info),
       system_stats.map(|stats| filter_volumes(server, stats)),
       docker,
-      None,
+      docker_error,
     )
     .await;
 
@@ -357,6 +361,38 @@ fn refresh_server_cache_with(
 
     true
   }
+}
+
+/// Writes the status of a reached Server's Stacks and Deployments
+/// from its Docker lists. Without them (Periphery couldn't list the
+/// containers, or has no Docker) what runs isn't known: they are
+/// Unknown, which state change alerts skip and deletes don't take
+/// for "nothing to tear down", rather than the Down / NotDeployed an
+/// empty list gives.
+async fn update_hosted_status(
+  stacks: Vec<Stack>,
+  deployments: Vec<Deployment>,
+  docker: Option<&DockerLists>,
+) {
+  let Some(docker) = docker else {
+    tokio::join!(
+      insert_stacks_status_unknown(stacks),
+      insert_deployments_status_unknown(deployments),
+    );
+    return;
+  };
+  tokio::join!(
+    resources::update_server_stack_cache(
+      stacks,
+      &docker.containers,
+      &docker.images,
+    ),
+    resources::update_server_deployment_cache(
+      deployments,
+      &docker.containers,
+      &docker.images,
+    ),
+  );
 }
 
 /// How often the commit of a Repo's clone is read again when Komodo
@@ -457,7 +493,77 @@ fn filter_volumes(
 
 #[cfg(test)]
 mod tests {
+  use database::mungos::mongodb::bson::oid::ObjectId;
+  use komodo_client::entities::{
+    deployment::DeploymentState, stack::StackState,
+  };
+
+  use crate::state::stack_status_cache;
+
   use super::*;
+
+  async fn hosted_states(
+    docker: Option<&DockerLists>,
+  ) -> (StackState, DeploymentState) {
+    let stack = Stack {
+      id: ObjectId::new().to_hex(),
+      ..Default::default()
+    };
+    let deployment = Deployment {
+      id: ObjectId::new().to_hex(),
+      ..Default::default()
+    };
+    let (stack_id, deployment_id) =
+      (stack.id.clone(), deployment.id.clone());
+    update_hosted_status(vec![stack], vec![deployment], docker).await;
+    let stack = stack_status_cache().get(&stack_id).await.unwrap();
+    let deployment =
+      deployment_status_cache().get(&deployment_id).await.unwrap();
+    assert_eq!(stack.curr.state, stack.curr.lifecycle_state);
+    assert_eq!(
+      deployment.curr.state,
+      deployment.curr.lifecycle_state
+    );
+    (stack.curr.state, deployment.curr.state)
+  }
+
+  /// No Docker lists (Periphery failed to list the containers) is
+  /// not "no containers": the hosted Stacks / Deployments are
+  /// Unknown, not Down / NotDeployed.
+  #[tokio::test]
+  async fn missing_docker_lists_leave_hosted_resources_unknown() {
+    assert_eq!(
+      hosted_states(None).await,
+      (StackState::Unknown, DeploymentState::Unknown)
+    );
+    // An answered empty list is the truth: nothing runs.
+    assert_eq!(
+      hosted_states(Some(&DockerLists::default())).await,
+      (StackState::Down, DeploymentState::NotDeployed)
+    );
+  }
+
+  /// A Periphery before v2.4 answers no `docker_error`.
+  #[test]
+  fn poll_answers_without_a_docker_error_are_read() {
+    let answer = PollStatusResponse {
+      periphery_info: Default::default(),
+      system_info: Default::default(),
+      system_stats: None,
+      docker: Some(DockerLists::default()),
+      docker_error: Some(String::from("connection refused")),
+    };
+    let mut json = serde_json::to_value(&answer).unwrap();
+    json
+      .as_object_mut()
+      .unwrap()
+      .remove("docker_error")
+      .unwrap();
+    let answer: PollStatusResponse =
+      serde_json::from_value(json).unwrap();
+    assert!(answer.docker.is_some());
+    assert!(answer.docker_error.is_none());
+  }
 
   /// A Server's refreshes go one at a time, the background ones at
   /// most once a second, while forced ones wait for the one in

@@ -423,7 +423,7 @@ impl super::KomodoResource for Stack {
           update.push_error_log(
             "Destroy Stack",
             String::from(
-              "Could not tell whether the Stack is deployed, as its Swarm / Server can't be reached. \
+              "Could not tell whether the Stack is deployed, as its Swarm / Server can't be reached, or its Docker doesn't list the containers. \
               Its containers / services were not removed: remove them on the host if they still run.",
             ),
           );

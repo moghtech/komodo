@@ -29,8 +29,7 @@ use crate::{
   resource::{
     self,
     secrets::{
-      open_or_redact_config, open_or_redact_for_user, redact_config,
-      redact_partial_config, user_can_open_secrets,
+      open_or_redact_for_user, redact_config, redact_partial_config,
     },
   },
   state::db_client,
@@ -93,17 +92,20 @@ async fn get_all_targets(
 }
 
 /// How the resource config secrets (webhook secrets, alerter
-/// endpoint urls), the secrets in Stack file contents,
-/// and secret variables are exported.
+/// endpoint urls), the config contents (environments, files, a
+/// Build's secret args) and secret variables are exported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportSecrets {
-  /// Resource secrets are opened for admins and users with write
-  /// permissions on the resource, and redacted otherwise (the
-  /// secrets in a Stack's file contents masked).
+  /// Resource secrets and config contents as they are for admins and
+  /// users with write permissions on the resource, otherwise the
+  /// secrets redacted and the contents masked (a Build's secret args
+  /// withheld, see [super::contents::mask_config]).
   /// Secret variables are masked for non admins.
   ForUser,
-  /// Resource secrets are redacted, the secrets in Stack file
-  /// contents and secret variables masked, eg. for update logs.
+  /// Resource secrets and a Build's secret args are redacted, the
+  /// secrets in Stack file contents and secret variables masked, eg.
+  /// for update logs (stored encrypted, and masked when read without
+  /// Write, see [crate::helpers::update]).
   Redact,
 }
 
@@ -233,43 +235,25 @@ pub async fn export_resources(
         convert_target!(id, Swarm, swarms)
       }
       ResourceTarget::Stack(id) => {
-        let mut stack = get_check_permissions::<Stack>(
-          &id,
-          user,
-          PermissionLevel::Read.into(),
-        )
-        .await?;
-        let open = match secrets {
-          ExportSecrets::ForUser => {
-            user_can_open_secrets::<Stack>(user, &stack.id).await?
-          }
-          ExportSecrets::Redact => false,
-        };
-        open_or_redact_config::<Stack>(
-          &stack.id,
-          &mut stack.config,
-          open,
-        );
-        // The compose file can hold secrets in plaintext.
-        if !open && !stack.config.file_contents.is_empty() {
+        let mut stack = get_target!(id, Stack);
+        // The compose file can hold secrets in plaintext: masked in
+        // the update logs ([ExportSecrets::ForUser] masks it without
+        // Write, with the environment).
+        if secrets == ExportSecrets::Redact
+          && !stack.config.file_contents.is_empty()
+        {
           if masker.is_none() {
-            masker = match SecretMasker::load().await {
-              Ok(masker) => Some(masker),
+            masker = SecretMasker::load()
+              .await
               // The update logs (eg. of a delete) leave the file
               // contents out rather than failing the operation.
-              Err(e) if secrets == ExportSecrets::Redact => {
+              .inspect_err(|e| {
                 warn!(
                   "Stack {} | Failed to load secrets to mask the file contents, left out of the export | {e:#}",
                   stack.name
-                );
-                None
-              }
-              Err(e) => {
-                return Err(e.context(
-                  "Failed to load secrets to mask the file contents",
-                ));
-              }
-            };
+                )
+              })
+              .ok();
           }
           match &masker {
             Some(masker) => {

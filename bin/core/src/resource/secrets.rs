@@ -23,7 +23,7 @@ use crate::{
   encryption, permission::get_user_permission_on_resource,
 };
 
-use super::KomodoResource;
+use super::{KomodoResource, contents};
 
 /// Encrypts the secrets of a config before it is written.
 pub fn seal_config<T: KomodoResource>(
@@ -104,12 +104,17 @@ pub fn open_or_redact_config<T: KomodoResource>(
 
 /// Opens the secrets of a resource read from the database for
 /// admins and users with write permissions on it, and redacts
-/// them for everyone else.
+/// them for everyone else, who also get the config contents masked
+/// ([contents::config_contents_for_access]).
 pub async fn open_or_redact_for_user<T: KomodoResource>(
   resource: &mut Resource<T::Config, T::Info>,
   user: &User,
 ) -> anyhow::Result<()> {
-  if T::config_secrets(&mut resource.config).is_empty() {
+  if T::config_secrets(&mut resource.config).is_empty()
+    && T::config_contents(&mut resource.config)
+      .iter()
+      .all(|(_, value)| value.is_empty())
+  {
     return Ok(());
   }
   let open = user_can_open_secrets::<T>(user, &resource.id).await?;
@@ -118,7 +123,12 @@ pub async fn open_or_redact_for_user<T: KomodoResource>(
     &mut resource.config,
     open,
   );
-  Ok(())
+  contents::config_contents_for_access::<T>(
+    &mut resource.config,
+    open,
+    &mut None,
+  )
+  .await
 }
 
 /// Whether the user sees the secrets of the resource in plaintext:
@@ -150,19 +160,28 @@ pub fn open_or_redact_list<T: KomodoResource>(
   }
 }
 
-/// Replaces the non empty secrets with [REDACTED].
+/// Replaces the non empty secrets with [REDACTED], and the
+/// [contents::WITHHELD_CONTENTS] (a Build's secret args), which are redacted
+/// like a secret wherever a config is quoted (the Update tomls and
+/// logs, a Sync's pending view).
 pub fn redact_config<T: KomodoResource>(config: &mut T::Config) {
   for (_, value) in T::config_secrets(config) {
     redact(value);
   }
+  for (_, value) in contents::withheld_contents::<T>(config) {
+    redact(value);
+  }
 }
 
-/// Replaces the non empty secrets present
+/// Replaces the non empty secrets (and [contents::WITHHELD_CONTENTS]) present
 /// in a partial config with [REDACTED].
 pub fn redact_partial_config<T: KomodoResource>(
   config: &mut T::PartialConfig,
 ) {
   for (_, value) in T::partial_config_secrets(config) {
+    redact(value);
+  }
+  for (_, value) in contents::partial_withheld_contents::<T>(config) {
     redact(value);
   }
 }
@@ -183,9 +202,9 @@ pub fn redacted_partial_json<T: KomodoResource>(
   serde_json::to_string(&config).unwrap_or_default()
 }
 
-/// Clears [REDACTED] secrets, which carry no value
-/// for a new resource (eg. copied from a resource
-/// the user can only read).
+/// Clears [REDACTED] secrets (and [contents::WITHHELD_CONTENTS]), which carry
+/// no value for a new resource (eg. copied from a resource the user
+/// can only read).
 pub fn clear_redacted_partial<T: KomodoResource>(
   config: &mut T::PartialConfig,
 ) {
@@ -194,11 +213,16 @@ pub fn clear_redacted_partial<T: KomodoResource>(
       value.clear();
     }
   }
+  for (_, value) in contents::partial_withheld_contents::<T>(config) {
+    if value.as_str() == REDACTED {
+      value.clear();
+    }
+  }
 }
 
-/// Replaces [REDACTED] secrets in a partial config with the
-/// current value (from the config with its secrets opened),
-/// so they are unchanged. Cleared when there is no current
+/// Replaces [REDACTED] secrets (and [contents::WITHHELD_CONTENTS]) in a partial
+/// config with the current value (from the config with its secrets
+/// opened), so they are unchanged. Cleared when there is no current
 /// value for the field (eg. the Builder type changes).
 pub fn restore_redacted_partial<T: KomodoResource>(
   config: &mut T::PartialConfig,
@@ -208,7 +232,12 @@ pub fn restore_redacted_partial<T: KomodoResource>(
     T::partial_config_secrets(config),
     current_opened,
     T::config_secrets,
-  )
+  );
+  restore(
+    contents::partial_withheld_contents::<T>(config),
+    current_opened,
+    contents::withheld_contents::<T>,
+  );
 }
 
 /// [restore_redacted_partial] for a full config.
@@ -220,7 +249,12 @@ pub fn restore_redacted_config<T: KomodoResource>(
     T::config_secrets(config),
     current_opened,
     T::config_secrets,
-  )
+  );
+  restore(
+    contents::withheld_contents::<T>(config),
+    current_opened,
+    contents::withheld_contents::<T>,
+  );
 }
 
 fn restore<C: Clone>(
@@ -244,19 +278,37 @@ fn restore<C: Clone>(
   }
 }
 
-/// The names of the secrets in a partial config (eg. an update
-/// diff) which differ from the current (opened) config.
+/// The names of the secrets (and [contents::WITHHELD_CONTENTS]) in a partial
+/// config (eg. an update diff) which differ from the current (opened)
+/// config: the redacted tomls don't show their changes.
 pub fn changed_secrets<T: KomodoResource>(
   config: &mut T::PartialConfig,
   current_opened: &T::Config,
 ) -> Vec<&'static str> {
-  let secrets = T::partial_config_secrets(config);
-  if secrets.is_empty() {
+  let mut names = changed(
+    T::partial_config_secrets(config),
+    current_opened,
+    T::config_secrets,
+  );
+  names.extend(changed(
+    contents::partial_withheld_contents::<T>(config),
+    current_opened,
+    contents::withheld_contents::<T>,
+  ));
+  names
+}
+
+fn changed<C: Clone>(
+  values: Vec<(FieldId, &mut String)>,
+  current: &C,
+  current_values: fn(&mut C) -> Vec<(FieldId, &mut String)>,
+) -> Vec<&'static str> {
+  if values.is_empty() {
     return Vec::new();
   }
-  let mut current = current_opened.clone();
-  let current = T::config_secrets(&mut current);
-  secrets
+  let mut current = current.clone();
+  let current = current_values(&mut current);
+  values
     .into_iter()
     .filter(|(field, value)| {
       current
@@ -640,6 +692,78 @@ mod tests {
     );
   }
 
+  /// D-K3: a Build's secret args are redacted like a secret wherever
+  /// a config is quoted (the Update tomls and logs, a Sync's pending
+  /// view), a redacted value sent back keeps the current one (an
+  /// update, a sync), is cleared on a create (a copy), and a change is
+  /// named in the update ("Secrets updated").
+  #[test]
+  fn secret_args_are_redacted_like_secrets() {
+    let config = || BuildConfig {
+      webhook_secret: String::from("hook"),
+      secret_args: String::from("TOKEN=hunter2"),
+      dockerfile: String::from("FROM alpine"),
+      build_args: String::from("VERSION=1"),
+      ..Default::default()
+    };
+    let mut redacted = config();
+    redact_config::<Build>(&mut redacted);
+    assert_eq!(redacted.webhook_secret, REDACTED);
+    assert_eq!(redacted.secret_args, REDACTED);
+    // The other contents are masked when read, not redacted.
+    assert_eq!(redacted.dockerfile, "FROM alpine");
+    assert_eq!(redacted.build_args, "VERSION=1");
+    let mut empty = BuildConfig::default();
+    redact_config::<Build>(&mut empty);
+    assert_eq!(empty.secret_args, "");
+
+    let mut partial: PartialBuildConfig = config().into();
+    redact_partial_config::<Build>(&mut partial);
+    assert_eq!(partial.secret_args.as_deref(), Some(REDACTED));
+    let json = redacted_partial_json::<Build>(
+      &PartialBuildConfig::from(config()),
+    );
+    assert!(!json.contains("hunter2"), "{json}");
+
+    // Sent back redacted: the current value.
+    let current = config();
+    let mut partial = PartialBuildConfig {
+      secret_args: Some(REDACTED.to_string()),
+      ..Default::default()
+    };
+    restore_redacted_partial::<Build>(&mut partial, &current);
+    assert_eq!(partial.secret_args.as_deref(), Some("TOKEN=hunter2"));
+    let mut full = redacted.clone();
+    restore_redacted_config::<Build>(&mut full, &current);
+    assert_eq!(full.secret_args, "TOKEN=hunter2");
+    assert_eq!(full.webhook_secret, "hook");
+
+    // A copy: cleared.
+    let mut partial: PartialBuildConfig = redacted.into();
+    clear_redacted_partial::<Build>(&mut partial);
+    assert_eq!(partial.secret_args.as_deref(), Some(""));
+    assert_eq!(partial.webhook_secret.as_deref(), Some(""));
+
+    // Changed: named, never shown.
+    let mut partial = PartialBuildConfig {
+      secret_args: Some(String::from("TOKEN=new")),
+      ..Default::default()
+    };
+    assert_eq!(
+      changed_secrets::<Build>(&mut partial, &current),
+      vec!["secret_args"]
+    );
+    let mut partial = PartialBuildConfig {
+      secret_args: Some(String::from("TOKEN=hunter2")),
+      webhook_secret: Some(String::from("new")),
+      ..Default::default()
+    };
+    assert_eq!(
+      changed_secrets::<Build>(&mut partial, &current),
+      vec!["webhook_secret"]
+    );
+  }
+
   #[test]
   fn seal_open_round_trip_per_resource_type() {
     encryption::init_test_keys();
@@ -653,8 +777,19 @@ mod tests {
       for value in secrets_of::<T>(&sealed) {
         assert!(database::encryption::is_sealed(&value), "{value}");
       }
-      // Sealing again is refused rather than double encrypting.
-      assert!(seal_config::<T>(ID, &mut sealed.clone()).is_err());
+      // Sealing again is refused rather than double encrypting, as
+      // a bad request (400): the value came in a create / update.
+      let e = seal_config::<T>(ID, &mut sealed.clone()).unwrap_err();
+      assert_eq!(
+        crate::helpers::status::marked_status(e.into()).status,
+        mogh_error::StatusCode::BAD_REQUEST
+      );
+      let mut resent: T::PartialConfig = sealed.clone().into();
+      let e = seal_partial_config::<T>(ID, &mut resent).unwrap_err();
+      assert_eq!(
+        crate::helpers::status::marked_status(e.into()).status,
+        mogh_error::StatusCode::BAD_REQUEST
+      );
 
       let mut opened = sealed.clone();
       open_config::<T>(ID, &mut opened);

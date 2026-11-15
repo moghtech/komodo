@@ -30,7 +30,6 @@ pub struct PeripheryClient {
 impl PeripheryClient {
   pub async fn new(
     args: PeripheryConnectionArgs<'_>,
-    insecure_tls: bool,
   ) -> anyhow::Result<PeripheryClient> {
     let connections = periphery_connections();
 
@@ -41,9 +40,7 @@ impl PeripheryClient {
       if args.address.is_none() {
         return Err(anyhow!("Server {id} is not connected"));
       }
-      return args
-        .spawn_client_connection(id.clone(), insecure_tls)
-        .await;
+      return args.spawn_client_connection(id.clone()).await;
     };
 
     // Ensure the connection args are unchanged.
@@ -65,7 +62,7 @@ impl PeripheryClient {
       Ok(PeripheryClient { id })
     } else {
       // Core -> Periphery connection
-      args.spawn_client_connection(id.clone(), insecure_tls).await
+      args.spawn_client_connection(id.clone()).await
     }
   }
 

@@ -319,7 +319,7 @@ impl super::KomodoResource for Deployment {
           update.push_error_log(
             "Remove Container / Service",
             String::from(
-              "Could not tell whether the Deployment is deployed, as its Swarm / Server can't be reached. \
+              "Could not tell whether the Deployment is deployed, as its Swarm / Server can't be reached, or its Docker doesn't list the containers. \
               Its container / service was not removed: remove it on the host if it still runs.",
             ),
           );

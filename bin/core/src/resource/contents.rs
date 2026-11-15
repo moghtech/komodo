@@ -10,7 +10,10 @@
 //! error) can hold any secret: a deployed Stack's files and
 //! resolved compose config hold its secret Variables interpolated,
 //! a sync file holds what Commit Sync exported, and anything can be
-//! written in a repo or on the host. So, like the config secrets
+//! written in a repo or on the host. A Resource Sync's pending view
+//! (the TOML of each resource and Variable a run would change, and
+//! the pending error) quotes the configs it changes and the sync
+//! files, and is kept with them. So, like the config secrets
 //! ([super::secrets]), they are sealed where they are written
 //! ([seal_info]) and stay sealed in every resource read from the
 //! database (and in the resource caches), until the code which
@@ -27,12 +30,16 @@
 //! needs them in plaintext (deploys, builds and runs, the cache
 //! refreshes, the sync diffs, exports), so unlike the config secrets
 //! they are opened in every resource the [super] module hands out
-//! ([super::get] and the lists, which also fill the resource caches),
-//! and sealed where a config is written ([super::create],
-//! [super::update], Commit Sync). They are never redacted: everyone
-//! who can read the resource sees them (a Stack's and a Sync's file
-//! contents masked for users without Write, see [crate::stack::mask]
-//! and [crate::sync::mask]). Code reading a collection directly
+//! ([super::get] and the lists, which also fill the resource caches;
+//! not the list item converters, which only test them for emptiness,
+//! see [KomodoResource::to_list_item]), and sealed where a config is
+//! written ([super::create],
+//! [super::update], Commit Sync). Admins and users with Write on the
+//! resource are returned them as they are, everyone else masked with
+//! the secrets Core knows, a Build's secret args withheld
+//! ([mask_config], [WITHHELD_CONTENTS]): in Get<Resource>,
+//! ListFull<Resource>, the TOML exports, copies and a Sync's pending
+//! view. Code reading a collection directly
 //! (`T::coll()`) gets them as stored, so it must leave them unused,
 //! or open them ([open_config]).
 //!
@@ -40,23 +47,174 @@
 //! moved between fields (eg. remote to deployed contents) or
 //! resources: writers seal the plaintext under the field they write.
 
-use database::encryption::{FieldId, is_sealed};
-use komodo_client::entities::resource::Resource;
+use anyhow::anyhow;
+use database::encryption::{FieldId, REDACTED, is_sealed};
+use komodo_client::entities::{
+  permission::PermissionLevel, resource::Resource, user::User,
+};
 use zeroize::Zeroizing;
 
-use crate::encryption;
+use crate::{
+  encryption, helpers::mask::SecretMasker,
+  permission::load_list_permits,
+};
 
-use super::KomodoResource;
+use super::{KomodoResource, secrets::user_can_open_secrets};
+
+/// The config contents withheld from users without Write rather than
+/// masked: a Build's secret args, which only the build itself uses
+/// (they are kept out of the image), and whose every line is a secret
+/// whether Core knows it or not. Wherever a config is quoted for
+/// others (the Update tomls and logs, a Resource Sync's pending view)
+/// they are redacted like the config secrets ([super::secrets]).
+pub const WITHHELD_CONTENTS: &[FieldId] =
+  &[encryption::BUILD_SECRET_ARGS];
+
+/// The [WITHHELD_CONTENTS] of a config.
+pub fn withheld_contents<T: KomodoResource>(
+  config: &mut T::Config,
+) -> Vec<(FieldId, &mut String)> {
+  T::config_contents(config)
+    .into_iter()
+    .filter(|(field, _)| WITHHELD_CONTENTS.contains(field))
+    .collect()
+}
+
+/// The [WITHHELD_CONTENTS] present in a partial config.
+pub fn partial_withheld_contents<T: KomodoResource>(
+  config: &mut T::PartialConfig,
+) -> Vec<(FieldId, &mut String)> {
+  T::partial_config_contents(config)
+    .into_iter()
+    .filter(|(field, _)| WITHHELD_CONTENTS.contains(field))
+    .collect()
+}
+
+/// The (opened) config contents as a user without Write on the
+/// resource (and not an admin) is returned them: each masked with
+/// the secrets Core knows ([SecretMasker], as a Stack's files are,
+/// see [crate::stack::mask]), but the [WITHHELD_CONTENTS], replaced
+/// by [REDACTED]. Masking only covers the secrets Core knows, so a
+/// secret written as a literal in an environment still shows: that
+/// is the difference between Read and Write.
+///
+/// Every field of [KomodoResource::config_contents] is covered,
+/// which a test keeps equal to the encryption registry: a field
+/// added there is masked here without another edit.
+pub fn mask_config<T: KomodoResource>(
+  config: &mut T::Config,
+  masker: &SecretMasker,
+) {
+  for (field, value) in T::config_contents(config) {
+    if value.is_empty() {
+      continue;
+    }
+    if WITHHELD_CONTENTS.contains(&field) {
+      *value = REDACTED.to_string();
+    } else {
+      *value = masker.mask(value);
+    }
+  }
+}
+
+/// [mask_config] unless `plain` (admins and users with Write on the
+/// resource, see [user_can_open_secrets]). The masker is loaded on
+/// first use into `masker`, so a list loads it once, and only when a
+/// resource has contents to mask.
+pub async fn config_contents_for_access<T: KomodoResource>(
+  config: &mut T::Config,
+  plain: bool,
+  masker: &mut Option<SecretMasker>,
+) -> anyhow::Result<()> {
+  if plain
+    || T::config_contents(config)
+      .iter()
+      .all(|(_, value)| value.is_empty())
+  {
+    return Ok(());
+  }
+  let masker = match masker {
+    Some(masker) => masker,
+    None => masker.insert(SecretMasker::load().await?),
+  };
+  mask_config::<T>(config, masker);
+  Ok(())
+}
+
+/// The config contents of a resource read for an api response
+/// (Get<Resource>, a copy, an export): as they are for admins and
+/// users with Write on it, otherwise masked ([mask_config]).
+pub async fn config_contents_for_user<T: KomodoResource>(
+  resource: &mut Resource<T::Config, T::Info>,
+  user: &User,
+) -> anyhow::Result<()> {
+  if T::config_contents(&mut resource.config)
+    .iter()
+    .all(|(_, value)| value.is_empty())
+  {
+    return Ok(());
+  }
+  let plain = user_can_open_secrets::<T>(user, &resource.id).await?;
+  config_contents_for_access::<T>(
+    &mut resource.config,
+    plain,
+    &mut None,
+  )
+  .await
+}
+
+/// [config_contents_for_user] for the resources of a full list
+/// (ListFull<Resource>), with the permissions loaded once.
+pub async fn config_contents_list_for_user<T: KomodoResource>(
+  resources: &mut [Resource<T::Config, T::Info>],
+  user: &User,
+) -> anyhow::Result<()> {
+  if resources.is_empty() || user.admin {
+    return Ok(());
+  }
+  let mut write =
+    load_list_permits::<T>(user, PermissionLevel::Write.into())
+      .await?;
+  let mut masker = None;
+  for resource in resources {
+    let plain = write.permitted::<T>(resource).await?;
+    config_contents_for_access::<T>(
+      &mut resource.config,
+      plain,
+      &mut masker,
+    )
+    .await?;
+  }
+  Ok(())
+}
 
 /// Encrypts the cached contents of an info before it is written.
-/// Empty values stay empty, and a value which is already sealed
-/// (carried over from the stored info, or one which failed to open)
-/// is left as it is rather than double encrypted.
+/// Empty values stay empty, and a value Core sealed for this field
+/// and resource (carried over from the stored info, eg. the
+/// `deployed_*` contents a failed deploy keeps) is left as it is
+/// rather than double encrypted.
+///
+/// Anything else is sealed, also a value which only looks sealed:
+/// the fresh contents are files read verbatim from a repo or a host,
+/// which can hold any text, eg. `enc:v1:<key id>:...`. Stored as it
+/// is, such a file would read as a value sealed under the key id it
+/// names: one which is not configured stops Core from starting, and
+/// the current one a value which never opens, holding every rotation
+/// back. A carried over value which fails to open is sealed the same
+/// way (it opens back to its stored text).
 pub fn seal_info<T: KomodoResource>(
   id: &str,
   info: &mut T::Info,
 ) -> anyhow::Result<()> {
-  seal_all(id, T::info_contents(info), true)
+  for (field, value) in T::info_contents(info) {
+    if value.is_empty() || encryption::sealed_for(value, field, id) {
+      continue;
+    }
+    let plaintext: Zeroizing<String> =
+      Zeroizing::new(std::mem::take(value));
+    *value = encryption::seal_any(&plaintext, field, id)?;
+  }
+  Ok(())
 }
 
 /// Decrypts the cached contents of an info read from the database.
@@ -69,13 +227,14 @@ pub fn open_info<T: KomodoResource>(id: &str, info: &mut T::Info) {
 
 /// Encrypts the config contents before the config is written.
 /// Empty values stay empty. A value which looks already sealed is
-/// refused (like a config secret), rather than stored bound to
-/// another resource or field, where it would never open.
+/// refused as a bad request (like a config secret, see
+/// [encryption::seal]), rather than stored bound to another resource
+/// or field, where it would never open.
 pub fn seal_config<T: KomodoResource>(
   id: &str,
   config: &mut T::Config,
 ) -> anyhow::Result<()> {
-  seal_all(id, T::config_contents(config), false)
+  seal_all(id, T::config_contents(config))
 }
 
 /// [seal_config] for the config contents present in a partial
@@ -84,7 +243,7 @@ pub fn seal_partial_config<T: KomodoResource>(
   id: &str,
   config: &mut T::PartialConfig,
 ) -> anyhow::Result<()> {
-  seal_all(id, T::partial_config_contents(config), false)
+  seal_all(id, T::partial_config_contents(config))
 }
 
 /// Decrypts the config contents of a config read from the database.
@@ -108,13 +267,34 @@ pub fn open_config_list<T: KomodoResource>(
   }
 }
 
+/// Refuses a config (opened by [open_config]) with a value which
+/// failed to decrypt, naming the field. For the executions which
+/// use the contents (deploys, builds, repo clones, Action runs,
+/// syncs): [open_config] leaves such a value as stored, which they
+/// would otherwise take as the environment, compose file, secret
+/// args, dockerfile, script or sync file, failing far from the cause
+/// (eg. a compose or script syntax error), or silently without the
+/// variables. The value can't take the encrypted form any other
+/// way: a new value in that form is refused ([seal_config]).
+pub fn ensure_opened<T: KomodoResource>(
+  config: &mut T::Config,
+) -> anyhow::Result<()> {
+  for (field, value) in T::config_contents(config) {
+    if is_sealed(value) {
+      return Err(anyhow!(
+        "{field} failed to decrypt (see the Core log), so it can't be used. Set it again."
+      ));
+    }
+  }
+  Ok(())
+}
+
 fn seal_all(
   id: &str,
   values: Vec<(FieldId, &mut String)>,
-  keep_sealed: bool,
 ) -> anyhow::Result<()> {
   for (field, value) in values {
-    if value.is_empty() || keep_sealed && is_sealed(value) {
+    if value.is_empty() {
       continue;
     }
     let plaintext: Zeroizing<String> =
@@ -143,8 +323,9 @@ fn open_all(id: &str, values: Vec<(FieldId, &mut String)>) {
 
 #[cfg(test)]
 mod tests {
+  use database::encryption::{Classified, classify};
   use komodo_client::entities::{
-    FileContents,
+    FileContents, ResourceTarget,
     action::{Action, ActionConfig, PartialActionConfig},
     alerter::Alerter,
     build::{Build, BuildConfig, BuildInfo, PartialBuildConfig},
@@ -159,8 +340,9 @@ mod tests {
     },
     swarm::Swarm,
     sync::{
-      PartialResourceSyncConfig, ResourceSync, ResourceSyncConfig,
-      ResourceSyncInfo, SyncFileContents,
+      DiffData, PartialResourceSyncConfig, ResourceDiff,
+      ResourceSync, ResourceSyncConfig, ResourceSyncInfo,
+      SyncFileContents,
     },
   };
 
@@ -252,7 +434,27 @@ mod tests {
         sync_file("more.toml", "[[stack]]"),
       ],
       remote_errors: vec![sync_file("bad.toml", "parse error")],
+      resource_updates: vec![
+        ResourceDiff {
+          target: ResourceTarget::Deployment(String::new()),
+          data: DiffData::Create {
+            name: String::from("api"),
+            proposed: String::from("environment = \"DB=hunter2\""),
+          },
+        },
+        ResourceDiff {
+          target: ResourceTarget::Stack(String::from(OTHER_ID)),
+          data: DiffData::Update {
+            proposed: String::from("file_contents = \"new\""),
+            current: String::from("file_contents = \"old\""),
+          },
+        },
+      ],
+      variable_updates: vec![DiffData::Delete {
+        current: String::from("value = \"plain\""),
+      }],
       pending_error: Some(String::from("pending")),
+      pending_hash: Some(String::from("abc1234")),
       ..Default::default()
     }
   }
@@ -363,6 +565,92 @@ mod tests {
     round_trip::<Build>(build_info());
   }
 
+  /// The info with each of its contents set to `text`.
+  fn with_all<T: KomodoResource>(
+    info: &T::Info,
+    text: &str,
+  ) -> T::Info {
+    let mut info = info.clone();
+    for (_, value) in T::info_contents(&mut info) {
+      *value = text.to_string();
+    }
+    info
+  }
+
+  /// A fetched file holding a well formed envelope, under a key id
+  /// which is not configured or under the current one, is stored
+  /// sealed under the current key and opens back to exactly its
+  /// text: the startup census (which classifies each stored value)
+  /// only finds the current key id. So is a value sealed for another
+  /// resource, and a malformed one.
+  #[test]
+  fn fetched_values_which_look_sealed_are_sealed() {
+    encryption::init_test_keys();
+    let current = encryption::keys().current_id();
+    let fetched = [
+      String::from("enc:v1:0123456789abcdef:AA:AA:AA:AA"),
+      format!("enc:v1:{current}:AA:AA:AA:AA"),
+      String::from("enc:v1:malformed"),
+      encryption::seal(
+        "services: {}",
+        encryption::STACK_REMOTE_CONTENTS,
+        OTHER_ID,
+      )
+      .unwrap(),
+    ];
+
+    fn check<T: KomodoResource>(
+      info: &T::Info,
+      text: &str,
+      current: database::encryption::KeyId,
+    ) {
+      let mut info = with_all::<T>(info, text);
+      seal_info::<T>(ID, &mut info).unwrap();
+      for value in values::<T>(&info) {
+        assert_ne!(value, text);
+        assert_eq!(classify(&value), Classified::Sealed(current));
+      }
+      open_info::<T>(ID, &mut info);
+      for value in values::<T>(&info) {
+        assert_eq!(value, text);
+      }
+    }
+
+    for text in &fetched {
+      check::<Stack>(&stack_info(), text, current);
+      check::<ResourceSync>(&sync_info(), text, current);
+      check::<Build>(&build_info(), text, current);
+    }
+
+    // A value Core sealed for the field and resource, carried over
+    // next to a fresh file, is kept as it is: not double sealed.
+    let carried = encryption::seal(
+      "services: {}",
+      encryption::STACK_DEPLOYED_CONFIG,
+      ID,
+    )
+    .unwrap();
+    let mut info = StackInfo {
+      deployed_config: Some(carried.clone()),
+      remote_contents: Some(vec![StackRemoteFileContents {
+        path: String::from("compose.yaml"),
+        contents: fetched[0].clone(),
+        ..Default::default()
+      }]),
+      ..Default::default()
+    };
+    seal_info::<Stack>(ID, &mut info).unwrap();
+    assert_eq!(
+      info.deployed_config.as_deref(),
+      Some(carried.as_str())
+    );
+    let remote = &info.remote_contents.as_ref().unwrap()[0].contents;
+    assert_eq!(classify(remote), Classified::Sealed(current));
+    open_info::<Stack>(ID, &mut info);
+    assert_eq!(info.deployed_config.as_deref(), Some("services: {}"));
+    assert_eq!(info.remote_contents.unwrap()[0].contents, fetched[0]);
+  }
+
   #[test]
   fn seal_open_round_trip_per_config() {
     encryption::init_test_keys();
@@ -377,8 +665,20 @@ mod tests {
       for value in config_values::<T>(&sealed) {
         assert!(is_sealed(&value), "{value}");
       }
-      // Sealing again is refused rather than double encrypting.
-      assert!(seal_config::<T>(ID, &mut sealed.clone()).is_err());
+      // Sealing again is refused rather than double encrypting, as
+      // a bad request (400): the value came in a create / update
+      // (eg. copied from a value which failed to decrypt).
+      let e = seal_config::<T>(ID, &mut sealed.clone()).unwrap_err();
+      assert_eq!(
+        crate::helpers::status::marked_status(e.into()).status,
+        mogh_error::StatusCode::BAD_REQUEST
+      );
+      let mut resent: T::PartialConfig = sealed.clone().into();
+      let e = seal_partial_config::<T>(ID, &mut resent).unwrap_err();
+      assert_eq!(
+        crate::helpers::status::marked_status(e.into()).status,
+        mogh_error::StatusCode::BAD_REQUEST
+      );
 
       let mut opened = sealed.clone();
       open_config::<T>(ID, &mut opened);
@@ -438,6 +738,206 @@ mod tests {
         config_values::<Stack>(&stack_config())
       );
     }
+  }
+
+  /// The list items only test the config contents for emptiness, so
+  /// one made from a resource with them sealed (as
+  /// [super::list_items_for_user] hands it over) is the same as one
+  /// made from the resource with them opened.
+  #[tokio::test]
+  async fn list_items_need_no_opened_config_contents() {
+    encryption::init_test_keys();
+
+    async fn check<T: KomodoResource>(config: T::Config) {
+      for config in [config, T::Config::default()] {
+        let opened = Resource::<T::Config, T::Info> {
+          id: ID.to_string(),
+          name: String::from("name"),
+          config,
+          ..Default::default()
+        };
+        let mut sealed = opened.clone();
+        seal_config::<T>(ID, &mut sealed.config).unwrap();
+        let json =
+          |item: T::ListItem| serde_json::to_value(item).unwrap();
+        assert_eq!(
+          json(T::to_list_item(sealed).await),
+          json(T::to_list_item(opened).await)
+        );
+      }
+    }
+
+    check::<Deployment>(deployment_config()).await;
+    check::<Stack>(stack_config()).await;
+    check::<Repo>(repo_config()).await;
+    check::<Build>(build_config()).await;
+    check::<ResourceSync>(sync_config()).await;
+    // The Action list item reads nothing of the config (and its last
+    // run time from the database, which this test has none of).
+  }
+
+  /// An execution refuses a config whose contents failed to open,
+  /// naming the field (not the value); one opened, stored before
+  /// encryption, or empty is used.
+  #[test]
+  fn executions_refuse_contents_which_failed_to_open() {
+    encryption::init_test_keys();
+
+    fn check<T: KomodoResource>(config: T::Config) {
+      let fields = config_fields_of::<T>(&config);
+      let mut sealed = config.clone();
+      seal_config::<T>(ID, &mut sealed).unwrap();
+      let mut opened = sealed.clone();
+      open_config::<T>(ID, &mut opened);
+      ensure_opened::<T>(&mut opened).unwrap();
+      ensure_opened::<T>(&mut config.clone()).unwrap();
+      ensure_opened::<T>(&mut T::Config::default()).unwrap();
+
+      // Bound to another resource: left encrypted, refused.
+      let mut failed = sealed.clone();
+      open_config::<T>(OTHER_ID, &mut failed);
+      let err =
+        ensure_opened::<T>(&mut failed).unwrap_err().to_string();
+      assert!(err.contains(&fields[0].to_string()), "{err}");
+      assert!(err.contains("failed to decrypt"), "{err}");
+      assert!(!err.contains("enc:v1"), "{err}");
+    }
+
+    check::<Deployment>(deployment_config());
+    check::<Stack>(stack_config());
+    check::<Repo>(repo_config());
+    check::<Build>(build_config());
+    check::<ResourceSync>(sync_config());
+    check::<Action>(action_config());
+
+    // Only the compose file failed: it is the one named.
+    let mut stack = stack_config();
+    stack.file_contents = encryption::seal(
+      &stack.file_contents,
+      encryption::STACK_FILE_CONTENTS,
+      OTHER_ID,
+    )
+    .unwrap();
+    open_config::<Stack>(ID, &mut stack);
+    let err =
+      ensure_opened::<Stack>(&mut stack).unwrap_err().to_string();
+    assert!(err.contains("Stack.config.file_contents"), "{err}");
+    assert!(!err.contains("Stack.config.environment"), "{err}");
+  }
+
+  /// The masker of the tests: the secret value of [environment] and
+  /// the other configs, loaded already (no database needed).
+  fn known_masker() -> SecretMasker {
+    SecretMasker::new(
+      &[(String::from("DB_PASSWORD"), String::from("hunter2"))]
+        .into(),
+    )
+  }
+
+  /// K10-5 / D-K3: what each user is returned of the config contents
+  /// of each resource type which has them, by their permission on the
+  /// resource: Write (or admin) as they are; Inspect and Read alike,
+  /// each masked with the secrets Core knows, a Build's secret args
+  /// withheld.
+  #[tokio::test]
+  async fn config_contents_by_access() {
+    use crate::helpers::contents::FileContentsAccess;
+    use komodo_client::entities::permission::PermissionLevel;
+
+    async fn check<T: KomodoResource>(mut config: T::Config) {
+      for (_, value) in T::config_contents(&mut config) {
+        *value = format!("TOKEN=hunter2\nLINE=[[VAR]]\n{value}");
+      }
+      let plain = config_values::<T>(&config);
+      let fields = config_fields_of::<T>(&config);
+      for (permission, access) in [
+        (PermissionLevel::Write.into(), FileContentsAccess::Write),
+        (
+          PermissionLevel::Read.inspect(),
+          FileContentsAccess::Inspect,
+        ),
+        (PermissionLevel::Read.into(), FileContentsAccess::None),
+      ] {
+        assert_eq!(
+          FileContentsAccess::from_permission(&permission),
+          access
+        );
+        let mut returned = config.clone();
+        config_contents_for_access::<T>(
+          &mut returned,
+          access == FileContentsAccess::Write,
+          &mut Some(known_masker()),
+        )
+        .await
+        .unwrap();
+        let values = config_values::<T>(&returned);
+        if access == FileContentsAccess::Write {
+          assert_eq!(values, plain);
+          continue;
+        }
+        for ((field, value), plain) in
+          fields.iter().zip(&values).zip(&plain)
+        {
+          if WITHHELD_CONTENTS.contains(field) {
+            assert_eq!(value, REDACTED, "{field}");
+          } else {
+            assert_eq!(
+              *value,
+              plain.replace("hunter2", "<DB_PASSWORD>"),
+              "{field}"
+            );
+            // References stay.
+            assert!(value.contains("[[VAR]]"), "{field}");
+          }
+          assert!(!value.contains("hunter2"), "{field}");
+        }
+      }
+      // Empty contents stay empty, and need no masker.
+      let mut empty = T::Config::default();
+      config_contents_for_access::<T>(&mut empty, false, &mut None)
+        .await
+        .unwrap();
+      assert!(
+        config_values::<T>(&empty).iter().all(String::is_empty)
+      );
+    }
+
+    check::<Deployment>(deployment_config()).await;
+    check::<Stack>(stack_config()).await;
+    check::<Repo>(repo_config()).await;
+    check::<Build>(build_config()).await;
+    check::<ResourceSync>(sync_config()).await;
+    check::<Action>(action_config()).await;
+  }
+
+  /// Only a Build's secret args are withheld, and they are config
+  /// contents of the registry.
+  #[test]
+  fn only_the_secret_args_are_withheld() {
+    assert_eq!(WITHHELD_CONTENTS, [encryption::BUILD_SECRET_ARGS]);
+    let mut config = build_config();
+    let withheld = withheld_contents::<Build>(&mut config)
+      .into_iter()
+      .map(|(field, value)| (field, value.clone()))
+      .collect::<Vec<_>>();
+    assert_eq!(
+      withheld,
+      [(encryption::BUILD_SECRET_ARGS, build_config().secret_args)]
+    );
+    assert!(
+      withheld_contents::<Stack>(&mut stack_config()).is_empty()
+    );
+    let mut partial: PartialBuildConfig = build_config().into();
+    assert_eq!(
+      partial_withheld_contents::<Build>(&mut partial).len(),
+      1
+    );
+    assert!(
+      partial_withheld_contents::<Build>(
+        &mut PartialBuildConfig::default()
+      )
+      .is_empty()
+    );
   }
 
   #[test]
@@ -547,9 +1047,20 @@ mod tests {
     assert_eq!(remote[0].path, "compose.yaml");
     let mut sync = sync_info();
     seal_info::<ResourceSync>(ID, &mut sync).unwrap();
-    assert_eq!(sync.pending_error.as_deref(), Some("pending"));
+    assert_eq!(sync.pending_hash.as_deref(), Some("abc1234"));
     assert_eq!(sync.remote_contents[0].path, "resources.toml");
     assert_eq!(sync.remote_contents[0].resource_path, "/");
+    // Of the pending view, only the texts.
+    assert_eq!(
+      sync.resource_updates[1].target,
+      ResourceTarget::Stack(String::from(OTHER_ID))
+    );
+    let DiffData::Create { name, .. } =
+      &sync.resource_updates[0].data
+    else {
+      panic!("not a create")
+    };
+    assert_eq!(name, "api");
     let mut build = build_info();
     seal_info::<Build>(ID, &mut build).unwrap();
     assert_eq!(build.remote_path.as_deref(), Some("Dockerfile"));

@@ -16,7 +16,7 @@ use periphery_client::api::build::GetDockerfileContentsOnHost;
 use crate::{
   config::core_config,
   helpers::{
-    builder::connect_builder_periphery,
+    builder::with_builder_periphery,
     git_token,
     validations::{contained_path, read_capped_file},
   },
@@ -127,9 +127,14 @@ pub async fn refresh_build_cache(
   Ok(())
 }
 
-pub async fn get_on_host_periphery(
+/// Runs `request` on the Periphery of a Files on Host Build's
+/// builder, which is given back after the request, whether it
+/// succeeded or not ([with_builder_periphery]). An error is a failure
+/// to reach the builder; the request's own result is the `Ok` value.
+pub async fn with_on_host_periphery<T>(
   build: &Build,
-) -> anyhow::Result<PeripheryClient> {
+  request: impl AsyncFnOnce(&PeripheryClient) -> T,
+) -> anyhow::Result<T> {
   if build.config.builder_id.is_empty() {
     return Err(anyhow!("No builder associated with build"));
   }
@@ -145,9 +150,7 @@ pub async fn get_on_host_periphery(
     ));
   }
 
-  connect_builder_periphery(build.name.clone(), None, builder, None)
-    .await
-    .map(|(periphery, _)| periphery)
+  with_builder_periphery(build.name.clone(), builder, request).await
 }
 
 /// The successful case will be included as Some(remote_contents).
@@ -155,14 +158,15 @@ pub async fn get_on_host_periphery(
 async fn get_on_host_dockerfile(
   build: &Build,
 ) -> anyhow::Result<FileContents> {
-  get_on_host_periphery(build)
-    .await?
-    .request(GetDockerfileContentsOnHost {
-      name: build.name.clone(),
-      build_path: build.config.build_path.clone(),
-      dockerfile_path: build.config.dockerfile_path.clone(),
-    })
-    .await
+  let request = GetDockerfileContentsOnHost {
+    name: build.name.clone(),
+    build_path: build.config.build_path.clone(),
+    dockerfile_path: build.config.dockerfile_path.clone(),
+  };
+  with_on_host_periphery(build, async move |periphery| {
+    periphery.request(request).await
+  })
+  .await?
 }
 
 async fn get_git_remote(

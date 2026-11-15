@@ -11,8 +11,10 @@ use komodo_client::entities::{
 
 use crate::{
   encryption::{
-    RESOURCE_SYNC_FILE_CONTENTS, RESOURCE_SYNC_REMOTE_CONTENTS,
-    RESOURCE_SYNC_REMOTE_ERRORS, RESOURCE_SYNC_WEBHOOK_SECRET,
+    RESOURCE_SYNC_FILE_CONTENTS, RESOURCE_SYNC_PENDING_ERROR,
+    RESOURCE_SYNC_REMOTE_CONTENTS, RESOURCE_SYNC_REMOTE_ERRORS,
+    RESOURCE_SYNC_RESOURCE_UPDATES, RESOURCE_SYNC_VARIABLE_UPDATES,
+    RESOURCE_SYNC_WEBHOOK_SECRET,
   },
   permission::get_check_permissions,
   state::{action_states, db_client},
@@ -80,6 +82,21 @@ impl super::KomodoResource for ResourceSync {
       .chain(info.remote_errors.iter_mut().map(|file| {
         (RESOURCE_SYNC_REMOTE_ERRORS, &mut file.contents)
       }))
+      // The pending view quotes the configs a run would change.
+      .chain(info.resource_updates.iter_mut().flat_map(|diff| {
+        diff_texts(&mut diff.data)
+          .map(|text| (RESOURCE_SYNC_RESOURCE_UPDATES, text))
+      }))
+      .chain(info.variable_updates.iter_mut().flat_map(|diff| {
+        diff_texts(diff)
+          .map(|text| (RESOURCE_SYNC_VARIABLE_UPDATES, text))
+      }))
+      .chain(
+        info
+          .pending_error
+          .iter_mut()
+          .map(|error| (RESOURCE_SYNC_PENDING_ERROR, error)),
+      )
       .collect()
   }
 
@@ -302,4 +319,18 @@ async fn get_resource_sync_state(
   } else {
     ResourceSyncState::Ok
   }
+}
+
+/// The texts of a pending diff: the proposed and / or current TOML.
+pub fn diff_texts(
+  diff: &mut DiffData,
+) -> impl Iterator<Item = &mut String> {
+  let (first, second) = match diff {
+    DiffData::Create { proposed, .. } => (Some(proposed), None),
+    DiffData::Update { proposed, current } => {
+      (Some(proposed), Some(current))
+    }
+    DiffData::Delete { current } => (Some(current), None),
+  };
+  first.into_iter().chain(second)
 }

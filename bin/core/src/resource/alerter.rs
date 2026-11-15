@@ -13,7 +13,7 @@ use komodo_client::entities::{
   build::Build,
   builder::Builder,
   deployment::Deployment,
-  permission::PermissionLevel,
+  permission::{PermissionLevel, PermissionLevelAndSpecifics},
   procedure::Procedure,
   repo::Repo,
   resource::Resource,
@@ -206,6 +206,20 @@ async fn validate_config(
   Ok(())
 }
 
+/// What listing a resource in an Alerter's `resources` /
+/// `except_resources` needs on it: plain Read (K7-14). A filter only
+/// narrows which alerts the Alerter sends, and an Alerter without one
+/// sends the alerts of every resource, so asking more of a listed
+/// resource (it was Attach) kept nothing from the Alerter's writers,
+/// while Attach can't be granted on most resource types (the
+/// permission editor offers it where a resource is used by another:
+/// Servers, Swarms, Builds, Repos, Builders).
+fn filter_target_permission() -> PermissionLevelAndSpecifics {
+  PermissionLevel::Read.into()
+}
+
+/// Resolves the targets to their ids, checking the user may list
+/// each ([filter_target_permission]).
 async fn resolve_targets(
   targets: &mut [ResourceTarget],
   user: &User,
@@ -219,7 +233,7 @@ async fn resolve_targets(
               *id = get_check_permissions::<$Type>(
                 id,
                 user,
-                PermissionLevel::Read.attach(),
+                filter_target_permission(),
               )
               .await?
               .id;
@@ -245,4 +259,35 @@ async fn resolve_targets(
     );
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::permission::SpecificPermission;
+
+  use super::*;
+
+  /// Plain Read on a resource is enough to list it in an Alerter's
+  /// filters; it took Attach, which the permission editor can't
+  /// grant on a Stack, Deployment, Procedure, Action, Resource Sync
+  /// or Alerter. No permission is still refused.
+  #[test]
+  fn alerter_filters_need_read_on_the_resource() {
+    let read =
+      PermissionLevelAndSpecifics::from(PermissionLevel::Read);
+    assert!(read.fulfills(&filter_target_permission()));
+    let write =
+      PermissionLevelAndSpecifics::from(PermissionLevel::Write);
+    assert!(write.fulfills(&filter_target_permission()));
+    let none =
+      PermissionLevelAndSpecifics::from(PermissionLevel::None);
+    assert!(!none.fulfills(&filter_target_permission()));
+    // Nothing specific is asked.
+    assert!(filter_target_permission().specific.is_empty());
+    assert!(
+      !filter_target_permission()
+        .specific
+        .contains(&SpecificPermission::Attach)
+    );
+  }
 }
