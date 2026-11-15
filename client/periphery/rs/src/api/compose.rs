@@ -104,8 +104,9 @@ pub struct WriteComposeContentsToHost {
 
 //
 
-/// Rewrites the compose directory, pulls any images, takes down existing containers,
-/// and runs docker compose up. Response: [ComposePullResponse]
+/// Writes the Stack (its files, or the clone / pull of its repo), and
+/// pulls its images with `docker compose pull`, unless `write_only`.
+/// Response: [ComposePullResponse]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[response(ComposePullResponse)]
 #[error(anyhow::Error)]
@@ -125,6 +126,13 @@ pub struct ComposePull {
   /// Propogate any secret replacers from core interpolation.
   #[serde(default)]
   pub replacers: Vec<(String, String)>,
+  /// Only write the Stack, without logging in to the registry or
+  /// pulling the images: for the restart of DeployStackIfChanged,
+  /// which needs the latest files on the host, not the images.
+  /// Defaults to false, so a request without it (an older Core) pulls
+  /// as before. An older Periphery ignores it and pulls anyway.
+  #[serde(default)]
+  pub write_only: bool,
 }
 
 /// Response for [ComposePull]

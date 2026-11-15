@@ -46,6 +46,10 @@ pub struct CommitPrivateKeyRotation {
 
 //
 
+/// The single phase Core key rotation of Cores before the two phase
+/// one ([PrepareCorePublicKeyRotation]): Periphery replaces the pin of
+/// the Core rotating with `public_key` at once. Kept so an older Core
+/// can still rotate its key with a newer Periphery.
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[response(NoData)]
 #[error(anyhow::Error)]
@@ -58,4 +62,51 @@ pub struct RotateCorePublicKey {
   /// a single pin file is rewritten.
   #[serde(default)]
   pub previous_public_key: Option<String>,
+}
+
+//
+
+/// Phase 1 of a Core key rotation (Core from v2.4 on): Periphery adds
+/// Core's next public key to the keys it accepts, beside the pin of
+/// the Core rotating (`<pin file>.next`), and keeps accepting the
+/// current one. So whichever side restarts before the commit, Core
+/// (still on its current key) logs in. Repeating it is a no-op; the
+/// next key of an earlier rotation which wasn't committed is replaced.
+/// A pin set inline in the config (not a file) can't be prepared.
+///
+/// Replaces the single phase [RotateCorePublicKey] for these Cores:
+/// Core and Periphery are upgraded together, as a Periphery which
+/// doesn't know the request aborts the rotation.
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[response(NoData)]
+#[error(anyhow::Error)]
+pub struct PrepareCorePublicKeyRotation {
+  /// Core's next public key.
+  pub public_key: String,
+  /// The key of the Core rotating, which `public_key` replaces at
+  /// the commit: it names the pin file (a Periphery trusting several
+  /// Cores keeps the others).
+  pub previous_public_key: String,
+}
+
+/// Phase 2 of a Core key rotation: Core switched to its next key.
+/// Periphery makes it the pin, and no longer accepts the previous
+/// key. One whose commit doesn't arrive does the same at Core's first
+/// login with the next key. Repeating it is a no-op.
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[response(NoData)]
+#[error(anyhow::Error)]
+pub struct CommitCorePublicKeyRotation {
+  /// Core's new public key, as prepared.
+  pub public_key: String,
+}
+
+/// Core aborted its key rotation (a Server couldn't prepare): Periphery
+/// forgets the next key it prepared. Nothing else changes.
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[response(NoData)]
+#[error(anyhow::Error)]
+pub struct AbortCorePublicKeyRotation {
+  /// The next public key, as prepared.
+  pub public_key: String,
 }
