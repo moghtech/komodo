@@ -85,12 +85,21 @@ pub fn conflict_on_duplicate(
   taken: impl FnOnce() -> String,
 ) -> anyhow::Error {
   let e = e.into();
-  let duplicate = e.chain().any(|cause| {
+  if is_duplicate_key_error(&e) {
+    conflict(taken())
+  } else {
+    e
+  }
+}
+
+/// Whether a database error ([is_duplicate_key]) anywhere in the
+/// chain of `e` is a write refused for a unique index.
+pub fn is_duplicate_key_error(e: &anyhow::Error) -> bool {
+  e.chain().any(|cause| {
     cause
       .downcast_ref::<database::mungos::mongodb::error::Error>()
       .is_some_and(is_duplicate_key)
-  });
-  if duplicate { conflict(taken()) } else { e }
+  })
 }
 
 /// A malformed request, eg. an id which is no ObjectId.

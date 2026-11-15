@@ -35,7 +35,9 @@ use crate::{
   },
   periphery::PeripheryClient,
   resource::{self, set_build_state, set_repo_state},
-  state::{builder_usage_cache, server_status_cache},
+  state::{
+    builder_usage_cache, periphery_connections, server_status_cache,
+  },
 };
 
 use super::{channel::BroadcastChannel, periphery_client};
@@ -68,15 +70,19 @@ pub async fn connect_builder_periphery(
           "Builder has not yet configured an address"
         ));
       }
-      // Builder id no good because it may be active for multiple connections.
-      let periphery = PeripheryClient::new(
-        PeripheryConnectionArgs::from_url_builder(
-          &ObjectId::new().to_hex(),
-          &config,
-        ),
-        config.insecure_tls,
-      )
-      .await?;
+      // One connection per builder, shared by its builds at once.
+      let connections = url_builder_connections();
+      let periphery = connections
+        .acquire(
+          &builder.id,
+          PeripheryClient::new(
+            PeripheryConnectionArgs::from_url_builder(
+              &builder.id,
+              &config,
+            ),
+          ),
+        )
+        .await?;
       // Poll for connection to be estalished
       let mut err = None;
       for _ in 0..10 {
@@ -86,12 +92,18 @@ pub async fn connect_builder_periphery(
           .await
           .context("Url Builder failed health check")
         {
-          Ok(_) => return Ok((periphery, BuildCleanupData::Url)),
+          Ok(_) => {
+            return Ok((
+              periphery,
+              BuildCleanupData::Url(builder.id.clone()),
+            ));
+          }
           Err(e) => err = Some(e),
         };
       }
-      // Never became healthy, clean up the connection loop.
-      periphery.cleanup().await;
+      // Never became healthy, give the connection back (its loop
+      // stops unless another build still uses it).
+      connections.release(&builder.id).await;
       Err(err.context("Missing error")?)
     }
     BuilderConfig::Server(config) => {
@@ -240,15 +252,13 @@ async fn connect_aws_builder_periphery(
 
   let periphery_address =
     format!("{protocol}://{ip}:{}", config.port);
-  let periphery = PeripheryClient::new(
-    PeripheryConnectionArgs::from_aws_builder(
+  let periphery =
+    PeripheryClient::new(PeripheryConnectionArgs::from_aws_builder(
       &ObjectId::new().to_hex(),
       &periphery_address,
       config,
-    ),
-    config.insecure_tls,
-  )
-  .await?;
+    ))
+    .await?;
 
   let start_connect_ts = komodo_timestamp();
   let mut last_error =
@@ -304,9 +314,77 @@ pub async fn cleanup_builder_instance(
   cleanup_data: BuildCleanupData,
   update: &mut Update,
 ) {
+  if let Some(log) = release_builder(periphery, cleanup_data).await {
+    update.push_simple_log("terminate instance", log);
+  }
+}
+
+/// The connections to the Url Builders, one per builder (keyed by
+/// its id), shared by everything using the builder at once: its
+/// builds, and the Files on Host requests of the Builds on it.
+/// Periphery takes one connection per Core, so a second connection to
+/// the same builder would be refused, failing that build's health
+/// check. Each user takes the connection with
+/// [UrlBuilderConnections::acquire], and gives it back with
+/// [UrlBuilderConnections::release]: the last one closes it.
+#[derive(Default)]
+pub struct UrlBuilderConnections(Mutex<HashMap<String, usize>>);
+
+fn url_builder_connections() -> &'static UrlBuilderConnections {
+  static CONNECTIONS: std::sync::OnceLock<UrlBuilderConnections> =
+    std::sync::OnceLock::new();
+  CONNECTIONS.get_or_init(Default::default)
+}
+
+impl UrlBuilderConnections {
+  /// Takes the connection of the builder `builder_id`, made (or the
+  /// one in use reused, which [PeripheryClient::new] does for the
+  /// same args) by `connect`. Counted only when `connect` succeeds.
+  /// Under the lock which [Self::release] takes, so the last user's
+  /// release can't close the connection a new user just took.
+  async fn acquire(
+    &self,
+    builder_id: &str,
+    connect: impl Future<Output = anyhow::Result<PeripheryClient>>,
+  ) -> anyhow::Result<PeripheryClient> {
+    let mut users = self.0.lock().await;
+    let periphery = connect.await?;
+    *users.entry(builder_id.to_string()).or_default() += 1;
+    Ok(periphery)
+  }
+
+  /// Gives back a connection taken by [Self::acquire], closing it
+  /// once nothing uses it.
+  async fn release(&self, builder_id: &str) {
+    let mut users = self.0.lock().await;
+    let left = match users.get_mut(builder_id) {
+      Some(count) => {
+        *count = count.saturating_sub(1);
+        *count
+      }
+      None => 0,
+    };
+    if left == 0 {
+      users.remove(builder_id);
+      periphery_connections()
+        .remove(&builder_id.to_string())
+        .await;
+    }
+  }
+}
+
+/// Gives back what [connect_builder_periphery] took: the connection
+/// loop of a Url / AWS builder, the usage count of a Server Builder's
+/// chosen Server, the instance of an AWS builder. Returns the line to
+/// log for a queued instance termination.
+async fn release_builder(
+  periphery: PeripheryClient,
+  cleanup_data: BuildCleanupData,
+) -> Option<String> {
   match cleanup_data {
     BuildCleanupData::Server(None) => {
       // Nothing to clean up
+      None
     }
     BuildCleanupData::Server(Some(builder_id)) => {
       // Release periphery (server) id from builder
@@ -314,10 +392,12 @@ pub async fn cleanup_builder_instance(
         .get_or_insert_default(&builder_id)
         .await
         .release(&periphery.id)
-        .await
+        .await;
+      None
     }
-    BuildCleanupData::Url => {
-      periphery.cleanup().await;
+    BuildCleanupData::Url(builder_id) => {
+      url_builder_connections().release(&builder_id).await;
+      None
     }
     BuildCleanupData::Aws {
       instance_id,
@@ -325,11 +405,88 @@ pub async fn cleanup_builder_instance(
     } => {
       periphery.cleanup().await;
       spawn_terminate_ec2_instance(region, instance_id.clone());
-      update.push_simple_log(
-        "terminate instance",
-        format!("termination queued for instance id {instance_id}"),
-      );
+      Some(format!(
+        "termination queued for instance id {instance_id}"
+      ))
     }
+  }
+}
+
+/// Connects to the Periphery of `builder` for `resource_name`, runs
+/// `request` on it, and gives the builder back after, whether the
+/// request succeeded or not. For the short requests outside a build
+/// (a Files on Host Build's Dockerfile read / write): a Url builder's
+/// connection loop left running would hold the builder Periphery's
+/// one connection slot for this Core, refusing every later build
+/// there, and a Server Builder's usage count left taken would keep
+/// its builds off that Server.
+pub async fn with_builder_periphery<T>(
+  resource_name: String,
+  builder: Builder,
+  request: impl AsyncFnOnce(&PeripheryClient) -> T,
+) -> anyhow::Result<T> {
+  let (periphery, cleanup_data) =
+    connect_builder_periphery(resource_name, None, builder, None)
+      .await?;
+  Ok(
+    BuilderLease::new(periphery, cleanup_data)
+      .run(request)
+      .await,
+  )
+}
+
+/// A builder connected by [connect_builder_periphery], given back by
+/// [BuilderLease::run] once its request ends, or when dropped before
+/// (the future running the request was dropped, eg. an api request
+/// whose client went away).
+struct BuilderLease {
+  periphery: PeripheryClient,
+  cleanup_data: Option<BuildCleanupData>,
+}
+
+impl BuilderLease {
+  fn new(
+    periphery: PeripheryClient,
+    cleanup_data: BuildCleanupData,
+  ) -> BuilderLease {
+    BuilderLease {
+      periphery,
+      cleanup_data: Some(cleanup_data),
+    }
+  }
+
+  async fn run<T>(
+    mut self,
+    request: impl AsyncFnOnce(&PeripheryClient) -> T,
+  ) -> T {
+    let res = request(&self.periphery).await;
+    if let Some((periphery, cleanup_data)) = self.take() {
+      release_builder(periphery, cleanup_data).await;
+    }
+    res
+  }
+
+  fn take(&mut self) -> Option<(PeripheryClient, BuildCleanupData)> {
+    let cleanup_data = self.cleanup_data.take()?;
+    let periphery = PeripheryClient {
+      id: std::mem::take(&mut self.periphery.id),
+    };
+    Some((periphery, cleanup_data))
+  }
+}
+
+impl Drop for BuilderLease {
+  fn drop(&mut self) {
+    let Some((periphery, cleanup_data)) = self.take() else {
+      return;
+    };
+    // Dropping needs no runtime: then there is nothing left to clean.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+      return;
+    };
+    runtime.spawn(async move {
+      release_builder(periphery, cleanup_data).await;
+    });
   }
 }
 
@@ -594,6 +751,177 @@ mod tests {
       success: true,
       ..Default::default()
     }
+  }
+
+  /// A Url builder's connection, as `connect_builder_periphery`
+  /// leaves it in `periphery_connections()` (without its loop).
+  /// Inserts the connection of the Url Builder `id` as
+  /// [PeripheryClient::new] does (without its loop), counting the
+  /// connects.
+  async fn connect_url_builder(
+    id: &str,
+    connects: &std::sync::atomic::AtomicUsize,
+  ) -> anyhow::Result<PeripheryClient> {
+    connects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let config = komodo_client::entities::builder::UrlBuilderConfig {
+      address: String::from("https://builder:8120"),
+      ..Default::default()
+    };
+    let connections = crate::state::periphery_connections();
+    if connections.get(&id.to_string()).await.is_none() {
+      connections
+        .insert(
+          id.to_string(),
+          PeripheryConnectionArgs::from_url_builder(id, &config),
+        )
+        .await;
+    }
+    Ok(PeripheryClient { id: id.to_string() })
+  }
+
+  /// A Url builder's connection, taken from the shared connections
+  /// as `connect_builder_periphery` takes it.
+  async fn url_builder_connection() -> PeripheryClient {
+    let id = ObjectId::new().to_hex();
+    let connects = std::sync::atomic::AtomicUsize::new(0);
+    url_builder_connections()
+      .acquire(&id, connect_url_builder(&id, &connects))
+      .await
+      .unwrap()
+  }
+
+  async fn is_connected(id: &String) -> bool {
+    crate::state::periphery_connections()
+      .get(id)
+      .await
+      .is_some()
+  }
+
+  async fn usage_count(
+    builder_id: &String,
+    server_id: &str,
+  ) -> usize {
+    let usage = builder_usage_cache()
+      .get_or_insert_default(builder_id)
+      .await;
+    usage
+      .0
+      .lock()
+      .await
+      .get(server_id)
+      .copied()
+      .unwrap_or_default()
+  }
+
+  #[tokio::test]
+  async fn a_url_builder_is_given_back_after_its_request() {
+    for fails in [false, true] {
+      let periphery = url_builder_connection().await;
+      let id = periphery.id.clone();
+      assert!(is_connected(&id).await);
+      let res = BuilderLease::new(
+        periphery,
+        BuildCleanupData::Url(id.clone()),
+      )
+      .run(async |periphery| {
+        assert!(is_connected(&periphery.id).await);
+        if fails {
+          Err(anyhow!("request failed"))
+        } else {
+          Ok("contents")
+        }
+      })
+      .await;
+      assert_eq!(res.is_err(), fails);
+      assert!(!is_connected(&id).await, "fails: {fails}");
+    }
+  }
+
+  #[tokio::test]
+  async fn a_server_builder_usage_is_released_after_its_request() {
+    let builder_id = ObjectId::new().to_hex();
+    let server_id = ObjectId::new().to_hex();
+    for fails in [false, true] {
+      let usage = builder_usage_cache()
+        .get_or_insert_default(&builder_id)
+        .await;
+      let available = [&server_id];
+      usage.select(&available).await.unwrap();
+      assert_eq!(usage_count(&builder_id, &server_id).await, 1);
+      let res = BuilderLease::new(
+        PeripheryClient {
+          id: server_id.clone(),
+        },
+        BuildCleanupData::Server(Some(builder_id.clone())),
+      )
+      .run(async |_| if fails { Err(()) } else { Ok(()) })
+      .await;
+      assert_eq!(res.is_err(), fails);
+      assert_eq!(
+        usage_count(&builder_id, &server_id).await,
+        0,
+        "fails: {fails}"
+      );
+    }
+  }
+
+  /// The future running the request dropped part way (eg. the api
+  /// client went away) still gives the builder back.
+  #[tokio::test]
+  async fn a_dropped_request_gives_the_builder_back() {
+    let periphery = url_builder_connection().await;
+    let id = periphery.id.clone();
+    let run =
+      BuilderLease::new(periphery, BuildCleanupData::Url(id.clone()))
+        .run(async |_| std::future::pending::<()>().await);
+    assert!(
+      tokio::time::timeout(Duration::from_millis(50), run)
+        .await
+        .is_err()
+    );
+    let released = async {
+      while is_connected(&id).await {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+    };
+    tokio::time::timeout(Duration::from_secs(5), released)
+      .await
+      .expect("the dropped request kept the connection");
+  }
+
+  /// K4-9: the builds (and Files on Host requests) using one Url
+  /// Builder at once share one connection, which the last of them
+  /// closes. Periphery would refuse a second connection from Core.
+  #[tokio::test]
+  async fn a_url_builder_connection_is_shared_until_its_last_user() {
+    let connections = UrlBuilderConnections::default();
+    let id = ObjectId::new().to_hex();
+    let connects = std::sync::atomic::AtomicUsize::new(0);
+    let first = connections
+      .acquire(&id, connect_url_builder(&id, &connects))
+      .await
+      .unwrap();
+    let second = connections
+      .acquire(&id, connect_url_builder(&id, &connects))
+      .await
+      .unwrap();
+    // One connection, under the builder id, for both.
+    assert_eq!(first.id, id);
+    assert_eq!(second.id, id);
+    assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // A failed connect is no user.
+    let e = connections
+      .acquire(&id, async { Err(anyhow!("unreachable")) })
+      .await
+      .unwrap_err();
+    assert_eq!(e.to_string(), "unreachable");
+    connections.release(&id).await;
+    assert!(is_connected(&id).await, "closed under the other build");
+    connections.release(&id).await;
+    assert!(!is_connected(&id).await);
+    // A release with no user left (eg. a double release) is a no-op.
+    connections.release(&id).await;
+    assert!(connections.0.lock().await.get(&id).is_none());
   }
 
   /// The receiver exists from `subscribe`, before the target is

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, str::FromStr, time::Duration};
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use database::mungos::{
   find::find_collect,
   mongodb::{
@@ -36,8 +36,8 @@ use crate::{
   config::core_config,
   helpers::{
     status::{
-      NotFoundContext as _, bad_request, conflict_on_duplicate,
-      forbidden, unmark_not_found,
+      NotFoundContext as _, bad_request, conflict,
+      conflict_on_duplicate, forbidden, unmark_not_found,
     },
     swarm::swarm_request,
     update::UpdateRun,
@@ -683,12 +683,47 @@ pub async fn get_swarm_or_server(
     .map_err(unmark_not_found)?;
 
   if state != ServerState::Ok {
-    return Err(anyhow!(
-      "Cannot send command when Server is unreachable or disabled"
+    return Err(server_unavailable(
+      "send command",
+      &server.name,
+      state,
     ));
   }
 
   Ok(SwarmOrServer::Server(server))
+}
+
+/// The refusal of a request which needs the Server reachable, while
+/// it is NotOk or Disabled: a `409` (a state the Server is in, which
+/// a retry once it is reachable doesn't meet), not a failure of Core
+/// (`500`). `what` names the request, eg. "inspect container". The
+/// one form of this refusal: [check_server_reachable] and the other
+/// state checks build it here.
+pub fn server_unavailable(
+  what: &str,
+  server_name: &str,
+  state: ServerState,
+) -> anyhow::Error {
+  let state = match state {
+    ServerState::Ok => "reachable",
+    ServerState::NotOk => "not reachable",
+    ServerState::Disabled => "disabled",
+  };
+  conflict(format!(
+    "Cannot {what}: Server '{server_name}' is {state}"
+  ))
+}
+
+/// Refuses `what` on `server` ([server_unavailable], `409`) unless its
+/// state in the status cache (as the Server list shows it) is Ok.
+pub async fn check_server_reachable(
+  server: &Server,
+  what: &str,
+) -> anyhow::Result<()> {
+  match get_cached_server_state(&server.id).await {
+    ServerState::Ok => Ok(()),
+    state => Err(server_unavailable(what, &server.name, state)),
+  }
 }
 
 pub fn find_swarm_or_server(
@@ -920,6 +955,130 @@ mod tests {
       user_query_max_time(&User::default()),
       Some(USER_QUERY_MAX_TIME)
     );
+  }
+
+  /// D-K15: a request which needs a reachable Server, refused as the
+  /// Server is NotOk / Disabled (also before its first poll), answers
+  /// `409`, with one message form; an Ok one goes on. A disabled
+  /// Server's Periphery is refused the same way.
+  #[tokio::test]
+  async fn unreachable_servers_are_conflicts() {
+    use crate::{
+      helpers::status::marked_status, state::CachedServerStatus,
+    };
+    use mogh_error::StatusCode;
+    let server = |id: &str| Server {
+      id: format!("reachability-{id}"),
+      name: id.to_string(),
+      ..Default::default()
+    };
+    for (id, state) in [
+      ("ok", ServerState::Ok),
+      ("down", ServerState::NotOk),
+      ("off", ServerState::Disabled),
+    ] {
+      let server = server(id);
+      server_status_cache()
+        .insert(
+          server.id.clone(),
+          CachedServerStatus {
+            id: server.id.clone(),
+            state,
+            ..Default::default()
+          }
+          .into(),
+        )
+        .await;
+    }
+    check_server_reachable(&server("ok"), "inspect container")
+      .await
+      .unwrap();
+    for (id, message) in [
+      (
+        "down",
+        "Cannot inspect container: Server 'down' is not reachable",
+      ),
+      ("off", "Cannot inspect container: Server 'off' is disabled"),
+      (
+        "unpolled",
+        "Cannot inspect container: Server 'unpolled' is not reachable",
+      ),
+    ] {
+      let e =
+        check_server_reachable(&server(id), "inspect container")
+          .await
+          .unwrap_err();
+      assert_eq!(e.to_string(), message);
+      assert_eq!(
+        marked_status(e.into()).status,
+        StatusCode::CONFLICT
+      );
+    }
+
+    let mut disabled = server("periphery-off");
+    disabled.config.enabled = false;
+    let e = crate::helpers::periphery_client(&disabled)
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(
+      e.to_string(),
+      "Cannot reach Periphery: Server 'periphery-off' is disabled"
+    );
+    assert_eq!(marked_status(e.into()).status, StatusCode::CONFLICT);
+  }
+
+  /// D-K15, the rest: the requests a user makes of a Server which
+  /// called `periphery_client` without a state check (container logs,
+  /// processes, terminals, the secrets / providers / registries of a
+  /// Server, CreateNetwork, RenameRepo) refuse a NotOk Server with
+  /// the `409`, before any connection is tried: it was the connection
+  /// error, a `500` (as `periphery_client` still answers, for Core's
+  /// own polling).
+  #[tokio::test]
+  async fn requests_of_an_unreachable_server_are_conflicts() {
+    use crate::{
+      helpers::{
+        periphery_client, reachable_periphery_client,
+        status::marked_status,
+      },
+      state::CachedServerStatus,
+    };
+    use mogh_error::StatusCode;
+    // An enabled inbound Server (no address) whose Periphery isn't
+    // connected.
+    let mut server = Server {
+      id: String::from("reachable-client-down"),
+      name: String::from("edge-1"),
+      ..Default::default()
+    };
+    server.config.enabled = true;
+    server_status_cache()
+      .insert(
+        server.id.clone(),
+        CachedServerStatus {
+          id: server.id.clone(),
+          state: ServerState::NotOk,
+          ..Default::default()
+        }
+        .into(),
+      )
+      .await;
+    let e = periphery_client(&server).await.err().unwrap();
+    assert!(e.to_string().contains("is not connected"), "{e:#}");
+    assert_eq!(
+      marked_status(e.into()).status,
+      StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let e = reachable_periphery_client(&server, "get container log")
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(
+      e.to_string(),
+      "Cannot get container log: Server 'edge-1' is not reachable"
+    );
+    assert_eq!(marked_status(e.into()).status, StatusCode::CONFLICT);
   }
 
   #[tokio::test]

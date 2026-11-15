@@ -12,7 +12,7 @@ use komodo_client::entities::{
   },
   provider::{GitProviderAccount, ImageRegistryAccount},
   repo::Repo,
-  server::Server,
+  server::{Server, ServerState},
   user::User,
 };
 use mogh_resolver::HasResponse;
@@ -33,14 +33,17 @@ pub mod all_resources;
 pub mod builder;
 pub mod channel;
 pub mod contents;
+pub mod core_key_rotation;
 pub mod image_digest;
 #[cfg(test)]
 pub mod index_use;
+pub mod log_search;
 pub mod maintenance;
 pub mod mask;
 pub mod matcher;
 pub mod prune;
 pub mod query;
+pub mod source_file;
 pub mod status;
 pub mod swarm;
 pub mod terminal;
@@ -120,9 +123,10 @@ pub async fn git_token(
   )
 }
 
-/// [git_token] for a Stack or Build source: the linked Repo's provider
-/// and account when there is one (`repo`), else the resource's own
-/// (`provider`, `account`). Sets the `git_https` of the source used
+/// [git_token] for a Stack, Build or Repo source: the linked Repo's
+/// provider and account when there is one (`repo`), else the
+/// resource's own (`provider`, `account`; a Repo's own executions
+/// pass `repo: None`). Sets the `git_https` of the source used
 /// (`https`, or the Repo's) to the provider's setting.
 pub async fn git_token_for(
   provider: &str,
@@ -130,6 +134,29 @@ pub async fn git_token_for(
   https: &mut bool,
   repo: Option<&mut Repo>,
 ) -> anyhow::Result<Option<String>> {
+  let (provider, account, https) =
+    git_token_source(provider, account, https, repo);
+  git_token(&provider, account, |found| *https = found)
+    .await
+    .with_context(|| {
+      format!(
+        "Failed to get git token. Stopping run. | {provider} | {account}"
+      )
+    })
+}
+
+/// What [git_token_for] looks the token up by: the provider, account
+/// and `git_https` of the linked Repo when there is one, else the
+/// given ones. The provider is the one the source is cloned from
+/// (RepoExecutionArgs), like for the remote refresh and the file
+/// writes: with an empty one it is github.com, and the clone needs
+/// that account's token.
+fn git_token_source<'a>(
+  provider: &'a str,
+  account: &'a str,
+  https: &'a mut bool,
+  repo: Option<&'a mut Repo>,
+) -> (String, &'a str, &'a mut bool) {
   let (provider, account, https) = match repo {
     Some(repo) => (
       repo.config.git_provider.as_str(),
@@ -138,13 +165,11 @@ pub async fn git_token_for(
     ),
     None => (provider, account, https),
   };
-  git_token(provider, account, |found| *https = found)
-    .await
-    .with_context(|| {
-      format!(
-        "Failed to get git token. Stopping run. | {provider} | {account}"
-      )
-    })
+  (
+    komodo_client::entities::git_clone_provider(provider),
+    account,
+    https,
+  )
 }
 
 /// First checks db for token, then checks core config.
@@ -183,13 +208,30 @@ pub async fn periphery_client(
   server: &Server,
 ) -> anyhow::Result<PeripheryClient> {
   if !server.config.enabled {
-    return Err(anyhow!("server not enabled"));
+    return Err(query::server_unavailable(
+      "reach Periphery",
+      &server.name,
+      ServerState::Disabled,
+    ));
   }
-  PeripheryClient::new(
-    PeripheryConnectionArgs::from_server(server),
-    server.config.insecure_tls,
-  )
-  .await
+  PeripheryClient::new(PeripheryConnectionArgs::from_server(server))
+    .await
+}
+
+/// [periphery_client] for a request a user makes of a Server:
+/// refused with the `409` of [query::server_unavailable] (`what` names
+/// the request, eg. "get container log") unless the Server is Ok in
+/// the status cache, as the Server list shows it, before any
+/// connection is tried (D-K15). A NotOk Server's connection error was
+/// a `500`, which a client can't tell from a failure of Core. Core's
+/// own polling (the monitor, which turns a Server Ok again) uses
+/// [periphery_client], which refuses only a disabled Server.
+pub async fn reachable_periphery_client(
+  server: &Server,
+  what: &str,
+) -> anyhow::Result<PeripheryClient> {
+  query::check_server_reachable(server, what).await?;
+  periphery_client(server).await
 }
 
 #[instrument(
@@ -283,6 +325,64 @@ where
     }
     SwarmOrServer::None => {
       Err(anyhow!("Resource has neither swarm nor server attached."))
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::RepoExecutionArgs;
+
+  use super::*;
+
+  /// The git token is looked up by the provider the source is cloned
+  /// from: an emptied provider is cloned from github.com, so its
+  /// account's token is that provider's. A Repo's own executions
+  /// (CloneRepo / PullRepo / BuildRepo) look it up by the Repo's
+  /// fields, a Stack / Build by its linked Repo's when it has one.
+  #[test]
+  fn git_tokens_are_looked_up_by_the_clone_provider() {
+    for (stored, expected) in
+      [("", "github.com"), ("git.example.com", "git.example.com")]
+    {
+      // A Repo's own clone / pull / build: `repo: None`.
+      let mut repo = Repo::default();
+      repo.config.git_provider = stored.to_string();
+      repo.config.git_account = String::from("ci");
+      repo.config.git_https = true;
+      let cloned_from = RepoExecutionArgs::from(&repo).provider;
+      let (provider, account, https) = git_token_source(
+        &repo.config.git_provider,
+        &repo.config.git_account,
+        &mut repo.config.git_https,
+        None,
+      );
+      assert_eq!(provider, expected);
+      assert_eq!(provider, cloned_from);
+      assert_eq!(account, "ci");
+      // The provider's https setting lands on the Repo cloned.
+      *https = false;
+      assert!(!repo.config.git_https);
+
+      // A Stack / Build with a linked Repo: the Repo's source.
+      let mut own_https = true;
+      let mut linked = Repo::default();
+      linked.config.git_provider = stored.to_string();
+      linked.config.git_account = String::from("bot");
+      linked.config.git_https = true;
+      let cloned_from = RepoExecutionArgs::from(&linked).provider;
+      let (provider, account, https) = git_token_source(
+        "other.example.com",
+        "ci",
+        &mut own_https,
+        Some(&mut linked),
+      );
+      assert_eq!(provider, expected);
+      assert_eq!(provider, cloned_from);
+      assert_eq!(account, "bot");
+      *https = false;
+      assert!(!linked.config.git_https);
+      assert!(own_https);
     }
   }
 }

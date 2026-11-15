@@ -983,7 +983,9 @@ mod tests {
   fn masks_stack_logs() {
     let masker = Ok(masker(&[("DB_PASSWORD", "hunter2")]));
     let mut logs = vec![Log {
-      stage: String::from("Compose Config"),
+      stage: String::from(
+        komodo_client::entities::update::file_contents_stage::COMPOSE_CONFIG,
+      ),
       command: String::from("docker compose config # hunter2"),
       stdout: String::from("PASSWORD: hunter2\nOTHER: <DB_PASSWORD>"),
       stderr: String::from("hunter2"),
