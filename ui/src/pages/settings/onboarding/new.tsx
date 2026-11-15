@@ -85,6 +85,7 @@ export default function NewOnboardingKey() {
                   value={privateKey}
                   onChange={(e) => setPrivateKey(e.target.value)}
                   placeholder="Optional"
+                  description="PKCS#8 (PEM or base64 DER) or exactly 32 characters."
                   w={{ base: 200, lg: 300 }}
                 />
               </Group>

@@ -187,8 +187,9 @@ export default function User() {
 
           {user?.config.type === "Service" && (
             <>
-              <ApiKeysSection userId={userId} mt="md" />
+              {/* In the profile's order. */}
               <SigningKeysSection userId={userId} mt="md" />
+              <ApiKeysSection userId={userId} mt="md" />
             </>
           )}
 

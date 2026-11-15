@@ -71,6 +71,7 @@ export default function Terminals() {
             <BatchDeleteAllTerminals
               refetch={refetch}
               noTerminals={!terminals?.length}
+              searching={search.trim() !== "" || terms.length > 0}
             />
             <SearchInput value={search} onSearch={setSearch} />
             <ListPagination

@@ -2,10 +2,9 @@ import { useAlertDetails } from "@/components/alerts/details";
 import AlertLevel from "@/components/alerts/level";
 import { alertLevelIntention } from "@/lib/color";
 import { useRead } from "@/lib/hooks";
-import { UsableResource } from "@/resources";
-import ResourceLink from "@/resources/link";
+import ResourceLink, { SystemTarget } from "@/resources/link";
 import TargetFilterBar from "@/components/target-filter-bar";
-import { alertTypesOf } from "@/lib/targets";
+import { alertTypesOf, resourceTypeParam } from "@/lib/targets";
 import { ICONS } from "@/lib/icons";
 import { DataTable } from "mogh_ui";
 import { LabelledSwitch } from "mogh_ui";
@@ -24,7 +23,7 @@ export default function Alerts() {
 
   const { type, id, alertType, open } = useMemo(
     () => ({
-      type: (params.get("type") as UsableResource) ?? undefined,
+      type: resourceTypeParam(params),
       id: params.get("id") ?? undefined,
       alertType:
         (params.get("alertType") as Types.AlertData["type"]) ?? undefined,
@@ -101,10 +100,17 @@ export default function Alerts() {
             },
             !params.get("id") && {
               header: "Resource",
-              cell: ({ row }) => {
-                const type = row.original.target.type as UsableResource;
-                return <ResourceLink type={type} id={row.original.target.id} />;
-              },
+              // A System alert (eg. AwsBuilderTerminationFailed, open
+              // until an admin closes it) targets no resource.
+              cell: ({ row }) =>
+                row.original.target.type === "System" ? (
+                  <SystemTarget />
+                ) : (
+                  <ResourceLink
+                    type={row.original.target.type}
+                    id={row.original.target.id}
+                  />
+                ),
             },
             {
               header: "Status",

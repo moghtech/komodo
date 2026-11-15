@@ -8,7 +8,9 @@ import TabsView, { ViewTab } from "@/components/tabs-view";
 import { Types } from "komodo_client";
 import { useMemo, useState } from "react";
 import StackServiceInspect from "./inspect";
-import SwarmServiceTasksSection from "@/components/swarm/service-tasks-section";
+import SwarmServiceTasksSection, {
+  useSwarmTasksTab,
+} from "@/components/swarm/service-tasks-section";
 
 export type StackServiceTabsView = "Tasks" | "Log" | "Inspect" | "Terminals";
 
@@ -33,6 +35,12 @@ export default function StackServiceTabs({
   });
 
   const down = !swarmService && !container;
+
+  // The tasks are Swarm reads: Read on the Stack isn't enough.
+  const tasksTab = useSwarmTasksTab({
+    swarmId: stack.info.swarm_id,
+    onSwarm: !!swarmService,
+  });
 
   const containerTerminalsDisabled = useContainerTerminalsDisabled(
     stack.info.server_id,
@@ -62,7 +70,7 @@ export default function StackServiceTabs({
   const tabs: ViewTab<StackServiceTabsView>[] = [
     {
       value: "Tasks",
-      hidden: !swarmService || !stack.info.swarm_id,
+      ...tasksTab,
       icon: ICONS.SwarmTask,
       render: (selector) => (
         <SwarmServiceTasksSection

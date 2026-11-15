@@ -1,6 +1,7 @@
 import UserTable from "@/components/user/table";
 import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { userGroupMembers } from "@/lib/user-group";
 import {
   DividedChildren,
   EntityHeader,
@@ -16,7 +17,7 @@ import UserGroupAddUser from "./add-user";
 import { LabelledSwitch } from "mogh_ui";
 import BasePermissionsSection from "@/components/permissions/base-section";
 import SpecificPermissionsSection from "@/components/permissions/specific-section";
-import DeleteUserGroup from "./delete";
+import DeleteUserGroup from "@/components/user/delete-group";
 
 export default function UserGroup() {
   const adminUser = useUser().data;
@@ -87,22 +88,26 @@ export default function UserGroup() {
             intent="Good"
             onRename={(name) => rename({ id: groupId, name })}
             renamePending={renamePending}
-            action={<DeleteUserGroup groupId={groupId} />}
+            action={
+              group && (
+                <DeleteUserGroup
+                  group={group}
+                  targetNoIcon
+                  targetProps={{
+                    variant: "filled",
+                    color: "red",
+                    w: "fit",
+                    px: "xs",
+                  }}
+                >
+                  <ICONS.Delete size="1.3rem" />
+                </DeleteUserGroup>
+              )
+            }
           />
           <DividedChildren px="md">
             <Text>User Group</Text>
-            <Text>
-              {group?.everyone && "Everyone"}
-              {!group?.everyone && (group?.users?.length ?? 0 > 0) && (
-                <>
-                  {(group?.users ?? []).length} User
-                  {(group?.users ?? []).length > 1 ? "s" : ""}
-                </>
-              )}
-              {!group?.everyone && (group?.users?.length ?? 0) === 0 && (
-                <>No Users</>
-              )}
-            </Text>
+            <Text>{userGroupMembers(group)}</Text>
           </DividedChildren>
         </Stack>
 

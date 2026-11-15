@@ -2,10 +2,9 @@ import { useUpdateDetails } from "@/components/updates/details";
 import UserAvatar from "@/components/user-avatar";
 import { useRead, useSetTitle } from "@/lib/hooks";
 import { NOT_NO_OP_QUERY } from "@/lib/utils";
-import { UsableResource } from "@/resources";
-import ResourceLink from "@/resources/link";
+import ResourceLink, { SystemTarget } from "@/resources/link";
 import TargetFilterBar from "@/components/target-filter-bar";
-import { operationsOf } from "@/lib/targets";
+import { operationsOf, resourceTypeParam } from "@/lib/targets";
 import { ICONS } from "@/lib/icons";
 import {
   StatusBadge,
@@ -28,7 +27,7 @@ export default function Updates() {
   const { open: openDetails } = useUpdateDetails();
 
   const { type, id, operation, hideNoOp } = {
-    type: params.get("type") as UsableResource | null,
+    type: resourceTypeParam(params) ?? null,
     id: params.get("id"),
     operation: params.get("operation") as Types.Operation | null,
     hideNoOp: params.get("hide_no_op") === "true",
@@ -104,10 +103,7 @@ export default function Updates() {
               header: "Resource",
               cell: ({ row }) =>
                 row.original.target.type === "System" ? (
-                  <Group gap="xs" wrap="nowrap">
-                    <ICONS.System size="1rem" />
-                    <Text>System</Text>
-                  </Group>
+                  <SystemTarget />
                 ) : (
                   <ResourceLink
                     type={row.original.target.type}

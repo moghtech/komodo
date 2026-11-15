@@ -25,10 +25,13 @@ import ResourceNotFound from "@/resources/not-found";
 import NewResource from "@/resources/new";
 
 export default function Resource() {
-  const type = useResourceParamType()!;
+  const type = useResourceParamType();
   const id = useParams().id as string;
 
-  if (!type || !id) return null;
+  // A first segment naming no resource type (eg. /settings/login-providers,
+  // a typo): the list page shows Not Found for it too.
+  if (!type) return <ResourceNotFound type={undefined} />;
+  if (!id) return null;
 
   return <ResourceInner type={type} id={id} />;
 }
@@ -87,7 +90,13 @@ function ResourceInner({ type, id }: { type: UsableResource; id: string }) {
       }
       actions={
         <>
-          {canCreate && <NewResource type={type} copyId={id} />}
+          {canCreate && (
+            // Keyed by the resource it copies: the page stays mounted
+            // when the route moves to another resource whose list item
+            // is cached, and the dialog kept the first one as its
+            // source (disabled, so it couldn't be corrected).
+            <NewResource key={`${type}:${id}`} type={type} copyId={id} />
+          )}
           {showExport && <ExportToml targets={[{ type, id }]} />}
         </>
       }
@@ -118,9 +127,6 @@ function ResourceInner({ type, id }: { type: UsableResource; id: string }) {
             </Group>
           </Section>
         )}
-        {Object.entries(RC.Page).map(([key, Component]) => (
-          <Component key={key} id={id} />
-        ))}
         <RC.Config id={id} />
       </Stack>
     </EntityPage>

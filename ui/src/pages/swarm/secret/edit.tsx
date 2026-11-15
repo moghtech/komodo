@@ -1,4 +1,5 @@
-import { languageFromPath, MonacoEditor } from "mogh_ui";
+import { languageFromPath } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import {
   requestErrorMessage,
   useExecute,

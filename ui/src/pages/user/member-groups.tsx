@@ -67,6 +67,7 @@ export default function UserMemberGroups({
                 <ConfirmIcon
                   variant="filled"
                   color="red"
+                  label="Remove from group"
                   onClick={() => {
                     const groupId = group._id?.$oid;
                     if (groupId) remove({ user_group: groupId, user: userId });

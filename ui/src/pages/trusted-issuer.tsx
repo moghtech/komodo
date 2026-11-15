@@ -36,6 +36,10 @@ function IssuerPage() {
       id={id}
       backTo="/settings"
       groupOptions={groups?.map((group) => group.name) ?? []}
+      // Core refuses the TokenReview key source, and hands a stored one
+      // (only a development database can hold one) out disabled: the
+      // page shows it as stored, with a notice to move it off.
+      tokenReview={false}
     >
       <LoginRecordsTable issuerId={id} />
     </TrustedIssuerPage>

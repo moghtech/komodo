@@ -17,13 +17,12 @@ import ResourceMultiSelector from "@/resources/multi-selector";
 import ListPagination from "@/components/list-pagination";
 import DockerBatchExecutions from "@/components/docker/batch-executions";
 import { containerColumns } from "@/components/docker/container-columns";
+import { dockerSelectKey } from "@/lib/docker-selection";
 
 const CONTAINER_SORT_KEYS = Object.values(Types.ContainerSortBy);
 
 export default function Containers() {
   const [selectedServers, setSelectedServers] = useState<string[]>([]);
-
-  const selectionState = useDockerSelectionState("Container");
 
   const [page, setPage] = useState(0);
 
@@ -65,6 +64,17 @@ export default function Containers() {
   // A stable empty list while loading, for the table memo below.
   const containers = useMemo(() => containersData ?? [], [containersData]);
 
+  // The rows of the page shown only (lib/docker-selection.ts): the
+  // pages are fetched by Core, so rows picked on another page (or
+  // before a filter changed) aren't shown, and a batch action must not
+  // run on them.
+  const rowKeys = useMemo(
+    () =>
+      containers.map(({ server_id, name }) => dockerSelectKey(server_id, name)),
+    [containers],
+  );
+  const selectionState = useDockerSelectionState("Container", rowKeys);
+
   const Table = useMemo(() => {
     return (
       <DataTable
@@ -85,7 +95,7 @@ export default function Containers() {
           );
         }}
         selectOptions={{
-          selectKey: ({ server_id, name }) => `${server_id} ${name}`,
+          selectKey: ({ server_id, name }) => dockerSelectKey(server_id, name),
           state: selectionState,
         }}
         // Sorted by Core (`ContainerSortBy`), no sortFn of its own.
