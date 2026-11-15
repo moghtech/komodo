@@ -249,6 +249,9 @@ pub struct RepoConfig {
   /// which is given relative to the run directory.
   ///
   /// If it is empty, no file will be written.
+  ///
+  /// Returned as is to users with Write on the Repo, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,

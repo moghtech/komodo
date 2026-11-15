@@ -166,6 +166,32 @@ pub struct UpdateListItem {
   pub other_data: String,
 }
 
+/// The stages of the logs which quote file contents: a Stack's
+/// resolved compose config (each deploy), a file written to a Stack's
+/// or a Sync's repo / host, a Build's dockerfile written to its repo /
+/// host. Core returns their output only to users with Write or the
+/// Inspect permission on the Update's target, as it does the files
+/// cached on the resource (the writers name their logs with these, so
+/// the list stays complete).
+pub mod file_contents_stage {
+  /// The `docker compose config` output of a Stack deploy.
+  pub const COMPOSE_CONFIG: &str = "Compose Config";
+  /// WriteStackFileContents.
+  pub const STACK_FILE_TO_WRITE: &str = "File contents to write";
+  /// WriteSyncFileContents.
+  pub const SYNC_FILE: &str = "File contents";
+  /// WriteBuildFileContents.
+  pub const DOCKERFILE_TO_WRITE: &str = "Dockerfile to write";
+
+  /// Every stage above.
+  pub const ALL: [&str; 4] = [
+    COMPOSE_CONFIG,
+    STACK_FILE_TO_WRITE,
+    SYNC_FILE,
+    DOCKERFILE_TO_WRITE,
+  ];
+}
+
 /// Represents the output of some command being run
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

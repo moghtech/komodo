@@ -308,6 +308,9 @@ pub struct DeploymentConfig {
   pub volumes: String,
 
   /// The environment variables passed to the container / service.
+  ///
+  /// Returned as is to users with Write on the Deployment, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,

@@ -461,7 +461,13 @@ pub struct BuildInfo {
   /// Latest built commit message, or null. Only for repo based stacks
   pub built_message: Option<String>,
   /// The last built dockerfile contents.
-  /// This is updated whenever Komodo successfully runs the build.
+  /// This is updated whenever Komodo successfully runs the build: the
+  /// UI defined dockerfile, or the one on the host / in the repo as
+  /// read right after the build (null when the repo had moved on to
+  /// another commit by then).
+  /// Returned as is with Write on the Build, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetBuild][crate::api::read::GetBuild]).
   pub built_contents: Option<String>,
 
   /// The absolute path to the file
@@ -469,8 +475,14 @@ pub struct BuildInfo {
   /// The remote dockerfile contents, whether on host or in repo.
   /// This is updated whenever Komodo refreshes the build cache.
   /// It will be empty if the dockerfile is defined directly in the build config.
+  /// Returned as is with Write on the Build, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetBuild][crate::api::read::GetBuild]).
   pub remote_contents: Option<String>,
   /// If there was an error in getting the remote contents, it will be here.
+  /// Returned as is with Write on the Build, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetBuild][crate::api::read::GetBuild]).
   pub remote_error: Option<String>,
 
   /// Latest remote short commit hash, or null.
@@ -655,7 +667,9 @@ pub struct BuildConfig {
   #[builder(default)]
   pub image_registry: Vec<ImageRegistryConfig>,
 
-  /// Whether to skip secret interpolation in the build_args.
+  /// Whether to skip the interpolation of Variables and secrets into
+  /// the Build fields (build args, secret args, labels, the Dockerfile,
+  /// the pre build command, and extra args).
   #[serde(default)]
   #[builder(default)]
   pub skip_secret_interp: bool,
@@ -681,6 +695,9 @@ pub struct BuildConfig {
 
   /// UI defined dockerfile contents.
   /// Supports variable / secret interpolation.
+  ///
+  /// Returned as is to users with Write on the Build, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default)]
   #[builder(default)]
   pub dockerfile: String,
@@ -706,6 +723,10 @@ pub struct BuildConfig {
   /// RUN --mount=type=secret,id=SECRET_KEY \
   ///   SECRET_KEY=$(cat /run/secrets/SECRET_KEY) ...
   /// ```
+  ///
+  /// Returned as is to users with Write on the Build. Everyone else
+  /// gets them redacted (`##############`), and they are redacted in
+  /// the Update logs and a Sync's pending view, like a secret.
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,

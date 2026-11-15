@@ -33,7 +33,8 @@ pub struct SigningKey {
   pub name: String,
 
   /// Whether the signing key authenticates requests. A disabled key
-  /// is refused like an unknown one (`401`): `UpdateSigningKey`
+  /// is refused like an unknown one (`401`, uncounted by the auth
+  /// rate limit once its signature verified): `UpdateSigningKey`
   /// enables it again.
   #[serde(default = "default_true")]
   pub enabled: bool,

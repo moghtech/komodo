@@ -280,8 +280,12 @@ pub struct CliConfig {
   /// or 0 to disable backup pruning.
   /// Default: `14`
   ///
-  /// After every backup, the CLI will prune the oldest backups
-  /// if there are more backups than `max_backups`
+  /// After every backup, a failed one too, the CLI prunes the
+  /// backups folder: it keeps the newest `max_backups` complete
+  /// backups, and the newest `max_backups` failed ones (which never
+  /// push a complete one out). A backup made before v2.4 (neither
+  /// `STARTED` nor `COMPLETE` in its folder) goes only once
+  /// `max_backups` complete backups are newer.
   #[serde(default = "default_max_backups")]
   pub max_backups: u16,
   // Same as Core

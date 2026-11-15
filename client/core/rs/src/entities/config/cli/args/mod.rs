@@ -103,7 +103,11 @@ pub enum Command {
   /// Attach to Container Terminals. `docker attach` analogue.
   Attach(terminal::Attach),
 
-  /// Private-Public key utilities. (alias: `k`)
+  /// Core - Periphery private / public key utilities. (alias: `k`)
+  ///
+  /// The X25519 key pairs Core and Periphery authenticate their
+  /// connection with (`private_key`, `core_public_keys`, a Server's
+  /// public key, an onboarding key).
   #[clap(alias = "k")]
   Key {
     #[command(subcommand)]

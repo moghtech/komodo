@@ -43,7 +43,8 @@ pub struct OnboardingKey {
   #[serde(default)]
   pub created_at: I64,
 
-  /// Default tags to give to Servers created with this key.
+  /// Default tags to give to Servers created with this key, by name
+  /// (renaming a tag renames it here, deleting one removes it).
   #[serde(default)]
   pub tags: Vec<String>,
 

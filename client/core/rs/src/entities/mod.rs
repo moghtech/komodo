@@ -145,6 +145,14 @@ pub(crate) fn default_git_provider() -> String {
   String::from("github.com")
 }
 
+/// The git provider a source configured with `provider` is cloned
+/// from ([RepoExecutionArgs::new]): [default_git_provider] for an
+/// empty one. The token of the source's git account is looked up by
+/// it, so the clone gets the token of the provider it goes to.
+pub fn git_clone_provider(provider: &str) -> String {
+  optional_string(provider).unwrap_or_else(default_git_provider)
+}
+
 pub(crate) fn default_git_https() -> bool {
   true
 }
@@ -783,8 +791,7 @@ impl RepoExecutionArgs {
   ) -> RepoExecutionArgs {
     RepoExecutionArgs {
       name: name.to_string(),
-      provider: optional_string(git.provider)
-        .unwrap_or_else(default_git_provider),
+      provider: git_clone_provider(git.provider),
       https: git.https,
       account: optional_string(git.account),
       repo: optional_string(git.repo),
@@ -1518,6 +1525,9 @@ pub enum Operation {
   // Variable
   CreateVariable,
   UpdateVariableValue,
+  /// A Variable made secret, or no longer secret (which discloses
+  /// its value to every user from then on).
+  UpdateVariableIsSecret,
   DeleteVariable,
 
   // Git Provider
@@ -1960,6 +1970,39 @@ mod tests {
     let repo = repo::RepoConfig::default();
     assert_eq!(repo.git_provider, default_git_provider());
     assert_eq!(repo.branch, default_branch());
+  }
+
+  /// The provider a git token is looked up by is the one the clone
+  /// goes to: an empty one is github.com, in both.
+  #[test]
+  fn git_tokens_go_by_the_clone_provider() {
+    use super::*;
+    assert_eq!(git_clone_provider(""), "github.com");
+    assert_eq!(
+      git_clone_provider("git.example.com"),
+      "git.example.com"
+    );
+    for provider in ["", "git.example.com"] {
+      let mut stack = stack::Stack::default();
+      stack.config.git_provider = provider.to_string();
+      stack.config.repo = String::from("team/app");
+      assert_eq!(
+        RepoExecutionArgs::from(&stack).provider,
+        git_clone_provider(provider)
+      );
+      let mut build = build::Build::default();
+      build.config.git_provider = provider.to_string();
+      assert_eq!(
+        RepoExecutionArgs::from(&build).provider,
+        git_clone_provider(provider)
+      );
+      let mut repo = repo::Repo::default();
+      repo.config.git_provider = provider.to_string();
+      assert_eq!(
+        RepoExecutionArgs::from(&repo).provider,
+        git_clone_provider(provider)
+      );
+    }
   }
 
   /// Every target has a link, System included (it panicked).

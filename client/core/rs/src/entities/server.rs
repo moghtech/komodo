@@ -44,8 +44,10 @@ super::resource::alias_schema!(
 pub struct ServerListItemInfo {
   /// The server's state.
   pub state: ServerState,
-  /// If there is an error reaching
-  /// the server, message will be given here.
+  /// The error reaching the server (its state is then `NotOk`), or
+  /// the error of its Docker failing to list the containers: the
+  /// server is then still `Ok` (its stats and the rest still work),
+  /// while its Stacks / Deployments are `Unknown`.
   pub err: Option<_Serror>,
   /// System stats, if available
   pub stats: Option<MinimalSystemStats>,
@@ -76,7 +78,9 @@ pub struct ServerListItemInfo {
   pub send_version_mismatch_alerts: bool,
   /// The Komodo Periphery version.
   pub version: Option<String>,
-  /// The public key of Periphery
+  /// The Periphery public key the Server's connection logged in
+  /// with (the key Periphery proved it holds), else the one pinned on
+  /// the Server. Never the key Periphery reports of itself.
   pub public_key: Option<String>,
   /// If a Periphery fails to authenticate to Core with invalid Periphery public key,
   /// it will be stored here to accept the connection later on.
@@ -98,7 +102,11 @@ pub struct ServerInfo {
   #[serde(default)]
   pub attempted_public_key: String,
   /// The expected public key associated with
-  /// private key of the periphery agent.
+  /// private key of the periphery agent. When empty, the key of the
+  /// Server's first login is pinned here (outbound: the Periphery
+  /// answering at its address; inbound: a key of the Core config's
+  /// `periphery_public_keys`), unless another Server has that key: a
+  /// Periphery is the identity of one Server.
   #[serde(default)]
   pub public_key: String,
   /// The next public key of a Periphery key rotation in progress
@@ -441,7 +449,8 @@ pub struct ServerHealth {
 pub struct PeripheryInformation {
   /// The Periphery version.
   pub version: String,
-  /// The public key of Periphery
+  /// The public key of Periphery, as it reports it (its claim). The
+  /// key it logged in with is the Server list item's `public_key`.
   pub public_key: String,
   /// Whether terminals are disabled on this Periphery server
   pub terminals_disabled: bool,

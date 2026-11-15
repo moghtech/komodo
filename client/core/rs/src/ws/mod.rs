@@ -170,13 +170,9 @@ async fn connect_signed(
     .await
   {
     Err(e)
-      if e.downcast_ref::<LoginRefused>().is_some_and(
-        |refused| {
-          refused.reply().contains(
-            mogh_auth_client::signature::SIGNED_AT_ANOTHER_TIME,
-          )
-        },
-      ) =>
+      if e
+        .downcast_ref::<LoginRefused>()
+        .is_some_and(LoginRefused::signed_at_another_time) =>
     {
       connect_signed_once(endpoint, keys, host, path_and_query).await
     }
@@ -275,21 +271,47 @@ impl LoginRefused {
     &self.reply
   }
 
+  /// Whether Core refused a signed upgrade for its timestamp
+  /// (mogh_auth_client's `SIGNED_AT_ANOTHER_TIME`): the clocks
+  /// disagree, or the request took too long to arrive. The key is
+  /// fine, and an upgrade signed anew may get through.
+  pub(crate) fn signed_at_another_time(&self) -> bool {
+    self
+      .reply
+      .contains(mogh_auth_client::signature::SIGNED_AT_ANOTHER_TIME)
+  }
+
   /// Whether logging in again the same way would be refused the same
   /// way: a 4xx refusal (eg. a deleted api key, a disabled user), but
-  /// for the timeout waiting for the login (408) and the rate limit
-  /// (429). Each refused login counts against Core's auth rate limit
-  /// for the client's ip, which then refuses every request from it.
+  /// for the timeout waiting for the login (408), the rate limit
+  /// (429) and a signed upgrade refused for its timestamp
+  /// ([Self::signed_at_another_time]: a slow connect or clocks
+  /// briefly apart, eg. a VM resumed before NTP stepped its clock,
+  /// which the next attempt may not meet). Each refused login counts
+  /// against Core's auth rate limit for the client's ip, which then
+  /// refuses every request from it.
   pub(crate) fn is_final(&self) -> bool {
-    self.status.is_some_and(|status| {
-      (400..500).contains(&status) && !matches!(status, 408 | 429)
-    })
+    !self.signed_at_another_time()
+      && self.status.is_some_and(|status| {
+        (400..500).contains(&status) && !matches!(status, 408 | 429)
+      })
   }
 }
 
 impl std::fmt::Display for LoginRefused {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "Failed to log in | {}", self.reply)
+    write!(f, "Failed to log in | {}", self.reply)?;
+    if self.signed_at_another_time() {
+      // Read like a bad credential otherwise.
+      write!(
+        f,
+        " | The clocks of this client and Core are further apart, or connecting took longer, \
+        than Core's signed_request_timestamp_tolerance_ms allows: a websocket upgrade is \
+        signed before its connection is made (DNS, TCP, TLS), which can't be warmed up \
+        the way an http request is"
+      )?;
+    }
+    Ok(())
   }
 }
 
@@ -316,6 +338,30 @@ mod tests {
       LoginRefused::from_reply("[401 Unauthorized]: x").to_string(),
       "Failed to log in | [401 Unauthorized]: x"
     );
+    // A signed upgrade refused for its timestamp (twice, see
+    // `connect_signed`): the key is fine, the next attempt may get
+    // through. The error says what is wrong.
+    let timestamp = format!(
+      "[401 Unauthorized]: {}: X-API-TIMESTAMP is 1500ms from it, 1000ms are tolerated",
+      mogh_auth_client::signature::SIGNED_AT_ANOTHER_TIME
+    );
+    assert!(!refused(&timestamp));
+    let message = LoginRefused::from_reply(&timestamp).to_string();
+    assert!(
+      message.contains("signed_request_timestamp_tolerance_ms"),
+      "{message}"
+    );
+    // The same refused before the switch, as Core answers the
+    // upgrade request.
+    let response = tungstenite::http::Response::builder()
+      .status(401)
+      .body(Some(
+        mogh_auth_client::signature::SIGNED_AT_ANOTHER_TIME
+          .as_bytes()
+          .to_vec(),
+      ))
+      .unwrap();
+    assert!(!LoginRefused::from_http(&response).is_final());
   }
 
   /// A signed upgrade Core refuses before the switch reads like a

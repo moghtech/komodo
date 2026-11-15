@@ -36,7 +36,10 @@ pub struct CreateServer {
   /// Optional partial config to initialize the server with.
   #[serde(default)]
   pub config: _PartialServerConfig,
-  /// Initial public key to assign to Server.
+  /// Initial public key to assign to Server. A key another Server
+  /// has already is refused (`409`): a Periphery is the identity of
+  /// one Server. Without one, the key of the Server's first login is
+  /// pinned.
   pub public_key: Option<String>,
 }
 
@@ -55,7 +58,10 @@ pub struct CreateServer {
 pub fn copy_server() {}
 
 /// Creates a new server with given `name` and the configuration
-/// of the server at the given `id`. Response: [Server].
+/// of the server at the given `id`. The `address` is copied only for
+/// a user with Write on the source, otherwise the copy has none (an
+/// inbound Server). The Periphery public key is never copied.
+/// Response: [Server].
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -67,7 +73,8 @@ pub struct CopyServer {
   pub name: String,
   /// The id of the server to copy.
   pub id: String,
-  /// Initial public key to assign to Server.
+  /// Initial public key to assign to Server. A key another Server
+  /// has already is refused (`409`).
   pub public_key: Option<String>,
 }
 
@@ -207,7 +214,10 @@ pub struct CreateNetwork {
 )]
 pub fn update_server_public_key() {}
 
-/// Updates the Server with an explicit Public Key.
+/// Updates the Server with an explicit Public Key. A key another
+/// Server has already (as its key, or the next key of its rotation)
+/// is refused (`409`): a Periphery is the identity of one Server. The
+/// other Server is named only to a user who can read it.
 /// Response: [Update]
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]

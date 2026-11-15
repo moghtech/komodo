@@ -31,7 +31,10 @@ pub enum UpdateWsError {
   /// Core refused the login (eg. `401` for a deleted api key or a
   /// disabled user). The subscription ends with it: logging in again
   /// would be refused the same way, and each refused login counts
-  /// against Core's auth rate limit for the client's ip.
+  /// against Core's auth rate limit for the client's ip. Not for a
+  /// signed upgrade refused for its timestamp (a slow connect, clocks
+  /// apart): that one is a [UpdateWsError::ConnectionError], retried
+  /// with the backoff.
   #[error("Login refused, stopped reconnecting | {0}")]
   LoginRefused(String),
 }
@@ -314,6 +317,35 @@ mod tests {
       recv(&mut rx).await,
       Ok(UpdateWsMessage::Error(UpdateWsError::ConnectionError(e)))
         if e.contains("503")
+    ));
+    assert!(matches!(
+      recv(&mut rx).await,
+      Ok(UpdateWsMessage::Reconnected)
+    ));
+    cancel.cancel();
+  }
+
+  /// A login refused for the signature's timestamp (a slow connect,
+  /// clocks briefly apart) is no reason to stop: the subscription
+  /// retries, and the error says what is wrong.
+  #[tokio::test]
+  async fn timestamp_refusals_are_retried() {
+    let refusal: &'static str = Box::leak(
+      format!(
+        "[401 Unauthorized]: {}: X-API-TIMESTAMP is 1500ms from it, 1000ms are tolerated",
+        mogh_auth_client::signature::SIGNED_AT_ANOTHER_TIME
+      )
+      .into_boxed_str(),
+    );
+    let address = core(vec![refusal, "LOGGED_IN"], closed).await;
+    let (mut rx, cancel) =
+      KomodoClient::new(address, "key", "secret")
+        .subscribe_to_updates()
+        .unwrap();
+    assert!(matches!(
+      recv(&mut rx).await,
+      Ok(UpdateWsMessage::Error(UpdateWsError::ConnectionError(e)))
+        if e.contains("signed_request_timestamp_tolerance_ms")
     ));
     assert!(matches!(
       recv(&mut rx).await,

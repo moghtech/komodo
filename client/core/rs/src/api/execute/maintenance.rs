@@ -148,12 +148,18 @@ pub struct RotateAllServerKeys {}
 )]
 pub fn rotate_core_keys() {}
 
-/// **Admin only.** Rotates the Core private key,
-/// and all Server public keys.
+/// **Admin only.** Rotates the Core private key, in two phases: every
+/// reachable Server's Periphery first accepts Core's next public key
+/// too, then Core switches to it, and the Peripheries drop the
+/// previous one. A reachable Server which can't take the next key (an
+/// error, or a Periphery older than Core) aborts the rotation: Core
+/// keeps its key. A Core restart at any point leaves every Periphery
+/// able to log in.
 /// Response: [Update].
 ///
-/// If any Server is `NotOk`, this will fail.
-/// To proceed anyways, pass `force: true`.
+/// If any Server is `NotOk`, this will fail before anything changes.
+/// To proceed anyways, pass `force: true`: the Servers not reached are
+/// named in the Update, their Peripheries need the new key by hand.
 #[typeshare]
 #[derive(
   Debug, Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,

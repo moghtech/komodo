@@ -76,11 +76,13 @@ pub struct AlerterConfig {
 
   /// Only send alerts on specific resources.
   /// If empty, will send alerts for all resources.
+  /// Listing a resource needs Read on it.
   #[serde(default)]
   #[builder(default)]
   pub resources: Vec<ResourceTarget>,
 
   /// DON'T send alerts on these resources.
+  /// Listing a resource needs Read on it.
   #[serde(default)]
   #[builder(default)]
   pub except_resources: Vec<ResourceTarget>,

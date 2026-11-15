@@ -22,7 +22,7 @@ use super::KomodoReadRequest;
 #[utoipa::path(
   post,
   path = "/GetStack",
-  description = "Get a specific stack.",
+  description = "Get a specific stack. The cached file contents on `info` need Write (or Inspect: masked), null otherwise.",
   request_body(content = GetStack),
   responses(
     (status = 200, description = "The stack", body = crate::entities::stack::StackSchema),
@@ -31,6 +31,13 @@ use super::KomodoReadRequest;
 pub fn get_stack() {}
 
 /// Get a specific stack. Response: [Stack].
+///
+/// The cached file contents on `info` (`deployed_contents`,
+/// `deployed_config`, `remote_contents`, `remote_errors`) are a
+/// permission outcome: as they are for admins and users with Write
+/// on the Stack, masked for users with only the Inspect permission
+/// (the secrets Komodo knows replaced by their `<NAME>`, so not to be
+/// written back as they are), and null for everyone else.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -111,7 +118,7 @@ pub type ListStacksResponse = Vec<StackListItem>;
 #[utoipa::path(
   post,
   path = "/ListFullStacks",
-  description = "List stacks matching optional query.",
+  description = "List stacks matching optional query. The cached file contents on `info` need Write (or Inspect: masked), null otherwise.",
   request_body(content = ListFullStacks),
   responses(
     (status = 200, description = "The list of stacks", body = [crate::entities::stack::StackSchema]),
@@ -120,6 +127,9 @@ pub type ListStacksResponse = Vec<StackListItem>;
 pub fn list_full_stacks() {}
 
 /// List stacks matching optional query. Response: [ListFullStacksResponse].
+///
+/// As [GetStack], each one's cached file contents on `info`
+/// depend on the user's permission on it.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -300,12 +300,18 @@ pub struct StackInfo {
   pub deployed_message: Option<String>,
   /// The deployed compose / additional file contents.
   /// This is updated whenever Komodo successfully deploys the stack.
+  /// Returned as is with Write on the Stack, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetStack][crate::api::read::GetStack]).
   pub deployed_contents: Option<Vec<FileContents>>,
   /// The deployed service names.
   /// This is updated whenever it is empty, or deployed contents is updated.
   pub deployed_services: Option<Vec<StackServiceNames>>,
   /// The output of `docker compose config`.
   /// This is updated whenever Komodo successfully deploys the stack.
+  /// Returned as is with Write on the Stack, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetStack][crate::api::read::GetStack]).
   pub deployed_config: Option<String>,
   /// The latest service names.
   /// This is updated whenever the stack cache refreshes, using the latest file contents (either db defined or remote).
@@ -315,8 +321,14 @@ pub struct StackInfo {
   /// The remote compose / additional file contents, whether on host or in repo.
   /// This is updated whenever Komodo refreshes the stack cache.
   /// It will be empty if the file is defined directly in the stack config.
+  /// Returned as is with Write on the Stack, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetStack][crate::api::read::GetStack]).
   pub remote_contents: Option<Vec<StackRemoteFileContents>>,
   /// If there was an error in getting the remote contents, it will be here.
+  /// Returned as is with Write on the Stack, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetStack][crate::api::read::GetStack]).
   pub remote_errors: Option<Vec<FileContents>>,
 
   /// Latest commit hash, or null
@@ -713,6 +725,9 @@ pub struct StackConfig {
   /// If this is empty, it will fall back to checking git config for
   /// repo based compose file.
   /// Supports variable / secret interpolation.
+  ///
+  /// Returned as is to users with Write on the Stack, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "file_contents_deserializer")]
   #[partial_attr(serde(
     default,
@@ -729,6 +744,9 @@ pub struct StackConfig {
   ///
   /// In Swarm mode they are used for interpolation the same way,
   /// see `env_file_path`.
+  ///
+  /// Returned as is to users with Write on the Stack, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,

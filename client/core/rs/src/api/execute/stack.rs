@@ -1,5 +1,4 @@
 use crate::entities::update::Update;
-use anyhow::Context;
 use clap::ArgAction::SetTrue;
 use clap::Parser;
 use mogh_resolver::Resolve;
@@ -549,7 +548,16 @@ pub struct RunStackService {
   #[arg(long = "service-ports", action = SetTrue)]
   pub service_ports: Option<bool>,
   /// Extra environment variables for the run
-  #[arg(long = "env", short = 'e', value_parser = env_parser)]
+  #[arg(
+    long = "env",
+    short = 'e',
+    value_name = "SOURCE|KEY=VALUE&...",
+    value_parser = RunEnvParser,
+    help = "Extra environment variables for the run: `-` reads KEY=VALUE lines \
+      (env file syntax) from stdin (typed hidden, or piped in), `file:/path/to/env` \
+      from a file. Inline as `KEY=VALUE&KEY2=VALUE2` only for values which are no \
+      secrets: the process list and the shell history show them"
+  )]
   pub env: Option<HashMap<String, String>>,
   /// Working directory inside the container
   #[arg(long = "workdir")]
@@ -565,8 +573,69 @@ pub struct RunStackService {
   pub pull: Option<bool>,
 }
 
-fn env_parser(args: &str) -> anyhow::Result<HashMap<String, String>> {
-  serde_qs::from_str(args).context("Failed to parse env")
+/// The key under which the `--env` argument (km) keeps a source, `-`
+/// or `file:/path/to/env`, in `env`, until the caller replaced it
+/// with the entries it read there ([RunStackService::env_source]):
+/// the secret values are read like every other secret of km, never
+/// taken from its command line. No variable has an empty name, so a
+/// request sent with the source still in it is refused by Periphery
+/// rather than run with it.
+pub const RUN_ENV_SOURCE_KEY: &str = "";
+
+impl RunStackService {
+  /// Where `--env` said to read the run env from (`-` or
+  /// `file:/path/to/env`, see [RUN_ENV_SOURCE_KEY]). The caller reads
+  /// the KEY=VALUE lines there and sets `env` to them before sending
+  /// the request. None for an env given inline, or none.
+  pub fn env_source(&self) -> Option<&str> {
+    let env = self.env.as_ref()?;
+    if env.len() != 1 {
+      return None;
+    }
+    env.get(RUN_ENV_SOURCE_KEY).map(String::as_str)
+  }
+}
+
+/// The `--env` value parser: `-` and `file:/path/to/env` are kept as
+/// the source to read the env from ([RunStackService::env_source]),
+/// anything else is the inline form, `KEY=VALUE&KEY2=VALUE2`. An
+/// inline value which doesn't parse is an error which doesn't repeat
+/// it (clap's own would quote the value, which may hold a secret).
+#[derive(Clone)]
+struct RunEnvParser;
+
+impl clap::builder::TypedValueParser for RunEnvParser {
+  type Value = HashMap<String, String>;
+
+  fn parse_ref(
+    &self,
+    cmd: &clap::Command,
+    _: Option<&clap::Arg>,
+    value: &std::ffi::OsStr,
+  ) -> Result<Self::Value, clap::Error> {
+    let invalid = |problem: &str| {
+      clap::Error::raw(
+        clap::error::ErrorKind::InvalidValue,
+        format!(
+          "Invalid value for '--env' (left out here, it may hold a secret): {problem}\n"
+        ),
+      )
+      .with_cmd(cmd)
+    };
+    let value = value.to_str().ok_or_else(|| invalid("not UTF-8"))?;
+    if value == "-" || value.starts_with("file:") {
+      return Ok(HashMap::from([(
+        RUN_ENV_SOURCE_KEY.to_string(),
+        value.to_string(),
+      )]));
+    }
+    serde_qs::from_str(value).map_err(|_| {
+      invalid(
+        "expected `-` or `file:/path/to/env` to read KEY=VALUE lines, \
+        or KEY=VALUE pairs joined by '&'",
+      )
+    })
+  }
 }
 
 /// Shows the `env` keys only: the values may be secrets, and the
@@ -677,5 +746,61 @@ mod tests {
       assert!(debug.contains("DB_PASSWORD"), "{debug}");
       assert!(!debug.contains("s3cret"), "{debug}");
     }
+  }
+
+  fn parse_env(
+    env: &str,
+  ) -> Result<Option<HashMap<String, String>>, clap::Error> {
+    #[derive(Parser)]
+    struct Cli {
+      #[command(flatten)]
+      run: RunStackService,
+    }
+    Cli::try_parse_from(["run", "app", "migrate", "--env", env])
+      .map(|cli| cli.run.env)
+  }
+
+  /// `--env` takes a source to read the env from (secret values),
+  /// or the values inline (no secrets).
+  #[test]
+  fn run_env_comes_from_a_source_or_inline() {
+    for source in ["-", "file:/run/secrets/env"] {
+      let env = parse_env(source).unwrap();
+      let run = RunStackService {
+        stack: String::from("app"),
+        service: String::from("migrate"),
+        command: None,
+        no_tty: None,
+        no_deps: None,
+        detach: None,
+        service_ports: None,
+        env,
+        workdir: None,
+        user: None,
+        entrypoint: None,
+        pull: None,
+      };
+      assert_eq!(run.env_source(), Some(source));
+    }
+    let inline = parse_env("LOG_LEVEL=debug&MODE=test").unwrap();
+    assert_eq!(
+      inline,
+      Some(HashMap::from([
+        (String::from("LOG_LEVEL"), String::from("debug")),
+        (String::from("MODE"), String::from("test")),
+      ]))
+    );
+  }
+
+  /// An inline value which doesn't parse isn't repeated in the
+  /// error (clap's own errors quote the value).
+  #[test]
+  fn invalid_run_env_is_not_echoed() {
+    let e = parse_env("DB_PASSWORD=hunter2&DB_PASSWORD[x]=1")
+      .unwrap_err()
+      .to_string();
+    assert!(e.contains("--env"), "{e}");
+    assert!(e.contains("file:"), "{e}");
+    assert!(!e.contains("hunter2"), "{e}");
   }
 }

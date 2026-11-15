@@ -95,7 +95,11 @@ pub struct CliArgs {
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum Command {
-  /// Private-Public key utilities. (alias: `k`)
+  /// Core - Periphery private / public key utilities. (alias: `k`)
+  ///
+  /// The X25519 key pairs Core and Periphery authenticate their
+  /// connection with (`private_key`, `core_public_keys`, a Server's
+  /// public key, an onboarding key).
   #[clap(alias = "k")]
   Key {
     #[command(subcommand)]
@@ -126,6 +130,13 @@ pub struct PeripheryConfig {
   /// (`PERIPHERY_PRIVATE_KEY=file:/config/keys/periphery.key`), which
   /// overrides a config file: change it there with
   /// `PERIPHERY_PRIVATE_KEY` / `PERIPHERY_PRIVATE_KEY_FILE`.
+  /// `PERIPHERY_PRIVATE_KEY_FILE=/path` names the key file (the same
+  /// as `PERIPHERY_PRIVATE_KEY=file:/path`), it doesn't hold the key.
+  /// A key file holds pem, base64 der, or exactly 32 raw bytes (one
+  /// trailing line break allowed); one named by
+  /// `PERIPHERY_PRIVATE_KEY_FILE` holding a shorter raw value (the
+  /// value was trimmed and zero padded before 2.4) stops Periphery at
+  /// startup.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub private_key: Option<String>,
 
@@ -222,6 +233,9 @@ pub struct PeripheryConfig {
 
   /// Path to the ssl cert.
   /// Default: `${root_directory}/ssl/cert.pem`.
+  ///
+  /// A renewed key / cert written to `ssl_key_file` / `ssl_cert_file`
+  /// is served within a minute, without a restart.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub ssl_cert_file: Option<String>,
 
@@ -482,7 +496,14 @@ impl PeripheryConfig {
         .as_ref()
         .map(|key| empty_or_redacted(key)),
       core_public_keys: self.core_public_keys.clone(),
-      core_addresses: self.core_addresses.clone(),
+      // Without the credentials an address may carry in its userinfo
+      // or query (eg. one through an authenticating proxy,
+      // `wss://user:token@komodo.example.com`).
+      core_addresses: self
+        .core_addresses
+        .iter()
+        .map(|address| mogh_logger::redact_url_credentials(address))
+        .collect(),
       core_tls_insecure_skip_verify: self
         .core_tls_insecure_skip_verify,
       connect_as: self.connect_as.clone(),
@@ -710,6 +731,33 @@ mod tests {
     };
     let sanitized = config.sanitized();
     assert!(!format!("{sanitized:?}").contains("hunter2"));
+  }
+
+  /// The startup log never shows a credential written into a Core
+  /// address (its userinfo or its query), and shows the addresses
+  /// without as they are.
+  #[test]
+  fn sanitized_config_redacts_core_address_credentials() {
+    let config = PeripheryConfig {
+      core_addresses: vec![
+        String::from("wss://ci:hunter2@komodo.example.com"),
+        String::from("https://komodo.example.com?token=hunter3"),
+        String::from("https://komodo.internal:9120"),
+      ],
+      ..Default::default()
+    };
+    let sanitized = config.sanitized();
+    let logged = format!("{sanitized:?}");
+    assert!(!logged.contains("hunter2"), "{logged}");
+    assert!(!logged.contains("hunter3"), "{logged}");
+    assert_eq!(
+      sanitized.core_addresses,
+      [
+        "wss://##############@komodo.example.com/",
+        "https://komodo.example.com/?##############",
+        "https://komodo.internal:9120",
+      ]
+    );
   }
 
   #[test]

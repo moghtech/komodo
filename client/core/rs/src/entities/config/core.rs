@@ -18,6 +18,7 @@ use std::{collections::HashMap, path::PathBuf};
 use mogh_auth_client::config::{
   NamedOauthConfig, OidcConfig, TokenExchangeConfig,
 };
+use mogh_logger::redact_url_credentials;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -100,7 +101,11 @@ pub struct CoreConfig {
   /// Which connecting peers are trusted to set the real client ip
   /// through the `X-Forwarded-For` / `X-Real-IP` headers, ie
   /// the reverse proxies in front of Core. The client ip is used
-  /// for auth rate limiting and api key CIDR whitelists.
+  /// for auth rate limiting and api key CIDR whitelists. A trusted
+  /// proxy's `X-Forwarded-Host` / `X-Forwarded-Proto` also name the
+  /// host a Periphery login (Periphery -> Core) binds its handshake
+  /// to; from any other peer Core binds the `Host` header, so a
+  /// proxy which isn't trusted must pass `Host` through unchanged.
   ///
   /// Every trusted proxy must append to (or overwrite)
   /// `X-Forwarded-For`, not only set `X-Real-IP`: the header is
@@ -139,7 +144,12 @@ pub struct CoreConfig {
   /// would make a guessable key, and stops Core at startup.
   ///
   /// If a file is specified and does not exist, will try to generate one at the path
-  /// and use it going forward.
+  /// and use it going forward. `KOMODO_PRIVATE_KEY_FILE=/path` names the
+  /// key file (the same as `KOMODO_PRIVATE_KEY=file:/path`), it doesn't
+  /// hold the key. A key file holds pem, base64 der, or exactly 32 raw
+  /// bytes (one trailing line break allowed); one named by
+  /// `KOMODO_PRIVATE_KEY_FILE` holding a shorter raw value (the value
+  /// was trimmed and zero padded before 2.4) stops Core at startup.
   ///
   /// Note. The private key used can be overridden for individual Servers / Builders.
   ///
@@ -332,8 +342,10 @@ pub struct CoreConfig {
 
   /// List of usernames for which the update username / password
   /// APIs are disabled. Used by demo to lock the 'demo' : 'demo' login.
-  /// Such a user can't end the account's sessions either (an admin
-  /// can), which would log everyone sharing it out.
+  /// Such a user can't create api keys / signing keys of their own
+  /// either (admins still create them for Service Users), nor end the
+  /// account's sessions (an admin can), which would log everyone
+  /// sharing it out.
   ///
   /// To lock the api for all users, use `lock_login_credentials_for = ["__ALL__"]`
   #[serde(default)]
@@ -375,8 +387,12 @@ pub struct CoreConfig {
   /// The admin writes which mint lasting credentials
   /// (`CreateServiceUser`, `CreateApiKeyForServiceUser`,
   /// `CreateLocalUser`, `CreateOnboardingKey`) need the same recent
-  /// login when made with a login token. Api keys and Actions, which
-  /// have no login, make them as before.
+  /// login when made with a login token, and so do the writes which
+  /// widen lasting access: `UpdateApiKey` / `UpdateSigningKey`
+  /// enabling a key again or widening its `cidr_whitelist`,
+  /// `UpdateUserAdmin` making a user an admin, and
+  /// `UpdateUserBasePermissions` enabling a disabled user. Api keys
+  /// and Actions, which have no login, make them as before.
   /// Default: 900 (15 minutes)
   #[serde(default = "default_reauthentication_window_seconds")]
   pub reauthentication_window_seconds: u64,
@@ -446,6 +462,9 @@ pub struct CoreConfig {
   pub auth_rate_limit_max_attempts: u16,
 
   /// The window failed attempts are counted in.
+  /// `0` forgets every failure at once, turning the limiter off in
+  /// effect (Core warns at startup): `auth_rate_limit_disabled` is
+  /// the setting for that.
   /// Default: 15
   #[serde(default = "default_auth_rate_limit_window_seconds")]
   pub auth_rate_limit_window_seconds: u64,
@@ -541,7 +560,11 @@ pub struct CoreConfig {
   #[serde(default = "default_x_frame_options")]
   pub x_frame_options: String,
   /// `X-XSS-PROTECTION` header value. Set an empty string to
-  /// omit the header entirely. Default: `1; mode=block`
+  /// omit the header entirely. Default: `0`, the XSS auditor of the
+  /// old browsers which have one turned off (current browsers have
+  /// none). `1; mode=block`, the default before 2.4, let a page of
+  /// another site probe Komodo's pages by what got blocked; the
+  /// `content_security_policy` is the protection against XSS.
   #[serde(default = "default_x_xss_protection")]
   pub x_xss_protection: String,
   /// Apply Referrer Policy directives.
@@ -559,6 +582,15 @@ pub struct CoreConfig {
   /// 'none'; base-uri 'self'; frame-ancestors 'self'; form-action
   /// 'self'`. With `default-src 'self'` alone (the example given
   /// before), the UI renders unstyled.
+  ///
+  /// The API docs page (`/docs`) is answered with this policy plus
+  /// the sources it loads (mogh_server's
+  /// `docs_content_security_policy`: `script-src 'self'
+  /// https://cdn.jsdelivr.net/npm/@scalar/; font-src 'self'
+  /// https://fonts.scalar.com`), the other pages with the policy as
+  /// it is. A policy setting `script-src` / `font-src` itself keeps
+  /// them on that page too, so it names those sources there for
+  /// `/docs` to work.
   #[serde(default)]
   pub content_security_policy: String,
 
@@ -700,6 +732,9 @@ pub struct CoreConfig {
 
   /// Path to the ssl cert.
   /// Default: `/config/ssl/cert.pem`.
+  ///
+  /// A renewed key / cert written to `ssl_key_file` / `ssl_cert_file`
+  /// is served within a minute, without a restart.
   #[serde(default = "default_ssl_cert_file")]
   pub ssl_cert_file: String,
 
@@ -898,8 +933,9 @@ fn default_x_frame_options() -> String {
   String::from("DENY")
 }
 
+/// mogh_server's default (since 4.0), see [CoreConfig::x_xss_protection].
 fn default_x_xss_protection() -> String {
-  String::from("1; mode=block")
+  String::from("0")
 }
 
 fn default_referrer_policy() -> String {
@@ -1048,12 +1084,22 @@ impl Default for CoreConfig {
 }
 
 impl CoreConfig {
+  /// The config for the startup log: secrets redacted, and every url
+  /// / address shown without the credentials it may carry in its
+  /// userinfo (`https://user:password@host`) or its query
+  /// (`mogh_logger::redact_url_credentials`). None should carry any,
+  /// but one which does (eg. an address behind an authenticating
+  /// proxy) must not end up in the log and its OTLP export.
   pub fn sanitized(&self) -> CoreConfig {
     let config = self.clone();
     CoreConfig {
       title: config.title,
-      host: config.host,
-      extra_hosts: config.extra_hosts,
+      host: redact_url_credentials(&config.host),
+      extra_hosts: config
+        .extra_hosts
+        .iter()
+        .map(|host| redact_url_credentials(host))
+        .collect(),
       port: config.port,
       bind_ip: config.bind_ip,
       trusted_proxies: config.trusted_proxies,
@@ -1079,7 +1125,10 @@ impl CoreConfig {
       periphery_public_keys: config.periphery_public_keys,
       timezone: config.timezone,
       default_pagination_limit: config.default_pagination_limit,
-      first_server_address: config.first_server_address,
+      first_server_address: config
+        .first_server_address
+        .as_deref()
+        .map(redact_url_credentials),
       first_server_name: config.first_server_name,
       jwt_secret: empty_or_redacted(&config.jwt_secret),
       jwt_ttl: config.jwt_ttl,
@@ -1132,6 +1181,11 @@ impl CoreConfig {
       oidc: {
         let mut oidc = config.oidc;
         oidc.sanitize();
+        // Credentials in their userinfo stop Core before this
+        // (`auth::check_static_provider_urls`), a query doesn't.
+        oidc.provider = redact_url_credentials(&oidc.provider);
+        oidc.redirect_host =
+          redact_url_credentials(&oidc.redirect_host);
         // The other apps' client ids.
         oidc.additional_audiences = oidc
           .additional_audiences
@@ -1164,7 +1218,11 @@ impl CoreConfig {
       auth_login_start_limit: config.auth_login_start_limit,
       auth_login_start_window_seconds: config
         .auth_login_start_window_seconds,
-      cors_allowed_origins: config.cors_allowed_origins,
+      cors_allowed_origins: config
+        .cors_allowed_origins
+        .iter()
+        .map(|origin| redact_url_credentials(origin))
+        .collect(),
       cors_allow_credentials: config.cors_allow_credentials,
       session_allow_cross_site: config.session_allow_cross_site,
       max_sessions: config.max_sessions,
@@ -1176,7 +1234,9 @@ impl CoreConfig {
       referrer_policy: config.referrer_policy,
       content_security_policy: config.content_security_policy,
       webhook_secret: empty_or_redacted(&config.webhook_secret),
-      webhook_base_url: config.webhook_base_url,
+      webhook_base_url: redact_url_credentials(
+        &config.webhook_base_url,
+      ),
       database: config.database.sanitized(),
       aws: AwsCredentials {
         access_key_id: empty_or_redacted(&config.aws.access_key_id),
@@ -1341,6 +1401,81 @@ mod tests {
         .otlp_endpoint
         .ends_with("@otlp-gateway.grafana.net/otlp")
     );
+  }
+
+  /// The startup log never shows a credential written into a url or
+  /// address (its userinfo or its query), and shows the ones without
+  /// as they are.
+  #[test]
+  fn sanitized_config_redacts_url_credentials() {
+    let config = CoreConfig {
+      host: String::from("https://user:hunter1@komodo.example.com"),
+      extra_hosts: vec![
+        String::from("http://komodo-core:9120?token=hunter2"),
+        String::from("http://komodo-core:9120"),
+      ],
+      first_server_address: Some(String::from(
+        "wss://ci:hunter3@periphery:8120",
+      )),
+      webhook_base_url: String::from(
+        "https://hook:hunter4@komodo.example.com",
+      ),
+      cors_allowed_origins: vec![String::from(
+        "https://ui:hunter5@ui.example.com",
+      )],
+      oidc: OidcConfig {
+        provider: String::from(
+          "https://idp.example.com/app?key=hunter6",
+        ),
+        redirect_host: String::from(
+          "https://svc:hunter7@idp.example.com",
+        ),
+        ..Default::default()
+      },
+      database: DatabaseConfig {
+        address: String::from("admin:hunter8@mongo:27017"),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let sanitized = config.sanitized();
+    let logged = format!("{sanitized:?}");
+    for secret in 1..=8 {
+      assert!(
+        !logged.contains(&format!("hunter{secret}")),
+        "{logged}"
+      );
+    }
+    assert_eq!(
+      sanitized.host,
+      "https://##############@komodo.example.com/"
+    );
+    assert_eq!(
+      sanitized.extra_hosts,
+      [
+        "http://komodo-core:9120/?##############",
+        "http://komodo-core:9120"
+      ]
+    );
+    assert_eq!(
+      sanitized.database.address,
+      "##############@mongo:27017"
+    );
+    // Without credentials, as written.
+    let config = CoreConfig {
+      host: String::from("https://komodo.example.com"),
+      first_server_address: Some(String::from(
+        "https://periphery:8120",
+      )),
+      ..Default::default()
+    };
+    let sanitized = config.sanitized();
+    assert_eq!(sanitized.host, "https://komodo.example.com");
+    assert_eq!(
+      sanitized.first_server_address.as_deref(),
+      Some("https://periphery:8120")
+    );
+    assert_eq!(sanitized.database.address, "localhost:27017");
   }
 
   /// The init admin's signing key is a public key, shown as it is:

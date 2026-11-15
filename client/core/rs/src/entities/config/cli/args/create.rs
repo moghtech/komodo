@@ -22,7 +22,8 @@ pub struct CreateApiKey {
   /// Without `--use-api` (default), this can be any user except Workload users.
   #[arg(long = "for", short = 'f')]
   pub for_user: Option<String>,
-  /// Pass api key expiry in number of days. Default: Unlimited.
+  /// The api key's expiry, in days from now (at least 1).
+  /// Leave it out for one which never expires.
   #[arg(long, short = 'e')]
   pub expires: Option<i64>,
   /// Use the Komodo API rather than direct database connection.
@@ -45,7 +46,8 @@ pub struct CreateSigningKey {
   /// Without `--use-api` (default), this can be any user except Workload users.
   #[arg(long = "for", short = 'f')]
   pub for_user: Option<String>,
-  /// Pass signing key expiry in number of days. Default: Unlimited.
+  /// The signing key's expiry, in days from now (at least 1).
+  /// Leave it out for one which never expires.
   #[arg(long, short = 'e')]
   pub expires: Option<i64>,
   /// Use an existing key pair: its public key (an Ed25519 key, pem or
@@ -65,11 +67,13 @@ pub struct CreateSigningKey {
 pub struct CreateOnboardingKey {
   /// Pass optional name for the onboarding key
   pub name: Option<String>,
-  /// Pass onboarding key expiry in number of days. Default: Unlimited.
+  /// The onboarding key's expiry, in days from now (at least 1).
+  /// Leave it out for one which never expires.
   #[arg(long, short = 'e')]
   pub expires: Option<i64>,
-  /// Use an existing private key, otherwise one will be generated.
-  /// Read from `-` (typed hidden, or piped in) or
+  /// Use an existing private key, otherwise one will be generated:
+  /// PKCS#8 (PEM or base64 DER, as `km key gen` writes it) or exactly
+  /// 32 raw bytes. Read from `-` (typed hidden, or piped in) or
   /// `file:/path/to/key`, never the key itself. (alias: `pk`)
   #[arg(long, alias = "pk", short = 'k', value_name = "SOURCE")]
   pub private_key: Option<String>,

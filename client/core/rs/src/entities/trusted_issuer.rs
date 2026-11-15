@@ -5,9 +5,7 @@ use super::{I64, MongoId};
 
 /// A token issuer trusted for workload identity, managed
 /// by super admins over the auth api, stored on the database.
-///
-/// The issuers configured in the Core config are not stored,
-/// they are served read-only.
+/// (Komodo reads no trusted issuers from the Core config.)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(
   feature = "mongo",
@@ -28,8 +26,10 @@ pub struct TrustedIssuerRecord {
   #[cfg_attr(feature = "mongo", unique_index)]
   pub issuer_id: String,
 
-  /// The issuer, as given by the auth server.
-  /// Nothing about it is secret.
+  /// The issuer, as given by the auth server. Komodo refuses the
+  /// TokenReview key source (400); one stored by a development build
+  /// of 2.4 is handed out disabled, its reviewer credential
+  /// (`keys.params.token`) kept encrypted on the database.
   pub issuer: TrustedIssuer,
 
   #[serde(default)]

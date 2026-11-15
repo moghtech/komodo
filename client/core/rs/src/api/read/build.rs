@@ -19,7 +19,7 @@ use super::KomodoReadRequest;
 #[utoipa::path(
   post,
   path = "/GetBuild",
-  description = "Get a specific build.",
+  description = "Get a specific build. The cached dockerfile contents on `info` need Write (or Inspect: masked), null otherwise.",
   request_body(content = GetBuild),
   responses(
     (status = 200, description = "The build", body = crate::entities::build::BuildSchema),
@@ -28,6 +28,13 @@ use super::KomodoReadRequest;
 pub fn get_build() {}
 
 /// Get a specific build. Response: [Build].
+///
+/// The cached dockerfile contents on `info` (`built_contents`,
+/// `remote_contents`, `remote_error`) are a permission outcome: as
+/// they are for admins and users with Write on the Build, masked for
+/// users with only the Inspect permission (the secrets Komodo knows
+/// replaced by their `<NAME>`, so not to be written back as they
+/// are), and null for everyone else.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -108,7 +115,7 @@ pub type ListBuildsResponse = Vec<BuildListItem>;
 #[utoipa::path(
   post,
   path = "/ListFullBuilds",
-  description = "List builds matching optional query.",
+  description = "List builds matching optional query. The cached dockerfile contents on `info` need Write (or Inspect: masked), null otherwise.",
   request_body(content = ListFullBuilds),
   responses(
     (status = 200, description = "The list of builds", body = [crate::entities::build::BuildSchema]),
@@ -117,6 +124,9 @@ pub type ListBuildsResponse = Vec<BuildListItem>;
 pub fn list_full_builds() {}
 
 /// List builds matching optional query. Response: [ListFullBuildsResponse].
+///
+/// As [GetBuild], each one's cached file contents on `info`
+/// depend on the user's permission on it.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

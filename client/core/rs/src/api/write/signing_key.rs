@@ -112,14 +112,15 @@ pub fn update_signing_key() {}
 /// user's keys. Any other key is refused (`403`), whether it exists
 /// or not.
 ///
-/// A disabled key is refused like an unknown one, and a connection
-/// opened with it (a terminal, the update stream) closes; enabling
-/// it brings it back. Enabling a key again, or a whitelist letting
-/// in addresses the stored one does not, needs, from a login
-/// session, a login within `reauthentication_window_seconds` (`403
-/// Reauthentication required ...`, as creating a key does); api
-/// keys and signing keys pass, and disabling, narrowing and renaming
-/// never ask.
+/// A disabled key is refused (`401`) like an unknown one, though
+/// not counted against the client's auth rate limit (its signature
+/// verified: no guess), and a connection opened with it (a terminal,
+/// the update stream) closes; enabling it brings it back. Enabling a
+/// key again, or a whitelist letting in addresses the stored one
+/// does not, needs, from a login session, a login within
+/// `reauthentication_window_seconds` (`403 Reauthentication required
+/// ...`, as creating a key does); api keys and signing keys pass, and
+/// disabling, narrowing and renaming never ask.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

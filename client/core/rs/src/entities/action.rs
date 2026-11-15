@@ -169,6 +169,9 @@ pub struct ActionConfig {
 
   /// Typescript file contents using pre-initialized `komodo` client.
   /// Supports variable / secret interpolation.
+  ///
+  /// Returned as is to users with Write on the Action, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "file_contents_deserializer")]
   #[partial_attr(serde(
     default,

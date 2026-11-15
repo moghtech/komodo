@@ -163,7 +163,7 @@ pub struct GetCoreInfoResponse {
 #[utoipa::path(
   post,
   path = "/ListGitProvidersFromConfig",
-  description = "List the git providers available in Core / Periphery config files.",
+  description = "List the git providers available in Core / Periphery config files, and the stored git provider accounts (by username, never with a token).",
   request_body(content = ListGitProvidersFromConfig),
   responses(
     (status = 200, description = "The available git providers", body = [GitProvider]),
@@ -173,13 +173,16 @@ pub struct GetCoreInfoResponse {
 )]
 pub fn list_git_providers_from_config() {}
 
-/// List the git providers available in Core / Periphery config files.
+/// List the git providers available in Core / Periphery config files,
+/// and the stored git provider accounts. Open to every user: the
+/// accounts are listed by username, never with a token.
 /// Response: [ListGitProvidersFromConfigResponse].
 ///
 /// Includes:
 ///   - providers in core config
-///   - providers configured on builds, repos, syncs
 ///   - providers on the optional Server or Builder
+///   - the stored accounts (Settings > Providers, `ListGitProviderAccounts`)
+///   - providers configured on builds, repos, syncs
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -201,7 +204,7 @@ pub type ListGitProvidersFromConfigResponse = Vec<GitProvider>;
 #[utoipa::path(
   post,
   path = "/ListImageRegistriesFromConfig",
-  description = "List the image registry providers available in Core / Periphery config files.",
+  description = "List the image registry providers available in Core / Periphery config files, and the stored image registry accounts (by username, never with a token).",
   request_body(content = ListImageRegistriesFromConfig),
   responses(
     (status = 200, description = "The available image registries", body = [ImageRegistry]),
@@ -211,13 +214,15 @@ pub type ListGitProvidersFromConfigResponse = Vec<GitProvider>;
 )]
 pub fn list_image_registries_from_config() {}
 
-/// List the image registry providers available in Core / Periphery config files.
+/// List the image registry providers available in Core / Periphery config files,
+/// and the stored image registry accounts. Open to every user: the
+/// accounts are listed by username, never with a token.
 /// Response: [ListImageRegistriesFromConfigResponse].
 ///
 /// Includes:
 ///   - registries in core config
-///   - registries configured on builds, deployments
 ///   - registries on the optional Server or Builder
+///   - the stored accounts (Settings > Providers, `ListImageRegistryAccounts`)
 ///
 /// Pre v2.3.0, called `ListDockerRegistriesFromConfig`
 #[typeshare]

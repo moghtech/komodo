@@ -134,10 +134,16 @@ pub struct ResourceSyncInfo {
   /// The commit message which produced these pending updates.
   pub pending_message: Option<String>,
 
-  /// The current sync files
+  /// The current sync files.
+  /// Returned as is with Write on the Sync, masked with only the
+  /// Inspect permission, empty without either (see
+  /// [GetResourceSync][crate::api::read::GetResourceSync]).
   #[serde(default)]
   pub remote_contents: Vec<SyncFileContents>,
-  /// Any read errors in files by path
+  /// Any read errors in files by path.
+  /// Returned as is with Write on the Sync, masked with only the
+  /// Inspect permission, empty without either (see
+  /// [GetResourceSync][crate::api::read::GetResourceSync]).
   #[serde(default)]
   pub remote_errors: Vec<SyncFileContents>,
 }
@@ -267,7 +273,7 @@ pub struct ResourceSyncConfig {
   pub files_on_host: bool,
 
   /// The path of the resource file(s) to sync.
-  ///  - If Files on Host, this is relative to the configured `sync_directory` in core config.
+  ///  - If Files on Host, this is relative to the directory of the Sync, `<sync_directory>/<sync name>` (default `/syncs/<sync name>`).
   ///  - If Git Repo based, this is relative to the root of the repo.
   /// Can be a specific file, or a directory containing multiple files / folders.
   /// Required for both: without a path nothing is read, which is a file error.
@@ -342,6 +348,10 @@ pub struct ResourceSyncConfig {
   pub pending_alert: bool,
 
   /// Manage the file contents in the UI.
+  ///
+  /// Returned as is to users with Write on the Sync, masked for
+  /// everyone else (the secrets Komodo knows, and the ones the file
+  /// declares, shown as `##############`).
   #[serde(default, deserialize_with = "file_contents_deserializer")]
   #[partial_attr(serde(
     default,

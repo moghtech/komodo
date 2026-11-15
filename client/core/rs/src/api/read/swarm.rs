@@ -237,7 +237,7 @@ pub struct GetSwarmsSummaryResponse {
 #[utoipa::path(
   post,
   path = "/InspectSwarm",
-  description = "Inspect information about the swarm.",
+  description = "Inspect information about the swarm. Needs the Inspect permission on the Swarm; `JoinTokens` only with Write (null otherwise).",
   request_body(content = InspectSwarm),
   responses(
     (status = 200, description = "The swarm inspect info", body = InspectSwarmResponse),
@@ -247,6 +247,12 @@ pub fn inspect_swarm() {}
 
 /// Inspect information about the swarm.
 /// Response: [SwarmInspectInfo].
+///
+/// Needs Read and the Inspect permission on the Swarm. The
+/// `JoinTokens`, which let a machine join the swarm (as a manager
+/// with the manager token), are only returned to admins and users
+/// with Write on the Swarm: for everyone else they are null, which
+/// says nothing about the swarm's tokens.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

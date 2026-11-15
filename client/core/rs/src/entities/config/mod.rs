@@ -187,7 +187,9 @@ impl DatabaseConfig {
   pub fn sanitized(&self) -> DatabaseConfig {
     DatabaseConfig {
       uri: empty_or_redacted(&self.uri),
-      address: self.address.clone(),
+      // Without credentials written into it (`user:pw@mongo:27017`)
+      // or a query.
+      address: mogh_logger::redact_url_credentials(&self.address),
       username: empty_or_redacted(&self.username),
       password: empty_or_redacted(&self.password),
       app_name: self.app_name.clone(),
