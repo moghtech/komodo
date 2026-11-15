@@ -2,7 +2,7 @@ use anyhow::{Context, anyhow};
 use komodo_client::{
   api::read::*,
   entities::{
-    permission::PermissionLevel,
+    permission::{PermissionLevel, PermissionLevelAndSpecifics},
     swarm::{
       Swarm, SwarmActionState, SwarmListItem, SwarmSortBy, SwarmState,
     },
@@ -11,7 +11,10 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  helpers::{query::get_all_tags, swarm::swarm_request},
+  helpers::{
+    log_search::periphery_log_search_terms, query::get_all_tags,
+    swarm::swarm_request,
+  },
   permission::{
     cached_resources_for_user, get_check_permissions,
     get_user_permission_on_resource,
@@ -192,20 +195,28 @@ impl Resolve<ReadArgs> for InspectSwarm {
       .as_ref()
       .cloned()
       .context("SwarmInspectInfo not available")?;
-    // The join tokens let any machine which can reach a manager join
-    // the swarm, with the manager token as a manager: in control of
-    // every node, service and secret. So they're for those who can
-    // change the Swarm, not everyone who can inspect it.
     if !user.admin
-      && get_user_permission_on_resource::<Swarm>(user, &swarm.id)
-        .await?
-        .level
-        < PermissionLevel::Write
+      && !join_tokens_visible(
+        &get_user_permission_on_resource::<Swarm>(user, &swarm.id)
+          .await?,
+      )
     {
       inspect.join_tokens = None;
     }
     Ok(inspect)
   }
+}
+
+/// Whether InspectSwarm returns the join tokens to a (non admin)
+/// user with `permission` on the Swarm: with Write only. The join
+/// tokens let any machine which can reach a manager join the swarm,
+/// with the manager token as a manager: in control of every node,
+/// service and secret. So they're for those who can change the
+/// Swarm, not everyone who can inspect it.
+fn join_tokens_visible(
+  permission: &PermissionLevelAndSpecifics,
+) -> bool {
+  permission.level >= PermissionLevel::Write
 }
 
 impl Resolve<ReadArgs> for ListSwarmNodes {
@@ -336,7 +347,10 @@ impl Resolve<ReadArgs> for SearchSwarmServiceLog {
       &swarm.config.server_ids,
       periphery_client::api::swarm::GetSwarmServiceLogSearch {
         service: self.service,
-        terms: self.terms,
+        terms: periphery_log_search_terms(
+          self.terms,
+          self.combinator,
+        ),
         combinator: self.combinator,
         invert: self.invert,
         timestamps: self.timestamps,
@@ -560,5 +574,29 @@ impl Resolve<ReadArgs> for ListSwarmNetworks {
       )
       .into(),
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// K2-10: InspectSwarm (which needs Inspect) returns the join
+  /// tokens to Write only: never to Read or Execute with Inspect.
+  #[test]
+  fn join_tokens_need_write() {
+    for (permission, visible) in [
+      (PermissionLevel::Read.inspect(), false),
+      (PermissionLevel::Execute.inspect(), false),
+      (PermissionLevel::Execute.all(), false),
+      (PermissionLevel::Write.into(), true),
+      (PermissionLevel::Write.inspect(), true),
+    ] {
+      assert_eq!(
+        join_tokens_visible(&permission),
+        visible,
+        "{permission:?}"
+      );
+    }
   }
 }

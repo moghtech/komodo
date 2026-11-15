@@ -28,8 +28,9 @@ use crate::{
   helpers::{
     contents::{
       FileContentsAccess, FileContentsPermits,
-      strip_build_info_contents, user_file_contents_access,
+      open_build_info_for_access, user_file_contents_access,
     },
+    mask::SecretMasker,
     query::get_all_tags,
     update::UpdateRun,
   },
@@ -56,23 +57,41 @@ impl Resolve<ReadArgs> for GetBuild {
       PermissionLevel::Read.into(),
     )
     .await?;
-    resource::secrets::open_or_redact_for_user::<Build>(
-      &mut build, user,
-    )
-    .await?;
-    // The (encrypted) dockerfile contents need Write or Inspect on
-    // the Build.
-    match user_file_contents_access::<Build>(user, &build.id).await? {
-      FileContentsAccess::None => {
-        strip_build_info_contents(&mut build.info)
-      }
-      _ => resource::contents::open_info::<Build>(
-        &build.id,
-        &mut build.info,
-      ),
-    }
+    let access = if user.admin {
+      FileContentsAccess::Write
+    } else {
+      user_file_contents_access::<Build>(user, &build.id).await?
+    };
+    build_for_access(&mut build, access, &mut None).await?;
     Ok(build)
   }
+}
+
+/// The Build (as read from the database: its secrets and info sealed,
+/// its config contents opened) as GetBuild returns it to a user with
+/// `access` on it: with Write as it is; otherwise its webhook secret
+/// redacted, its UI dockerfile masked and its secret args withheld
+/// ([resource::contents::mask_config]), and its cached dockerfiles
+/// masked for Inspect, removed for anyone else
+/// ([open_build_info_for_access]).
+async fn build_for_access(
+  build: &mut Build,
+  access: FileContentsAccess,
+  masker: &mut Option<SecretMasker>,
+) -> anyhow::Result<()> {
+  let write = access == FileContentsAccess::Write;
+  resource::secrets::open_or_redact_config::<Build>(
+    &build.id,
+    &mut build.config,
+    write,
+  );
+  resource::contents::config_contents_for_access::<Build>(
+    &mut build.config,
+    write,
+    masker,
+  )
+  .await?;
+  open_build_info_for_access(build, access, masker).await
 }
 
 impl Resolve<ReadArgs> for ListBuilds {
@@ -170,7 +189,7 @@ impl Resolve<ReadArgs> for ListFullBuilds {
       user,
     );
     // The (encrypted) dockerfile contents need Write or Inspect on
-    // the Build.
+    // the Build, and are masked for Inspect.
     if user.admin {
       for build in &mut resources {
         resource::contents::open_info::<Build>(
@@ -181,18 +200,20 @@ impl Resolve<ReadArgs> for ListFullBuilds {
     } else {
       let mut permits =
         FileContentsPermits::load::<Build>(user).await?;
+      let mut masker = None;
       for build in &mut resources {
-        match permits.access::<Build>(build).await? {
-          FileContentsAccess::None => {
-            strip_build_info_contents(&mut build.info)
-          }
-          _ => resource::contents::open_info::<Build>(
-            &build.id,
-            &mut build.info,
-          ),
-        }
+        let access = permits.access::<Build>(build).await?;
+        open_build_info_for_access(build, access, &mut masker)
+          .await?;
       }
     }
+    // The UI dockerfile masked, the secret args withheld without
+    // Write.
+    resource::contents::config_contents_list_for_user::<Build>(
+      &mut resources,
+      user,
+    )
+    .await?;
     Ok(resources)
   }
 }
@@ -452,6 +473,163 @@ mod tests {
   use crate::helpers::index_use;
 
   use super::*;
+
+  /// K10-5 / D-K3, end to end for one resource: who gets what of a
+  /// Build stored with every secret and content set, by their access
+  /// (admins as Write). Write: everything as it is. Inspect: the
+  /// webhook secret redacted, the secret args withheld, the UI
+  /// dockerfile and the cached dockerfiles masked. Read: the same,
+  /// the cached dockerfiles removed.
+  #[tokio::test]
+  async fn who_gets_what_of_a_build() {
+    use database::encryption::REDACTED;
+    use komodo_client::entities::build::{BuildConfig, BuildInfo};
+    crate::encryption::init_test_keys();
+    let id = "65f0c0ffee65f0c0ffee65fa";
+    let config = BuildConfig {
+      webhook_secret: String::from("hook-hunter2"),
+      secret_args: String::from("TOKEN=hunter2\n"),
+      dockerfile: String::from("FROM alpine\nENV TOKEN=hunter2\n"),
+      build_args: String::from("VERSION=1\n"),
+      ..Default::default()
+    };
+    let info = BuildInfo {
+      built_contents: Some(String::from("ENV TOKEN=hunter2\n")),
+      remote_contents: Some(String::from("ARG TOKEN=hunter2\n")),
+      ..Default::default()
+    };
+    // As stored, then as `resource::get` hands it out.
+    let mut stored = Build {
+      id: id.to_string(),
+      config: config.clone(),
+      info: info.clone(),
+      ..Default::default()
+    };
+    resource::secrets::seal_config::<Build>(id, &mut stored.config)
+      .unwrap();
+    resource::contents::seal_config::<Build>(id, &mut stored.config)
+      .unwrap();
+    resource::contents::seal_info::<Build>(id, &mut stored.info)
+      .unwrap();
+    resource::contents::open_config::<Build>(id, &mut stored.config);
+    let masker = || {
+      Some(SecretMasker::new(
+        &[(String::from("TOKEN"), String::from("hunter2"))].into(),
+      ))
+    };
+    let leaks = |build: &Build| {
+      serde_json::to_string(build).unwrap().contains("hunter2")
+    };
+
+    let mut build = stored.clone();
+    build_for_access(
+      &mut build,
+      FileContentsAccess::Write,
+      &mut None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      serde_json::to_value(&build.config).unwrap(),
+      serde_json::to_value(&config).unwrap()
+    );
+    assert_eq!(
+      serde_json::to_value(&build.info).unwrap(),
+      serde_json::to_value(&info).unwrap()
+    );
+
+    for access in
+      [FileContentsAccess::Inspect, FileContentsAccess::None]
+    {
+      let mut build = stored.clone();
+      build_for_access(&mut build, access, &mut masker())
+        .await
+        .unwrap();
+      assert_eq!(build.config.webhook_secret, REDACTED);
+      assert_eq!(build.config.secret_args, REDACTED);
+      assert_eq!(
+        build.config.dockerfile,
+        "FROM alpine\nENV TOKEN=<TOKEN>\n"
+      );
+      assert_eq!(build.config.build_args, "VERSION=1\n");
+      if access == FileContentsAccess::Inspect {
+        assert_eq!(
+          build.info.remote_contents.as_deref(),
+          Some("ARG TOKEN=<TOKEN>\n")
+        );
+        assert_eq!(
+          build.info.built_contents.as_deref(),
+          Some("ENV TOKEN=<TOKEN>\n")
+        );
+      } else {
+        assert!(build.info.remote_contents.is_none());
+        assert!(build.info.built_contents.is_none());
+      }
+      assert!(!leaks(&build), "{access:?}");
+    }
+
+    // Its Updates (stored sealed, opened by GetUpdate): an update's
+    // tomls and a written dockerfile, as stored for Write, masked
+    // for Inspect, the dockerfile log hidden for Read.
+    use crate::helpers::update::{
+      mask_update_for_access, open_update, seal_update,
+    };
+    use komodo_client::entities::update::{Log, file_contents_stage};
+    let mut stored = Update {
+      id: database::bson::oid::ObjectId::new().to_hex(),
+      target: komodo_client::entities::ResourceTarget::Build(
+        id.to_string(),
+      ),
+      current_toml: String::from(
+        "[build.config]\ndockerfile = \"ENV TOKEN=hunter2\"\nsecret_args = \"##############\"\n",
+      ),
+      logs: vec![Log::simple(
+        file_contents_stage::DOCKERFILE_TO_WRITE,
+        String::from("ARG TOKEN=<TOKEN>\nARG OTHER=literal\n"),
+      )],
+      ..Default::default()
+    };
+    let plain = stored.clone();
+    seal_update(&mut stored).unwrap();
+    assert!(
+      !serde_json::to_string(&stored).unwrap().contains("TOKEN")
+    );
+    let masker = masker().unwrap();
+    for access in [
+      FileContentsAccess::Write,
+      FileContentsAccess::Inspect,
+      FileContentsAccess::None,
+    ] {
+      let mut update = stored.clone();
+      open_update(&mut update);
+      mask_update_for_access(&mut update, access, &masker);
+      let dockerfile = &update.logs[0].stdout;
+      match access {
+        FileContentsAccess::Write => assert_eq!(
+          serde_json::to_value(&update).unwrap(),
+          serde_json::to_value(&plain).unwrap()
+        ),
+        FileContentsAccess::Inspect => {
+          assert_eq!(dockerfile, &plain.logs[0].stdout);
+          assert!(update.current_toml.contains("ENV TOKEN=<TOKEN>"));
+        }
+        FileContentsAccess::None => {
+          assert_eq!(
+            dockerfile,
+            "Hidden: needs Inspect on the Build."
+          );
+          assert!(update.current_toml.contains("ENV TOKEN=<TOKEN>"));
+        }
+      }
+      if access != FileContentsAccess::Write {
+        assert!(
+          !serde_json::to_string(&update)
+            .unwrap()
+            .contains("hunter2")
+        );
+      }
+    }
+  }
 
   /// The versions are read along an index of the Updates.
   #[test]

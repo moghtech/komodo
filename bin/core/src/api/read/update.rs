@@ -5,7 +5,6 @@ use std::{
 
 use anyhow::Context;
 use database::mungos::{
-  by_id::find_one_by_id,
   find::find_collect,
   mongodb::{
     bson::{Document, doc, oid::ObjectId, serde_helpers},
@@ -25,9 +24,11 @@ use serde::Deserialize;
 
 use crate::{
   helpers::{
+    contents::{FileContentsAccess, target_file_contents_access},
+    mask::SecretMasker,
     query::{user_query_error, user_query_max_time},
     status::{NotFoundContext as _, request_object_id},
-    update::UpdateListFields,
+    update::{UpdateListFields, find_update, mask_update_for_access},
   },
   permission::{
     check_user_target_access, is_own_send_alert,
@@ -149,7 +150,8 @@ impl Resolve<ReadArgs> for GetUpdate {
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Update> {
     request_object_id(&self.id)?;
-    let update = find_one_by_id(&db_client().updates, &self.id)
+    // Its texts opened (stored encrypted).
+    let update = find_update(&self.id)
       .await
       .context("failed to query to db")?
       .not_found_context("no update exists with given id")?;
@@ -171,6 +173,18 @@ impl Resolve<ReadArgs> for GetUpdate {
       PermissionLevel::Read.into(),
     )
     .await?;
+    // The texts quote the config, and some the files: masked without
+    // Write, the files hidden without Inspect too.
+    let access =
+      target_file_contents_access(&update.target, user).await?;
+    if access != FileContentsAccess::Write {
+      let masker = SecretMasker::load()
+        .await
+        .context("Failed to load the secrets to mask the Update")?;
+      let mut update = update;
+      mask_update_for_access(&mut update, access, &masker);
+      return Ok(update);
+    }
     Ok(update)
   }
 }

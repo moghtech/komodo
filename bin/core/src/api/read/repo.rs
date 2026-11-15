@@ -125,6 +125,12 @@ impl Resolve<ReadArgs> for ListFullRepos {
       &mut resources,
       user,
     );
+    // The environment masked without Write.
+    resource::contents::config_contents_list_for_user::<Repo>(
+      &mut resources,
+      user,
+    )
+    .await?;
     Ok(resources)
   }
 }

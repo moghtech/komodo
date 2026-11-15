@@ -37,8 +37,9 @@ use tokio::sync::Mutex;
 use crate::{
   helpers::{
     all_resources::AllResourcesById,
-    periphery_client,
     query::{get_all_tags, get_cached_server_state},
+    reachable_periphery_client,
+    status::bad_request,
   },
   permission::{cached_resources_for_user, get_check_permissions},
   resource,
@@ -242,7 +243,7 @@ impl Resolve<ReadArgs> for ListServers {
         stats.network_ingress_bytes + stats.network_egress_bytes
       }),
     };
-    let servers = resource::list_items_for_user::<Server>(
+    let mut servers = resource::list_items_for_user::<Server>(
       self.query,
       resource::ListItemsQueryOptions {
         limit,
@@ -258,6 +259,7 @@ impl Resolve<ReadArgs> for ListServers {
       },
     )
     .await?;
+    crate::connection::name_key_holders(&mut servers, user).await;
     Ok(servers)
   }
 }
@@ -498,7 +500,7 @@ impl Resolve<ReadArgs> for ListSystemProcesses {
     .await?;
     let processes =
       processes_or_fetch(&server_processes(&server.id), async {
-        periphery_client(&server)
+        reachable_periphery_client(&server, "list processes")
           .await?
           .request(periphery::stats::GetSystemProcesses {})
           .await
@@ -509,6 +511,33 @@ impl Resolve<ReadArgs> for ListSystemProcesses {
 }
 
 const STATS_PER_PAGE: i64 = 200;
+
+/// The timestamps of the stats on `page` of a Server's history at
+/// `granularity` (ms), newest first: [STATS_PER_PAGE] of them, the
+/// first the latest multiple of the granularity at `now`, minus the
+/// pages before. `page` is the caller's: a page so far back that a
+/// timestamp overflows is refused (`400`), not wrapped into a query
+/// of meaningless timestamps (or a panic in a debug build).
+fn stats_page_timestamps(
+  now: i64,
+  granularity: i64,
+  page: u32,
+) -> anyhow::Result<Vec<i64>> {
+  let out_of_range =
+    || bad_request(format!("Stats page {page} is out of range"));
+  let newest = granularity
+    .checked_mul(i64::from(page) * STATS_PER_PAGE)
+    .and_then(|offset| (now - now % granularity).checked_sub(offset))
+    .ok_or_else(out_of_range)?;
+  (0..STATS_PER_PAGE)
+    .map(|i| {
+      granularity
+        .checked_mul(i)
+        .and_then(|back| newest.checked_sub(back))
+        .ok_or_else(out_of_range)
+    })
+    .collect()
+}
 
 impl Resolve<ReadArgs> for GetHistoricalServerStats {
   async fn resolve(
@@ -529,15 +558,11 @@ impl Resolve<ReadArgs> for GetHistoricalServerStats {
     let granularity =
       get_timelength_in_ms(granularity.to_string().parse().unwrap())
         as i64;
-    let mut ts_vec = Vec::<i64>::new();
-    let curr_ts = unix_timestamp_ms() as i64;
-    let mut curr_ts = curr_ts
-      - curr_ts % granularity
-      - granularity * (page as i64).saturating_mul(STATS_PER_PAGE);
-    for _ in 0..STATS_PER_PAGE {
-      ts_vec.push(curr_ts);
-      curr_ts -= granularity;
-    }
+    let ts_vec = stats_page_timestamps(
+      unix_timestamp_ms() as i64,
+      granularity,
+      page,
+    )?;
 
     let stats = find_collect(
       &db_client().stats,
@@ -553,7 +578,7 @@ impl Resolve<ReadArgs> for GetHistoricalServerStats {
     .await
     .context("failed to pull stats from db")?;
     let next_page = if stats.len() == STATS_PER_PAGE as usize {
-      Some(page + 1)
+      page.checked_add(1)
     } else {
       None
     };
@@ -576,6 +601,35 @@ mod tests {
   use crate::state::CachedServerStatus;
 
   use super::*;
+
+  /// K2-6: a stats page is the 200 timestamps aligned to the
+  /// granularity, going back a page at a time; a page so far back
+  /// that a timestamp overflows is a `400`, never a wrap or a panic.
+  #[test]
+  fn stats_pages_refuse_overflowing_pages() {
+    const MINUTE: i64 = 60_000;
+    let now = 1_700_000_012_345;
+    let first = stats_page_timestamps(now, MINUTE, 0).unwrap();
+    assert_eq!(first.len(), STATS_PER_PAGE as usize);
+    assert_eq!(first[0], now - now % MINUTE);
+    assert_eq!(first[1], first[0] - MINUTE);
+    let second = stats_page_timestamps(now, MINUTE, 1).unwrap();
+    assert_eq!(second[0], first[199] - MINUTE);
+    // The largest page at a minute stays in range (far before the
+    // epoch, so it finds nothing).
+    stats_page_timestamps(now, MINUTE, u32::MAX).unwrap();
+    // 30 days (2.592e9 ms) overflows from page ~17.8 million.
+    const THIRTY_DAYS: i64 = 30 * 24 * 60 * MINUTE;
+    for page in [17_800_000, 4_000_000_000, u32::MAX] {
+      let e =
+        stats_page_timestamps(now, THIRTY_DAYS, page).unwrap_err();
+      assert_eq!(
+        crate::helpers::status::marked_status(e.into()).status,
+        StatusCode::BAD_REQUEST,
+        "{page}"
+      );
+    }
+  }
 
   /// The summary counts the Servers the user can read from the
   /// caches (there is no database in the tests), as the list items

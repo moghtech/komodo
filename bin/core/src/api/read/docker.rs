@@ -1,6 +1,6 @@
 use std::cmp;
 
-use anyhow::{Context as _, anyhow};
+use anyhow::Context as _;
 use database::bson::doc;
 use komodo_client::{
   api::read::*,
@@ -17,7 +17,7 @@ use komodo_client::{
       volume::Volume,
     },
     permission::PermissionLevel,
-    server::{Server, ServerQuery, ServerState},
+    server::{Server, ServerQuery},
     stack::{Stack, StackServiceNames},
     update::Log,
   },
@@ -27,7 +27,12 @@ use periphery_client::api as periphery;
 
 use crate::{
   api::read::{ReadArgs, list_limit},
-  helpers::{periphery_client, query::get_all_tags},
+  helpers::{
+    log_search::periphery_log_search_terms,
+    periphery_client,
+    query::{check_server_reachable, get_all_tags},
+    reachable_periphery_client,
+  },
   monitor::read_hosted_stacks,
   permission::{get_check_permissions, load_list_permits},
   resource,
@@ -215,18 +220,7 @@ impl Resolve<ReadArgs> for InspectContainer {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!(
-          "Cannot inspect container: server is {:?}",
-          cache.state
-        )
-        .into(),
-      );
-    }
+    check_server_reachable(&server, "inspect container").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::container::InspectContainer {
@@ -343,15 +337,16 @@ impl Resolve<ReadArgs> for GetContainerLog {
       PermissionLevel::Read.logs(),
     )
     .await?;
-    let res = periphery_client(&server)
-      .await?
-      .request(periphery::container::GetContainerLog {
-        name: container,
-        tail: cmp::min(tail, MAX_LOG_LENGTH),
-        timestamps,
-      })
-      .await
-      .context("failed at call to periphery")?;
+    let res =
+      reachable_periphery_client(&server, "get container log")
+        .await?
+        .request(periphery::container::GetContainerLog {
+          name: container,
+          tail: cmp::min(tail, MAX_LOG_LENGTH),
+          timestamps,
+        })
+        .await
+        .context("failed at call to periphery")?;
     Ok(res)
   }
 }
@@ -369,23 +364,25 @@ impl Resolve<ReadArgs> for SearchContainerLog {
       invert,
       timestamps,
     } = self;
+    let terms = periphery_log_search_terms(terms, combinator);
     let server = get_check_permissions::<Server>(
       &server,
       user,
       PermissionLevel::Read.logs(),
     )
     .await?;
-    let res = periphery_client(&server)
-      .await?
-      .request(periphery::container::GetContainerLogSearch {
-        name: container,
-        terms,
-        combinator,
-        invert,
-        timestamps,
-      })
-      .await
-      .context("failed at call to periphery")?;
+    let res =
+      reachable_periphery_client(&server, "search container log")
+        .await?
+        .request(periphery::container::GetContainerLogSearch {
+          name: container,
+          terms,
+          combinator,
+          invert,
+          timestamps,
+        })
+        .await
+        .context("failed at call to periphery")?;
     Ok(res)
   }
 }
@@ -445,18 +442,7 @@ impl Resolve<ReadArgs> for InspectNetwork {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!(
-          "Cannot inspect network: server is {:?}",
-          cache.state
-        )
-        .into(),
-      );
-    }
+    check_server_reachable(&server, "inspect network").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::docker::InspectNetwork {
@@ -500,15 +486,7 @@ impl Resolve<ReadArgs> for InspectImage {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!("Cannot inspect image: server is {:?}", cache.state)
-          .into(),
-      );
-    }
+    check_server_reachable(&server, "inspect image").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::docker::InspectImage { name: self.image })
@@ -528,18 +506,7 @@ impl Resolve<ReadArgs> for ListImageHistory {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!(
-          "Cannot get image history: server is {:?}",
-          cache.state
-        )
-        .into(),
-      );
-    }
+    check_server_reachable(&server, "get image history").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::docker::ImageHistory { name: self.image })
@@ -581,15 +548,7 @@ impl Resolve<ReadArgs> for InspectVolume {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!("Cannot inspect volume: server is {:?}", cache.state)
-          .into(),
-      );
-    }
+    check_server_reachable(&server, "inspect volume").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::docker::InspectVolume { name: self.volume })

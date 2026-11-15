@@ -10,10 +10,11 @@ use komodo_client::{
     action::{Action, ActionState},
     build::{Build, BuildState},
     builder::{Builder, BuilderConfig},
-    config::{GitProvider, ImageRegistry},
+    config::{GitProvider, ImageRegistry, ProviderAccount},
     deployment::{Deployment, DeploymentState},
     permission::PermissionLevel,
     procedure::{Procedure, ProcedureState},
+    provider::{GitProviderAccount, ImageRegistryAccount},
     repo::{Repo, RepoState},
     resource::ResourceQuery,
     server::Server,
@@ -36,11 +37,11 @@ use crate::{
   auth::authenticated,
   config::{core_config, core_keys},
   helpers::{
-    periphery_client,
     query::{
       get_action_state, get_all_tags, get_cached_stack_state,
       get_deployment_state, get_procedure_state,
     },
+    reachable_periphery_client,
     status::marked_status,
   },
   permission::get_check_permissions,
@@ -509,16 +510,17 @@ impl Resolve<ReadArgs> for ListSecrets {
       };
       if let Some(id) = server_id {
         let server = resource::get_stored::<Server>(&id).await?;
-        let more = periphery_client(&server)
-          .await?
-          .request(periphery_client::api::ListSecrets {})
-          .await
-          .with_context(|| {
-            format!(
-              "failed to get secrets from server {}",
-              server.name
-            )
-          })?;
+        let more =
+          reachable_periphery_client(&server, "list secrets")
+            .await?
+            .request(periphery_client::api::ListSecrets {})
+            .await
+            .with_context(|| {
+              format!(
+                "failed to get secrets from server {}",
+                server.name
+              )
+            })?;
         secrets.extend(more);
       }
     }
@@ -582,6 +584,11 @@ impl Resolve<ReadArgs> for ListGitProvidersFromConfig {
         }
       }
     }
+
+    merge_stored_git_accounts(
+      &mut providers,
+      provider::stored_git_account_names().await?,
+    );
 
     let (builds, repos, syncs) = tokio::try_join!(
       resource::list_full_for_user::<Build>(
@@ -703,11 +710,17 @@ impl Resolve<ReadArgs> for ListImageRegistriesFromConfig {
         }
         _ => {
           return Err(
-            anyhow!("target must be `Server` or `Builder`").into(),
+            anyhow!("target must be `Server` or `Builder`")
+              .status_code(StatusCode::BAD_REQUEST),
           );
         }
       }
     }
+
+    merge_stored_registry_accounts(
+      &mut registries,
+      provider::stored_registry_account_names().await?,
+    );
 
     registries.sort();
 
@@ -928,16 +941,17 @@ async fn merge_git_providers_for_server(
   server_id: &str,
 ) -> mogh_error::Result<()> {
   let server = resource::get_stored::<Server>(server_id).await?;
-  let more = periphery_client(&server)
-    .await?
-    .request(periphery_client::api::ListGitProviders {})
-    .await
-    .with_context(|| {
-      format!(
-        "failed to get git providers from server {}",
-        server.name
-      )
-    })?;
+  let more =
+    reachable_periphery_client(&server, "list git providers")
+      .await?
+      .request(periphery_client::api::ListGitProviders {})
+      .await
+      .with_context(|| {
+        format!(
+          "failed to get git providers from server {}",
+          server.name
+        )
+      })?;
   merge_git_providers(providers, more);
   Ok(())
 }
@@ -952,13 +966,81 @@ fn merge_git_providers(
       .find(|provider| provider.domain == incoming_provider.domain)
     {
       for account in incoming_provider.accounts {
-        if !provider.accounts.contains(&account) {
-          provider.accounts.push(account);
-        }
+        push_account(&mut provider.accounts, account);
       }
     } else {
       providers.push(incoming_provider);
     }
+  }
+}
+
+/// Adds the stored git provider accounts (Settings > Providers) to
+/// the providers the config files give, for every user who picks a
+/// git account (D-K17, K7-7): a domain not listed yet becomes a
+/// provider (with the account's `https`), and each account a username
+/// its provider doesn't list yet. Names only: the token is never
+/// read ([provider::stored_git_account_names]), and an account's
+/// token is never serialized ([ProviderAccount]).
+fn merge_stored_git_accounts(
+  providers: &mut Vec<GitProvider>,
+  stored: Vec<GitProviderAccount>,
+) {
+  for account in stored {
+    let name = account_name(account.username);
+    match providers
+      .iter_mut()
+      .find(|provider| provider.domain == account.domain)
+    {
+      Some(provider) => push_account(&mut provider.accounts, name),
+      None => providers.push(GitProvider {
+        domain: account.domain,
+        https: account.https,
+        accounts: vec![name],
+      }),
+    }
+  }
+}
+
+/// [merge_stored_git_accounts] for the image registries.
+fn merge_stored_registry_accounts(
+  registries: &mut Vec<ImageRegistry>,
+  stored: Vec<ImageRegistryAccount>,
+) {
+  for account in stored {
+    let name = account_name(account.username);
+    match registries
+      .iter_mut()
+      .find(|registry| registry.domain == account.domain)
+    {
+      Some(registry) => push_account(&mut registry.accounts, name),
+      None => registries.push(ImageRegistry {
+        domain: account.domain,
+        accounts: vec![name],
+        organizations: Vec::new(),
+      }),
+    }
+  }
+}
+
+fn account_name(username: String) -> ProviderAccount {
+  ProviderAccount {
+    username,
+    token: String::new(),
+  }
+}
+
+/// Adds the account unless its provider lists the username already
+/// (from a config file, a Periphery, or the database): the lists
+/// name accounts to pick, whatever token each source holds.
+fn push_account(
+  accounts: &mut Vec<ProviderAccount>,
+  account: ProviderAccount,
+) {
+  if !accounts
+    .iter()
+    .any(|listed| listed.username == account.username)
+  {
+    accounts.push(account);
   }
 }
 
@@ -967,16 +1049,17 @@ async fn merge_image_registries_for_server(
   server_id: &str,
 ) -> mogh_error::Result<()> {
   let server = resource::get_stored::<Server>(server_id).await?;
-  let more = periphery_client(&server)
-    .await?
-    .request(periphery_client::api::ListImageRegistries {})
-    .await
-    .with_context(|| {
-      format!(
-        "failed to get docker registries from server {}",
-        server.name
-      )
-    })?;
+  let more =
+    reachable_periphery_client(&server, "list image registries")
+      .await?
+      .request(periphery_client::api::ListImageRegistries {})
+      .await
+      .with_context(|| {
+        format!(
+          "failed to get docker registries from server {}",
+          server.name
+        )
+      })?;
   merge_image_registries(registries, more);
   Ok(())
 }
@@ -991,9 +1074,7 @@ fn merge_image_registries(
       .find(|registry| registry.domain == incoming_registry.domain)
     {
       for account in incoming_registry.accounts {
-        if !registry.accounts.contains(&account) {
-          registry.accounts.push(account);
-        }
+        push_account(&mut registry.accounts, account);
       }
     } else {
       registries.push(incoming_registry);
@@ -1006,6 +1087,119 @@ mod tests {
   use serde_json::json;
 
   use super::*;
+
+  fn account(username: &str, token: &str) -> ProviderAccount {
+    ProviderAccount {
+      username: username.to_string(),
+      token: token.to_string(),
+    }
+  }
+
+  /// The stored accounts (Settings > Providers) are listed by name
+  /// next to the config files' and a Periphery's, once per username
+  /// (a Periphery naming a config account added it again), so the
+  /// account selectors of every user offer them (D-K17, K7-7). No
+  /// token reaches the answer: the config's are never serialized,
+  /// the stored ones never copied (nor read: the projection).
+  #[test]
+  fn stored_accounts_are_listed_by_name_without_tokens() {
+    let mut providers = vec![GitProvider {
+      domain: String::from("github.com"),
+      https: true,
+      accounts: vec![account("alice", "config-token")],
+    }];
+    merge_git_providers(
+      &mut providers,
+      vec![GitProvider {
+        domain: String::from("github.com"),
+        https: true,
+        accounts: vec![account("alice", ""), account("dave", "")],
+      }],
+    );
+    let stored =
+      |domain: &str, https, username: &str| GitProviderAccount {
+        domain: domain.to_string(),
+        https,
+        username: username.to_string(),
+        token: format!("stored-{username}"),
+        ..Default::default()
+      };
+    merge_stored_git_accounts(
+      &mut providers,
+      vec![
+        stored("github.com", true, "alice"),
+        stored("github.com", true, "bob"),
+        stored("git.example.com", false, "carol"),
+      ],
+    );
+    providers.sort();
+    let listed = providers
+      .iter()
+      .map(|provider| {
+        (
+          provider.domain.as_str(),
+          provider.https,
+          provider
+            .accounts
+            .iter()
+            .map(|account| account.username.as_str())
+            .collect::<Vec<_>>(),
+        )
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      listed,
+      [
+        ("git.example.com", false, vec!["carol"]),
+        ("github.com", true, vec!["alice", "dave", "bob"]),
+      ]
+    );
+    let answer = serde_json::to_string(&providers).unwrap();
+    assert!(!answer.contains("token"), "{answer}");
+    for account in providers.iter().flat_map(|p| &p.accounts) {
+      if account.username != "alice" {
+        assert!(account.token.is_empty(), "{account:?}");
+      }
+    }
+
+    let mut registries = vec![ImageRegistry {
+      domain: String::from("docker.io"),
+      accounts: vec![account("alice", "config-token")],
+      organizations: vec![String::from("acme")],
+    }];
+    let stored =
+      |domain: &str, username: &str| ImageRegistryAccount {
+        domain: domain.to_string(),
+        username: username.to_string(),
+        token: format!("stored-{username}"),
+        ..Default::default()
+      };
+    merge_stored_registry_accounts(
+      &mut registries,
+      vec![
+        stored("docker.io", "alice"),
+        stored("docker.io", "bob"),
+        stored("ghcr.io", "carol"),
+      ],
+    );
+    registries.sort();
+    let answer = serde_json::to_value(&registries).unwrap();
+    assert_eq!(
+      answer,
+      json!([
+        {
+          "domain": "docker.io",
+          "accounts": [{ "username": "alice" }, { "username": "bob" }],
+          "organizations": ["acme"],
+        },
+        {
+          "domain": "ghcr.io",
+          "accounts": [{ "username": "carol" }],
+          "organizations": [],
+        },
+      ])
+    );
+  }
 
   /// The `ListCommon*ExtraArgs` answers.
   #[test]

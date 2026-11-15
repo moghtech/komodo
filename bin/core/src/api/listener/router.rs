@@ -234,38 +234,50 @@ pub fn router<P: VerifySecret + ExtractBranch>() -> Router {
 /// repo on the host, and the logins of the users behind the ip. A
 /// guessed secret stays bounded per ip and resource. Keyed by the
 /// resource alone, anyone could block a resource's webhooks by sending
-/// it bad signatures.
-static WEBHOOK_RATE_LIMITER: LazyLock<
-  Arc<KeyedRateLimiter<Option<String>>>,
-> = LazyLock::new(|| {
-  let config = core_config();
-  KeyedRateLimiter::new(
-    config.auth_rate_limit_disabled,
-    config.auth_rate_limit_max_attempts as usize,
-    Duration::from_secs(config.auth_rate_limit_window_seconds),
-  )
-});
+/// it bad signatures. See [webhook_key] for the key.
+static WEBHOOK_RATE_LIMITER: LazyLock<Arc<KeyedRateLimiter<String>>> =
+  LazyLock::new(|| {
+    let config = core_config();
+    KeyedRateLimiter::new(
+      config.auth_rate_limit_disabled,
+      config.auth_rate_limit_max_attempts as usize,
+      Duration::from_secs(config.auth_rate_limit_window_seconds),
+    )
+  });
 
-/// The key the failed webhooks for `id_or_name` count under: the id of
-/// the resource, when it exists (the all resources cache, which takes
-/// no database read: a client refused for the key is refused before
-/// the resource is read), `None` for every unknown one, so made up
-/// names share one budget rather than each get a new one.
-fn webhook_key<R: CustomSecret>(id_or_name: &str) -> Option<String> {
+/// The key the failed webhooks for `id_or_name` count under: what the
+/// request names. That is the id of the resource when it exists (by
+/// the all resources cache, which takes no database read: a client
+/// refused for the key is refused before the resource is read), so
+/// naming it by id or by name spends one budget, and the trimmed name
+/// otherwise.
+///
+/// An unknown name has a budget of its own, as an existing resource
+/// does, so the answer never tells whether a name exists: when every
+/// unknown name shared one budget, a client which spent it was
+/// answered `429` for the next unknown name and `401` for an existing
+/// one, enumerating the resource names (`postgres`, `prod-db`)
+/// without a credential. A made up name guards no secret, so its
+/// fresh budget gives nothing away, and the limiter's pruning bounds
+/// the entries made up names add (they leave once their failures are
+/// out of the window, and the oldest go first past its
+/// `max_entries`).
+fn webhook_key<R: CustomSecret>(id_or_name: &str) -> String {
   resource_key(R::cached(&all_resources_cache().load()), id_or_name)
 }
 
 fn resource_key<C: Default, I: Default>(
   resources: &HashMap<String, Resource<C, I>>,
   id_or_name: &str,
-) -> Option<String> {
+) -> String {
   if resources.contains_key(id_or_name) {
-    return Some(id_or_name.to_string());
+    return id_or_name.to_string();
   }
   resources
     .values()
     .find(|resource| resource.name == id_or_name)
     .map(|resource| resource.id.clone())
+    .unwrap_or_else(|| id_or_name.trim().to_string())
 }
 
 async fn auth_webhook<P, R>(
@@ -377,48 +389,57 @@ mod tests {
     }
   }
 
-  /// A resource is keyed by its id, named by id or name; every
-  /// unknown name shares the `None` key.
+  /// A resource is keyed by its id, named by id or name; an unknown
+  /// name by itself, trimmed.
   #[test]
   fn webhooks_are_keyed_by_the_resource_they_name() {
     let stacks = HashMap::from([
       (String::from("a1"), stack("a1", "web")),
       (String::from("b2"), stack("b2", "db")),
     ]);
-    assert_eq!(resource_key(&stacks, "a1").as_deref(), Some("a1"));
-    assert_eq!(resource_key(&stacks, "web").as_deref(), Some("a1"));
-    assert_eq!(resource_key(&stacks, "db").as_deref(), Some("b2"));
-    assert_eq!(resource_key(&stacks, "deleted"), None);
+    assert_eq!(resource_key(&stacks, "a1"), "a1");
+    assert_eq!(resource_key(&stacks, "web"), "a1");
+    assert_eq!(resource_key(&stacks, "db"), "b2");
+    assert_eq!(resource_key(&stacks, "deleted"), "deleted");
+    assert_eq!(resource_key(&stacks, " deleted "), "deleted");
+  }
+
+  /// One webhook attempt from `ip` counting under `key`, which
+  /// authenticates when `ok`: its status, as the listener answers it.
+  async fn attempt(
+    limiter: &Arc<KeyedRateLimiter<String>>,
+    ip: IpAddr,
+    key: String,
+    ok: bool,
+  ) -> Result<(), StatusCode> {
+    async move {
+      if ok {
+        Ok(())
+      } else {
+        Err(
+          anyhow!("Unauthorized")
+            .status_code(StatusCode::UNAUTHORIZED),
+        )
+      }
+    }
+    .with_strict_failure_rate_limit_using_ip_and_key(
+      limiter, &ip, key,
+    )
+    .await
+    .map_err(|e| e.status)
   }
 
   /// One stale webhook from a git host's ip only blocks itself: the
   /// valid webhooks of other resources from the same ip still go
-  /// through, and unknown resources share one budget.
+  /// through, and so do the ones of another name (K1-8: unknown names
+  /// no longer share one budget).
   #[tokio::test]
   async fn a_failing_webhook_only_blocks_its_resource() {
-    let limiter: Arc<KeyedRateLimiter<Option<String>>> =
+    let limiter: Arc<KeyedRateLimiter<String>> =
       KeyedRateLimiter::new(false, 2, Duration::from_secs(60));
     let git_host = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
-    let attempt = |key: Option<&str>, ok: bool| {
-      let key = key.map(str::to_string);
-      let limiter = limiter.clone();
-      async move {
-        async move {
-          if ok {
-            Ok(())
-          } else {
-            Err(
-              anyhow!("Unauthorized")
-                .status_code(StatusCode::UNAUTHORIZED),
-            )
-          }
-        }
-        .with_strict_failure_rate_limit_using_ip_and_key(
-          &limiter, &git_host, key,
-        )
-        .await
-        .map_err(|e| e.status)
-      }
+    let attempt = |key: &str, ok: bool| {
+      attempt(&limiter, git_host, key.to_string(), ok)
     };
     // The stale webhook of a deleted resource, again and again.
     for status in [
@@ -426,23 +447,58 @@ mod tests {
       StatusCode::UNAUTHORIZED,
       StatusCode::TOO_MANY_REQUESTS,
     ] {
-      assert_eq!(attempt(None, false).await, Err(status));
+      assert_eq!(attempt("deleted", false).await, Err(status));
     }
-    // Another made up name shares the unknown budget.
-    assert_eq!(
-      attempt(None, true).await,
-      Err(StatusCode::TOO_MANY_REQUESTS)
-    );
+    // Another name has its own budget.
+    assert_eq!(attempt("other", true).await, Ok(()));
     // A misconfigured one blocks only itself.
     for _ in 0..2 {
-      assert!(attempt(Some("stale"), false).await.is_err());
+      assert!(attempt("stale", false).await.is_err());
     }
     assert_eq!(
-      attempt(Some("stale"), true).await,
+      attempt("stale", true).await,
       Err(StatusCode::TOO_MANY_REQUESTS)
     );
     // The valid webhook of another resource goes through.
-    assert_eq!(attempt(Some("web"), true).await, Ok(()));
+    assert_eq!(attempt("web", true).await, Ok(()));
+  }
+
+  /// The keyed limit is no resource existence oracle (K1-8): once a
+  /// client spent the budget of one unknown name, a bad webhook for
+  /// another unknown name is answered as one for an existing
+  /// resource, `401`, by id or by name. Keyed as the listener keys
+  /// them ([resource_key]).
+  #[tokio::test]
+  async fn spent_budgets_tell_nothing_about_other_names() {
+    let stacks = HashMap::from([
+      (String::from("a1"), stack("a1", "postgres")),
+      (String::from("b2"), stack("b2", "web")),
+    ]);
+    let limiter: Arc<KeyedRateLimiter<String>> =
+      KeyedRateLimiter::new(false, 2, Duration::from_secs(60));
+    let prober = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+    let bad_webhook = |id_or_name: &str| {
+      attempt(
+        &limiter,
+        prober,
+        resource_key(&stacks, id_or_name),
+        false,
+      )
+    };
+    for status in [
+      StatusCode::UNAUTHORIZED,
+      StatusCode::UNAUTHORIZED,
+      StatusCode::TOO_MANY_REQUESTS,
+    ] {
+      assert_eq!(bad_webhook("zz-nonexistent").await, Err(status));
+    }
+    for candidate in ["vault", "prod-db", "postgres", "a1", "web"] {
+      assert_eq!(
+        bad_webhook(candidate).await,
+        Err(StatusCode::UNAUTHORIZED),
+        "{candidate}"
+      );
+    }
   }
 
   /// A branch with `/` reaches the Procedure / Action handlers whole,

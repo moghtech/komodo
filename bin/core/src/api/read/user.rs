@@ -205,7 +205,10 @@ impl Resolve<ReadArgs> for ListApiKeysForServiceUser {
     let user = get_user(&self.user).await?;
 
     let UserConfig::Service { .. } = user.config else {
-      return Err(anyhow!("Given user is not service user").into());
+      return Err(
+        anyhow!("Target user is not Service User")
+          .status_code(StatusCode::FORBIDDEN),
+      );
     };
     let api_keys = find_collect(
       &db_client().api_keys,
@@ -239,7 +242,10 @@ impl Resolve<ReadArgs> for ListSigningKeysForServiceUser {
     let user = get_user(&self.user).await?;
 
     let UserConfig::Service { .. } = user.config else {
-      return Err(anyhow!("Given user is not service user").into());
+      return Err(
+        anyhow!("Target user is not Service User")
+          .status_code(StatusCode::FORBIDDEN),
+      );
     };
     find_collect(
       &db_client().signing_keys,

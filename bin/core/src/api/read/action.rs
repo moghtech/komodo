@@ -130,6 +130,12 @@ impl Resolve<ReadArgs> for ListFullActions {
       &mut resources,
       user,
     );
+    // The script masked without Write.
+    resource::contents::config_contents_list_for_user::<Action>(
+      &mut resources,
+      user,
+    )
+    .await?;
     Ok(resources)
   }
 }

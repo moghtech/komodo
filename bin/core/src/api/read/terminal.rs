@@ -13,16 +13,14 @@ use komodo_client::{
     user::User,
   },
 };
-use mogh_error::AddStatusCode;
 use mogh_resolver::Resolve;
-use reqwest::StatusCode;
 
 use crate::{
   helpers::{
-    all_resources::AllResourcesById, periphery_client,
-    terminal::terminal_server_id,
+    all_resources::AllResourcesById, reachable_periphery_client,
+    terminal::terminal_host,
   },
-  permission::{cached_resources_for_user, get_check_permissions},
+  permission::cached_resources_for_user,
   resource,
   state::all_resources_cache,
 };
@@ -40,62 +38,12 @@ impl Resolve<ReadArgs> for ListTerminals {
       None => {
         list_all_terminals_for_user(user, self.use_names).await?
       }
-      Some(target) => match &target {
-        TerminalTarget::Server { server } => {
-          let server = server
-            .as_ref()
-            .context("Must provide 'target.params.server'")
-            .status_code(StatusCode::BAD_REQUEST)?;
-          let server = get_check_permissions::<Server>(
-            server,
-            user,
-            PermissionLevel::Read.terminal(),
-          )
-          .await?;
-          list_terminals_on_server(&server, Some(target)).await?
-        }
-        TerminalTarget::Container { server, .. } => {
-          let server = get_check_permissions::<Server>(
-            server,
-            user,
-            PermissionLevel::Read.terminal(),
-          )
-          .await?;
-          list_terminals_on_server(&server, Some(target)).await?
-        }
-        TerminalTarget::Stack { stack, .. } => {
-          let stack = get_check_permissions::<Stack>(
-            stack,
-            user,
-            PermissionLevel::Read.terminal(),
-          )
-          .await?;
-          let server =
-            resource::get_stored::<Server>(terminal_server_id(
-              "Stack",
-              &stack.config.swarm_id,
-              &stack.config.server_id,
-            )?)
-            .await?;
-          list_terminals_on_server(&server, Some(target)).await?
-        }
-        TerminalTarget::Deployment { deployment } => {
-          let deployment = get_check_permissions::<Deployment>(
-            deployment,
-            user,
-            PermissionLevel::Read.terminal(),
-          )
-          .await?;
-          let server =
-            resource::get_stored::<Server>(terminal_server_id(
-              "Deployment",
-              &deployment.config.swarm_id,
-              &deployment.config.server_id,
-            )?)
-            .await?;
-          list_terminals_on_server(&server, Some(target)).await?
-        }
-      },
+      Some(target) => {
+        // The target by the ids, as Periphery keys the terminals,
+        // whatever the request named.
+        let (target, server) = terminal_host(target, user).await?;
+        list_terminals_on_server(&server, Some(target)).await?
+      }
     };
 
     // The terminals come from Periphery agents rather than the db,
@@ -312,7 +260,7 @@ async fn list_terminals_on_server(
   server: &Server,
   target: Option<TerminalTarget>,
 ) -> mogh_error::Result<Vec<Terminal>> {
-  periphery_client(server)
+  reachable_periphery_client(server, "list terminals")
     .await?
     .request(periphery_client::api::terminal::ListTerminals {
       target,

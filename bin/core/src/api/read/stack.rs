@@ -16,7 +16,7 @@ use komodo_client::{
     user::User,
   },
 };
-use mogh_error::AddStatusCodeError as _;
+use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
 use mogh_resolver::Resolve;
 use periphery_client::api::{
   compose::{GetComposeLog, GetComposeLogSearch},
@@ -27,6 +27,7 @@ use reqwest::StatusCode;
 use crate::{
   helpers::{
     all_resources::AllResourcesById,
+    log_search::periphery_log_search_terms,
     periphery_client,
     query::{get_all_tags, get_cached_stack_state, get_stack_state},
     status::{NotFoundContext as _, not_found},
@@ -53,11 +54,14 @@ impl Resolve<ReadArgs> for GetStack {
       PermissionLevel::Read.into(),
     )
     .await?;
+    // The secrets redacted, the environment and compose file masked
+    // without Write.
     resource::secrets::open_or_redact_for_user::<Stack>(
       &mut stack, user,
     )
     .await?;
-    // The file contents can hold secrets, masked without Write.
+    // The cached files can hold secrets: masked with Inspect only,
+    // removed without it.
     crate::stack::mask::mask_stack_for_user(&mut stack, user).await?;
     Ok(stack)
   }
@@ -186,9 +190,15 @@ impl Resolve<ReadArgs> for ListFullStacks {
       &mut resources,
       user,
     );
-    // File contents as they are for admins, masked for everyone else
-    // (the config file contents only without Write on the Stack).
+    // The cached files as they are for admins and Write, masked with
+    // Inspect, removed for everyone else.
     crate::stack::mask::mask_stack_list_for_user(
+      &mut resources,
+      user,
+    )
+    .await?;
+    // The environment and compose file masked without Write.
+    resource::contents::config_contents_list_for_user::<Stack>(
       &mut resources,
       user,
     )
@@ -313,9 +323,12 @@ impl Resolve<ReadArgs> for GetStackLog {
     let log = match swarm_or_server {
       SwarmOrServer::None => unreachable!(),
       SwarmOrServer::Swarm(swarm) => {
-        let service = services.pop().context(
-          "Must pass single service for Swarm mode Stack logs",
-        )?;
+        let service = services
+          .pop()
+          .context(
+            "Must pass single service for Swarm mode Stack logs",
+          )
+          .status_code(StatusCode::BAD_REQUEST)?;
         swarm_request(
           &swarm.config.server_ids,
           periphery_client::api::swarm::GetSwarmServiceLog {
@@ -359,6 +372,7 @@ impl Resolve<ReadArgs> for SearchStackLog {
       invert,
       timestamps,
     } = self;
+    let terms = periphery_log_search_terms(terms, combinator);
     let (stack, swarm_or_server) = setup_stack_execution(
       &stack,
       user,
@@ -371,9 +385,12 @@ impl Resolve<ReadArgs> for SearchStackLog {
     let log = match swarm_or_server {
       SwarmOrServer::None => unreachable!(),
       SwarmOrServer::Swarm(swarm) => {
-        let service = services.pop().context(
-          "Must pass single service for Swarm mode Stack logs",
-        )?;
+        let service = services
+          .pop()
+          .context(
+            "Must pass single service for Swarm mode Stack logs",
+          )
+          .status_code(StatusCode::BAD_REQUEST)?;
         swarm_request(
           &swarm.config.server_ids,
           periphery_client::api::swarm::GetSwarmServiceLogSearch {
