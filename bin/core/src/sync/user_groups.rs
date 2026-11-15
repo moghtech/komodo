@@ -33,7 +33,9 @@ use serde::Serialize;
 
 use crate::{
   api::{read::ReadArgs, write::WriteArgs},
-  helpers::matcher::Matcher,
+  helpers::{
+    matcher::Matcher, validations::validated_user_group_name,
+  },
   state::{all_resources_cache, db_client},
 };
 
@@ -172,6 +174,7 @@ async fn user_group_deltas(
   user_groups: Vec<UserGroupToml>,
   delete: bool,
 ) -> anyhow::Result<UserGroupDeltas> {
+  let user_groups = declared_user_groups(user_groups);
   let current = find_collect(&db_client().user_groups, None, None)
     .await
     .context("failed to query db for UserGroups")?;
@@ -260,6 +263,27 @@ async fn user_group_deltas(
   }
 
   Ok(deltas)
+}
+
+/// The declared user groups, each named as CreateUserGroup stores
+/// the name ([validated_user_group_name]: trimmed): the sync finds a
+/// group by it (to update or keep it, rather than create it again,
+/// which fails as it exists), and sets its users, `everyone` and
+/// permissions by it after creating it. A name the validation
+/// refuses stays as declared: CreateUserGroup refuses it, and the
+/// run logs why.
+fn declared_user_groups(
+  user_groups: Vec<UserGroupToml>,
+) -> Vec<UserGroupToml> {
+  user_groups
+    .into_iter()
+    .map(|mut user_group| {
+      if let Ok(name) = validated_user_group_name(&user_group.name) {
+        user_group.name = name;
+      }
+      user_group
+    })
+    .collect()
 }
 
 /// The permissions a run sets on an existing user group: the
@@ -907,5 +931,43 @@ mod tests {
       changed_permissions(&current, &proposed),
       [permission("web", PermissionLevel::Read)]
     );
+  }
+
+  /// A declared name with surrounding whitespace is the name
+  /// CreateUserGroup stores (trimmed): the next sync finds the group
+  /// it created, instead of creating it again (409), and the users
+  /// and permissions are set on it by that name. One the validation
+  /// refuses stays as declared, for CreateUserGroup to refuse.
+  #[test]
+  fn declared_names_are_the_stored_names() {
+    let declared = |name: &str| UserGroupToml {
+      name: name.to_string(),
+      everyone: false,
+      users: Vec::new(),
+      all: IndexMap::new(),
+      permissions: Vec::new(),
+    };
+    let names = declared_user_groups(vec![
+      declared(" ops "),
+      declared("\tdev team\n"),
+      declared("admins"),
+      declared("  "),
+      declared(" 5f1d7e9a0c3b2a1f4e6d8c7b "),
+    ])
+    .into_iter()
+    .map(|user_group| user_group.name)
+    .collect::<Vec<_>>();
+    assert_eq!(
+      names,
+      [
+        "ops",
+        "dev team",
+        "admins",
+        "  ",
+        " 5f1d7e9a0c3b2a1f4e6d8c7b "
+      ]
+    );
+    // The stored name of the first, as CreateUserGroup made it.
+    assert_eq!(validated_user_group_name(" ops ").unwrap(), names[0]);
   }
 }

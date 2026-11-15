@@ -1,5 +1,5 @@
 use std::{
-  collections::HashSet,
+  collections::{HashMap, HashSet},
   fs,
   path::{Path, PathBuf},
 };
@@ -8,6 +8,7 @@ use anyhow::{Context, anyhow};
 use formatting::{Color, bold, colored, format_serror, muted};
 use komodo_client::entities::{
   sync::SyncFileContents,
+  tag::Tag,
   toml::{ResourceToml, ResourcesToml},
   update::Log,
 };
@@ -15,6 +16,32 @@ use komodo_client::entities::{
 use crate::helpers::validations::{
   contained_path, read_capped_file_blocking,
 };
+
+/// The Sync's `match_tags` filter of the declared resources.
+///
+/// A declared tag may be a tag id or a name ([ResourceToml::tags]),
+/// so it is matched by the rule compute_deltas filters with
+/// ([super::include_resource_by_tags]: an id counts as its tag's
+/// name). Comparing the raw strings instead dropped a resource
+/// tagged by id at read time, while the current one still matched
+/// and was deleted as undeclared.
+#[derive(Clone, Copy)]
+pub struct MatchTags<'a> {
+  /// The tag names a resource must carry, all of them.
+  pub names: &'a [String],
+  /// Every tag by id, to read the declared tag ids as names.
+  pub id_to_tags: &'a HashMap<String, Tag>,
+}
+
+impl MatchTags<'_> {
+  pub fn includes(&self, resource_tags: &[String]) -> bool {
+    super::include_resource_by_tags(
+      resource_tags,
+      self.id_to_tags,
+      self.names,
+    )
+  }
+}
 
 /// Reads the resource files of a repo / files on host Sync at its
 /// `resource_path` (files and directories, relative to `root_path`).
@@ -24,7 +51,7 @@ use crate::helpers::validations::{
 pub fn read_resources(
   root_path: &Path,
   resource_path: &[String],
-  match_tags: &[String],
+  match_tags: MatchTags,
   logs: &mut Vec<Log>,
   files: &mut Vec<SyncFileContents>,
   file_errors: &mut Vec<SyncFileContents>,
@@ -161,7 +188,7 @@ fn read_resource_file(
   resource_path: Option<&Path>,
   // relative to resource path if provided, or root path.
   file_path: &Path,
-  match_tags: &[String],
+  match_tags: MatchTags,
   resources: &mut ResourcesToml,
   log: &mut String,
   files: &mut Vec<SyncFileContents>,
@@ -223,7 +250,7 @@ fn read_resources_directory(
   resource_path: &Path,
   // relative to resource path. start as empty path
   curr_path: &Path,
-  match_tags: &[String],
+  match_tags: MatchTags,
   resources: &mut ResourcesToml,
   log: &mut String,
   files: &mut Vec<SyncFileContents>,
@@ -331,7 +358,7 @@ fn is_toml(path: &Path) -> bool {
 pub fn extend_resources(
   resources: &mut ResourcesToml,
   more: ResourcesToml,
-  match_tags: &[String],
+  match_tags: MatchTags,
 ) {
   macro_rules! extend_filtered {
     ($($field:ident),* $(,)?) => {
@@ -360,13 +387,11 @@ pub fn extend_resources(
 
 fn filter_by_tag<T: Default>(
   resources: Vec<ResourceToml<T>>,
-  match_tags: &[String],
+  match_tags: MatchTags,
 ) -> Vec<ResourceToml<T>> {
   resources
     .into_iter()
-    .filter(|resource| {
-      match_tags.iter().all(|tag| resource.tags.contains(tag))
-    })
+    .filter(|resource| match_tags.includes(&resource.tags))
     .collect()
 }
 
@@ -416,10 +441,15 @@ mod tests {
 
     let (mut logs, mut files, mut file_errors) =
       (Vec::new(), Vec::new(), Vec::new());
+    let id_to_tags = HashMap::new();
+    let no_match_tags = MatchTags {
+      names: &[],
+      id_to_tags: &id_to_tags,
+    };
     let resources = read_resources(
       &root,
       &[String::from("resources")],
-      &[],
+      no_match_tags,
       &mut logs,
       &mut files,
       &mut file_errors,
@@ -459,10 +489,15 @@ mod tests {
 
     let (mut logs, mut files, mut file_errors) =
       (Vec::new(), Vec::new(), Vec::new());
+    let id_to_tags = HashMap::new();
+    let no_match_tags = MatchTags {
+      names: &[],
+      id_to_tags: &id_to_tags,
+    };
     let read = read_resources(
       &root,
       &[],
-      &[],
+      no_match_tags,
       &mut logs,
       &mut files,
       &mut file_errors,
@@ -501,10 +536,15 @@ mod tests {
 
     let (mut logs, mut files, mut file_errors) =
       (Vec::new(), Vec::new(), Vec::new());
+    let id_to_tags = HashMap::new();
+    let no_match_tags = MatchTags {
+      names: &[],
+      id_to_tags: &id_to_tags,
+    };
     let read = read_resources(
       &root,
       &[String::from("resources"), String::from("big.toml")],
-      &[],
+      no_match_tags,
       &mut logs,
       &mut files,
       &mut file_errors,
@@ -526,6 +566,102 @@ mod tests {
       assert!(error.contents.contains("big.toml"), "{error:?}");
       assert!(error.contents.contains("(1 MiB)"), "{error:?}");
     }
+
+    fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A resource whose `tags` name the matched tag by its id is read,
+  /// exactly as compute_deltas includes it (K3-2). Dropped at read
+  /// time, it was missing from the declared resources while the
+  /// current one still matched, so a deleting Sync deleted it as
+  /// undeclared (and without delete it was never updated).
+  #[test]
+  fn match_tags_keep_resources_tagged_by_id() {
+    use komodo_client::entities::deployment::Deployment;
+
+    use crate::sync::{ResourceSyncTrait, managed_declarations};
+
+    const PROD_ID: &str = "6560a1b2c3d4e5f6a7b8c9d0";
+    const UNKNOWN_ID: &str = "6560a1b2c3d4e5f6a7b8c9d1";
+    let root = std::env::temp_dir()
+      .join(format!("komodo-sync-tag-ids-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let declared = [
+      ("by-id", PROD_ID),
+      ("by-name", "prod"),
+      ("other", "dev"),
+      ("unknown-id", UNKNOWN_ID),
+    ];
+    let file = declared
+      .iter()
+      .map(|(name, tag)| {
+        format!(
+          "[[deployment]]\nname = \"{name}\"\ntags = [\"{tag}\"]\n"
+        )
+      })
+      .collect::<String>();
+    fs::write(root.join("resources.toml"), &file).unwrap();
+
+    let id_to_tags = HashMap::from([(
+      PROD_ID.to_string(),
+      Tag {
+        id: PROD_ID.to_string(),
+        name: String::from("prod"),
+        owner: String::new(),
+        color: Default::default(),
+      },
+    )]);
+    let names = [String::from("prod")];
+    let match_tags = MatchTags {
+      names: &names,
+      id_to_tags: &id_to_tags,
+    };
+    let (mut logs, mut files, mut file_errors) =
+      (Vec::new(), Vec::new(), Vec::new());
+    let read = read_resources(
+      &root,
+      &[String::from("resources.toml")],
+      match_tags,
+      &mut logs,
+      &mut files,
+      &mut file_errors,
+    )
+    .unwrap();
+    assert!(file_errors.is_empty(), "{file_errors:?}");
+
+    let read_names = read
+      .deployments
+      .iter()
+      .map(|d| d.name.as_str())
+      .collect::<Vec<_>>();
+    assert_eq!(read_names, ["by-id", "by-name"]);
+    // The read keeps what compute_deltas keeps, no more, no less.
+    let all = crate::sync::deserialize_resources_toml(&file).unwrap();
+    for deployment in &all.deployments {
+      let included = Deployment::include_resource_partial(
+        &deployment.name,
+        &deployment.config,
+        None,
+        None,
+        &deployment.tags,
+        &id_to_tags,
+        &names,
+      );
+      assert_eq!(
+        read_names.contains(&deployment.name.as_str()),
+        included,
+        "{}",
+        deployment.name
+      );
+    }
+    // And counts as declared for the empty delete refusal.
+    assert_eq!(managed_declarations(&Default::default(), &read), 2);
+
+    // The UI defined contents go through the same filter.
+    let mut ui_defined = ResourcesToml::default();
+    extend_resources(&mut ui_defined, all, match_tags);
+    assert_eq!(ui_defined.deployments.len(), 2);
 
     fs::remove_dir_all(&root).unwrap();
   }

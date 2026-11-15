@@ -12,6 +12,7 @@ use crate::{
     git_token_for, query::get_swarm_or_server, registry_token,
   },
   permission::get_check_permissions,
+  resource::contents::ensure_opened,
   variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
 
@@ -40,12 +41,20 @@ pub struct StackRun {
 /// Prepares a run of `stack` (see [StackRun]): fetches the git and
 /// registry tokens and interpolates the Stack and its linked Repo,
 /// unless they skip secret interpolation, pushing the
-/// interpolation logs to `logs`.
+/// interpolation logs to `logs`. Refuses an environment or compose
+/// file of either which failed to decrypt
+/// ([ensure_opened](crate::resource::contents::ensure_opened)),
+/// rather than writing its ciphertext on the host.
 pub async fn prepare_stack_run(
   stack: &mut Stack,
   mut repo: Option<&mut Repo>,
   logs: Option<&mut Vec<Log>>,
 ) -> anyhow::Result<StackRun> {
+  ensure_opened::<Stack>(&mut stack.config)?;
+  if let Some(repo) = repo.as_deref_mut() {
+    ensure_opened::<Repo>(&mut repo.config)?;
+  }
+
   let git_token = git_token_for(
     &stack.config.git_provider,
     &stack.config.git_account,

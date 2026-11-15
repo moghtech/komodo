@@ -33,15 +33,20 @@
 //! the rest of the (read only) view, but left in plaintext it would
 //! show outright wherever it is used.
 
-use std::any::Any;
+use std::{
+  any::Any,
+  collections::{HashMap, hash_map::Entry},
+};
 
 use database::encryption::REDACTED;
 use komodo_client::entities::{
+  ResourceTarget, ResourceTargetVariant,
   action::Action,
   alerter::Alerter,
   build::Build,
   builder::Builder,
   deployment::Deployment,
+  permission::PermissionLevel,
   procedure::Procedure,
   repo::Repo,
   server::Server,
@@ -60,8 +65,14 @@ use crate::{
     },
     mask::SecretMasker,
   },
+  permission::{ListPermits, load_list_permits},
   resource::{
-    KomodoResource, contents::open_info,
+    KomodoResource,
+    contents::{
+      config_contents_for_access, open_info,
+      partial_withheld_contents,
+    },
+    diff_texts,
     secrets::open_or_redact_config,
   },
   state::all_resources_cache,
@@ -71,9 +82,11 @@ use crate::{
 
 /// Opens the config secrets and the (encrypted) file contents for
 /// admins and users with Write on the Sync. Redacts the config
-/// secrets and masks the file contents ([mask_sync]) for everyone
-/// else, and removes the file contents for users without the Inspect
-/// permission on the Sync (see [crate::helpers::contents]).
+/// secrets and masks the file contents for everyone else, and
+/// removes the file contents for users without the Inspect
+/// permission on the Sync ([sync_contents_for_access], see
+/// [crate::helpers::contents]). The pending view is masked where it
+/// quotes a resource the user can't write ([sync_for_user]).
 pub async fn open_or_mask_sync_for_user(
   sync: &mut ResourceSync,
   user: &User,
@@ -83,17 +96,12 @@ pub async fn open_or_mask_sync_for_user(
   } else {
     user_file_contents_access::<ResourceSync>(user, &sync.id).await?
   };
-  let open = access == FileContentsAccess::Write;
   open_or_redact_config::<ResourceSync>(
     &sync.id,
     &mut sync.config,
-    open,
+    access == FileContentsAccess::Write,
   );
-  open_or_strip_sync_contents(sync, access);
-  if !open {
-    mask_sync(sync, &known_secrets().await?);
-  }
-  Ok(())
+  sync_for_user(sync, user, access, &mut SyncReads::default()).await
 }
 
 /// For full Sync lists: the same as [open_or_mask_sync_for_user] for
@@ -105,37 +113,196 @@ pub async fn mask_sync_list_for_user(
   if syncs.is_empty() {
     return Ok(());
   }
+  let mut reads = SyncReads::default();
   if user.admin {
     for sync in syncs {
-      open_or_strip_sync_contents(sync, FileContentsAccess::Write);
+      sync_for_user(
+        sync,
+        user,
+        FileContentsAccess::Write,
+        &mut reads,
+      )
+      .await?;
     }
     return Ok(());
   }
-  let known = known_secrets().await?;
   let mut permits =
     FileContentsPermits::load::<ResourceSync>(user).await?;
   for sync in syncs {
     let access = permits.access::<ResourceSync>(sync).await?;
-    open_or_strip_sync_contents(sync, access);
-    if access != FileContentsAccess::Write {
-      mask_sync(sync, &known);
+    sync_for_user(sync, user, access, &mut reads).await?;
+  }
+  Ok(())
+}
+
+/// What the reads of one or more Syncs load once, on first use: the
+/// secrets Core knows, the masker of the config contents, and the
+/// user's Write permits on each resource type a pending view quotes.
+#[derive(Default)]
+pub struct SyncReads {
+  known: Option<Vec<String>>,
+  masker: Option<SecretMasker>,
+  write: HashMap<ResourceTargetVariant, ListPermits>,
+}
+
+/// The (encrypted) Sync for a user with `access` on it: its files
+/// ([sync_contents_for_access]), its config contents
+/// ([config_contents_for_access], as every resource's) and its
+/// pending view ([mask_pending_view_for_user]).
+async fn sync_for_user(
+  sync: &mut ResourceSync,
+  user: &User,
+  access: FileContentsAccess,
+  reads: &mut SyncReads,
+) -> anyhow::Result<()> {
+  let write = access == FileContentsAccess::Write;
+  sync_contents_for_access(sync, access, &mut reads.known).await?;
+  config_contents_for_access::<ResourceSync>(
+    &mut sync.config,
+    write,
+    &mut reads.masker,
+  )
+  .await?;
+  mask_pending_view_for_user(sync, user, write, reads).await
+}
+
+/// The (encrypted) Sync file contents for a user with `access`, what
+/// GetResourceSync and ListFullResourceSyncs return: opened for Write
+/// and Inspect, removed for anyone else, and without Write masked
+/// ([mask_sync]: the contents, the remote errors and the pending
+/// view). The (encrypted) pending view is opened for everyone. The
+/// secrets Core knows are loaded on first use into `known`, so a list
+/// loads them once, and only when a Sync needs them.
+pub async fn sync_contents_for_access(
+  sync: &mut ResourceSync,
+  access: FileContentsAccess,
+  known: &mut Option<Vec<String>>,
+) -> anyhow::Result<()> {
+  if access == FileContentsAccess::None {
+    strip_sync_info_contents(&mut sync.info)
+  }
+  // The files (if kept) and the pending view (stored encrypted too,
+  // it quotes the configs a run would change).
+  open_info::<ResourceSync>(&sync.id, &mut sync.info);
+  if access != FileContentsAccess::Write {
+    let known = match known {
+      Some(known) => known,
+      None => known.insert(known_secrets().await?),
+    };
+    mask_sync(sync, known);
+  }
+  Ok(())
+}
+
+/// Masks the (opened) pending resource diffs which quote the config
+/// of a resource the user can't write, as the user is returned that
+/// resource's config contents ([mask_config]): the diffs of an
+/// existing resource the user lacks Write on, and without Write on
+/// the Sync every diff (a new resource's config comes from the sync
+/// files). Admins see them as they are. The Variable diffs are left as
+/// they are: secret values are redacted there for everyone, and the
+/// other values are readable by every user.
+///
+/// [mask_config]: crate::resource::contents::mask_config
+pub async fn mask_pending_view_for_user(
+  sync: &mut ResourceSync,
+  user: &User,
+  sync_write: bool,
+  reads: &mut SyncReads,
+) -> anyhow::Result<()> {
+  if user.admin || sync.info.resource_updates.is_empty() {
+    return Ok(());
+  }
+  let all = all_resources_cache().load();
+  for diff in &mut sync.info.resource_updates {
+    let plain = sync_write
+      && match diff.target.extract_variant_id() {
+        (_, id) if id.is_empty() => true,
+        _ => {
+          user_can_write_target(
+            user,
+            &diff.target,
+            &all,
+            &mut reads.write,
+          )
+          .await?
+        }
+      };
+    if plain {
+      continue;
+    }
+    let masker = match &mut reads.masker {
+      Some(masker) => masker,
+      None => reads.masker.insert(SecretMasker::load().await?),
+    };
+    for text in diff_texts(&mut diff.data) {
+      *text = masker.mask(text);
     }
   }
   Ok(())
 }
 
-/// Opens the stored (encrypted) file contents for a user who may see
-/// them, and removes them for one who may not.
-fn open_or_strip_sync_contents(
-  sync: &mut ResourceSync,
-  access: FileContentsAccess,
-) {
-  match access {
-    FileContentsAccess::Write | FileContentsAccess::Inspect => {
-      open_info::<ResourceSync>(&sync.id, &mut sync.info)
+/// Whether the user can write the resource (found in the all
+/// resources cache, `all`), with the permits loaded once per type.
+async fn user_can_write_target(
+  user: &User,
+  target: &ResourceTarget,
+  all: &AllResourcesById,
+  permits: &mut HashMap<ResourceTargetVariant, ListPermits>,
+) -> anyhow::Result<bool> {
+  async fn can_write<T: KomodoResource>(
+    user: &User,
+    id: &str,
+    all: &AllResourcesById,
+    permits: &mut HashMap<ResourceTargetVariant, ListPermits>,
+  ) -> anyhow::Result<bool> {
+    // Gone since the view was computed: nothing to show it to.
+    let Some(resource) = T::cached(all).get(id) else {
+      return Ok(false);
+    };
+    let permits = match permits.entry(T::resource_type()) {
+      Entry::Occupied(entry) => entry.into_mut(),
+      Entry::Vacant(entry) => entry.insert(
+        load_list_permits::<T>(user, PermissionLevel::Write.into())
+          .await?,
+      ),
+    };
+    permits.permitted::<T>(resource).await
+  }
+  match target {
+    ResourceTarget::System(_) => Ok(false),
+    ResourceTarget::Server(id) => {
+      can_write::<Server>(user, id, all, permits).await
     }
-    FileContentsAccess::None => {
-      strip_sync_info_contents(&mut sync.info)
+    ResourceTarget::Swarm(id) => {
+      can_write::<Swarm>(user, id, all, permits).await
+    }
+    ResourceTarget::Stack(id) => {
+      can_write::<Stack>(user, id, all, permits).await
+    }
+    ResourceTarget::Deployment(id) => {
+      can_write::<Deployment>(user, id, all, permits).await
+    }
+    ResourceTarget::Build(id) => {
+      can_write::<Build>(user, id, all, permits).await
+    }
+    ResourceTarget::Repo(id) => {
+      can_write::<Repo>(user, id, all, permits).await
+    }
+    ResourceTarget::Procedure(id) => {
+      can_write::<Procedure>(user, id, all, permits).await
+    }
+    ResourceTarget::Action(id) => {
+      can_write::<Action>(user, id, all, permits).await
+    }
+    ResourceTarget::Builder(id) => {
+      can_write::<Builder>(user, id, all, permits).await
+    }
+    ResourceTarget::Alerter(id) => {
+      can_write::<Alerter>(user, id, all, permits).await
+    }
+    ResourceTarget::ResourceSync(id) => {
+      can_write::<ResourceSync>(user, id, all, permits).await
     }
   }
 }
@@ -345,6 +512,12 @@ pub fn secrets_in_resources_toml(
             .into_iter()
             .map(|(_, value)| std::mem::take(value)),
           );
+          // A Build's secret args, withheld like a secret.
+          secrets.extend(
+            partial_withheld_contents::<$Type>(&mut resource.config)
+              .into_iter()
+              .map(|(_, value)| std::mem::take(value)),
+          );
         }
       )*
     };
@@ -375,8 +548,9 @@ pub fn secrets_in_resources_toml(
 
 #[cfg(test)]
 mod tests {
-  use komodo_client::entities::sync::{
-    ResourceDiff, SyncFileContents,
+  use komodo_client::entities::{
+    ResourceTarget,
+    sync::{ResourceDiff, SyncFileContents},
   };
 
   use crate::resource::secrets::seal_config;
@@ -543,6 +717,10 @@ services:
     image: nginx
 """
 
+[[build]]
+name = "build"
+config.secret_args = "NPM_TOKEN=npm-secret-arg"
+
 [[alerter]]
 name = "alerter"
 config.endpoint.type = "Slack"
@@ -572,9 +750,12 @@ value = "not-a-secret"
     found.sort();
     // The Server / Url Builder `passkey` was removed in v2.4: a file
     // which still sets it parses, and it is no longer a secret field.
+    // A Build's secret args are masked like a secret (D-K3), each
+    // line of them too (as parsed: one per line).
     assert_eq!(
       found,
       strings(&[
+        "NPM_TOKEN=npm-secret-arg\n",
         "https://hooks.slack.com/services/xyz",
         "repo-webhook",
         "stack-webhook",
@@ -679,6 +860,218 @@ value = "not-a-secret"
     assert_eq!(
       sync.config.file_contents,
       format!("[[variable]\nvalue = \"declared-secret\" {REDACTED}")
+    );
+  }
+
+  /// K2-10: what GetResourceSync / ListFullResourceSyncs return of
+  /// the (sealed) cached sync files, by access: opened for Write,
+  /// opened and masked for Inspect, removed for anyone else; the
+  /// config contents and the pending view masked without Write.
+  #[tokio::test]
+  async fn sync_contents_by_access() {
+    crate::encryption::init_test_keys();
+    let id = "65f0c0ffee65f0c0ffee65f2";
+    let contents = "[[variable]]\nname = \"DECLARED\"\nvalue = \"declared-secret\"\nis_secret = true\n".to_string();
+    let mut sync = ResourceSync {
+      id: id.to_string(),
+      ..Default::default()
+    };
+    sync.config.file_contents = contents.clone();
+    sync.info.remote_contents = vec![SyncFileContents {
+      resource_path: String::new(),
+      path: String::from("sync.toml"),
+      contents: contents.clone(),
+    }];
+    sync.info.pending_error = Some(String::from("known-secret"));
+    // The pending view, stored encrypted too (K10-1).
+    sync.info.resource_updates = vec![ResourceDiff {
+      target: ResourceTarget::Stack(String::from("stack-id")),
+      data: DiffData::Update {
+        proposed: String::from(
+          "environment = \"TOKEN=known-secret\"",
+        ),
+        current: String::from("environment = \"TOKEN=old\""),
+      },
+    }];
+    sync.info.variable_updates = vec![DiffData::Create {
+      name: String::from("VAR"),
+      proposed: String::from("value = \"plain\""),
+    }];
+    let plain = sync.clone();
+    crate::resource::contents::seal_info::<ResourceSync>(
+      id,
+      &mut sync.info,
+    )
+    .unwrap();
+    let sealed = sync;
+    // Nothing of the pending view is stored in plaintext.
+    let stored = serde_json::to_string(&sealed.info).unwrap();
+    for text in ["TOKEN=", "known-secret", "value = "] {
+      assert!(!stored.contains(text), "{text}: {stored}");
+    }
+    let leaks = |sync: &ResourceSync| {
+      let json = serde_json::to_string(sync).unwrap();
+      json.contains("declared-secret")
+        || json.contains("known-secret")
+    };
+    // Loaded already: no database needed.
+    let known = || Some(strings(&["known-secret"]));
+
+    let mut sync = sealed.clone();
+    sync_contents_for_access(
+      &mut sync,
+      FileContentsAccess::Write,
+      &mut None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      serde_json::to_value(&sync).unwrap(),
+      serde_json::to_value(&plain).unwrap()
+    );
+
+    let mut sync = sealed.clone();
+    sync_contents_for_access(
+      &mut sync,
+      FileContentsAccess::Inspect,
+      &mut known(),
+    )
+    .await
+    .unwrap();
+    let masked = format!(
+      "[[variable]]\nname = \"DECLARED\"\nvalue = \"{REDACTED}\"\nis_secret = true\n"
+    );
+    assert_eq!(sync.info.remote_contents[0].contents, masked);
+    assert_eq!(sync.config.file_contents, masked);
+    assert_eq!(sync.info.pending_error.as_deref(), Some(REDACTED));
+    assert!(!leaks(&sync));
+
+    let mut sync = sealed.clone();
+    sync_contents_for_access(
+      &mut sync,
+      FileContentsAccess::None,
+      &mut known(),
+    )
+    .await
+    .unwrap();
+    assert!(sync.info.remote_contents.is_empty());
+    assert!(sync.info.remote_errors.is_empty());
+    assert_eq!(sync.config.file_contents, masked);
+    assert_eq!(sync.info.pending_error.as_deref(), Some(REDACTED));
+    assert!(!leaks(&sync));
+    // The pending view is opened (then masked) without the files too.
+    assert_eq!(
+      serde_json::to_value(&sync.info.resource_updates).unwrap(),
+      serde_json::json!([{
+        "target": { "type": "Stack", "id": "stack-id" },
+        "data": { "type": "Update", "data": {
+          "proposed": format!("environment = \"TOKEN={REDACTED}\""),
+          "current": "environment = \"TOKEN=old\"",
+        } },
+      }])
+    );
+    assert_eq!(
+      serde_json::to_value(&sync.info.variable_updates).unwrap(),
+      serde_json::to_value(&plain.info.variable_updates).unwrap()
+    );
+  }
+
+  /// D-K3: the pending resource diffs are masked where they quote a
+  /// resource the user can't write: every diff without Write on the
+  /// Sync, an existing resource's without Write on it (one gone from
+  /// the resources is masked too); a new resource's (from the sync
+  /// files) is as it is with Write on the Sync. Admins see them all.
+  #[tokio::test]
+  async fn pending_diffs_are_masked_without_write_on_their_target() {
+    let diffs = || {
+      vec![
+        ResourceDiff {
+          target: ResourceTarget::Deployment(String::new()),
+          data: DiffData::Create {
+            name: String::from("new"),
+            proposed: String::from("environment = \"DB=hunter2\""),
+          },
+        },
+        ResourceDiff {
+          target: ResourceTarget::Stack(String::from(
+            "65f0c0ffee65f0c0ffee65ff",
+          )),
+          data: DiffData::Update {
+            proposed: String::from("environment = \"DB=hunter2\""),
+            current: String::from("environment = \"DB=old\""),
+          },
+        },
+      ]
+    };
+    let sync = || ResourceSync {
+      info: komodo_client::entities::sync::ResourceSyncInfo {
+        resource_updates: diffs(),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    // Loaded already: no database needed.
+    let reads = || SyncReads {
+      masker: Some(SecretMasker::new(
+        &[(String::from("DB"), String::from("hunter2"))].into(),
+      )),
+      ..Default::default()
+    };
+    let texts = |sync: &mut ResourceSync| {
+      sync
+        .info
+        .resource_updates
+        .iter_mut()
+        .flat_map(|diff| {
+          diff_texts(&mut diff.data).map(|text| text.clone())
+        })
+        .collect::<Vec<_>>()
+    };
+    let plain = texts(&mut sync());
+    let masked = plain
+      .iter()
+      .map(|text| text.replace("hunter2", "<DB>"))
+      .collect::<Vec<_>>();
+    let admin = User {
+      admin: true,
+      ..Default::default()
+    };
+    let user = User::default();
+
+    let mut viewed = sync();
+    mask_pending_view_for_user(
+      &mut viewed,
+      &admin,
+      false,
+      &mut reads(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(texts(&mut viewed), plain);
+
+    let mut viewed = sync();
+    mask_pending_view_for_user(
+      &mut viewed,
+      &user,
+      false,
+      &mut reads(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(texts(&mut viewed), masked);
+
+    let mut viewed = sync();
+    mask_pending_view_for_user(
+      &mut viewed,
+      &user,
+      true,
+      &mut reads(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      texts(&mut viewed),
+      [plain[0].clone(), masked[1].clone(), masked[2].clone()]
     );
   }
 }

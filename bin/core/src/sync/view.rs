@@ -114,3 +114,48 @@ fn redacted_toml<R: ResourceSyncTrait>(
   secrets::redact_partial_config::<R>(&mut resource.config);
   resource
 }
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::{
+    build::{Build, BuildConfig},
+    resource::Resource,
+  };
+
+  use database::encryption::REDACTED;
+
+  use super::*;
+
+  /// The stored pending view quotes a Build's config with its secret
+  /// args redacted like its webhook secret, on both sides of a diff.
+  #[test]
+  fn pending_view_redacts_the_secret_args() {
+    let build = Resource::<BuildConfig, _> {
+      config: BuildConfig {
+        secret_args: String::from("TOKEN=hunter2"),
+        webhook_secret: String::from("hook"),
+        dockerfile: String::from("FROM alpine"),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let current = redacted::<Build>(&build);
+    assert_eq!(current.config.secret_args, REDACTED);
+    assert_eq!(current.config.webhook_secret, REDACTED);
+    assert_eq!(current.config.dockerfile, "FROM alpine");
+    let proposed = ResourceToml {
+      name: String::from("build"),
+      description: String::new(),
+      template: false,
+      tags: Vec::new(),
+      deploy: false,
+      after: Vec::new(),
+      config: build.config.clone().into(),
+    };
+    let proposed = redacted_toml::<Build>(&proposed);
+    assert_eq!(
+      proposed.config.secret_args.as_deref(),
+      Some(REDACTED)
+    );
+  }
+}

@@ -1,7 +1,9 @@
 //! Masks secret values in the Stack file contents on the Stack info
 //! (`deployed_contents`, `remote_contents`, `remote_errors`,
-//! `deployed_config`), and in the UI defined `config.file_contents`,
-//! for users without Write on the Stack.
+//! `deployed_config`) for users without Write on the Stack. The UI
+//! defined `config.file_contents` and the environment are masked like
+//! every resource's config contents
+//! ([crate::resource::contents::mask_config]).
 //!
 //! The files can hold secrets in plaintext: the compose file Komodo
 //! writes for a UI defined Stack, the env file Komodo writes (when it
@@ -12,8 +14,7 @@
 //!
 //! The contents are stored encrypted ([crate::resource::contents]),
 //! opened when a Stack is returned to a user who may see them, and
-//! masked for one without Write (see [mask_stack_for_user],
-//! [mask_stack_list_for_user]). Users with Write see (and edit, then
+//! masked for one without Write (see [stack_contents_for_access]). Users with Write see (and edit, then
 //! write back with WriteStackFileContents) the real files, and
 //! DeployStackIfChanged and the Sync deploy check compare the real
 //! deployed contents with the real remote contents.
@@ -22,7 +23,9 @@
 //! 'Compose Config' log of a deploy, the whole resolved compose
 //! config) are masked before they are stored on the Update, which
 //! every user with Read on the Stack can see (see
-//! [crate::helpers::mask::mask_logs]).
+//! [crate::helpers::mask::mask_logs]); the ones quoting file contents
+//! are hidden from users without Write or Inspect when read
+//! ([crate::helpers::update::mask_update_for_access]).
 //!
 //! Masking replaces the secret values Core knows now. After a secret
 //! is rotated, contents still holding the old value (the deployed
@@ -51,7 +54,8 @@ use crate::{
 
 /// Opens the Stack file contents for an api response: as they are
 /// for admins and users with Write on the Stack, masked for a user
-/// with Inspect, and removed for a user with neither.
+/// with Inspect, and removed for a user with neither
+/// ([stack_contents_for_access]).
 pub async fn mask_stack_for_user(
   stack: &mut Stack,
   user: &User,
@@ -61,13 +65,7 @@ pub async fn mask_stack_for_user(
   } else {
     user_file_contents_access::<Stack>(user, &stack.id).await?
   };
-  if access == FileContentsAccess::Write {
-    open_info::<Stack>(&stack.id, &mut stack.info);
-    return Ok(());
-  }
-  let masker = SecretMasker::load().await?;
-  mask_stack_contents(&masker, stack, access);
-  Ok(())
+  stack_contents_for_access(stack, access, &mut None).await
 }
 
 /// For full Stack lists: the same as [mask_stack_for_user], with the
@@ -79,45 +77,56 @@ pub async fn mask_stack_list_for_user(
   if stacks.is_empty() {
     return Ok(());
   }
+  let mut masker = None;
   if user.admin {
     for stack in stacks {
-      open_info::<Stack>(&stack.id, &mut stack.info);
+      stack_contents_for_access(
+        stack,
+        FileContentsAccess::Write,
+        &mut masker,
+      )
+      .await?;
     }
     return Ok(());
   }
-  let masker = SecretMasker::load().await?;
   let mut permits = FileContentsPermits::load::<Stack>(user).await?;
   for stack in stacks {
     let access = permits.access::<Stack>(stack).await?;
-    if access == FileContentsAccess::Write {
-      open_info::<Stack>(&stack.id, &mut stack.info);
-    } else {
-      mask_stack_contents(&masker, stack, access);
-    }
+    stack_contents_for_access(stack, access, &mut masker).await?;
   }
   Ok(())
 }
 
-/// Opens and masks (with Inspect) or removes (without) the contents
-/// on the info, and masks the `config.file_contents`, which a user
-/// with Write could send back in an update.
-fn mask_stack_contents(
-  masker: &SecretMasker,
+/// The (encrypted) Stack info contents for a user with `access`, what
+/// GetStack and ListFullStacks return: for Write opened; for Inspect
+/// opened and masked; for anyone else removed. The config contents
+/// (the environment and `config.file_contents`) are masked without
+/// Write by the generic helper
+/// ([crate::resource::contents::config_contents_for_access]). The
+/// masker is loaded on first use into `masker`, so a list loads it
+/// once, and only when a Stack needs it.
+pub async fn stack_contents_for_access(
   stack: &mut Stack,
   access: FileContentsAccess,
-) {
+  masker: &mut Option<SecretMasker>,
+) -> anyhow::Result<()> {
   match access {
-    FileContentsAccess::Write => return,
+    FileContentsAccess::Write => {
+      open_info::<Stack>(&stack.id, &mut stack.info)
+    }
     FileContentsAccess::Inspect => {
       open_info::<Stack>(&stack.id, &mut stack.info);
-      mask_stack_info(masker, &mut stack.info)
+      let masker = match masker {
+        Some(masker) => masker,
+        None => masker.insert(SecretMasker::load().await?),
+      };
+      mask_stack_info(masker, &mut stack.info);
     }
     FileContentsAccess::None => {
       strip_stack_info_contents(&mut stack.info)
     }
   }
-  stack.config.file_contents =
-    masker.mask(&stack.config.file_contents);
+  Ok(())
 }
 
 /// Masks the file contents on the Stack info,
@@ -185,5 +194,98 @@ mod tests {
       info.deployed_config.unwrap(),
       "DB_PASSWORD: <DB_PASSWORD>\n"
     );
+  }
+
+  /// K2-10: what GetStack / ListFullStacks return of the (sealed)
+  /// cached contents, by access: opened for Write, opened and masked
+  /// for Inspect, removed for anyone else; the config contents
+  /// masked without Write.
+  #[tokio::test]
+  async fn stack_contents_by_access() {
+    crate::encryption::init_test_keys();
+    let id = "65f0c0ffee65f0c0ffee65f1";
+    let file = |path: &str| FileContents {
+      path: path.to_string(),
+      contents: String::from("DB_PASSWORD=hunter2\n"),
+    };
+    let info = || StackInfo {
+      deployed_contents: Some(vec![file("compose.yaml")]),
+      remote_contents: Some(vec![StackRemoteFileContents {
+        path: String::from(".env"),
+        contents: String::from("DB_PASSWORD=hunter2\n"),
+        ..Default::default()
+      }]),
+      remote_errors: Some(vec![file("bad.yaml")]),
+      deployed_config: Some(String::from("DB_PASSWORD: hunter2\n")),
+      ..Default::default()
+    };
+    let mut sealed = Stack {
+      id: id.to_string(),
+      info: info(),
+      ..Default::default()
+    };
+    sealed.config.file_contents =
+      String::from("DB_PASSWORD=hunter2\n");
+    crate::resource::contents::seal_info::<Stack>(
+      id,
+      &mut sealed.info,
+    )
+    .unwrap();
+    let json = |info: &StackInfo| serde_json::to_value(info).unwrap();
+    let leaks = |stack: &Stack| {
+      serde_json::to_string(stack).unwrap().contains("hunter2")
+    };
+    // Loaded already: no database needed.
+    let loaded = || Some(masker(&[("DB_PASSWORD", "hunter2")]));
+
+    // What GetStack does: the info by access, the config contents
+    // masked without Write.
+    async fn respond(
+      stack: &mut Stack,
+      access: FileContentsAccess,
+      masker: &mut Option<SecretMasker>,
+    ) {
+      stack_contents_for_access(stack, access, masker)
+        .await
+        .unwrap();
+      crate::resource::contents::config_contents_for_access::<Stack>(
+        &mut stack.config,
+        access == FileContentsAccess::Write,
+        masker,
+      )
+      .await
+      .unwrap();
+    }
+
+    let mut stack = sealed.clone();
+    respond(&mut stack, FileContentsAccess::Write, &mut None).await;
+    assert_eq!(json(&stack.info), json(&info()));
+    assert_eq!(stack.config.file_contents, "DB_PASSWORD=hunter2\n");
+
+    let mut stack = sealed.clone();
+    respond(&mut stack, FileContentsAccess::Inspect, &mut loaded())
+      .await;
+    let mut masked = info();
+    mask_stack_info(&loaded().unwrap(), &mut masked);
+    assert_eq!(json(&stack.info), json(&masked));
+    assert_eq!(
+      stack.config.file_contents,
+      "DB_PASSWORD=<DB_PASSWORD>\n"
+    );
+    assert!(!leaks(&stack));
+
+    let mut stack = sealed.clone();
+    respond(&mut stack, FileContentsAccess::None, &mut loaded())
+      .await;
+    let mut stripped = sealed.info.clone();
+    strip_stack_info_contents(&mut stripped);
+    assert_eq!(json(&stack.info), json(&stripped));
+    assert!(stack.info.deployed_contents.is_none());
+    assert!(stack.info.deployed_config.is_none());
+    assert_eq!(
+      stack.config.file_contents,
+      "DB_PASSWORD=<DB_PASSWORD>\n"
+    );
+    assert!(!leaks(&stack));
   }
 }

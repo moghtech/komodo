@@ -20,7 +20,8 @@ use komodo_client::{
     },
   },
   entities::{
-    ResourceTarget,
+    ResourceTarget, ResourceTargetVariant,
+    alert::{Alert, AlertDataVariant},
     builder::{PartialBuilderConfig, PartialServerBuilderConfig},
     deployment::{Deployment, DeploymentInfo},
     komodo_timestamp,
@@ -259,42 +260,41 @@ async fn open_alert_cleanup() {
     return;
   };
   let futures = alerts.into_iter().map(|alert| async move {
-    match alert.target {
-      ResourceTarget::Server(id) => {
-        target_gone::<Server>(&id)
-          .await
-          .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
+    let (variant, id) = monitored_alert_target(&alert)?;
+    let gone = match variant {
+      ResourceTargetVariant::Server => {
+        target_gone::<Server>(id).await
       }
-      ResourceTarget::ResourceSync(id) => {
-        target_gone::<ResourceSync>(&id)
-          .await
-          .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
-      }
-      ResourceTarget::Swarm(id) => {
-        target_gone::<Swarm>(&id)
-          .await
-          .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
-      }
+      ResourceTargetVariant::Swarm => target_gone::<Swarm>(id).await,
       // Their unhealthy alerts stay open while still unhealthy.
-      ResourceTarget::Stack(id) => {
-        target_gone::<Stack>(&id)
-          .await
-          .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
+      ResourceTargetVariant::Stack => target_gone::<Stack>(id).await,
+      ResourceTargetVariant::Deployment => {
+        target_gone::<Deployment>(id).await
       }
-      ResourceTarget::Deployment(id) => {
-        target_gone::<Deployment>(&id)
-          .await
-          .then(|| ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok()).flatten()
+      ResourceTargetVariant::ResourceSync => {
+        target_gone::<ResourceSync>(id).await
       }
-      // No other resources should have open alerts.
-      _ => ObjectId::from_str(&alert.id).inspect_err(|e| warn!("failed to clean up alert - id is invalid ObjectId | {e:?}")).ok(),
+      _ => false,
+    };
+    if !gone {
+      return None;
     }
+    ObjectId::from_str(&alert.id)
+      .inspect_err(|e| {
+        warn!(
+          "failed to clean up alert - id is invalid ObjectId | {e:?}"
+        )
+      })
+      .ok()
   });
   let to_update_ids = join_all(futures)
     .await
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
+  if to_update_ids.is_empty() {
+    return;
+  }
   if let Err(e) = db
     .alerts
     .update_many(
@@ -310,6 +310,47 @@ async fn open_alert_cleanup() {
       "failed to clean up invalid open alerts on startup | {e:#}"
     )
   }
+}
+
+/// The resource of an open alert of a kind the monitoring derives
+/// again (the Server / Swarm / Stack / Deployment states, the pending
+/// updates of a Resource Sync): the startup cleanup resolves it when
+/// that resource is gone, as nothing would resolve it then. None for
+/// every other open alert, which is left open: eg. a failed AWS
+/// builder termination, kept open until an admin closes it, as the
+/// instance may still run (and be billed).
+fn monitored_alert_target(
+  alert: &Alert,
+) -> Option<(ResourceTargetVariant, &str)> {
+  use AlertDataVariant::*;
+  let monitored = match AlertDataVariant::from(&alert.data) {
+    ServerUnreachable
+    | ServerCpu
+    | ServerMem
+    | ServerDisk
+    | ServerVersionMismatch => ResourceTargetVariant::Server,
+    SwarmUnhealthy => ResourceTargetVariant::Swarm,
+    StackStateChange
+    | StackUnhealthy
+    | StackImageUpdateAvailable
+    | StackAutoUpdated => ResourceTargetVariant::Stack,
+    ContainerStateChange
+    | ContainerUnhealthy
+    | DeploymentImageUpdateAvailable
+    | DeploymentAutoUpdated => ResourceTargetVariant::Deployment,
+    ResourceSyncPendingUpdates => ResourceTargetVariant::ResourceSync,
+    None
+    | Test
+    | AwsBuilderTerminationFailed
+    | BuildFailed
+    | RepoBuildFailed
+    | ProcedureFailed
+    | ActionFailed
+    | ScheduleRun
+    | Custom => return Option::None,
+  };
+  let (variant, id) = alert.target.extract_variant_id();
+  (variant == monitored).then_some((variant, id.as_str()))
 }
 
 /// Whether the target of an open alert no longer exists. A failed
@@ -844,7 +885,91 @@ async fn v2_init_missing_resource_info() {
 
 #[cfg(test)]
 mod tests {
+  use komodo_client::entities::alert::AlertData;
+
   use super::*;
+
+  /// K4-1: the startup cleanup resolves only the open alerts the
+  /// monitoring derives again, once their resource is gone; a failed
+  /// AWS builder termination (on the System target) stays open.
+  #[test]
+  fn only_monitored_alerts_are_cleaned_up_on_startup() {
+    let alert = |target: ResourceTarget, data: AlertData| Alert {
+      target,
+      data,
+      ..Default::default()
+    };
+    let server = || ResourceTarget::Server(String::from("server-1"));
+    let unreachable = || AlertData::ServerUnreachable {
+      id: String::from("server-1"),
+      name: String::from("web-1"),
+      region: None,
+      err: None,
+    };
+    assert_eq!(
+      monitored_alert_target(&alert(server(), unreachable())),
+      Some((ResourceTargetVariant::Server, "server-1"))
+    );
+    assert_eq!(
+      monitored_alert_target(&alert(
+        ResourceTarget::Stack(String::from("stack-1")),
+        AlertData::StackUnhealthy {
+          id: String::from("stack-1"),
+          name: String::from("app"),
+          server_id: None,
+          server_name: None,
+          swarm_id: None,
+          swarm_name: None,
+          services: Vec::new(),
+        },
+      )),
+      Some((ResourceTargetVariant::Stack, "stack-1"))
+    );
+    assert_eq!(
+      monitored_alert_target(&alert(
+        ResourceTarget::ResourceSync(String::from("sync-1")),
+        AlertData::ResourceSyncPendingUpdates {
+          id: String::from("sync-1"),
+          name: String::from("sync"),
+        },
+      )),
+      Some((ResourceTargetVariant::ResourceSync, "sync-1"))
+    );
+    // Kept open whatever the target: never re-derived.
+    let termination = || AlertData::AwsBuilderTerminationFailed {
+      instance_id: String::from("i-0123"),
+      message: String::from("UnauthorizedOperation"),
+    };
+    assert_eq!(
+      monitored_alert_target(&alert(
+        ResourceTarget::system(),
+        termination()
+      )),
+      None
+    );
+    assert_eq!(
+      monitored_alert_target(&alert(server(), termination())),
+      None
+    );
+    assert_eq!(
+      monitored_alert_target(&alert(
+        ResourceTarget::Build(String::from("build-1")),
+        AlertData::Custom {
+          message: String::from("custom"),
+          details: String::new(),
+        },
+      )),
+      None
+    );
+    // A monitored kind on a target it isn't about is left alone too.
+    assert_eq!(
+      monitored_alert_target(&alert(
+        ResourceTarget::system(),
+        unreachable()
+      )),
+      None
+    );
+  }
 
   #[tokio::test]
   async fn the_example_init_admin_password_is_recognized() {
