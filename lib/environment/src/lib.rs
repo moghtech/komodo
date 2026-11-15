@@ -24,25 +24,25 @@ pub const WRITTEN_BY_KOMODO: &str = "# Written by Komodo from the configured env
 ///
 /// With an empty `environment`, nothing is written, and an env file
 /// already at the path is used as it is: one committed in the repo,
-/// or written on the host by the user (Files on Server mode).
-/// Except, outside Files on Server mode, one Komodo itself wrote on
-/// an earlier run ([WRITTEN_BY_KOMODO]): an untracked file survives
-/// a git pull, and the run directory of a UI defined Stack is never
-/// cleaned, so it would keep deploying the variables just removed,
-/// and override the additional env files with them. It is removed
-/// and not used.
+/// or written on the host by the user (Files on Server mode). Except
+/// one Komodo itself wrote on an earlier run ([WRITTEN_BY_KOMODO]),
+/// in every mode: an untracked file survives a git pull, and neither
+/// the run directory of a UI defined Stack nor the folder of a Files
+/// on Server Stack is ever cleaned, so it would keep deploying the
+/// variables just removed (secret values included), and override the
+/// additional env files with them. It is removed and not used
+/// (K3-4: Files on Server Stacks kept and used it).
 pub async fn write_env_file(
   environment: &[EnvironmentVar],
   folder: &Path,
   env_file_path: &str,
-  files_on_host: bool,
   logs: &mut Vec<Log>,
 ) -> Option<PathBuf> {
   let env_file_path =
     folder.join(env_file_path).components().collect::<PathBuf>();
 
   if environment.is_empty() {
-    return existing_env_file(env_file_path, files_on_host, logs);
+    return existing_env_file(env_file_path, logs);
   }
 
   if let Err(e) = mogh_secret_file::write_async(
@@ -89,15 +89,15 @@ fn env_file_contents(environment: &[EnvironmentVar]) -> String {
 /// see [write_env_file].
 fn existing_env_file(
   env_file_path: PathBuf,
-  files_on_host: bool,
   logs: &mut Vec<Log>,
 ) -> Option<PathBuf> {
   if !env_file_path.is_file() {
     return None;
   }
   // A file the user keeps there (committed in the repo, or written
-  // on the host in Files on Server mode) is used.
-  if files_on_host || !written_by_komodo(&env_file_path) {
+  // on the host in Files on Server mode) is used. One with Komodo's
+  // marker line is Komodo's, whatever the mode.
+  if !written_by_komodo(&env_file_path) {
     return Some(env_file_path);
   }
   match std::fs::remove_file(&env_file_path) {
@@ -204,10 +204,7 @@ mod tests {
 
     // Not used, Komodo's own file is removed.
     let mut logs = Vec::new();
-    assert_eq!(
-      existing_env_file(written.clone(), false, &mut logs),
-      None
-    );
+    assert_eq!(existing_env_file(written.clone(), &mut logs), None);
     assert!(!written.exists());
     assert!(logs.iter().all(|log| log.success));
     assert_eq!(logs.len(), 1);
@@ -215,7 +212,7 @@ mod tests {
     // A file Komodo didn't write (eg. committed in the repo) is used.
     let mut logs = Vec::new();
     assert_eq!(
-      existing_env_file(user.clone(), false, &mut logs),
+      existing_env_file(user.clone(), &mut logs),
       Some(user.clone())
     );
     assert!(user.exists());
@@ -224,38 +221,44 @@ mod tests {
     // Nothing there, or a directory at the path.
     let mut logs = Vec::new();
     assert_eq!(
-      existing_env_file(dir.0.join("missing.env"), false, &mut logs),
+      existing_env_file(dir.0.join("missing.env"), &mut logs),
       None
     );
-    assert_eq!(
-      existing_env_file(dir.0.clone(), false, &mut logs),
-      None
-    );
+    assert_eq!(existing_env_file(dir.0.clone(), &mut logs), None);
     assert!(dir.0.is_dir());
     assert!(logs.is_empty());
   }
 
+  /// A Files on Server Stack (K3-4): the environment written on a
+  /// deploy, then cleared. The file Komodo wrote is removed and not
+  /// passed to compose, so the removed variables (and the secret
+  /// value in them) stop reaching it: it was kept and passed in this
+  /// mode. A file the user keeps on the host is used as it is. The
+  /// mode makes no difference any more: it isn't given.
   #[test]
-  fn files_on_host_uses_the_existing_env_file() {
+  fn a_cleared_environment_removes_komodos_env_file_on_the_host() {
     let dir = TestDir::new("files-on-host");
+    let written = dir.0.join(".env");
+    std::fs::write(
+      &written,
+      env_file_contents(&[var("DB_PASSWORD", "hunter2")]),
+    )
+    .unwrap();
+    let mut logs = Vec::new();
+    assert_eq!(existing_env_file(written.clone(), &mut logs), None);
+    assert!(!written.exists());
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].success);
+    assert_eq!(logs[0].stage, "Remove Environment File");
+
     let user = dir.0.join("user.env");
-    let written = dir.0.join("written.env");
     std::fs::write(&user, "A=1\n").unwrap();
-    std::fs::write(&written, env_file_contents(&[var("A", "1")]))
-      .unwrap();
     let mut logs = Vec::new();
     assert_eq!(
-      existing_env_file(user.clone(), true, &mut logs),
-      Some(user)
+      existing_env_file(user.clone(), &mut logs),
+      Some(user.clone())
     );
-    assert_eq!(
-      existing_env_file(written.clone(), true, &mut logs),
-      Some(written)
-    );
-    assert_eq!(
-      existing_env_file(dir.0.join("missing.env"), true, &mut logs),
-      None
-    );
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), "A=1\n");
     assert!(logs.is_empty());
   }
 }

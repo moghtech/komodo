@@ -178,9 +178,15 @@ impl LoginFlow for ClientLoginFlow {
         .recv_login_handshake_bytes()
         .await
         .context("[Client] Failed to get handshake_m2")?;
-      handshake
-        .read_message(&handshake_m2)
-        .context("[Client] Failed to read handshake_m2")?;
+      // The first message the prologue (the connection identifiers)
+      // authenticates: one the other side bound differently fails
+      // here. The host is named, for the other side's log too.
+      handshake.read_message(&handshake_m2).with_context(|| {
+        format!(
+          "{READ_M2_FAILED}, bound to the host {:?}",
+          String::from_utf8_lossy(identifiers.host)
+        )
+      })?;
 
       // Client now has server public key.
       // Perform validation before proceeding.
@@ -231,6 +237,25 @@ impl LoginFlow for ClientLoginFlow {
       }
     }
   }
+}
+
+/// The start of the error of a client which couldn't read the
+/// server's `m2`: the first handshake message authenticated with the
+/// prologue, so the one a connection bound to other identifiers (a
+/// host, mostly) fails on. Sent to the server as the login error, see
+/// [is_binding_failure].
+const READ_M2_FAILED: &str = "[Client] Failed to read handshake_m2";
+
+/// Whether a failed login failed on the connection identifiers the
+/// handshake binds (the prologue: host, query, `Sec-WebSocket-Accept`,
+/// nonce), rather than on a key: the client couldn't read the server's
+/// `m2`. On the server side, the client's login error says so. In
+/// practice the host: the client binds the host it connected to, the
+/// server the one the request names ([HeaderConnectionIdentifiers]),
+/// and a proxy between them which rewrites the `Host` header makes
+/// them differ.
+pub fn is_binding_failure(e: &anyhow::Error) -> bool {
+  e.chain().any(|e| e.to_string().contains(READ_M2_FAILED))
 }
 
 fn nonce() -> [u8; 32] {
@@ -313,33 +338,110 @@ pub struct HeaderConnectionIdentifiers {
   /// side does ([AddressConnectionIdentifiers]).
   pub host: String,
   pub accept: String,
+  /// The headers `host` was read from, for [Self::binding_hint].
+  source: HostSource,
+}
+
+/// The host headers of a request, see
+/// [HeaderConnectionIdentifiers::binding_hint].
+struct HostSource {
+  /// The `Host` header.
+  host: Option<String>,
+  /// The `X-Forwarded-Host` header.
+  forwarded: Option<String>,
+  /// Whether `host` was read from `X-Forwarded-Host`.
+  forwarded_used: bool,
 }
 
 impl HeaderConnectionIdentifiers {
   /// `tls`: Whether this server serves TLS itself, which tells the
-  /// scheme the client used when no proxy says (`X-Forwarded-Proto`).
+  /// scheme the client used when no trusted proxy says
+  /// (`X-Forwarded-Proto`).
+  ///
+  /// `trust_forwarded`: whether the peer which sent the request may
+  /// set the host bound (`X-Forwarded-Host`) and the scheme
+  /// (`X-Forwarded-Proto`): a proxy the server trusts. From any other
+  /// peer they are ignored, and the `Host` header is the host: whoever
+  /// set them could otherwise name its own host, and hand the
+  /// handshake of a client which connected to it on to this server
+  /// (both sides would bind the same host), staying in the session.
   pub fn extract(
     headers: &mut HeaderMap,
     tls: bool,
+    trust_forwarded: bool,
   ) -> anyhow::Result<HeaderConnectionIdentifiers> {
-    let host = headers
-      .remove("x-forwarded-host")
-      .or(headers.remove("host"))
-      .context("Failed to get connection host")?;
-    let host = host
-      .to_str()
-      .context("Failed to parse header host to string")?;
-    let tls = forwarded_tls(headers).unwrap_or(tls);
+    let header = |value: Option<axum::http::HeaderValue>| {
+      value
+        .map(|value| {
+          value
+            .to_str()
+            .map(str::to_string)
+            .context("Failed to parse header host to string")
+        })
+        .transpose()
+    };
+    let host_header = header(headers.remove("host"))?;
+    let forwarded = header(headers.remove("x-forwarded-host"))?;
+    let (host, forwarded_used) = match (&forwarded, trust_forwarded) {
+      (Some(forwarded), true) => (forwarded, true),
+      _ => (
+        host_header
+          .as_ref()
+          .context("Failed to get connection host")?,
+        false,
+      ),
+    };
+    let tls = if trust_forwarded {
+      forwarded_tls(headers).unwrap_or(tls)
+    } else {
+      tls
+    };
     let host = normalize_header_host(host, tls);
     let key = headers
       .remove("sec-websocket-key")
       .context("Headers do not contain Sec-Websocket-Key")?;
     let accept = compute_sec_websocket_accept(key.as_bytes());
-    Ok(HeaderConnectionIdentifiers { host, accept })
+    Ok(HeaderConnectionIdentifiers {
+      host,
+      accept,
+      source: HostSource {
+        host: host_header,
+        forwarded,
+        forwarded_used,
+      },
+    })
   }
 
   pub fn host(&self) -> &str {
     &self.host
+  }
+
+  /// Which host this side bound, and from which header, for the log
+  /// of a login which failed on it ([is_binding_failure]). The
+  /// client's error names the host it bound. Header values only.
+  pub fn binding_hint(&self) -> String {
+    let HostSource {
+      host,
+      forwarded,
+      forwarded_used,
+    } = &self.source;
+    let bound = &self.host;
+    match (forwarded, forwarded_used) {
+      (Some(forwarded), true) => match host {
+        Some(host) => format!(
+          "this side bound the host {bound:?} from X-Forwarded-Host {forwarded:?} (Host: {host:?})"
+        ),
+        None => format!(
+          "this side bound the host {bound:?} from X-Forwarded-Host {forwarded:?}"
+        ),
+      },
+      (Some(forwarded), false) => format!(
+        "this side bound the host {bound:?} from the Host header, and ignored X-Forwarded-Host {forwarded:?}: the peer isn't a trusted proxy"
+      ),
+      (None, _) => format!(
+        "this side bound the host {bound:?} from the Host header"
+      ),
+    }
   }
 
   pub fn build<'a>(
@@ -414,7 +516,228 @@ pub fn compute_sec_websocket_accept(
 
 #[cfg(test)]
 mod tests {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use anyhow::anyhow;
+  use bytes::Bytes;
+  use encoding::CastBytes as _;
+  use mogh_pki::EncodedKeyPair;
+  use periphery_client::transport::EncodedTransportMessage;
+  use tokio::sync::mpsc;
+  use tokio_util::sync::CancellationToken;
+
+  use crate::{
+    timeout::MaybeWithTimeout,
+    websocket::{
+      WebsocketMessage, WebsocketReceiver, WebsocketSender,
+    },
+  };
+
   use super::*;
+
+  /// One end of an in-memory websocket pair ([socket_pair]).
+  struct MemorySocket {
+    tx: mpsc::UnboundedSender<Bytes>,
+    rx: mpsc::UnboundedReceiver<Bytes>,
+  }
+
+  fn socket_pair() -> (MemorySocket, MemorySocket) {
+    let (a_tx, a_rx) = mpsc::unbounded_channel();
+    let (b_tx, b_rx) = mpsc::unbounded_channel();
+    (
+      MemorySocket { tx: a_tx, rx: b_rx },
+      MemorySocket { tx: b_tx, rx: a_rx },
+    )
+  }
+
+  /// The login flows never split the socket.
+  struct Unsplit;
+
+  impl WebsocketSender for Unsplit {
+    async fn ping(&mut self) -> anyhow::Result<()> {
+      unreachable!()
+    }
+    async fn send(&mut self, _: Bytes) -> anyhow::Result<()> {
+      unreachable!()
+    }
+    async fn close(&mut self) -> anyhow::Result<()> {
+      unreachable!()
+    }
+  }
+
+  impl WebsocketReceiver for Unsplit {
+    type CloseFrame = ();
+    fn set_cancel(&mut self, _: CancellationToken) {}
+    async fn recv(&mut self) -> anyhow::Result<WebsocketMessage> {
+      unreachable!()
+    }
+  }
+
+  impl Websocket for MemorySocket {
+    fn split(self) -> (impl WebsocketSender, impl WebsocketReceiver) {
+      (Unsplit, Unsplit)
+    }
+
+    async fn send(&mut self, bytes: Bytes) -> anyhow::Result<()> {
+      self.tx.send(bytes).map_err(|_| anyhow!("Peer is gone"))
+    }
+
+    async fn close(&mut self) -> anyhow::Result<()> {
+      Ok(())
+    }
+
+    fn recv_inner(
+      &mut self,
+    ) -> MaybeWithTimeout<
+      impl Future<Output = anyhow::Result<WebsocketMessage>> + Send,
+    > {
+      MaybeWithTimeout::new(async {
+        Ok(match self.rx.recv().await {
+          Some(bytes) => WebsocketMessage::Message(
+            EncodedTransportMessage::from_vec(bytes.into()),
+          ),
+          None => WebsocketMessage::Closed,
+        })
+      })
+    }
+  }
+
+  /// Accepts only `expected`, counting the keys it is asked about.
+  struct Expect<'a> {
+    expected: &'a str,
+    asked: &'a AtomicUsize,
+  }
+
+  impl PublicKeyValidator for Expect<'_> {
+    type ValidationResult = String;
+    async fn validate(
+      &self,
+      public_key: String,
+    ) -> anyhow::Result<String> {
+      self.asked.fetch_add(1, Ordering::SeqCst);
+      if public_key == self.expected {
+        Ok(public_key)
+      } else {
+        Err(anyhow!("{public_key} is invalid"))
+      }
+    }
+  }
+
+  struct Side<'a> {
+    keys: &'a EncodedKeyPair,
+    /// The peer key it accepts.
+    expects: &'a str,
+    identifiers: ConnectionIdentifiers<'a>,
+    asked: AtomicUsize,
+  }
+
+  impl<'a> Side<'a> {
+    fn new(keys: &'a EncodedKeyPair, expects: &'a str) -> Self {
+      Side {
+        keys,
+        expects,
+        identifiers: ConnectionIdentifiers {
+          host: b"komodo.example.com",
+          query: b"server=web-1",
+          accept: b"accept",
+        },
+        asked: AtomicUsize::new(0),
+      }
+    }
+  }
+
+  /// Runs the client's and the server's login against each other.
+  async fn login(
+    client: &Side<'_>,
+    server: &Side<'_>,
+  ) -> (anyhow::Result<String>, anyhow::Result<String>) {
+    let (mut client_socket, mut server_socket) = socket_pair();
+    let client_login = ClientLoginFlow::login(LoginFlowArgs {
+      identifiers: client.identifiers,
+      private_key: client.keys.private.as_str(),
+      public_key_validator: Expect {
+        expected: client.expects,
+        asked: &client.asked,
+      },
+      should_close: true,
+      socket: &mut client_socket,
+    });
+    let server_login = ServerLoginFlow::login(LoginFlowArgs {
+      identifiers: server.identifiers,
+      private_key: server.keys.private.as_str(),
+      public_key_validator: Expect {
+        expected: server.expects,
+        asked: &server.asked,
+      },
+      should_close: true,
+      socket: &mut server_socket,
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+      tokio::join!(client_login, server_login)
+    })
+    .await
+    .expect("a login flow hung")
+  }
+
+  /// K4-12: the Noise login of both sides, run against each other:
+  /// each side logs in only with the peer key it accepts, and only
+  /// over a handshake bound to the same connection identifiers.
+  #[tokio::test]
+  async fn logins_need_the_expected_keys_and_identifiers() {
+    let generate =
+      || EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let (client_keys, server_keys, other) =
+      (generate(), generate(), generate());
+    let (client_public, server_public, other_public) = (
+      client_keys.public.as_str(),
+      server_keys.public.as_str(),
+      other.public.as_str(),
+    );
+
+    // Each accepts the other's key: both log in, with that key.
+    let client = Side::new(&client_keys, server_public);
+    let server = Side::new(&server_keys, client_public);
+    let (client_res, server_res) = login(&client, &server).await;
+    assert_eq!(client_res.unwrap(), server_public);
+    assert_eq!(server_res.unwrap(), client_public);
+
+    // The server refuses the client's key: neither logs in.
+    let client = Side::new(&client_keys, server_public);
+    let server = Side::new(&server_keys, other_public);
+    let (client_res, server_res) = login(&client, &server).await;
+    let e = server_res.unwrap_err();
+    assert!(format!("{e:#}").contains("is invalid"), "{e:#}");
+    let e = client_res.unwrap_err();
+    assert!(format!("{e:#}").contains("is invalid"), "{e:#}");
+
+    // The client refuses the server's key, before it sends its own
+    // last handshake message: the server never gets to check it.
+    let client = Side::new(&client_keys, other_public);
+    let server = Side::new(&server_keys, client_public);
+    let (client_res, server_res) = login(&client, &server).await;
+    let e = client_res.unwrap_err();
+    assert!(format!("{e:#}").contains("is invalid"), "{e:#}");
+    assert!(server_res.is_err());
+    assert_eq!(client.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(server.asked.load(Ordering::SeqCst), 0);
+
+    // Any identifier differing (the handshake prologue): the
+    // handshake itself fails, no key is ever checked.
+    for differ in 0..3 {
+      let client = Side::new(&client_keys, server_public);
+      let mut server = Side::new(&server_keys, client_public);
+      match differ {
+        0 => server.identifiers.host = b"relay.example.com",
+        1 => server.identifiers.query = b"server=web-2",
+        _ => server.identifiers.accept = b"other-accept",
+      }
+      let (client_res, server_res) = login(&client, &server).await;
+      assert!(client_res.is_err(), "{differ}");
+      assert!(server_res.is_err(), "{differ}");
+      assert_eq!(client.asked.load(Ordering::SeqCst), 0, "{differ}");
+      assert_eq!(server.asked.load(Ordering::SeqCst), 0, "{differ}");
+    }
+  }
 
   /// The host the server binds a connection to is the one the
   /// client bound it to, from the `Host` header the client sends.
@@ -449,27 +772,43 @@ mod tests {
         "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
       );
       let tls = address.starts_with("wss");
-      let server =
-        HeaderConnectionIdentifiers::extract(&mut headers, tls)
-          .unwrap();
-      assert_eq!(server.host(), client, "{address}");
+      for trust_forwarded in [false, true] {
+        let server = HeaderConnectionIdentifiers::extract(
+          &mut headers.clone(),
+          tls,
+          trust_forwarded,
+        )
+        .unwrap();
+        assert_eq!(server.host(), client, "{address}");
+      }
     }
+  }
+
+  fn header_map(
+    headers: &[(&'static str, &'static str)],
+  ) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+      map.insert(*name, value.parse().unwrap());
+    }
+    map.insert(
+      "sec-websocket-key",
+      "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+    );
+    map
   }
 
   #[test]
   fn proxies_tell_the_scheme_and_client_facing_host() {
+    // A trusted proxy.
     let extract = |headers: &[(&'static str, &'static str)], tls| {
-      let mut map = HeaderMap::new();
-      for (name, value) in headers {
-        map.insert(*name, value.parse().unwrap());
-      }
-      map.insert(
-        "sec-websocket-key",
-        "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
-      );
-      HeaderConnectionIdentifiers::extract(&mut map, tls)
-        .unwrap()
-        .host
+      HeaderConnectionIdentifiers::extract(
+        &mut header_map(headers),
+        tls,
+        true,
+      )
+      .unwrap()
+      .host
     };
     // A TLS proxy in front of Core serving plain http.
     assert_eq!(
@@ -513,5 +852,112 @@ mod tests {
       extract(&[("host", "periphery/path")], false),
       "periphery/path"
     );
+  }
+
+  /// D-K13: a peer which isn't a trusted proxy can't choose the host
+  /// the handshake binds, nor the scheme: its X-Forwarded-Host /
+  /// X-Forwarded-Proto are ignored, the Host header is the host.
+  #[test]
+  fn forwarded_headers_count_only_from_a_trusted_proxy() {
+    let headers = [
+      ("host", "komodo.example.com"),
+      ("x-forwarded-host", "relay.example.net"),
+      ("x-forwarded-proto", "http"),
+    ];
+    let extract = |trust_forwarded| {
+      HeaderConnectionIdentifiers::extract(
+        &mut header_map(&headers),
+        true,
+        trust_forwarded,
+      )
+      .unwrap()
+    };
+    let untrusted = extract(false);
+    assert_eq!(untrusted.host(), "komodo.example.com");
+    assert_eq!(
+      untrusted.binding_hint(),
+      "this side bound the host \"komodo.example.com\" from the Host header, and ignored X-Forwarded-Host \"relay.example.net\": the peer isn't a trusted proxy"
+    );
+    // The proto is ignored too: `:443` of a TLS server is the default.
+    let untrusted = HeaderConnectionIdentifiers::extract(
+      &mut header_map(&[
+        ("host", "komodo.example.com:443"),
+        ("x-forwarded-proto", "http"),
+      ]),
+      true,
+      false,
+    )
+    .unwrap();
+    assert_eq!(untrusted.host(), "komodo.example.com");
+
+    // From a trusted proxy both count: plain http, so `:443` stays.
+    let trusted = extract(true);
+    assert_eq!(trusted.host(), "relay.example.net");
+    assert_eq!(
+      trusted.binding_hint(),
+      "this side bound the host \"relay.example.net\" from X-Forwarded-Host \"relay.example.net\" (Host: \"komodo.example.com\")"
+    );
+    let trusted = HeaderConnectionIdentifiers::extract(
+      &mut header_map(&[
+        ("host", "komodo.example.com:443"),
+        ("x-forwarded-proto", "http"),
+      ]),
+      true,
+      true,
+    )
+    .unwrap();
+    assert_eq!(trusted.host(), "komodo.example.com:443");
+
+    // No Host header: no host, whatever is forwarded.
+    assert!(
+      HeaderConnectionIdentifiers::extract(
+        &mut header_map(&[("x-forwarded-host", "relay.example.net")]),
+        true,
+        false,
+      )
+      .is_err()
+    );
+  }
+
+  /// D-K13: a login which fails on the host binding is told apart
+  /// from one which fails on a key, on the server side too (from the
+  /// client's login error), and the client's error names its host.
+  #[tokio::test]
+  async fn binding_failures_are_told_apart_from_key_refusals() {
+    let generate =
+      || EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let (client_keys, server_keys, other) =
+      (generate(), generate(), generate());
+
+    let client = Side::new(&client_keys, server_keys.public.as_str());
+    let mut server =
+      Side::new(&server_keys, client_keys.public.as_str());
+    server.identifiers.host = b"relay.example.net";
+    let (client_res, server_res) = login(&client, &server).await;
+    let client_e = client_res.unwrap_err();
+    assert!(is_binding_failure(&client_e), "{client_e:#}");
+    assert!(
+      format!("{client_e:#}")
+        .contains("bound to the host \"komodo.example.com\""),
+      "{client_e:#}"
+    );
+    let server_e = server_res.unwrap_err();
+    assert!(is_binding_failure(&server_e), "{server_e:#}");
+    assert!(
+      format!("{server_e:#}").contains("komodo.example.com"),
+      "{server_e:#}"
+    );
+
+    // A key refused, on either side, is no binding failure.
+    for (client_expects, server_expects) in [
+      (server_keys.public.as_str(), other.public.as_str()),
+      (other.public.as_str(), client_keys.public.as_str()),
+    ] {
+      let client = Side::new(&client_keys, client_expects);
+      let server = Side::new(&server_keys, server_expects);
+      let (client_res, server_res) = login(&client, &server).await;
+      assert!(!is_binding_failure(&client_res.unwrap_err()));
+      assert!(!is_binding_failure(&server_res.unwrap_err()));
+    }
   }
 }
