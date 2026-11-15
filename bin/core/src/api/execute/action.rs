@@ -11,7 +11,8 @@ use database::bson::doc;
 use interpolate::Interpolator;
 use komodo_client::{
   api::execute::{
-    BatchExecutionResponse, BatchRunAction, CancelAction, RunAction,
+    BatchExecutionResponse, BatchRunAction, CancelAction, Execution,
+    RunAction,
   },
   entities::{
     FileFormat, JsonObject, Operation, ResourceTarget,
@@ -43,7 +44,7 @@ use crate::{
     update::update_update,
   },
   permission::get_check_permissions,
-  resource::set_action_state,
+  resource::{contents::ensure_opened, set_action_state},
   state::{action_cancel_cache, action_states, db_client},
   variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
@@ -52,11 +53,15 @@ use super::ExecuteArgs;
 
 impl super::BatchExecute for BatchRunAction {
   type Resource = Action;
-  fn single_request(&self, action: String) -> ExecuteRequest {
-    ExecuteRequest::RunAction(RunAction {
+  type Single = RunAction;
+  const REQUEST: fn(RunAction) -> ExecuteRequest =
+    ExecuteRequest::RunAction;
+  const EXECUTION: fn(RunAction) -> Execution = Execution::RunAction;
+  fn single(&self, action: String) -> RunAction {
+    RunAction {
       action,
       args: Default::default(),
-    })
+    }
   }
 }
 
@@ -107,6 +112,10 @@ impl Resolve<ExecuteArgs> for RunAction {
       PermissionLevel::Execute.into(),
     )
     .await?;
+
+    // A script which failed to decrypt is refused rather than run as
+    // its ciphertext.
+    ensure_opened::<Action>(&mut action.config)?;
 
     // get the action state for the action (or insert default).
     let action_state = action_states()

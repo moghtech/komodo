@@ -21,6 +21,7 @@ use mogh_error::AddStatusCodeError;
 use mogh_resolver::{HasResponse, Resolve};
 use periphery_client::api;
 use reqwest::StatusCode;
+use uuid::Uuid;
 
 use crate::{
   helpers::{
@@ -37,12 +38,16 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchDeploy {
   type Resource = Deployment;
-  fn single_request(&self, deployment: String) -> ExecuteRequest {
-    ExecuteRequest::Deploy(Deploy {
+  type Single = Deploy;
+  const REQUEST: fn(Deploy) -> ExecuteRequest =
+    ExecuteRequest::Deploy;
+  const EXECUTION: fn(Deploy) -> Execution = Execution::Deploy;
+  fn single(&self, deployment: String) -> Deploy {
+    Deploy {
       deployment,
       stop_signal: None,
       stop_time: None,
-    })
+    }
   }
 }
 
@@ -69,176 +74,248 @@ impl Resolve<ExecuteArgs> for BatchDeploy {
 }
 
 impl Resolve<ExecuteArgs> for Deploy {
-  #[instrument(
-    "Deploy",
-    skip_all,
-    fields(
-      task_id = task_id.to_string(),
-      operator = user.id,
-      update_id = update.id,
-      deployment = self.deployment,
-      stop_signal = format!("{:?}", self.stop_signal),
-      stop_time = self.stop_time,
-    )
-  )]
   async fn resolve(
     self,
-    ExecuteArgs {
-      user,
-      update,
-      task_id,
-    }: &ExecuteArgs,
+    args: &ExecuteArgs,
   ) -> mogh_error::Result<Update> {
-    let (mut deployment, swarm_or_server) =
-      setup_deployment_execution(
-        &self.deployment,
-        user,
-        PermissionLevel::Execute.into(),
-      )
-      .await?;
-
-    swarm_or_server.verify_has_target()?;
-
-    // get the action state for the deployment (or insert default).
-    let action_state = action_states()
-      .deployment
-      .get_or_insert_default(&deployment.id)
-      .await;
-
-    // Will check to ensure deployment not already busy before updating, and return Err if so.
-    // The returned guard will set the action state back to default when dropped.
-    let action_guard =
-      action_state.update(|state| state.deploying = true)?;
-
-    let mut update = update.clone();
-
-    // Send update after setting action state, this way UI gets correct state.
-    update_update(update.clone()).await?;
-
-    // Resolves an attached Build to its versioned image.
-    let DeploymentImageRun {
-      image,
-      version,
-      account,
-      token: registry_token,
-    } = resolve_deployment_image(&deployment).await?;
-    deployment.config.image = DeploymentImage::Image { image };
-    deployment.config.image_registry_account = account;
-
-    // interpolate variables / secrets, returning the sanitizing replacers to send to
-    // periphery so it may sanitize the final command for safe logging (avoids exposing secret values)
-    let secret_replacers = if !deployment.config.skip_secret_interp {
-      let VariablesAndSecrets { variables, secrets } =
-        get_variables_and_secrets().await?;
-
-      let mut interpolator =
-        Interpolator::new(Some(&variables), &secrets);
-
-      interpolator
-        .interpolate_deployment(&mut deployment)?
-        .push_logs(&mut update.logs);
-
-      interpolator.secret_replacers
-    } else {
-      Default::default()
-    };
-
-    update.version = version;
-    update_update(update.clone()).await?;
-
-    let deployment_id = deployment.id.clone();
-    // Track the name the container / service is deployed under,
-    // so the Deployment stays matched to it even if the
-    // name configuration changes before the next deploy.
-    let fresh_name = deployment.custom_name().to_string();
-    let prev_deployed_name = deployment.info.deployed_name.clone();
-    let mut deployed = false;
-
-    match swarm_or_server {
-      SwarmOrServer::None => unreachable!(),
-      SwarmOrServer::Swarm(swarm) => {
-        match swarm_request(
-          &swarm.config.server_ids,
-          api::swarm::CreateSwarmService {
-            deployment,
-            registry_token,
-            replacers: secret_replacers.into_iter().collect(),
-          },
-        )
-        .await
-        {
-          Ok(logs) => {
-            refresh_swarm_cache(&swarm, true).await;
-            deployed = logs.iter().all(|log| log.success);
-            update.logs.extend(logs)
-          }
-          Err(e) => {
-            update.push_error_log(
-              "Create Swarm Service",
-              format_serror(&e.into()),
-            );
-          }
-        };
-      }
-      SwarmOrServer::Server(server) => {
-        match periphery_client(&server)
-          .await?
-          .request(api::container::RunContainer {
-            deployment,
-            stop_signal: self.stop_signal,
-            stop_time: self.stop_time,
-            registry_token,
-            replacers: secret_replacers.into_iter().collect(),
-            // An auto update only deploys for a newer image: when
-            // the pull fails, the running container stays as is.
-            require_pull: user.id == auto_redeploy_user().id,
-          })
-          .await
-        {
-          Ok(log) => {
-            refresh_server_cache(&server, true).await;
-            deployed = log.success;
-            update.logs.push(log)
-          }
-          Err(e) => {
-            update.push_error_log(
-              "Deploy Container",
-              format_serror(&e.into()),
-            );
-          }
-        };
-      }
-    }
-
-    if let Err(e) = resource::update_info::<Deployment>(
-      &deployment_id,
-      &DeploymentInfo {
-        latest_image_digest: Default::default(),
-        deployed_name: if deployed {
-          fresh_name
-        } else {
-          prev_deployed_name
-        },
-      },
-    )
-    .await
-    {
-      warn!(
-        "Failed to update deployment {} info after deploy | {e:#}",
-        deployment_id
-      );
-    }
-
-    update.finalize();
-
-    // Drop action guard before updating
-    // clients to requery action state
-    drop(action_guard);
-
-    update_update(update.clone()).await?;
-
-    Ok(update)
+    deploy(self, args, DeployOrigin::Request).await
   }
+}
+
+/// What started a Deploy, which decides what a failed image pull
+/// does. Never derived from the operator: the post-build redeploy
+/// runs as the Auto Redeploy user too, and its image may exist only
+/// on the host which built it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeployOrigin {
+  /// A Deploy request, from whichever caller: the api, a Procedure,
+  /// a Resource Sync, the post-build redeploy. A failed pull still
+  /// runs the image already on the host (eg. one built there, which
+  /// no registry has).
+  Request,
+  /// The deploy of an image auto update
+  /// ([spawn_auto_update_deploy]), which only runs to get a newer
+  /// image: a failed pull leaves the running container as is.
+  AutoUpdate,
+}
+
+impl DeployOrigin {
+  fn require_pull(self) -> bool {
+    self == DeployOrigin::AutoUpdate
+  }
+}
+
+/// Starts the deploy of an image auto update (a Deployment with
+/// `auto_update` whose registry has a newer digest) as the Auto
+/// Redeploy user, in the background like an `/execute` call, and
+/// returns its in progress Update. Unlike a Deploy request it
+/// requires the image pull to succeed (see [DeployOrigin]).
+pub async fn spawn_auto_update_deploy(
+  deployment: String,
+) -> anyhow::Result<Update> {
+  let request = Deploy {
+    deployment,
+    stop_signal: None,
+    stop_time: None,
+  };
+  let user = auto_redeploy_user().to_owned();
+  let update = super::init_execution_update(
+    &ExecuteRequest::Deploy(request.clone()),
+    &user,
+  )
+  .await?;
+  let task_id = Uuid::new_v4();
+  let args = ExecuteArgs {
+    task_id,
+    user,
+    update: update.clone(),
+  };
+  super::spawn_execution_task(
+    task_id,
+    update.id.clone(),
+    async move {
+      deploy(request, &args, DeployOrigin::AutoUpdate)
+        .await
+        .map_err(|e| e.error)
+    },
+  );
+  Ok(update)
+}
+
+#[instrument(
+  "Deploy",
+  skip_all,
+  fields(
+    task_id = task_id.to_string(),
+    operator = user.id,
+    update_id = update.id,
+    deployment = request.deployment,
+    stop_signal = format!("{:?}", request.stop_signal),
+    stop_time = request.stop_time,
+    auto_update = origin == DeployOrigin::AutoUpdate,
+  )
+)]
+async fn deploy(
+  request: Deploy,
+  ExecuteArgs {
+    user,
+    update,
+    task_id,
+  }: &ExecuteArgs,
+  origin: DeployOrigin,
+) -> mogh_error::Result<Update> {
+  let (mut deployment, swarm_or_server) = setup_deployment_execution(
+    &request.deployment,
+    user,
+    PermissionLevel::Execute.into(),
+  )
+  .await?;
+
+  swarm_or_server.verify_has_target()?;
+
+  // An environment which failed to decrypt is refused rather than
+  // deployed as its ciphertext.
+  resource::contents::ensure_opened::<Deployment>(
+    &mut deployment.config,
+  )?;
+
+  // get the action state for the deployment (or insert default).
+  let action_state = action_states()
+    .deployment
+    .get_or_insert_default(&deployment.id)
+    .await;
+
+  // Will check to ensure deployment not already busy before updating, and return Err if so.
+  // The returned guard will set the action state back to default when dropped.
+  let action_guard =
+    action_state.update(|state| state.deploying = true)?;
+
+  let mut update = update.clone();
+
+  // Send update after setting action state, this way UI gets correct state.
+  update_update(update.clone()).await?;
+
+  // Resolves an attached Build to its versioned image.
+  let DeploymentImageRun {
+    image,
+    version,
+    account,
+    token: registry_token,
+  } = resolve_deployment_image(&deployment).await?;
+  deployment.config.image = DeploymentImage::Image { image };
+  deployment.config.image_registry_account = account;
+
+  // interpolate variables / secrets, returning the sanitizing replacers to send to
+  // periphery so it may sanitize the final command for safe logging (avoids exposing secret values)
+  let secret_replacers = if !deployment.config.skip_secret_interp {
+    let VariablesAndSecrets { variables, secrets } =
+      get_variables_and_secrets().await?;
+
+    let mut interpolator =
+      Interpolator::new(Some(&variables), &secrets);
+
+    interpolator
+      .interpolate_deployment(&mut deployment)?
+      .push_logs(&mut update.logs);
+
+    interpolator.secret_replacers
+  } else {
+    Default::default()
+  };
+
+  update.version = version;
+  update_update(update.clone()).await?;
+
+  let deployment_id = deployment.id.clone();
+  // Track the name the container / service is deployed under,
+  // so the Deployment stays matched to it even if the
+  // name configuration changes before the next deploy.
+  let fresh_name = deployment.custom_name().to_string();
+  let prev_deployed_name = deployment.info.deployed_name.clone();
+  let mut deployed = false;
+
+  match swarm_or_server {
+    SwarmOrServer::None => unreachable!(),
+    SwarmOrServer::Swarm(swarm) => {
+      match swarm_request(
+        &swarm.config.server_ids,
+        api::swarm::CreateSwarmService {
+          deployment,
+          registry_token,
+          replacers: secret_replacers.into_iter().collect(),
+        },
+      )
+      .await
+      {
+        Ok(logs) => {
+          refresh_swarm_cache(&swarm, true).await;
+          deployed = logs.iter().all(|log| log.success);
+          update.logs.extend(logs)
+        }
+        Err(e) => {
+          update.push_error_log(
+            "Create Swarm Service",
+            format_serror(&e.into()),
+          );
+        }
+      };
+    }
+    SwarmOrServer::Server(server) => {
+      match periphery_client(&server)
+        .await?
+        .request(api::container::RunContainer {
+          deployment,
+          stop_signal: request.stop_signal,
+          stop_time: request.stop_time,
+          registry_token,
+          replacers: secret_replacers.into_iter().collect(),
+          require_pull: origin.require_pull(),
+        })
+        .await
+      {
+        Ok(log) => {
+          refresh_server_cache(&server, true).await;
+          deployed = log.success;
+          update.logs.push(log)
+        }
+        Err(e) => {
+          update.push_error_log(
+            "Deploy Container",
+            format_serror(&e.into()),
+          );
+        }
+      };
+    }
+  }
+
+  if let Err(e) = resource::update_info::<Deployment>(
+    &deployment_id,
+    &DeploymentInfo {
+      latest_image_digest: Default::default(),
+      deployed_name: if deployed {
+        fresh_name
+      } else {
+        prev_deployed_name
+      },
+    },
+  )
+  .await
+  {
+    warn!(
+      "Failed to update deployment {} info after deploy | {e:#}",
+      deployment_id
+    );
+  }
+
+  update.finalize();
+
+  // Drop action guard before updating
+  // clients to requery action state
+  drop(action_guard);
+
+  update_update(update.clone()).await?;
+
+  Ok(update)
 }
 
 /// The image a Deployment runs, and the registry login to pull it.
@@ -682,12 +759,17 @@ impl Resolve<ExecuteArgs> for StopDeployment {
 
 impl super::BatchExecute for BatchDestroyDeployment {
   type Resource = Deployment;
-  fn single_request(&self, deployment: String) -> ExecuteRequest {
-    ExecuteRequest::DestroyDeployment(DestroyDeployment {
+  type Single = DestroyDeployment;
+  const REQUEST: fn(DestroyDeployment) -> ExecuteRequest =
+    ExecuteRequest::DestroyDeployment;
+  const EXECUTION: fn(DestroyDeployment) -> Execution =
+    Execution::DestroyDeployment;
+  fn single(&self, deployment: String) -> DestroyDeployment {
+    DestroyDeployment {
       deployment,
       signal: None,
       time: None,
-    })
+    }
   }
 }
 
@@ -843,6 +925,17 @@ impl Resolve<ExecuteArgs> for DestroyDeployment {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Only the deploy of an image auto update stops at a failed
+  /// pull. A Deploy request runs the image already on the host,
+  /// whoever its operator: the post-build redeploy runs as the Auto
+  /// Redeploy user, and a Build without a registry has its image
+  /// only on the host which built it.
+  #[test]
+  fn only_the_auto_update_requires_the_pull() {
+    assert!(!DeployOrigin::Request.require_pull());
+    assert!(DeployOrigin::AutoUpdate.require_pull());
+  }
 
   /// A plain image is run as configured, logging in only with
   /// a configured account.

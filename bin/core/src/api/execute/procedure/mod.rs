@@ -5,7 +5,7 @@ use formatting::{Color, bold, colored, format_serror, muted};
 use komodo_client::{
   api::execute::{
     BatchExecutionResponse, BatchRunProcedure, CancelProcedure,
-    RunProcedure,
+    Execution, RunProcedure,
   },
   entities::{
     alert::{Alert, AlertData, SeverityLevel},
@@ -36,8 +36,13 @@ use engine::execute_procedure;
 
 impl super::BatchExecute for BatchRunProcedure {
   type Resource = Procedure;
-  fn single_request(&self, procedure: String) -> ExecuteRequest {
-    ExecuteRequest::RunProcedure(RunProcedure { procedure })
+  type Single = RunProcedure;
+  const REQUEST: fn(RunProcedure) -> ExecuteRequest =
+    ExecuteRequest::RunProcedure;
+  const EXECUTION: fn(RunProcedure) -> Execution =
+    Execution::RunProcedure;
+  fn single(&self, procedure: String) -> RunProcedure {
+    RunProcedure { procedure }
   }
 }
 

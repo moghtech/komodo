@@ -31,7 +31,7 @@ use crate::{
       validate_cancel_run,
     },
     channel::repo_cancel_channel,
-    git_token, periphery_client,
+    git_token_for, periphery_client,
     update::update_update,
   },
   permission::get_check_permissions,
@@ -44,8 +44,12 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchCloneRepo {
   type Resource = Repo;
-  fn single_request(&self, repo: String) -> ExecuteRequest {
-    ExecuteRequest::CloneRepo(CloneRepo { repo })
+  type Single = CloneRepo;
+  const REQUEST: fn(CloneRepo) -> ExecuteRequest =
+    ExecuteRequest::CloneRepo;
+  const EXECUTION: fn(CloneRepo) -> Execution = Execution::CloneRepo;
+  fn single(&self, repo: String) -> CloneRepo {
+    CloneRepo { repo }
   }
 }
 
@@ -96,8 +100,12 @@ impl Resolve<ExecuteArgs> for CloneRepo {
 
 impl super::BatchExecute for BatchPullRepo {
   type Resource = Repo;
-  fn single_request(&self, repo: String) -> ExecuteRequest {
-    ExecuteRequest::PullRepo(PullRepo { repo })
+  type Single = PullRepo;
+  const REQUEST: fn(PullRepo) -> ExecuteRequest =
+    ExecuteRequest::PullRepo;
+  const EXECUTION: fn(PullRepo) -> Execution = Execution::PullRepo;
+  fn single(&self, repo: String) -> PullRepo {
+    PullRepo { repo }
   }
 }
 
@@ -168,6 +176,10 @@ async fn run_repo_git(
   )
   .await?;
 
+  // An environment which failed to decrypt is refused rather than
+  // written to the repo's env file as its ciphertext.
+  resource::contents::ensure_opened::<Repo>(&mut repo.config)?;
+
   // get the action state for the repo (or insert default).
   let action_state =
     action_states().repo.get_or_insert_default(&repo.id).await;
@@ -186,15 +198,14 @@ async fn run_repo_git(
     return Err(anyhow!("repo has no server attached").into());
   }
 
-  let git_token = git_token(
+  // By the provider the Repo is cloned from, as for a Stack / Build.
+  let git_token = git_token_for(
     &repo.config.git_provider,
     &repo.config.git_account,
-    |https| repo.config.git_https = https,
+    &mut repo.config.git_https,
+    None,
   )
-  .await
-  .with_context(
-    || format!("Failed to get git token in call to db. This is a database error, not a token exisitence error. Stopping run. | {} | {}", repo.config.git_provider, repo.config.git_account),
-  )?;
+  .await?;
 
   let server =
     resource::get::<Server>(&repo.config.server_id).await?;
@@ -310,8 +321,12 @@ async fn update_last_pulled_time(repo_id: &str) {
 
 impl super::BatchExecute for BatchBuildRepo {
   type Resource = Repo;
-  fn single_request(&self, repo: String) -> ExecuteRequest {
-    ExecuteRequest::BuildRepo(BuildRepo { repo })
+  type Single = BuildRepo;
+  const REQUEST: fn(BuildRepo) -> ExecuteRequest =
+    ExecuteRequest::BuildRepo;
+  const EXECUTION: fn(BuildRepo) -> Execution = Execution::BuildRepo;
+  fn single(&self, repo: String) -> BuildRepo {
+    BuildRepo { repo }
   }
 }
 
@@ -367,6 +382,10 @@ impl Resolve<ExecuteArgs> for BuildRepo {
       return Err(anyhow!("Must attach builder to BuildRepo").into());
     }
 
+    // An environment which failed to decrypt is refused rather than
+    // written to the repo's env file as its ciphertext.
+    resource::contents::ensure_opened::<Repo>(&mut repo.config)?;
+
     // Subscribed before the repo is marked building (see
     // [BuilderRun::subscribe]).
     let mut run = BuilderRun::subscribe(repo_cancel_channel());
@@ -383,15 +402,14 @@ impl Resolve<ExecuteArgs> for BuildRepo {
     let mut update = update.clone();
     update_update(update.clone()).await?;
 
-    let git_token = git_token(
+    // By the provider the Repo is cloned from, as for a Stack / Build.
+    let git_token = git_token_for(
       &repo.config.git_provider,
       &repo.config.git_account,
-      |https| repo.config.git_https = https,
+      &mut repo.config.git_https,
+      None,
     )
-    .await
-    .with_context(
-      || format!("Failed to get git token in call to db. This is a database error, not a token exisitence error. Stopping run. | {} | {}", repo.config.git_provider, repo.config.git_account),
-    )?;
+    .await?;
 
     // Interpolate variables / secrets before connecting the builder,
     // so no fallible step sits between builder connection and cleanup.

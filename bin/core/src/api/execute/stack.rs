@@ -10,7 +10,7 @@ use interpolate::Interpolator;
 use komodo_client::{
   api::{execute::*, write::RefreshStackCache},
   entities::{
-    FileContents, SwarmOrServer, all_logs_success,
+    FileContents, SwarmOrServer,
     permission::PermissionLevel,
     repo::Repo,
     server::Server,
@@ -54,15 +54,20 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchDeployStack {
   type Resource = Stack;
-  fn single_request(&self, stack: String) -> ExecuteRequest {
-    ExecuteRequest::DeployStack(DeployStack {
+  type Single = DeployStack;
+  const REQUEST: fn(DeployStack) -> ExecuteRequest =
+    ExecuteRequest::DeployStack;
+  const EXECUTION: fn(DeployStack) -> Execution =
+    Execution::DeployStack;
+  fn single(&self, stack: String) -> DeployStack {
+    DeployStack {
       stack,
       services: Vec::new(),
       stop_time: None,
       auto_pull: self.auto_pull,
       force_recreate: self.force_recreate,
       destroy_before_deploy: self.destroy_before_deploy,
-    })
+    }
   }
 }
 
@@ -278,15 +283,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
       ) = if deployed {
         (
           Some(latest_services.clone()),
-          Some(
-            file_contents
-              .iter()
-              .map(|f| FileContents {
-                path: f.path.clone(),
-                contents: f.contents.clone(),
-              })
-              .collect(),
-          ),
+          Some(deployed_file_contents(&stack, &file_contents)),
           merged_config,
           commit_hash.clone(),
           commit_message.clone(),
@@ -393,14 +390,19 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
 impl super::BatchExecute for BatchDeployStackIfChanged {
   type Resource = Stack;
-  fn single_request(&self, stack: String) -> ExecuteRequest {
-    ExecuteRequest::DeployStackIfChanged(DeployStackIfChanged {
+  type Single = DeployStackIfChanged;
+  const REQUEST: fn(DeployStackIfChanged) -> ExecuteRequest =
+    ExecuteRequest::DeployStackIfChanged;
+  const EXECUTION: fn(DeployStackIfChanged) -> Execution =
+    Execution::DeployStackIfChanged;
+  fn single(&self, stack: String) -> DeployStackIfChanged {
+    DeployStackIfChanged {
       stack,
       stop_time: None,
       auto_pull: self.auto_pull,
       force_recreate: self.force_recreate,
       destroy_before_deploy: self.destroy_before_deploy,
-    })
+    }
   }
 }
 
@@ -508,18 +510,14 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
     match action {
       // Existing path pre 1.19.1
       DeployIfChangedAction::FullDeploy { force_recreate } => {
-        DeployStack {
-          stack: stack.name,
-          services: Vec::new(),
-          stop_time: self.stop_time,
-          auto_pull: self.auto_pull,
+        inner_deploy(
+          &stack,
+          Vec::new(),
+          &self,
           // An explicit per run override wins, otherwise force the
           // recreate only when the diff actually needs it.
-          force_recreate: self
-            .force_recreate
-            .or(force_recreate.then_some(true)),
-          destroy_before_deploy: self.destroy_before_deploy,
-        }
+          self.force_recreate.or(force_recreate.then_some(true)),
+        )
         .resolve(&ExecuteArgs {
           user: user.clone(),
           update,
@@ -528,11 +526,11 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
         .await
       }
       DeployIfChangedAction::FullRestart => {
-        // For git repo based stacks, need to do a
-        // PullStack in order to ensure latest repo contents on the
-        // host before restart.
-        if let Err(e) = maybe_pull_stack(&stack, &mut update).await {
-          return finalize_failed_pull(update, e).await;
+        // For git repo based stacks, the Stack is written (the repo
+        // pulled, not the images) to ensure the latest repo contents
+        // on the host before restart.
+        if let Err(e) = maybe_write_stack(&stack, &mut update).await {
+          return finalize_failed_write(update, e).await;
         }
 
         restart_and_record(
@@ -563,13 +561,14 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
           (true, true) => record_no_op(&mut update),
           // Only restart
           (true, false) => {
-            // For git repo based stacks, need to do a
-            // PullStack in order to ensure latest repo contents on the
-            // host before restart. Only necessary if no "deploys" (deploy already pulls stack).
+            // For git repo based stacks, the Stack is written (the
+            // repo pulled, not the images) to ensure the latest repo
+            // contents on the host before restart. Only necessary if
+            // no "deploys" (a deploy writes the Stack itself).
             if let Err(e) =
-              maybe_pull_stack(&stack, &mut update).await
+              maybe_write_stack(&stack, &mut update).await
             {
-              return finalize_failed_pull(update, e).await;
+              return finalize_failed_write(update, e).await;
             }
 
             restart_and_record(
@@ -584,7 +583,7 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
           // Only deploy
           (false, true) => {
             let deploy_update = deploy_services(
-              stack.name,
+              &stack,
               deploy.clone(),
               &self,
               force_recreate,
@@ -616,7 +615,7 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
             // A service deploy leaves 'stack.info.deployed_contents',
             // they are recorded below once the restarts succeed too.
             let deploy_update = deploy_services(
-              stack.name.clone(),
+              &stack,
               deploy.clone(),
               &self,
               force_recreate,
@@ -678,8 +677,7 @@ async fn restart_and_record(
   latest_contents: Option<Vec<StackRemoteFileContents>>,
 ) -> mogh_error::Result<()> {
   let restart_update =
-    restart_services(stack.name.clone(), services.clone(), user)
-      .await?;
+    restart_services(stack, services.clone(), user).await?;
   push_execution_log(
     update,
     "Execute Restarts",
@@ -730,16 +728,50 @@ fn push_execution_log(
   }
 }
 
+/// The DeployStack a [DeployStackIfChanged] runs, with its per run
+/// overrides. By the Stack's id, as the restart ([inner_restart]):
+/// it runs after slow steps (the cache refresh, a repo pull, a
+/// service deploy), and by name a rename meanwhile would fail it, or
+/// run it on another Stack which took the name.
+fn inner_deploy(
+  stack: &Stack,
+  services: Vec<String>,
+  origin: &DeployStackIfChanged,
+  // Already resolved against `origin.force_recreate`.
+  force_recreate: Option<bool>,
+) -> DeployStack {
+  DeployStack {
+    stack: stack.id.clone(),
+    services,
+    stop_time: origin.stop_time,
+    auto_pull: origin.auto_pull,
+    force_recreate,
+    destroy_before_deploy: origin.destroy_before_deploy,
+  }
+}
+
+/// The RestartStack a [DeployStackIfChanged] runs, by the Stack's id
+/// (see [inner_deploy]).
+fn inner_restart(
+  stack: &Stack,
+  services: Vec<String>,
+) -> RestartStack {
+  RestartStack {
+    stack: stack.id.clone(),
+    services,
+  }
+}
+
 #[instrument(
   "DeployStackServices",
   skip_all,
   fields(
-    stack = stack,
+    stack = stack.id,
     services = format!("{services:?}")
   )
 )]
 async fn deploy_services(
-  stack: String,
+  stack: &Stack,
   services: Vec<String>,
   origin: &DeployStackIfChanged,
   // Already resolved against `origin.force_recreate`.
@@ -750,14 +782,7 @@ async fn deploy_services(
   // the deploy itself runs with an Update of its own.
   Ok(
     super::run_inline(
-      DeployStack {
-        stack,
-        services,
-        stop_time: origin.stop_time,
-        auto_pull: origin.auto_pull,
-        force_recreate,
-        destroy_before_deploy: origin.destroy_before_deploy,
-      },
+      inner_deploy(stack, services, origin, force_recreate),
       ExecuteRequest::DeployStack,
       user,
     )
@@ -769,12 +794,12 @@ async fn deploy_services(
   "RestartStackServices",
   skip_all,
   fields(
-    stack = stack,
+    stack = stack.id,
     services = format!("{services:?}")
   )
 )]
 async fn restart_services(
-  stack: String,
+  stack: &Stack,
   services: Vec<String>,
   user: &User,
 ) -> mogh_error::Result<Update> {
@@ -782,7 +807,7 @@ async fn restart_services(
   // the restart itself runs with an Update of its own.
   Ok(
     super::run_inline(
-      RestartStack { stack, services },
+      inner_restart(stack, services),
       ExecuteRequest::RestartStack,
       user,
     )
@@ -945,9 +970,9 @@ fn is_ui_defined(stack: &Stack) -> bool {
 /// contents. For a repo / files on host Stack these are the remote
 /// contents RefreshStackCache just read. A UI defined Stack has
 /// none: Periphery writes its compose file from `config.file_contents`
-/// after the interpolation DeployStack applies, and reads that back
-/// as the deployed contents. So its latest contents are the
-/// config's, interpolated the same way.
+/// after the interpolation DeployStack applies, which records that
+/// text as the deployed contents ([deployed_file_contents]). So its
+/// latest contents are the config's, interpolated the same way.
 async fn latest_stack_contents(
   stack: &Stack,
 ) -> anyhow::Result<Option<Vec<StackRemoteFileContents>>> {
@@ -962,6 +987,35 @@ async fn latest_stack_contents(
       .interpolate_stack(&mut stack)?;
   }
   Ok(Some(ui_defined_contents(&stack)))
+}
+
+/// The deployed contents a successful deploy records: the files
+/// Periphery read back after writing the Stack, except for a UI
+/// defined Stack's compose file, which is recorded as Core sent it
+/// (`stack` as interpolated for the deploy, [ui_defined_contents]),
+/// the very text [latest_stack_contents] compares with. Periphery
+/// interpolates its own secrets into that file before writing it:
+/// its read back has them as `[[NAME]]` again, but an older
+/// Periphery returns their values, which would never compare equal
+/// to Core's `[[NAME]]` (every DeployStackIfChanged a full deploy),
+/// and are no value for Core to store.
+fn deployed_file_contents(
+  stack: &Stack,
+  read_back: &[StackRemoteFileContents],
+) -> Vec<FileContents> {
+  let sent = is_ui_defined(stack)
+    .then(|| ui_defined_contents(stack))
+    .and_then(|contents| contents.into_iter().next());
+  read_back
+    .iter()
+    .map(|file| FileContents {
+      path: file.path.clone(),
+      contents: match &sent {
+        Some(sent) if sent.path == file.path => sent.contents.clone(),
+        _ => file.contents.clone(),
+      },
+    })
+    .collect()
 }
 
 /// The one file Periphery writes for a UI defined Stack: the
@@ -1100,11 +1154,15 @@ fn resolve_deploy_if_changed_action(
 
 impl super::BatchExecute for BatchPullStack {
   type Resource = Stack;
-  fn single_request(&self, stack: String) -> ExecuteRequest {
-    ExecuteRequest::PullStack(PullStack {
+  type Single = PullStack;
+  const REQUEST: fn(PullStack) -> ExecuteRequest =
+    ExecuteRequest::PullStack;
+  const EXECUTION: fn(PullStack) -> Execution = Execution::PullStack;
+  fn single(&self, stack: String) -> PullStack {
+    PullStack {
       stack,
       services: Vec::new(),
-    })
+    }
   }
 }
 
@@ -1130,21 +1188,25 @@ impl Resolve<ExecuteArgs> for BatchPullStack {
   }
 }
 
-/// The pull before restart failed. The DeployStackIfChanged update
+/// The write before restart failed. The DeployStackIfChanged update
 /// is finalized with the error, so the failure is visible.
-async fn finalize_failed_pull(
+async fn finalize_failed_write(
   mut update: Update,
   e: anyhow::Error,
 ) -> mogh_error::Result<Update> {
-  update.push_error_log("Pull Stack", format_serror(&e.into()));
+  update.push_error_log("Write Stack", format_serror(&e.into()));
   update.finalize();
   update_update(update.clone()).await?;
   Ok(update)
 }
 
-/// Pulls repo based stacks before a restart, attaching the pull logs
-/// to the update. Returns Err if the pull did not succeed.
-async fn maybe_pull_stack(
+/// Writes repo based stacks before a restart (the clone / pull of the
+/// repo, which brings the changed files to the host), attaching the
+/// logs to the update. Only writes: a restart needs the latest files,
+/// not the images, so their pull (which can fail on a registry rate
+/// limit or outage) neither runs nor cancels the restart. Returns Err
+/// if the write did not succeed ([stack_written]).
+async fn maybe_write_stack(
   stack: &Stack,
   update: &mut Update,
 ) -> anyhow::Result<()> {
@@ -1170,16 +1232,40 @@ async fn maybe_pull_stack(
     &server,
     repo,
     Some(update),
+    true,
   )
   .await?;
   update.logs.extend(res.logs.iter().cloned());
-  if !res.missing_files.is_empty() || !all_logs_success(&res.logs) {
+  if !stack_written(&res) {
     return Err(anyhow!(
-      "Failed to pull Stack before restart. See logs."
+      "Failed to write the Stack before restart. See logs."
     ));
   }
   Ok(())
 }
+
+/// Whether a write only ComposePull wrote the Stack: judged by its
+/// write / git logs. An older Periphery, which doesn't know
+/// `write_only`, still logs in to the registry and pulls the images
+/// after the write: those logs don't count, the restart needs none
+/// of it.
+fn stack_written(res: &ComposePullResponse) -> bool {
+  res.missing_files.is_empty()
+    && res
+      .logs
+      .iter()
+      .filter(|log| !IMAGE_PULL_STAGES.contains(&log.stage.as_str()))
+      .all(|log| log.success)
+}
+
+/// The log stages of the image pull which follows the write in
+/// Periphery's ComposePull: the registry login, the compose command
+/// wrapper's refusal, the `docker compose pull`.
+const IMAGE_PULL_STAGES: [&str; 3] = [
+  "Login to Registry",
+  "Compose Command Wrapper",
+  "Compose Pull",
+];
 
 #[instrument(
   "PullStackInner",
@@ -1187,6 +1273,7 @@ async fn maybe_pull_stack(
   fields(
     stack = stack.id,
     services = format!("{services:?}"),
+    write_only,
   )
 )]
 async fn pull_stack_inner(
@@ -1195,6 +1282,8 @@ async fn pull_stack_inner(
   server: &Server,
   mut repo: Option<Repo>,
   mut update: Option<&mut Update>,
+  // Only write the Stack, see [ComposePull::write_only].
+  write_only: bool,
 ) -> anyhow::Result<ComposePullResponse> {
   if let Some(update) = update.as_mut()
     && !services.is_empty()
@@ -1230,6 +1319,7 @@ async fn pull_stack_inner(
       git_token,
       registry_token,
       replacers,
+      write_only,
     })
     .await?;
 
@@ -1307,6 +1397,7 @@ impl Resolve<ExecuteArgs> for PullStack {
       &server,
       repo,
       Some(&mut update),
+      false,
     )
     .await?;
 
@@ -1491,13 +1582,18 @@ impl Resolve<ExecuteArgs> for StopStack {
 
 impl super::BatchExecute for BatchDestroyStack {
   type Resource = Stack;
-  fn single_request(&self, stack: String) -> ExecuteRequest {
-    ExecuteRequest::DestroyStack(DestroyStack {
+  type Single = DestroyStack;
+  const REQUEST: fn(DestroyStack) -> ExecuteRequest =
+    ExecuteRequest::DestroyStack;
+  const EXECUTION: fn(DestroyStack) -> Execution =
+    Execution::DestroyStack;
+  fn single(&self, stack: String) -> DestroyStack {
+    DestroyStack {
       stack,
       services: Vec::new(),
       remove_orphans: false,
       stop_time: None,
-    })
+    }
   }
 }
 
@@ -1866,7 +1962,9 @@ fn mask_whole_tokens(
 
 #[cfg(test)]
 mod tests {
-  use komodo_client::entities::update::UpdateStatus;
+  use komodo_client::entities::{
+    stack::StackFileDependency, update::UpdateStatus,
+  };
 
   use super::*;
 
@@ -1983,6 +2081,149 @@ mod tests {
 
     stack.config.repo = String::from("mbecker20/stacks");
     assert!(!is_ui_defined(&stack));
+  }
+
+  /// A UI defined Stack whose compose file uses a secret only
+  /// Periphery has: Core leaves its `[[NAME]]`, Periphery writes the
+  /// value. The deploy records the file as Core sent it, so an
+  /// unchanged Stack is a no-op, whether Periphery's read back has
+  /// the placeholder (this Periphery) or the value (an older one),
+  /// and the value is never stored (K3-1).
+  #[test]
+  fn ui_defined_stack_with_a_periphery_secret_compares_as_sent() {
+    let compose = |password: &str| {
+      format!(
+        "services:\n  db:\n    environment:\n      PASSWORD: {password}\n      TOKEN: [[CORE_TOKEN]]\n"
+      )
+    };
+    let mut stack = Stack::default();
+    stack.config.file_contents = compose("[[DB_PASS]]");
+    stack.config.config_files =
+      vec![StackFileDependency::full_redeploy(String::from(
+        "app.conf",
+      ))];
+    // Core's interpolation, as DeployStack (prepare_stack_run) and
+    // latest_stack_contents apply it: DB_PASS is not Core's.
+    let secrets = HashMap::from([(
+      String::from("CORE_TOKEN"),
+      String::from("core-value"),
+    )]);
+    Interpolator::new(Some(&HashMap::new()), &secrets)
+      .interpolate_stack(&mut stack)
+      .unwrap();
+    let sent = stack.config.file_contents.clone();
+    assert!(
+      sent.contains("[[DB_PASS]]") && sent.contains("core-value")
+    );
+
+    let older_periphery = sent.replace("[[DB_PASS]]", "s3cret");
+    for read_back in [sent.clone(), older_periphery] {
+      let read_back = [
+        StackRemoteFileContents {
+          path: String::from("compose.yaml"),
+          contents: read_back,
+          services: Vec::new(),
+          requires: StackFileRequires::Redeploy,
+        },
+        StackRemoteFileContents {
+          path: String::from("app.conf"),
+          contents: String::from("level = debug"),
+          services: Vec::new(),
+          requires: StackFileRequires::Redeploy,
+        },
+      ];
+      let deployed = deployed_file_contents(&stack, &read_back);
+      assert_eq!(deployed[0].contents, sent);
+      // The Stack's other files are recorded as read back.
+      assert_eq!(deployed[1].contents, "level = debug");
+      assert!(is_no_change(&deploy_if_changed_action(
+        &stack,
+        Some(&deployed),
+        Some(&ui_defined_contents(&stack)),
+      )));
+    }
+
+    // A repo Stack records its files as read back.
+    stack.config.repo = String::from("mbecker20/stacks");
+    let read_back = [StackRemoteFileContents {
+      path: String::from("compose.yaml"),
+      contents: String::from("services: {}"),
+      services: Vec::new(),
+      requires: StackFileRequires::Redeploy,
+    }];
+    assert_eq!(
+      deployed_file_contents(&stack, &read_back)[0].contents,
+      "services: {}"
+    );
+  }
+
+  /// DeployStackIfChanged runs its deploys / restarts by the Stack's
+  /// id, never its name, which a rename during its slow steps would
+  /// make another Stack's (K3-10). The per run overrides go along.
+  #[test]
+  fn deploy_if_changed_runs_by_stack_id() {
+    let stack = Stack {
+      id: String::from("6560a1b2c3d4e5f6a7b8c9d0"),
+      name: String::from("web"),
+      ..Default::default()
+    };
+    let origin = DeployStackIfChanged {
+      stack: String::from("web"),
+      stop_time: Some(5),
+      auto_pull: Some(false),
+      force_recreate: None,
+      destroy_before_deploy: Some(true),
+    };
+    let deploy = inner_deploy(
+      &stack,
+      vec![String::from("db")],
+      &origin,
+      Some(true),
+    );
+    assert_eq!(deploy.stack, stack.id);
+    assert_eq!(deploy.services, ["db"]);
+    assert_eq!(deploy.stop_time, Some(5));
+    assert_eq!(deploy.auto_pull, Some(false));
+    assert_eq!(deploy.force_recreate, Some(true));
+    assert_eq!(deploy.destroy_before_deploy, Some(true));
+    let restart = inner_restart(&stack, Vec::new());
+    assert_eq!(restart.stack, stack.id);
+    assert!(restart.services.is_empty());
+  }
+
+  /// The write before a restart is judged by the write / git logs
+  /// only: a failed image pull (from an older Periphery, which pulls
+  /// anyway) doesn't cancel the restart a changed file needs (K3-8).
+  #[test]
+  fn restart_write_is_judged_by_the_write_logs() {
+    let res =
+      |logs: Vec<Log>, missing: &[&str]| ComposePullResponse {
+        missing_files: missing
+          .iter()
+          .map(|f| f.to_string())
+          .collect(),
+        remote_errors: Vec::new(),
+        logs,
+      };
+    let pulled = Log::simple("Git Pull", String::from("pulled"));
+    assert!(stack_written(&res(vec![pulled.clone()], &[])));
+    assert!(stack_written(&res(
+      vec![
+        pulled.clone(),
+        Log::error("Login to Registry", String::from("denied")),
+        Log::error("Compose Pull", String::from("rate limited")),
+      ],
+      &[]
+    )));
+    assert!(!stack_written(&res(
+      vec![Log::error("Git Pull", String::from("no route"))],
+      &[]
+    )));
+    assert!(!stack_written(&res(
+      vec![Log::error("Write Stack", String::from("disk full"))],
+      &[]
+    )));
+    assert!(!stack_written(&res(vec![pulled], &["nginx.conf"])));
   }
 
   /// Without latest contents (eg. never read) the changes can't be

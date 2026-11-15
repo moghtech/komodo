@@ -3,7 +3,6 @@ use std::pin::Pin;
 use anyhow::Context;
 use axum::{Extension, Router, extract::Path, routing::post};
 use axum_extra::{TypedHeader, headers::ContentType};
-use database::mungos::by_id::find_one_by_id;
 use formatting::format_serror;
 use futures_util::future::join_all;
 use komodo_client::{
@@ -35,14 +34,13 @@ use crate::{
     query::get_all_tags,
     status::{bad_request, marked_status},
     update::{
-      handle_resolve_result, mask_secrets, push_masked_error_log,
-      update_update,
+      find_update, handle_resolve_result, mask_secrets,
+      push_masked_error_log, update_update,
     },
   },
   resource::{
     self, KomodoResource, list_full_for_user_using_pattern,
   },
-  state::db_client,
 };
 
 mod action;
@@ -58,6 +56,7 @@ mod swarm;
 mod sync;
 mod target;
 
+pub use deployment::spawn_auto_update_deploy;
 pub use target::{
   check_execution_target, create_execution_update,
   init_execution_update,
@@ -298,68 +297,75 @@ pub fn inner_handler(
       ));
     }
 
-    // Spawn a task for the execution which continues
-    // running after this method returns.
-    let handle =
-      tokio::spawn(task(task_id, request, user, update.clone()));
-
-    // Spawns another task to monitor the first for failures,
-    // and add the log to Update about it (which primary task can't do because it errored out)
-    tokio::spawn({
-      let update_id = update.id.clone();
-      async move {
-        let (warning, stage, error) = match handle.await {
-          Ok(Err(e)) => (
-            format!("/execute request task error: {e:#}"),
-            "Task Error",
-            format_serror(&e.into()),
-          ),
-          Err(e) => (
-            format!("/execute request spawn error: {e:?}"),
-            "Spawn Error",
-            format!("{e:#?}"),
-          ),
-          _ => return,
-        };
-        // The error can quote secret values,
-        // see [push_masked_error_log].
-        let masker = SecretMasker::load().await;
-        warn!(
-          api = "Execute",
-          task_id = task_id.to_string(),
-          "{}",
-          mask_secrets(&masker, &warning),
-        );
-        let res = async {
-          // Nothing to do if update was never actually created,
-          // which is the case when the id is empty.
-          if update_id.is_empty() {
-            return Ok(());
-          }
-          let mut update =
-            find_one_by_id(&db_client().updates, &update_id)
-              .await
-              .context("Failed to query to db")?
-              .context("No Update exists with given id")?;
-          push_masked_error_log(&mut update, &masker, stage, error);
-          update.finalize();
-          update_update(update).await
-        }
-        .await;
-
-        if let Err(e) = res {
-          warn!(
-            api = "Execute",
-            task_id = task_id.to_string(),
-            update_id,
-            "Failed to modify Update with task error log | {e:#}"
-          );
-        }
-      }
-    });
+    spawn_execution_task(
+      task_id,
+      update.id.clone(),
+      task(task_id, request, user, update.clone()),
+    );
 
     Ok(ExecutionResult::Single(update.into()))
   })
+}
+
+/// Spawns the task of an execution whose Update was created, which
+/// continues running after the caller returns, and another task
+/// which watches it: an error or a panic of the execution task is
+/// logged to the Update, which is finalized (the execution task
+/// can't do that itself, it errored out).
+fn spawn_execution_task<T: Send + 'static>(
+  task_id: Uuid,
+  update_id: String,
+  execution: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+) {
+  let handle = tokio::spawn(execution);
+  tokio::spawn(async move {
+    let (warning, stage, error) = match handle.await {
+      Ok(Err(e)) => (
+        format!("/execute request task error: {e:#}"),
+        "Task Error",
+        format_serror(&e.into()),
+      ),
+      Err(e) => (
+        format!("/execute request spawn error: {e:?}"),
+        "Spawn Error",
+        format!("{e:#?}"),
+      ),
+      _ => return,
+    };
+    // The error can quote secret values,
+    // see [push_masked_error_log].
+    let masker = SecretMasker::load().await;
+    warn!(
+      api = "Execute",
+      task_id = task_id.to_string(),
+      "{}",
+      mask_secrets(&masker, &warning),
+    );
+    let res = async {
+      // Nothing to do if update was never actually created,
+      // which is the case when the id is empty.
+      if update_id.is_empty() {
+        return Ok(());
+      }
+      let mut update = find_update(&update_id)
+        .await
+        .context("Failed to query to db")?
+        .context("No Update exists with given id")?;
+      push_masked_error_log(&mut update, &masker, stage, error);
+      update.finalize();
+      update_update(update).await
+    }
+    .await;
+
+    if let Err(e) = res {
+      warn!(
+        api = "Execute",
+        task_id = task_id.to_string(),
+        update_id,
+        "Failed to modify Update with task error log | {e:#}"
+      );
+    }
+  });
 }
 
 async fn task(
@@ -539,11 +545,56 @@ fn swarm_mode_refusal(
   ))
 }
 
+/// A batch execution: the single execution it runs on each resource
+/// its `pattern` / `tags` match. The one mapping of each batch type,
+/// shared by the `/execute` batch ([batch_execute]) and a Procedure's
+/// batch stage (procedure::engine), so a per run override passed down
+/// reaches both (they drifted once, over the tags filter).
 trait BatchExecute {
   type Resource: KomodoResource;
-  /// Takes `&self` so the batch request can pass any
-  /// per run overrides down to the single executions.
-  fn single_request(&self, name: String) -> ExecuteRequest;
+  /// The single execution's request.
+  type Single;
+  /// The [ExecuteRequest] variant of [Self::Single].
+  const REQUEST: fn(Self::Single) -> ExecuteRequest;
+  /// The Procedure [Execution] variant of [Self::Single].
+  const EXECUTION: fn(Self::Single) -> Execution;
+  /// The single execution on the resource `name`. Takes `&self` so
+  /// the batch request can pass any per run overrides down.
+  fn single(&self, name: String) -> Self::Single;
+}
+
+/// The names of the resources of type `R` a batch matches by
+/// `pattern` and `tags`, among those `user` has `level` on.
+async fn batch_targets<R: KomodoResource>(
+  pattern: &str,
+  tags: &[String],
+  user: &User,
+  level: PermissionLevel,
+) -> anyhow::Result<Vec<String>> {
+  let all_tags = if tags.is_empty() {
+    vec![]
+  } else {
+    get_all_tags(None).await?
+  };
+  let resources = list_full_for_user_using_pattern::<R>(
+    pattern,
+    ResourceQuery {
+      tags: tags.to_vec(),
+      ..Default::default()
+    },
+    None,
+    None,
+    user,
+    level.into(),
+    &all_tags,
+  )
+  .await?;
+  Ok(
+    resources
+      .into_iter()
+      .map(|resource| resource.name)
+      .collect(),
+  )
 }
 
 #[instrument("BatchExecute", skip(batch, user))]
@@ -553,29 +604,17 @@ async fn batch_execute<E: BatchExecute>(
   tags: &[String],
   user: &User,
 ) -> anyhow::Result<BatchExecutionResponse> {
-  let all_tags = if tags.is_empty() {
-    vec![]
-  } else {
-    get_all_tags(None).await?
-  };
-
-  let resources = list_full_for_user_using_pattern::<E::Resource>(
+  let names = batch_targets::<E::Resource>(
     pattern,
-    ResourceQuery {
-      tags: tags.to_vec(),
-      ..Default::default()
-    },
-    None,
-    None,
+    tags,
     user,
-    PermissionLevel::Execute.into(),
-    &all_tags,
+    PermissionLevel::Execute,
   )
   .await?;
 
-  let futures = resources.into_iter().map(|resource| {
+  let futures = names.into_iter().map(|name| {
     let user = user.clone();
-    let request = batch.single_request(resource.name.clone());
+    let request = E::REQUEST(batch.single(name.clone()));
     async move {
       inner_handler(request, user)
         .await
@@ -586,7 +625,7 @@ async fn batch_execute<E: BatchExecute>(
           update
         })
         .map_err(|e| BatchExecutionResponseItemErr {
-          name: resource.name,
+          name,
           error: e.into(),
         })
         .into()
@@ -682,6 +721,64 @@ mod tests {
       })),
       None
     );
+  }
+
+  /// Each batch type maps to its single execution once: the
+  /// `/execute` batch and a Procedure's batch stage run the very same
+  /// request, the per run overrides included (K3-7).
+  #[test]
+  fn batches_run_the_same_single_request_in_both_paths() {
+    fn same<E>(batch: serde_json::Value) -> serde_json::Value
+    where
+      E: BatchExecute + serde::de::DeserializeOwned,
+      E::Single: Clone,
+    {
+      let batch: E = serde_json::from_value(batch).unwrap();
+      let single = batch.single(String::from("target"));
+      let request =
+        serde_json::to_value(E::REQUEST(single.clone())).unwrap();
+      let execution =
+        serde_json::to_value(E::EXECUTION(single)).unwrap();
+      assert_eq!(request, execution);
+      // The single request targets the matched resource.
+      assert!(
+        request["params"]
+          .as_object()
+          .unwrap()
+          .values()
+          .any(|value| value == "target"),
+        "{request}"
+      );
+      request
+    }
+    let plain = json!({ "pattern": "*", "tags": ["prod"] });
+    let overrides = json!({
+      "pattern": "*",
+      "tags": ["prod"],
+      "auto_pull": false,
+      "force_recreate": true,
+      "destroy_before_deploy": true,
+    });
+    same::<BatchRunProcedure>(plain.clone());
+    same::<BatchRunAction>(plain.clone());
+    same::<BatchRunBuild>(plain.clone());
+    same::<BatchCloneRepo>(plain.clone());
+    same::<BatchPullRepo>(plain.clone());
+    same::<BatchBuildRepo>(plain.clone());
+    same::<BatchDeploy>(plain.clone());
+    same::<BatchDestroyDeployment>(plain.clone());
+    same::<BatchPullStack>(plain.clone());
+    same::<BatchDestroyStack>(plain);
+    for request in [
+      same::<BatchDeployStack>(overrides.clone()),
+      same::<BatchDeployStackIfChanged>(overrides),
+    ] {
+      let params = &request["params"];
+      assert_eq!(params["stack"], "target");
+      assert_eq!(params["auto_pull"], false);
+      assert_eq!(params["force_recreate"], true);
+      assert_eq!(params["destroy_before_deploy"], true);
+    }
   }
 
   /// An unknown method and params which don't parse are both the

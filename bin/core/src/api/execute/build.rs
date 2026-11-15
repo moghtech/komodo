@@ -16,7 +16,7 @@ use komodo_client::{
   api::{
     execute::{
       BatchExecutionResponse, BatchRunBuild, CancelBuild, Deploy,
-      RunBuild,
+      Execution, RunBuild,
     },
     write::RefreshBuildCache,
   },
@@ -24,7 +24,7 @@ use komodo_client::{
     Operation, ResourceTarget,
     alert::AlertData,
     all_logs_success,
-    build::{Build, BuildConfig},
+    build::{Build, BuildConfig, BuildInfo},
     builder::Builder,
     deployment::DeploymentState,
     komodo_timestamp, optional_string,
@@ -61,8 +61,12 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchRunBuild {
   type Resource = Build;
-  fn single_request(&self, build: String) -> ExecuteRequest {
-    ExecuteRequest::RunBuild(RunBuild { build })
+  type Single = RunBuild;
+  const REQUEST: fn(RunBuild) -> ExecuteRequest =
+    ExecuteRequest::RunBuild;
+  const EXECUTION: fn(RunBuild) -> Execution = Execution::RunBuild;
+  fn single(&self, build: String) -> RunBuild {
+    RunBuild { build }
   }
 }
 
@@ -124,6 +128,13 @@ impl Resolve<ExecuteArgs> for RunBuild {
       None
     };
 
+    // Secret args, a dockerfile or a linked Repo environment which
+    // failed to decrypt are refused rather than built with.
+    resource::contents::ensure_opened::<Build>(&mut build.config)?;
+    if let Some(repo) = repo.as_mut() {
+      resource::contents::ensure_opened::<Repo>(&mut repo.config)?;
+    }
+
     let VariablesAndSecrets {
       mut variables,
       secrets,
@@ -138,6 +149,11 @@ impl Resolve<ExecuteArgs> for RunBuild {
     if build.config.builder_id.is_empty() {
       return Err(anyhow!("Must attach builder to RunBuild").into());
     }
+
+    // Recorded as the built dockerfile once the build succeeded, as
+    // written (before the interpolation below).
+    let ui_dockerfile =
+      ui_defined_dockerfile(&build.config).map(str::to_string);
 
     // Subscribed before the build is marked building (see
     // [BuilderRun::subscribe]).
@@ -365,7 +381,8 @@ impl Resolve<ExecuteArgs> for RunBuild {
       };
     }
 
-    if all_logs_success(&update.logs) {
+    let built = all_logs_success(&update.logs);
+    if built {
       let _ = update_one_by_id(
         &db_client().builds,
         &build.id,
@@ -411,6 +428,23 @@ impl Resolve<ExecuteArgs> for RunBuild {
       });
     }
 
+    // After the cache refresh, which read the repo / host dockerfile
+    // the build used.
+    if built
+      && let Err(e) = record_built_contents(
+        &build.id,
+        ui_dockerfile,
+        build.config.files_on_host,
+        &update.commit_hash,
+      )
+      .await
+    {
+      warn!(
+        "Failed to record the built dockerfile of Build {} | {e:#}",
+        build.name
+      );
+    }
+
     let update =
       end_builder_run(update, &target, false, failure_alert).await?;
 
@@ -424,6 +458,70 @@ impl Resolve<ExecuteArgs> for RunBuild {
 
     Ok(update)
   }
+}
+
+/// The UI defined dockerfile, when the Build builds it: it has no
+/// files on host, repo or linked repo (as Periphery decides).
+fn ui_defined_dockerfile(config: &BuildConfig) -> Option<&str> {
+  (!config.files_on_host
+    && config.repo.is_empty()
+    && config.linked_repo.is_empty()
+    && !config.dockerfile.is_empty())
+  .then_some(config.dockerfile.as_str())
+}
+
+/// The dockerfile a successful build built: the UI defined one, or
+/// the one on the host / in the repo, as the cache refresh after the
+/// build read it (`info`, opened). A repo's only when the refresh read
+/// the commit which was built (`built_hash`): a push in between would
+/// otherwise record a dockerfile which wasn't built. `None` when it
+/// isn't known (the refresh failed, or read another commit).
+fn built_dockerfile(
+  ui_dockerfile: Option<String>,
+  files_on_host: bool,
+  info: &BuildInfo,
+  built_hash: &str,
+) -> Option<String> {
+  if ui_dockerfile.is_some() {
+    return ui_dockerfile;
+  }
+  if info.remote_error.is_some() {
+    return None;
+  }
+  let contents = info.remote_contents.as_ref()?;
+  let same_commit = !built_hash.is_empty()
+    && info.latest_hash.as_deref() == Some(built_hash);
+  (files_on_host || same_commit).then(|| contents.clone())
+}
+
+/// Records the dockerfile a successful build built on the Build
+/// (`info.built_contents`, see [built_dockerfile]), sealed like the
+/// other cached contents. Cleared when it isn't known, rather than
+/// left showing an earlier build's.
+async fn record_built_contents(
+  id: &str,
+  ui_dockerfile: Option<String>,
+  files_on_host: bool,
+  built_hash: &str,
+) -> anyhow::Result<()> {
+  let built_contents = if ui_dockerfile.is_some() {
+    ui_dockerfile
+  } else {
+    let mut build = resource::get::<Build>(id).await?;
+    resource::contents::open_info::<Build>(id, &mut build.info);
+    built_dockerfile(None, files_on_host, &build.info, built_hash)
+  };
+  let mut info = BuildInfo {
+    built_contents,
+    ..Default::default()
+  };
+  resource::contents::seal_info::<Build>(id, &mut info)?;
+  resource::update_info_fields::<Build>(
+    id,
+    &info,
+    &["built_contents"],
+  )
+  .await
 }
 
 pub async fn validate_cancel_build(
@@ -544,6 +642,10 @@ async fn handle_post_build_redeploy(build_id: &str) {
         ]
         .contains(&state)
         {
+          // A Deploy request: when the image pull fails it still
+          // runs the image on the host, which for a Build without a
+          // registry is the only copy (built there). Only the image
+          // auto update requires the pull.
           let res = super::run_inline(
             Deploy {
               deployment: deployment.id.clone(),
@@ -625,4 +727,114 @@ async fn validate_account_extract_registry_tokens(
       .map(|((domain, account), token)| (domain, account, token))
       .collect(),
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// K3-3 / D-K8: the dockerfile a successful build records, from the
+  /// source the build used.
+  #[test]
+  fn built_dockerfile_comes_from_the_source_built() {
+    // UI defined: the dockerfile as written (before interpolation).
+    let ui = BuildConfig {
+      dockerfile: String::from("FROM alpine\nARG V=[[VERSION]]\n"),
+      ..Default::default()
+    };
+    assert_eq!(
+      ui_defined_dockerfile(&ui),
+      Some(ui.dockerfile.as_str())
+    );
+    // A repo, linked repo or files on host build uses its file, even
+    // with a UI dockerfile left in the config.
+    for config in [
+      BuildConfig {
+        repo: String::from("org/repo"),
+        ..ui.clone()
+      },
+      BuildConfig {
+        linked_repo: String::from("repo-id"),
+        ..ui.clone()
+      },
+      BuildConfig {
+        files_on_host: true,
+        ..ui.clone()
+      },
+      BuildConfig::default(),
+    ] {
+      assert_eq!(ui_defined_dockerfile(&config), None);
+    }
+
+    let refreshed = |hash: Option<&str>| BuildInfo {
+      remote_contents: Some(String::from("FROM debian\n")),
+      latest_hash: hash.map(str::to_string),
+      ..Default::default()
+    };
+    let built =
+      |ui: Option<&str>, on_host, info: &BuildInfo, hash| {
+        built_dockerfile(ui.map(str::to_string), on_host, info, hash)
+      };
+    // The UI dockerfile wins over any cached file.
+    assert_eq!(
+      built(Some("FROM alpine\n"), false, &refreshed(None), "")
+        .as_deref(),
+      Some("FROM alpine\n")
+    );
+    // Files on host: the file the refresh read after the build.
+    assert_eq!(
+      built(None, true, &refreshed(None), "").as_deref(),
+      Some("FROM debian\n")
+    );
+    // A repo: only when the refresh read the commit built.
+    assert_eq!(
+      built(None, false, &refreshed(Some("abc1234")), "abc1234")
+        .as_deref(),
+      Some("FROM debian\n")
+    );
+    assert_eq!(
+      built(None, false, &refreshed(Some("def5678")), "abc1234"),
+      None
+    );
+    assert_eq!(built(None, false, &refreshed(None), ""), None);
+    // The refresh failed: not known.
+    let failed = BuildInfo {
+      remote_error: Some(String::from("Failed to read dockerfile")),
+      ..refreshed(Some("abc1234"))
+    };
+    assert_eq!(built(None, false, &failed, "abc1234"), None);
+    assert_eq!(built(None, true, &BuildInfo::default(), ""), None);
+  }
+
+  /// The recorded dockerfile is sealed like the other cached
+  /// contents, under the built contents field of the Build.
+  #[test]
+  fn built_dockerfile_is_sealed() {
+    crate::encryption::init_test_keys();
+    let id = "65f0c0ffee65f0c0ffee65fb";
+    let mut info = BuildInfo {
+      built_contents: Some(String::from("FROM alpine\n")),
+      ..Default::default()
+    };
+    resource::contents::seal_info::<Build>(id, &mut info).unwrap();
+    let stored = info.built_contents.clone().unwrap();
+    assert!(database::encryption::is_sealed(&stored));
+    assert_eq!(
+      crate::encryption::open(
+        &stored,
+        crate::encryption::BUILD_BUILT_CONTENTS,
+        id
+      )
+      .unwrap()
+      .as_str(),
+      "FROM alpine\n"
+    );
+    let update =
+      resource::partial_info_update(&info, &["built_contents"])
+        .unwrap();
+    assert_eq!(
+      update,
+      doc! { "$set": { "info.built_contents": stored } }
+    );
+  }
 }

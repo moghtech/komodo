@@ -33,7 +33,7 @@ pub fn app() -> Router {
     .nest(
       "/auth",
       mogh_auth_server::api::router::<KomodoAuthImpl>()
-        .layer(hide_unauthenticated_server_errors()),
+        .layer(hide_auth_server_errors()),
     )
     // The supporter key (mogh_supporter): the badge's signed key for
     // every user, and its management for super admins.
@@ -69,12 +69,18 @@ fn user_router() -> Router {
   ))
 }
 
-/// Server errors (5xx) of the routes of `/auth` reachable without
-/// authentication (the login flows) carry no details, only the
-/// status reason: their messages can name internal hosts, urls or
-/// paths (eg. a database error), or tell about a user. The full error
-/// is logged instead, under the `mogh_error` target. The webhook
-/// `/listener` hides them all the same.
+/// How the routes of `/auth` reachable without authentication (the
+/// logins, sign ups and external login flows) answer a server error
+/// (5xx): with its top-level message alone, the chain of causes only
+/// in Core's log (target `mogh_error`). The causes of a database
+/// error name internals (the database host, the query), while the
+/// top-level message is Core's own: every database call of the auth
+/// hooks ([crate::auth]) adds one ("Failed to query database for
+/// user"), and some are meant for the user, eg. "An admin can reset
+/// the users 2fa if this persists" when a user's 2fa credentials
+/// can't be decrypted, which the status' reason alone would lose
+/// (X1a-4, as Cicada's auth router). The webhook `/listener` answers
+/// only the status' reason.
 ///
 /// `/auth/manage` is authenticated, and like the other authenticated
 /// apis keeps the details (mogh_error's default, not changed process
@@ -84,10 +90,9 @@ fn user_router() -> Router {
 /// `/auth/token` (token exchange) answers with RFC 6749 errors,
 /// which the auth server already strips of internal details. They
 /// are kept, so clients can tell eg. `temporarily_unavailable`.
-fn hide_unauthenticated_server_errors() -> HideServerErrorDetailsLayer
-{
+fn hide_auth_server_errors() -> HideServerErrorDetailsLayer {
   // The paths within the nested router, ie. without `/auth`.
-  hide_server_error_details(ServerErrorDetail::Generic)
+  hide_server_error_details(ServerErrorDetail::Message)
     .except(|path| path.starts_with("/manage") || path == "/token")
 }
 
@@ -121,21 +126,48 @@ mod tests {
         })),
       )
     };
+    // The local login's user lookup (`find_user_with_username`) with
+    // the database call failing as an unreachable database does,
+    // naming its host.
+    let database_down = || async {
+      let unreachable = database::mungos::mongodb::error::Error::from(
+        std::io::Error::other(
+          "Server selection timeout: No available servers. \
+          Topology: { Servers: [ { Address: mongo:27017 } ] }",
+        ),
+      );
+      crate::auth::login_user(Err(unreachable)).await.map(|_| ())
+    };
+    // ... and finding a user whose 2fa credentials can't be read.
+    let undecryptable = || async {
+      let user = User {
+        id: String::from("6566c4fbc3e5d8a7a6a9f0e1"),
+        username: String::from("locked-out"),
+        passkey: komodo_client::entities::user::UserPasskeyConfig {
+          passkey: Some(serde_json::json!(1)),
+          created_at: 1,
+        },
+        ..Default::default()
+      };
+      crate::auth::login_user(Ok(Some(user))).await.map(|_| ())
+    };
     Router::new().nest(
       "/auth",
       Router::new()
         .route("/login/LoginLocalUser", post(failing))
+        .route("/login/DatabaseDown", post(database_down))
+        .route("/login/Undecryptable", post(undecryptable))
         .route("/login/Refused", post(refused))
         .route("/manage/GetUserId", post(failing))
         .route("/token", post(unavailable))
-        .layer(hide_unauthenticated_server_errors()),
+        .layer(hide_auth_server_errors()),
     )
   }
 
   async fn call(
     addr: std::net::SocketAddr,
     path: &str,
-  ) -> (StatusCode, Serror) {
+  ) -> (StatusCode, Serror, String) {
     let res = reqwest::Client::builder()
       .no_proxy()
       .build()
@@ -145,27 +177,108 @@ mod tests {
       .await
       .unwrap();
     let status = StatusCode::from_u16(res.status().as_u16()).unwrap();
-    (status, res.json().await.unwrap())
+    let body = res.text().await.unwrap();
+    (status, serde_json::from_str(&body).unwrap(), body)
   }
 
+  /// Core's app under a configured Content-Security-Policy, as
+  /// mogh_server serves it: the API docs page (`/docs`) is answered
+  /// with the sources it loads added (mogh_server 4.0's
+  /// `docs_content_security_policy`: before, every page had the
+  /// policy as configured, a blank `/docs` unless the operator added
+  /// the sources for every page), every other page with the policy
+  /// as configured.
   #[tokio::test]
-  async fn unauthenticated_server_errors_carry_no_details() {
+  async fn the_docs_page_gets_the_sources_it_loads() {
+    let policy = "default-src 'self'; object-src 'none'";
+    let config = komodo_client::entities::config::core::CoreConfig {
+      content_security_policy: policy.to_string(),
+      ..Default::default()
+    };
+    let app = mogh_server::configure_app(super::app(), &&config)
+      .unwrap()
+      .into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server =
+      tokio::spawn(async move { axum::serve(listener, app).await });
+    let policy_of = async |path: &str| {
+      let res = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}{path}"))
+        .send()
+        .await
+        .unwrap();
+      assert!(res.status().is_success(), "{path}: {}", res.status());
+      res.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string()
+    };
+    let docs = policy_of("/docs").await;
+    assert_eq!(
+      docs,
+      mogh_server::docs_content_security_policy(policy)
+    );
+    assert!(docs.starts_with(policy), "{docs}");
+    assert!(
+      docs.contains(
+        "script-src 'self' https://cdn.jsdelivr.net/npm/@scalar/"
+      ),
+      "{docs}"
+    );
+    assert!(
+      docs.contains("font-src 'self' https://fonts.scalar.com"),
+      "{docs}"
+    );
+    assert_eq!(policy_of("/version").await, policy);
+    server.abort();
+  }
+
+  /// The login routes answer a server error with its top-level
+  /// message only (X1a-4): Core's own context of a database error,
+  /// never the driver's message naming the database host, and the
+  /// hint Komodo writes for a user whose 2fa can't be read (both
+  /// were "Internal Server Error"). The authenticated manage api
+  /// keeps the whole error, token exchange its OAuth error.
+  #[tokio::test]
+  async fn auth_server_errors_carry_their_message_only() {
     let listener =
       tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server =
       tokio::spawn(async move { axum::serve(listener, app()).await });
     let call = |path| call(addr, path);
-    let (status, error) = call("/auth/login/LoginLocalUser").await;
+    let (status, error, body) =
+      call("/auth/login/LoginLocalUser").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(error.error, "Internal Server Error");
+    assert_eq!(error.error, "outer detail");
+    assert!(error.trace.is_empty());
+    assert!(!body.contains("mongo:27017"), "{body}");
+    let (status, error, body) =
+      call("/auth/login/DatabaseDown").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error.error, "Failed to query database for user");
+    assert!(error.trace.is_empty());
+    assert!(!body.contains("mongo:27017"), "{body}");
+    assert!(!body.contains("Server selection"), "{body}");
+    let (status, error, _) = call("/auth/login/Undecryptable").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+      error.error,
+      "Failed to load the users credentials. \
+      An admin can reset the users 2fa if this persists."
+    );
     assert!(error.trace.is_empty());
     // Client errors keep their message, it is meant for the caller.
-    let (status, error) = call("/auth/login/Refused").await;
+    let (status, error, _) = call("/auth/login/Refused").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(error.error, "Invalid login credentials");
     // The authenticated manage api keeps the details.
-    let (status, error) = call("/auth/manage/GetUserId").await;
+    let (status, error, _) = call("/auth/manage/GetUserId").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(error.error, "outer detail");
     assert_eq!(error.trace, ["inner detail: mongo:27017"]);

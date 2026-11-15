@@ -30,6 +30,7 @@ use crate::{
     update::update_update,
   },
   permission::get_check_permissions,
+  resource::contents::ensure_opened,
   state::{action_states, db_client},
   sync::{
     ResourceSyncTrait, SyncUpdates,
@@ -74,12 +75,14 @@ impl Resolve<ExecuteArgs> for RunSync {
       resource_type: match_resource_type,
       resources: match_resources,
     } = self;
-    let sync = get_check_permissions::<entities::sync::ResourceSync>(
-      &sync,
-      user,
-      PermissionLevel::Execute.into(),
-    )
+    let mut sync = get_check_permissions::<
+      entities::sync::ResourceSync,
+    >(&sync, user, PermissionLevel::Execute.into())
     .await?;
+
+    // A sync file which failed to decrypt is refused rather than
+    // parsed as its ciphertext.
+    ensure_opened::<ResourceSync>(&mut sync.config)?;
 
     let repo = if !sync.config.files_on_host
       && !sync.config.linked_repo.is_empty()
