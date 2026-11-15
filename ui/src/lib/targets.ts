@@ -12,6 +12,67 @@ import type { Types } from "komodo_client";
 
 export type TargetType = Types.ResourceTarget["type"];
 
+/** The target types which are resources: every one but System. */
+export type ResourceType = Exclude<TargetType, "System">;
+
+/**
+ * Every resource type, in the order the sidebar lists them. The test
+ * checks it against the generated `ResourceTarget`.
+ */
+export const RESOURCE_TARGETS = [
+  "Server",
+  "Swarm",
+  "Stack",
+  "Deployment",
+  "Build",
+  "Repo",
+  "Procedure",
+  "Action",
+  "Builder",
+  "Alerter",
+  "ResourceSync",
+] as const satisfies readonly ResourceType[];
+
+/**
+ * Whether `type` names a resource type. A type from a url (or the
+ * System target of an alert / update) is any string, and looking up
+ * the resource components of no resource type crashed the page.
+ */
+export function isResourceType(
+  type: string | null | undefined,
+): type is ResourceType {
+  return !!type && (RESOURCE_TARGETS as readonly string[]).includes(type);
+}
+
+/**
+ * The resource type of a url's type segment (`stacks`,
+ * `resource-syncs`), undefined for a segment naming none (eg.
+ * `/settings/login-providers` gave "Setting", which crashed the
+ * resource page instead of showing Not Found).
+ */
+export function resourceTypeOfPath(
+  segment: string | undefined,
+): ResourceType | undefined {
+  if (!segment) return undefined;
+  const type =
+    segment === "resource-syncs"
+      ? "ResourceSync"
+      : segment[0].toUpperCase() + segment.slice(1, -1);
+  return isResourceType(type) ? type : undefined;
+}
+
+/**
+ * The `type` filter of the Updates / Alerts pages, undefined for none
+ * and for a param naming no resource type (eg. `System`, a typo): the
+ * filter's resource selector looks the components up by it.
+ */
+export function resourceTypeParam(
+  params: URLSearchParams,
+): ResourceType | undefined {
+  const type = params.get("type");
+  return isResourceType(type) ? type : undefined;
+}
+
 /** Each Operation by the target type of its Updates. */
 export const OPERATION_TARGETS = {
   None: "System",
@@ -157,6 +218,7 @@ export const OPERATION_TARGETS = {
   RotateEncryptionKey: "System",
   CreateVariable: "System",
   UpdateVariableValue: "System",
+  UpdateVariableIsSecret: "System",
   DeleteVariable: "System",
   CreateGitProviderAccount: "System",
   UpdateGitProviderAccount: "System",

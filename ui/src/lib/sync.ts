@@ -4,10 +4,41 @@
 // whose files declare nothing deletes every resource (and variable /
 // user group) it includes.
 //
+// A user without Write or Inspect on a Sync may still run it (Execute),
+// but Core removes its file contents (and their read errors) from
+// GetResourceSync / ListFullResourceSyncs for that user: `remote_contents`
+// is `[]` then, which reads as "the files declare nothing". With the
+// files hidden ([syncFilesHidden]) the client side checks are skipped,
+// and Core's own answer decides: the pending error of its refresh, and
+// RunSync refusing the delete pass (it runs the rest).
+//
 // No `@/` imports: `node --test src/lib/sync.test.mjs` loads this
 // file directly.
 
 import type { Types } from "komodo_client";
+
+/**
+ * Whether Core hides the sync files from a user with this permission
+ * on the Sync (no Write, no Inspect). An admin's permission is Write.
+ */
+export function syncFilesHidden(
+  level: Types.PermissionLevel | undefined,
+  specific: Types.SpecificPermission[] | undefined,
+) {
+  return (
+    (level as string | undefined) !== "Write" &&
+    !(specific as string[] | undefined)?.includes("Inspect")
+  );
+}
+
+/** This does NOT include pending deploys, which are only for Execute direction. */
+export function resourceSyncNoChanges(sync: Types.ResourceSync) {
+  return (
+    (sync.info?.resource_updates?.length ?? 0) === 0 &&
+    (sync.info?.variable_updates?.length ?? 0) === 0 &&
+    (sync.info?.user_group_updates?.length ?? 0) === 0
+  );
+}
 
 /** Checks file contents empty, not including whitespace / comments */
 export function fileContentsEmpty(contents?: string) {
@@ -36,11 +67,16 @@ export function syncFilesDeclareNothing(
  * Whether Core refuses the delete pass of `sync`: it deletes unmatched
  * resources (`delete`, or `managed`), its files declare nothing, and it
  * isn't allowed to delete everything it includes then
- * (`allow_empty_delete`). Its pending error says why.
+ * (`allow_empty_delete`). Its pending error says why. Not known here
+ * with the files hidden (`filesHidden`).
  */
-export function emptyDeleteRefused(sync: Types.ResourceSync) {
+export function emptyDeleteRefused(
+  sync: Types.ResourceSync,
+  filesHidden = false,
+) {
   const deletesUnmatched = !!sync.config?.delete || !!sync.config?.managed;
   return (
+    !filesHidden &&
     deletesUnmatched &&
     !sync.config?.allow_empty_delete &&
     !!sync.info?.remote_contents &&
@@ -58,8 +94,45 @@ export interface SyncRunPreview {
   refused?: string;
 }
 
-/** What running a sync does, from its pending changes (as refreshed). */
-export function syncRunPreview(sync: Types.ResourceSync): SyncRunPreview {
+/**
+ * What the Execute view of a sync shows: "refused" in place of the
+ * button ([emptyDeleteRefused]), "none" (nothing to run), or the
+ * button ("execute").
+ */
+export function syncExecuteView(
+  sync: Types.ResourceSync,
+  filesHidden = false,
+): "refused" | "none" | "execute" {
+  // Files which declare nothing would make a deleting sync delete
+  // everything it includes: Core refuses its delete pass, and its
+  // pending error says why, shown in place of the button. Allowed to
+  // delete everything (`allow_empty_delete`), the button runs it.
+  if (emptyDeleteRefused(sync, filesHidden)) return "refused";
+  if (
+    (resourceSyncNoChanges(sync) && !sync.info?.pending_deploys?.length) ||
+    !sync.info?.remote_contents
+  ) {
+    return "none";
+  }
+  // Without deletes, files which declare nothing change nothing.
+  if (
+    !filesHidden &&
+    syncFilesDeclareNothing(sync.info.remote_contents) &&
+    !sync.config?.allow_empty_delete
+  ) {
+    return "none";
+  }
+  return "execute";
+}
+
+/**
+ * What running a sync does, from its pending changes (as refreshed).
+ * With the files hidden (`filesHidden`) nothing is refused here.
+ */
+export function syncRunPreview(
+  sync: Types.ResourceSync,
+  filesHidden = false,
+): SyncRunPreview {
   const diffs: Types.DiffData[] = [
     ...(sync.info?.resource_updates?.map((update) => update.data) ?? []),
     ...(sync.info?.variable_updates ?? []),
@@ -74,7 +147,9 @@ export function syncRunPreview(sync: Types.ResourceSync): SyncRunPreview {
     deletes: count("Delete"),
     deploys: sync.info?.pending_deploys?.length ?? 0,
     refused:
-      deletesUnmatched && syncFilesDeclareNothing(sync.info?.remote_contents)
+      !filesHidden &&
+      deletesUnmatched &&
+      syncFilesDeclareNothing(sync.info?.remote_contents)
         ? sync.config?.allow_empty_delete
           ? "Its files declare nothing, and it is allowed to delete everything it includes: run it on its own."
           : "Its files declare nothing, and it deletes unmatched resources: Core refuses to delete then (set 'allow_empty_delete' to delete everything it includes)."

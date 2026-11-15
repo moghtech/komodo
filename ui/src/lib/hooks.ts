@@ -12,7 +12,6 @@ import {
   UseQueryOptions,
   keepPreviousData,
   skipToken,
-  useMutation,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
@@ -28,24 +27,43 @@ import {
 } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
 import type { WebhookIdOrName } from "@/lib/webhook";
+import { knownTagIds } from "@/lib/tags";
+import { keepRowSelection } from "@/lib/docker-selection";
+import { resourceTypeOfPath } from "@/lib/targets";
 import { atom, PrimitiveAtom, useAtom } from "jotai";
 import { atomFamily } from "jotai-family";
 import { atomWithHash } from "jotai-location";
 import { useParams } from "react-router-dom";
-import { UsableResource, RESOURCE_TARGETS } from "@/resources";
 import {
+  UsableResource,
+  UsableResourceTarget,
+  RESOURCE_TARGETS,
+} from "@/resources";
+import {
+  EXECUTION_ACTION_STATE_REQUERY_MS,
   hasMinimumPermissions,
   resourceTargetFromTerminalTarget,
   setSelectedStateHandler,
   termMatchesTypeKeyword,
   userDraftKey,
 } from "@/lib/utils";
+import { shownDraft } from "@/lib/drafts";
+import {
+  NO_GRANT,
+  askedAgain,
+  configEditable,
+  mustAskAgain,
+  resourceGetKey,
+  seeLevel,
+} from "@/lib/config-access";
 import { notifications } from "@mantine/notifications";
 import { useLocalStorage } from "@mantine/hooks";
 import {
+  errorNotificationMessage,
   handleReauthenticationRequired,
   useCurrentUserId,
   useDebounce,
+  useSecretMutation,
 } from "mogh_ui";
 import { handleWriteError } from "@/lib/write-error";
 import { DockerResourceType } from "@/components/docker";
@@ -77,14 +95,28 @@ export function useJwt() {
  * stored under the current user ([userDraftKey]): another user of the
  * browser never sees it, also when the user changed without going
  * through the user menu (which clears the drafts of the users it signs
- * out, [clearLocalDrafts]).
+ * out, [clearLocalDrafts]). `readOnly` (a page which can't be saved)
+ * shows `defaultValue` instead of the stored draft ([shownDraft]).
  */
-export function useLocalDraft<T>(options: { key: string; defaultValue: T }) {
+export function useLocalDraft<T>({
+  key,
+  defaultValue,
+  readOnly = false,
+}: {
+  key: string;
+  defaultValue: T;
+  readOnly?: boolean;
+}) {
   const userId = useCurrentUserId();
-  return useLocalStorage<T>({
-    ...options,
-    key: userDraftKey(userId, options.key),
+  const [stored, setDraft, removeDraft] = useLocalStorage<T>({
+    key: userDraftKey(userId, key),
+    defaultValue,
   });
+  return [
+    shownDraft(stored, readOnly, defaultValue),
+    setDraft,
+    removeDraft,
+  ] as const;
 }
 
 // ============== RESOLVER ==============
@@ -434,6 +466,25 @@ export function useInvalidate() {
 }
 
 /**
+ * `useExecute` options re-querying a resource's action state (eg.
+ * `GetStackActionState`) shortly after an execution was accepted, so
+ * its buttons show it running. Written out on every resource page
+ * before.
+ */
+export function useInvalidateActionStateAfter(
+  key: Extract<Types.ReadRequest["type"], `Get${string}ActionState`>,
+) {
+  const invalidate = useInvalidate();
+  return {
+    onSuccess: () =>
+      setTimeout(
+        () => invalidate([key]),
+        EXECUTION_ACTION_STATE_REQUERY_MS,
+      ),
+  };
+}
+
+/**
  * Resource CRUD write types, split into operation + resource type.
  *
  * Kept as a literal (rather than derived from `RESOURCE_TARGETS`) to avoid
@@ -533,9 +584,10 @@ function resyncAfterWrite(
 }
 
 /**
- * Logs a failed request, and shows Core's error. The client rejects
- * with a [RequestError], whose `error` is a string and `trace` a list
- * of strings, also for a body which isn't Core's (eg. a proxy's).
+ * Logs a failed request, and shows Core's error: the text is mogh_ui's
+ * `errorNotificationMessage` (the error, the causes of its trace it
+ * doesn't already show, "See console for details"), the one every mogh
+ * app's notifications use, which takes whatever was caught.
  */
 function showRequestError(
   kind: "Write" | "Execute",
@@ -543,26 +595,26 @@ function showRequestError(
   e: RequestError | undefined,
 ) {
   console.log(`${kind} error:`, e);
-  const msg = e?.result?.error || "Unknown error. See console.";
-  // Skip the causes the message already shows.
-  const detail = e?.result?.trace
-    ?.filter((cause) => cause && !msg.includes(cause))
-    .map(capitalize)
-    .join(" | ");
-  let msg_log = capitalize(msg) + " | ";
-  if (detail) {
-    msg_log += detail + " | ";
-  }
   notifications.show({
     title: `${kind} request ${type} failed`,
-    message: `${msg_log}See console for details`,
+    message: errorNotificationMessage(e),
     color: "red",
   });
 }
 
-const capitalize = (text: string) =>
-  text.charAt(0).toUpperCase() + text.slice(1);
-
+/**
+ * A `/write` request, sent with this tab's token. Built on mogh_ui's
+ * `useSecretMutation`, as every write and execution of the app is: many
+ * carry a credential one way or the other (a minted api key secret or
+ * private key, a pasted private key, a password, a secret variable's
+ * value, a provider token, a webhook secret in a resource config), and
+ * react-query would otherwise keep the params and the answer in the
+ * hook and in the mutation cache after the dialog showing them closed.
+ * So the hook forgets each request once it settled: what a caller does
+ * with the answer goes in `onSuccess` (or after `mutateAsync`), never
+ * in `data` / `variables`, and a callback passed to `mutate` itself
+ * doesn't run.
+ */
 export function useWrite<
   T extends Types.WriteRequest["type"],
   R extends Extract<Types.WriteRequest, { type: T }>,
@@ -573,7 +625,7 @@ export function useWrite<
   >,
 >(type: T, config?: C) {
   const qc = useQueryClient();
-  return useMutation({
+  return useSecretMutation({
     ...config,
     mutationKey: [type],
     mutationFn: (params: P) =>
@@ -596,6 +648,12 @@ export function useWrite<
   });
 }
 
+/**
+ * An `/execute` request, sent with this tab's token. Forgets each
+ * request once it settled, like [useWrite] (some carry a secret, eg.
+ * `CreateSwarmSecret`): take the answer in `onSuccess` or after
+ * `mutateAsync`.
+ */
 export function useExecute<
   T extends Types.ExecuteRequest["type"],
   R extends Extract<Types.ExecuteRequest, { type: T }>,
@@ -605,7 +663,7 @@ export function useExecute<
     "mutationKey" | "mutationFn"
   >,
 >(type: T, config?: C) {
-  return useMutation({
+  return useSecretMutation({
     ...config,
     mutationKey: [type],
     mutationFn: (params: P) =>
@@ -724,11 +782,9 @@ export function useDebouncedTermSearch(props?: {
   };
 }
 
-export function useResourceParamType() {
-  const type = useParams().type;
-  if (!type) return undefined;
-  if (type === "resource-syncs") return "ResourceSync";
-  return (type[0].toUpperCase() + type.slice(1, -1)) as UsableResource;
+/** The resource type of the url, undefined when it names none. */
+export function useResourceParamType(): UsableResource | undefined {
+  return resourceTypeOfPath(useParams().type);
 }
 
 // ============== BATCHED LIST ITEM LOOKUP ==============
@@ -949,12 +1005,29 @@ export function useSetTitle(more?: string) {
 
 const tagsAtom = atomWithStorage<string[]>("tags-v0", []);
 
+/**
+ * The tag filter, remembered per browser. `tags` holds only the ids of
+ * tags which exist once `ListTags` loads ([knownTagIds]): a deleted
+ * tag's id is neither shown nor sent (Core answers a list query with an
+ * unknown tag with a 404), and leaves the storage with the next change.
+ */
 export function useTags() {
-  const [tags, setTags] = useAtom<string[]>(tagsAtom);
+  const [stored, setTags] = useAtom<string[]>(tagsAtom);
+  const allTags = useRead("ListTags", {}).data;
+  const tags = useMemo(
+    () => knownTagIds(stored, allTags),
+    [stored, allTags],
+  );
 
-  const add_tag = (tag_id: string) => setTags([...tags, tag_id]);
+  const add_tag = (tag_id: string) =>
+    setTags((stored) => [
+      ...knownTagIds(stored, allTags).filter((id) => id !== tag_id),
+      tag_id,
+    ]);
   const remove_tag = (tag_id: string) =>
-    setTags(tags.filter((id) => id !== tag_id));
+    setTags((stored) =>
+      knownTagIds(stored, allTags).filter((id) => id !== tag_id),
+    );
   const toggle_tag = (tag_id: string) => {
     if (tags.includes(tag_id)) {
       remove_tag(tag_id);
@@ -973,9 +1046,9 @@ export function useTags() {
   };
 }
 
+/** The tag ids to filter the lists by (see [useTags]). */
 export function useTagsFilter() {
-  const [tags] = useAtom<string[]>(tagsAtom);
-  return tags;
+  return useTags().tags;
 }
 
 export type WebhookIntegration = "Github" | "Gitlab";
@@ -1048,13 +1121,32 @@ export function useSelectedDockerResources(type: DockerResourceType) {
   return useAtom(selectedDockerResources(type));
 }
 
-/** Controlled DataTable `selectOptions.state` backed by
- * the selected docker resources atom, so batch executions
- * (eg. Delete) can clear the table selection state. */
+/**
+ * Controlled DataTable `selectOptions.state` of a docker table, backed
+ * by the selected docker resources atom, so batch executions (eg.
+ * Delete) can clear the table selection state.
+ *
+ * The selection belongs to the table (see lib/docker-selection.ts): it
+ * only ever holds keys of `rowKeys` (the rows of the table's Server,
+ * or of the page shown, before any client side search), so a batch
+ * action runs on nothing picked in another table, and is cleared when
+ * the table goes, as resources/table.tsx does for resource tables.
+ * `rowKeys` undefined: the table isn't selectable, nothing is done.
+ */
 export function useDockerSelectionState(
   type: DockerResourceType,
+  rowKeys: string[] | undefined,
 ): [RowSelectionState, Dispatch<SetStateAction<RowSelectionState>>] {
   const [selected, setSelected] = useSelectedDockerResources(type);
+  const selectable = rowKeys !== undefined;
+  useEffect(() => {
+    if (selectable) return () => setSelected([]);
+  }, [selectable, setSelected]);
+  useEffect(() => {
+    if (!rowKeys) return;
+    const kept = keepRowSelection(selected, rowKeys);
+    if (kept !== selected) setSelected(kept);
+  }, [rowKeys, selected, setSelected]);
   return useSelectionState(selected, setSelected);
 }
 
@@ -1089,6 +1181,27 @@ const filterByUpdateAvailable = atomWithHash<boolean>(
 export function useFilterByUpdateAvailable(): [boolean, () => void] {
   const [filter, set] = useAtom<boolean>(filterByUpdateAvailable);
   return [filter, () => set(!filter)];
+}
+
+/**
+ * The user's permission level on `target`, undefined while it loads
+ * (and without a target, which asks nothing). For a page which tells
+ * what a missing permission keeps from the user: [usePermissions]'
+ * `level` reads None meanwhile. An admin's is Write (not asked).
+ */
+export function usePermissionLevel(
+  target: Types.ResourceTarget | undefined,
+): Types.PermissionLevel | undefined {
+  const user = useUser().data;
+  const permission = useRead(
+    "GetPermission",
+    { target: target ?? { type: "System", id: "" } },
+    { enabled: !!target?.id && !!user && !user.admin },
+  ).data as
+    Types.PermissionLevelAndSpecifics | Types.PermissionLevel | undefined;
+  if (!target?.id || !user) return undefined;
+  if (user.admin) return Types.PermissionLevel.Write;
+  return typeof permission === "string" ? permission : permission?.level;
 }
 
 export function usePermissions({ type, id }: Types.ResourceTarget) {
@@ -1168,6 +1281,44 @@ export function usePermissions({ type, id }: Types.ResourceTarget) {
     specificAttach,
     specificProcesses,
   };
+}
+
+/**
+ * [usePermissions]' `canWrite` for the editors of a resource's config
+ * (its config page, its Info tab files): only on a config Core sent
+ * with Write ([configEditable]). Write granted while the page is open
+ * asks the resource's Get again, read only until it answered.
+ */
+export function useConfigCanWrite(target: UsableResourceTarget) {
+  const { canWrite } = usePermissions(target);
+  const level = usePermissionLevel(target);
+  const qc = useQueryClient();
+  const key = useMemo(
+    () => resourceGetKey(target.type, target.id),
+    [target.type, target.id],
+  );
+  const subscribe = useCallback(
+    (onChange: () => void) => qc.getQueryCache().subscribe(onChange),
+    [qc],
+  );
+  const updates = useSyncExternalStore(
+    subscribe,
+    () => qc.getQueryState(key)?.dataUpdateCount ?? 0,
+  );
+  const [grant, setGrant] = useState(NO_GRANT);
+  // Seen in this render already, not one render later.
+  const seen = seeLevel(grant, level);
+  if (seen !== grant) setGrant(seen);
+  const askAgain = mustAskAgain(seen);
+  useEffect(() => {
+    if (!askAgain) return;
+    // The count before asking: a request in flight is cancelled, so
+    // the next answer is one asked now.
+    const count = qc.getQueryState(key)?.dataUpdateCount ?? 0;
+    setGrant((grant) => askedAgain(grant, count));
+    qc.invalidateQueries({ queryKey: key, exact: true });
+  }, [askAgain, qc, key]);
+  return configEditable(canWrite, seen, updates);
 }
 
 export function useTerminalTargetPermissions(target: Types.TerminalTarget) {

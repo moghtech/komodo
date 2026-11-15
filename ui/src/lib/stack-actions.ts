@@ -21,3 +21,21 @@ export function serviceContainerActions(containerState: string | undefined) {
     unpause: containerState === "paused",
   };
 }
+
+/**
+ * The services the Stack header's "Update Available" redeploy names:
+ * none, the whole Stack, in Swarm mode (Core deploys only whole Swarm
+ * Stacks: it refuses a service list there, and its own auto update
+ * redeploys the whole Stack too) or with `auto_update_all_services`;
+ * else the services with an update.
+ */
+export function updateRedeployServices(info: {
+  swarm_id?: string;
+  auto_update_all_services?: boolean;
+  services: { service: string; update_available: boolean }[];
+}): string[] {
+  if (info.swarm_id || info.auto_update_all_services) return [];
+  return info.services
+    .filter((service) => service.update_available)
+    .map((service) => service.service);
+}

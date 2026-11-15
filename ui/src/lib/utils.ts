@@ -136,14 +136,7 @@ export function getUpdateQuery(target: Types.ResourceTarget, buildId?: string) {
   }
 }
 
-/** This does NOT include pending deploys, which are only for Execute direction. */
-export function resourceSyncNoChanges(sync: Types.ResourceSync) {
-  return (
-    (sync.info?.resource_updates?.length ?? 0) === 0 &&
-    (sync.info?.variable_updates?.length ?? 0) === 0 &&
-    (sync.info?.user_group_updates?.length ?? 0) === 0
-  );
-}
+export { resourceSyncNoChanges } from "@/lib/sync";
 
 export function extractRegistryDomain(image_name: string) {
   if (!image_name) return "docker.io";
@@ -226,58 +219,9 @@ export function resourceTypeCrumb(type: UsableResource): Crumb {
   return { label: `${name}s`, to: `/${usableResourcePath(type)}` };
 }
 
-/** The localStorage keys of unsaved config drafts / file edits. */
-const DRAFT_KEY = /-(update-v\d+|edits?(-v\d+)?)$/;
-
-/** The prefix of the keys of the drafts of a user ([userDraftKey]). */
-const USER_DRAFT_PREFIX = "user-";
-
-/**
- * The localStorage key of an unsaved draft (`useLocalDraft`), under the
- * user it belongs to: drafts must never show for another user of the
- * same browser, however the user changed (a session which expired and
- * someone else signing in, another account added, ...).
- */
-export function userDraftKey(userId: string | undefined, key: string) {
-  return `${USER_DRAFT_PREFIX}${userId ?? ""}/${key}`;
-}
-
-/**
- * Unsaved config drafts / file edits are kept in localStorage under
- * resource keyed names. Clear them on logout so they never carry over
- * to another user of the same browser.
- *
- * `userIds` clears only the drafts of these users (stored under them,
- * [userDraftKey]), and those stored while signed out: eg. the users
- * signed out in the account menu. The other signed in users keep
- * theirs. `unscopedOnly` clears only the drafts stored by earlier
- * versions, under keys which don't tell whose they are. Without
- * either, every draft is cleared.
- */
-export function clearLocalDrafts({
-  unscopedOnly = false,
-  userIds,
-}: { unscopedOnly?: boolean; userIds?: string[] } = {}) {
-  const prefixes = userIds?.map((id) => userDraftKey(id, ""));
-  prefixes?.push(userDraftKey(undefined, ""));
-  try {
-    const keys: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (
-        key &&
-        DRAFT_KEY.test(key) &&
-        !(unscopedOnly && key.startsWith(USER_DRAFT_PREFIX)) &&
-        (!prefixes || prefixes.some((prefix) => key.startsWith(prefix)))
-      ) {
-        keys.push(key);
-      }
-    }
-    keys.forEach((key) => localStorage.removeItem(key));
-  } catch {
-    // storage unavailable
-  }
-}
+// Kept in lib/drafts.ts (no `@/` imports), where the node tests reach
+// them.
+export { clearLocalDrafts, userDraftKey } from "@/lib/drafts";
 
 /**
  * Whether the user can log in with a password, either as a Local user

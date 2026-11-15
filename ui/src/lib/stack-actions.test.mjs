@@ -2,7 +2,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { serviceContainerActions } from "./stack-actions.ts";
+import {
+  serviceContainerActions,
+  updateRedeployServices,
+} from "./stack-actions.ts";
 
 test("a service without a container is offered nothing", () => {
   // It was offered Pause, and Start + Stop at once.
@@ -37,4 +40,23 @@ test("a service's actions follow its container", () => {
     unpause: true,
   });
   assert.equal(serviceContainerActions("created").start, true);
+});
+
+test("the update redeploy of a Swarm Stack names no services", () => {
+  const services = [
+    { service: "web", update_available: true },
+    { service: "db", update_available: false },
+  ];
+  // Core refused the service list with a 400 in Swarm mode.
+  assert.deepEqual(
+    updateRedeployServices({ swarm_id: "swarm-1", services }),
+    [],
+  );
+  assert.deepEqual(
+    updateRedeployServices({ auto_update_all_services: true, services }),
+    [],
+  );
+  assert.deepEqual(updateRedeployServices({ swarm_id: "", services }), [
+    "web",
+  ]);
 });
