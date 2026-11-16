@@ -43,8 +43,9 @@ Due to its larger size and relative unimportance, the `Stats` collection (contai
 
 ### Completion
 
-Each collection is written to `<Collection>.gz.tmp` first, and renamed to `<Collection>.gz` once complete. Once every collection is complete, the backup marks its dated folder complete by writing a `COMPLETE` file which lists the documents backed up per collection. A failed backup leaves its folder with only the collections
-which finished successfully and without the `COMPLETE` file:
+Each collection is written to `<Collection>.gz.tmp` first, and renamed to `<Collection>.gz` once complete. Once every collection is complete, the backup marks its dated folder complete by writing a `COMPLETE` file which lists the documents backed up per collection. A failed backup leaves its folder with only the collections which finished successfully and with no `COMPLETE` file.
+
+A backup also writes a `STARTED` file when it starts. A folder that has `STARTED` but not `COMPLETE` is a failed backup. This differentiates folders that have no marker files at all as backups from before v2.4.
 
 ```
 # Folder structure
@@ -102,4 +103,4 @@ While it should be rare that this causes any kind of issue when it comes to rest
 
 ## Pruning
 
-In order to prevent unbounded growth, the backup process implements a pruning feature which will ensure only the most recent 14 complete backup folders are kept (see below). To change this number, set `max_backups` (`KOMODO_CLI_MAX_BACKUPS`) in `core.config.toml`, `komodo.cli.toml`, or in the Core container environment. Prune only touches the dated backup folders (named like `2025-08-12_03-00-01`): anything else in the backups folder, like the `.stfolder` of a sync tool or the `lost+found` of a dedicated disk, is left alone. Incomplete backups do not count toward the `max_backups`.
+In order to prevent unbounded growth, the backup process implements a pruning feature which will ensure only the most recent 14 complete backup folders are kept (see below). To change this number, set `max_backups` (`KOMODO_CLI_MAX_BACKUPS`) in `core.config.toml`, `komodo.cli.toml`, or in the Core container environment. Prune only touches the dated backup folders (named like `2025-08-12_03-00-01`): anything else in the backups folder, like the `.stfolder` of a sync tool or the `lost+found` of a dedicated disk, is left alone. Incomplete backups do not count toward the `max_backups`, but rather count to their own maximum of `max_backups` before being pruned.
