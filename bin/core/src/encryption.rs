@@ -14,10 +14,11 @@
 //! - Values under any other key stop Core from starting,
 //!   rather than leaving secrets it can't read.
 //! - The texts of the Updates, which no sweep reads (the collection
-//!   grows without bound), are rewrapped from the previous keys in the
-//!   background once Core is up ([spawn_update_rewrap]), and by a
-//!   runtime rotation, before replacing the key it keeps and after
-//!   rotating.
+//!   grows without bound), are brought under `encryption_key` in the
+//!   background once Core is up ([spawn_update_pass]): the plaintext
+//!   ones (Updates written before 2.4) are encrypted, the ones under a
+//!   previous key rewrapped. A runtime rotation rewraps them too,
+//!   before replacing the key it keeps and after rotating.
 //!
 //! The key can be rotated two ways:
 //!
@@ -46,13 +47,15 @@ use database::{
     Census, EncryptionKeys, FieldId, KeyId, SEALED_PREFIX,
     SealedField, SweepReport, census, full_registry, key_id, sweep,
     updates::{
-      UpdatesRewrap, rewrap_updates, updates_sealed_outside,
+      UpdatesRewrap, rewrap_updates, seal_updates,
+      updates_sealed_outside,
     },
   },
   mungos::mongodb::Collection,
 };
 use mogh_encryption::Key;
 use tokio::sync::Mutex;
+use tracing::Level;
 use zeroize::Zeroizing;
 
 pub use database::encryption::fields::*;
@@ -176,8 +179,8 @@ pub fn open(
 /// cached on resource infos, a Resource Sync's pending view, and the
 /// environments and file contents written on resource configs. Not
 /// the texts of the Updates ([UPDATE_FIELDS]), sealed where they are
-/// written and rewrapped by a pass of their own after a rotation
-/// ([spawn_update_rewrap], [rewrap_updates_after_rotation]).
+/// written and brought under the current key by passes of their own
+/// ([spawn_update_pass], [rewrap_updates_after_rotation]).
 fn fields() -> Vec<SealedField> {
   full_registry()
 }
@@ -623,7 +626,7 @@ fn ids_list(kids: &[KeyId]) -> String {
 /// own after the rotation (its Update reports it, see
 /// [rotate_file_key] for the other values). Under the rotation lock,
 /// so no other rotation starts meanwhile. What it leaves (a restart
-/// in between, a write racing it) the next startup ([spawn_update_rewrap])
+/// in between, a write racing it) the next startup ([spawn_update_pass])
 /// or the next rotation's prepare step finishes: the previous key is
 /// kept at `.old` until then.
 pub async fn rewrap_updates_after_rotation()
@@ -638,18 +641,59 @@ pub async fn rewrap_updates_after_rotation()
   .await
 }
 
-/// At startup, when previous keys are configured (`last_encryption_key`,
-/// the key kept at `.old`): rewraps the Update texts still under them
-/// under the current key in the background, once Core is up. Reads
-/// open them through the previous key meanwhile. Logs when it starts,
-/// its progress, and when it is done; an error stops it until the
-/// next startup or rotation, which goes on where it stopped.
-pub fn spawn_update_rewrap() {
-  let keys = keys();
-  let previous = keys.previous_ids();
-  if previous.is_empty() {
-    return;
-  }
+/// [rewrap_update_texts], and in the same pass the Update texts
+/// stored in plaintext are encrypted under the current key of `keys`
+/// (see [database::encryption::updates]). Says so when it finds the
+/// first, then its progress every [UPDATE_PROGRESS_INTERVAL].
+async fn seal_update_texts(
+  keys: &EncryptionKeys,
+  kids: &[KeyId],
+) -> anyhow::Result<UpdatesRewrap> {
+  let current = keys.current_id();
+  let mut announced = false;
+  let mut logged = Instant::now();
+  seal_updates(
+    &updates_collection(),
+    keys,
+    kids,
+    UPDATE_BATCH,
+    |report| {
+      if !announced && report.sealed > 0 {
+        announced = true;
+        logged = Instant::now();
+        info!(
+          "Update texts are stored in plaintext (Updates from before v2.4): encrypting them with key id {current}, in the background"
+        );
+      } else if logged.elapsed() >= UPDATE_PROGRESS_INTERVAL {
+        logged = Instant::now();
+        info!(
+          "Encrypting the Updates | {} plaintext texts encrypted and {} re-encrypted so far, of {} Updates",
+          report.sealed,
+          report.rewrapped_total(),
+          report.documents
+        );
+      }
+    },
+  )
+  .await
+}
+
+/// Once Core is up, in the background: brings the stored texts of
+/// the Updates under the current key. The ones in plaintext are
+/// encrypted (the Updates written before 2.4, also ones a restored
+/// backup brought back, and the log the startup cleanup pushes), and
+/// the ones still under a previous key (`last_encryption_key`, the
+/// key kept at `.old`) are rewrapped. Reads take them as they are
+/// meanwhile: plaintext as stored, the others through the previous
+/// key.
+///
+/// Nothing records which Updates are done: each start scans them
+/// once on the database, and with nothing left to do that is all it
+/// does. So a database restored from a backup of before 2.4 is
+/// encrypted like one upgraded from it. Logs what it finds, its
+/// progress, and when it is done; an error stops it until the next
+/// startup, which goes on where it stopped.
+pub fn spawn_update_pass() {
   tokio::spawn(async move {
     // No rotation while this runs: one would replace the key kept at
     // `.old` only after finishing this pass itself.
@@ -657,48 +701,109 @@ pub fn spawn_update_rewrap() {
     let keys = self::keys();
     let previous = keys.previous_ids();
     let current = keys.current_id();
-    info!(
-      "Re-encrypting the texts of the Updates encrypted with previous key id(s) {} under key id {current}, in the background",
-      ids_list(&previous)
-    );
-    match rewrap_update_texts(
-      &keys,
-      &previous,
-      "Re-encrypting the Updates",
-    )
-    .await
-    {
-      Ok(report) => log_update_rewrap(&report, &previous),
+    if !previous.is_empty() {
+      info!(
+        "Re-encrypting the texts of the Updates encrypted with previous key id(s) {} under key id {current}, in the background",
+        ids_list(&previous)
+      );
+    }
+    match seal_update_texts(&keys, &previous).await {
+      Ok(report) => {
+        for (level, line) in update_pass_summary(&report, &previous) {
+          match level {
+            Level::WARN => warn!("{line}"),
+            Level::INFO => info!("{line}"),
+            _ => debug!("{line}"),
+          }
+        }
+      }
       Err(e) => warn!(
-        "Re-encrypting the texts of the Updates stopped, it goes on at the next startup or key rotation | {e:#}"
+        "Encrypting the texts of the Updates in the background stopped, it goes on at the next startup | {e:#}"
       ),
     }
   });
 }
 
-/// The outcome of a background pass over the Updates.
-fn log_update_rewrap(report: &UpdatesRewrap, previous: &[KeyId]) {
-  if report.documents == 0 {
-    info!(
-      "Re-encrypting the Updates done: no Update text is encrypted with previous key id(s) {}",
-      ids_list(previous)
-    );
-    return;
+/// The outcome of a background pass over the Updates
+/// ([spawn_update_pass]), as the lines to log: what was rewrapped
+/// from the `previous` keys (when there are any), and what was
+/// encrypted from plaintext.
+fn update_pass_summary(
+  report: &UpdatesRewrap,
+  previous: &[KeyId],
+) -> Vec<(Level, String)> {
+  let mut lines = Vec::new();
+  if !previous.is_empty() {
+    lines.push(match report.rewrapped_total() {
+      0 => (
+        Level::INFO,
+        format!(
+          "Re-encrypting the Updates done: no Update text is encrypted with previous key id(s) {}",
+          ids_list(previous)
+        ),
+      ),
+      rewrapped => (
+        Level::INFO,
+        format!(
+          "Re-encrypting the Updates done: {rewrapped} texts re-encrypted ({})",
+          UpdatesRewrap::describe(&report.rewrapped)
+        ),
+      ),
+    });
   }
-  info!(
-    "Re-encrypting the Updates done: {} texts of {} Updates re-encrypted ({})",
-    report.rewrapped_total(),
-    report.documents,
-    UpdatesRewrap::describe(&report.rewrapped)
-  );
   if report.failed_total() > 0 || report.malformed > 0 {
-    warn!(
-      "{} Update texts failed to decrypt with the key their id names ({}), {} are malformed: left as they are, they show encrypted",
-      report.failed_total(),
-      UpdatesRewrap::describe(&report.failed),
-      report.malformed
-    );
+    lines.push((
+      Level::WARN,
+      format!(
+        "{} Update texts failed to decrypt with the key their id names ({}), {} are malformed: left as they are, they show encrypted",
+        report.failed_total(),
+        UpdatesRewrap::describe(&report.failed),
+        report.malformed
+      ),
+    ));
   }
+  match report.sealed {
+    0 if report.too_large == 0 => lines.push((
+      Level::DEBUG,
+      String::from("No Update text is stored in plaintext"),
+    )),
+    0 => {}
+    sealed => {
+      let shortened = match report.shortened {
+        0 => String::new(),
+        shortened => format!(
+          " ({shortened} outputs were shortened first: their Updates were too large to store encrypted)"
+        ),
+      };
+      lines.push((
+        Level::INFO,
+        format!(
+          "Encrypting the Updates done: {sealed} texts which were stored in plaintext are encrypted{shortened}"
+        ),
+      ));
+    }
+  }
+  if report.too_large > 0 {
+    let mut ids = report
+      .too_large_ids
+      .iter()
+      .map(|id| id.to_hex())
+      .collect::<Vec<_>>()
+      .join(", ");
+    let unnamed =
+      report.too_large - report.too_large_ids.len() as u64;
+    if unnamed > 0 {
+      ids.push_str(&format!(", and {unnamed} more"));
+    }
+    lines.push((
+      Level::WARN,
+      format!(
+        "{} Update(s) are too large to store encrypted and keep their texts in plaintext: {ids}. They go when the Updates are pruned ('keep_updates_for_days')",
+        report.too_large
+      ),
+    ));
+  }
+  lines
 }
 
 /// Whether the rotation may replace the key kept at `.old` (id
@@ -792,7 +897,7 @@ fn updates_allow_replacing_old(
 /// 6. Rewrap the Update texts K1 -> K2 ([rewrap_updates_after_rotation],
 ///    a step of its own the rotation's Update reports). Startup after
 ///    a crash, or with texts left by writes racing it: rewrapped in
-///    the background ([spawn_update_rewrap]), K1 being at `.old`; the
+///    the background ([spawn_update_pass]), K1 being at `.old`; the
 ///    next rotation finishes them in its step 0 before replacing it.
 ///
 /// Completing an interrupted rotation (`.next` exists) keeps the key
@@ -1585,8 +1690,8 @@ pub async fn rotate_file_key() -> anyhow::Result<RotationReport> {
   let _lock = rotation_lock().try_lock().map_err(|_| {
     anyhow!(
       "An encryption key rotation is already in progress, or the texts of \
-      the Updates are being re-encrypted after an earlier one (see the Core \
-      log). Retry once it is done."
+      the Updates are being encrypted in the background after the startup \
+      (see the Core log). Retry once it is done."
     )
   })?;
 
@@ -1870,6 +1975,99 @@ mod tests {
       "{refused}"
     );
     assert!(refused.contains("Retry the rotation"), "{refused}");
+  }
+
+  /// What the background pass over the Updates logs when it is done:
+  /// nothing above debug when there was nothing to do, what it
+  /// encrypted and re-encrypted, and a warning naming the Updates it
+  /// had to leave in plaintext.
+  #[test]
+  fn the_update_pass_says_what_it_did() {
+    use database::mungos::mongodb::bson::oid::ObjectId;
+
+    let old = kid(&Key::generate());
+    // Nothing in plaintext, no previous keys: quiet.
+    let lines = update_pass_summary(&UpdatesRewrap::default(), &[]);
+    assert_eq!(
+      lines,
+      [(
+        Level::DEBUG,
+        String::from("No Update text is stored in plaintext")
+      )]
+    );
+    // With a previous key, the rewrap part always reports.
+    let lines =
+      update_pass_summary(&UpdatesRewrap::default(), &[old]);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].0, Level::INFO);
+    assert!(
+      lines[0]
+        .1
+        .contains("no Update text is encrypted with previous"),
+      "{}",
+      lines[0].1
+    );
+    assert_eq!(lines[1].0, Level::DEBUG);
+
+    // The history of before 2.4, encrypted.
+    let lines = update_pass_summary(
+      &UpdatesRewrap {
+        documents: 40,
+        sealed: 120,
+        shortened: 2,
+        ..Default::default()
+      },
+      &[],
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].0, Level::INFO);
+    assert!(lines[0].1.contains("120 texts"), "{}", lines[0].1);
+    assert!(lines[0].1.contains("2 outputs"), "{}", lines[0].1);
+
+    // Both kinds, texts which don't open, and Updates left for
+    // their size: the first of them are named.
+    let ids = (0..3).map(|_| ObjectId::new()).collect::<Vec<_>>();
+    let lines = update_pass_summary(
+      &UpdatesRewrap {
+        documents: 50,
+        rewrapped: [(old, 7)].into(),
+        failed: [(old, 1)].into(),
+        sealed: 9,
+        too_large: 5,
+        too_large_ids: ids.clone(),
+        ..Default::default()
+      },
+      &[old],
+    );
+    let levels =
+      lines.iter().map(|(level, _)| *level).collect::<Vec<_>>();
+    assert_eq!(
+      levels,
+      [Level::INFO, Level::WARN, Level::INFO, Level::WARN]
+    );
+    assert!(lines[0].1.contains("7 texts re-encrypted"));
+    assert!(lines[2].1.contains("9 texts"));
+    let left = &lines[3].1;
+    assert!(left.starts_with("5 Update(s) are too large"), "{left}");
+    for id in &ids {
+      assert!(left.contains(&id.to_hex()), "{left}");
+    }
+    assert!(left.contains("and 2 more"), "{left}");
+
+    // Only Updates left for their size: no line claims plaintext
+    // was encrypted, none that there is none.
+    let lines = update_pass_summary(
+      &UpdatesRewrap {
+        documents: 1,
+        too_large: 1,
+        too_large_ids: ids[..1].to_vec(),
+        ..Default::default()
+      },
+      &[],
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].0, Level::WARN);
+    assert!(!lines[0].1.contains("more"), "{}", lines[0].1);
   }
 
   #[test]

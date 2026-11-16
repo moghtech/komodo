@@ -1,6 +1,6 @@
 # Encryption
 
-Starting in **v2.4**, Komodo Core encrypts the secrets it stores on the database with an **encryption key**. The fields listed below are stored as ciphertext, so a copy of the database without the key doesn't reveal any sensitive information. Copies of these secrets in Updates before **v2.4** can still be in plaintext, see [What is encrypted](#what-is-encrypted).
+Starting in **v2.4**, Komodo Core encrypts the secrets it stores on the database with an **encryption key**. The fields listed below are stored as ciphertext, so a copy of the database without the key doesn't reveal any sensitive information.
 
 Values are envelope encrypted with **XChaCha20-Poly1305**. Every encrypted value records the **fingerprint** of the key it was encrypted with and is bound to its document ID and field. A value copied to another database row (ie. through direct access) fails to decrypt.
 
@@ -23,12 +23,17 @@ By default, the key is a file in the `keys` volume on the Core host (`/config/ke
 - **2FA credentials**: users' TOTP secrets, TOTP recovery code hashes, and passkeys.
 - **Resource secrets**: Environments, file contents written in the UI, secret args, custom webhook secrets, and Alerter endpoint urls.
 - **Cached file contents**: Stack `remote` and `deployed` cache, the resolved compose config at deploy time, Resource Sync and Build file caches.
+- **Update history**: the configuration text and the logs of each Update, and the pending changes of a Resource Sync.
 
-Values stored before the **v2.4** upgrade are **encrypted automatically on startup**.
+Values stored before the **v2.4** upgrade are **encrypted automatically on startup**. Komodo encrypts the Update history in the background after it starts, and the Core log shows when this is done.
+
+:::info
+Encrypted text does not compress. The Update history can use about four times more disk space on the database than it did before **v2.4**. To limit it, set `keep_updates_for_days` (`KOMODO_KEEP_UPDATES_FOR_DAYS`). Komodo then deletes the older Updates before it encrypts the history.
+:::
 
 ## The encryption key
 
-By default, Komodo uses `encryption_key = "file:/config/keys/encryption.key"` (inside the `keys` volume). If the file doesn't exist on the first start, Komodo generates a new key there. If you change the location, make sure the key is mounted to some persistent storage.
+By default, Komodo uses `encryption_key = "file:/config/keys/encryption.key"` (inside the `keys` volume). If the file doesn't exist on the first start, Komodo generates a new key at the specified path. If you change the path, make sure the key is mounted to some persistent storage.
 
 The key can also be generated and provided inline:
 
@@ -38,7 +43,7 @@ km encryption-key generate --out encryption.key
 openssl rand -base64 32
 ```
 
-On startup, Komodo logs the fingerprint (id) of the encryption key it is using: `Encryption key id: 5f3c...`. The id is derived from the key without revealing it. Find it with `km encryption-key id <key>`.
+On startup, Komodo logs the fingerprint (id) of the encryption key it is using: `Encryption key id: 5f3c...`. The id is derived from the key without revealing it. Find it with `km encryption-key id file:/config/keys/encryption.key`.
 
 :::danger Back up the encryption key
 **Without the key, the encrypted values can't be recovered.** Back it up separately from your [database backups](../setup/backup.md), for example in a password manager.
@@ -51,7 +56,8 @@ There are two ways to rotate the key:
 - **The admin-only `RotateEncryptionKey` execution**. This works when the key is a file in a directory Komodo Core can write to (`file:/path`). It can be scheduled with a Procedure, just make sure to backup the new key afterwards.
 - **Through the config**: Set the old key as `last_encryption_key` and the new one as `encryption_key`, then restart Komodo.
 
+A key rotation also encrypts the texts of the Updates again with the new key, which can take some time with many updates. When you start Komodo with `last_encryption_key`, Komodo does this in the background. Keep the previous key until the log shows that the Updates are done.
+
 :::info
-Keep old keys for as long as you keep database backups made with them.
-Restoring such a backup requires the key in use when the backup was taken.
+Keep old keys for as long as you keep database backups made with them. Restoring such a backup requires the key in use when the backup was taken.
 :::

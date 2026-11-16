@@ -652,9 +652,9 @@ pub struct CoreConfig {
 
   /// Number of days to keep Updates (and their logs), or 0 to disable
   /// pruning. Finished Updates older than this number of days are
-  /// deleted on a daily cycle, except the latest ones which resource
-  /// states and last run times are derived from (eg. a Build's last
-  /// run, which failed).
+  /// deleted on a daily cycle and when Core starts, except the latest
+  /// ones which resource states and last run times are derived from
+  /// (eg. a Build's last run, which failed).
   /// Default: 0
   #[serde(default)]
   pub keep_updates_for_days: u64,

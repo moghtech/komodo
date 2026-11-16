@@ -148,14 +148,15 @@ pub const ACTION_FILE_CONTENTS: FieldId =
 /// config, a written file). Sealed where Core writes Updates, bound to
 /// the Update's id, and opened where it reads them back; an Update
 /// written before 2.4 (or a log pushed without sealing) reads as it is
-/// stored.
+/// stored, until the pass of the next start seals it.
 ///
 /// Unlike the fields of the registries, they are not swept (the
-/// collection grows without bound): a key rotation rewraps the ones
-/// under the previous keys in a pass of its own, in batches
-/// ([crate::encryption::updates]), so an Update never needs a key
-/// which is discarded. Only one tampered with, or sealed under a key
-/// which was lost, shows its texts as stored.
+/// collection grows without bound). Passes of their own go over them
+/// in batches ([crate::encryption::updates]): a key rotation rewraps
+/// the ones under the previous keys, so an Update never needs a key
+/// which is discarded, and each start of Core seals the plaintext
+/// ones in the background. Only one tampered with, or sealed under a
+/// key which was lost, shows its texts as stored.
 pub const UPDATE_PREV_TOML: FieldId =
   FieldId::new("Update", "prev_toml");
 pub const UPDATE_CURRENT_TOML: FieldId =

@@ -185,12 +185,15 @@ async fn app() -> anyhow::Result<()> {
     }
   });
   tokio::spawn({
-    // The texts of Updates still encrypted with a previous key,
-    // re-encrypted in the background once Core is up.
+    // The texts of the Updates stored in plaintext (before 2.4) or
+    // still encrypted with a previous key: encrypted with the current
+    // key in the background, once Core is up. The Updates which
+    // 'keep_updates_for_days' prunes go first.
     let handle = handle.clone();
     async move {
       handle.listening().await;
-      encryption::spawn_update_rewrap();
+      helpers::prune::prune_updates_on_startup().await;
+      encryption::spawn_update_pass();
     }
   });
 

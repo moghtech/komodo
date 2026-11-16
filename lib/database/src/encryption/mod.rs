@@ -14,7 +14,8 @@
 //! - `sweep`: census and migration of the stored values
 //!   ([census], [sweep()]).
 //! - [updates]: the texts of the Updates, rewrapped by a rotation
-//!   ([updates::rewrap_updates]).
+//!   ([updates::rewrap_updates]) and sealed from plaintext on each
+//!   start ([updates::seal_updates]).
 
 pub mod fields;
 mod format;

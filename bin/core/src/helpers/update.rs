@@ -9,6 +9,9 @@ use database::{
       UPDATE_LOG_STDOUT, UPDATE_PREV_TOML,
     },
     is_sealed,
+    updates::{
+      MAX_UPDATE_BYTES, sealed_len, shorten_middle, shortened_len,
+    },
   },
   mungos::{
     by_id::{find_one_by_id, update_one_by_id},
@@ -158,9 +161,11 @@ pub fn seal_update(update: &mut Update) -> anyhow::Result<()> {
 }
 
 /// Decrypts the texts of an Update read from the database. Texts
-/// stored before encryption (Updates written before 2.4, or a log
-/// pushed onto the stored Update, like the shutdown cleanup's) pass
-/// through as they are. A text which fails to decrypt (tampered, or
+/// stored in plaintext (Updates written before 2.4, or a log pushed
+/// onto the stored Update, like the shutdown cleanup's) pass through
+/// as they are: the background pass of each start encrypts them
+/// ([encryption::spawn_update_pass]), and they read the same before
+/// and after. A text which fails to decrypt (tampered, or
 /// sealed under a key which is no longer configured) is logged and
 /// left as stored, like the cached files: reading one broken Update
 /// never fails.
@@ -236,21 +241,6 @@ pub async fn find_update(id: &str) -> anyhow::Result<Option<Update>> {
   Ok(update)
 }
 
-/// MongoDB (and the compatible backends) refuse documents over
-/// 16 MiB. This leaves room for the rest of the write command.
-const MAX_UPDATE_BYTES: usize = 15 * 1024 * 1024;
-
-/// An upper bound of the length of a text of `len` bytes once
-/// sealed: base64 (4 / 3) of the text and its tag, and the envelope
-/// around it (the prefix and key id, the nonces and the sealed data
-/// key, about 200 bytes).
-fn sealed_len(len: usize) -> usize {
-  if len == 0 {
-    return 0;
-  }
-  (len + 16).div_ceil(3) * 4 + 224
-}
-
 /// How much longer the Update is stored than serialized as it is:
 /// its texts are sealed ([seal_update]).
 fn sealing_overhead(update: &Update) -> usize {
@@ -264,7 +254,9 @@ fn sealing_overhead(update: &Update) -> usize {
 /// log outputs shortened, keeping the start and end of each, rather
 /// than failing the write (and with it, the execution). The size is
 /// the one stored, its texts sealed: about 4 / 3 of the plaintext, so
-/// an Update's texts hold at most about 11 MiB of output.
+/// an Update's texts hold at most about 11 MiB of output. The pass
+/// which encrypts the Updates stored before 2.4 fits them by the same
+/// rule ([database::encryption::updates]).
 fn fit_update_size(update: &mut Update) {
   // Cheap upper bound first: most Updates are far below the limit.
   let approx = texts(update)
@@ -297,38 +289,11 @@ fn fit_update_size(update: &mut Update) {
       return;
     };
     // Nothing worth cutting left, the write fails as it would have.
-    if largest.len() <= 64 * 1024 {
+    let Some(keep) = shortened_len(largest.len(), excess) else {
       return;
-    }
-    // Cut a bit more than the excess, for the note left in its place
-    // (each byte cut shortens the sealed text by 4 / 3).
-    let keep =
-      largest.len().saturating_sub(excess + 4096).max(32 * 1024);
+    };
     shorten_middle(largest, keep);
   }
-}
-
-/// Keeps about `keep` bytes of `output`, half from its start and
-/// half from its end, noting how much was removed in between.
-fn shorten_middle(output: &mut String, keep: usize) {
-  let mut head_end = (keep / 2).min(output.len());
-  while !output.is_char_boundary(head_end) {
-    head_end -= 1;
-  }
-  let mut tail_start =
-    output.len().saturating_sub(keep / 2).max(head_end);
-  while !output.is_char_boundary(tail_start) {
-    tail_start += 1;
-  }
-  let removed = tail_start - head_end;
-  if removed == 0 {
-    return;
-  }
-  *output = format!(
-    "{}\n\n... {removed} bytes of output removed: too large to store ...\n\n{}",
-    &output[..head_end],
-    &output[tail_start..]
-  );
 }
 
 /// The list item an Update is broadcast as. Its operator is looked up
