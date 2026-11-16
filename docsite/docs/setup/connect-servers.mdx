@@ -48,11 +48,11 @@ curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-p
   --onboarding-key="O-..."
 ```
 
+You can also give the onboarding key in the `PERIPHERY_ONBOARDING_KEY` environment variable, or in a file with `--onboarding-key-file`. Then the key does not stay in the shell history.
+
 #### Inbound install
 
-Without `--core-address`, Periphery doesn't connect to Core: it accepts connections from Core on port `8120` instead,
-and you add the Server in Komodo with the address `https://<host>:8120`.
-Pass Core's public key, which is on the Komodo **Settings** page, so Periphery only accepts that Core:
+Without `--core-address`, Periphery accepts inbound connections from Komodo Core on port `8120` instead, and you add the Server in Komodo with the address `https://<host>:8120`. At the first connection, Core saves the public key of this Periphery for the Server and after that, accepts only this key. Configure Periphery with Komodo Core's public key, which is on the Komodo **Settings** page, so Periphery only accepts connections from that Core:
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-periphery.py \
@@ -60,8 +60,7 @@ curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-p
   --core-public-keys="<core-public-key>"
 ```
 
-Without `--core-public-keys`, Periphery trusts the first Core which connects, and pins its key (see [Core's public key](#komodo-core-public-key)).
-Until Core has connected, anyone who can reach port `8120` could connect first, so let only Core reach the port until then.
+Without `--core-public-keys`, Periphery trusts the first Core which connects, and pins its key (see [Core's public key](#komodo-core-public-key)). Until the first Core has connected, anyone who can reach port `8120` could connect first, so let only the intended Komodo Core reach the port until then.
 
 #### Enable the Periphery service to start automatically after a reboot.
 
@@ -193,8 +192,7 @@ Core and Periphery authenticate each other using automatically generated public/
    [cryptographic handshake](https://noiseprotocol.org/noise.html#interactive-handshake-patterns-fundamental)
    and validating the transfered public key matches.
 
-The onboarding key is no longer needed after the initial connection, and the Periphery private key never leaves the server.
-Remove it from the Periphery config once the Server is onboarded: onboarding keys are reusable.
+The onboarding key is no longer needed after the initial connection, and the Periphery private key never leaves the server. Remove it from the Periphery config once the Server is onboarded: onboarding keys are reusable.
 
 ### Komodo Core public key
 
@@ -202,9 +200,7 @@ Periphery checks Core's public key on every connection, in either direction, aga
 By default, that is the key in `${root_directory}/keys/core.pub`. The bundled compose files point Periphery at
 `/config/keys/core.pub` instead, in the `keys` volume Core writes its public key to.
 
-While that file doesn't exist, Periphery **trusts the first Core to log in**, and writes its public key there.
-Cores with another key are refused from then on. To trust another Core, put its public key in that file
-(or set `core_public_keys`), and restart Periphery.
+While that file doesn't exist, Periphery **trusts the first Core to log in**, and writes its public key there. Cores with another key are refused from then on. To trust another Core, put its public key in that file (or set `core_public_keys`), and restart Periphery. A Periphery which accepts inbound connections trusts the first Core only when `core_public_keys` is not set: a file set in `core_public_keys` must already exist and hold Core's public key before Periphery starts.
 
 `core_public_keys` set but empty (`PERIPHERY_CORE_PUBLIC_KEYS=`, eg. from an undefined compose variable, or
 `core_public_keys = ""`) stops Periphery at startup: remove it to use the default, or set Core's key.
@@ -225,12 +221,7 @@ Core's public key is on the Komodo **Settings** page, and Core logs it on startu
 | Periphery | Container      | `/config/keys/periphery.key`           |
 | Periphery | Systemd        | `${root_directory}/keys/periphery.key` |
 
-Keys can also be specified inline in config instead of as file paths. An inline key (also the contents of a
-`KOMODO_PRIVATE_KEY_FILE` / `PERIPHERY_PRIVATE_KEY_FILE`) must be PKCS#8, PEM or base64 DER as `km key gen`,
-`periphery key gen` and `openssl genpkey -algorithm X25519` write it, or exactly 32 raw bytes:
-a shorter value would make a guessable key, and stops Core / Periphery at startup.
-In the Periphery container, set its key with `PERIPHERY_PRIVATE_KEY` (or `PERIPHERY_PRIVATE_KEY_FILE`) on the container,
-as the image's environment overrides `private_key` in a config file.
+Keys can also be specified inline in config instead of as file paths. An inline key must be PKCS#8, PEM or base64 DER (matching `km key gen`, `periphery key gen` and `openssl genpkey -algorithm X25519`), or exactly 32 raw bytes. A shorter value would make the key more easily guessable, so they prevent Core / Periphery from starting up. For the Periphery container, its key must be set with `PERIPHERY_PRIVATE_KEY` in the container environment, as the image's default environment overrides any `private_key` in a config file.
 
 :::note
 The Core `keys` volume also holds `/config/keys/encryption.key`, which encrypts the secrets Core stores on the database.
