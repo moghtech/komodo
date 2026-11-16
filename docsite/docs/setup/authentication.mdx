@@ -15,7 +15,7 @@ New user registrations are controlled by these options.
 | `enable_new_users = true`                | New sign-ups are enabled immediately. By default they are registered but disabled until an admin enables them on their user page.    |
 | `disable_user_registration = true`       | No sign-ups at all after the first user, with a password or through any provider. Stored providers can refuse sign-ups individually. |
 | `disable_local_user_registration = true` | No sign-ups with a username and password. Providers may still sign users up.                                                         |
-| `disable_oidc_user_registration = true`  | No sign-ups through OIDC. Local and other provider sign-ups are still allowed.                                                       |
+| `disable_oidc_user_registration = true`  | No sign-ups through the OIDC provider in the config file.                                                                            |
 
 :::info
 The first user created on a Komodo instance always becomes an enabled **super admin**. Komodo can also create this user from the config, along with a signing key for use with hands-free bootstrapping automations. See [First login](./index.mdx#first-login).
@@ -195,7 +195,7 @@ Check out the [Authentik integration docs](https://integrations.goauthentik.io/i
 
 ## Trusted issuers
 
-A **trusted issuer** is a platform whose signed tokens Komodo trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Komodo token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what groups those tokens grant. Super admins manage trusted issuers and their rules on the **Settings / Login** page, or in the [config file](./advanced.mdx#mount-a-config-file), where they are read-only everywhere else.
+A **trusted issuer** is a platform whose signed tokens Komodo trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Komodo token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what groups those tokens grant. Super admins manage trusted issuers and their rules on the **Settings / Login** page.
 
 ```mermaid
 sequenceDiagram
@@ -211,34 +211,35 @@ sequenceDiagram
   Job->>Core: API requests as the rule's user
 ```
 
-#### Config file example
+#### Issuer example
 
-```toml title="core.config.toml"
-## In TOML every key after a [[table]] header belongs to that table,
-## so these blocks go at the END of the config file.
-[[trusted_issuer]]
-id = "github-actions"
-name = "GitHub Actions"
-enabled = true
-issuer = "https://token.actions.githubusercontent.com"
-audiences = ["https://komodo.example.com"]   # specific to this Komodo, not the platform default
-max_token_age_secs = 300
-
-[[trusted_issuer.rules]]
-id = "deploy"       # identifies the rule's user, keep it stable
-name = "deploy"     # the user is named 'workload-deploy'
-enabled = true
-claims = [
-  { claim = "repository_id", pattern = "123456789" },   # cannot be renamed or reused
-  { claim = "ref", pattern = "refs/heads/main" },
-]
-groups = ["deployers"]
-token_ttl_secs = 900
+```json title="POST /auth/manage/CreateTrustedIssuer"
+{
+  "name": "GitHub Actions",
+  "enabled": true,
+  "issuer": "https://token.actions.githubusercontent.com",
+  // Specific to this Komodo, not the platform default.
+  "audiences": ["https://komodo.example.com"],
+  "max_token_age_secs": 300,
+  "rules": [
+    {
+      // The user is named 'workload-deploy'.
+      "name": "deploy",
+      "enabled": true,
+      "claims": [
+        // The repository id cannot be renamed or reused.
+        { "claim": "repository_id", "pattern": "123456789" },
+        { "claim": "ref", "pattern": "refs/heads/main" }
+      ],
+      "groups": ["deployers"],
+      "token_ttl_secs": 900
+    }
+  ]
+}
 ```
 
 - `audiences` should uniquely identify the Komodo instance. Usually the instance URL is the best choice.
 - `max_token_age_secs` adds an additional bound for how long after its issue time (`iat`) a platform token can still be exchanged for a Komodo token. Setting `0` (the default) adds no Komodo-side expiry. The platform-side token expiry (`exp`) is always enforced.
-- Every issuer and rule in the config file needs an `id` (`a-z A-Z 0-9 - _`, unique within the issuer for rules) and `enabled = true`.
 
 #### CI Example
 
@@ -284,99 +285,67 @@ jobs:
 
 Komodo validates platform tokens against the trusted issuer's keys, which can be configured in a few different ways with `keys`. Prefer `Discovery` whenever the issuer serves its keys on a public endpoint.
 
-- `{ source = "Discovery", params = {} }` (the default): Komodo fetches the key set the issuer's discovery document names (`{issuer}/.well-known/openid-configuration`). Use with GitHub Actions, GitLab, and clusters exposing their discovery publicly.
-- `{ source = "JwksUri", params = "https://..." }`: Komodo fetches the key set (JWKS) from this URL, for an issuer whose discovery document it cannot reach but whose keys it can.
-- `{ source = "Static", params = "<jwks json>" }`: the key set (JWKS json) is stored with the issuer, as a last resort for issuers Komodo cannot reach, or which serve their keys only with authentication. Get it for a cluster with `kubectl get --raw /openid/v1/jwks`, and update it when the cluster rotates its keys.
+- `{ "source": "Discovery", "params": {} }` (the default): Komodo fetches the keys named by the issuer's discovery document (`{issuer}/.well-known/openid-configuration`). Use with GitHub Actions, GitLab, and other platforms exposing their discovery endpoint publicly.
+- `{ "source": "JwksUri", "params": "https://..." }`: Komodo fetches the key set (JWKS) from this URL, for an issuer without a discovery endpoint but reachable keys.
+- `{ "source": "Static", "params": "<jwks json>" }`: A static key set (JWKS json) is stored alongside the issuer, as a last resort for issuers Komodo cannot reach directly.
 
 ### Rule matching
 
 A token is checked against the issuer's enabled rules in their defined order, and matches the first time it fulfills all of a rule's claim requirements. A token matching no rule is refused. Here are some examples:
 
-```toml title="core.config.toml"
-## First the trusted issuer is defined
-[[trusted_issuer]]
-id = "github-actions"
-name = "GitHub Actions"
-enabled = true
-issuer = "https://token.actions.githubusercontent.com"
-audiences = ["https://komodo.example.com"]
-
-## Rules are checked in the order they are defined. A rule without a
-## claim identifying the workload is refused, and Core won't start with one.
-
-## The first rule for the above issuer.
-## Pushes to `main` of the app's repository deploy production: the CI job
-## is a member of the `app1-prod` UserGroup, whose permissions cover the
-## production Stacks.
-[[trusted_issuer.rules]]
-id = "app1-deploy"
-name = "app1 deploy"
-enabled = true
-claims = [
-  ## A condition names a claim and a pattern its value has to match.
-  ## Prefer claims which cannot be renamed or reused:
-  ## the repository's id survives a rename, its name does not.
-  { claim = "repository_id", pattern = "123456789" },
-  { claim = "ref", pattern = "refs/heads/main" },
-]
-groups = ["app1-prod"]
-
-## The second rule for the above issuer.
-## Pull requests trigger builds of the same repository
-## but instead are granted the `app1-dev` UserGroup.
-[[trusted_issuer.rules]]
-id = "app1-pull-requests"
-name = "app1 pull requests"
-enabled = true
-claims = [
-  { claim = "repository_id", pattern = "123456789" },
-  ## `*` matches any run of characters (wildcard): every pull request.
-  ## Make sure to keep these as narrow as possible.
-  { claim = "ref", pattern = "refs/pull/*/merge" },
-]
-groups = ["app1-dev"]
-
-## The third rule for the above issuer.
-## The infrastructure repository manages Komodo itself, as an admin.
-[[trusted_issuer.rules]]
-id = "infrastructure"
-name = "infrastructure"
-enabled = true
-claims = [
-  { claim = "repository_id", pattern = "987654321" },
-  { claim = "ref", pattern = "refs/heads/main" },
-]
-admin = true
-token_ttl_secs = 1800
-
-## Define a second trusted issuer, a Kubernetes cluster, which issues signed
-## tokens to its service accounts. Most clusters don't serve their keys
-## publicly, so they are stored with the issuer (see Issuer keys).
-[[trusted_issuer]]
-id = "production-cluster"
-name = "Production cluster"
-enabled = true
-issuer = "https://kubernetes.default.svc.cluster.local"
-audiences = ["https://komodo.example.com"]
-keys = { source = "Static", params = '{"keys":[...]}' }
-
-## A deployment job in the cluster logs in with its service account token.
-[[trusted_issuer.rules]]
-id = "deployer"
-name = "deployer"
-enabled = true
-claims = [
-  ## A nested claim is reached with a dotted path, the longest claim name
-  ## first: `namespace` and `serviceaccount.name` inside the `kubernetes.io`
-  ## claim of a projected service account token.
-  { claim = "kubernetes.io.namespace", pattern = "deploy" },
-  { claim = "kubernetes.io.serviceaccount.name", pattern = "deployer" },
-  ## A claim holding a list, like `aud`, matches when one of its values
-  ## does. A condition on a claim Komodo verifies anyway may narrow a rule
-  ## down next to an identifying claim, but is never enough on its own.
-  { claim = "aud", pattern = "https://komodo.example.com" },
-]
-groups = ["deployers"]
+```json title="POST /auth/manage/CreateTrustedIssuer"
+{
+  "name": "GitHub Actions",
+  "enabled": true,
+  "issuer": "https://token.actions.githubusercontent.com",
+  "audiences": ["https://komodo.example.com"],
+  // Rules are checked in the order they are defined. Komodo rejects a
+  // rule without a claim that identifies the workload.
+  "rules": [
+    // The first rule.
+    // Pushes to `main` of the app's repository deploy production: the CI job
+    // is a member of the `app1-prod` UserGroup, whose permissions cover the
+    // production Stacks.
+    {
+      "name": "app1 deploy",
+      "enabled": true,
+      "claims": [
+        // A condition names a claim and a pattern its value has to match.
+        // Prefer claims which cannot be renamed or reused:
+        // the repository's id survives a rename, its name does not.
+        { "claim": "repository_id", "pattern": "123456789" },
+        { "claim": "ref", "pattern": "refs/heads/main" }
+      ],
+      "groups": ["app1-prod"]
+    },
+    // The second rule.
+    // Pull requests trigger builds of the same repository
+    // but instead are granted the `app1-dev` UserGroup.
+    {
+      "name": "app1 pull requests",
+      "enabled": true,
+      "claims": [
+        { "claim": "repository_id", "pattern": "123456789" },
+        // `*` matches any run of characters (wildcard): every pull request.
+        // Make sure to keep these as narrow as possible.
+        { "claim": "ref", "pattern": "refs/pull/*/merge" }
+      ],
+      "groups": ["app1-dev"]
+    },
+    // The third rule.
+    // The infrastructure repository manages Komodo itself, as an admin.
+    {
+      "name": "infrastructure",
+      "enabled": true,
+      "claims": [
+        { "claim": "repository_id", "pattern": "987654321" },
+        { "claim": "ref", "pattern": "refs/heads/main" }
+      ],
+      "admin": true,
+      "token_ttl_secs": 1800
+    }
+  ]
+}
 ```
 
 :::info
@@ -387,10 +356,10 @@ Komodo refuses a rule without claims, with a pattern of only `*`, or otherwise m
 
 Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. The rule's groups grant a workload access just like other users, through the [permissions](../configuration/permissioning.md) of its UserGroups.
 
-- **Groups, admin status, and enabled state** are managed strictly on the rule and are re-applied on every token exchange, and on startup for the config file issuers.
-- **Workload users cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins are allowed. They do not count as the first user of a fresh instance, so can be used to initialize resources a new Komodo setup before the first admin ever logs in.
-- **An `admin = true` rule** makes the user an admin. An admin can create service users and API keys, and those credentials can outlive the issued tokens themselves. Grant it only to workloads that really need it.
-- **A rule's `id`** identifies the associated user, so changing it replaces the user.
+- **Groups, admin status, and enabled state** are managed strictly on the issuer rule and are re-applied on every token exchange.
+- **Workload users cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins are allowed.
+- **A rule with `"admin": true`** makes the user an admin. A workload user cannot make credentials (service users, API keys, signing keys, local users, or onboarding keys), also when it is an admin. Give admin only to workloads that must have it.
+- **Komodo gives each rule an `id`** when you add the rule. The `id` identifies the rule's user. A rule that you delete and add again gets a new user.
 - **Every exchange is recorded as a login** on the **Settings / Login** page.
 
 ### Changing rules
@@ -401,8 +370,6 @@ Changes to an issuer rule apply immediately to already issued workload tokens.
 - **Disabling a rule or its issuer** will disable the rule's user, cutting off workload access. The rule no longer matches for new exchanges and tokens it already issued will be refused. Enabling the rule (and issuer) again gives the same user its access back. This is one way to stop a compromised workload.
 - **Removing a rule or an issuer** deletes any users associated with the rules. Immediately cuts off access, as above.
 - **Narrowing a rule's `claims`** only narrows the token exchanges going forward. A workload which was already issued a token but no longer matches the rule may still keep acting as its user until the token expires. Disable or remove the rule to cut them off immediately.
-
-Changes to the issuers in the config file apply the same way on the next Core startup. This process also deletes the associated workload users of any issuers removed from the file.
 
 ## Two-factor authentication
 
@@ -419,7 +386,7 @@ The `jwt_secret` signs every session token, and whoever knows it can issue a tok
 
 ### Recent login
 
-Changes to login credentials (such updating password or adding a signing key) require a **recent login**. A session older than `reauthentication_window_seconds` gets `403` _Reauthentication required_ and has to log in again, including their second factor. A leaked session token outside of this small window is then not enough to take over an account permanently, nor to mint a service user, a local user, an onboarding key, or an API key or signing key for a service user.
+Changes to login credentials (such updating password or adding a signing key) require a **recent login**. A session older than `reauthentication_window_seconds` gets `403` _Reauthentication required_ and has to log in again, including their second factor. A leaked session token outside of this small window is then not enough to take over an account permanently, nor to mint a service user, a local user, an onboarding key, or an API key or signing key for a service user. A recent login is also necessary to make another user an admin, to enable a disabled user, re-enable an signing or API key, or expand a key's CIDR whitelist.
 
 ### Login errors
 
