@@ -3327,7 +3327,7 @@ dependencies = [
  "envy",
  "futures-util",
  "komodo_client",
- "mogh_auth_client 10.0.0",
+ "mogh_auth_client 11.0.0",
  "mogh_auth_server",
  "mogh_config",
  "mogh_encryption",
@@ -3363,7 +3363,7 @@ dependencies = [
  "envy",
  "futures-util",
  "indexmap 2.14.2",
- "mogh_auth_client 10.0.0",
+ "mogh_auth_client 11.0.0",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -3423,7 +3423,7 @@ dependencies = [
  "interpolate",
  "komodo_client",
  "libc",
- "mogh_auth_client 10.0.0",
+ "mogh_auth_client 11.0.0",
  "mogh_auth_server",
  "mogh_cache",
  "mogh_config",
@@ -3733,9 +3733,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "10.0.0"
+version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "670ad24193cda8c331097d6ce771b7d756ff1b088571cc597e196f3d5e678c9e"
+checksum = "f909be24f78a3b811351052d3cc859eef3b7e8a7823ab89b27496ca2ccdff8a2"
 dependencies = [
  "anyhow",
  "mogh_error",
@@ -3755,9 +3755,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "10.0.0"
+version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db600dcb998752e84ca8536f0211c1165850725e9d9398a8d4dfbe778589c148"
+checksum = "f0fc6646cac3525e7c71d35d6625d78d18d2b522e2fbaacd93b82be4619b9f3a"
 dependencies = [
  "anyhow",
  "axum",
@@ -3765,7 +3765,7 @@ dependencies = [
  "data-encoding",
  "http-body-util",
  "jsonwebtoken",
- "mogh_auth_client 10.0.0",
+ "mogh_auth_client 11.0.0",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -3999,9 +3999,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_supporter"
-version = "4.0.0"
+version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0927cdb90aa019ce145deb3b03bc8a58cb6ab79ce0395d0c92b609a37e55ced"
+checksum = "b813456ecc2830238f7dc2c8914943f3ffa04586e586f95fa029e1b879158bff"
 dependencies = [
  "anyhow",
  "arc-swap",
