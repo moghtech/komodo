@@ -107,6 +107,7 @@ run dev-core
 
 ```sh
 run dev-periphery
+```
 
 ```sh
 run dev-ui      # Start in dev (watch) mode

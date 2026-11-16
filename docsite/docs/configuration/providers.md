@@ -32,9 +32,6 @@ As an alternative to the UI, providers can be defined in config files:
 
 Accounts from config files also appear in the UI under **Settings > Providers**, but their tokens cannot be read back through the API or UI.
 
-In config files, `accounts` is required: a Core config provider without it fails to parse, which stops Core from starting.
-Periphery skips such a provider with a warning.
-
 ## Git Providers
 
 Komodo supports cloning repos over HTTP/S from any provider that accepts the token with HTTP Basic auth,

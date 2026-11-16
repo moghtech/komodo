@@ -30,7 +30,7 @@ There are 4 permission levels a user / group can be given on a Resource:
 
 1.  **None**. The user will not have any access to the resource. The user **will not see it in the GUI, and it will not show up if the user queries the Komodo API directly**. All attempts to view or update the resource will be blocked. This is the default for non-admins, unless using `KOMODO_TRANSPARENT_MODE=true`.
 
-2.  **Read**. This is the first permission level that grants any access. It will enable the user to **see the resource in the GUI and read the configuration**. Any attempts to update configuration or trigger any action **will be blocked**. Using `KOMODO_TRANSPARENT_MODE=true` will make this level the base level on all resources, for all users.
+2.  **Read**. This is the first permission level that grants any access. It will enable the user to **see the resource in the GUI and read the configuration**. Any attempts to update configuration or trigger any action **will be blocked**. Using `KOMODO_TRANSPARENT_MODE=true` will make this level the base level on all resources, for all users. For any users below **Write**, Komodo replaces the known secrets in the configuration texts (environments, file contents, scripts) with placeholders. It does not show Build secret args to these users.
 
 3.  **Execute**. This level will allow the user to execute actions on the resource, **like send a build command** or **trigger a redeploy**. The user will still be blocked from updating configuration on the resource.
 
@@ -52,7 +52,7 @@ Some features are additionally gated behind a specific permission for that featu
   - Valid on `Server`, `Swarm`, `Stack`, `Deployment`, `Build`, `ResourceSync`.
   - **On Servers**: Covers container, image (and image history), network and volume inspect. Access to this api will expose all container environments on the given server, and can lead to secrets being leaked to unintended users if not protected. The image, network and volume pages still show their summary from the list data without it.
   - **On Swarms**: Covers inspecting the Swarm's nodes, services, tasks, configs and secrets. The swarm's join tokens are not included, they are only available to users with **Write** on the Swarm.
-  - **On Stacks, Builds and Resource Syncs**: Needed to see the file contents on the resource's **Info** tab. Users with **Write** on the resource can still see them _without_ `Inspect`.
+  - **On Stacks, Builds and Resource Syncs**: Needed to see the file contents on the resource's **Info** tab. Users with **Write** on the resource can still see them _without_ `Inspect`. `Inspect` or **Write** is also necessary to see the Update logs that show file contents.
 - **`Terminal`**: User can access the associated resource's terminal.
   - If given on a `Server`, this allows server level terminal access, and all container exec priviledges (Including attached `Stacks` / `Deployments`).
   - If given on a `Stack` or `Deployment`, this allows container exec terminal (even without `Terminal` on `Server`).

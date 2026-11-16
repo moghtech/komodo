@@ -38,7 +38,7 @@ volumes = """
 | `server`                | The Server to deploy on.                                                                                       | —                |
 | `image`                 | Docker image — either a custom image string or an attached Komodo Build.                                       | —                |
 | `network`               | Docker network to connect to. `host` bypasses the virtual network layer.                                       | `host`           |
-| `restart`               | Restart policy (`no`, `on-failure`, `always`, `unless-stopped`).                                               | `unless-stopped` |
+| `restart`               | Restart policy (`no`, `on-failure`, `always`, `unless-stopped`).                                               | `no`             |
 | `ports`                 | Port mappings when not using `host` network (e.g. `27018:27017`).                                              | `[]`             |
 | `volumes`               | Bind mounts in `host_path:container_path` format.                                                              | `""`             |
 | `environment`           | Environment variables in `KEY=value` format. Supports [variable interpolation](../configuration/variables.md). | `""`             |

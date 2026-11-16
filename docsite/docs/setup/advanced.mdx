@@ -95,7 +95,7 @@ komodo.example.com {
 ```
 
 :::note
-Your reverse proxy should set `X-FORWARDED-HOST` header to your Komodo Core domain, which caddy does by default.
+The reverse proxy must forward the `Host` header of the request to Komodo Core without any modifications. Caddy and Traefik do this by default. For nginx, it can be done by setting `proxy_set_header Host $host;`. If the proxy changes `Host`, the proxy must be in [`trusted_proxies`](#client-ip-and-trusted-proxies) and must set `X-Forwarded-Host` to the Komodo Core domain. If the proxy does not do this, a Periphery that tries to connect to Komodo Core fails the authentication handshake and cannot log in.
 :::
 
 ## Signed requests
@@ -144,6 +144,9 @@ services:
       disable: true
     # .. other fields
 ```
+
+- The healthcheck of the Core image reads the port from `KOMODO_PORT` only. If you set `port` or `bind_ip` in a config file, also set them in the environment, or disable the healthcheck.
+- If you set `PERIPHERY_HEALTH_FILE` to an empty value, also disable the healthcheck. Without the file, the healthcheck always fails.
 
 ## Logging
 

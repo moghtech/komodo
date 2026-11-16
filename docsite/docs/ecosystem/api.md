@@ -40,7 +40,11 @@ let stacks = komodo.read(ListStacks::default()).await?;
 let update = komodo
   .execute(DeployStack {
     stack: stacks[0].name.clone(),
-    stop_time: None
+    services: Vec::new(),
+    stop_time: None,
+    auto_pull: None,
+    force_recreate: None,
+    destroy_before_deploy: None,
   })
   .await?;
 ```

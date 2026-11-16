@@ -20,8 +20,7 @@ Auto-update requires a "rolling" image tag like `:latest`. For pinned tags in gi
 An auto-update redeploy of a **Stack** always runs `docker compose pull` first, even when the Stack's **Pre Pull Images** (`auto_pull`) setting is off. Without the pull there is nothing new on the host, `docker compose up` finds no change, the container keeps running the old digest — and the same update is rediscovered on the next poll. The forced pull is recorded on the update as a `Run Overrides` log.
 
 **Deployments** always pull as part of a deploy, so this does not apply to them.
-When that pull fails, an auto-update deploy fails before touching the running container, and its log shows the failed pull.
-(A manual deploy whose pull fails still runs the image already on the host, eg. one built there, and its log shows the failed pull.)
+When that pull fails, an auto-update deploy fails before touching the running container, and its log shows the failed pull. Every other deploy whose pull fails still runs the image already on the host, eg. one built there, and its log shows the failed pull.
 
 The pull passes `--ignore-buildable`, which skips services that declare a `build` section instead of failing the whole pull for a locally built image.
 

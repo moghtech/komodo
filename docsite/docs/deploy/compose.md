@@ -60,10 +60,7 @@ Komodo writes the Stack's `environment` to an env file in the run directory (`en
 and passes it to compose with `--env-file`. The file starts with the line
 `# Written by Komodo from the configured environment. Changes made here are overwritten.`
 
-When the `environment` is empty, an existing file at that path isn't passed to compose (except in Files on Server mode,
-where you may keep the env file yourself). It is deleted if it starts with that line, and left alone otherwise:
-files written by versions before v2.4 don't have the line, so they stay on disk.
-Compose still loads a `.env` file in the project directory by itself.
+When the `environment` is empty, Komodo does not write an env file. If a file is at that path, Komodo gives it to compose. Komodo deletes the file only if it starts with the identifier line above. Files that Komodo wrote before v2.4 do not have the line, so such files must be deleted to stop their use, since compose still loads an `.env` file in the project directory automatically.
 
 `additional_env_files` are passed to compose with `--env-file` as well, before the Stack's own env file, which overrides them.
 Tracked ones (the default) are shown and compared by Komodo. Untracked ones (`track = false`) are only passed to compose,
