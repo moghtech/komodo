@@ -540,6 +540,12 @@ pub enum ServerKeyRotation {
   /// Periphery's private key is given inline, not in a key file, so
   /// it isn't rotated.
   NotRotatable,
+  /// Periphery's key file can't be rotated where it is (eg. a
+  /// read-only secret mount), with Periphery's reason: nothing
+  /// changed, and Core keeps no next key for it. The daily rotation
+  /// of all Servers skips it, as a key given inline (which such a key
+  /// file was before v2.4).
+  KeyFileNotRotatable(String),
 }
 
 /// Rotates the Periphery key pair of the Server in two phases, without
@@ -597,15 +603,27 @@ pub(crate) trait KeyRotationSteps {
     public_key: &str,
     pending: &str,
   ) -> impl Future<Output = anyhow::Result<()>> + Send;
-  /// Step 3: Periphery switches to `public_key`.
+  /// Step 3: Periphery switches to `public_key`, or answers that it
+  /// couldn't and aborted the rotation (`aborted`).
   fn commit(
     &self,
     public_key: &str,
-  ) -> impl Future<Output = anyhow::Result<()>> + Send;
+  ) -> impl Future<
+    Output = anyhow::Result<
+      api::keys::CommitPrivateKeyRotationResponse,
+    >,
+  > + Send;
   /// Step 4: Core accepts only `public_key`, the pending one.
   fn promote(
     &self,
     public_key: &str,
+  ) -> impl Future<Output = anyhow::Result<()>> + Send;
+  /// Core no longer accepts `pending`, the next key of a rotation
+  /// Periphery dropped (it answered that its key isn't rotated),
+  /// while it is the pending one.
+  fn drop_pending(
+    &self,
+    pending: &str,
   ) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
@@ -645,18 +663,33 @@ impl KeyRotationSteps for ServerKeyRotationSteps<'_> {
     Ok(())
   }
 
-  async fn commit(&self, public_key: &str) -> anyhow::Result<()> {
+  async fn commit(
+    &self,
+    public_key: &str,
+  ) -> anyhow::Result<api::keys::CommitPrivateKeyRotationResponse> {
     self
       .periphery
       .request(api::keys::CommitPrivateKeyRotation {
         public_key: public_key.to_string(),
       })
-      .await?;
-    Ok(())
+      .await
   }
 
   async fn promote(&self, public_key: &str) -> anyhow::Result<()> {
     promote_pending_public_key(self.server_id, public_key).await?;
+    Ok(())
+  }
+
+  async fn drop_pending(&self, pending: &str) -> anyhow::Result<()> {
+    let (filter, update) = drop_pending_public_key_update(
+      ObjectId::from_str(self.server_id)?,
+      pending,
+    );
+    db_client()
+      .servers
+      .update_one(filter, update)
+      .await
+      .context("Failed to update Server public key on database")?;
     Ok(())
   }
 }
@@ -669,6 +702,7 @@ pub(crate) async fn rotate_keys(
   let api::keys::BeginPrivateKeyRotationResponse {
     public_key: current,
     next_public_key: next,
+    not_rotatable,
   } = steps.begin().await.context(
     "Failed to begin the Periphery key rotation (nothing changed)",
   )?;
@@ -683,7 +717,21 @@ pub(crate) async fn rotate_keys(
     ));
   }
   if next == current {
-    return Ok(ServerKeyRotation::NotRotatable);
+    // Not rotated: a next key Core still has from an earlier
+    // rotation, which Periphery dropped (or never switched to), is
+    // one no Periphery logs in with. Kept, it would also count as
+    // taken for any other Server (D-K7).
+    if !info.pending_public_key.is_empty()
+      && info.pending_public_key != current
+    {
+      steps.drop_pending(&info.pending_public_key).await.context(
+        "Periphery's key isn't rotated, but Core failed to drop the next key of an earlier rotation",
+      )?;
+    }
+    return Ok(match not_rotatable {
+      Some(reason) => ServerKeyRotation::KeyFileNotRotatable(reason),
+      None => ServerKeyRotation::NotRotatable,
+    });
   }
   // The connection logged in with a key Core accepts, so this is one
   // (unless the Server's key was set by hand since).
@@ -698,9 +746,18 @@ pub(crate) async fn rotate_keys(
   steps.store_pending(&current, &next).await.context(
     "Failed to store the next Periphery public key: the key wasn't rotated, Periphery keeps logging in with its current key",
   )?;
-  steps.commit(&next).await.context(
+  let committed = steps.commit(&next).await.context(
     "Failed to switch Periphery to its next key. Core accepts both its current and its next key, so the Server stays reachable: the next key becomes its key at its next login with it, or with the next rotation",
   )?;
+  // Periphery couldn't put the next key in place of its key file,
+  // and dropped it: so does Core, which keeps no next key it can
+  // never switch to.
+  if let Some(reason) = committed.aborted {
+    steps.drop_pending(&next).await.context(
+      "Periphery couldn't switch to its next key and dropped it, but Core failed to drop it too: it accepts both keys until the next rotation",
+    )?;
+    return Ok(ServerKeyRotation::KeyFileNotRotatable(reason));
+  }
   steps.promote(&next).await.context(
     "Periphery switched to its new key, but Core failed to store it as the Server's key: it accepts the previous key too, until Periphery logs in with the new one",
   )?;
@@ -738,6 +795,19 @@ fn promote_pending_public_key_update(
       "info.public_key": public_key,
       "info.pending_public_key": "",
     } },
+  )
+}
+
+/// The update dropping `pending` from the Server `id`, the next key
+/// of a rotation Periphery dropped: only while it is the pending one,
+/// so the next key of a newer rotation is kept.
+fn drop_pending_public_key_update(
+  id: ObjectId,
+  pending: &str,
+) -> (Document, Document) {
+  (
+    doc! { "_id": id, "info.pending_public_key": pending },
+    doc! { "$set": { "info.pending_public_key": "" } },
   )
 }
 
@@ -792,6 +862,11 @@ mod tests {
     /// The current key `begin` reports, when not the one it logged
     /// in with.
     reported: Mutex<Option<String>>,
+    /// Why Periphery's key file isn't rotated, which `begin` answers.
+    not_rotatable: Mutex<Option<String>>,
+    /// Why Periphery couldn't switch, which `commit` answers after
+    /// dropping its next key.
+    commit_aborts: Mutex<Option<String>>,
   }
 
   impl Fake {
@@ -803,6 +878,8 @@ mod tests {
         failure: Mutex::new(Failure::None),
         keys: Mutex::new(0),
         reported: Mutex::new(None),
+        not_rotatable: Mutex::new(None),
+        commit_aborts: Mutex::new(None),
       }
     }
 
@@ -842,6 +919,16 @@ mod tests {
       &self,
     ) -> anyhow::Result<api::keys::BeginPrivateKeyRotationResponse>
     {
+      if let Some(reason) = self.not_rotatable.lock().unwrap().clone()
+      {
+        // Writes nothing, drops a next key left from before.
+        *self.next.lock().unwrap() = None;
+        return Ok(api::keys::BeginPrivateKeyRotationResponse {
+          public_key: self.periphery_key(),
+          next_public_key: self.periphery_key(),
+          not_rotatable: Some(reason),
+        });
+      }
       let next = self
         .next
         .lock()
@@ -859,6 +946,7 @@ mod tests {
       Ok(api::keys::BeginPrivateKeyRotationResponse {
         public_key: reported.unwrap_or_else(|| self.periphery_key()),
         next_public_key: next,
+        not_rotatable: None,
       })
     }
 
@@ -879,11 +967,23 @@ mod tests {
       Ok(())
     }
 
-    async fn commit(&self, public_key: &str) -> anyhow::Result<()> {
+    async fn commit(
+      &self,
+      public_key: &str,
+    ) -> anyhow::Result<api::keys::CommitPrivateKeyRotationResponse>
+    {
       if self.fails(Failure::Commit) {
         return Err(anyhow::anyhow!("not delivered"));
       }
       let mut next = self.next.lock().unwrap();
+      if let Some(reason) = self.commit_aborts.lock().unwrap().clone()
+      {
+        // Switched nothing, dropped its next key.
+        *next = None;
+        return Ok(api::keys::CommitPrivateKeyRotationResponse {
+          aborted: Some(reason),
+        });
+      }
       if next.as_deref() == Some(public_key) {
         *self.current.lock().unwrap() = public_key.to_string();
         *next = None;
@@ -893,7 +993,7 @@ mod tests {
       if self.fails(Failure::CommitResponse) {
         return Err(anyhow::anyhow!("no response"));
       }
-      Ok(())
+      Ok(Default::default())
     }
 
     async fn promote(&self, public_key: &str) -> anyhow::Result<()> {
@@ -903,6 +1003,17 @@ mod tests {
       let mut stored = self.stored.lock().unwrap();
       if stored.1 == public_key {
         *stored = (public_key.to_string(), String::new());
+      }
+      Ok(())
+    }
+
+    async fn drop_pending(
+      &self,
+      pending: &str,
+    ) -> anyhow::Result<()> {
+      let mut stored = self.stored.lock().unwrap();
+      if stored.1 == pending {
+        stored.1 = String::new();
       }
       Ok(())
     }
@@ -999,6 +1110,7 @@ mod tests {
         Ok(api::keys::BeginPrivateKeyRotationResponse {
           public_key: String::from("inline"),
           next_public_key: String::from("inline"),
+          not_rotatable: None,
         })
       }
       async fn logged_in_key(&self) -> Option<String> {
@@ -1011,11 +1123,18 @@ mod tests {
       ) -> anyhow::Result<()> {
         panic!("nothing to store")
       }
-      async fn commit(&self, _: &str) -> anyhow::Result<()> {
+      async fn commit(
+        &self,
+        _: &str,
+      ) -> anyhow::Result<api::keys::CommitPrivateKeyRotationResponse>
+      {
         panic!("nothing to commit")
       }
       async fn promote(&self, _: &str) -> anyhow::Result<()> {
         panic!("nothing to promote")
+      }
+      async fn drop_pending(&self, _: &str) -> anyhow::Result<()> {
+        panic!("nothing to drop")
       }
     }
     let info = ServerInfo {
@@ -1036,6 +1155,96 @@ mod tests {
       (String::from("set-by-hand"), String::new())
     );
     assert_eq!(fake.periphery_key(), "periphery");
+  }
+
+  /// K-C-1: a key file Periphery can't rotate where it is (a
+  /// read-only secret mount) is skipped with Periphery's reason, as a
+  /// key given inline: nothing is stored, the Server keeps its key.
+  /// A next key left from an earlier rotation (eg. one whose commit
+  /// failed, before this) is dropped. Before, the begin failed, and
+  /// the daily "Rotate Server Keys" with it.
+  #[tokio::test]
+  async fn a_key_file_which_cannot_be_rotated_is_skipped() {
+    let fake = Fake::new("periphery");
+    *fake.not_rotatable.lock().unwrap() =
+      Some(String::from("read-only directory"));
+    assert_eq!(
+      rotate(&fake).await.unwrap(),
+      ServerKeyRotation::KeyFileNotRotatable(String::from(
+        "read-only directory"
+      ))
+    );
+    assert_eq!(
+      *fake.stored.lock().unwrap(),
+      (String::from("periphery"), String::new())
+    );
+
+    // A next key Core still had: dropped.
+    *fake.stored.lock().unwrap() =
+      (String::from("periphery"), String::from("stale-next"));
+    assert_eq!(
+      rotate(&fake).await.unwrap(),
+      ServerKeyRotation::KeyFileNotRotatable(String::from(
+        "read-only directory"
+      ))
+    );
+    assert_eq!(
+      *fake.stored.lock().unwrap(),
+      (String::from("periphery"), String::new())
+    );
+    assert!(fake.reachable());
+    assert_eq!(fake.periphery_key(), "periphery");
+  }
+
+  /// K-C-1: a commit Periphery couldn't make (its key file turned out
+  /// not replaceable at the switch) is aborted on both sides: Core
+  /// drops the next key it stored, so no pending key stays on the
+  /// Server, and answers the reason as a key file not rotated. The
+  /// next run, which Periphery answers as not rotatable, is skipped.
+  #[tokio::test]
+  async fn a_commit_periphery_aborts_leaves_no_pending_key() {
+    let fake = Fake::new("periphery");
+    *fake.commit_aborts.lock().unwrap() =
+      Some(String::from("read-only single file mount"));
+    assert_eq!(
+      rotate(&fake).await.unwrap(),
+      ServerKeyRotation::KeyFileNotRotatable(String::from(
+        "read-only single file mount"
+      ))
+    );
+    assert_eq!(
+      *fake.stored.lock().unwrap(),
+      (String::from("periphery"), String::new())
+    );
+    assert_eq!(fake.periphery_key(), "periphery");
+    assert!(fake.reachable());
+
+    *fake.not_rotatable.lock().unwrap() =
+      Some(String::from("read-only single file mount"));
+    assert_eq!(
+      rotate(&fake).await.unwrap(),
+      ServerKeyRotation::KeyFileNotRotatable(String::from(
+        "read-only single file mount"
+      ))
+    );
+    assert_eq!(
+      *fake.stored.lock().unwrap(),
+      (String::from("periphery"), String::new())
+    );
+  }
+
+  #[test]
+  fn a_dropped_next_key_is_dropped_only_while_pending() {
+    let id = ObjectId::new();
+    let (filter, update) = drop_pending_public_key_update(id, "next");
+    assert_eq!(
+      filter,
+      doc! { "_id": id, "info.pending_public_key": "next" }
+    );
+    assert_eq!(
+      update,
+      doc! { "$set": { "info.pending_public_key": "" } }
+    );
   }
 
   /// K4-2: the key stored is the one the connection logged in with.
@@ -1170,6 +1379,63 @@ mod tests {
         mogh_error::StatusCode::CONFLICT
       );
     }
+  }
+
+  /// K-C-1 on a real MongoDB: dropping the next key of a rotation
+  /// Periphery dropped clears it only while it is the pending one,
+  /// and leaves the Server's key; a newer rotation's next key stays.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn dropped_next_keys_are_dropped_on_mongodb() {
+    let db = crate::helpers::index_use::live_database(
+      "server_dropped_next_keys",
+    )
+    .await;
+    let client =
+      database::Client::from_database(db.clone()).await.unwrap();
+    let id = client
+      .servers
+      .insert_one(Server {
+        name: String::from("web-1"),
+        info: ServerInfo {
+          public_key: String::from("current"),
+          pending_public_key: String::from("next"),
+          ..Default::default()
+        },
+        ..Default::default()
+      })
+      .await
+      .unwrap()
+      .inserted_id
+      .as_object_id()
+      .unwrap();
+    let stored = async || {
+      let info = client
+        .servers
+        .find_one(doc! { "_id": id })
+        .await
+        .unwrap()
+        .unwrap()
+        .info;
+      (info.public_key, info.pending_public_key)
+    };
+    let drop = async |pending: &str| {
+      let (filter, update) =
+        drop_pending_public_key_update(id, pending);
+      client.servers.update_one(filter, update).await.unwrap();
+    };
+    // Not the pending one (a newer rotation's): kept.
+    drop("older").await;
+    assert_eq!(
+      stored().await,
+      (String::from("current"), String::from("next"))
+    );
+    drop("next").await;
+    assert_eq!(
+      stored().await,
+      (String::from("current"), String::new())
+    );
+    db.drop().await.unwrap();
   }
 
   /// D-K7 on a real MongoDB: a key another Server has (as its key or

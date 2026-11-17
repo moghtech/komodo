@@ -13,13 +13,111 @@ use crate::{
     AlertBuffer, OpenAlerts, SendAlerts, open_new_alerts,
     resolve_alerts, update_alerts, with_error,
   },
-  state::server_status_cache,
+  state::{CachedServerStatus, server_status_cache},
 };
 
 /// Server alert buffer instance
 fn alert_buffer() -> &'static AlertBuffer {
   static BUFFER: OnceLock<AlertBuffer> = OnceLock::new();
   BUFFER.get_or_init(AlertBuffer::new)
+}
+
+/// What a tick does with the ServerDockerUnavailable alert of a
+/// Server ([docker_alert_step]).
+#[derive(Debug)]
+enum DockerAlertStep {
+  /// Nothing to write.
+  None,
+  /// Opened, and sent.
+  Open(Alert),
+  /// The open alert with its new error: written, never sent.
+  Update(Alert),
+  /// Resolved, and sent when `true`.
+  Close(Alert, SendAlerts),
+}
+
+/// The ServerDockerUnavailable alert of `server` this tick (K-B-6).
+///
+/// The alert is about what it breaks: the Server reached (`Ok`)
+/// without Docker lists (Periphery answered, but Docker didn't list
+/// the containers, a `docker_error`, or Periphery has no Docker
+/// client), which left at least one Stack or Deployment on it Unknown
+/// ([CachedServerStatus::docker_unknown]). Their state change alerts
+/// skip Unknown, so without this alert nothing would tell that
+/// Docker is down. A Server with no Stack or Deployment on it (eg. a
+/// Periphery run without Docker on purpose, for Repos or terminals)
+/// never opens it. It opens once the condition held over the open
+/// buffer ServerUnreachable uses (two ticks in a row, so a dockerd
+/// restart doesn't alert), outside maintenance windows, and follows
+/// the Server's `send_unreachable_alerts`.
+///
+/// It closes when Docker lists again (sent, as "lists the containers
+/// again"); silently when the last Stack / Deployment it was about
+/// goes away, and when the Server is no longer reached (NotOk:
+/// ServerUnreachable takes over; Disabled: nothing is watched). As
+/// ServerUnreachable only opens for a NotOk Server, the two are never
+/// open together.
+fn docker_alert_step(
+  ts: i64,
+  server: &Server,
+  status: &CachedServerStatus,
+  open: Option<&Alert>,
+  in_maintenance: bool,
+  buffer: &AlertBuffer,
+) -> DockerAlertStep {
+  let variant = AlertDataVariant::ServerDockerUnavailable;
+  let send = server.config.send_unreachable_alerts;
+  let reached = status.state == ServerState::Ok;
+  let unavailable =
+    reached && status.docker.is_none() && status.docker_unknown > 0;
+  match (unavailable, open) {
+    (true, None) => {
+      if !send {
+        buffer.reset(status.id.clone(), variant);
+        return DockerAlertStep::None;
+      }
+      if in_maintenance
+        || !buffer.ready_to_open(status.id.clone(), variant)
+      {
+        return DockerAlertStep::None;
+      }
+      DockerAlertStep::Open(Alert {
+        id: Default::default(),
+        ts,
+        resolved: false,
+        resolved_ts: None,
+        level: SeverityLevel::Critical,
+        target: ResourceTarget::Server(status.id.clone()),
+        data: AlertData::ServerDockerUnavailable {
+          id: status.id.clone(),
+          name: server.name.clone(),
+          region: optional_string(&server.config.region),
+          err: status.err.clone(),
+        },
+      })
+    }
+    // Rewritten only when the error changed, never sent.
+    (true, Some(alert)) if send => {
+      match with_error(alert, status.err.as_ref()) {
+        Some(alert) => DockerAlertStep::Update(alert),
+        None => DockerAlertStep::None,
+      }
+    }
+    // The alerts were turned off.
+    (true, Some(alert)) => {
+      DockerAlertStep::Close(alert.clone(), false)
+    }
+    // Sent only for Docker listing again, not for the last resource
+    // gone or the Server no longer reached.
+    (false, Some(alert)) => DockerAlertStep::Close(
+      alert.clone(),
+      send && reached && status.docker.is_some(),
+    ),
+    (false, None) => {
+      buffer.reset(status.id.clone(), variant);
+      DockerAlertStep::None
+    }
+  }
 }
 
 pub async fn alert_servers(
@@ -122,6 +220,32 @@ pub async fn alert_servers(
           server_status.id.clone(),
           AlertDataVariant::ServerUnreachable,
         ),
+    }
+
+    // ===============
+    //  SERVER DOCKER
+    // ===============
+    let docker_alert = server_alerts.as_ref().and_then(|alerts| {
+      alerts.get(&AlertDataVariant::ServerDockerUnavailable)
+    });
+    match docker_alert_step(
+      ts,
+      &server,
+      &server_status,
+      docker_alert,
+      in_maintenance,
+      buffer,
+    ) {
+      DockerAlertStep::None => {}
+      DockerAlertStep::Open(alert) => {
+        alerts_to_open.push((alert, true))
+      }
+      DockerAlertStep::Update(alert) => {
+        alerts_to_update.push((alert, false))
+      }
+      DockerAlertStep::Close(alert, send) => {
+        alerts_to_close.push((alert, send))
+      }
     }
 
     // ========================
@@ -633,4 +757,295 @@ pub async fn alert_servers(
     update_alerts(&alerts_to_update),
     resolve_alerts(&alerts_to_close),
   );
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::docker::DockerLists;
+  use mogh_error::Serror;
+
+  use super::*;
+
+  const TS: i64 = 1_700_000_000_000;
+
+  fn server(send_unreachable_alerts: bool) -> Server {
+    let mut server = Server {
+      id: String::from("server-1"),
+      name: String::from("web-1"),
+      ..Default::default()
+    };
+    server.config.send_unreachable_alerts = send_unreachable_alerts;
+    server
+  }
+
+  fn error(text: &str) -> Serror {
+    Serror {
+      error: String::from(text),
+      trace: Vec::new(),
+    }
+  }
+
+  /// The status of `web-1`, a Server with one Deployment: `state`,
+  /// and the Docker lists when Docker listed the containers. Reached
+  /// without them, the refresh left its Deployment Unknown.
+  fn status(
+    state: ServerState,
+    docker: bool,
+    err: Option<Serror>,
+  ) -> CachedServerStatus {
+    CachedServerStatus {
+      id: String::from("server-1"),
+      state,
+      docker: docker.then(DockerLists::default),
+      err,
+      docker_unknown: usize::from(
+        state == ServerState::Ok && !docker,
+      ),
+      ..Default::default()
+    }
+  }
+
+  fn docker_down() -> CachedServerStatus {
+    status(
+      ServerState::Ok,
+      false,
+      Some(error("Periphery failed to list the Docker containers")),
+    )
+  }
+
+  fn open_alert() -> Alert {
+    Alert {
+      id: String::from("alert-1"),
+      level: SeverityLevel::Critical,
+      target: ResourceTarget::Server(String::from("server-1")),
+      data: AlertData::ServerDockerUnavailable {
+        id: String::from("server-1"),
+        name: String::from("web-1"),
+        region: None,
+        err: Some(error(
+          "Periphery failed to list the Docker containers",
+        )),
+      },
+      ..Default::default()
+    }
+  }
+
+  /// K-B-6: a reached Server without Docker lists opens the alert
+  /// once that held over the buffer (two ticks), not at the first: a
+  /// dockerd restart between two ticks never alerts. The alert
+  /// carries the Docker error.
+  #[test]
+  fn docker_unavailable_opens_after_the_buffer() {
+    let buffer = AlertBuffer::new();
+    let server = server(true);
+    let step = |status: &CachedServerStatus| {
+      docker_alert_step(TS, &server, status, None, false, &buffer)
+    };
+    assert!(matches!(step(&docker_down()), DockerAlertStep::None));
+    let DockerAlertStep::Open(alert) = step(&docker_down()) else {
+      panic!("expected the alert to open");
+    };
+    assert_eq!(alert.level, SeverityLevel::Critical);
+    assert_eq!(
+      alert.target,
+      ResourceTarget::Server(String::from("server-1"))
+    );
+    let AlertData::ServerDockerUnavailable { name, err, .. } =
+      alert.data
+    else {
+      panic!("expected ServerDockerUnavailable");
+    };
+    assert_eq!(name, "web-1");
+    assert_eq!(
+      err.unwrap().error,
+      "Periphery failed to list the Docker containers"
+    );
+
+    // A restart: down one tick, listing the next, down again: the
+    // buffer starts over.
+    let buffer = AlertBuffer::new();
+    let step = |status: &CachedServerStatus| {
+      docker_alert_step(TS, &server, status, None, false, &buffer)
+    };
+    let listing = status(ServerState::Ok, true, None);
+    for status in [docker_down(), listing, docker_down()] {
+      assert!(matches!(step(&status), DockerAlertStep::None));
+    }
+
+    // Periphery without a Docker client (no error), with a
+    // Deployment on the Server: opens after the buffer too.
+    let buffer = AlertBuffer::new();
+    let no_client = status(ServerState::Ok, false, None);
+    let step = || {
+      docker_alert_step(TS, &server, &no_client, None, false, &buffer)
+    };
+    assert!(matches!(step(), DockerAlertStep::None));
+    assert!(matches!(step(), DockerAlertStep::Open(_)));
+  }
+
+  /// The alert is about the Stacks / Deployments Docker leaves
+  /// Unknown: a Server with none on it (eg. a Periphery without
+  /// Docker on purpose) never opens it, with or without a Docker
+  /// error; an open one closes, unsent, once the last of them is
+  /// gone.
+  #[test]
+  fn docker_unavailable_needs_a_resource_left_unknown() {
+    let buffer = AlertBuffer::new();
+    let server = server(true);
+    for err in [None, Some(error("connection refused"))] {
+      let nothing_hosted = CachedServerStatus {
+        docker_unknown: 0,
+        ..status(ServerState::Ok, false, err)
+      };
+      for _ in 0..3 {
+        assert!(matches!(
+          docker_alert_step(
+            TS,
+            &server,
+            &nothing_hosted,
+            None,
+            false,
+            &buffer
+          ),
+          DockerAlertStep::None
+        ));
+      }
+      assert!(matches!(
+        docker_alert_step(
+          TS,
+          &server,
+          &nothing_hosted,
+          Some(&open_alert()),
+          false,
+          &buffer
+        ),
+        DockerAlertStep::Close(_, false)
+      ));
+    }
+  }
+
+  /// The open alert closes, sent, when Docker lists again; silently
+  /// when the Server is no longer reached (ServerUnreachable covers
+  /// NotOk, nothing is watched on a Disabled one), and it never opens
+  /// for a Server not reached: the two alerts are never open at once.
+  #[test]
+  fn docker_unavailable_closes_and_never_opens_unreached() {
+    let buffer = AlertBuffer::new();
+    let server = server(true);
+    let alert = open_alert();
+    let step = |status: &CachedServerStatus, open: Option<&Alert>| {
+      docker_alert_step(TS, &server, status, open, false, &buffer)
+    };
+    let DockerAlertStep::Close(closed, send) =
+      step(&status(ServerState::Ok, true, None), Some(&alert))
+    else {
+      panic!("expected the alert to close");
+    };
+    assert_eq!(closed.id, alert.id);
+    assert!(send);
+    for state in [ServerState::NotOk, ServerState::Disabled] {
+      let unreached =
+        status(state, false, Some(error("connection refused")));
+      assert!(matches!(
+        step(&unreached, Some(&alert)),
+        DockerAlertStep::Close(_, false)
+      ));
+      // Never opened, however long it lasts.
+      for _ in 0..3 {
+        assert!(matches!(
+          step(&unreached, None),
+          DockerAlertStep::None
+        ));
+      }
+    }
+  }
+
+  /// The error of an open alert is rewritten when it changes (never
+  /// sent), not each tick.
+  #[test]
+  fn docker_unavailable_errors_are_updated_when_changed() {
+    let buffer = AlertBuffer::new();
+    let server = server(true);
+    let alert = open_alert();
+    assert!(matches!(
+      docker_alert_step(
+        TS,
+        &server,
+        &docker_down(),
+        Some(&alert),
+        false,
+        &buffer
+      ),
+      DockerAlertStep::None
+    ));
+    let other = status(
+      ServerState::Ok,
+      false,
+      Some(error("the docker daemon hangs")),
+    );
+    let DockerAlertStep::Update(updated) = docker_alert_step(
+      TS,
+      &server,
+      &other,
+      Some(&alert),
+      false,
+      &buffer,
+    ) else {
+      panic!("expected the alert to be updated");
+    };
+    let AlertData::ServerDockerUnavailable { err, .. } = updated.data
+    else {
+      panic!("expected ServerDockerUnavailable");
+    };
+    assert_eq!(err.unwrap().error, "the docker daemon hangs");
+  }
+
+  /// `send_unreachable_alerts` off: nothing opens, and an open alert
+  /// closes without being sent. A maintenance window keeps it from
+  /// opening too.
+  #[test]
+  fn docker_unavailable_follows_the_switch_and_maintenance() {
+    let buffer = AlertBuffer::new();
+    let off = server(false);
+    for _ in 0..3 {
+      assert!(matches!(
+        docker_alert_step(
+          TS,
+          &off,
+          &docker_down(),
+          None,
+          false,
+          &buffer
+        ),
+        DockerAlertStep::None
+      ));
+    }
+    assert!(matches!(
+      docker_alert_step(
+        TS,
+        &off,
+        &docker_down(),
+        Some(&open_alert()),
+        false,
+        &buffer
+      ),
+      DockerAlertStep::Close(_, false)
+    ));
+
+    let buffer = AlertBuffer::new();
+    let on = server(true);
+    for _ in 0..3 {
+      assert!(matches!(
+        docker_alert_step(
+          TS,
+          &on,
+          &docker_down(),
+          None,
+          true,
+          &buffer
+        ),
+        DockerAlertStep::None
+      ));
+    }
+  }
 }

@@ -23,6 +23,11 @@ use crate::{
   },
 };
 
+/// Writes the Server status to the cache. `docker_unknown`: the
+/// Stacks and Deployments on it left Unknown for want of Docker lists
+/// ([CachedServerStatus::docker_unknown]), 0 when it isn't reached or
+/// Docker listed the containers.
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_server_status(
   server: &Server,
   state: ServerState,
@@ -31,6 +36,7 @@ pub async fn insert_server_status(
   system_stats: Option<SystemStats>,
   docker: Option<DockerLists>,
   err: impl Into<Option<Serror>>,
+  docker_unknown: usize,
 ) {
   let health =
     system_stats.as_ref().map(|s| get_server_health(server, s));
@@ -46,6 +52,7 @@ pub async fn insert_server_status(
         health,
         docker,
         err: err.into(),
+        docker_unknown,
       }
       .into(),
     )

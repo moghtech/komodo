@@ -124,8 +124,10 @@ pub async fn alert_deployments(
       continue;
     }
 
-    // Don't touch alerts while the state is Unknown (server / swarm unreachable),
-    // the ServerUnreachable / SwarmUnhealthy alerts cover that.
+    // Don't touch alerts while the state is Unknown: the Server /
+    // Swarm unreachable, or the Server reached but its Docker not
+    // listing the containers. The ServerUnreachable, SwarmUnhealthy and
+    // ServerDockerUnavailable alerts cover those.
     if status.curr.lifecycle_state == DeploymentState::Unknown {
       continue;
     }

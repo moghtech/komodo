@@ -617,12 +617,14 @@ fn same_error(a: Option<&Serror>, b: Option<&Serror>) -> bool {
   }
 }
 
-/// The open ServerUnreachable / SwarmUnhealthy alert with `err` as
-/// its error, or None when that is already its error: while a Server
-/// / Swarm is down it's the same error tick after tick, which isn't
-/// worth rewriting the alert document each tick.
+/// The open ServerUnreachable / ServerDockerUnavailable /
+/// SwarmUnhealthy alert with `err` as its error, or None when that is
+/// already its error: while a Server / its Docker / a Swarm is down
+/// it's the same error tick after tick, which isn't worth rewriting
+/// the alert document each tick.
 fn with_error(alert: &Alert, err: Option<&Serror>) -> Option<Alert> {
   let (AlertData::ServerUnreachable { err: current, .. }
+  | AlertData::ServerDockerUnavailable { err: current, .. }
   | AlertData::SwarmUnhealthy { err: current, .. }) = &alert.data
   else {
     error!(
@@ -636,6 +638,7 @@ fn with_error(alert: &Alert, err: Option<&Serror>) -> Option<Alert> {
   }
   let mut alert = alert.clone();
   if let AlertData::ServerUnreachable { err: current, .. }
+  | AlertData::ServerDockerUnavailable { err: current, .. }
   | AlertData::SwarmUnhealthy { err: current, .. } =
     &mut alert.data
   {

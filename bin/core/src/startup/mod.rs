@@ -325,6 +325,7 @@ fn monitored_alert_target(
   use AlertDataVariant::*;
   let monitored = match AlertDataVariant::from(&alert.data) {
     ServerUnreachable
+    | ServerDockerUnavailable
     | ServerCpu
     | ServerMem
     | ServerDisk
@@ -908,6 +909,19 @@ mod tests {
     };
     assert_eq!(
       monitored_alert_target(&alert(server(), unreachable())),
+      Some((ResourceTargetVariant::Server, "server-1"))
+    );
+    // K-B-6: re-derived by the monitoring as well.
+    assert_eq!(
+      monitored_alert_target(&alert(
+        server(),
+        AlertData::ServerDockerUnavailable {
+          id: String::from("server-1"),
+          name: String::from("web-1"),
+          region: None,
+          err: None,
+        },
+      )),
       Some((ResourceTargetVariant::Server, "server-1"))
     );
     assert_eq!(

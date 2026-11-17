@@ -47,11 +47,12 @@
 //! moved between fields (eg. remote to deployed contents) or
 //! resources: writers seal the plaintext under the field they write.
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use database::encryption::{FieldId, REDACTED, is_sealed};
 use komodo_client::entities::{
   permission::PermissionLevel, resource::Resource, user::User,
 };
+use serde::{Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -186,6 +187,154 @@ pub async fn config_contents_list_for_user<T: KomodoResource>(
     .await?;
   }
   Ok(())
+}
+
+/// The answer of an inspect of the container or Swarm service of the
+/// resource `id` of type `T` (InspectDeploymentContainer,
+/// InspectStackContainer, and their Swarm service forms), as `user`
+/// is returned it (K-B-7): as it is for admins and users with Write
+/// on the resource, otherwise masked like its config contents
+/// ([inspect_for_access]). The container holds the environment as
+/// deployed, every secret interpolated, which the config shows such a
+/// user as `<NAME>`. The inspects of a Server (the Inspect permission
+/// on the Server) are not masked: that permission is documented to
+/// expose every container's environment.
+pub async fn inspect_for_user<T, A>(
+  answer: A,
+  user: &User,
+  id: &str,
+) -> anyhow::Result<A>
+where
+  T: KomodoResource,
+  A: Serialize + DeserializeOwned,
+{
+  let plain = user_can_open_secrets::<T>(user, id).await?;
+  inspect_for_access(answer, plain, &mut None).await
+}
+
+/// [inspect_for_user] for a user who may (`plain`) or may not see the
+/// secrets: every string of the answer, wherever it is (environment,
+/// command, args, entrypoint, labels, healthcheck, mounts), masked
+/// with the secrets Core knows, each as its `<NAME>` ([SecretMasker],
+/// loaded on first use into `masker`). Object keys are left as they
+/// are: they name the fields the answer is read back with.
+pub async fn inspect_for_access<A>(
+  answer: A,
+  plain: bool,
+  masker: &mut Option<SecretMasker>,
+) -> anyhow::Result<A>
+where
+  A: Serialize + DeserializeOwned,
+{
+  if plain {
+    return Ok(answer);
+  }
+  let masker = match masker {
+    Some(masker) => masker,
+    None => masker.insert(SecretMasker::load().await?),
+  };
+  if masker.is_empty() {
+    return Ok(answer);
+  }
+  let plain = serde_json::to_value(answer)
+    .context("Failed to read the inspect answer to mask it")?;
+  masked_answer(plain, masker)
+}
+
+/// The answer as JSON (`plain`), every string of it masked, read
+/// back into its type. When the fully masked answer reads back (the
+/// usual case), that is it. Otherwise a replaced string is one the
+/// type refuses there: a free text field takes any string, so it
+/// always takes the masked text, while a string the type refuses is
+/// one of a fixed set of keywords (eg. a container state `running`),
+/// which is no secret even when a secret Variable holds the same
+/// word. Those keep their original, found one replaced string at a
+/// time: starting from the plain answer, each replacement is kept
+/// when the answer still reads back with it, and undone only when it
+/// doesn't (the others still plain then, so it is this one the type
+/// refuses). So no free text string is left unmasked, and the plain
+/// answer is never returned as a whole: an answer which still
+/// doesn't read back is an error.
+fn masked_answer<A: DeserializeOwned>(
+  plain: serde_json::Value,
+  masker: &SecretMasker,
+) -> anyhow::Result<A> {
+  let mut masked = plain.clone();
+  let mut replaced = Vec::new();
+  mask_strings(&mut masked, masker, &mut Vec::new(), &mut replaced);
+  if let Ok(answer) = serde_json::from_value(masked) {
+    return Ok(answer);
+  }
+  let mut answer = plain;
+  for (path, masked_text) in replaced {
+    let slot = value_at(&mut answer, &path);
+    let original =
+      std::mem::replace(slot, serde_json::Value::String(masked_text));
+    if serde_json::from_value::<A>(answer.clone()).is_err() {
+      *value_at(&mut answer, &path) = original;
+    }
+  }
+  serde_json::from_value(answer)
+    .context("Failed to read back the masked inspect answer")
+}
+
+/// A step into a JSON value: an object's field or an array's entry.
+#[derive(Clone)]
+enum JsonStep {
+  Field(String),
+  Entry(usize),
+}
+
+/// Masks every string in `value` (at `path` in the answer), listing
+/// each string the masker changed in `replaced`, with its path and
+/// its masked text: see [masked_answer].
+fn mask_strings(
+  value: &mut serde_json::Value,
+  masker: &SecretMasker,
+  path: &mut Vec<JsonStep>,
+  replaced: &mut Vec<(Vec<JsonStep>, String)>,
+) {
+  match value {
+    serde_json::Value::String(text) => {
+      let masked = masker.mask(text);
+      if masked != *text {
+        replaced.push((path.clone(), masked.clone()));
+        *text = masked;
+      }
+    }
+    serde_json::Value::Array(items) => {
+      for (index, item) in items.iter_mut().enumerate() {
+        path.push(JsonStep::Entry(index));
+        mask_strings(item, masker, path, replaced);
+        path.pop();
+      }
+    }
+    serde_json::Value::Object(fields) => {
+      for (field, value) in fields.iter_mut() {
+        path.push(JsonStep::Field(field.clone()));
+        mask_strings(value, masker, path, replaced);
+        path.pop();
+      }
+    }
+    serde_json::Value::Null
+    | serde_json::Value::Bool(_)
+    | serde_json::Value::Number(_) => {}
+  }
+}
+
+/// The value at `path` in `value`, a path [mask_strings] listed
+/// there.
+fn value_at<'a>(
+  mut value: &'a mut serde_json::Value,
+  path: &[JsonStep],
+) -> &'a mut serde_json::Value {
+  for step in path {
+    value = match step {
+      JsonStep::Field(field) => &mut value[field.as_str()],
+      JsonStep::Entry(index) => &mut value[*index],
+    };
+  }
+  value
 }
 
 /// Encrypts the cached contents of an info before it is written.
@@ -832,6 +981,162 @@ mod tests {
       &[(String::from("DB_PASSWORD"), String::from("hunter2"))]
         .into(),
     )
+  }
+
+  /// K-B-7: the inspect of a Stack's / Deployment's container or
+  /// Swarm service, by the user's permission on the resource: Write
+  /// as it is; Inspect with Read (and Read alone) with every known
+  /// secret masked as `<NAME>`, in every string of the answer, while
+  /// a value which is no known secret stays and the answer reads back
+  /// whole.
+  #[tokio::test]
+  async fn inspects_are_masked_below_write() {
+    use komodo_client::entities::docker::{
+      container::Container, service::SwarmService,
+    };
+
+    use crate::helpers::contents::FileContentsAccess;
+
+    let container: Container = serde_json::from_value(serde_json::json!({
+      "Id": "c0ffee",
+      "Path": "/entrypoint.sh",
+      "Args": ["--password", "hunter2"],
+      "State": { "Status": "running", "Running": true },
+      "Mounts": [{ "Type": "bind", "Source": "/srv/hunter2", "Destination": "/data" }],
+      "Config": {
+        "Env": ["DB_PASSWORD=hunter2", "MODE=literal"],
+        "Cmd": ["serve", "--token=hunter2"],
+        "Entrypoint": ["/entrypoint.sh"],
+        "Labels": { "komodo.secret": "hunter2", "komodo.other": "literal" },
+        "Healthcheck": { "Test": ["CMD", "check", "hunter2"] },
+      },
+    }))
+    .unwrap();
+    let service: SwarmService =
+      serde_json::from_value(serde_json::json!({
+        "ID": "s3rvice",
+        "State": "Healthy",
+        "Spec": {
+          "Name": "web",
+          "Labels": { "token": "hunter2" },
+          "TaskTemplate": {
+            "ContainerSpec": {
+              "Env": ["DB_PASSWORD=hunter2", "MODE=literal"],
+              "Args": ["--password", "hunter2"],
+            },
+          },
+        },
+      }))
+      .unwrap();
+
+    async fn check<A>(answer: &A)
+    where
+      A: Serialize
+        + DeserializeOwned
+        + Clone
+        + PartialEq
+        + std::fmt::Debug,
+    {
+      let plain = serde_json::to_string(answer).unwrap();
+      assert!(plain.contains("hunter2"));
+      for (permission, masked) in [
+        (PermissionLevel::Write.into(), false),
+        (PermissionLevel::Read.inspect(), true),
+        (PermissionLevel::Read.into(), true),
+      ] {
+        // As inspect_for_user decides it (user_can_open_secrets):
+        // Write sees the secrets, as for the config contents.
+        let write = FileContentsAccess::from_permission(&permission)
+          == FileContentsAccess::Write;
+        assert_eq!(write, !masked);
+        let returned = inspect_for_access(
+          answer.clone(),
+          write,
+          &mut Some(known_masker()),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_string(&returned).unwrap();
+        if !masked {
+          assert_eq!(&returned, answer);
+          continue;
+        }
+        assert!(!json.contains("hunter2"), "{json}");
+        assert!(json.contains("<DB_PASSWORD>"), "{json}");
+        assert!(json.contains("MODE=literal"), "{json}");
+        // As values: the order of a map's entries (the labels) isn't
+        // kept between two serializations.
+        assert_eq!(
+          serde_json::to_value(&returned).unwrap(),
+          serde_json::from_str::<serde_json::Value>(
+            &plain.replace("hunter2", "<DB_PASSWORD>")
+          )
+          .unwrap(),
+          "only the secret changed"
+        );
+      }
+    }
+    check(&container).await;
+    check(&service).await;
+  }
+
+  /// A secret Variable whose whole value is a keyword of the answer
+  /// (a container state, `running`): the answer masked everywhere
+  /// doesn't read back, as the state field takes only its keywords.
+  /// The keyword stays there (it is no secret), every free text
+  /// holding the same word is masked, the real secret beside it too,
+  /// and the answer reads back.
+  #[tokio::test]
+  async fn keywords_a_secret_holds_stay_in_the_inspect() {
+    use komodo_client::entities::docker::container::{
+      Container, ContainerStateStatusEnum,
+    };
+
+    let masker = SecretMasker::new(
+      &[
+        (String::from("DB_PASSWORD"), String::from("hunter2")),
+        (String::from("STATE_WORD"), String::from("running")),
+      ]
+      .into(),
+    );
+    let container: Container = serde_json::from_value(serde_json::json!({
+      "Id": "c0ffee",
+      "State": { "Status": "running", "Running": true },
+      "Config": {
+        "Env": ["DB_PASSWORD=hunter2", "WHEN=running", "MODE=literal"],
+        "Cmd": ["serve", "--if", "running"],
+      },
+    }))
+    .unwrap();
+    // Masked everywhere, the state doesn't read back.
+    let mut everywhere = serde_json::to_value(&container).unwrap();
+    mask_strings(
+      &mut everywhere,
+      &masker,
+      &mut Vec::new(),
+      &mut Vec::new(),
+    );
+    assert!(serde_json::from_value::<Container>(everywhere).is_err());
+
+    let returned =
+      inspect_for_access(container, false, &mut Some(masker))
+        .await
+        .unwrap();
+    assert_eq!(
+      returned.state.as_ref().unwrap().status,
+      ContainerStateStatusEnum::Running
+    );
+    let config = returned.config.as_ref().unwrap();
+    assert_eq!(
+      config.env,
+      [
+        "DB_PASSWORD=<DB_PASSWORD>",
+        "WHEN=<STATE_WORD>",
+        "MODE=literal"
+      ]
+    );
+    assert_eq!(config.cmd, ["serve", "--if", "<STATE_WORD>"]);
+    assert_eq!(returned.id.as_deref(), Some("c0ffee"));
   }
 
   /// K10-5 / D-K3: what each user is returned of the config contents
