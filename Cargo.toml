@@ -36,8 +36,8 @@ mogh_config = { version = "5.0.1", features = ["cicada"] }
 mogh_env_parser = "1.1.0"
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
-mogh_auth_client = "11.0.0"
-mogh_auth_server = "11.0.0"
+mogh_auth_client = "11.1.0"
+mogh_auth_server = "11.1.0"
 mogh_secret_file = "2.0.0"
 mogh_validations = "2.0.0"
 mogh_encryption = "3.1.0"
@@ -98,7 +98,7 @@ dotenvy = "0.15.7"
 envy = "0.4.2"
 
 # CRYPTO / AUTH
-uuid = { version = "1.29.0", features = ["v4", "fast-rng", "serde"] }
+uuid = { version = "1.29.3", features = ["v4", "fast-rng", "serde"] }
 rustls = { version = "0.23.46", features = ["aws-lc-rs"] }
 data-encoding = "2.11.1"
 urlencoding = "2.1.3"

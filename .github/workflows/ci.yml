@@ -103,3 +103,12 @@ jobs:
       - name: Test UI
         working-directory: ui
         run: npm test
+
+      # The guards ui/eslint.config.js keeps, which no test covers:
+      # no plain react-query `useMutation` (the app's hooks forget a
+      # settled request's params and answer, which carry secrets), and
+      # every editor through Komodo's Monaco setup. ESLint is installed
+      # in ui/lint, a package of its own.
+      - name: Lint UI
+        working-directory: ui
+        run: npm run lint:install && npm run lint

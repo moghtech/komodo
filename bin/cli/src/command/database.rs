@@ -148,14 +148,8 @@ async fn restore(
       ""
     }
   );
-  if !picked.complete {
-    println!(
-      "{}: {:?} isn't marked complete: the backup failed or was stopped half way \
-      (or was taken before backups were marked complete, in v2.4), so it may hold \
-      only some of the collections",
-      "WARN".yellow(),
-      picked.path
-    );
+  if let Some(note) = incomplete_folder_note(&picked) {
+    println!("{}: {:?} {note}", "WARN".yellow(), picked.path);
   }
 
   crate::command::wait_for_enter("start restore", yes)?;
@@ -175,6 +169,27 @@ async fn restore(
     .await
 }
 
+/// What the restore warns about the folder it picked, when it isn't
+/// a complete backup: a failed one (the STARTED marker alone: the
+/// backup stopped part way, so only some of the collections are
+/// there), or one made before v2.4, which marked no backup complete
+/// (neither marker).
+fn incomplete_folder_note(
+  folder: &database::utils::BackupFolder,
+) -> Option<&'static str> {
+  if folder.complete {
+    None
+  } else if folder.failed() {
+    Some(
+      "is a failed backup: it was stopped part way, so it holds only some of the collections",
+    )
+  } else {
+    Some(
+      "isn't marked complete: it was made before v2.4, which didn't mark backups complete",
+    )
+  }
+}
+
 async fn prune(yes: bool) -> anyhow::Result<()> {
   let config = cli_config();
 
@@ -185,7 +200,7 @@ async fn prune(yes: bool) -> anyhow::Result<()> {
   );
   println!(
     "\n{}\n",
-    " - Prunes database backup folders when greater than the configured amount."
+    " - Keeps the newest `max_backups` complete backups, and the newest `max_backups` failed ones."
       .dimmed()
   );
   println!(
@@ -386,5 +401,27 @@ mod tests {
     prune_after_backup(failed(), 0, prune).await.unwrap_err();
     prune_after_backup(Ok(()), 0, prune).await.unwrap();
     assert_eq!(prunes.get(), 2);
+  }
+
+  /// The restore's warning tells a failed backup (STARTED alone) from
+  /// one made before v2.4 (neither marker), and has none for a
+  /// complete one (K-D-2).
+  #[test]
+  fn incomplete_folders_are_told_apart() {
+    let folder = |complete, started| database::utils::BackupFolder {
+      path: std::path::PathBuf::from("/backups/2026-11-17_01-00-00"),
+      complete,
+      started,
+    };
+    assert_eq!(incomplete_folder_note(&folder(true, true)), None);
+    assert_eq!(incomplete_folder_note(&folder(true, false)), None);
+    let failed =
+      incomplete_folder_note(&folder(false, true)).unwrap();
+    assert!(failed.contains("failed backup"), "{failed}");
+    assert!(!failed.contains("v2.4"), "{failed}");
+    let unmarked =
+      incomplete_folder_note(&folder(false, false)).unwrap();
+    assert!(unmarked.contains("before v2.4"), "{unmarked}");
+    assert!(!unmarked.contains("failed"), "{unmarked}");
   }
 }

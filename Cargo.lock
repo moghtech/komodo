@@ -3712,9 +3712,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "11.0.0"
+version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f909be24f78a3b811351052d3cc859eef3b7e8a7823ab89b27496ca2ccdff8a2"
+checksum = "3ba1c58b43fa671b499975c29a38a2904db31bfbad58bcc7f8a5e314ca397179"
 dependencies = [
  "anyhow",
  "mogh_error",
@@ -3734,9 +3734,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "11.0.0"
+version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0fc6646cac3525e7c71d35d6625d78d18d2b522e2fbaacd93b82be4619b9f3a"
+checksum = "17ae2c49c218ce654729a930f07255805e099bd14c06718e0c3e455d8f0698db"
 dependencies = [
  "anyhow",
  "axum",
@@ -6972,9 +6972,9 @@ dependencies = [
 
 [[package]]
 name = "uuid"
-version = "1.29.2"
+version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bed99139f7dac9b5cfe5f17be4d66dc7079a34dee1d74bcc77217119240e267c"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
