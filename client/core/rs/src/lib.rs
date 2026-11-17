@@ -175,9 +175,11 @@ impl KomodoClient {
   /// more than Core's `signed_request_timestamp_tolerance_ms`, or a
   /// slow connect) is sent once more, signed anew.
   ///
-  /// An address with credentials (`user:password@`) or without a
-  /// host, and a key which is no Ed25519 private key, are errors
-  /// (which never repeat the key).
+  /// The credentials of an address (`user:password@`) go along as
+  /// basic auth, for a proxy in front of Core: Core passes them over
+  /// next to the signature, and they are no part of the signed host.
+  /// An address without a host, and a key which is no Ed25519 private
+  /// key, are errors (which never repeat the key).
   pub fn new_with_signing_key(
     address: impl Into<String>,
     private_key: &str,

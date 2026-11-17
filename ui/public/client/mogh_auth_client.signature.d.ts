@@ -111,8 +111,10 @@ export declare function generateSigningKey(): Promise<{
  * same way, from the origins it is configured with.
  *
  * A url with credentials (`https://user:password@example.com`) is an
- * error, which doesn't repeat them: a client sends those as
- * `Authorization`, which a server takes over the signature.
+ * error, which doesn't repeat them: `fetch` does not send such a url
+ * (and its own error would repeat them). The credentials of a proxy in
+ * front of the server go as an `Authorization: Basic ...` header, which
+ * the server passes over next to a signature (`fetchSignedResponse`).
  */
 export declare function urlHost(url: string | URL): string;
 /**

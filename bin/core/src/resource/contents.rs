@@ -38,10 +38,12 @@
 //! resource are returned them as they are, everyone else masked with
 //! the secrets Core knows, a Build's secret args withheld
 //! ([mask_config], [WITHHELD_CONTENTS]): in Get<Resource>,
-//! ListFull<Resource>, the TOML exports, copies and a Sync's pending
-//! view. Code reading a collection directly
-//! (`T::coll()`) gets them as stored, so it must leave them unused,
-//! or open them ([open_config]).
+//! ListFull<Resource>, copies and a Sync's pending view. A TOML
+//! export is a sync file, so there a field holding a known secret is
+//! replaced by [REDACTED] as a whole ([redact_masked_config]), which
+//! a Sync reads as "unchanged" ([super::secrets]). Code reading a
+//! collection directly (`T::coll()`) gets them as stored, so it must
+//! leave them unused, or open them ([open_config]).
 //!
 //! A value is bound to its field and resource id, so it can't be
 //! moved between fields (eg. remote to deployed contents) or
@@ -118,6 +120,37 @@ pub fn mask_config<T: KomodoResource>(
   }
 }
 
+/// The (opened) config contents as a TOML export gives them to a
+/// user without Write on the resource (and not an admin): a field
+/// holding a secret Core knows is replaced by [REDACTED] as a whole,
+/// like the [WITHHELD_CONTENTS], where [mask_config] would write the
+/// `<NAME>` of each secret into it. A field holding none is exported
+/// as it is, as [mask_config] leaves it.
+///
+/// An export is a sync file. A Sync (and every create and update)
+/// reads a field set to [REDACTED] as "unchanged"
+/// ([super::secrets::restore_redacted_config]), which only the whole
+/// field can say: a placeholder inside the text does not tell which
+/// value stood there once another line changes, and a `<NAME>` is
+/// text like any other, which the Sync would write into the resource
+/// (K-B-5). So an export never carries a placeholder a Sync writes
+/// back.
+pub fn redact_masked_config<T: KomodoResource>(
+  config: &mut T::Config,
+  masker: &SecretMasker,
+) {
+  for (field, value) in T::config_contents(config) {
+    if value.is_empty() {
+      continue;
+    }
+    if WITHHELD_CONTENTS.contains(&field)
+      || masker.mask(value) != *value
+    {
+      *value = REDACTED.to_string();
+    }
+  }
+}
+
 /// [mask_config] unless `plain` (admins and users with Write on the
 /// resource, see [user_can_open_secrets]). The masker is loaded on
 /// first use into `masker`, so a list loads it once, and only when a
@@ -126,6 +159,37 @@ pub async fn config_contents_for_access<T: KomodoResource>(
   config: &mut T::Config,
   plain: bool,
   masker: &mut Option<SecretMasker>,
+) -> anyhow::Result<()> {
+  config_contents_masked_with::<T>(
+    config,
+    plain,
+    masker,
+    mask_config::<T>,
+  )
+  .await
+}
+
+/// [config_contents_for_access] for a TOML export:
+/// [redact_masked_config] unless `plain`.
+pub async fn config_contents_for_export<T: KomodoResource>(
+  config: &mut T::Config,
+  plain: bool,
+  masker: &mut Option<SecretMasker>,
+) -> anyhow::Result<()> {
+  config_contents_masked_with::<T>(
+    config,
+    plain,
+    masker,
+    redact_masked_config::<T>,
+  )
+  .await
+}
+
+async fn config_contents_masked_with<T: KomodoResource>(
+  config: &mut T::Config,
+  plain: bool,
+  masker: &mut Option<SecretMasker>,
+  mask: fn(&mut T::Config, &SecretMasker),
 ) -> anyhow::Result<()> {
   if plain
     || T::config_contents(config)
@@ -138,7 +202,7 @@ pub async fn config_contents_for_access<T: KomodoResource>(
     Some(masker) => masker,
     None => masker.insert(SecretMasker::load().await?),
   };
-  mask_config::<T>(config, masker);
+  mask(config, masker);
   Ok(())
 }
 
@@ -1213,6 +1277,111 @@ mod tests {
     check::<Build>(build_config()).await;
     check::<ResourceSync>(sync_config()).await;
     check::<Action>(action_config()).await;
+  }
+
+  /// K-B-5: what a TOML export gives of the config contents of each
+  /// resource type which has them. With Write (or as admin): as they
+  /// are. Without: a field holding a known secret is [REDACTED] as a
+  /// whole, exactly where [mask_config] writes a `<NAME>` into it; a
+  /// field holding none (a reference, the placeholder of a secret) is
+  /// as it is; a Build's secret args are withheld either way. So no
+  /// `<NAME>` reaches a sync file, where a Sync would write it into
+  /// the resource.
+  #[tokio::test]
+  async fn export_redacts_a_content_holding_a_known_secret() {
+    async fn check<T: KomodoResource>(config: T::Config) {
+      let fields = config_fields_of::<T>(&config);
+      assert!(!fields.is_empty());
+      // The fixture, every field holding the secret, and none.
+      let mut holding = config.clone();
+      for (_, value) in T::config_contents(&mut holding) {
+        *value = format!("{value}TOKEN=hunter2\n");
+      }
+      let mut holding_none = config.clone();
+      for (_, value) in T::config_contents(&mut holding_none) {
+        *value =
+          String::from("REF=[[DB_PASSWORD]]\nSHOWN=<DB_PASSWORD>\n");
+      }
+      let mut redacted_fields = 0;
+      let mut plain_fields = 0;
+      for config in [config, holding, holding_none] {
+        let plain = config_values::<T>(&config);
+
+        let mut returned = config.clone();
+        config_contents_for_export::<T>(
+          &mut returned,
+          true,
+          &mut Some(known_masker()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(config_values::<T>(&returned), plain);
+
+        let mut returned = config.clone();
+        config_contents_for_export::<T>(
+          &mut returned,
+          false,
+          &mut Some(known_masker()),
+        )
+        .await
+        .unwrap();
+        let mut viewed = config.clone();
+        mask_config::<T>(&mut viewed, &known_masker());
+        for (((field, value), plain), viewed) in fields
+          .iter()
+          .zip(config_values::<T>(&returned))
+          .zip(&plain)
+          .zip(config_values::<T>(&viewed))
+        {
+          let hidden = WITHHELD_CONTENTS.contains(field)
+            || plain.contains("hunter2");
+          // Redacted exactly where the view is masked or withheld.
+          assert_eq!(hidden, viewed != *plain, "{field}");
+          if hidden {
+            assert_eq!(value, REDACTED, "{field}");
+            redacted_fields += 1;
+          } else {
+            assert_eq!(value, *plain, "{field}");
+            plain_fields += 1;
+          }
+        }
+      }
+      // Both outcomes were seen for the type, but for a type whose
+      // every content is withheld.
+      assert!(redacted_fields > 0);
+      assert!(
+        plain_fields > 0
+          || fields.iter().all(|f| WITHHELD_CONTENTS.contains(f))
+      );
+      // Empty contents stay empty, and need no masker.
+      let mut empty = T::Config::default();
+      config_contents_for_export::<T>(&mut empty, false, &mut None)
+        .await
+        .unwrap();
+      assert!(
+        config_values::<T>(&empty).iter().all(String::is_empty)
+      );
+    }
+
+    check::<Deployment>(deployment_config()).await;
+    check::<Stack>(stack_config()).await;
+    check::<Repo>(repo_config()).await;
+    check::<Build>(build_config()).await;
+    check::<ResourceSync>(sync_config()).await;
+    check::<Action>(action_config()).await;
+
+    // A Stack: the environment holds the secret, the compose file
+    // none. No secret known: all as they are.
+    let mut stack = stack_config();
+    redact_masked_config::<Stack>(&mut stack, &known_masker());
+    assert_eq!(stack.environment, REDACTED);
+    assert_eq!(stack.file_contents, stack_config().file_contents);
+    let mut stack = stack_config();
+    redact_masked_config::<Stack>(
+      &mut stack,
+      &SecretMasker::new(&Default::default()),
+    );
+    assert_eq!(stack.environment, stack_config().environment);
   }
 
   /// Only a Build's secret args are withheld, and they are config

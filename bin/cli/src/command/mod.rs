@@ -60,8 +60,9 @@ fn new_client(
   }
   match credentials {
     CliCredentials::SigningKey(private_key) => {
-      // Credentials in the host (`user:password@`) are refused, and
-      // left out of the error.
+      // Credentials in the host (`user:password@`) are no part of
+      // the signed host: they go along as basic auth (a proxy's),
+      // and stay out of an error.
       mogh_auth_client::signature::url_host(host).with_context(
         || {
           format!(
@@ -452,13 +453,22 @@ mod tests {
     for host in [
       "komodo.example.com",
       "ftp://komodo.example.com",
-      "https://admin:hunter2@komodo.example.com",
+      "ftp://admin:hunter2@komodo.example.com",
     ] {
       let e = error(host, private_key());
       assert!(e.starts_with("Invalid host"), "{e}");
       assert!(!e.contains("signing key"), "{e}");
       assert!(!e.contains("hunter2"), "{e}");
     }
+    // A proxy's credentials in the host are no error: they go
+    // along as basic auth next to the signature.
+    assert!(
+      new_client(
+        "https://admin:hunter2@komodo.example.com",
+        private_key()
+      )
+      .is_ok()
+    );
     for credentials in [
       private_key(),
       CliCredentials::ApiKey {

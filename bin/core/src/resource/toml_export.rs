@@ -29,7 +29,7 @@ use crate::{
   resource::{
     self,
     secrets::{
-      open_or_redact_for_user, redact_config, redact_partial_config,
+      open_or_redact_for_export, redact_config, redact_partial_config,
     },
   },
   state::db_client,
@@ -98,8 +98,10 @@ async fn get_all_targets(
 pub enum ExportSecrets {
   /// Resource secrets and config contents as they are for admins and
   /// users with write permissions on the resource, otherwise the
-  /// secrets redacted and the contents masked (a Build's secret args
-  /// withheld, see [super::contents::mask_config]).
+  /// secrets redacted, and so is each config content holding a known
+  /// secret, as a whole (and a Build's secret args, see
+  /// [super::contents::redact_masked_config]): a Sync of the export
+  /// leaves what is redacted unchanged.
   /// Secret variables are masked for non admins.
   ForUser,
   /// Resource secrets and a Build's secret args are redacted, the
@@ -180,6 +182,10 @@ pub async fn export_resources(
 ) -> anyhow::Result<ResourcesToml> {
   let mut res = ResourcesToml::default();
   let id_to_tags = get_id_to_tags(None).await?;
+  // Loaded for the first resource with config contents to redact
+  // ([ExportSecrets::ForUser]), or the first Stack with file contents
+  // to mask ([ExportSecrets::Redact]).
+  let mut masker = None::<SecretMasker>;
   macro_rules! get_target {
     ($id:expr, $Type:ident) => {{
       let mut resource = get_check_permissions::<$Type>(
@@ -190,8 +196,12 @@ pub async fn export_resources(
       .await?;
       match secrets {
         ExportSecrets::ForUser => {
-          open_or_redact_for_user::<$Type>(&mut resource, user)
-            .await?
+          open_or_redact_for_export::<$Type>(
+            &mut resource,
+            user,
+            &mut masker,
+          )
+          .await?
         }
         ExportSecrets::Redact => {
           redact_config::<$Type>(&mut resource.config)
@@ -224,8 +234,6 @@ pub async fn export_resources(
       push_target!(get_target!($id, $Type), $Type, $field)
     };
   }
-  // Loaded for the first Stack with file contents to mask.
-  let mut masker = None::<SecretMasker>;
   for target in targets {
     match target {
       ResourceTarget::Server(id) => {
@@ -237,8 +245,8 @@ pub async fn export_resources(
       ResourceTarget::Stack(id) => {
         let mut stack = get_target!(id, Stack);
         // The compose file can hold secrets in plaintext: masked in
-        // the update logs ([ExportSecrets::ForUser] masks it without
-        // Write, with the environment).
+        // the update logs ([ExportSecrets::ForUser] redacts it without
+        // Write, as the environment).
         if secrets == ExportSecrets::Redact
           && !stack.config.file_contents.is_empty()
         {

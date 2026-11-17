@@ -104,6 +104,9 @@ export declare function responseJson<Res>(response: Response): Promise<Res>;
  * server, or the new address of a server which moved, would get the
  * api key. And whatever the header, a `307` / `308` sends the body
  * again, which carries secret values in the apps' apis.
+ *
+ * A url with credentials (`user:password@`) is refused before `fetch`
+ * (`refuseUrlCredentials`), with an error which doesn't repeat them.
  */
 export declare function fetchResponse(input: string | URL, init?: RequestInit): Promise<Response>;
 /**
@@ -121,11 +124,29 @@ export declare function fetchResponse(input: string | URL, init?: RequestInit): 
  */
 export declare function fetchJson<Res>(input: string | URL, init?: RequestInit): Promise<Res>;
 /**
- * The error of a signed request which carries other credentials. The
- * server would take those over the signature, and count what it makes
- * of them against the client: it is not sent.
+ * The error of a signed request which carries other credentials: an api
+ * key, or an `Authorization` header holding a jwt (`authorizationHoldsJwt`).
+ * The server would take those over the signature, and count what it
+ * makes of them against the client: it is not sent.
  */
-export declare const OTHER_CREDENTIALS = "The request carries other credentials (a `user:password@` in the url, an Authorization header or an api key), which the server takes over the signature";
+export declare const OTHER_CREDENTIALS = "The request carries other credentials (an Authorization header holding a jwt: the Bearer scheme, or no scheme; or an api key), which the server takes over the signature";
+/**
+ * The error of a request to a url with credentials (`user:password@`),
+ * on every request path of the package (`refuseUrlCredentials`).
+ * `fetch` refuses such a url, and its own error repeats the url,
+ * password included, into the `RequestError` UIs show and scripts log.
+ * The credentials of a proxy in front of the server go as an
+ * `Authorization: Basic ...` header, which the server passes over next
+ * to an api key or a signature.
+ */
+export declare const URL_CREDENTIALS = "The url carries credentials (user:password@), which fetch does not send: leave them out of the url, and pass a proxy's credentials as an `Authorization: Basic ...` header instead, which the server passes over next to an api key or a signature";
+/**
+ * Throws a `RequestError` (`status: 1`, `URL_CREDENTIALS`) for a url
+ * with credentials, before `fetch` would throw its own error repeating
+ * them. The url is read as `fetch` resolves it: against the page in a
+ * browser (a protocol relative `//user:password@host` included).
+ */
+export declare function refuseUrlCredentials(url: string | URL): void;
 /**
  * Send a request signed with a signing key (`sign`, see
  * `requestSigner`), and resolve with its `200` response. Rejects with a
@@ -143,15 +164,21 @@ export declare const OTHER_CREDENTIALS = "The request carries other credentials 
  * which it finds out before anything else and counts against nobody.
  * Then the request goes out once more, signed anew, over a connection
  * opened before it is signed: an unsigned `HEAD` to the url opens it,
- * which carries no credentials, and `init.signal` stops like the
- * request. Only once: any other answer, a second refusal included, is
- * the result.
+ * which carries no credential of the server (at most the `Basic`
+ * header of a proxy, below), and `init.signal` stops like the request.
+ * Only once: any other answer, a second refusal included, is the
+ * result.
  *
  * A signed request follows no redirect (`redirect: "error"`) and
  * carries no cookies (`credentials: "omit"`), unless `init` sets
- * either. Other credentials in it (an `Authorization` header, an api
- * key, a `user:password@` in the url) are refused
- * (`OTHER_CREDENTIALS`): the server takes them over the signature.
+ * either. The credentials the server takes over the signature are
+ * refused (`OTHER_CREDENTIALS`): an api key, and an `Authorization`
+ * holding a jwt (the `Bearer` scheme, or no scheme), in `init` or among
+ * the headers of the signer. An `Authorization` of another scheme is
+ * sent along: behind a proxy doing basic auth, pass its credentials as
+ * `Authorization: Basic ...`, which the server passes over next to the
+ * signature. A url with credentials (`user:password@`) is refused,
+ * naming that header: `fetch` does not send one.
  */
 export declare function fetchSignedResponse(input: string | URL, init: RequestInit, sign: RequestSigner): Promise<Response>;
 /**
@@ -210,6 +237,13 @@ export declare function fetchResponseWithCredential(input: string | URL, init: R
  * ```
  */
 export declare function fetchJsonWithCredential<Res>(input: string | URL, init: RequestInit, credential: ClientCredential | undefined): Promise<Res>;
+/**
+ * Whether the url carries credentials (`user:password@`), read as
+ * `fetch` resolves it: against the page in a browser, so a protocol
+ * relative `//user:password@host` counts too; outside one against any
+ * origin, for the same reason.
+ */
+export declare function urlHasCredentials(url: string | URL): boolean;
 /**
  * A readable message for a caught error and its causes.
  * `JSON.stringify` gives `{}` for an `Error`.
