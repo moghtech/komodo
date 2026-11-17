@@ -188,10 +188,13 @@ async fn handler(
 }
 
 /// The connection identifiers of a Core login: the host bound is the
-/// `Host` header, never `X-Forwarded-Host` / `X-Forwarded-Proto`.
-/// Periphery has no trusted proxies setting, so whoever sent those
-/// could choose the host: a server Core connects to by mistake could
-/// relay Core's handshake on to this Periphery.
+/// `Host` header, never `X-Forwarded-Host`. Periphery has no trusted
+/// proxies setting, so whoever sent it could choose the host: a
+/// server Core connects to by mistake could relay Core's handshake on
+/// to this Periphery. `X-Forwarded-Proto` only tells which default
+/// port Core left out of the host it bound (a proxy terminating TLS
+/// in front of Periphery, with `:443` in the Server address), see
+/// [HeaderConnectionIdentifiers::extract] for why that is safe.
 fn login_identifiers(
   headers: &mut HeaderMap,
   tls: bool,
@@ -288,8 +291,27 @@ mod tests {
     limited_login(&other, async { Ok(()) }).await.unwrap();
   }
 
+  /// K-C-2: behind a proxy terminating TLS (Periphery serving plain
+  /// http), with the Server address written `https://<host>:443`,
+  /// the proxy's X-Forwarded-Proto says `:443` is the default port,
+  /// which Core left out of the host it bound. It was ignored, and
+  /// every login failed on the host.
+  #[test]
+  fn a_tls_proxy_tells_the_default_port() {
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+      ("host", "periphery.example.com:443"),
+      ("x-forwarded-proto", "https"),
+      ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ] {
+      headers.insert(name, value.parse().unwrap());
+    }
+    let identifiers = login_identifiers(&mut headers, false).unwrap();
+    assert_eq!(identifiers.host(), "periphery.example.com");
+  }
+
   /// D-K13: Periphery binds the Host header, whatever forwarded
-  /// headers a peer sends: it has no trusted proxies.
+  /// hosts a peer sends: it has no trusted proxies.
   #[test]
   fn core_logins_bind_the_host_header_only() {
     for tls in [false, true] {

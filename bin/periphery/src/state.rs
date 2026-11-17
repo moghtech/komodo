@@ -497,9 +497,12 @@ pub fn rotation_pin(
     .filter_map(|entry| mogh_pki::key_spec_path(entry).ok().flatten())
     .map(PathBuf::from)
     .collect::<Vec<_>>();
+  // Both ways out work whichever Core rotates: one with the two
+  // phases (Core keeps its key when this refuses the prepare, so
+  // there is no new key to add yet) and an older one (switched).
   let in_config = || {
     anyhow!(
-      "The Core public key of this Periphery is set in its config ('core_public_keys'), not in a file it can update: add the new key there"
+      "This Periphery pins Core's key inline in its config ('core_public_keys'), which a Core key rotation can't update. Either move the pin to a file, which rotations update: write Core's current public key (Komodo Settings page) to <root_directory>/keys/core.pub and remove 'core_public_keys' (or set it to 'file:<path>' of another file), then restart Periphery. Or keep it inline: disable this Server in Komodo for the rotation, and once Core has its new key, put that key in 'core_public_keys', restart Periphery and enable the Server again"
     )
   };
   let Some(previous) = previous else {
@@ -531,7 +534,7 @@ pub fn rotation_pin(
   }
   files.into_iter().find(|file| !file.exists()).ok_or_else(|| {
     anyhow!(
-      "None of the Core public key files of this Periphery holds the key of the Core rotating it: add the new key to the file of this Core"
+      "None of the Core public key files of this Periphery holds the key of the Core rotating it, so it can't tell which one to update: write Core's current public key (Komodo Settings page) to the file of this Core and restart Periphery, or disable this Server in Komodo for the rotation, and once Core has its new key, put that key in the file of this Core, restart Periphery and enable the Server again"
     )
   })
 }

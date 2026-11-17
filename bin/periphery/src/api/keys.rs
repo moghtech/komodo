@@ -1,3 +1,9 @@
+use std::{
+  collections::{HashMap, HashSet},
+  path::{Path, PathBuf},
+  sync::{Mutex, OnceLock},
+};
+
 use anyhow::{Context, anyhow};
 use komodo_client::entities::NoData;
 use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
@@ -5,8 +11,8 @@ use mogh_resolver::Resolve;
 use periphery_client::api::keys::{
   AbortCorePublicKeyRotation, BeginPrivateKeyRotation,
   BeginPrivateKeyRotationResponse, CommitCorePublicKeyRotation,
-  CommitPrivateKeyRotation, PrepareCorePublicKeyRotation,
-  RotateCorePublicKey,
+  CommitPrivateKeyRotation, CommitPrivateKeyRotationResponse,
+  PrepareCorePublicKeyRotation, RotateCorePublicKey,
 };
 
 use crate::{
@@ -30,10 +36,12 @@ impl Resolve<crate::api::Args> for BeginPrivateKeyRotation {
     args: &crate::api::Args,
   ) -> anyhow::Result<BeginPrivateKeyRotationResponse> {
     let response = begin_rotation(periphery_keys())?;
-    info!(
-      "Began a key rotation, the next public key: {}",
-      response.next_public_key
-    );
+    if response.next_public_key != response.public_key {
+      info!(
+        "Began a key rotation, the next public key: {}",
+        response.next_public_key
+      );
+    }
     Ok(response)
   }
 }
@@ -51,10 +59,13 @@ impl Resolve<crate::api::Args> for CommitPrivateKeyRotation {
   async fn resolve(
     self,
     args: &crate::api::Args,
-  ) -> anyhow::Result<NoData> {
-    commit_rotation(periphery_keys(), &self.public_key)?;
-    info!("New Public Key: {}", self.public_key);
-    Ok(NoData {})
+  ) -> anyhow::Result<CommitPrivateKeyRotationResponse> {
+    let response =
+      commit_rotation(periphery_keys(), &self.public_key)?;
+    if response.aborted.is_none() {
+      info!("New Public Key: {}", self.public_key);
+    }
+    Ok(response)
   }
 }
 
@@ -64,26 +75,62 @@ impl Resolve<crate::api::Args> for CommitPrivateKeyRotation {
 /// is resumed (its begin's response may not have reached Core). The
 /// key file, and the key in use, stay the current ones: a restart
 /// before the commit logs in with the key Core has.
+///
+/// A key which can't be rotated is answered as such (its next key is
+/// itself), with nothing written: a key given inline, and a key file
+/// which can't be rotated where it is ([not_rotatable_key_file]: a
+/// read-only directory, a single file mount Periphery can't write).
+/// Core skips the Server then, rather than failing on it at every
+/// rotation (a key file in a read-only secret mount was a key given
+/// inline before v2.4, which was skipped).
 fn begin_rotation(
   keys: &RotatableKeyPair,
 ) -> anyhow::Result<BeginPrivateKeyRotationResponse> {
-  if !keys.rotatable() {
-    // A key given inline, which can't be rotated: its commit is
-    // the key in use, which changes nothing.
-    let public_key = keys.load().public.as_str().to_owned();
-    return Ok(BeginPrivateKeyRotationResponse {
-      next_public_key: public_key.clone(),
-      public_key,
-    });
+  // A key given inline, which can't be rotated: its commit is
+  // the key in use, which changes nothing.
+  let Some(path) = keys.path() else {
+    return Ok(not_rotated(keys, None));
+  };
+  if let Some(reason) = not_rotatable_key_file(path) {
+    drop_candidate(keys);
+    return Ok(not_rotated(keys, Some(reason)));
   }
   finish_previous_rotation(keys)?;
-  let rotation = keys.begin_rotation()?;
+  let rotation = match keys.begin_rotation() {
+    Ok(rotation) => rotation,
+    Err(e) => {
+      let Some(blocked) = blocked_write(&e) else {
+        return Err(e);
+      };
+      let reason = format!(
+        "Periphery can't write beside its key file {path:?} ({blocked}), where a key rotation writes the next key, so its key isn't rotated. Keep the key file in a directory Periphery can write to, to rotate it"
+      );
+      log_not_rotatable(&reason);
+      return Ok(not_rotated(keys, Some(reason)));
+    }
+  };
   Ok(BeginPrivateKeyRotationResponse {
     public_key: rotation.previous().public.as_str().to_owned(),
     next_public_key: rotation.candidate().public.as_str().to_owned(),
+    not_rotatable: None,
   })
   // Dropped uncommitted, the rotation leaves its next key in place
   // for the commit (or the next begin) to resume.
+}
+
+/// The answer to [BeginPrivateKeyRotation] for a key which isn't
+/// rotated: its next key is the key in use, and `reason` says why
+/// when it is a key file.
+fn not_rotated(
+  keys: &RotatableKeyPair,
+  reason: Option<String>,
+) -> BeginPrivateKeyRotationResponse {
+  let public_key = keys.load().public.as_str().to_owned();
+  BeginPrivateKeyRotationResponse {
+    next_public_key: public_key.clone(),
+    public_key,
+    not_rotatable: reason,
+  }
 }
 
 /// [CommitPrivateKeyRotation] of `public_key` for `keys`: switches to
@@ -91,10 +138,17 @@ fn begin_rotation(
 /// use from then on), when `public_key` is that key. Committing the
 /// key in use is done already (a commit whose response didn't reach
 /// Core); any other key is refused, changing nothing.
+///
+/// A key file which turns out not to be replaceable at the switch
+/// (one [not_rotatable_key_file] couldn't tell, eg. without a
+/// `/proc/self/mountinfo`) aborts the rotation: the next key is
+/// removed, Periphery keeps its key, and the answer says why, for
+/// Core to drop the next key it stored. Its next rotations are
+/// skipped until Periphery restarts.
 fn commit_rotation(
   keys: &RotatableKeyPair,
   public_key: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CommitPrivateKeyRotationResponse> {
   let public_key =
     SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, public_key)
       .context("Invalid public key to commit")?;
@@ -107,7 +161,28 @@ fn commit_rotation(
         rotation.candidate().public
       ));
     }
-    rotation.commit()?;
+    if let Err(e) = rotation.commit() {
+      // Memory follows the live key file: still on the previous key,
+      // the commit switched nothing.
+      if keys.load().public != public_key
+        && let Some(blocked) = blocked_write(&e)
+        && let Some(path) = keys.path()
+      {
+        let reason = format!(
+          "Periphery couldn't put its next key in place of its key file {path:?} ({blocked}), so its key isn't rotated: the rotation was aborted, and Periphery keeps its key. Keep the key file in a directory Periphery can write to (not a read-only single file mount), to rotate it"
+        );
+        drop_candidate(keys);
+        uncommittable_key_files()
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .insert(path.to_path_buf(), reason.clone());
+        log_not_rotatable(&reason);
+        return Ok(CommitPrivateKeyRotationResponse {
+          aborted: Some(reason),
+        });
+      }
+      return Err(e);
+    }
   }
   // The previous key (`<key file>.old`) needs revoking nowhere: Core
   // stored the new key before the commit, and accepts it from here.
@@ -117,7 +192,157 @@ fn commit_rotation(
       "Switched to the new key, but failed to remove the previous one | {e:#}"
     );
   }
-  Ok(())
+  Ok(CommitPrivateKeyRotationResponse::default())
+}
+
+/// Why the key file at `path` (resolved) can't be rotated where it
+/// is, when that is known before anything is written: its commit
+/// failed since Periphery started ([commit_rotation]), or it is a
+/// single file mount Periphery can't write ([unwritable_mount]).
+fn not_rotatable_key_file(path: &Path) -> Option<String> {
+  if let Some(reason) = uncommittable_key_files()
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .get(path)
+  {
+    return Some(reason.clone());
+  }
+  let reason = unwritable_mount(path)?;
+  log_not_rotatable(&reason);
+  Some(reason)
+}
+
+/// The key files whose rotation couldn't be committed, with why, kept
+/// until Periphery restarts: their next rotations are skipped, rather
+/// than written beside them and aborted again at every one.
+fn uncommittable_key_files()
+-> &'static Mutex<HashMap<PathBuf, String>> {
+  static FILES: OnceLock<Mutex<HashMap<PathBuf, String>>> =
+    OnceLock::new();
+  FILES.get_or_init(Default::default)
+}
+
+/// Logs why a key file isn't rotated, once per reason: the daily
+/// "Rotate Server Keys" asks again every day, and the answer stays
+/// the same until the operator changes the mount.
+fn log_not_rotatable(reason: &str) {
+  static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+  let first = LOGGED
+    .get_or_init(Default::default)
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .insert(reason.to_string());
+  if first {
+    warn!("{reason}");
+  } else {
+    debug!("{reason}");
+  }
+}
+
+/// Removes the next key a rotation of `keys` left waiting, if any: one
+/// which can't be committed (a key file found not rotatable), whose
+/// public key Core drops too. Best effort, logged.
+fn drop_candidate(keys: &RotatableKeyPair) {
+  if !keys.candidate_waiting() {
+    return;
+  }
+  if let Err(e) =
+    keys.begin_rotation().and_then(|rotation| rotation.abort())
+  {
+    warn!(
+      "Failed to remove the next key of a key rotation which can't be committed | {e:#}"
+    );
+  }
+}
+
+/// The I/O error of `e` which says a key file (or its directory) can't
+/// be written where it is: read-only, not permitted, or not replaceable
+/// (a mount point, another filesystem). Not a full disk or the like,
+/// which a later rotation may get past.
+fn blocked_write(e: &anyhow::Error) -> Option<&std::io::Error> {
+  use std::io::ErrorKind;
+  e.chain()
+    .filter_map(|e| e.downcast_ref::<std::io::Error>())
+    .find(|e| {
+      matches!(
+        e.kind(),
+        ErrorKind::ReadOnlyFilesystem
+          | ErrorKind::PermissionDenied
+          | ErrorKind::ResourceBusy
+          | ErrorKind::CrossesDevices
+      )
+    })
+}
+
+/// Why the key file at `path` (resolved) is a single file mount which
+/// Periphery can't write, eg. a docker secret mounted read-only into a
+/// directory which is writable. A rotation writes its next key beside
+/// the key file, and then renames it onto the key file, or writes it
+/// in place where that is refused (mogh_secret_file): a mount point
+/// can't be renamed onto (rename(2) answers EBUSY), so a single file
+/// mount which can't be opened for writing can't be switched. Found
+/// before the begin, so nothing is written and Core stores no next
+/// key it could never switch to.
+///
+/// The mount points come from `/proc/self/mountinfo`, where the kernel
+/// lists every mount of this process's mount namespace, single file
+/// bind mounts included (the file is the mount point), in the paths
+/// this process sees. Comparing the device of the file with the one
+/// of its directory wouldn't do: a file bind mounted from the same
+/// filesystem has the device of its directory. Without the file (not
+/// Linux), nothing is found here, and a commit which fails is aborted
+/// instead ([commit_rotation]).
+fn unwritable_mount(path: &Path) -> Option<String> {
+  let mountinfo =
+    std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+  if !mount_points(&mountinfo).any(|point| point == path) {
+    return None;
+  }
+  // Opened for writing, written nothing: the file is untouched (no
+  // truncate), and the error is the one an in place write would get.
+  let e = std::fs::OpenOptions::new().write(true).open(path).err()?;
+  Some(format!(
+    "Periphery's key file {path:?} is a single file mount it can't write ({e}), so its key isn't rotated: a rotation can neither replace the file nor write it in place. Mount a directory Periphery can write to for the key file instead, to rotate it"
+  ))
+}
+
+/// The mount points listed in a `/proc/self/mountinfo`: the fifth
+/// field of each line, with the kernel's octal escapes (`\040` for a
+/// space, ...) decoded.
+fn mount_points(
+  mountinfo: &str,
+) -> impl Iterator<Item = PathBuf> + '_ {
+  mountinfo
+    .lines()
+    .filter_map(|line| line.split(' ').nth(4))
+    .map(unescape_mount_point)
+}
+
+/// A mountinfo path with its `\ooo` octal escapes (space, tab, line
+/// break, backslash) decoded.
+fn unescape_mount_point(field: &str) -> PathBuf {
+  use std::os::unix::ffi::OsStringExt as _;
+  let bytes = field.as_bytes();
+  let mut path = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    let escaped = (bytes[i] == b'\\')
+      .then(|| bytes.get(i + 1..i + 4))
+      .flatten()
+      .and_then(|octal| std::str::from_utf8(octal).ok())
+      .and_then(|octal| u8::from_str_radix(octal, 8).ok());
+    match escaped {
+      Some(byte) => {
+        path.push(byte);
+        i += 4;
+      }
+      None => {
+        path.push(bytes[i]);
+        i += 1;
+      }
+    }
+  }
+  PathBuf::from(std::ffi::OsString::from_vec(path))
 }
 
 /// Removes the previous key a commit left (it couldn't remove it):
@@ -382,6 +607,223 @@ mod tests {
     EncodedKeyPair::generate(PkiKind::Mutual).unwrap().public
   }
 
+  /// K-C-1: the mount points of a mountinfo, its escapes decoded (a
+  /// single file bind mount is listed with the file as mount point).
+  #[test]
+  fn mount_points_are_read_from_mountinfo() {
+    let mountinfo = "\
+24 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+512 498 0:52 / /run/secrets rw,nosuid - tmpfs tmpfs rw
+520 498 8:1 /var/lib/keys/periphery.key /config/keys/periphery.key ro,relatime - ext4 /dev/sda1 rw
+521 498 8:1 /srv/a\\040b /config/my\\040keys/back\\134slash.key ro - ext4 /dev/sda1 rw
+";
+    assert_eq!(
+      mount_points(mountinfo).collect::<Vec<_>>(),
+      [
+        PathBuf::from("/"),
+        PathBuf::from("/run/secrets"),
+        PathBuf::from("/config/keys/periphery.key"),
+        PathBuf::from("/config/my keys/back\\slash.key"),
+      ]
+    );
+    // A lone backslash, or one before what is no octal escape, stays.
+    assert_eq!(
+      unescape_mount_point("/a\\b\\0x9\\"),
+      PathBuf::from("/a\\b\\0x9\\")
+    );
+  }
+
+  /// K-C-1: a key file in a directory Periphery can't write (a
+  /// read-only secret mount) isn't rotated: the begin answers its
+  /// current key as the next one with why, writes nothing, and the
+  /// commit of any other key changes nothing. Before, the begin
+  /// failed, and the daily "Rotate Server Keys" with it. Once the
+  /// directory is writable, it rotates. Skipped as root, which writes
+  /// anyway.
+  #[test]
+  fn a_key_file_in_a_read_only_directory_is_not_rotated() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if unsafe { libc::geteuid() } == 0 {
+      eprintln!("Running as root, which writes anyway: skipping");
+      return;
+    }
+    let (dir, spec) = key_file("read-only-dir");
+    let keys = load(&spec);
+    let current = keys.load().public.clone();
+    let set_mode = |mode| {
+      std::fs::set_permissions(
+        &dir,
+        std::fs::Permissions::from_mode(mode),
+      )
+      .unwrap()
+    };
+    set_mode(0o500);
+    let begun = begin_rotation(&keys);
+    let entries = std::fs::read_dir(&dir)
+      .unwrap()
+      .map(|entry| entry.unwrap().file_name())
+      .collect::<Vec<_>>();
+    set_mode(0o700);
+    let begun = begun.unwrap();
+    assert_eq!(begun.public_key, current.as_str());
+    assert_eq!(begun.next_public_key, begun.public_key);
+    let reason = begun.not_rotatable.unwrap();
+    assert!(reason.contains("can't write beside"), "{reason}");
+    assert!(reason.contains("periphery.key"), "{reason}");
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(commit_rotation(&keys, key().as_str()).is_err());
+    assert_eq!(keys.load().public, current);
+
+    // Writable again: rotated (nothing remembered for a begin).
+    let begun = begin_rotation(&keys).unwrap();
+    assert!(begun.not_rotatable.is_none());
+    assert_ne!(begun.next_public_key, begun.public_key);
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// The directory of [a_key_file_mount_which_cannot_be_written_is_not_rotated]
+  /// in its mount namespace.
+  const MOUNT_TEST_DIR: &str = "KOMODO_PERIPHERY_KEY_MOUNT_TEST_DIR";
+
+  /// K-C-1: a key file which is a single file mount Periphery can't
+  /// write (eg. a docker secret mounted read-only into a writable
+  /// directory) isn't rotated. Runs
+  /// [key_file_mounts_in_namespace] in a new user and mount
+  /// namespace (where it can bind mount), skipped where these aren't
+  /// available.
+  #[test]
+  fn a_key_file_mount_which_cannot_be_written_is_not_rotated() {
+    let dir = std::env::temp_dir().join(format!(
+      "komodo-periphery-key-mount-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = std::process::Command::new("unshare")
+      .args(["--user", "--map-root-user", "--mount", "--"])
+      .arg(std::env::current_exe().unwrap())
+      .args([
+        "--exact",
+        "api::keys::tests::key_file_mounts_in_namespace",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+      ])
+      .env(MOUNT_TEST_DIR, &dir)
+      .output();
+    let _ = std::fs::remove_dir_all(&dir);
+    let output = match output {
+      Ok(output) => output,
+      Err(e) => {
+        eprintln!("Can't run unshare, skipping: {e}");
+        return;
+      }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && stdout.is_empty() {
+      eprintln!("No user namespaces, skipping: {stderr}");
+      return;
+    }
+    assert!(
+      output.status.success()
+        && stdout.contains("1 passed")
+        && !stdout.contains("skipping"),
+      "{stdout}\n{stderr}"
+    );
+  }
+
+  fn mount(args: &[&str]) {
+    let status = std::process::Command::new("mount")
+      .args(args)
+      .status()
+      .unwrap();
+    assert!(status.success(), "mount {args:?}");
+  }
+
+  /// Run by [a_key_file_mount_which_cannot_be_written_is_not_rotated]
+  /// in a mount namespace of its own:
+  /// - A read-only single file mount is found before the begin:
+  ///   nothing is written, the begin answers why.
+  /// - A writable one rotates (written in place).
+  /// - One which turns read-only after the begin (a failure only the
+  ///   commit sees, as on a system without a mountinfo): the commit
+  ///   aborts, removing the next key, Periphery keeps its key and
+  ///   answers why, and its next rotation is skipped.
+  #[test]
+  #[ignore = "run in a mount namespace by a_key_file_mount_which_cannot_be_written_is_not_rotated"]
+  fn key_file_mounts_in_namespace() {
+    let Some(dir) = std::env::var_os(MOUNT_TEST_DIR) else {
+      eprintln!("Not in a mount namespace, skipping");
+      return;
+    };
+    let dir = PathBuf::from(dir);
+    // A key file outside the directory Periphery keeps it in, bind
+    // mounted onto a file there, as docker mounts a secret.
+    let mounted = |name: &str, read_only: bool| {
+      let source = dir.join(format!("{name}-source")).join("key");
+      let target_dir = dir.join(name);
+      std::fs::create_dir_all(&target_dir).unwrap();
+      let target = target_dir.join("periphery.key");
+      load(&format!("file:{}", source.display()));
+      std::fs::write(&target, "").unwrap();
+      let (source, target_path) =
+        (source.display().to_string(), target.display().to_string());
+      mount(&["--bind", &source, &target_path]);
+      if read_only {
+        mount(&["-o", "remount,bind,ro", &target_path]);
+      }
+      (target_dir, target_path)
+    };
+
+    // Read-only from the start.
+    let (target_dir, target) = mounted("read-only", true);
+    let keys = load(&format!("file:{target}"));
+    let current = keys.load().public.clone();
+    let begun = begin_rotation(&keys).unwrap();
+    assert_eq!(begun.next_public_key, current.as_str());
+    let reason = begun.not_rotatable.unwrap();
+    assert!(reason.contains("single file mount"), "{reason}");
+    assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 1);
+
+    // Writable: rotated in place.
+    let (_, target) = mounted("writable", false);
+    let keys = load(&format!("file:{target}"));
+    let begun = begin_rotation(&keys).unwrap();
+    assert!(begun.not_rotatable.is_none());
+    let committed =
+      commit_rotation(&keys, &begun.next_public_key).unwrap();
+    assert!(committed.aborted.is_none());
+    assert_eq!(
+      load(&format!("file:{target}")).load().public.as_str(),
+      begun.next_public_key
+    );
+
+    // Read-only only by the commit.
+    let (target_dir, target) = mounted("read-only-later", false);
+    let keys = load(&format!("file:{target}"));
+    let current = keys.load().public.clone();
+    let begun = begin_rotation(&keys).unwrap();
+    assert!(begun.not_rotatable.is_none());
+    mount(&["-o", "remount,bind,ro", &target]);
+    let committed =
+      commit_rotation(&keys, &begun.next_public_key).unwrap();
+    let reason = committed.aborted.unwrap();
+    assert!(reason.contains("aborted"), "{reason}");
+    assert_eq!(keys.load().public, current);
+    assert_eq!(
+      load(&format!("file:{target}")).load().public,
+      current
+    );
+    assert!(!keys.candidate_waiting());
+    assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 1);
+    // The next rotation is skipped, with why, writing nothing.
+    let begun = begin_rotation(&keys).unwrap();
+    assert_eq!(begun.next_public_key, current.as_str());
+    assert_eq!(begun.not_rotatable.as_deref(), Some(reason.as_str()));
+    assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 1);
+  }
+
   fn file(path: &Path) -> String {
     format!("file:{}", path.display())
   }
@@ -568,8 +1010,23 @@ mod tests {
     assert_eq!(accepted(&spec), [core_a.clone(), next_b.clone()]);
 
     let inline = [core_a.to_string(), file(&pin_b)];
-    assert!(prepare_core_rotation(&inline, &key(), &core_a).is_err());
+    let e = prepare_core_rotation(&inline, &key(), &core_a)
+      .unwrap_err()
+      .to_string();
     assert_eq!(candidate_keys(&inline), []);
+    // K-C-4: the ways out which work, never a new key to add while
+    // the rotation is aborted (Core keeps its key, there is none).
+    for says in [
+      "inline",
+      "<root_directory>/keys/core.pub",
+      "'file:<path>'",
+      "disable this Server",
+      "once Core has its new key",
+      "enable the Server again",
+    ] {
+      assert!(e.contains(says), "{e}");
+    }
+    assert!(!e.contains("add the new key"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
   }
 

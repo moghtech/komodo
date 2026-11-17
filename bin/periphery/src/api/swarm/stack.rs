@@ -17,7 +17,7 @@ use komodo_client::entities::{
   stack::{
     AdditionalEnvFile, ComposeFile, ComposeService, StackServiceNames,
   },
-  update::Log,
+  update::{Log, file_contents_stage},
 };
 use mogh_resolver::Resolve;
 use periphery_client::api::{
@@ -283,9 +283,11 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       // Sanitized only after the services are read: they need the
       // images as interpolated, and the sanitized output has every
       // secret value replaced, including within an image name.
+      // Under the stage Core hides without Inspect: the output is the
+      // whole resolved compose file.
       let mut config_log = if config_in_shell {
         run_komodo_shell_command(
-          "Stack Config",
+          file_contents_stage::STACK_CONFIG,
           config_command,
           options,
         )
@@ -293,7 +295,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
         .await
       } else {
         run_komodo_standard_command(
-          "Stack Config",
+          file_contents_stage::STACK_CONFIG,
           config_command,
           options,
         )
