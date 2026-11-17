@@ -351,20 +351,32 @@ struct HostSource {
   forwarded: Option<String>,
   /// Whether `host` was read from `X-Forwarded-Host`.
   forwarded_used: bool,
+  /// The default port of the scheme the client didn't use (`443`
+  /// for `http`, `80` for `https`) when the bound host still names
+  /// it, as nothing said the client used the other scheme. The
+  /// likely cause of a host the client bound without the port.
+  default_port_kept: Option<u16>,
 }
 
 impl HeaderConnectionIdentifiers {
   /// `tls`: Whether this server serves TLS itself, which tells the
-  /// scheme the client used when no trusted proxy says
-  /// (`X-Forwarded-Proto`).
+  /// scheme the client used when no `X-Forwarded-Proto` does.
   ///
   /// `trust_forwarded`: whether the peer which sent the request may
-  /// set the host bound (`X-Forwarded-Host`) and the scheme
-  /// (`X-Forwarded-Proto`): a proxy the server trusts. From any other
-  /// peer they are ignored, and the `Host` header is the host: whoever
-  /// set them could otherwise name its own host, and hand the
-  /// handshake of a client which connected to it on to this server
-  /// (both sides would bind the same host), staying in the session.
+  /// set the host bound (`X-Forwarded-Host`): a proxy the server
+  /// trusts. From any other peer it is ignored, and the `Host` header
+  /// is the host: whoever set it could otherwise name its own host,
+  /// and hand the handshake of a client which connected to it on to
+  /// this server (both sides would bind the same host), staying in
+  /// the session.
+  ///
+  /// `X-Forwarded-Proto` is read from any peer, but only to pick which
+  /// default port is dropped from the host bound (`:443` for `https`,
+  /// `:80` for `http`): the one the client left out of the host it
+  /// bound. That gives a peer no other host name, as the peer chooses
+  /// its `Host` header anyway, with or without the port. A proxy which
+  /// terminates TLS in front of a server serving plain http needs it
+  /// for an address written with `:443`, trusted or not.
   pub fn extract(
     headers: &mut HeaderMap,
     tls: bool,
@@ -391,12 +403,9 @@ impl HeaderConnectionIdentifiers {
         false,
       ),
     };
-    let tls = if trust_forwarded {
-      forwarded_tls(headers).unwrap_or(tls)
-    } else {
-      tls
-    };
+    let tls = forwarded_tls(headers).unwrap_or(tls);
     let host = normalize_header_host(host, tls);
+    let default_port_kept = other_default_port_kept(&host, tls);
     let key = headers
       .remove("sec-websocket-key")
       .context("Headers do not contain Sec-Websocket-Key")?;
@@ -408,6 +417,7 @@ impl HeaderConnectionIdentifiers {
         host: host_header,
         forwarded,
         forwarded_used,
+        default_port_kept,
       },
     })
   }
@@ -424,9 +434,10 @@ impl HeaderConnectionIdentifiers {
       host,
       forwarded,
       forwarded_used,
+      default_port_kept,
     } = &self.source;
     let bound = &self.host;
-    match (forwarded, forwarded_used) {
+    let mut hint = match (forwarded, forwarded_used) {
       (Some(forwarded), true) => match host {
         Some(host) => format!(
           "this side bound the host {bound:?} from X-Forwarded-Host {forwarded:?} (Host: {host:?})"
@@ -441,7 +452,17 @@ impl HeaderConnectionIdentifiers {
       (None, _) => format!(
         "this side bound the host {bound:?} from the Host header"
       ),
+    };
+    // Passing the Host header through doesn't help here: the client
+    // left the port out of the host it bound, as the default of the
+    // scheme it dialled, which this side can't tell.
+    if let Some(port) = default_port_kept {
+      let scheme = if *port == 443 { "https" } else { "http" };
+      hint.push_str(&format!(
+        ". It keeps the port {port}, as nothing said the client dialled {scheme} (X-Forwarded-Proto): if a proxy in front of this side terminates TLS, have it send X-Forwarded-Proto, or leave ':{port}' out of the address the other side dials"
+      ));
     }
+    hint
   }
 
   pub fn build<'a>(
@@ -500,6 +521,15 @@ fn normalize_header_host(host: &str, tls: bool) -> String {
     })
     .and_then(|url| url_host(&url))
     .unwrap_or_else(|| host.to_string())
+}
+
+/// The default port of the other scheme than the one taken for the
+/// client's (`tls`), when the normalized `host` still ends with it:
+/// `:443` taken for `http`, `:80` for `https`. A client which dialled
+/// that other scheme bound the host without it.
+fn other_default_port_kept(host: &str, tls: bool) -> Option<u16> {
+  let port = if tls { 80 } else { 443 };
+  host.ends_with(&format!(":{port}")).then_some(port)
 }
 
 pub fn compute_sec_websocket_accept(
@@ -855,8 +885,9 @@ mod tests {
   }
 
   /// D-K13: a peer which isn't a trusted proxy can't choose the host
-  /// the handshake binds, nor the scheme: its X-Forwarded-Host /
-  /// X-Forwarded-Proto are ignored, the Host header is the host.
+  /// the handshake binds: its X-Forwarded-Host is ignored, the Host
+  /// header is the host. Its X-Forwarded-Proto tells only the default
+  /// port of the scheme the client dialled, as from a trusted proxy.
   #[test]
   fn forwarded_headers_count_only_from_a_trusted_proxy() {
     let headers = [
@@ -878,7 +909,8 @@ mod tests {
       untrusted.binding_hint(),
       "this side bound the host \"komodo.example.com\" from the Host header, and ignored X-Forwarded-Host \"relay.example.net\": the peer isn't a trusted proxy"
     );
-    // The proto is ignored too: `:443` of a TLS server is the default.
+    // Its proto tells the default port only (K-C-2, it was ignored):
+    // `:443` dialled over http is no default, as from a trusted proxy.
     let untrusted = HeaderConnectionIdentifiers::extract(
       &mut header_map(&[
         ("host", "komodo.example.com:443"),
@@ -888,7 +920,7 @@ mod tests {
       false,
     )
     .unwrap();
-    assert_eq!(untrusted.host(), "komodo.example.com");
+    assert_eq!(untrusted.host(), "komodo.example.com:443");
 
     // From a trusted proxy both count: plain http, so `:443` stays.
     let trusted = extract(true);
@@ -916,6 +948,87 @@ mod tests {
         false,
       )
       .is_err()
+    );
+  }
+
+  /// K-C-2: a client dialling `wss://p.example.com:443` binds
+  /// `p.example.com` and sends `Host: p.example.com:443`. Behind a
+  /// proxy which terminates TLS in front of a plain http server, and
+  /// which the server doesn't trust (Periphery trusts none), the
+  /// proxy's X-Forwarded-Proto tells the server the port is the
+  /// default: both bind the same host. Without it the port is kept,
+  /// as for a client which dialled `ws://p.example.com:443` (which
+  /// binds it), and the hint says what to do.
+  #[test]
+  fn an_untrusted_proxy_tells_the_default_port_of_the_scheme() {
+    let client = AddressConnectionIdentifiers::extract(
+      "wss://p.example.com:443",
+    )
+    .unwrap()
+    .host()
+    .clone();
+    assert_eq!(client, "p.example.com");
+    let extract = |headers: &[(&'static str, &'static str)]| {
+      HeaderConnectionIdentifiers::extract(
+        &mut header_map(headers),
+        false,
+        false,
+      )
+      .unwrap()
+    };
+    let behind_tls_proxy = extract(&[
+      ("host", "p.example.com:443"),
+      ("x-forwarded-proto", "https"),
+    ]);
+    assert_eq!(behind_tls_proxy.host(), client);
+    assert!(
+      !behind_tls_proxy
+        .binding_hint()
+        .contains("X-Forwarded-Proto"),
+      "{}",
+      behind_tls_proxy.binding_hint()
+    );
+
+    // A proxy sending no X-Forwarded-Proto: the port stays, the hint
+    // names the way out (the Host header passed through already).
+    let no_proto = extract(&[("host", "p.example.com:443")]);
+    assert_eq!(no_proto.host(), "p.example.com:443");
+    assert_eq!(
+      no_proto.binding_hint(),
+      "this side bound the host \"p.example.com:443\" from the Host header. It keeps the port 443, as nothing said the client dialled https (X-Forwarded-Proto): if a proxy in front of this side terminates TLS, have it send X-Forwarded-Proto, or leave ':443' out of the address the other side dials"
+    );
+    // ... which is what a client dialling plain http on 443 bound.
+    assert_eq!(
+      AddressConnectionIdentifiers::extract("ws://p.example.com:443")
+        .unwrap()
+        .host(),
+      "p.example.com:443"
+    );
+    // The other way around: a server serving TLS, a client dialling
+    // plain http to a proxy in front of it.
+    let tls_server = HeaderConnectionIdentifiers::extract(
+      &mut header_map(&[
+        ("host", "p.example.com:80"),
+        ("x-forwarded-proto", "http"),
+      ]),
+      true,
+      false,
+    )
+    .unwrap();
+    assert_eq!(tls_server.host(), "p.example.com");
+    let tls_server = HeaderConnectionIdentifiers::extract(
+      &mut header_map(&[("host", "p.example.com:80")]),
+      true,
+      false,
+    )
+    .unwrap();
+    assert_eq!(tls_server.host(), "p.example.com:80");
+    assert!(tls_server.binding_hint().contains("':80'"));
+    // A port which is no default is never named in the hint.
+    assert!(
+      !extract(&[("host", "p.example.com:8443")])
+        .binding_hint()
+        .contains("keeps the port")
     );
   }
 

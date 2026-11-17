@@ -171,7 +171,8 @@ pub async fn restore(
 
 /// The newest complete backup folder (see
 /// [COMPLETE_MARKER](super::COMPLETE_MARKER)), for
-/// [pick_restore_folder].
+/// [pick_restore_folder]. Without one, nothing is picked: the error
+/// names the folder to pass ([no_complete_backup]).
 async fn latest_restore_folder(
   backups_folder: &Path,
 ) -> anyhow::Result<BackupFolder> {
@@ -179,23 +180,54 @@ async fn latest_restore_folder(
   if let Some(latest) = folders.iter().rev().find(|f| f.complete) {
     return Ok(latest.clone());
   }
-  match folders.last() {
-    Some(newest) => {
-      let name = newest
-        .path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
-      Err(anyhow!(
-        "No backup in {backups_folder:?} is marked complete. The newest backup folder, '{name}', \
-        failed or was stopped half way (or was taken before backups were marked complete, in v2.4). \
-        Pass `--restore-folder {name}` to restore it anyway"
-      ))
-    }
-    None => {
-      Err(anyhow!("No backup folders found in {backups_folder:?}"))
-    }
+  Err(no_complete_backup(backups_folder, &folders))
+}
+
+/// Why no backup in `backups_folder` is restored by default, given
+/// its dated `folders` (oldest first, none complete), and which one
+/// to pass with `--restore-folder`: the newest made before v2.4
+/// (neither marker: it finished as far as anyone can tell) when there
+/// is one, even when failed backups (the STARTED marker alone, only
+/// some of the collections) are newer, as after a run of failed
+/// nightly backups right after the upgrade. Otherwise the newest
+/// failed one, said to be failed.
+fn no_complete_backup(
+  backups_folder: &Path,
+  folders: &[BackupFolder],
+) -> anyhow::Error {
+  let name = |folder: &BackupFolder| {
+    folder
+      .path
+      .file_name()
+      .unwrap_or_default()
+      .to_string_lossy()
+      .to_string()
+  };
+  let Some(newest) = folders.last() else {
+    return anyhow!("No backup folders found in {backups_folder:?}");
+  };
+  if let Some(unmarked) =
+    folders.iter().rev().find(|folder| !folder.started)
+  {
+    let unmarked = name(unmarked);
+    let newer_failed = if newest.failed() {
+      format!(
+        " The newer backup '{}' failed part way (it holds only some of the collections).",
+        name(newest)
+      )
+    } else {
+      String::new()
+    };
+    return anyhow!(
+      "No backup in {backups_folder:?} is marked complete.{newer_failed} The newest backup made before v2.4, \
+      which didn't mark backups complete, is '{unmarked}'. Pass `--restore-folder {unmarked}` to restore it"
+    );
   }
+  let failed = name(newest);
+  anyhow!(
+    "No backup in {backups_folder:?} is complete: the newest, '{failed}', failed or was stopped part way, \
+    so it holds only some of the collections. Pass `--restore-folder {failed}` to restore it anyway"
+  )
 }
 
 /// The upsert of a backed up / copied document by its `_id`, whatever
@@ -330,6 +362,59 @@ mod tests {
         complete: true,
         started: false,
       }
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// Without a complete backup (K-D-2), the folder to pass is the
+  /// newest made before v2.4 (no marker), never a newer failed one
+  /// (STARTED alone, part of the collections), which the error calls
+  /// failed. With only failed backups, the newest of them, said to
+  /// be failed.
+  #[tokio::test]
+  async fn without_a_complete_backup_the_pre_marker_one_is_named() {
+    let dir = temp_dir("no-complete");
+    let started = async |name: &str| {
+      std::fs::create_dir_all(dir.join(name)).unwrap();
+      super::super::folders::mark_started(&dir.join(name))
+        .await
+        .unwrap();
+    };
+    started("2026-11-18_01-00-00").await;
+    started("2026-11-17_01-00-00").await;
+    // Only failed backups: the newest, failed.
+    let e = pick_restore_folder(&dir, None).await.unwrap_err();
+    let message = e.to_string();
+    assert!(
+      message.contains("'2026-11-18_01-00-00', failed"),
+      "{message}"
+    );
+    assert!(
+      message.contains("`--restore-folder 2026-11-18_01-00-00`"),
+      "{message}"
+    );
+    assert!(!message.contains("before v2.4"), "{message}");
+
+    // Backups from before the markers, older than the failed ones.
+    for name in ["2026-11-10_01-00-00", "2026-11-11_01-00-00"] {
+      std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let e = pick_restore_folder(&dir, None).await.unwrap_err();
+    let message = e.to_string();
+    assert!(
+      message.contains("`--restore-folder 2026-11-11_01-00-00`"),
+      "{message}"
+    );
+    assert!(message.contains("before v2.4"), "{message}");
+    assert!(
+      message.contains(
+        "The newer backup '2026-11-18_01-00-00' failed part way"
+      ),
+      "{message}"
+    );
+    assert!(
+      !message.contains("--restore-folder 2026-11-18"),
+      "{message}"
     );
     let _ = std::fs::remove_dir_all(&dir);
   }
