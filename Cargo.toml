@@ -134,9 +134,10 @@ croner = "4.0.3"
 # MISC
 async-compression = { version = "0.4.52", features = ["tokio", "gzip"] }
 schemars = { version = "1.2.3", features = ["indexmap2"] }
+# Only 'typeshare-annotation' is needed for `#[typeshare]` attribute.
+typeshare = { package = "typeshare-annotation", version = "1.0.5" }
 derive_builder = "0.20.2"
 comfy-table = "8.0.1"
-typeshare = "1.0.5"
 wildcard = "0.3.0"
 colored = "3.1.1"
 bytes = "1.12.1"

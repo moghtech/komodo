@@ -3386,7 +3386,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
- "typeshare",
+ "typeshare-annotation",
  "urlencoding",
  "utoipa",
 ]
@@ -3457,7 +3457,7 @@ dependencies = [
  "toml_pretty",
  "tracing",
  "transport",
- "typeshare",
+ "typeshare-annotation",
  "url",
  "urlencoding",
  "utoipa",
