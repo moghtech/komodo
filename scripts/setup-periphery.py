@@ -1,4 +1,5 @@
 import argparse
+import base64
 import sys
 import os
 import shutil
@@ -79,7 +80,10 @@ def parse_args():
 		help=(
 			"Comma separated list of the Core public keys Periphery accepts: "
 			"base64 SPKI keys (Core's is on the Komodo Settings page), or 'file:/path/to/core.pub' (PEM). "
-			"Without them, Periphery trusts the first Core which connects, and pins its key."
+			"A key is written to <root directory>/keys/core.pub (a second one to keys/core-2.pub, ...), "
+			"a file Periphery updates when Core rotates its key; a file which holds another key stops the installer. "
+			"Given again on a re-run, it replaces the Core public keys of the existing config. "
+			"Without them, Periphery trusts the first Core which connects, and pins its key there."
 		)
 	)
 
@@ -248,6 +252,174 @@ def toml_string(value):
 	# JSON string escapes are valid in TOML basic strings.
 	return json.dumps(value, ensure_ascii=False)
 
+# The start of an X25519 public key as base64 SPKI DER (what the Komodo
+# Settings page shows, and Periphery reads): the 12 byte header, then the
+# 32 byte key.
+X25519_SPKI_PREFIX = bytes.fromhex("302a300506032b656e032100")
+
+def parse_core_public_keys(value):
+	"""
+	The entries of '--core-public-keys' (comma separated, as Periphery
+	reads 'core_public_keys'): ("file", spec) for a 'file:' spec, kept as
+	given, and ("key", base64 SPKI DER) for a key, in its canonical form.
+	An entry which is neither is a ValueError naming it (a public key is
+	no secret). Empty: no entries.
+	"""
+	entries = []
+	for entry in value.split(","):
+		entry = entry.strip()
+		if not entry:
+			continue
+		if entry.startswith("file:"):
+			if not entry[len("file:"):].strip():
+				raise ValueError(f"'{entry}' in --core-public-keys names no file.")
+			entries.append(("file", entry))
+			continue
+		try:
+			der = base64.b64decode(entry, validate=True)
+		except ValueError:
+			der = b""
+		if len(der) != len(X25519_SPKI_PREFIX) + 32 or not der.startswith(X25519_SPKI_PREFIX):
+			raise ValueError(
+				f"'{entry}' in --core-public-keys is neither a Core public key (base64, as on the Komodo Settings page)"
+				" nor a 'file:/path/to/core.pub'."
+			)
+		entries.append(("key", base64.b64encode(der).decode("ascii")))
+	return entries
+
+def core_key_pem(key):
+	"""A public key (base64 SPKI DER) as PEM, as Periphery writes its Core
+	public key file itself (mogh_pki: 64 characters a line)."""
+	lines = [key[i:i + 64] for i in range(0, len(key), 64)]
+	return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n"
+
+def pinned_core_key(contents):
+	"""The key (base64 SPKI DER, canonical) a Core public key file holds, as
+	PEM or base64, or None when it holds none."""
+	body = "".join(
+		line.strip() for line in contents.splitlines()
+		if line.strip() and not line.strip().startswith("-----")
+	)
+	try:
+		return base64.b64encode(base64.b64decode(body, validate=True)).decode("ascii") or None
+	except ValueError:
+		return None
+
+def core_pin_plan(entries, root_dir, explicit):
+	"""
+	How the Core public keys of '--core-public-keys' (parse_core_public_keys)
+	are pinned: (files, spec). `files` is the list of (path, key) to write,
+	the first key at <root_dir>/keys/core.pub, the n-th at keys/core-<n>.pub.
+	`spec` is the 'core_public_keys' value of the config, or None to leave it
+	unset: a single key at keys/core.pub is the default pin of Periphery 2.4
+	and later, which a Core key rotation updates where it is. `explicit`
+	(Periphery before 2.4, which has no default pin) names the file anyway.
+	Several entries name every file, 'file:' specs as given.
+	"""
+	files = []
+	specs = []
+	for kind, value in entries:
+		if kind == "file":
+			specs.append(value)
+			continue
+		name = "core.pub" if not files else f"core-{len(files) + 1}.pub"
+		path = f"{root_dir}/keys/{name}"
+		files.append((path, value))
+		specs.append(f"file:{path}")
+	if not specs:
+		return files, None
+	if len(specs) == 1 and files and not explicit:
+		return files, None
+	return files, ", ".join(specs)
+
+def config_root_directory(config):
+	"""The top-level 'root_directory' of an existing config's text, or None
+	when it sets none (Periphery's default then is the installer's) or one
+	this can't read (a single line string only)."""
+	for line in config.split("\n"):
+		stripped = line.strip()
+		if stripped.startswith("["):
+			return None
+		if not stripped.startswith("root_directory"):
+			continue
+		key, _, value = stripped.partition("=")
+		if key.strip() != "root_directory":
+			continue
+		value = value.split(" #")[0].strip()
+		try:
+			if value.startswith('"') and not value.startswith('"""'):
+				return json.loads(value)
+		except ValueError:
+			return None
+		if value.startswith("'") and not value.startswith("'''") and value.endswith("'") and len(value) > 1:
+			return value[1:-1]
+		return None
+	return None
+
+def key_file_conflict(path, contents, key):
+	"""
+	Why the existing file at `path` (holding `contents`) can't be the pin of
+	`key`, or None when it pins that key already. The installer never writes
+	over it: it may be the key Core rotated to since.
+	"""
+	pinned = pinned_core_key(contents)
+	if pinned == key:
+		return None
+	if pinned is None:
+		return f"{path} exists, and holds no Core public key. Remove it to pin the given key there."
+	return (
+		f"{path} pins another Core public key ({pinned}), eg. one Core rotated to since."
+		" Leave '--core-public-keys' out to keep it, or remove the file to pin the given key."
+	)
+
+def set_core_public_keys(config, spec):
+	"""
+	The config text `config` with its 'core_public_keys' set to `spec`, or
+	unset (commented out) for None, for a re-run given '--core-public-keys':
+	(new config, the line replaced or None). Only a top-level single line
+	setting is replaced; one which goes on over several lines is a
+	ValueError (to edit by hand). Without a setting, the template's commented
+	'# core_public_keys =' line takes it, else it goes before the first table.
+	"""
+	lines = config.split("\n")
+	first_table = next(
+		(i for i, line in enumerate(lines) if line.strip().startswith("[")),
+		len(lines),
+	)
+	set_at = [
+		i for i in range(first_table)
+		if lines[i].strip().startswith("core_public_keys") and lines[i].strip()[len("core_public_keys"):].lstrip().startswith("=")
+	]
+	if len(set_at) > 1:
+		raise ValueError("'core_public_keys' is set more than once in the config: edit it by hand.")
+	new_line = None if spec is None else f"core_public_keys = {toml_string(spec)}"
+	if set_at:
+		i = set_at[0]
+		old = lines[i]
+		value = old.split("=", 1)[1].strip()
+		single_line = (
+			(value.startswith('"') and not value.startswith('"""') and value.count('"') >= 2)
+			or (value.startswith("'") and not value.startswith("'''") and value.count("'") >= 2)
+			or (value.startswith("[") and "]" in value)
+		)
+		if not single_line:
+			raise ValueError("'core_public_keys' goes on over several lines in the config: edit it by hand.")
+		if new_line == old.strip():
+			return config, None
+		lines[i] = new_line if new_line is not None else f"# {old.strip()}"
+		return "\n".join(lines), old.strip()
+	if new_line is None:
+		return config, None
+	template = next(
+		(i for i in range(first_table) if lines[i].startswith("# core_public_keys =")),
+		None,
+	)
+	if template is not None:
+		lines[template] = new_line
+	else:
+		lines.insert(first_table, new_line)
+	return "\n".join(lines), None
+
 def map_config_line(args, home_dir, line):
 	## Handle root directory
 	if line.startswith("root_directory ="):
@@ -264,9 +436,10 @@ def map_config_line(args, home_dir, line):
 	## Handle onboarding key
 	if line.startswith("# onboarding_key =") and args.onboarding_key != None:
 		return f'onboarding_key = {toml_string(args.onboarding_key)}'
-	## Handle core public keys
-	if line.startswith("# core_public_keys =") and args.core_public_keys:
-		return f'core_public_keys = {toml_string(args.core_public_keys)}'
+	## Handle core public keys: set only when the keys are not the default
+	## file pin (see core_pin_plan).
+	if line.startswith("# core_public_keys =") and args.core_public_keys_spec:
+		return f'core_public_keys = {toml_string(args.core_public_keys_spec)}'
 	return line
 
 def write_config(args, home_dir, config_dir):
@@ -305,6 +478,63 @@ def write_config(args, home_dir, config_dir):
 		f.write(config)
 
 	return True
+
+def check_core_key_files(files):
+	"""Stops (ValueError) before anything is installed when a Core public key
+	file to write exists with another key (key_file_conflict)."""
+	for path, key in files:
+		if not os.path.lexists(path):
+			continue
+		try:
+			contents = read_text_file(path)
+		except (OSError, UnicodeDecodeError) as e:
+			raise ValueError(f"{path} exists and can't be read ({e}): remove it to pin the given key there.") from None
+		conflict = key_file_conflict(path, contents, key)
+		if conflict:
+			raise ValueError(conflict)
+
+def write_core_key_files(files):
+	"""Writes each Core public key file which isn't there yet, as PEM, readable
+	by its owner only (as Periphery writes its key files), never over a file."""
+	for path, key in files:
+		if os.path.lexists(path):
+			print(f'Core public key file {path} already pins this key, keeping it')
+			continue
+		os.makedirs(os.path.dirname(path), exist_ok=True)
+		fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+		with open(fd, "w", encoding="ascii", newline="\n") as f:
+			f.write(core_key_pem(key))
+		print(f'pinned the Core public key {key} at {path}, a file Periphery updates when Core rotates its key')
+
+def update_core_public_keys(config_file, spec):
+	"""A re-run given '--core-public-keys' with an existing config: sets its
+	'core_public_keys' to `spec` (or unsets it for the default file pin), and
+	says what changed."""
+	config = read_text_file(config_file)
+	updated, replaced = set_core_public_keys(config, spec)
+	if updated == config:
+		print(f"'core_public_keys' of {config_file} unchanged")
+		return
+	# A new file renamed over the config, so an interrupted write never
+	# leaves half a config. Owner only, as write_config creates it.
+	new_file = f'{config_file}.new'
+	if os.path.lexists(new_file):
+		os.remove(new_file)
+	fd = os.open(new_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+	with open(fd, "w", encoding="utf-8", newline="\n") as f:
+		f.write(updated)
+		f.flush()
+		os.fsync(f.fileno())
+	os.replace(new_file, config_file)
+	if replaced is None:
+		print(f"set 'core_public_keys' in {config_file}: {spec}")
+	elif spec is None:
+		print(
+			f"commented out '{replaced}' in {config_file}: Periphery reads Core's public key from the file"
+			" pinned above, which a Core key rotation updates (an inline value can't be updated)"
+		)
+	else:
+		print(f"replaced '{replaced}' in {config_file} with: core_public_keys = {toml_string(spec)}")
 
 def write_service_file(args, home_dir, bin_dir, config_dir, service_dir):
 	service_file = f'{service_dir}/periphery.service'
@@ -362,6 +592,11 @@ def main():
 	except ValueError as e:
 		print(f"ERROR: {e}")
 		sys.exit(1)
+	try:
+		core_pins = parse_core_public_keys(args.core_public_keys)
+	except ValueError as e:
+		print(f"ERROR: {e}")
+		sys.exit(1)
 
 	print("=====================")
 	print(" PERIPHERY INSTALLER ")
@@ -378,6 +613,33 @@ def main():
 	[home_dir, bin_dir, config_dir, service_dir] = load_paths(args)
 	config_file = f'{config_dir}/periphery.config.toml'
 
+	# The Core public key files go where Periphery looks for them: under the
+	# root directory of the config it runs with, which a re-run keeps.
+	pin_root = root_directory(args, home_dir)
+	existing_config = None
+	if core_pins and os.path.isfile(config_file):
+		try:
+			existing_config = read_text_file(config_file)
+		except (OSError, UnicodeDecodeError) as e:
+			print(f"ERROR: Failed to read {config_file}: {e}")
+			sys.exit(1)
+		pin_root = config_root_directory(existing_config) or pin_root
+	# Periphery before 2.4 has no default Core public key file: it is named.
+	core_key_files, args.core_public_keys_spec = core_pin_plan(
+		core_pins,
+		pin_root,
+		not pins_first_core(args.version),
+	)
+	# Before anything is installed: the key files, and the edit of an
+	# existing config.
+	try:
+		check_core_key_files(core_key_files)
+		if existing_config is not None:
+			set_core_public_keys(existing_config, args.core_public_keys_spec)
+	except ValueError as e:
+		print(f"ERROR: {e}")
+		sys.exit(1)
+
 	print(f'version: {args.version}')
 	print(f'core address: {args.core_address}')
 	if args.core_public_keys:
@@ -392,6 +654,13 @@ def main():
 
 	download_binary(args, bin_dir)
 	new_config = write_config(args, home_dir, config_dir)
+	write_core_key_files(core_key_files)
+	if not new_config and core_pins:
+		try:
+			update_core_public_keys(config_file, args.core_public_keys_spec)
+		except ValueError as e:
+			print(f"ERROR: {e}")
+			sys.exit(1)
 	write_service_file(args, home_dir, bin_dir, config_dir, service_dir)
 
 	user = ""
@@ -404,14 +673,14 @@ def main():
 				"\nNote. Periphery accepts inbound connections (no '--core-address'), and no '--core-public-keys' were given."
 				"\nIt trusts the first Core which connects, and pins that Core's public key at"
 				f"\n{root_directory(args, home_dir)}/keys/core.pub. Until then, anyone who can reach port 8120 could connect first."
-				"\nLet only Core reach the port until it has connected, or put Core's public key (Komodo Settings page)"
-				f"\nin 'core_public_keys' in {config_file}, and restart Periphery."
+				"\nLet only Core reach the port until it has connected, or pin Core's public key (Komodo Settings page)"
+				"\nup front: run this installer again with '--core-public-keys=<key>', which writes it there."
 			)
 		else:
 			print(
 				f"\nWARNING. Periphery {args.version} accepts inbound connections (no '--core-address') from any Core,"
-				"\nas no '--core-public-keys' were given. Put Core's public key (Komodo Settings page)"
-				f"\nin 'core_public_keys' in {config_file}, and restart Periphery."
+				"\nas no '--core-public-keys' were given. Run this installer again with '--core-public-keys=<key>'"
+				"\n(Core's public key is on the Komodo Settings page) to pin it."
 			)
 
 	if new_config and args.onboarding_key:

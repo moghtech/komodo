@@ -34,9 +34,12 @@ options:
   --binary-url BINARY_URL
                         Use alternate binary source (default: https://github.com/moghtech/komodo/releases/download)
   --core-public-keys CORE_PUBLIC_KEYS
-                        Comma separated list of the Core public keys Periphery accepts: base64 SPKI keys (Core's is on the
-                        Komodo Settings page), or 'file:/path/to/core.pub' (PEM). Without them, Periphery trusts the first Core
-                        which connects, and pins its key. (default: )
+                        Comma separated list of the Core public keys Periphery accepts: base64 SPKI keys (Core's is on
+                        the Komodo Settings page), or 'file:/path/to/core.pub' (PEM). A key is written to <root
+                        directory>/keys/core.pub (a second one to keys/core-2.pub, ...), a file Periphery updates when
+                        Core rotates its key; a file which holds another key stops the installer. Given again on a re-
+                        run, it replaces the Core public keys of the existing config. Without them, Periphery trusts the
+                        first Core which connects, and pins its key there. (default: )
 ```
 
 These scripts will set up Komodo Periphery on your hosts, managed by systemd.
@@ -60,6 +63,15 @@ as in the examples below. Standard input can't carry the key: it carries the pip
 *Note*. Without `--core-address`, Periphery accepts inbound connections from Core on port 8120.
 Without `--core-public-keys`, it trusts the first Core which connects, and pins that Core's public key at `<root directory>/keys/core.pub`.
 Until Core has connected, let only Core reach the port, or pass Core's public key with `--core-public-keys` (it is on the Komodo Settings page).
+
+*Note*. `--core-public-keys=<key>` writes the key to `<root directory>/keys/core.pub` (PEM, readable by its owner only), the file
+Periphery reads Core's key from by default, and leaves `core_public_keys` out of the config. A Core key rotation (`RotateCoreKeys`)
+updates that file where it is, which it can't do for a key written into `core_public_keys` itself. Several keys go to
+`keys/core.pub`, `keys/core-2.pub`, ..., named in `core_public_keys` (each rotation updates the file of the Core rotating);
+`file:` entries are kept as given. A file which already holds another key is never written over: the installer stops and says so
+(eg. Core rotated its key since: leave `--core-public-keys` out to keep it).
+Given on a re-run, the flag also replaces `core_public_keys` of the existing config: a key an earlier installer wrote into it
+is commented out, and the file pin used instead (the installer prints what it changed).
 
 There's two ways to install periphery: `System` and `User`
 
