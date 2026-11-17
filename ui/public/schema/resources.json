@@ -401,7 +401,7 @@
           ]
         },
         "send_unreachable_alerts": {
-          "description": "Whether to send alerts about the servers reachability",
+          "description": "Whether to send alerts about the servers reachability: the\nPeriphery can't be reached (ServerUnreachable), or it answers but\nDocker on it doesn't list the containers of the Stacks /\nDeployments on it (ServerDockerUnavailable).",
           "type": [
             "boolean",
             "null"
@@ -5573,7 +5573,7 @@
           "const": "Test"
         },
         {
-          "description": "A server could not be reached.",
+          "description": "A swarm is not healthy: some of its nodes / tasks don't match\ntheir desired state, all are down, or no manager could be\nreached.",
           "type": "string",
           "const": "SwarmUnhealthy"
         },
@@ -5581,6 +5581,11 @@
           "description": "A server could not be reached.",
           "type": "string",
           "const": "ServerUnreachable"
+        },
+        {
+          "description": "A server's Periphery answers, but Docker on it doesn't list the\ncontainers (the daemon is stopped or hangs, its socket can't be\nreached, or Periphery has no Docker client), so the states of\nthe Stacks and Deployments on it are unknown. Only for a server\nwith at least one of them.",
+          "type": "string",
+          "const": "ServerDockerUnavailable"
         },
         {
           "description": "A server has high CPU usage.",

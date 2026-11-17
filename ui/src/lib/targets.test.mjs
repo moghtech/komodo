@@ -42,7 +42,7 @@ test("every Operation of the generated types has its target type", () => {
 
 test("every alert type of the generated types has its target types", () => {
   const generated = alertTypes();
-  assert.equal(generated.length, 24);
+  assert.equal(generated.length, 25);
   assert.deepEqual(Object.keys(ALERT_TYPE_TARGETS).sort(), generated.sort());
 });
 
@@ -66,6 +66,8 @@ test("the filters offer what the hand kept lists missed", () => {
   assert.ok(alertTypesOf(undefined).includes("ActionFailed"));
   assert.ok(alertTypesOf(undefined).includes("Custom"));
   assert.deepEqual(alertTypesOf("Builder"), []);
+  // K-B-6: Docker unavailable, among the Server alerts.
+  assert.ok(alertTypesOf("Server").includes("ServerDockerUnavailable"));
 });
 
 function targetTypes() {

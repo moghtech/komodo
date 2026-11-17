@@ -255,6 +255,7 @@ export const ALERT_TYPE_TARGETS = {
   // Server
   ServerVersionMismatch: ["Server"],
   ServerUnreachable: ["Server"],
+  ServerDockerUnavailable: ["Server"],
   ServerCpu: ["Server"],
   ServerMem: ["Server"],
   ServerDisk: ["Server"],

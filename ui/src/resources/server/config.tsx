@@ -193,7 +193,7 @@ export default function ServerConfig({
             fields: {
               send_unreachable_alerts: {
                 description:
-                  "Send an alert if the Periphery agent cannot be reached.",
+                  "Send an alert if the Periphery agent cannot be reached, or Docker on it doesn't list the containers of its Stacks and Deployments.",
               },
             },
           },
