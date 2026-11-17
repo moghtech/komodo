@@ -115,7 +115,8 @@ pub fn usable(api_key: &ApiKey, ip: IpAddr) -> bool {
 
 /// The api key as the auth server authenticates it: it refuses a
 /// disabled one (`UpdateApiKey` disables and enables keys) as it does
-/// an expired one, once the secret verified. `expires` is unix ms,
+/// an expired one, before the secret is checked (uncounted whatever
+/// the secret, no bcrypt). `expires` is unix ms,
 /// `0` for never: a negative one (never written by `CreateApiKey`)
 /// counts as long expired, never as `0`.
 pub fn stored_api_key(api_key: ApiKey) -> StoredApiKey {

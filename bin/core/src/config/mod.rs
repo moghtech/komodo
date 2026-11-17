@@ -9,12 +9,15 @@ use std::{
 
 use anyhow::Context;
 use colored::Colorize;
-use komodo_client::entities::config::core::CoreConfig;
+use komodo_client::entities::config::{
+  cli::CliConfig, core::CoreConfig,
+};
 use mogh_config::{
   ConfigLoader, EnvSource, Loaded, LoaderEnv, LoaderSettings,
   UnknownKey,
 };
 use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
+use serde::de::DeserializeOwned;
 
 mod env;
 
@@ -222,10 +225,82 @@ pub fn log_unknown_config_keys() {
   }
 }
 
+/// The keys of Core's config files which neither Core nor `km`
+/// takes, of `unknown_keys`, those [CoreConfig] doesn't (K-D-4). The
+/// `km` in Core's image reads Core's config files too (its
+/// KOMODO_CLI_CONFIG_PATHS is `/config`, with Core's `*config.*`
+/// among its keywords), and the backup docs put its settings there
+/// (`max_backups`, `backups_folder`, `database_target`): reported, they
+/// read as ignored, while km honours them at the next backup. So a
+/// top-level key [CliConfig] takes is left out ([cli_config_keys]).
+/// A nested key stays reported: the tables both take (`database`)
+/// are the same type in both, and a table only km takes is reported
+/// whole, by its top-level key.
+fn unknown_to_core_and_cli(
+  unknown_keys: Vec<UnknownKey>,
+) -> Vec<UnknownKey> {
+  let cli_keys = cli_config_keys();
+  unknown_keys
+    .into_iter()
+    .filter(|key| !cli_keys.contains(&key.path.as_str()))
+    .collect()
+}
+
+/// The top-level keys [CliConfig] takes: its fields and their
+/// aliases, as serde's derive lists them, so a field added to the
+/// CLI config is known here without another edit.
+fn cli_config_keys() -> &'static [&'static str] {
+  static KEYS: OnceLock<&'static [&'static str]> = OnceLock::new();
+  KEYS.get_or_init(struct_keys::<CliConfig>)
+}
+
+/// The keys the derived `Deserialize` of the struct `T` takes (its
+/// fields and their aliases), which it hands its deserializer.
+/// Empty for a type which doesn't deserialize as a struct (eg. one
+/// with a flattened field).
+fn struct_keys<T: DeserializeOwned>() -> &'static [&'static str] {
+  let mut keys = None;
+  let _ = T::deserialize(StructKeys(&mut keys));
+  keys.unwrap_or_default()
+}
+
+/// A deserializer which only records the keys of the struct asked of
+/// it, see [struct_keys]. Anything else is an error, as is the struct
+/// once its keys are read (nothing is deserialized).
+struct StructKeys<'a>(&'a mut Option<&'static [&'static str]>);
+
+impl<'de> serde::Deserializer<'de> for StructKeys<'_> {
+  type Error = serde::de::value::Error;
+
+  fn deserialize_any<V: serde::de::Visitor<'de>>(
+    self,
+    _: V,
+  ) -> Result<V::Value, Self::Error> {
+    Err(serde::de::Error::custom("not a struct"))
+  }
+
+  fn deserialize_struct<V: serde::de::Visitor<'de>>(
+    self,
+    _: &'static str,
+    fields: &'static [&'static str],
+    _: V,
+  ) -> Result<V::Value, Self::Error> {
+    *self.0 = Some(fields);
+    Err(serde::de::Error::custom("only the keys are read"))
+  }
+
+  serde::forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
+    string bytes byte_buf option unit unit_struct newtype_struct seq
+    tuple tuple_struct map enum identifier ignored_any
+  }
+}
+
 /// Core's config: the config files at KOMODO_CONFIG_PATHS, with the
 /// variables of `vars` (the process environment) over them, see
 /// [env::core_env_source], and the keys of the config files no
-/// config field takes ([UnknownKey]).
+/// config field takes ([UnknownKey]), of Core or of the `km` reading
+/// the same files ([unknown_to_core_and_cli]).
 fn load_core_config(
   vars: Vec<(OsString, OsString)>,
 ) -> anyhow::Result<(CoreConfig, Vec<UnknownKey>)> {
@@ -279,7 +354,7 @@ fn load_core_config(
     .map(|host| host.trim().to_string())
     .filter(|host| !host.is_empty())
     .collect();
-  Ok((config, unknown_keys))
+  Ok((config, unknown_to_core_and_cli(unknown_keys)))
 }
 
 #[cfg(test)]
@@ -485,6 +560,58 @@ mod tests {
       assert!(line.contains("is no config field"), "{line}");
       assert!(!line.contains("hunter2"), "{line}");
     }
+  }
+
+  /// The settings of the `km` in Core's image, which reads Core's
+  /// config files and which backup.md puts there (`max_backups`,
+  /// `backups_folder`, `database_target`, under an alias too), are
+  /// not reported as ignored (K-D-4): km takes them. A key neither
+  /// takes still is, top-level or nested in a table both take.
+  #[test]
+  fn km_settings_in_core_config_files_are_not_reported() {
+    let keys = cli_config_keys();
+    for key in [
+      "max_backups",
+      "backups_folder",
+      "database_target",
+      "database_copy",
+      "cli_logging",
+      "profile",
+    ] {
+      assert!(keys.contains(&key), "{key}: {keys:?}");
+    }
+    assert!(!keys.contains(&"disable_user_registraton"));
+
+    let dir = TestDir::new("cli_keys");
+    let file = dir.write(
+      "core.config.toml",
+      "title = \"Komodo\"
+       max_backups = 30
+       backups_folder = \"/mnt/backups\"
+       max_backup = 3
+       [database_target]
+       address = \"mongo-copy:27017\"
+       [database]
+       adress = \"mongo:27017\"
+",
+    );
+    let (_, unknown_keys) = load_core_config(vec![(
+      OsString::from("KOMODO_CONFIG_PATHS"),
+      OsString::from(dir.0.as_os_str()),
+    )])
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut unknown = unknown_keys
+      .iter()
+      .map(|key| (key.file.as_path(), key.path.as_str()))
+      .collect::<Vec<_>>();
+    unknown.sort();
+    assert_eq!(
+      unknown,
+      [
+        (file.as_path(), "database.adress"),
+        (file.as_path(), "max_backup"),
+      ]
+    );
   }
 
   /// Core's security headers default to mogh_server's (D-L11):

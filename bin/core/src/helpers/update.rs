@@ -999,6 +999,58 @@ mod tests {
       assert!(!all[i + 1..].contains(stage), "{stage}");
     }
     assert!(all.contains(&"Compose Config"));
+    assert!(all.contains(&"Stack Config"));
     assert!(all.contains(&"Dockerfile to write"));
+  }
+
+  /// A Swarm Stack deploy which failed on `docker stack config` logs
+  /// the resolved compose file under "Stack Config", as Periphery
+  /// names it before 2.4 too: hidden without Inspect like the compose
+  /// deploy's "Compose Config", masked with it (K-B-3).
+  #[test]
+  fn swarm_stack_config_logs_need_inspect() {
+    let masker = SecretMasker::new(
+      &[(String::from("DB_PASSWORD"), String::from("hunter2"))]
+        .into(),
+    );
+    let mut stored = Update {
+      target: ResourceTarget::Stack(String::from("stack")),
+      ..Default::default()
+    };
+    stored.logs.push(Log {
+      stage: String::from("Stack Config"),
+      command: String::from("docker stack config -c compose.yaml"),
+      stdout: String::from(
+        "services:\n  db:\n    environment:\n      PASSWORD: hunter2\n      TOKEN: literal\n",
+      ),
+      stderr: String::from("services.db: invalid"),
+      success: false,
+      ..Default::default()
+    });
+
+    let mut read = stored.clone();
+    mask_update_for_access(
+      &mut read,
+      FileContentsAccess::None,
+      &masker,
+    );
+    let hidden = "Hidden: needs Inspect on the Stack.";
+    assert_eq!(read.logs[0].stdout, hidden);
+    assert_eq!(read.logs[0].stderr, hidden);
+    assert_eq!(
+      read.logs[0].command,
+      "docker stack config -c compose.yaml"
+    );
+
+    let mut inspect = stored.clone();
+    mask_update_for_access(
+      &mut inspect,
+      FileContentsAccess::Inspect,
+      &masker,
+    );
+    assert_eq!(
+      inspect.logs[0].stdout,
+      "services:\n  db:\n    environment:\n      PASSWORD: <DB_PASSWORD>\n      TOKEN: literal\n"
+    );
   }
 }
