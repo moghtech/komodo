@@ -82,6 +82,11 @@ pub struct CopyDeployment {
 pub fn create_deployment_from_container() {}
 
 /// Create a Deployment from an existing container. Response: [Deployment].
+///
+/// Needs the Inspect and Attach permissions on the Server. The
+/// container is copied as the user can inspect it: for users without
+/// Write on the Server (admins aside), every secret Komodo knows is
+/// copied as its `<NAME>`.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

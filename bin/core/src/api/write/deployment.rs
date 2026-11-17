@@ -144,6 +144,13 @@ impl Resolve<WriteArgs> for CreateDeploymentFromContainer {
       })
       .await
       .context("Failed to inspect container")?;
+    // The container is copied as the user can inspect it: as it is
+    // with Write on the Server, otherwise masked.
+    let container =
+      resource::contents::inspect_for_user::<Server, _>(
+        container, user, &server.id,
+      )
+      .await?;
 
     let mut config = PartialDeploymentConfig {
       server_id: server.id.into(),

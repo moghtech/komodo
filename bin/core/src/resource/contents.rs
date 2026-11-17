@@ -253,16 +253,23 @@ pub async fn config_contents_list_for_user<T: KomodoResource>(
   Ok(())
 }
 
-/// The answer of an inspect of the container or Swarm service of the
-/// resource `id` of type `T` (InspectDeploymentContainer,
-/// InspectStackContainer, and their Swarm service forms), as `user`
-/// is returned it (K-B-7): as it is for admins and users with Write
-/// on the resource, otherwise masked like its config contents
-/// ([inspect_for_access]). The container holds the environment as
-/// deployed, every secret interpolated, which the config shows such a
-/// user as `<NAME>`. The inspects of a Server (the Inspect permission
-/// on the Server) are not masked: that permission is documented to
-/// expose every container's environment.
+/// The answer of an inspect made through the resource `id` of type
+/// `T`, as `user` is returned it (K-B-7): as it is for admins and
+/// users with Write on the resource, otherwise masked like its config
+/// contents ([inspect_for_access]).
+///
+/// Every inspect follows this rule, by the resource the user's
+/// Inspect permission is on: the container or Swarm service of a
+/// Stack / Deployment (InspectDeploymentContainer,
+/// InspectStackContainer, their Swarm service forms,
+/// InspectStackSwarmInfo), the inspects of a Server (container, image
+/// and its history, network, volume) and of a Swarm (the swarm, node,
+/// service, task, secret, config, stack). A container holds the
+/// environment as deployed, every secret interpolated, which the
+/// config shows such a user as `<NAME>`, and a Server or Swarm shows
+/// the containers and services of every Stack and Deployment on it.
+/// A Deployment created from a container (CreateDeploymentFromContainer)
+/// copies the container as the user can inspect it.
 pub async fn inspect_for_user<T, A>(
   answer: A,
   user: &User,
@@ -1047,19 +1054,17 @@ mod tests {
     )
   }
 
-  /// K-B-7: the inspect of a Stack's / Deployment's container or
-  /// Swarm service, by the user's permission on the resource: Write
-  /// as it is; Inspect with Read (and Read alone) with every known
-  /// secret masked as `<NAME>`, in every string of the answer, while
-  /// a value which is no known secret stays and the answer reads back
-  /// whole.
+  /// K-B-7: the inspect of a container or Swarm service, by the
+  /// user's permission on the resource it is made through (a Stack /
+  /// Deployment, or the Server / Swarm): Write as it is; Inspect with
+  /// Read (and Read alone) with every known secret masked as
+  /// `<NAME>`, in every string of the answer, while a value which is
+  /// no known secret stays and the answer reads back whole.
   #[tokio::test]
   async fn inspects_are_masked_below_write() {
     use komodo_client::entities::docker::{
       container::Container, service::SwarmService,
     };
-
-    use crate::helpers::contents::FileContentsAccess;
 
     let container: Container = serde_json::from_value(serde_json::json!({
       "Id": "c0ffee",
@@ -1093,55 +1098,231 @@ mod tests {
       }))
       .unwrap();
 
-    async fn check<A>(answer: &A)
-    where
-      A: Serialize
-        + DeserializeOwned
-        + Clone
-        + PartialEq
-        + std::fmt::Debug,
-    {
-      let plain = serde_json::to_string(answer).unwrap();
-      assert!(plain.contains("hunter2"));
-      for (permission, masked) in [
-        (PermissionLevel::Write.into(), false),
-        (PermissionLevel::Read.inspect(), true),
-        (PermissionLevel::Read.into(), true),
-      ] {
-        // As inspect_for_user decides it (user_can_open_secrets):
-        // Write sees the secrets, as for the config contents.
-        let write = FileContentsAccess::from_permission(&permission)
-          == FileContentsAccess::Write;
-        assert_eq!(write, !masked);
-        let returned = inspect_for_access(
-          answer.clone(),
-          write,
-          &mut Some(known_masker()),
-        )
-        .await
-        .unwrap();
-        let json = serde_json::to_string(&returned).unwrap();
-        if !masked {
-          assert_eq!(&returned, answer);
-          continue;
-        }
-        assert!(!json.contains("hunter2"), "{json}");
-        assert!(json.contains("<DB_PASSWORD>"), "{json}");
-        assert!(json.contains("MODE=literal"), "{json}");
-        // As values: the order of a map's entries (the labels) isn't
-        // kept between two serializations.
-        assert_eq!(
-          serde_json::to_value(&returned).unwrap(),
-          serde_json::from_str::<serde_json::Value>(
-            &plain.replace("hunter2", "<DB_PASSWORD>")
-          )
-          .unwrap(),
-          "only the secret changed"
-        );
+    check_inspect_by_access(&container, "MODE=literal").await;
+    check_inspect_by_access(&service, "MODE=literal").await;
+  }
+
+  /// An inspect `answer` holding the known secret (`hunter2`) and the
+  /// text `kept`, as each permission on the resource is returned it:
+  /// Write as it is; Inspect with Read (and Read alone) with the
+  /// secret masked as `<DB_PASSWORD>`, nothing else changed, and the
+  /// answer read back into its type.
+  async fn check_inspect_by_access<A>(answer: &A, kept: &str)
+  where
+    A: Serialize
+      + DeserializeOwned
+      + Clone
+      + PartialEq
+      + std::fmt::Debug,
+  {
+    use crate::helpers::contents::FileContentsAccess;
+
+    let plain = serde_json::to_string(answer).unwrap();
+    assert!(plain.contains("hunter2"), "{plain}");
+    assert!(plain.contains(kept), "{plain}");
+    for (permission, masked) in [
+      (PermissionLevel::Write.into(), false),
+      (PermissionLevel::Read.inspect(), true),
+      (PermissionLevel::Read.into(), true),
+    ] {
+      // As inspect_for_user decides it (user_can_open_secrets):
+      // Write sees the secrets, as for the config contents.
+      let write = FileContentsAccess::from_permission(&permission)
+        == FileContentsAccess::Write;
+      assert_eq!(write, !masked);
+      let returned = inspect_for_access(
+        answer.clone(),
+        write,
+        &mut Some(known_masker()),
+      )
+      .await
+      .unwrap();
+      let json = serde_json::to_string(&returned).unwrap();
+      if !masked {
+        assert_eq!(&returned, answer);
+        continue;
       }
+      assert!(!json.contains("hunter2"), "{json}");
+      assert!(json.contains("<DB_PASSWORD>"), "{json}");
+      assert!(json.contains(kept), "{json}");
+      // As values: the order of a map's entries (the labels) isn't
+      // kept between two serializations.
+      assert_eq!(
+        serde_json::to_value(&returned).unwrap(),
+        serde_json::from_str::<serde_json::Value>(
+          &plain.replace("hunter2", "<DB_PASSWORD>")
+        )
+        .unwrap(),
+        "only the secret changed"
+      );
     }
-    check(&container).await;
-    check(&service).await;
+  }
+
+  /// The inspects of a Server (container, image and its history,
+  /// network, volume) and of a Swarm (the swarm, node, service, task,
+  /// secret, config, stack) follow the same rule, by Write on the
+  /// Server / Swarm: each answer type takes the mask in the texts
+  /// which can hold a secret (an image's environment, a build arg in
+  /// its history, a volume's or network's driver options, a config's
+  /// data, labels), and reads back.
+  #[tokio::test]
+  async fn server_and_swarm_inspects_are_masked_below_write() {
+    use std::collections::HashMap;
+
+    use komodo_client::entities::docker::{
+      config::{ConfigSpec, SwarmConfigDetails},
+      image::{Image, ImageConfig, ImageHistoryResponseItem},
+      network::Network,
+      node::{NodeSpec, SwarmNode},
+      secret::{SecretSpec, SwarmSecret},
+      service::SwarmServiceListItem,
+      stack::SwarmStack,
+      swarm::{SwarmInspectInfo, SwarmSpec},
+      task::{
+        SwarmTask, SwarmTaskListItem, TaskSpec, TaskSpecContainerSpec,
+      },
+      volume::Volume,
+    };
+
+    fn texts(entries: &[(&str, &str)]) -> HashMap<String, String> {
+      entries
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+    }
+    let env = || {
+      vec![
+        String::from("DB_PASSWORD=hunter2"),
+        String::from("MODE=literal"),
+      ]
+    };
+    let labels =
+      || texts(&[("token", "hunter2"), ("mode", "literal")]);
+
+    // A Server's.
+    let image = Image {
+      id: Some(String::from("sha256:c0ffee")),
+      config: Some(ImageConfig {
+        env: Some(env()),
+        cmd: Some(vec![String::from("serve")]),
+        labels: Some(labels()),
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    check_inspect_by_access(&image, "MODE=literal").await;
+    let history = vec![
+      ImageHistoryResponseItem {
+        id: String::from("sha256:c0ffee"),
+        created_by: String::from(
+          "RUN |1 TOKEN=hunter2 /bin/sh -c make install # literal",
+        ),
+        ..Default::default()
+      },
+      ImageHistoryResponseItem {
+        created_by: String::from("CMD [\"serve\"]"),
+        ..Default::default()
+      },
+    ];
+    check_inspect_by_access(&history, "make install # literal").await;
+    let network = Network {
+      name: Some(String::from("backend")),
+      driver: Some(String::from("bridge")),
+      options: texts(&[("encryption.key", "hunter2")]),
+      labels: labels(),
+      ..Default::default()
+    };
+    check_inspect_by_access(&network, "literal").await;
+    let volume = Volume {
+      name: String::from("media"),
+      driver: String::from("local"),
+      mountpoint: String::from("/var/lib/docker/volumes/media/_data"),
+      options: texts(&[
+        ("type", "cifs"),
+        ("o", "addr=nas,username=media,password=hunter2"),
+      ]),
+      labels: labels(),
+      ..Default::default()
+    };
+    check_inspect_by_access(&volume, "addr=nas,username=media").await;
+
+    // A Swarm's.
+    let swarm = SwarmInspectInfo {
+      id: Some(String::from("sw4rm")),
+      spec: Some(SwarmSpec {
+        name: Some(String::from("default")),
+        labels: Some(labels()),
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    check_inspect_by_access(&swarm, "literal").await;
+    let node = SwarmNode {
+      id: Some(String::from("n0de")),
+      spec: Some(NodeSpec {
+        labels: Some(labels()),
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    check_inspect_by_access(&node, "literal").await;
+    let task = SwarmTask {
+      id: Some(String::from("t4sk")),
+      spec: Some(TaskSpec {
+        container_spec: Some(TaskSpecContainerSpec {
+          image: Some(String::from("nginx:1.27")),
+          env: Some(env()),
+          args: Some(vec![
+            String::from("--password"),
+            String::from("hunter2"),
+          ]),
+          ..Default::default()
+        }),
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    check_inspect_by_access(&task, "MODE=literal").await;
+    let secret = SwarmSecret {
+      id: Some(String::from("s3cret")),
+      spec: Some(SecretSpec {
+        name: Some(String::from("db_password")),
+        labels: Some(labels()),
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    check_inspect_by_access(&secret, "literal").await;
+    // Periphery returns a config's data decoded, as written.
+    let config = SwarmConfigDetails {
+      id: Some(String::from("c0nfig")),
+      spec: Some(ConfigSpec {
+        name: Some(String::from("app.conf")),
+        data: Some(String::from(
+          "password = hunter2\nmode = literal\n",
+        )),
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    check_inspect_by_access(&config, "mode = literal").await;
+    // InspectSwarmStack, and a Stack's InspectStackSwarmInfo.
+    let stack = SwarmStack {
+      name: String::from("web"),
+      services: vec![SwarmServiceListItem {
+        name: Some(String::from("web_app")),
+        image: Some(String::from(
+          "registry.example.com/hunter2/app:literal",
+        )),
+        ..Default::default()
+      }],
+      tasks: vec![SwarmTaskListItem {
+        name: Some(String::from("web_app.1")),
+        ..Default::default()
+      }],
+      ..Default::default()
+    };
+    check_inspect_by_access(&stack, "app:literal").await;
   }
 
   /// A secret Variable whose whole value is a keyword of the answer

@@ -227,7 +227,13 @@ impl Resolve<ReadArgs> for InspectContainer {
         name: self.container,
       })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -449,7 +455,13 @@ impl Resolve<ReadArgs> for InspectNetwork {
         name: self.network,
       })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -491,7 +503,13 @@ impl Resolve<ReadArgs> for InspectImage {
       .await?
       .request(periphery::docker::InspectImage { name: self.image })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -511,7 +529,13 @@ impl Resolve<ReadArgs> for ListImageHistory {
       .await?
       .request(periphery::docker::ImageHistory { name: self.image })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -553,6 +577,12 @@ impl Resolve<ReadArgs> for InspectVolume {
       .await?
       .request(periphery::docker::InspectVolume { name: self.volume })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
   }
 }

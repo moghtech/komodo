@@ -7670,7 +7670,14 @@ export interface CreateDeployment {
 	config?: _PartialDeploymentConfig;
 }
 
-/** Create a Deployment from an existing container. Response: [Deployment]. */
+/**
+ * Create a Deployment from an existing container. Response: [Deployment].
+ * 
+ * Needs the Inspect and Attach permissions on the Server. The
+ * container is copied as the user can inspect it: for users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * copied as its `<NAME>`.
+ */
 export interface CreateDeploymentFromContainer {
 	/** The name or id of the existing container. */
 	name: string;
@@ -9455,6 +9462,14 @@ export interface GlobalAutoUpdate {
 /**
  * Inspect a container on the server. Response: [Container].
  * 
+ * Needs the Inspect permission on the Server. The answer holds the
+ * container's environment, with the secrets interpolated: for users
+ * without Write on the Server (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts). A keyword of the answer (eg. a container state) stays as
+ * it is, also when a secret has the same value: it is no secret.
+ * 
  * Pre v2.3.0, called `InspectDockerContainer`
  */
 export interface InspectContainer {
@@ -9475,8 +9490,8 @@ export interface InspectContainer {
  * (environment, command, args, entrypoint, labels, healthcheck,
  * mounts), as in the Deployment's config. A keyword of the answer (eg. a
  * container state) stays as it is, also when a secret has the same
- * value: it is no secret. The Server's own inspect requests (the
- * Inspect permission on the Server) are not masked.
+ * value: it is no secret. The Server's and the Swarm's own inspect
+ * requests mask the same way, by Write on the Server / Swarm.
  */
 export interface InspectDeploymentContainer {
 	/** Id or name */
@@ -9494,8 +9509,8 @@ export interface InspectDeploymentContainer {
  * (environment, command, args, entrypoint, labels, healthcheck,
  * mounts), as in the Deployment's config. A keyword of the answer (eg. a
  * container state) stays as it is, also when a secret has the same
- * value: it is no secret. The Server's own inspect requests (the
- * Inspect permission on the Server) are not masked.
+ * value: it is no secret. The Server's and the Swarm's own inspect
+ * requests mask the same way, by Write on the Server / Swarm.
  */
 export interface InspectDeploymentSwarmService {
 	/** Id or name */
@@ -9504,6 +9519,11 @@ export interface InspectDeploymentSwarmService {
 
 /**
  * Inspect a container image on the server. Response: [Image].
+ * 
+ * Needs the Inspect permission on the Server. For users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectContainer` masks it.
  * 
  * Pre v2.3.0, called `InspectDockerImage`
  */
@@ -9516,6 +9536,11 @@ export interface InspectImage {
 
 /**
  * Inspect a container network on the server. Response: [InspectNetworkResponse].
+ * 
+ * Needs the Inspect permission on the Server. For users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectContainer` masks it.
  * 
  * Pre v2.3.0, called `InspectDockerNetwork`
  */
@@ -9537,8 +9562,8 @@ export interface InspectNetwork {
  * (environment, command, args, entrypoint, labels, healthcheck,
  * mounts), as in the Stack's config. A keyword of the answer (eg. a
  * container state) stays as it is, also when a secret has the same
- * value: it is no secret. The Server's own inspect requests (the
- * Inspect permission on the Server) are not masked.
+ * value: it is no secret. The Server's and the Swarm's own inspect
+ * requests mask the same way, by Write on the Server / Swarm.
  */
 export interface InspectStackContainer {
 	/** Id or name */
@@ -9550,6 +9575,11 @@ export interface InspectStackContainer {
 /**
  * Inspect swarm info associated with a Stack.
  * Response: [SwarmStack].
+ * 
+ * Needs the Inspect permission on the Stack. For users without
+ * Write on the Stack (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectStackSwarmService` masks it.
  */
 export interface InspectStackSwarmInfo {
 	/** Id or name */
@@ -9567,8 +9597,8 @@ export interface InspectStackSwarmInfo {
  * (environment, command, args, entrypoint, labels, healthcheck,
  * mounts), as in the Stack's config. A keyword of the answer (eg. a
  * container state) stays as it is, also when a secret has the same
- * value: it is no secret. The Server's own inspect requests (the
- * Inspect permission on the Server) are not masked.
+ * value: it is no secret. The Server's and the Swarm's own inspect
+ * requests mask the same way, by Write on the Server / Swarm.
  */
 export interface InspectStackSwarmService {
 	/** Id or name */
@@ -9585,7 +9615,9 @@ export interface InspectStackSwarmService {
  * `JoinTokens`, which let a machine join the swarm (as a manager
  * with the manager token), are only returned to admins and users
  * with Write on the Swarm: for everyone else they are null, which
- * says nothing about the swarm's tokens.
+ * says nothing about the swarm's tokens. For them, every secret
+ * Komodo knows is also masked as its `<NAME>` in every text of the
+ * answer.
  */
 export interface InspectSwarm {
 	/** Id or name */
@@ -9595,6 +9627,11 @@ export interface InspectSwarm {
 /**
  * Inspect a config on the target Swarm.
  * Response: [InspectSwarmConfigResponse].
+ * 
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer
+ * (its data and labels).
  */
 export interface InspectSwarmConfig {
 	/** Id or name */
@@ -9606,6 +9643,10 @@ export interface InspectSwarmConfig {
 /**
  * Inspect a Swarm node.
  * Response: [SwarmNode].
+ * 
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer.
  */
 export interface InspectSwarmNode {
 	/** Id or name */
@@ -9617,6 +9658,10 @@ export interface InspectSwarmNode {
 /**
  * Inspect a Swarm secret.
  * Response: [SwarmSecret].
+ * 
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer.
  */
 export interface InspectSwarmSecret {
 	/** Id or name */
@@ -9628,6 +9673,11 @@ export interface InspectSwarmSecret {
 /**
  * Inspect a Swarm service.
  * Response: [SwarmService].
+ * 
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, labels, healthcheck, mounts).
  */
 export interface InspectSwarmService {
 	/** Id or name */
@@ -9639,6 +9689,10 @@ export interface InspectSwarmService {
 /**
  * Inspect a stack on the target Swarm.
  * Response: [SwarmStackLists].
+ * 
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer.
  */
 export interface InspectSwarmStack {
 	/** Id or name */
@@ -9650,6 +9704,11 @@ export interface InspectSwarmStack {
 /**
  * Inspect a Swarm task.
  * Response: [SwarmTask].
+ * 
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, labels, healthcheck, mounts).
  */
 export interface InspectSwarmTask {
 	/** Id or name */
@@ -9660,6 +9719,11 @@ export interface InspectSwarmTask {
 
 /**
  * Inspect a container volume on the server. Response: [Volume].
+ * 
+ * Needs the Inspect permission on the Server. For users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectContainer` masks it.
  * 
  * Pre v2.3.0, called `InspectDockerVolume`
  */
@@ -10482,6 +10546,11 @@ export interface ListGitProvidersFromConfig {
 
 /**
  * Get image history from the server. Response: [ListImageHistoryResponse].
+ * 
+ * Needs the Inspect permission on the Server. For users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectContainer` masks it.
  * 
  * Pre v2.3.0, called `ListDockerImageHistory`
  */

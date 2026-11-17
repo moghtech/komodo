@@ -277,8 +277,8 @@ pub fn inspect_stack_container() {}
 /// (environment, command, args, entrypoint, labels, healthcheck,
 /// mounts), as in the Stack's config. A keyword of the answer (eg. a
 /// container state) stays as it is, also when a secret has the same
-/// value: it is no secret. The Server's own inspect requests (the
-/// Inspect permission on the Server) are not masked.
+/// value: it is no secret. The Server's and the Swarm's own inspect
+/// requests mask the same way, by Write on the Server / Swarm.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -320,8 +320,8 @@ pub fn inspect_stack_swarm_service() {}
 /// (environment, command, args, entrypoint, labels, healthcheck,
 /// mounts), as in the Stack's config. A keyword of the answer (eg. a
 /// container state) stays as it is, also when a secret has the same
-/// value: it is no secret. The Server's own inspect requests (the
-/// Inspect permission on the Server) are not masked.
+/// value: it is no secret. The Server's and the Swarm's own inspect
+/// requests mask the same way, by Write on the Server / Swarm.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -355,6 +355,11 @@ pub fn inspect_stack_swarm_info() {}
 
 /// Inspect swarm info associated with a Stack.
 /// Response: [SwarmStack].
+///
+/// Needs the Inspect permission on the Stack. For users without
+/// Write on the Stack (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer, as
+/// `InspectStackSwarmService` masks it.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

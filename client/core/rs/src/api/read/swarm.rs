@@ -252,7 +252,9 @@ pub fn inspect_swarm() {}
 /// `JoinTokens`, which let a machine join the swarm (as a manager
 /// with the manager token), are only returned to admins and users
 /// with Write on the Swarm: for everyone else they are null, which
-/// says nothing about the swarm's tokens.
+/// says nothing about the swarm's tokens. For them, every secret
+/// Komodo knows is also masked as its `<NAME>` in every text of the
+/// answer.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -315,6 +317,10 @@ pub fn inspect_swarm_node() {}
 
 /// Inspect a Swarm node.
 /// Response: [SwarmNode].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -379,6 +385,11 @@ pub fn inspect_swarm_service() {}
 
 /// Inspect a Swarm service.
 /// Response: [SwarmService].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, labels, healthcheck, mounts).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -556,6 +567,11 @@ pub fn inspect_swarm_task() {}
 
 /// Inspect a Swarm task.
 /// Response: [SwarmTask].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, labels, healthcheck, mounts).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -620,6 +636,10 @@ pub fn inspect_swarm_secret() {}
 
 /// Inspect a Swarm secret.
 /// Response: [SwarmSecret].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -684,6 +704,11 @@ pub fn inspect_swarm_config() {}
 
 /// Inspect a config on the target Swarm.
 /// Response: [InspectSwarmConfigResponse].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer
+/// (its data and labels).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -748,6 +773,10 @@ pub fn inspect_swarm_stack() {}
 
 /// Inspect a stack on the target Swarm.
 /// Response: [SwarmStackLists].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

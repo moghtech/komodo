@@ -1414,4 +1414,67 @@ mod tests {
     let e = variant_error("ListDockerContainers", json!({})).await;
     assert_eq!(e.status, StatusCode::UNPROCESSABLE_ENTITY);
   }
+
+  /// Every request gated on the Inspect permission which answers what
+  /// Docker holds (a container, image, network, volume or Swarm
+  /// object) masks its answer for users without Write on the resource
+  /// the permission is on ([resource::contents::inspect_for_user]):
+  /// the environments hold the secrets interpolated. One answering
+  /// without the mask shows them to every user with Inspect, whatever
+  /// the other requests do, so a new request has to be added here.
+  #[test]
+  fn every_inspect_request_masks_its_answer() {
+    let mut masked = Vec::new();
+    for source in [
+      include_str!("docker.rs"),
+      include_str!("swarm.rs"),
+      include_str!("stack.rs"),
+      include_str!("deployment.rs"),
+      include_str!("../write/deployment.rs"),
+    ] {
+      for handler in source.split("\nimpl Resolve<").skip(1) {
+        // Up to the end of the impl block.
+        let handler = handler.split("\n}\n").next().unwrap();
+        if !handler.contains(".inspect()") {
+          continue;
+        }
+        let name = handler
+          .split_once(" for ")
+          .and_then(|(_, rest)| rest.split_whitespace().next())
+          .unwrap();
+        assert!(
+          handler.contains("contents::inspect_for_"),
+          "{name} needs the Inspect permission, but doesn't mask its answer"
+        );
+        masked.push(name);
+      }
+    }
+    assert_eq!(
+      masked,
+      [
+        // A Server's.
+        "InspectContainer",
+        "InspectNetwork",
+        "InspectImage",
+        "ListImageHistory",
+        "InspectVolume",
+        // A Swarm's.
+        "InspectSwarm",
+        "InspectSwarmNode",
+        "InspectSwarmService",
+        "InspectSwarmTask",
+        "InspectSwarmSecret",
+        "InspectSwarmConfig",
+        "InspectSwarmStack",
+        // A Stack's and a Deployment's.
+        "InspectStackContainer",
+        "InspectStackSwarmService",
+        "InspectStackSwarmInfo",
+        "InspectDeploymentContainer",
+        "InspectDeploymentSwarmService",
+        // Copies the container it inspects.
+        "CreateDeploymentFromContainer",
+      ]
+    );
+  }
 }

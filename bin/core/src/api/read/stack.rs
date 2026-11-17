@@ -579,15 +579,22 @@ impl Resolve<ReadArgs> for InspectStackSwarmInfo {
       );
     };
 
-    swarm_request(
+    let res = swarm_request(
       &swarm.config.server_ids,
       periphery_client::api::swarm::InspectSwarmStack {
         stack: stack.project_name(false),
       },
     )
     .await
-    .context("Failed to inspect stack info on swarm")
-    .map_err(Into::into)
+    .context("Failed to inspect stack info on swarm")?;
+
+    // Masked without Write, as the service inspect is.
+    Ok(
+      resource::contents::inspect_for_user::<Stack, _>(
+        res, user, &stack.id,
+      )
+      .await?,
+    )
   }
 }
 

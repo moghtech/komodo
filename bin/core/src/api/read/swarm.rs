@@ -195,15 +195,22 @@ impl Resolve<ReadArgs> for InspectSwarm {
       .as_ref()
       .cloned()
       .context("SwarmInspectInfo not available")?;
-    if !user.admin
-      && !join_tokens_visible(
+    // The join tokens, and the secrets Komodo knows in plaintext:
+    // for admins and users with Write on the Swarm.
+    let write = user.admin
+      || join_tokens_visible(
         &get_user_permission_on_resource::<Swarm>(user, &swarm.id)
           .await?,
-      )
-    {
+      );
+    if !write {
       inspect.join_tokens = None;
     }
-    Ok(inspect)
+    Ok(
+      resource::contents::inspect_for_access(
+        inspect, write, &mut None,
+      )
+      .await?,
+    )
   }
 }
 
@@ -251,14 +258,20 @@ impl Resolve<ReadArgs> for InspectSwarmNode {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    swarm_request(
+    let res = swarm_request(
       &swarm.config.server_ids,
       periphery_client::api::swarm::InspectSwarmNode {
         node: self.node,
       },
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    // Masked without Write on the Swarm.
+    Ok(
+      resource::contents::inspect_for_user::<Swarm, _>(
+        res, user, &swarm.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -294,14 +307,20 @@ impl Resolve<ReadArgs> for InspectSwarmService {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    swarm_request(
+    let res = swarm_request(
       &swarm.config.server_ids,
       periphery_client::api::swarm::InspectSwarmService {
         service: self.service,
       },
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    // Masked without Write on the Swarm.
+    Ok(
+      resource::contents::inspect_for_user::<Swarm, _>(
+        res, user, &swarm.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -396,14 +415,20 @@ impl Resolve<ReadArgs> for InspectSwarmTask {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    swarm_request(
+    let res = swarm_request(
       &swarm.config.server_ids,
       periphery_client::api::swarm::InspectSwarmTask {
         task: self.task,
       },
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    // Masked without Write on the Swarm.
+    Ok(
+      resource::contents::inspect_for_user::<Swarm, _>(
+        res, user, &swarm.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -439,14 +464,20 @@ impl Resolve<ReadArgs> for InspectSwarmSecret {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    swarm_request(
+    let res = swarm_request(
       &swarm.config.server_ids,
       periphery_client::api::swarm::InspectSwarmSecret {
         secret: self.secret,
       },
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    // Masked without Write on the Swarm.
+    Ok(
+      resource::contents::inspect_for_user::<Swarm, _>(
+        res, user, &swarm.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -482,14 +513,20 @@ impl Resolve<ReadArgs> for InspectSwarmConfig {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    swarm_request(
+    let res = swarm_request(
       &swarm.config.server_ids,
       periphery_client::api::swarm::InspectSwarmConfig {
         config: self.config,
       },
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    // Masked without Write on the Swarm.
+    Ok(
+      resource::contents::inspect_for_user::<Swarm, _>(
+        res, user, &swarm.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -525,14 +562,20 @@ impl Resolve<ReadArgs> for InspectSwarmStack {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    swarm_request(
+    let res = swarm_request(
       &swarm.config.server_ids,
       periphery_client::api::swarm::InspectSwarmStack {
         stack: self.stack,
       },
     )
-    .await
-    .map_err(Into::into)
+    .await?;
+    // Masked without Write on the Swarm.
+    Ok(
+      resource::contents::inspect_for_user::<Swarm, _>(
+        res, user, &swarm.id,
+      )
+      .await?,
+    )
   }
 }
 
