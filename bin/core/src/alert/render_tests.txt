@@ -327,6 +327,242 @@ CRITICAL 🚨
 [section mrkdwn]
 https://komodo.example.com/servers/server-id
 
+=== ServerDockerUnavailable | Ok, region ===
+--- ntfy, Pushover
+OK ✅ | Docker on web-1 (us-east-1) lists the containers again
+https://komodo.example.com/servers/server-id
+--- Discord
+OK ✅ | Docker on **web-1** (us-east-1) lists the containers **again**
+https://komodo.example.com/servers/server-id
+--- Slack text
+OK ✅ | Docker on *web-1* (us-east-1) lists the containers *again*
+--- Slack blocks
+[header plain_text]
+OK ✅
+[section mrkdwn]
+Docker on *web-1* (us-east-1) lists the containers *again*
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerDockerUnavailable | Critical, region, error ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Docker on web-1 (us-east-1) is unavailable ❌
+The states of its Stacks and Deployments are unknown
+https://komodo.example.com/servers/server-id
+error: Serror {
+    error: "Periphery failed to list the Docker containers",
+    trace: [
+        "Failed to list the Docker containers: error trying to connect: No such file or directory (os error 2)",
+    ],
+}
+--- Discord
+CRITICAL 🚨 | Docker on **web-1** (us-east-1) is **unavailable** ❌
+The states of its Stacks and Deployments are unknown
+https://komodo.example.com/servers/server-id
+**error**: Serror {
+    error: "Periphery failed to list the Docker containers",
+    trace: \[
+        "Failed to list the Docker containers: error trying to connect: No such file or directory \(os error 2\)",
+    \],
+}
+--- Slack text
+CRITICAL 🚨 | Docker on *web-1* (us-east-1) is *unavailable* ❌
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+Docker on *web-1* (us-east-1) is *unavailable* ❌
+The states of its Stacks and Deployments are unknown
+*error*: Serror {
+    error: "Periphery failed to list the Docker containers",
+    trace: [
+        "Failed to list the Docker containers: error trying to connect: No such file or directory (os error 2)",
+    ],
+}
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerDockerUnavailable | Critical, long error ===
+--- ntfy
+CRITICAL 🚨 | Docker on web-1 is unavailable ❌
+The states of its Stacks and Deployments are unknown
+https://komodo.example.com/servers/server-id
+error: Serror {
+    error: "Periphery failed to list the Docker containers",
+    trace: [
+        "1: the docker daemon did not answer the container list in time",
+        "2: the docker daemon did not answer the container list in time",
+        "3: the docker daemon did not answer the container list in time",
+        "4: the docker daemon did not answer the container list in time",
+        "5: the docker daemon did not answer the container list in time",
+        "6: the docker daemon did not answer the container list in time",
+        "7: the docker daemon did not answer the container list in time",
+        "8: the docker daemon did not answer the container list in time",
+        "9: the docker daemon did not answer the container list in time",
+        "10: the docker daemon did not answer the container list in time",
+        "11: the docker daemon did not answer the container list in time",
+        "12: the docker daemon did not answer the container list in time",
+        "13: the docker daemon did not answer the container list in time",
+        "14: the docker daemon did not answer the container list in time",
+        "15: the docker daemon did not answer the container list in time",
+        "16: the docker daemon did not answer the container list in time",
+        "17: the docker daemon did not answer the container list in time",
+        "18: the docker daemon did not answer the container list in time",
+        "19: the docker daemon did not answer the container list in time",
+        "20: the docker daemon did not answer the container list in time",
+        "21: the docker daemon did not answer the container list in time",
+        "22: the docker daemon did not answer the container list in time",
+        "23: the docker daemon did not answer the container list in time",
+        "24: the docker daemon did not answer the container list in time",
+        "25: the docker daemon did not answer the container list in time",
+        "26: the docker daemon did not answer the container list in time",
+        "27: the docker daemon did not answer the container list in time",
+        "28: the docker daemon did not answer the container list in time",
+        "29: the docker daemon did not answer the container list in time",
+        "30: the docker daemon did not answer the container list in time",
+        "31: the docker daemon did not answer the container list in time",
+        "32: the docker daemon did not answer the container list in time",
+        "33: the docker daemon did not answer the container list in time",
+        "34: the docker daemon did not answer the container list in time",
+        "35: the docker daemon did not answer the container list in time",
+        "36: the docker daemon did not answer the container list in time",
+        "37: the docker daemon did not answer the container list in time",
+        "38: the docker daemon did not answer the container list in time",
+        "39: the docker daemon did not answer the container list in time",
+        "40: the docker daemon did not answer the container list in time",
+        "41: the docker daemon did not answer the container list in time",
+        "42: the docker daemon did not answer the container list in time",
+        "43: the docker daemon did not answer the container list in time",
+        "44: the docker daemon did not answer the container list in time",
+        "45: the docker daemon did not answer the container list in time",
+        "46: the docker daemon did not answer the container list in time",
+        "47: the docker daemon did not answer the container list in time",
+        "48: the docker daemon did not answer the container list in time",
+        "49: the docker daemon did not answer the container list in time",
+        "50: the docker daemon did not answer the container list in time",
+        "51: the docker daemon did not answer the container list in time",
+        "52: the docker daemon did not…
+--- Pushover
+CRITICAL 🚨 | Docker on web-1 is unavailable ❌
+The states of its Stacks and Deployments are unknown
+https://komodo.example.com/servers/server-id
+error: Serror {
+    error: "Periphery failed to list the Docker containers",
+    trace: [
+        "1: the docker daemon did not answer the container list in time",
+        "2: the docker daemon did not answer the container list in time",
+        "3: the docker daemon did not answer the container list in time",
+        "4: the docker daemon did not answer the container list in time",
+        "5: the docker daemon did not answer the container list in time",
+        "6: the docker daemon did not answer the container list in time",
+        "7: the docker daemon did not answer the container list in time",
+        "8: the docker daemon did not answer the container list in time",
+        "9: the docker daemon did not answer the container list in time",
+        "10: the docker daemon did not answer the container list in time",
+        "11: the docker daemon did not answer t…
+--- Discord
+CRITICAL 🚨 | Docker on **web-1** is **unavailable** ❌
+The states of its Stacks and Deployments are unknown
+https://komodo.example.com/servers/server-id
+**error**: Serror {
+    error: "Periphery failed to list the Docker containers",
+    trace: \[
+        "1: the docker daemon did not answer the container list in time",
+        "2: the docker daemon did not answer the container list in time",
+        "3: the docker daemon did not answer the container list in time",
+        "4: the docker daemon did not answer the container list in time",
+        "5: the docker daemon did not answer the container list in time",
+        "6: the docker daemon did not answer the container list in time",
+        "7: the docker daemon did not answer the container list in time",
+        "8: the docker daemon did not answer the container list in time",
+        "9: the docker daemon did not answer the container list in time",
+        "10: the docker daemon did not answer the container list in time",
+        "11: the docker daemon did not answer the container list in time",
+        "12: the docker daemon did not answer the container list in time",
+        "13: the docker daemon did not answer the container list in time",
+        "14: the docker daemon did not answer the container list in time",
+        "15: the docker daemon did not answer the container list in time",
+        "16: the docker daemon did not answer the container list in time",
+        "17: the docker daemon did not answer the container list in time",
+        "18: the docker daemon did not answer the container list in time",
+        "19: the docker daemon did not answer the container list in time",
+        "20: the docker daemon did not answer the container list in time",
+        "21: the docker daemon did not answer the container list in time",
+        "22: the docker daemon did not answer the container list in time",
+        "23: the docker daemon did not answer the container list in time",
+        "24: the docker daemon did …
+--- Slack text
+CRITICAL 🚨 | Docker on *web-1* is *unavailable* ❌
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+Docker on *web-1* is *unavailable* ❌
+The states of its Stacks and Deployments are unknown
+*error*: Serror {
+    error: "Periphery failed to list the Docker containers",
+    trace: [
+        "1: the docker daemon did not answer the container list in time",
+        "2: the docker daemon did not answer the container list in time",
+        "3: the docker daemon did not answer the container list in time",
+        "4: the docker daemon did not answer the container list in time",
+        "5: the docker daemon did not answer the container list in time",
+        "6: the docker daemon did not answer the container list in time",
+        "7: the docker daemon did not answer the container list in time",
+        "8: the docker daemon did not answer the container list in time",
+        "9: the docker daemon did not answer the container list in time",
+        "10: the docker daemon did not answer the container list in time",
+        "11: the docker daemon did not answer the container list in time",
+        "12: the docker daemon did not answer the container list in time",
+        "13: the docker daemon did not answer the container list in time",
+        "14: the docker daemon did not answer the container list in time",
+        "15: the docker daemon did not answer the container list in time",
+        "16: the docker daemon did not answer the container list in time",
+        "17: the docker daemon did not answer the container list in time",
+        "18: the docker daemon did not answer the container list in time",
+        "19: the docker daemon did not answer the container list in time",
+        "20: the docker daemon did not answer the container list in time",
+        "21: the docker daemon did not answer the container list in time",
+        "22: the docker daemon did not answer the container list in time",
+        "23: the docker daemon did not answer the container list in time",
+        "24: the docker daemon did not answer the container list in time",
+        "25: the docker daemon did not answer the container list in time",
+        "26: the docker daemon did not answer the container list in time",
+        "27: the docker daemon did not answer the container list in time",
+        "28: the docker daemon did not answer the container list in time",
+        "29: the docker daemon did not answer the container list in time",
+        "30: the docker daemon did not answer the container list in time",
+        "31: the docker daemon did not answer the container list in time",
+        "32: the docker daemon did not answer the container list in time",
+        "33: the docker daemon did not answer the container list in time",
+        "34: the docker daemon did not answer the container list in time",
+        "35: the docker daemon did not answer the container list in time",
+        "36: the docker daemon did not answer the container list in time",
+        "37: the docker daemon did not answer the container list in time",
+        "38: the docker daemon did not answer the c…
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
+=== ServerDockerUnavailable | Critical, no region or error ===
+--- ntfy, Pushover
+CRITICAL 🚨 | Docker on web-1 is unavailable ❌
+The states of its Stacks and Deployments are unknown
+https://komodo.example.com/servers/server-id
+--- Discord
+CRITICAL 🚨 | Docker on **web-1** is **unavailable** ❌
+The states of its Stacks and Deployments are unknown
+https://komodo.example.com/servers/server-id
+--- Slack text
+CRITICAL 🚨 | Docker on *web-1* is *unavailable* ❌
+--- Slack blocks
+[header plain_text]
+CRITICAL 🚨
+[section mrkdwn]
+Docker on *web-1* is *unavailable* ❌
+The states of its Stacks and Deployments are unknown
+[section mrkdwn]
+https://komodo.example.com/servers/server-id
+
 === ServerVersionMismatch | Ok ===
 --- ntfy, Pushover
 OK ✅ | web-1 | Periphery version now matches Core version ✅

@@ -113,6 +113,13 @@ pub struct CachedServerStatus {
   pub docker: Option<DockerLists>,
   /// Store the error in reaching periphery
   pub err: Option<mogh_error::Serror>,
+  /// How many Stacks and Deployments on the Server (not in Swarm mode)
+  /// the status refresh left Unknown because Periphery answered
+  /// without Docker lists (its Docker didn't list the containers, or
+  /// it has no Docker client). 0 otherwise. The
+  /// ServerDockerUnavailable alert is about them: a Server with none
+  /// opens no alert.
+  pub docker_unknown: usize,
 }
 
 pub type ServerStatusCache =

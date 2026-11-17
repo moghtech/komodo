@@ -121,6 +121,38 @@ impl AlertContent {
         .link(link_to(ResourceTargetVariant::Server, id))
       }
 
+      AlertData::ServerDockerUnavailable {
+        id,
+        name,
+        region,
+        err,
+      } => {
+        let docker = text("Docker on ").bold(name);
+        let docker = match region {
+          Some(region) => docker.text(" (").text(region).text(")"),
+          None => docker,
+        };
+        match level {
+          SeverityLevel::Ok => AlertContent::with_level(
+            level,
+            docker.text(" lists the containers ").bold("again"),
+          ),
+          // Only ever Critical, a Warning reads the same.
+          SeverityLevel::Critical | SeverityLevel::Warning => {
+            AlertContent::with_level(
+              level,
+              docker.text(" is ").bold("unavailable").text(" ❌"),
+            )
+            .detail(text(
+              "The states of its Stacks and Deployments are unknown",
+            ))
+            .error(err.as_ref())
+          }
+        }
+        .level_header()
+        .link(link_to(ResourceTargetVariant::Server, id))
+      }
+
       AlertData::ServerVersionMismatch {
         id,
         name,

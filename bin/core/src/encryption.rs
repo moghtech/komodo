@@ -724,10 +724,19 @@ pub fn spawn_update_pass() {
   });
 }
 
+/// What an operator can do about Updates the database refused to
+/// write ([UpdatesRewrap::refused]). No request deletes Updates, so:
+/// on the database, or by the prune of `keep_updates_for_days`, which
+/// keeps the latest runs the resources read their state from.
+pub const REFUSED_UPDATES_WAY_OUT: &str = "Delete them on the database \
+  (eg. in mongosh: db.Update.deleteOne({ _id: ObjectId(\"<id>\") })), or let \
+  'keep_updates_for_days' prune them (it keeps the latest run of each resource)";
+
 /// The outcome of a background pass over the Updates
 /// ([spawn_update_pass]), as the lines to log: what was rewrapped
-/// from the `previous` keys (when there are any), and what was
-/// encrypted from plaintext.
+/// from the `previous` keys (when there are any; never "done" while
+/// an Update the database refused still needs one of them), what was
+/// encrypted from plaintext, and the Updates left as they are.
 fn update_pass_summary(
   report: &UpdatesRewrap,
   previous: &[KeyId],
@@ -735,6 +744,14 @@ fn update_pass_summary(
   let mut lines = Vec::new();
   if !previous.is_empty() {
     lines.push(match report.rewrapped_total() {
+      _ if report.refused_holding_previous > 0 => (
+        Level::WARN,
+        format!(
+          "Re-encrypting the Updates is not done: {} Update(s) which the database refused to write still hold texts encrypted with previous key id(s) {} (named below). Keep the previous key(s) until those Updates are gone",
+          report.refused_holding_previous,
+          ids_list(previous)
+        ),
+      ),
       0 => (
         Level::INFO,
         format!(
@@ -803,6 +820,16 @@ fn update_pass_summary(
       ),
     ));
   }
+  if report.refused > 0 {
+    lines.push((
+      Level::WARN,
+      format!(
+        "{} Update(s) were refused by the database and keep their texts as they are (in plaintext, or encrypted with a previous key): {}. {REFUSED_UPDATES_WAY_OUT}",
+        report.refused,
+        report.describe_refused()
+      ),
+    ));
+  }
   lines
 }
 
@@ -810,26 +837,42 @@ fn update_pass_summary(
 /// `old`) as far as the Updates go, given the pass of its prepare
 /// step from the previous keys (`pass`). Done, every text left under
 /// a previous key failed to open even with it (counted in the
-/// report), so no Update needs the key any more. Failed, the Updates
-/// may still need it: refused, saying what is pending.
+/// report), so no Update needs the key any more. Failed, or done
+/// with Updates the database refused to write (their texts still
+/// under a previous key), the Updates still need it: refused, saying
+/// what is pending, and for refused Updates which ones and what the
+/// operator can do about them.
 fn updates_allow_replacing_old(
   old: Option<KeyId>,
   previous: &[KeyId],
   pass: anyhow::Result<UpdatesRewrap>,
 ) -> anyhow::Result<UpdatesRewrap> {
-  pass.map_err(|e| {
-    let kept = old
-      .map(|old| {
-        format!(" The rotation would replace the key kept at '.old' (id {old}).")
-      })
-      .unwrap_or_default();
+  let kept = old
+    .map(|old| {
+      format!(
+        " The rotation would replace the key kept at '.old' (id {old})."
+      )
+    })
+    .unwrap_or_default();
+  let report = pass.map_err(|e| {
     anyhow!(
       "Updates may still hold texts encrypted with previous key id(s) {}, \
       and re-encrypting them under the current key failed: {e:#}.{kept} \
       Retry the rotation once the database is reachable.",
       ids_list(previous)
     )
-  })
+  })?;
+  if report.refused_holding_previous > 0 {
+    return Err(anyhow!(
+      "{} Update(s) hold texts encrypted with previous key id(s) {}, which \
+      the database refused to re-encrypt under the current key: {}.{kept} \
+      They need that key. {REFUSED_UPDATES_WAY_OUT}, then retry the rotation.",
+      report.refused_holding_previous,
+      ids_list(previous),
+      report.describe_refused()
+    ));
+  }
+  Ok(report)
 }
 
 // =================
@@ -870,7 +913,8 @@ fn updates_allow_replacing_old(
 ///    under K0 (the pass after the rotation to K1 was interrupted)
 ///    are rewrapped to K1 too: a text left under K0 then failed to
 ///    open even with it, so K0 is not needed for it either; a pass
-///    which fails refuses the rotation ([updates_allow_replacing_old]).
+///    which fails, or leaves an Update the database refused to write
+///    under K0, refuses the rotation ([updates_allow_replacing_old]).
 ///    Disk: `<path>`=K1, `.old`=K0. Values under K1.
 ///    Startup: as usual. Then, under the lock: check `<path>`
 ///    still holds K1, there is no `.next`, and `<path>` can be
@@ -2068,6 +2112,112 @@ mod tests {
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].0, Level::WARN);
     assert!(!lines[0].1.contains("more"), "{}", lines[0].1);
+
+    // Updates the database refused: named with their codes and what
+    // to do, and the rewrap is not "done" while one of them holds a
+    // text under the previous key (which may only go once it is).
+    let refused = refused_report(&ids[..2], 1);
+    let lines = update_pass_summary(&refused, &[old]);
+    let levels =
+      lines.iter().map(|(level, _)| *level).collect::<Vec<_>>();
+    assert_eq!(levels, [Level::WARN, Level::INFO, Level::WARN]);
+    assert!(
+      lines[0]
+        .1
+        .starts_with("Re-encrypting the Updates is not done"),
+      "{}",
+      lines[0].1
+    );
+    assert!(lines[0].1.contains(&old.to_string()), "{}", lines[0].1);
+    let named = &lines[2].1;
+    assert!(named.starts_with("2 Update(s) were refused"), "{named}");
+    for id in &ids[..2] {
+      assert!(
+        named.contains(&format!(
+          "{} (BSONObjectTooLarge 10334)",
+          id.to_hex()
+        )),
+        "{named}"
+      );
+    }
+    assert!(named.contains("deleteOne"), "{named}");
+    assert!(named.contains("keep_updates_for_days"), "{named}");
+    // Refused in plaintext only: the previous key isn't held back.
+    let lines =
+      update_pass_summary(&refused_report(&ids[..1], 0), &[old]);
+    assert_eq!(lines[0].0, Level::INFO);
+    assert!(lines[0].1.contains("done"), "{}", lines[0].1);
+  }
+
+  /// A pass's report with `ids` refused by the database, of which the
+  /// first `holding` still hold texts under a previous key.
+  fn refused_report(
+    ids: &[database::mungos::mongodb::bson::oid::ObjectId],
+    holding: usize,
+  ) -> UpdatesRewrap {
+    use database::encryption::updates::RefusedUpdate;
+    UpdatesRewrap {
+      documents: ids.len() as u64,
+      sealed: 3,
+      refused: ids.len() as u64,
+      refused_holding_previous: holding as u64,
+      refused_updates: ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| RefusedUpdate {
+          id: *id,
+          code: 10334,
+          code_name: String::from("BSONObjectTooLarge"),
+          holds_previous: index < holding,
+        })
+        .collect(),
+      ..Default::default()
+    }
+  }
+
+  /// K-A-1: Updates the database refused to re-encrypt, which still
+  /// hold texts under a previous key, keep the rotation from
+  /// replacing the key kept at `.old`: the refusal names them and
+  /// what the operator can do, rather than "retry".
+  #[test]
+  fn refused_updates_hold_the_kept_key() {
+    use database::mungos::mongodb::bson::oid::ObjectId;
+    let old = kid(&Key::generate());
+    let ids = (0..2).map(|_| ObjectId::new()).collect::<Vec<_>>();
+    let refused = updates_allow_replacing_old(
+      Some(old),
+      &[old],
+      Ok(refused_report(&ids, 2)),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+      refused.starts_with("2 Update(s) hold texts"),
+      "{refused}"
+    );
+    assert!(refused.contains(&old.to_string()), "{refused}");
+    for id in &ids {
+      assert!(refused.contains(&id.to_hex()), "{refused}");
+    }
+    assert!(
+      refused.contains("BSONObjectTooLarge 10334"),
+      "{refused}"
+    );
+    assert!(refused.contains("deleteOne"), "{refused}");
+    assert!(refused.contains("keep_updates_for_days"), "{refused}");
+    assert!(refused.contains("then retry the rotation"), "{refused}");
+    // Refused in plaintext only (not a pass of a rotation, but the
+    // rule holds): nothing under the kept key, it may go.
+    let report = refused_report(&ids, 0);
+    assert_eq!(
+      updates_allow_replacing_old(
+        Some(old),
+        &[old],
+        Ok(report.clone())
+      )
+      .unwrap(),
+      report
+    );
   }
 
   #[test]

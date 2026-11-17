@@ -266,6 +266,74 @@ fn cases() -> Vec<(&'static str, Alert)> {
       ),
     ),
     (
+      "ServerDockerUnavailable | Ok, region",
+      alert(
+        OK,
+        AlertData::ServerDockerUnavailable {
+          id: s("server-id"),
+          name: s("web-1"),
+          region: some("us-east-1"),
+          err: None,
+        },
+      ),
+    ),
+    (
+      "ServerDockerUnavailable | Critical, region, error",
+      alert(
+        CRITICAL,
+        AlertData::ServerDockerUnavailable {
+          id: s("server-id"),
+          name: s("web-1"),
+          region: some("us-east-1"),
+          err: Some(_Serror {
+            error: s(
+              "Periphery failed to list the Docker containers",
+            ),
+            trace: vec![s(
+              "Failed to list the Docker containers: error trying to connect: No such file or directory (os error 2)",
+            )],
+          }),
+        },
+      ),
+    ),
+    // Over every destination's limit: the error is cut short.
+    (
+      "ServerDockerUnavailable | Critical, long error",
+      alert(
+        CRITICAL,
+        AlertData::ServerDockerUnavailable {
+          id: s("server-id"),
+          name: s("web-1"),
+          region: None,
+          err: Some(_Serror {
+            error: s(
+              "Periphery failed to list the Docker containers",
+            ),
+            trace: (1..=80)
+              .map(|i| {
+                format!(
+                  "{i}: the docker daemon did not answer the container list in time"
+                )
+              })
+              .collect(),
+          }),
+        },
+      ),
+    ),
+    // Periphery has no Docker client: no error to show.
+    (
+      "ServerDockerUnavailable | Critical, no region or error",
+      alert(
+        CRITICAL,
+        AlertData::ServerDockerUnavailable {
+          id: s("server-id"),
+          name: s("web-1"),
+          region: None,
+          err: None,
+        },
+      ),
+    ),
+    (
       "ServerVersionMismatch | Ok",
       alert(
         OK,

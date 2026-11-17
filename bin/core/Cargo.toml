@@ -14,7 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 # local
-komodo_client = { workspace = true, features = ["core"] }
+# `cli`: the km config, whose keys Core's config files may hold too
+# (the km in Core's image reads them).
+komodo_client = { workspace = true, features = ["core", "cli"] }
 periphery_client.workspace = true
 mogh_validations.workspace = true
 interpolate.workspace = true
