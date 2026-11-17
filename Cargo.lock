@@ -308,9 +308,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aws-config"
-version = "1.13.2"
+version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16ec023cac0d0c0432e606a2d14f04eb70d09c71a739a406141e7be6b923ab95"
+checksum = "5a3a314ce5fe1e5bdfbc6495e5e1f9ad066d34e567b26c41864eef40c22bfe16"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
@@ -400,9 +400,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ec2"
-version = "1.281.0"
+version = "1.282.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1c27b3c86d94f475ebeb3726a3319674acb8cfdf08b1e5dc8c473711becf0de"
+checksum = "f813e08904260a9adf9250eefbd6c88c80a75f318cb31524af9255a4e39b12c6"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -426,9 +426,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sso"
-version = "1.121.0"
+version = "1.122.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8d414ba8f00c2b4b506893ded67827e63be88b5e6cce71b7c0ac8f96ce09bc5"
+checksum = "c2dd812c2090bec82fd410ac3fb37e72432c8830eb1293c19d49d1ebd4c30c0e"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -451,9 +451,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ssooidc"
-version = "1.123.0"
+version = "1.124.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db26187b124bcc637641f7963d5200c5ec2409ea5b7730dd7e014ef4e0ab6f19"
+checksum = "fba228d6f4566858501a057dd1febc225a0f7a22b6f66f1475e2445d72d40621"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -474,9 +474,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sts"
-version = "1.126.0"
+version = "1.127.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c667da7839295125cfe23280f798c07ba694a9fed191af804edb4bda09ac7f10"
+checksum = "35d50661cd8816b7f23a652391c5b6f3645fce499e62e8fc5b3ed4145c5248f7"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -500,9 +500,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sigv4"
-version = "1.6.5"
+version = "1.6.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57a4393e6addc3380632887b0998d06ad5f099ab5c478be0a3eeedecf8604161"
+checksum = "6c5aa04c533733a77879294f1854c27b3715cc50ea71756d1f6a958702b1a9fb"
 dependencies = [
  "aws-credential-types",
  "aws-smithy-http",
@@ -3712,9 +3712,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "11.1.0"
+version = "11.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ba1c58b43fa671b499975c29a38a2904db31bfbad58bcc7f8a5e314ca397179"
+checksum = "46922d6493990e28a1c228984385c36b89511811009d3b50017f979942bf5573"
 dependencies = [
  "anyhow",
  "mogh_error",
@@ -3726,7 +3726,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "strum 0.28.0",
- "typeshare",
+ "typeshare-annotation",
  "utoipa",
  "webauthn-rs-proto",
  "zeroize",
@@ -3734,9 +3734,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "11.1.0"
+version = "11.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17ae2c49c218ce654729a930f07255805e099bd14c06718e0c3e455d8f0698db"
+checksum = "6624043eedcb7161d01bcc7c2737e37451c20747c23244fc0c387a77164983b7"
 dependencies = [
  "anyhow",
  "axum",
@@ -3764,7 +3764,7 @@ dependencies = [
  "totp-rs",
  "tower-sessions",
  "tracing",
- "typeshare",
+ "typeshare-annotation",
  "urlencoding",
  "utoipa",
  "uuid",
@@ -3978,9 +3978,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_supporter"
-version = "5.0.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b813456ecc2830238f7dc2c8914943f3ffa04586e586f95fa029e1b879158bff"
+checksum = "6af5e18c22ca23e919cb1ea15b9122c63cad3363ee52eb53de496e925ffefa6f"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3998,7 +3998,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "typeshare",
+ "typeshare-annotation",
  "zeroize",
 ]
 

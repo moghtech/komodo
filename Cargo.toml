@@ -35,8 +35,8 @@ mogh_server = { version = "4.0.0", features = ["openapi"] }
 mogh_config = { version = "5.0.2", features = ["cicada"] }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
-mogh_auth_client = "11.1.0"
-mogh_auth_server = "11.1.0"
+mogh_auth_client = "11.1.1"
+mogh_auth_server = "11.1.1"
 mogh_secret_file = "2.0.0"
 mogh_validations = "2.0.0"
 mogh_encryption = "3.1.0"
@@ -44,7 +44,7 @@ mogh_env_parser = "1.1.0"
 mogh_rate_limit = "3.0.0"
 mogh_request_ip = "3.1.0"
 partial_derive2 = "0.5.0"
-mogh_supporter = "5.0.0"
+mogh_supporter = "5.0.1"
 mongo_indexed = "2.2.0"
 mogh_resolver = "2.0.1"
 toml_pretty = "2.0.0"
@@ -123,7 +123,7 @@ shlex = "2.0.1"
 # CLOUD
 aws-sdk-ec2 = { version = "1.281.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-credential-types = "1.3.1"
-aws-config = "1.13.2"
+aws-config = "1.13.3"
 
 ## CRON
 english-to-cron = "0.1.7"
