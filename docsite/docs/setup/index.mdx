@@ -21,7 +21,9 @@ There is an [**upgrade guide for FerretDB v2** available here](https://github.co
 
 ## First login
 
-Access the UI through your Komodo URL and sign up. **The first user to sign up automatically becomes an enabled super admin.** Users that sign up after this point are registered but disabled until an admin enables them on their user page, or `KOMODO_ENABLE_NEW_USERS=true` is set. See [Registration](./authentication.mdx#registration).
+The supplied `core.env` already creates the first user, see [Init admin](#init-admin). Log in with the configured `KOMODO_INIT_ADMIN_USERNAME` and `KOMODO_INIT_ADMIN_PASSWORD`.
+
+Without an init admin, access the UI through your Komodo URL and sign up. **The first user to sign up automatically becomes an enabled super admin.** Users that sign up after this point are registered but disabled until an admin enables them on their user page, or `KOMODO_ENABLE_NEW_USERS=true` is set. See [Registration](./authentication.mdx#registration).
 
 ### Init admin
 

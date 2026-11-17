@@ -17,6 +17,7 @@ Komodo supports three ways of providing the Dockerfile and build context:
 1. **Write in the UI** — define the Dockerfile contents directly in Komodo. Supports variable and secret interpolation.
 2. **Files on host** — point to an existing Dockerfile and build context already present on the builder machine. Set `files_on_host = true` and use `build_path` / `dockerfile_path` to specify the paths.
 3. **Git repo** — clone a repository containing the Dockerfile. This is the default mode. Configure `repo`, `branch`, and optionally `git_account` for private repos.
+
 ## Configuration
 
 ```toml
@@ -205,8 +206,6 @@ curl -sSL \
 """
 ```
 
-The builder's Periphery accepts inbound connections from Core on port `8120`. `--core-public-keys` makes it accept only your Core: Core's public key is on the Komodo **Settings** page. Without it, the builder trusts the first Core which connects, so the security group must let only Core reach port `8120`. See [Core's public key](setup/connect-servers.mdx#komodo-core-public-key).
-
 To create the AMI:
 
 1. Launch an EC2 instance and install Docker:
@@ -219,3 +218,5 @@ To create the AMI:
 3. Create a security group and ensure it allows inbound access on port **8120** from Komodo Core.
 
 The instance `user_data` will install the Periphery agent as the instance starts up, and Komodo Core will then connect and build the image.
+
+The builder's Periphery accepts inbound connections from Core on port `8120`. `--core-public-keys` makes it accept only your Core: Core's public key is on the Komodo **Settings** page. Without it, the builder trusts the first Core which connects, so the security group must let only Core reach port `8120`. After a Core key rotation (`RotateCoreKeys`), put Core's new public key in `user_data`. See [Komodo Core public key](setup/connect-servers.mdx#komodo-core-public-key).
