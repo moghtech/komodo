@@ -53,6 +53,8 @@ Some features are additionally gated behind a specific permission for that featu
   - **On Servers**: Covers container, image (and image history), network and volume inspect. Access to this api will expose all container environments on the given server, and can lead to secrets being leaked to unintended users if not protected. The image, network and volume pages still show their summary from the list data without it.
   - **On Swarms**: Covers inspecting the Swarm's nodes, services, tasks, configs and secrets. The swarm's join tokens are not included, they are only available to users with **Write** on the Swarm.
   - **On Stacks, Builds and Resource Syncs**: Needed to see the file contents on the resource's **Info** tab. Users with **Write** on the resource can still see them _without_ `Inspect`. `Inspect` or **Write** is also necessary to see the Update logs that show file contents.
+  - **On Stacks and Deployments**: Covers the inspect of their containers and Swarm services.
+  - For any users below **Write** on the resource (`Server`, `Swarm`, `Stack` or `Deployment`), every inspect masks the secrets known by Komodo as `<NAME>`. Other secrets written directly into an environment are not known to Komodo, and stay visible.
 - **`Terminal`**: User can access the associated resource's terminal.
   - If given on a `Server`, this allows server level terminal access, and all container exec priviledges (Including attached `Stacks` / `Deployments`).
   - If given on a `Stack` or `Deployment`, this allows container exec terminal (even without `Terminal` on `Server`).
