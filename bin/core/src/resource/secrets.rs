@@ -338,11 +338,17 @@ fn restore<C: Clone>(
   }
   let mut current = current.clone();
   let current = current_secrets(&mut current);
+  // A field can be listed more than once (eg. the contents of each of
+  // a Stack's config files): each is restored from the current value
+  // at the same position among those of its field.
+  let mut seen = Vec::new();
   for (field, value) in secrets {
+    let position = seen.iter().filter(|f| **f == field).count();
+    seen.push(field);
     if !is_redacted(value) {
       continue;
     }
-    match current.iter().find(|(f, _)| *f == field) {
+    match current.iter().filter(|(f, _)| *f == field).nth(position) {
       Some((_, current)) => value.clone_from(current),
       None => value.clear(),
     }
@@ -416,7 +422,9 @@ mod tests {
     procedure::{PartialProcedureConfig, Procedure, ProcedureConfig},
     repo::{PartialRepoConfig, Repo, RepoConfig},
     server::{Server, ServerConfig},
-    stack::{PartialStackConfig, Stack, StackConfig},
+    stack::{
+      PartialStackConfig, Stack, StackConfig, StackFileDependency,
+    },
     swarm::{Swarm, SwarmConfig},
     sync::{
       PartialResourceSyncConfig, ResourceSync, ResourceSyncConfig,
@@ -957,6 +965,22 @@ mod tests {
     };
     restore_redacted_config::<Stack>(&mut config, &current);
     assert_eq!(config.webhook_secret, format!("{REDACTED}\n"));
+
+    // Each of a Stack's config files gets its own contents back.
+    let file = |path: &str, contents: &str| StackFileDependency {
+      contents: contents.to_string(),
+      ..StackFileDependency::full_redeploy(path.to_string())
+    };
+    let current = StackConfig {
+      config_files: vec![file("a", "one"), file("b", "two")],
+      ..Default::default()
+    };
+    let mut config = StackConfig {
+      config_files: vec![file("a", REDACTED), file("b", REDACTED)],
+      ..Default::default()
+    };
+    restore_redacted_config::<Stack>(&mut config, &current);
+    assert_eq!(config.config_files, current.config_files);
   }
 
   #[test]

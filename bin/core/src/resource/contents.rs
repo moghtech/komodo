@@ -555,8 +555,8 @@ mod tests {
     repo::{PartialRepoConfig, Repo, RepoConfig},
     server::Server,
     stack::{
-      PartialStackConfig, Stack, StackConfig, StackInfo,
-      StackRemoteFileContents,
+      PartialStackConfig, Stack, StackConfig, StackFileDependency,
+      StackInfo, StackRemoteFileContents,
     },
     swarm::Swarm,
     sync::{
@@ -1744,7 +1744,16 @@ mod tests {
         config_fields_of::<Deployment>(&Default::default()),
         "Deployment",
       ),
-      (config_fields_of::<Stack>(&Default::default()), "Stack"),
+      (
+        // With a config file, whose contents are a field too.
+        config_fields_of::<Stack>(&StackConfig {
+          config_files: vec![StackFileDependency::full_redeploy(
+            String::from("config.yaml"),
+          )],
+          ..Default::default()
+        }),
+        "Stack",
+      ),
       (config_fields_of::<Repo>(&Default::default()), "Repo"),
       (config_fields_of::<Build>(&Default::default()), "Build"),
       (
