@@ -16,9 +16,12 @@
 //! - [updates]: the texts of the Updates, rewrapped by a rotation
 //!   ([updates::rewrap_updates]) and sealed from plaintext on each
 //!   start ([updates::seal_updates]).
+//! - [pin]: how both pin a value as read in a write's
+//!   compare-and-swap filter, small whatever the value's size.
 
 pub mod fields;
 mod format;
+pub mod pin;
 mod sweep;
 pub mod updates;
 

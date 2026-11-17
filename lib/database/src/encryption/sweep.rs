@@ -22,6 +22,7 @@ use crate::{
 use super::{
   fields::{self, FieldId},
   format::{Classified, EncryptionKeys, KeyId, classify},
+  pin::pin_into,
 };
 
 /// How a field's value is stored.
@@ -336,6 +337,16 @@ impl SealedField {
   /// Compare-and-swap filter: the document as read. Besides the
   /// value, the doc key and the fields `desired` reads, so a
   /// concurrent rename or secret toggle is a conflict too.
+  ///
+  /// A text, and an array of documents (the cached files, a
+  /// Resource Sync's pending view), is pinned by its parts
+  /// ([pin_into]): a long text by its head. These can be megabytes
+  /// (a Sync's files, a Stack's compose file), and the whole value in
+  /// the filter next to its sealed form in the `$set` made a command
+  /// over the 16 MiB + 16 KiB MongoDB 4.4 and 7.0 accept, which
+  /// failed the sweep (and with it Core's start, or the rotation).
+  /// The rest (the TOTP recovery codes, a passkey stored before
+  /// encryption) is short, and compared whole.
   fn cas_filter(
     &self,
     id: &Bson,
@@ -355,7 +366,15 @@ impl SealedField {
       let value = get_path(doc, key).cloned().unwrap_or(Bson::Null);
       filter.insert(key, value);
     }
-    filter.insert(self.field.path, old.clone());
+    match (self.shape, old) {
+      (Shape::Str | Shape::JsonOrStr, Bson::String(_))
+      | (Shape::DocArray { .. }, Bson::Array(_)) => {
+        pin_into(&mut filter, self.field.path, old)
+      }
+      _ => {
+        filter.insert(self.field.path, old.clone());
+      }
+    }
     filter
   }
 }
@@ -705,8 +724,9 @@ impl SweepReport {
 
 /// Bring the stored values of `fields` to their desired state
 /// under `keys` (see [plan_value]). Each changed document is
-/// written with a compare-and-swap on the values read, so a
-/// concurrent write wins and is counted as a conflict. Values
+/// written with a compare-and-swap on the values read (pinned small,
+/// see `SealedField::cas_filter`), so a concurrent write wins and is
+/// counted as a conflict. Values
 /// which fail to open, or are malformed, are reported and left
 /// as they are.
 ///
@@ -1629,5 +1649,180 @@ mod tests {
         "value": "v",
       }
     );
+  }
+
+  /// A long text, and an array of files, are pinned by their parts:
+  /// the filter stays small however large the value. Short values
+  /// and other shapes are compared whole, as before.
+  #[test]
+  fn cas_filter_pins_large_values_small() {
+    let field = |id| {
+      full_registry().into_iter().find(|f| f.field == id).unwrap()
+    };
+    let size = |doc: &Document| bson::to_vec(doc).unwrap().len();
+    let id = Bson::from("abc");
+    let compose =
+      "services:\n  app:\n    image: app\n".repeat(100_000);
+    let stack = field(fields::STACK_FILE_CONTENTS);
+    let doc =
+      doc! { "_id": "abc", "config": { "file_contents": &compose } };
+    let filter = stack.cas_filter(&id, &doc, &Bson::from(&compose));
+    assert!(size(&filter) < 1024, "{}", size(&filter));
+    assert!(
+      filter
+        .get_document("config.file_contents")
+        .unwrap()
+        .contains_key("$regex")
+    );
+    assert!(super::super::pin::filter_matches(&filter, &doc));
+
+    let files = Bson::Array(vec![
+      Bson::Document(doc! { "path": "a.toml", "contents": &compose }),
+      Bson::Document(doc! { "path": "b.toml", "contents": &compose }),
+    ]);
+    let sync = field(fields::RESOURCE_SYNC_REMOTE_CONTENTS);
+    let doc = doc! { "_id": "abc", "info": { "remote_contents": files.clone() } };
+    let filter = sync.cas_filter(&id, &doc, &files);
+    assert!(size(&filter) < 2048, "{}", size(&filter));
+    assert_eq!(
+      filter.get_document("info.remote_contents").unwrap(),
+      &doc! { "$size": 2_i64 }
+    );
+    assert!(super::super::pin::filter_matches(&filter, &doc));
+
+    // Short arrays of strings are compared whole.
+    let codes = field(fields::USER_TOTP_RECOVERY_CODES);
+    let value = Bson::Array(vec![Bson::from("a"), Bson::from("b")]);
+    let doc = doc! { "_id": "abc", "totp": { "recovery_codes": value.clone() } };
+    let filter = codes.cas_filter(&id, &doc, &value);
+    assert_eq!(filter.get(codes.field.path), Some(&value));
+  }
+
+  /// On a real MongoDB (a throwaway one at `KOMODO_TEST_MONGO_URI`):
+  /// the sweep seals, and a rotation's sweep rewraps, values of
+  /// megabytes (a Stack's compose file of 9 MiB, a Sync's files of
+  /// 8 MiB), which MongoDB 4.4 and 7.0 refused to write while the
+  /// filter held the whole value next to its sealed form.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn large_values_are_swept_on_mongodb() {
+    use crate::bson::oid::ObjectId;
+    let uri = std::env::var("KOMODO_TEST_MONGO_URI").expect(
+      "KOMODO_TEST_MONGO_URI: the throwaway MongoDB the ignored tests run against",
+    );
+    let db = mungos::mongodb::Client::with_uri_str(&uri)
+      .await
+      .unwrap()
+      .database("komodo_test_sweep_large");
+    db.drop().await.unwrap();
+    let client = Client::from_database(db.clone()).await.unwrap();
+    let mib = 1024 * 1024;
+    let line = "services:\n  app:\n    image: app\n";
+    let compose = line.repeat(9 * mib / line.len());
+    let file = line.repeat(4 * mib / line.len());
+    let (stack, sync) = (ObjectId::new(), ObjectId::new());
+    client
+      .stacks
+      .clone_with_type::<Document>()
+      .insert_one(doc! {
+        "_id": stack,
+        "name": "stack",
+        "config": { "file_contents": &compose },
+      })
+      .await
+      .unwrap();
+    client
+      .resource_syncs
+      .clone_with_type::<Document>()
+      .insert_one(doc! {
+        "_id": sync,
+        "name": "sync",
+        "info": { "remote_contents": [
+          { "path": "a.toml", "contents": &file },
+          { "path": "b.toml", "contents": &file },
+        ] },
+      })
+      .await
+      .unwrap();
+    let fields = contents_registry();
+    let read = async |keys: &EncryptionKeys| {
+      let stack_doc = client
+        .stacks
+        .clone_with_type::<Document>()
+        .find_one(doc! { "_id": stack })
+        .await
+        .unwrap()
+        .unwrap();
+      let sync_doc = client
+        .resource_syncs
+        .clone_with_type::<Document>()
+        .find_one(doc! { "_id": sync })
+        .await
+        .unwrap()
+        .unwrap();
+      let stored = get_path(&stack_doc, "config.file_contents")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+      let opened = keys
+        .open(
+          &stored,
+          &fields::STACK_FILE_CONTENTS.aad(&stack.to_hex()),
+        )
+        .unwrap()
+        .to_string();
+      let files = get_path(&sync_doc, "info.remote_contents")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+          let stored =
+            file.as_document().unwrap().get_str("contents").unwrap();
+          (
+            classify(stored),
+            keys
+              .open(
+                stored,
+                &fields::RESOURCE_SYNC_REMOTE_CONTENTS
+                  .aad(&sync.to_hex()),
+              )
+              .unwrap()
+              .to_string(),
+          )
+        })
+        .collect::<Vec<_>>();
+      (classify(&stored), opened, files)
+    };
+
+    // Sealed at the start under A.
+    let a = keys(1, &[]);
+    let report = sweep(&client, &fields, &a).await.unwrap();
+    assert_eq!(report.encrypted_total(), 3);
+    assert_eq!(report.conflicts_total(), 0);
+    let kid_a = a.current_id();
+    let (class, opened, files) = read(&a).await;
+    assert_eq!(class, Classified::Sealed(kid_a));
+    assert_eq!(opened, compose);
+    for (class, opened) in files {
+      assert_eq!(class, Classified::Sealed(kid_a));
+      assert_eq!(opened, file);
+    }
+
+    // A rotation to B rewraps them.
+    let b = keys(2, &[1]);
+    let report = sweep(&client, &fields, &b).await.unwrap();
+    assert_eq!(report.rotated_total(), 3);
+    assert_eq!(report.conflicts_total(), 0);
+    let only_b = keys(2, &[]);
+    let (class, opened, files) = read(&only_b).await;
+    assert_eq!(class, Classified::Sealed(only_b.current_id()));
+    assert_eq!(opened, compose);
+    for (class, opened) in files {
+      assert_eq!(class, Classified::Sealed(only_b.current_id()));
+      assert_eq!(opened, file);
+    }
+    db.drop().await.unwrap();
   }
 }
