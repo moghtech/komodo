@@ -1,12 +1,14 @@
 use std::{
   collections::HashMap,
   net::IpAddr,
+  str::FromStr,
   sync::{Arc, LazyLock},
   time::Duration,
 };
 
 use anyhow::anyhow;
 use axum::{Router, extract::Path, http::HeaderMap, routing::post};
+use database::mungos::mongodb::bson::oid::ObjectId;
 use komodo_client::entities::{
   action::Action, build::Build, procedure::Procedure, repo::Repo,
   resource::Resource, stack::Stack, sync::ResourceSync,
@@ -262,6 +264,13 @@ static WEBHOOK_RATE_LIMITER: LazyLock<Arc<KeyedRateLimiter<String>>> =
 /// the entries made up names add (they leave once their failures are
 /// out of the window, and the oldest go first past its
 /// `max_entries`).
+///
+/// An id is keyed in its one canonical form, found or not: the
+/// resource lookup ([crate::resource::get]) takes whatever parses as
+/// an ObjectId for an id, and that parse takes upper and lower case
+/// hex alike. Keyed as written, each spelling of one id (`65F0...`,
+/// `65f0...`, about 2^9 of them for a typical id) would reach the
+/// same resource and its secret with a budget of its own.
 fn webhook_key<R: CustomSecret>(id_or_name: &str) -> String {
   resource_key(R::cached(&all_resources_cache().load()), id_or_name)
 }
@@ -270,6 +279,13 @@ fn resource_key<C: Default, I: Default>(
   resources: &HashMap<String, Resource<C, I>>,
   id_or_name: &str,
 ) -> String {
+  // Read as the lookup reads it ([id_or_name_filter]): an ObjectId
+  // is an id, never a name (a resource name can't be one).
+  //
+  // [id_or_name_filter]: crate::helpers::query::id_or_name_filter
+  if let Ok(id) = ObjectId::from_str(id_or_name) {
+    return id.to_hex();
+  }
   if resources.contains_key(id_or_name) {
     return id_or_name.to_string();
   }
@@ -402,6 +418,60 @@ mod tests {
     assert_eq!(resource_key(&stacks, "db"), "b2");
     assert_eq!(resource_key(&stacks, "deleted"), "deleted");
     assert_eq!(resource_key(&stacks, " deleted "), "deleted");
+  }
+
+  /// Every spelling of an id is keyed as the id (K-B-1): the lookup
+  /// finds the resource by any case of its hex, so a budget per
+  /// spelling multiplied the guesses at its webhook secret. An
+  /// unknown id is keyed by its canonical form too.
+  #[tokio::test]
+  async fn every_spelling_of_an_id_spends_one_budget() {
+    let id = "65f0c0ffee65f0c0ffee65fb";
+    let upper = id.to_uppercase();
+    let mixed = "65F0c0FfEe65f0C0ffee65fB";
+    // The lookup reads every spelling as the one id.
+    for spelling in [upper.as_str(), mixed] {
+      assert_eq!(
+        crate::helpers::query::id_or_name_filter(spelling),
+        crate::helpers::query::id_or_name_filter(id),
+      );
+    }
+    let stacks =
+      HashMap::from([(String::from(id), stack(id, "web"))]);
+    for spelling in [id, upper.as_str(), mixed, "web"] {
+      assert_eq!(resource_key(&stacks, spelling), id, "{spelling}");
+    }
+    let unknown = "65f0c0ffee65f0c0ffee65fc";
+    assert_eq!(
+      resource_key(&stacks, &unknown.to_uppercase()),
+      unknown
+    );
+
+    // Spent under one spelling, the budget is spent for all.
+    let limiter: Arc<KeyedRateLimiter<String>> =
+      KeyedRateLimiter::new(false, 2, Duration::from_secs(60));
+    let guesser = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+    let bad_webhook = |id_or_name: &str| {
+      attempt(
+        &limiter,
+        guesser,
+        resource_key(&stacks, id_or_name),
+        false,
+      )
+    };
+    for _ in 0..2 {
+      assert_eq!(
+        bad_webhook(&upper).await,
+        Err(StatusCode::UNAUTHORIZED)
+      );
+    }
+    for spelling in [id, mixed, "web"] {
+      assert_eq!(
+        bad_webhook(spelling).await,
+        Err(StatusCode::TOO_MANY_REQUESTS),
+        "{spelling}"
+      );
+    }
   }
 
   /// One webhook attempt from `ip` counting under `key`, which

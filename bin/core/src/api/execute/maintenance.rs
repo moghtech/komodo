@@ -508,34 +508,13 @@ impl Resolve<ExecuteArgs> for RotateAllServerKeys {
         }
         _ => {}
       }
-      match rotate_server_keys(&server).await {
-        Ok(ServerKeyRotation::Rotated(_)) => {
-          let _ = write!(
-            &mut log,
-            "\nRotated keys for {} ✅",
-            bold(&server.name)
-          );
-        }
-        Ok(ServerKeyRotation::NotRotatable) => {
-          let _ = write!(
-            &mut log,
-            "\nSkipping {}: Private Key Given Inline ⚙️",
-            bold(&server.name)
-          );
-        }
-        Err(e) => {
-          update.push_error_log(
-            "Key Rotation Failure",
-            format_serror(
-              &e.context(format!(
-                "Failed to rotate {} keys",
-                bold(&server.name)
-              ))
-              .into(),
-            ),
-          );
-        }
-      }
+      let rotation = rotate_server_keys(&server).await;
+      record_server_key_rotation(
+        &mut update,
+        &mut log,
+        &server.name,
+        rotation,
+      );
     }
 
     update.push_simple_log("Rotate Server Keys", log);
@@ -543,6 +522,48 @@ impl Resolve<ExecuteArgs> for RotateAllServerKeys {
     update_update(update.clone()).await?;
 
     Ok(update)
+  }
+}
+
+/// Records how the rotation of the Server `name`'s keys went, in
+/// RotateAllServerKeys: a line of `log`, or an error log of `update`
+/// for a rotation which failed. A key which isn't rotated (given
+/// inline, or a key file Periphery can't rotate where it is, eg. a
+/// read-only secret mount) is a skip with why, never a failure: the
+/// daily "Rotate Server Keys" Procedure asks again every day.
+fn record_server_key_rotation(
+  update: &mut Update,
+  log: &mut String,
+  name: &str,
+  rotation: anyhow::Result<ServerKeyRotation>,
+) {
+  match rotation {
+    Ok(ServerKeyRotation::Rotated(_)) => {
+      let _ = write!(log, "\nRotated keys for {} ✅", bold(name));
+    }
+    Ok(ServerKeyRotation::NotRotatable) => {
+      let _ = write!(
+        log,
+        "\nSkipping {}: Private Key Given Inline ⚙️",
+        bold(name)
+      );
+    }
+    Ok(ServerKeyRotation::KeyFileNotRotatable(reason)) => {
+      let _ = write!(
+        log,
+        "\nSkipping {}: Key File Not Rotatable ⚙️ {reason}",
+        bold(name)
+      );
+    }
+    Err(e) => {
+      update.push_error_log(
+        "Key Rotation Failure",
+        format_serror(
+          &e.context(format!("Failed to rotate {} keys", bold(name)))
+            .into(),
+        ),
+      );
+    }
   }
 }
 
@@ -670,9 +691,7 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
         failed,
         abort_failed,
       } => {
-        let mut reasons = String::from(
-          "These Servers couldn't prepare the rotation, so Core keeps its key (nothing changed). A Periphery older than Core doesn't know the request: upgrade Core and Periphery together, or disable the Server for the rotation.",
-        );
+        let mut reasons = String::from(PREPARE_FAILED);
         for (server, e) in failed {
           let _ = write!(
             &mut reasons,
@@ -710,6 +729,12 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
   }
 }
 
+/// What an aborted Core key rotation says of the Servers which
+/// couldn't prepare it, before each one's error: the ways out which
+/// work. Core keeps its key, so there is no new key to add anywhere
+/// yet.
+const PREPARE_FAILED: &str = "These Servers couldn't prepare the rotation, so Core keeps its key (nothing changed). A Periphery older than Core doesn't know the request: upgrade it, or disable the Server for the rotation. A Periphery which pins Core's key inline in its config ('core_public_keys') can't take a next key: move its pin to a file, which rotations update (write Core's current public key to <root_directory>/keys/core.pub and remove 'core_public_keys', or set it to 'file:<path>'), or disable the Server for the rotation, then put Core's new key in its 'core_public_keys', restart its Periphery and enable the Server again.";
+
 /// The Update log naming the Servers a committed Core key rotation
 /// didn't reach (not reachable with `force`, or disabled), and what to
 /// do for each: their Peripheries still pin the previous Core key
@@ -720,7 +745,7 @@ fn not_reached_log(
   public_key: &str,
 ) -> String {
   let mut log = format!(
-    "{why}, so their Peripheries still pin the previous Core key and will refuse Core's new one. For each, put the new Core public key ({public_key}, also on the Settings page) in its Core public key file (by default <root_directory>/keys/core.pub, or the file its 'core_public_keys' names) and restart Periphery:"
+    "{why}, so their Peripheries still pin the previous Core key and will refuse Core's new one. For each, put the new Core public key ({public_key}, also on the Settings page) where its Periphery pins Core's key: its Core public key file (by default <root_directory>/keys/core.pub, or the file its 'core_public_keys' names), or 'core_public_keys' itself when it holds the key inline. Then restart Periphery, and enable a disabled Server again:"
   );
   for server in servers {
     let _ = write!(&mut log, "\n{}", bold(&server.name));
@@ -827,6 +852,27 @@ fn push_updates_rewrap_log(
       "Re-encrypt Updates",
       String::from("No Update text to re-encrypt."),
     ),
+    // Updates the database refused still need the previous key: said
+    // as a failed step, with which ones and what the operator can do
+    // (the next rotation refuses to replace the key until they are
+    // gone).
+    Ok(report) if report.refused_holding_previous > 0 => update
+      .push_error_log(
+        "Re-encrypt Updates",
+        format!(
+          "Re-encrypted under the new key: {}\
+          \nThe database refused to write {} Update(s), which still hold texts \
+          the previous key (id {}) opens: {}.\
+          \n{}. Keep {} until then: the next rotation refuses to replace it \
+          while they remain.",
+          describe_updates_rewrap(&report),
+          report.refused_holding_previous,
+          rotation.from,
+          report.describe_refused(),
+          encryption::REFUSED_UPDATES_WAY_OUT,
+          rotation.old_key_file.display(),
+        ),
+      ),
     Ok(report) => update.push_simple_log(
       "Re-encrypt Updates",
       format!(
@@ -1104,6 +1150,52 @@ mod tests {
     assert!(failed.stderr.contains("connection reset"));
     assert!(failed.stderr.contains("encryption.key.old"));
     assert!(failed.stderr.contains(&from.to_string()));
+
+    // K-A-1: Updates the database refused to write: a failed step
+    // naming them and the way out, the previous key kept.
+    let id = database::mungos::mongodb::bson::oid::ObjectId::new();
+    let refused = UpdatesRewrap {
+      documents: 3,
+      rewrapped: [(from, 8)].into(),
+      refused: 1,
+      refused_holding_previous: 1,
+      refused_updates: vec![
+        database::encryption::updates::RefusedUpdate {
+          id,
+          code: 10334,
+          code_name: String::from("BSONObjectTooLarge"),
+          holds_previous: true,
+        },
+      ],
+      ..Default::default()
+    };
+    push_updates_rewrap_log(&mut update, &report, Ok(refused));
+    let step = update.logs.last().unwrap();
+    assert!(!step.success);
+    assert!(
+      step.stderr.contains("8 texts of 3 Updates"),
+      "{}",
+      step.stderr
+    );
+    assert!(
+      step.stderr.contains(&format!(
+        "{} (BSONObjectTooLarge 10334)",
+        id.to_hex()
+      )),
+      "{}",
+      step.stderr
+    );
+    assert!(step.stderr.contains("deleteOne"), "{}", step.stderr);
+    assert!(
+      step.stderr.contains("encryption.key.old"),
+      "{}",
+      step.stderr
+    );
+    assert!(
+      step.stderr.contains(&from.to_string()),
+      "{}",
+      step.stderr
+    );
   }
 
   /// A Stack / Deployment whose Server or Swarm isn't in the phase's
@@ -1150,5 +1242,93 @@ mod tests {
       update.logs[0].stderr
     );
     assert_eq!(update.logs[1].stage, "Check Stack moved");
+  }
+
+  /// K-C-4: an aborted Core key rotation names the ways out which
+  /// work for a Periphery pinning Core's key inline (a `file:` pin,
+  /// or the Server disabled for the rotation), never a new key to add
+  /// (Core keeps its key). The Servers it didn't reach get the new
+  /// key in their pin file, or inline where they pin it inline.
+  #[test]
+  fn core_key_rotation_logs_name_the_ways_out() {
+    for says in [
+      "Core keeps its key",
+      "inline",
+      "<root_directory>/keys/core.pub",
+      "'file:<path>'",
+      "disable the Server for the rotation, then put Core's new key",
+      "enable the Server again",
+    ] {
+      assert!(PREPARE_FAILED.contains(says), "{says}");
+    }
+    assert!(!PREPARE_FAILED.contains("add the new key"));
+
+    let server = Server {
+      name: String::from("edge-1"),
+      ..Default::default()
+    };
+    let log =
+      not_reached_log("These Servers are disabled", &[&server], "K");
+    for says in [
+      "(K, also on the Settings page)",
+      "<root_directory>/keys/core.pub",
+      "'core_public_keys' itself when it holds the key inline",
+      "enable a disabled Server again",
+      "edge-1",
+    ] {
+      assert!(log.contains(says), "{log}");
+    }
+  }
+
+  /// K-C-1: in the rotation of all Servers' keys, a key file Periphery
+  /// can't rotate where it is is a skip line with why, as a key given
+  /// inline: the Update (and the daily Procedure) doesn't fail. Only
+  /// a rotation which failed does.
+  #[test]
+  fn key_files_which_cannot_be_rotated_are_skipped() {
+    let mut update = Update::default();
+    let mut log = String::new();
+    record_server_key_rotation(
+      &mut update,
+      &mut log,
+      "web-1",
+      Ok(ServerKeyRotation::KeyFileNotRotatable(String::from(
+        "Periphery can't write beside its key file",
+      ))),
+    );
+    record_server_key_rotation(
+      &mut update,
+      &mut log,
+      "web-2",
+      Ok(ServerKeyRotation::NotRotatable),
+    );
+    record_server_key_rotation(
+      &mut update,
+      &mut log,
+      "web-3",
+      Ok(ServerKeyRotation::Rotated(String::from("K"))),
+    );
+    assert!(update.logs.is_empty());
+    update.push_simple_log("Rotate Server Keys", log.clone());
+    update.finalize();
+    assert!(update.success);
+    assert!(
+      log.contains("Key File Not Rotatable ⚙️ Periphery can't write beside its key file"),
+      "{log}"
+    );
+    assert!(log.contains("Private Key Given Inline"), "{log}");
+
+    record_server_key_rotation(
+      &mut update,
+      &mut log,
+      "web-4",
+      Err(anyhow!("no response")),
+    );
+    assert_eq!(
+      update.logs.last().unwrap().stage,
+      "Key Rotation Failure"
+    );
+    update.finalize();
+    assert!(!update.success);
   }
 }

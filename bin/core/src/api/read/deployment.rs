@@ -345,14 +345,22 @@ impl Resolve<ReadArgs> for InspectDeploymentContainer {
 
     check_server_reachable(&server, "inspect container").await?;
 
-    periphery_client(&server)
+    let container = periphery_client(&server)
       .await?
       .request(InspectContainer {
         name: deployment.deployed_name().to_string(),
       })
       .await
-      .context("Failed to inspect container on server")
-      .map_err(Into::into)
+      .context("Failed to inspect container on server")?;
+    // The environment as deployed: masked without Write.
+    Ok(
+      resource::contents::inspect_for_user::<Deployment, _>(
+        container,
+        user,
+        &deployment.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -378,15 +386,23 @@ impl Resolve<ReadArgs> for InspectDeploymentSwarmService {
       );
     };
 
-    swarm_request(
+    let service = swarm_request(
       &swarm.config.server_ids,
       periphery_client::api::swarm::InspectSwarmService {
         service: deployment.deployed_name().to_string(),
       },
     )
     .await
-    .context("Failed to inspect service on swarm")
-    .map_err(Into::into)
+    .context("Failed to inspect service on swarm")?;
+    // The environment as deployed: masked without Write.
+    Ok(
+      resource::contents::inspect_for_user::<Deployment, _>(
+        service,
+        user,
+        &deployment.id,
+      )
+      .await?,
+    )
   }
 }
 

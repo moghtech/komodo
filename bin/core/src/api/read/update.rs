@@ -26,7 +26,9 @@ use crate::{
   helpers::{
     contents::{FileContentsAccess, target_file_contents_access},
     mask::SecretMasker,
-    query::{user_query_error, user_query_max_time},
+    query::{
+      check_update_query, user_query_error, user_query_max_time,
+    },
     status::{NotFoundContext as _, request_object_id},
     update::{UpdateListFields, find_update, mask_update_for_access},
   },
@@ -46,6 +48,13 @@ impl Resolve<ReadArgs> for ListUpdates {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<ListUpdatesResponse> {
+    // The texts GetUpdate masks for a non admin can't be matched on
+    // either: which Updates a query lists would tell what they hold.
+    if !user.admin
+      && let Some(query) = &self.query
+    {
+      check_update_query(query)?;
+    }
     let query = user_resource_target_query(user, self.query).await?;
 
     let updates = find_update_list_items(

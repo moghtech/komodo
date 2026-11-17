@@ -472,56 +472,42 @@ impl Resolve<ReadArgs> for ListSecrets {
       .collect::<HashSet<_>>();
 
     if let Some(target) = self.target {
-      let server_id = match target {
+      match target {
         ResourceTarget::Server(id) => {
-          get_check_permissions::<Server>(
+          let server = get_check_permissions::<Server>(
             &id,
             user,
             PermissionLevel::Read.into(),
           )
           .await?;
-          Some(id)
+          merge_server_secrets(&mut secrets, &server).await;
         }
-        ResourceTarget::Builder(id) => {
-          match get_check_permissions::<Builder>(
-            &id,
-            user,
-            PermissionLevel::Read.into(),
-          )
-          .await?
-          .config
-          {
-            BuilderConfig::Url(_) => None,
-            BuilderConfig::Server(config) => {
-              config.server_ids.first().cloned()
-            }
-            BuilderConfig::Aws(config) => {
-              secrets.extend(config.secrets);
-              None
+        ResourceTarget::Builder(id) => match get_check_permissions::<
+          Builder,
+        >(
+          &id,
+          user,
+          PermissionLevel::Read.into(),
+        )
+        .await?
+        .config
+        {
+          BuilderConfig::Url(_) => {}
+          BuilderConfig::Server(config) => {
+            if let Some(server_id) = config.server_ids.first() {
+              merge_secrets_for_server(&mut secrets, server_id).await;
             }
           }
-        }
+          BuilderConfig::Aws(config) => {
+            secrets.extend(config.secrets);
+          }
+        },
         _ => {
           return Err(
             anyhow!("target must be `Server` or `Builder`")
               .status_code(StatusCode::BAD_REQUEST),
           );
         }
-      };
-      if let Some(id) = server_id {
-        let server = resource::get_stored::<Server>(&id).await?;
-        let more =
-          reachable_periphery_client(&server, "list secrets")
-            .await?
-            .request(periphery_client::api::ListSecrets {})
-            .await
-            .with_context(|| {
-              format!(
-                "failed to get secrets from server {}",
-                server.name
-              )
-            })?;
-        secrets.extend(more);
       }
     }
 
@@ -544,13 +530,13 @@ impl Resolve<ReadArgs> for ListGitProvidersFromConfig {
     if let Some(target) = self.target {
       match target {
         ResourceTarget::Server(id) => {
-          get_check_permissions::<Server>(
+          let server = get_check_permissions::<Server>(
             &id,
             user,
             PermissionLevel::Read.into(),
           )
           .await?;
-          merge_git_providers_for_server(&mut providers, &id).await?;
+          merge_server_git_providers(&mut providers, &server).await;
         }
         ResourceTarget::Builder(id) => match get_check_permissions::<
           Builder,
@@ -569,7 +555,7 @@ impl Resolve<ReadArgs> for ListGitProvidersFromConfig {
                 &mut providers,
                 server_id,
               )
-              .await?;
+              .await;
             }
           }
           BuilderConfig::Aws(config) => {
@@ -672,14 +658,14 @@ impl Resolve<ReadArgs> for ListImageRegistriesFromConfig {
     if let Some(target) = self.target {
       match target {
         ResourceTarget::Server(id) => {
-          get_check_permissions::<Server>(
+          let server = get_check_permissions::<Server>(
             &id,
             user,
             PermissionLevel::Read.into(),
           )
           .await?;
-          merge_image_registries_for_server(&mut registries, &id)
-            .await?;
+          merge_server_image_registries(&mut registries, &server)
+            .await;
         }
         ResourceTarget::Builder(id) => {
           match get_check_permissions::<Builder>(
@@ -697,7 +683,7 @@ impl Resolve<ReadArgs> for ListImageRegistriesFromConfig {
                   &mut registries,
                   server_id,
                 )
-                .await?;
+                .await;
               }
             }
             BuilderConfig::Aws(config) => {
@@ -936,24 +922,88 @@ async fn list_active_global_auto_updates(
   .unwrap_or_default()
 }
 
+/// [merge_server_secrets] for the Server `server_id` (a Server
+/// Builder's first Server), which contributes nothing when it is
+/// gone either.
+async fn merge_secrets_for_server(
+  secrets: &mut HashSet<String>,
+  server_id: &str,
+) {
+  match resource::get_stored::<Server>(server_id).await {
+    Ok(server) => merge_server_secrets(secrets, &server).await,
+    Err(e) => debug!(
+      "Secrets of the Server {server_id} left out of the list | {e:#}"
+    ),
+  }
+}
+
+/// Adds the names of the secrets configured on the Periphery of
+/// `server` (a target the secret pickers name). Best effort, as for
+/// the accounts ([merge_server_git_providers]): a Server which can't
+/// be reached now contributes nothing, rather than failing the whole
+/// list, whose Core secrets need no Periphery.
+async fn merge_server_secrets(
+  secrets: &mut HashSet<String>,
+  server: &Server,
+) {
+  let more = async {
+    reachable_periphery_client(server, "list secrets")
+      .await?
+      .request(periphery_client::api::ListSecrets {})
+      .await
+  }
+  .await;
+  match more {
+    Ok(more) => secrets.extend(more),
+    Err(e) => debug!(
+      "Secrets of the Server {} left out of the list | {e:#}",
+      server.name
+    ),
+  }
+}
+
+/// [merge_server_git_providers] for the Server `server_id` (a Server
+/// Builder's first Server), which contributes nothing when it is
+/// gone either.
 async fn merge_git_providers_for_server(
   providers: &mut Vec<GitProvider>,
   server_id: &str,
-) -> mogh_error::Result<()> {
-  let server = resource::get_stored::<Server>(server_id).await?;
-  let more =
-    reachable_periphery_client(&server, "list git providers")
+) {
+  match resource::get_stored::<Server>(server_id).await {
+    Ok(server) => {
+      merge_server_git_providers(providers, &server).await
+    }
+    Err(e) => debug!(
+      "Git providers of the Server {server_id} left out of the list | {e:#}"
+    ),
+  }
+}
+
+/// Adds the git providers configured on the Periphery of `server` (a
+/// target the account selectors name). Best effort (K-D-1): a Server
+/// which can't be reached now (NotOk or Disabled, or failing the
+/// request) contributes nothing, rather than failing the whole list:
+/// the Core config and the stored accounts need no Periphery, and the
+/// selectors read only this list, so a resource on a Server which
+/// isn't connected yet could otherwise pick no account at all.
+async fn merge_server_git_providers(
+  providers: &mut Vec<GitProvider>,
+  server: &Server,
+) {
+  let more = async {
+    reachable_periphery_client(server, "list git providers")
       .await?
       .request(periphery_client::api::ListGitProviders {})
       .await
-      .with_context(|| {
-        format!(
-          "failed to get git providers from server {}",
-          server.name
-        )
-      })?;
-  merge_git_providers(providers, more);
-  Ok(())
+  }
+  .await;
+  match more {
+    Ok(more) => merge_git_providers(providers, more),
+    Err(e) => debug!(
+      "Git providers of the Server {} left out of the list | {e:#}",
+      server.name
+    ),
+  }
 }
 
 fn merge_git_providers(
@@ -1044,24 +1094,43 @@ fn push_account(
   }
 }
 
+/// [merge_server_image_registries] for the Server `server_id` (a
+/// Server Builder's first Server), which contributes nothing when it
+/// is gone either.
 async fn merge_image_registries_for_server(
   registries: &mut Vec<ImageRegistry>,
   server_id: &str,
-) -> mogh_error::Result<()> {
-  let server = resource::get_stored::<Server>(server_id).await?;
-  let more =
-    reachable_periphery_client(&server, "list image registries")
+) {
+  match resource::get_stored::<Server>(server_id).await {
+    Ok(server) => {
+      merge_server_image_registries(registries, &server).await
+    }
+    Err(e) => debug!(
+      "Image registries of the Server {server_id} left out of the list | {e:#}"
+    ),
+  }
+}
+
+/// [merge_server_git_providers] for the image registries: a Server
+/// which can't be reached now contributes nothing.
+async fn merge_server_image_registries(
+  registries: &mut Vec<ImageRegistry>,
+  server: &Server,
+) {
+  let more = async {
+    reachable_periphery_client(server, "list image registries")
       .await?
       .request(periphery_client::api::ListImageRegistries {})
       .await
-      .with_context(|| {
-        format!(
-          "failed to get docker registries from server {}",
-          server.name
-        )
-      })?;
-  merge_image_registries(registries, more);
-  Ok(())
+  }
+  .await;
+  match more {
+    Ok(more) => merge_image_registries(registries, more),
+    Err(e) => debug!(
+      "Image registries of the Server {} left out of the list | {e:#}",
+      server.name
+    ),
+  }
 }
 
 fn merge_image_registries(
@@ -1199,6 +1268,69 @@ mod tests {
         },
       ])
     );
+  }
+
+  /// A target Server which can't be reached (NotOk, also before its
+  /// first poll, or Disabled) adds nothing to the account lists and
+  /// fails nothing (K-D-1): the Core config's accounts stay listed
+  /// (and the stored ones, merged after), where the whole read failed
+  /// with the 409 of D-K15.
+  #[tokio::test]
+  async fn unreachable_target_servers_add_nothing() {
+    use crate::state::{CachedServerStatus, server_status_cache};
+    use komodo_client::entities::server::ServerState;
+
+    let config_providers = vec![GitProvider {
+      domain: String::from("github.com"),
+      https: true,
+      accounts: vec![account("alice", "config-token")],
+    }];
+    let config_registries = vec![ImageRegistry {
+      domain: String::from("docker.io"),
+      accounts: vec![account("alice", "config-token")],
+      organizations: Vec::new(),
+    }];
+    let server = |id: &str, enabled: bool| {
+      let mut server = Server {
+        id: format!("account-lists-{id}"),
+        name: id.to_string(),
+        ..Default::default()
+      };
+      server.config.enabled = enabled;
+      server
+    };
+    let down = server("down", true);
+    let off = server("off", false);
+    for (server, state) in
+      [(&down, ServerState::NotOk), (&off, ServerState::Disabled)]
+    {
+      server_status_cache()
+        .insert(
+          server.id.clone(),
+          CachedServerStatus {
+            id: server.id.clone(),
+            state,
+            ..Default::default()
+          }
+          .into(),
+        )
+        .await;
+    }
+    let unpolled = server("unpolled", true);
+
+    let core_secrets = HashSet::from([String::from("GITHUB_TOKEN")]);
+    for server in [&down, &off, &unpolled] {
+      let mut providers = config_providers.clone();
+      merge_server_git_providers(&mut providers, server).await;
+      assert_eq!(providers, config_providers, "{}", server.name);
+      let mut registries = config_registries.clone();
+      merge_server_image_registries(&mut registries, server).await;
+      assert_eq!(registries, config_registries, "{}", server.name);
+      // The secret pickers likewise keep Core's own secrets.
+      let mut secrets = core_secrets.clone();
+      merge_server_secrets(&mut secrets, server).await;
+      assert_eq!(secrets, core_secrets, "{}", server.name);
+    }
   }
 
   /// The `ListCommon*ExtraArgs` answers.

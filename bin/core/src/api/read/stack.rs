@@ -458,7 +458,13 @@ impl Resolve<ReadArgs> for InspectStackContainer {
       .await
       .context("Failed to inspect container on server")?;
 
-    Ok(res)
+    // The environment as deployed: masked without Write.
+    Ok(
+      resource::contents::inspect_for_user::<Stack, _>(
+        res, user, &stack.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -536,13 +542,19 @@ impl Resolve<ReadArgs> for InspectStackSwarmService {
     })
     .await?;
 
-    swarm_request(
+    let service = swarm_request(
       &swarm.config.server_ids,
       periphery_client::api::swarm::InspectSwarmService { service },
     )
     .await
-    .context("Failed to inspect service on swarm")
-    .map_err(Into::into)
+    .context("Failed to inspect service on swarm")?;
+    // The environment as deployed: masked without Write.
+    Ok(
+      resource::contents::inspect_for_user::<Stack, _>(
+        service, user, &stack.id,
+      )
+      .await?,
+    )
   }
 }
 

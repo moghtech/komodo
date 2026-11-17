@@ -344,25 +344,42 @@ impl Resolve<WriteArgs> for RotateServerKeys {
 
     let mut update =
       make_update(&server, Operation::UpdateServerKey, &args.user);
-    match rotation {
-      ServerKeyRotation::Rotated(public_key) => {
-        update.push_simple_log(
-          "Rotate Server Keys",
-          format!(
-            "Periphery switched to a new key pair, public key {}",
-            bold(&public_key)
-          ),
-        )
-      }
-      ServerKeyRotation::NotRotatable => update.push_simple_log(
-        "Rotate Server Keys",
-        "Periphery's private key is given inline (not a key file), so it isn't rotated. The public key is unchanged.",
-      ),
-    }
+    push_rotation_log(&mut update, rotation);
     update.finalize();
     update.id = add_update(update.clone()).await?;
 
     Ok(update)
+  }
+}
+
+/// The log of a rotation of one Server's keys (RotateServerKeys). A
+/// key file Periphery can't rotate where it is fails the Update with
+/// why: the user asked for this rotation, unlike the daily one of all
+/// Servers, which skips it.
+fn push_rotation_log(
+  update: &mut Update,
+  rotation: ServerKeyRotation,
+) {
+  match rotation {
+    ServerKeyRotation::Rotated(public_key) => update.push_simple_log(
+      "Rotate Server Keys",
+      format!(
+        "Periphery switched to a new key pair, public key {}",
+        bold(&public_key)
+      ),
+    ),
+    ServerKeyRotation::NotRotatable => update.push_simple_log(
+      "Rotate Server Keys",
+      "Periphery's private key is given inline (not a key file), so it isn't rotated. The public key is unchanged.",
+    ),
+    ServerKeyRotation::KeyFileNotRotatable(reason) => {
+      update.push_error_log(
+        "Rotate Server Keys",
+        format!(
+          "This Server's key can't be rotated: {reason}. Nothing changed, the public key is unchanged. The daily rotation of all Servers skips it (set 'auto_rotate_keys' off to leave it out)."
+        ),
+      )
+    }
   }
 }
 
@@ -414,5 +431,33 @@ mod tests {
       let e = normalize_public_key(given).err().unwrap();
       assert_eq!(e.status, StatusCode::BAD_REQUEST, "{given}");
     }
+  }
+
+  /// K-C-1: rotating one Server whose Periphery key file can't be
+  /// rotated where it is says so plainly, with why: a failed Update.
+  #[test]
+  fn a_key_file_which_cannot_be_rotated_fails_the_explicit_rotation()
+  {
+    let mut update = Update::default();
+    push_rotation_log(
+      &mut update,
+      ServerKeyRotation::KeyFileNotRotatable(String::from(
+        "Periphery's key file \"/run/secrets/periphery_key\" is a single file mount it can't write",
+      )),
+    );
+    update.finalize();
+    assert!(!update.success);
+    let log = &update.logs[0];
+    assert!(
+      log.stderr.contains("can't be rotated"),
+      "{}",
+      log.stderr
+    );
+    assert!(log.stderr.contains("/run/secrets/periphery_key"));
+
+    let mut update = Update::default();
+    push_rotation_log(&mut update, ServerKeyRotation::NotRotatable);
+    update.finalize();
+    assert!(update.success);
   }
 }
