@@ -140,7 +140,7 @@ pub struct RotateAllServerKeys {}
 #[utoipa::path(
   post,
   path = "/RotateCoreKeys",
-  description = "Rotates the Core private key and all Server public keys.",
+  description = "Rotates the Core private key, in two phases: every reachable Server's Periphery first accepts the next Core public key, then Core switches to it. Fails before anything changes while a Server is NotOk, unless `force`; a Server which can't take the next key aborts the rotation, and Core keeps its key.",
   request_body(content = RotateCoreKeys),
   responses(
     (status = 200, description = "The update", body = Update),

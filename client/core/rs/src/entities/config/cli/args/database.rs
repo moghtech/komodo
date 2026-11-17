@@ -46,9 +46,14 @@ pub enum DatabaseCommand {
     #[arg(long, short = 'y', default_value_t = false)]
     yes: bool,
   },
-  /// Prunes database backups if there are more complete ones than
-  /// the configured `max_backups` (KOMODO_CLI_MAX_BACKUPS). Only
-  /// touches backup folders (named like `2025-08-01_05-04-53`).
+  /// Prunes the backups folder by `max_backups`
+  /// (KOMODO_CLI_MAX_BACKUPS, `0` prunes nothing): keeps the newest
+  /// `max_backups` complete backups (once there are that many, every
+  /// backup folder older than them goes) and the newest `max_backups`
+  /// failed ones (older failed ones go). A backup made before v2.4
+  /// (marked neither complete nor failed) goes only once
+  /// `max_backups` complete backups are newer. Only touches backup
+  /// folders (named like `2025-08-01_05-04-53`).
   Prune {
     /// Optionally provide a specific backups folder.
     /// Default: `/backups`

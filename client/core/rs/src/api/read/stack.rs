@@ -259,7 +259,7 @@ pub type ListAllStackServicesResponse = Vec<StackService>;
 #[utoipa::path(
   post,
   path = "/InspectStackContainer",
-  description = "Inspect a docker container associated with a Stack.",
+  description = "Inspect a docker container associated with a Stack. Needs the Inspect permission; without Write on the Stack, the secrets Komodo knows are masked (`<NAME>`) in every text of the answer.",
   request_body(content = InspectStackContainer),
   responses(
     (status = 200, description = "The container", body = InspectStackContainerResponse),
@@ -269,6 +269,16 @@ pub fn inspect_stack_container() {}
 
 /// Inspect a docker container associated with a Stack.
 /// Response: [Container].
+///
+/// Needs the Inspect permission on the Stack. The answer holds the
+/// environment as deployed, with the secrets interpolated: for users
+/// without Write on the Stack (admins aside), every secret Komodo
+/// knows is masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, entrypoint, labels, healthcheck,
+/// mounts), as in the Stack's config. A keyword of the answer (eg. a
+/// container state) stays as it is, also when a secret has the same
+/// value: it is no secret. The Server's own inspect requests (the
+/// Inspect permission on the Server) are not masked.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -292,7 +302,7 @@ pub type InspectStackContainerResponse = Container;
 #[utoipa::path(
   post,
   path = "/InspectStackSwarmService",
-  description = "Inspect a swarm service associated with a Stack.",
+  description = "Inspect a swarm service associated with a Stack. Needs the Inspect permission; without Write on the Stack, the secrets Komodo knows are masked (`<NAME>`) in every text of the answer.",
   request_body(content = InspectStackSwarmService),
   responses(
     (status = 200, description = "The swarm service", body = InspectStackSwarmServiceResponse),
@@ -302,6 +312,16 @@ pub fn inspect_stack_swarm_service() {}
 
 /// Inspect a swarm service associated with a Stack.
 /// Response: [SwarmService].
+///
+/// Needs the Inspect permission on the Stack. The answer holds the
+/// environment as deployed, with the secrets interpolated: for users
+/// without Write on the Stack (admins aside), every secret Komodo
+/// knows is masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, entrypoint, labels, healthcheck,
+/// mounts), as in the Stack's config. A keyword of the answer (eg. a
+/// container state) stays as it is, also when a secret has the same
+/// value: it is no secret. The Server's own inspect requests (the
+/// Inspect permission on the Server) are not masked.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

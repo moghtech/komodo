@@ -610,7 +610,12 @@ export interface Update {
 	operator: string;
 	/** The target resource to which this update refers */
 	target: ResourceTarget;
-	/** Logs produced as the operation is performed */
+	/**
+	 * Logs produced as the operation is performed. Their texts are
+	 * masked for users without Write on the target, and some hidden
+	 * without the Inspect permission (see
+	 * [GetUpdate][crate::api::read::GetUpdate]).
+	 */
 	logs: Log[];
 	/** The time the operation completed. */
 	end_ts?: I64;
@@ -635,9 +640,17 @@ export interface Update {
 	commit_hash?: string;
 	/** Some unstructured, operation specific data. Not for general usage. */
 	other_data?: string;
-	/** If the update is for resource config update, give the previous toml contents */
+	/**
+	 * If the update is for resource config update, give the previous toml contents.
+	 * Masked for users without Write on the target (see
+	 * [GetUpdate][crate::api::read::GetUpdate]).
+	 */
 	prev_toml?: string;
-	/** If the update is for resource config update, give the current (at time of Update) toml contents */
+	/**
+	 * If the update is for resource config update, give the current (at time of Update) toml contents.
+	 * Masked for users without Write on the target (see
+	 * [GetUpdate][crate::api::read::GetUpdate]).
+	 */
 	current_toml?: string;
 }
 
@@ -1808,7 +1821,11 @@ export type AlertData =
 	/** The name of the alerter */
 	name: string;
 }}
-	/** A server could not be reached. */
+	/**
+	 * A swarm is not healthy: some of its nodes / tasks don't match
+	 * their desired state, all are down, or no manager could be
+	 * reached.
+	 */
 	| { type: "SwarmUnhealthy", data: {
 	/** The id of the swarm */
 	id: string;
@@ -1819,6 +1836,23 @@ export type AlertData =
 }}
 	/** A server could not be reached. */
 	| { type: "ServerUnreachable", data: {
+	/** The id of the server */
+	id: string;
+	/** The name of the server */
+	name: string;
+	/** The region of the server */
+	region?: string;
+	/** The error data */
+	err?: _Serror;
+}}
+	/**
+	 * A server's Periphery answers, but Docker on it doesn't list the
+	 * containers (the daemon is stopped or hangs, its socket can't be
+	 * reached, or Periphery has no Docker client), so the states of
+	 * the Stacks and Deployments on it are unknown. Only for a server
+	 * with at least one of them.
+	 */
+	| { type: "ServerDockerUnavailable", data: {
 	/** The id of the server */
 	id: string;
 	/** The name of the server */
@@ -2664,7 +2698,12 @@ export interface ServerConfig {
 	 * default: true
 	 */
 	stats_monitoring: boolean;
-	/** Whether to send alerts about the servers reachability */
+	/**
+	 * Whether to send alerts about the servers reachability: the
+	 * Periphery can't be reached (ServerUnreachable), or it answers but
+	 * Docker on it doesn't list the containers of the Stacks /
+	 * Deployments on it (ServerDockerUnavailable).
+	 */
 	send_unreachable_alerts: boolean;
 	/** Whether to send alerts about the servers CPU status */
 	send_cpu_alerts: boolean;
@@ -5505,9 +5544,10 @@ export interface ApiKey {
 	/** Name associated with the api key for management */
 	name: string;
 	/**
-	 * Whether the api key authenticates requests. A disabled key is
-	 * refused like an unknown one (`401`, uncounted by the auth rate
-	 * limit once its secret verified), and keeps its secret:
+	 * Whether the api key authenticates requests. A disabled (or
+	 * expired) key is refused like an unknown one (`401`), before its
+	 * secret is checked: uncounted by the auth rate limit whatever the
+	 * secret, and at no bcrypt cost. It keeps its secret:
 	 * `UpdateApiKey` enables it again.
 	 */
 	enabled: boolean;
@@ -5976,7 +6016,10 @@ export interface ServerListItemInfo {
 	external_address?: string;
 	/** Host public ip, if it could be resolved. */
 	public_ip?: string;
-	/** Whether server is configured to send disconnected alerts. */
+	/**
+	 * Whether server is configured to send disconnected alerts
+	 * (also Docker unavailable).
+	 */
 	send_unreachable_alerts: boolean;
 	/** Whether server is configured to send cpu alerts. */
 	send_cpu_alerts: boolean;
@@ -9314,6 +9357,15 @@ export interface GetTag {
 /**
  * Get all data for the target update.
  * Response: [Update].
+ * 
+ * The texts (`prev_toml`, `current_toml`, and each log's `command`,
+ * `stdout` and `stderr`) are a permission outcome: as stored for
+ * admins and users with Write on the Update's target, otherwise
+ * masked with the secrets Komodo knows (each shown as its `<NAME>`).
+ * Without the Inspect permission either, the output of the logs
+ * quoting file contents (a resolved compose config, a file or
+ * dockerfile written) reads "Hidden: needs Inspect on the <type>.".
+ * A user's own SendAlert Update is returned as stored.
  */
 export interface GetUpdate {
 	/** The update id. */
@@ -9405,6 +9457,16 @@ export interface InspectContainer {
 /**
  * Inspect the docker container associated with the Deployment.
  * Response: [Container].
+ * 
+ * Needs the Inspect permission on the Deployment. The answer holds the
+ * environment as deployed, with the secrets interpolated: for users
+ * without Write on the Deployment (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts), as in the Deployment's config. A keyword of the answer (eg. a
+ * container state) stays as it is, also when a secret has the same
+ * value: it is no secret. The Server's own inspect requests (the
+ * Inspect permission on the Server) are not masked.
  */
 export interface InspectDeploymentContainer {
 	/** Id or name */
@@ -9414,6 +9476,16 @@ export interface InspectDeploymentContainer {
 /**
  * Inspect the swarm service associated with the Deployment.
  * Response: [SwarmService].
+ * 
+ * Needs the Inspect permission on the Deployment. The answer holds the
+ * environment as deployed, with the secrets interpolated: for users
+ * without Write on the Deployment (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts), as in the Deployment's config. A keyword of the answer (eg. a
+ * container state) stays as it is, also when a secret has the same
+ * value: it is no secret. The Server's own inspect requests (the
+ * Inspect permission on the Server) are not masked.
  */
 export interface InspectDeploymentSwarmService {
 	/** Id or name */
@@ -9447,6 +9519,16 @@ export interface InspectNetwork {
 /**
  * Inspect a docker container associated with a Stack.
  * Response: [Container].
+ * 
+ * Needs the Inspect permission on the Stack. The answer holds the
+ * environment as deployed, with the secrets interpolated: for users
+ * without Write on the Stack (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts), as in the Stack's config. A keyword of the answer (eg. a
+ * container state) stays as it is, also when a secret has the same
+ * value: it is no secret. The Server's own inspect requests (the
+ * Inspect permission on the Server) are not masked.
  */
 export interface InspectStackContainer {
 	/** Id or name */
@@ -9467,6 +9549,16 @@ export interface InspectStackSwarmInfo {
 /**
  * Inspect a swarm service associated with a Stack.
  * Response: [SwarmService].
+ * 
+ * Needs the Inspect permission on the Stack. The answer holds the
+ * environment as deployed, with the secrets interpolated: for users
+ * without Write on the Stack (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts), as in the Stack's config. A keyword of the answer (eg. a
+ * container state) stays as it is, also when a secret has the same
+ * value: it is no secret. The Server's own inspect requests (the
+ * Inspect permission on the Server) are not masked.
  */
 export interface InspectStackSwarmService {
 	/** Id or name */
@@ -10365,7 +10457,8 @@ export interface ListGitProviderAccounts {
  * 
  * Includes:
  * - providers in core config
- * - providers on the optional Server or Builder
+ * - providers on the optional Server or Builder (none from a Server
+ * which can't be reached now: the rest is still listed)
  * - the stored accounts (Settings > Providers, `ListGitProviderAccounts`)
  * - providers configured on builds, repos, syncs
  */
@@ -10397,7 +10490,8 @@ export interface ListImageHistory {
  * 
  * Includes:
  * - registries in core config
- * - registries on the optional Server or Builder
+ * - registries on the optional Server or Builder (none from a
+ * Server which can't be reached now: the rest is still listed)
  * - the stored accounts (Settings > Providers, `ListImageRegistryAccounts`)
  * 
  * Pre v2.3.0, called `ListDockerRegistriesFromConfig`
@@ -10712,11 +10806,16 @@ export interface ListSchedules {
 /**
  * List the secret keys (not values) in the core configuration file.
  * Response: [ListSecretsResponse].
+ * 
+ * With a Server or Builder target, also the secret keys of that
+ * Periphery (or of the Builder's first Server, or an AWS Builder's).
+ * A Server which can't be reached now adds none: the rest is still
+ * listed.
  */
 export interface ListSecrets {
 	/**
 	 * Accepts an optional Server or Builder target to expand the core list with
-	 * providers available on that specific resource.
+	 * the secrets available on that specific resource.
 	 */
 	target?: ResourceTarget;
 }
@@ -11028,7 +11127,12 @@ export interface ListUpdates {
 	 * An optional mongo query to filter the updates.
 	 * For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
 	 * `$regex`, `$elemMatch`): operators evaluating expressions
-	 * (`$expr`, `$where`, `$function`...) are refused with `400`.
+	 * (`$expr`, `$where`, `$function`...) are refused with `400`. Nor
+	 * may it name the texts of the updates, which [GetUpdate] masks for
+	 * users without Write (`prev_toml`, `current_toml`, the `logs` as a
+	 * whole, a log's `command`, `stdout` or `stderr`): the logs can be
+	 * matched on `logs.stage`, `logs.success`, `logs.start_ts` and
+	 * `logs.end_ts` (also inside `$elemMatch`).
 	 */
 	query?: MongoDocument;
 	/**
@@ -12252,8 +12356,9 @@ export interface UpdateAlerter {
  * or not.
  * 
  * A disabled key is refused (`401`) like an unknown one, though
- * not counted against the client's auth rate limit (its secret
- * verified: no guess), and a connection opened with it (a terminal,
+ * before its secret is checked (no bcrypt) and not counted against
+ * the client's auth rate limit, whatever the secret (the key id is
+ * no guess), and a connection opened with it (a terminal,
  * the update stream) closes; enabling it brings it back, with the
  * same key and secret. Enabling a key again, or a whitelist letting
  * in addresses the stored one does not, needs, from a login

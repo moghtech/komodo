@@ -66,7 +66,8 @@ pub struct ServerListItemInfo {
   pub external_address: Option<String>,
   /// Host public ip, if it could be resolved.
   pub public_ip: Option<String>,
-  /// Whether server is configured to send disconnected alerts.
+  /// Whether server is configured to send disconnected alerts
+  /// (also Docker unavailable).
   pub send_unreachable_alerts: bool,
   /// Whether server is configured to send cpu alerts.
   pub send_cpu_alerts: bool,
@@ -211,7 +212,10 @@ pub struct ServerConfig {
   #[partial_default(default_stats_monitoring())]
   pub stats_monitoring: bool,
 
-  /// Whether to send alerts about the servers reachability
+  /// Whether to send alerts about the servers reachability: the
+  /// Periphery can't be reached (ServerUnreachable), or it answers but
+  /// Docker on it doesn't list the containers of the Stacks /
+  /// Deployments on it (ServerDockerUnavailable).
   #[serde(default = "default_send_alerts")]
   #[builder(default = "default_send_alerts()")]
   #[partial_default(default_send_alerts())]

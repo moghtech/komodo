@@ -91,7 +91,9 @@ pub enum AlertData {
     name: String,
   },
 
-  /// A server could not be reached.
+  /// A swarm is not healthy: some of its nodes / tasks don't match
+  /// their desired state, all are down, or no manager could be
+  /// reached.
   SwarmUnhealthy {
     /// The id of the swarm
     id: String,
@@ -103,6 +105,22 @@ pub enum AlertData {
 
   /// A server could not be reached.
   ServerUnreachable {
+    /// The id of the server
+    id: String,
+    /// The name of the server
+    name: String,
+    /// The region of the server
+    region: Option<String>,
+    /// The error data
+    err: Option<_Serror>,
+  },
+
+  /// A server's Periphery answers, but Docker on it doesn't list the
+  /// containers (the daemon is stopped or hangs, its socket can't be
+  /// reached, or Periphery has no Docker client), so the states of
+  /// the Stacks and Deployments on it are unknown. Only for a server
+  /// with at least one of them.
+  ServerDockerUnavailable {
     /// The id of the server
     id: String,
     /// The name of the server

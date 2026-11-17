@@ -180,7 +180,8 @@ pub fn list_git_providers_from_config() {}
 ///
 /// Includes:
 ///   - providers in core config
-///   - providers on the optional Server or Builder
+///   - providers on the optional Server or Builder (none from a Server
+///     which can't be reached now: the rest is still listed)
 ///   - the stored accounts (Settings > Providers, `ListGitProviderAccounts`)
 ///   - providers configured on builds, repos, syncs
 #[typeshare]
@@ -221,7 +222,8 @@ pub fn list_image_registries_from_config() {}
 ///
 /// Includes:
 ///   - registries in core config
-///   - registries on the optional Server or Builder
+///   - registries on the optional Server or Builder (none from a
+///     Server which can't be reached now: the rest is still listed)
 ///   - the stored accounts (Settings > Providers, `ListImageRegistryAccounts`)
 ///
 /// Pre v2.3.0, called `ListDockerRegistriesFromConfig`
@@ -258,6 +260,11 @@ pub fn list_secrets() {}
 
 /// List the secret keys (not values) in the core configuration file.
 /// Response: [ListSecretsResponse].
+///
+/// With a Server or Builder target, also the secret keys of that
+/// Periphery (or of the Builder's first Server, or an AWS Builder's).
+/// A Server which can't be reached now adds none: the rest is still
+/// listed.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -266,7 +273,7 @@ pub fn list_secrets() {}
 #[error(mogh_error::Error)]
 pub struct ListSecrets {
   /// Accepts an optional Server or Builder target to expand the core list with
-  /// providers available on that specific resource.
+  /// the secrets available on that specific resource.
   pub target: Option<ResourceTarget>,
 }
 

@@ -26,9 +26,10 @@ pub struct ApiKey {
   /// Name associated with the api key for management
   pub name: String,
 
-  /// Whether the api key authenticates requests. A disabled key is
-  /// refused like an unknown one (`401`, uncounted by the auth rate
-  /// limit once its secret verified), and keeps its secret:
+  /// Whether the api key authenticates requests. A disabled (or
+  /// expired) key is refused like an unknown one (`401`), before its
+  /// secret is checked: uncounted by the auth rate limit whatever the
+  /// secret, and at no bcrypt cost. It keeps its secret:
   /// `UpdateApiKey` enables it again.
   #[serde(default = "default_true")]
   pub enabled: bool,

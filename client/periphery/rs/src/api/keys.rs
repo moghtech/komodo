@@ -27,9 +27,16 @@ pub struct BeginPrivateKeyRotationResponse {
   /// The public key Periphery logs in with until the commit.
   pub public_key: String,
   /// The public key Periphery switches to on the commit. The same as
-  /// `public_key` when Periphery's private key isn't a key file
-  /// (given inline), which isn't rotated.
+  /// `public_key` when Periphery's key isn't rotated: a private key
+  /// given inline (not a key file), or a key file which can't be
+  /// rotated where it is (`not_rotatable`).
   pub next_public_key: String,
+  /// Why Periphery's key file can't be rotated where it is, when it
+  /// can't: eg. it is in a read-only directory (a docker / kubernetes
+  /// secret), or it is a single file mount Periphery can't write.
+  /// Nothing was written; Core skips the Server.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub not_rotatable: Option<String>,
 }
 
 /// Switches Periphery to the next key of [BeginPrivateKeyRotation],
@@ -37,11 +44,22 @@ pub struct BeginPrivateKeyRotationResponse {
 /// then on. Committing the key Periphery already uses succeeds (a
 /// commit whose response didn't arrive), any other key is refused.
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
-#[response(NoData)]
+#[response(CommitPrivateKeyRotationResponse)]
 #[error(anyhow::Error)]
 pub struct CommitPrivateKeyRotation {
   /// The next public key, as [BeginPrivateKeyRotation] returned it.
   pub public_key: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommitPrivateKeyRotationResponse {
+  /// Set when Periphery couldn't put the next key in place of its
+  /// key file (one which only shows at the switch, eg. a read-only
+  /// single file mount): it aborted the rotation (the next key is
+  /// gone), and keeps logging in with its current key. Core drops the
+  /// next key it stored. Says why.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub aborted: Option<String>,
 }
 
 //
