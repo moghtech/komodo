@@ -7,15 +7,16 @@ import {
 import { notifications } from "@mantine/notifications";
 import { ReactNode, useState } from "react";
 import { useFullBuild } from ".";
-import { fmtDuration, Section } from "mogh_ui";
+import { Section } from "mogh_ui";
 import { Code, Group, Stack, Text } from "@mantine/core";
-import { Clock } from "lucide-react";
 import { DEFAULT_BUILD_DOCKERFILE_CONTENTS } from "./config";
 import UpdateLog from "@/components/update-log";
 import { CopyButton } from "mogh_ui";
 import { RemoteFileCard, RemoteFileErrorCard } from "../remote-file";
 import { MonacoEditor } from "@/components/monaco-editor";
 import { builtDockerfileView } from "@/lib/build-info";
+import { Types } from "komodo_client";
+import LogDuration from "@/components/updates/log-duration";
 
 export default function BuildInfo({
   id,
@@ -150,8 +151,10 @@ export default function BuildInfo({
                   Stage {i + 1} of {lastBuild.logs.length}
                 </Text>
                 <Text>|</Text>
-                <Clock size="1rem" />
-                {fmtDuration(log.start_ts, log.end_ts)}
+                <LogDuration
+                  log={log}
+                  inProgress={lastBuild.status !== Types.UpdateStatus.Complete}
+                />
               </Group>
             }
             gap="xs"
