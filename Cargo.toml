@@ -32,7 +32,7 @@ git = { path = "lib/git" }
 slack = { version = "2.1.0", package = "slack_client_rs", default-features = false, features = ["rustls"] }
 mogh_logger = { version = "2.1.0", default-features = false }
 mogh_server = { version = "4.0.0", features = ["openapi"] }
-mogh_config = { version = "5.0.2", features = ["cicada"] }
+mogh_config = { version = "5.0.3", features = ["cicada"] }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
 mogh_auth_client = "11.1.1"
@@ -140,8 +140,8 @@ derive_builder = "0.20.2"
 comfy-table = "8.0.1"
 wildcard = "0.3.0"
 colored = "3.1.1"
-bytes = "1.12.1"
-regex = "1.13.1"
+bytes = "1.12.2"
+regex = "1.13.2"
 
 [profile.release]
 strip = "debuginfo"
