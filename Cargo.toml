@@ -32,7 +32,7 @@ git = { path = "lib/git" }
 slack = { version = "2.1.0", package = "slack_client_rs", default-features = false, features = ["rustls"] }
 mogh_logger = { version = "2.1.0", default-features = false }
 mogh_server = { version = "4.0.0", features = ["openapi"] }
-mogh_config = { version = "5.0.3", features = ["cicada"] }
+mogh_config = { version = "5.0.4", features = ["cicada"] }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
 mogh_auth_client = "11.1.1"
@@ -58,7 +58,7 @@ svi = "1.2.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "form", "query", "rustls"] }
 tokio-util = { version = "0.7.20", features = ["io", "codec"] }
 tokio = { version = "1.54.1", features = ["full"] }
-pin-project-lite = "0.2.17"
+pin-project-lite = "0.2.18"
 futures-util = "0.3.34"
 arc-swap = "1.9.5"
 
