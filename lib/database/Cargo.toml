@@ -15,6 +15,7 @@ mungos.workspace = true
 mogh_encryption.workspace = true
 # external
 async-compression.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
 tokio-util.workspace = true

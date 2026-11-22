@@ -145,38 +145,38 @@ pub const ACTION_FILE_CONTENTS: FieldId =
 /// the TOML of a resource before and after a config change, and each
 /// log's command and output (eg. a create's config, the `docker run`
 /// command line with the environment, a deploy's resolved compose
-/// config, a written file). Sealed where Core writes Updates, bound to
-/// the Update's id, and opened where it reads them back; an Update
-/// written before 2.4 (or a log pushed without sealing) reads as it is
-/// stored, until the pass of the next start seals it.
+/// config, a written file). Core seals them together where it writes
+/// an Update, in one envelope bound to the Update's id and stored at
+/// `sealed` ([crate::encryption::updates]), and leaves their own
+/// places empty; where it reads an Update back, it opens them into
+/// their places.
 ///
 /// Unlike the fields of the registries, they are not swept (the
 /// collection grows without bound). Passes of their own go over them
 /// in batches ([crate::encryption::updates]): a key rotation rewraps
 /// the ones under the previous keys, so an Update never needs a key
-/// which is discarded, and each start of Core seals the plaintext
-/// ones in the background. Only one tampered with, or sealed under a
-/// key which was lost, shows its texts as stored.
+/// which is discarded, and each start of Core seals the texts which
+/// are stored in their own places in the background (the Updates
+/// written before 2.4, a log pushed without sealing). Only an Update
+/// tampered with, or sealed under a key which was lost, doesn't show
+/// its texts.
+pub const UPDATE_SEALED: FieldId = FieldId::new("Update", "sealed");
+
+/// The places of the texts of an Update ([UPDATE_SEALED]), which they
+/// were sealed in one by one by the development builds of 2.4, each
+/// bound to its field (and the Update's id). Such a text reads through
+/// its field, until the pass of a start seals it with the others.
 pub const UPDATE_PREV_TOML: FieldId =
   FieldId::new("Update", "prev_toml");
 pub const UPDATE_CURRENT_TOML: FieldId =
   FieldId::new("Update", "current_toml");
-/// The log fields are sealed per log: `logs.<field>` of each.
+/// The log fields: `logs.<field>` of each log.
 pub const UPDATE_LOG_COMMAND: FieldId =
   FieldId::new("Update", "logs.command");
 pub const UPDATE_LOG_STDOUT: FieldId =
   FieldId::new("Update", "logs.stdout");
 pub const UPDATE_LOG_STDERR: FieldId =
   FieldId::new("Update", "logs.stderr");
-
-/// Every sealed field of an Update (see [UPDATE_PREV_TOML]).
-pub const UPDATE_FIELDS: [FieldId; 5] = [
-  UPDATE_PREV_TOML,
-  UPDATE_CURRENT_TOML,
-  UPDATE_LOG_COMMAND,
-  UPDATE_LOG_STDOUT,
-  UPDATE_LOG_STDERR,
-];
 
 #[cfg(test)]
 mod tests {

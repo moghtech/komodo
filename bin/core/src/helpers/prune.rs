@@ -154,8 +154,7 @@ async fn prune_login_records() -> anyhow::Result<()> {
 /// ([crate::encryption::spawn_update_pass]): the Updates which
 /// `keep_updates_for_days` prunes are deleted now rather than at the
 /// next daily cycle. So the history of an install upgraded from
-/// before 2.4, which takes several times the disk space once it is
-/// encrypted, is not encrypted only to be deleted.
+/// before 2.4 is not encrypted only to be deleted.
 pub async fn prune_updates_on_startup() {
   if let Err(e) = prune_updates().await {
     error!("error in pruning updates | {e:#}");

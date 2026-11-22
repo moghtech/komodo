@@ -27,10 +27,6 @@ By default, the key is a file in the `keys` volume on the Core host (`/config/ke
 
 Values stored before the **v2.4** upgrade are **encrypted automatically on startup**. Komodo encrypts the Update history in the background after it starts, and the Core log shows when this is done.
 
-:::info
-Encrypted text does not compress. The Update history can use about four times more disk space on the database than it did before **v2.4**. To limit it, set `keep_updates_for_days` (`KOMODO_KEEP_UPDATES_FOR_DAYS`). Komodo then deletes the older Updates before it encrypts the history.
-:::
-
 ## The encryption key
 
 By default, Komodo uses `encryption_key = "file:/config/keys/encryption.key"` (inside the `keys` volume). If the file doesn't exist on the first start, Komodo generates a new key at the specified path. If you change the path, make sure the key is mounted to some persistent storage.

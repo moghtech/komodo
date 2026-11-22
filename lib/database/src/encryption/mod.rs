@@ -9,13 +9,14 @@
 //! reported by id rather than failing as garbage.
 //!
 //! - `format`: the stored form, key ids, seal / open / rewrap
-//!   ([EncryptionKeys]).
+//!   ([EncryptionKeys]), as text and as bytes ([SealedBytes]).
 //! - [fields]: the encrypted fields and their associated data.
 //! - `sweep`: census and migration of the stored values
 //!   ([census], [sweep()]).
-//! - [updates]: the texts of the Updates, rewrapped by a rotation
-//!   ([updates::rewrap_updates]) and sealed from plaintext on each
-//!   start ([updates::seal_updates]).
+//! - [updates]: the texts of the Updates, which are sealed together
+//!   per Update (compressed, as bytes: `sealed`), rewrapped by a
+//!   rotation ([updates::rewrap_updates]) and sealed from their own
+//!   places on each start ([updates::seal_updates]).
 //! - [pin]: how both pin a value as read in a write's
 //!   compare-and-swap filter, small whatever the value's size.
 

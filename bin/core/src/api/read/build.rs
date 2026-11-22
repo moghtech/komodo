@@ -572,10 +572,10 @@ mod tests {
     // tomls and a written dockerfile, as stored for Write, masked
     // for Inspect, the dockerfile log hidden for Read.
     use crate::helpers::update::{
-      mask_update_for_access, open_update, seal_update,
+      mask_update_for_access, read_update, stored_update,
     };
     use komodo_client::entities::update::{Log, file_contents_stage};
-    let mut stored = Update {
+    let plain = Update {
       id: database::bson::oid::ObjectId::new().to_hex(),
       target: komodo_client::entities::ResourceTarget::Build(
         id.to_string(),
@@ -589,10 +589,12 @@ mod tests {
       )],
       ..Default::default()
     };
-    let plain = stored.clone();
-    seal_update(&mut stored).unwrap();
+    let (stored, _) = stored_update(plain.clone()).unwrap();
     assert!(
-      !serde_json::to_string(&stored).unwrap().contains("TOKEN")
+      !database::bson::to_vec(&stored)
+        .unwrap()
+        .windows(5)
+        .any(|window| window == b"TOKEN")
     );
     let masker = masker().unwrap();
     for access in [
@@ -600,8 +602,7 @@ mod tests {
       FileContentsAccess::Inspect,
       FileContentsAccess::None,
     ] {
-      let mut update = stored.clone();
-      open_update(&mut update);
+      let mut update = read_update(stored.clone()).unwrap();
       mask_update_for_access(&mut update, access, &masker);
       let dockerfile = &update.logs[0].stdout;
       match access {

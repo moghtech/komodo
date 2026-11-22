@@ -10,14 +10,19 @@ use database::{
     },
     is_sealed,
     updates::{
-      MAX_UPDATE_BYTES, sealed_len, shorten_middle, shortened_len,
+      MAX_UPDATE_BYTES, SEALED, Stored, UpdateTexts, open_texts,
+      seal_texts, sealed_document, sealed_overhead, shorten_middle,
+      shortened_len, stored_sealed,
     },
   },
   mungos::{
     by_id::{find_one_by_id, update_one_by_id},
     mongodb::{
       Collection,
-      bson::{Document, doc, oid::ObjectId, to_document},
+      bson::{
+        Bson, Document, doc, from_document, oid::ObjectId,
+        to_document,
+      },
     },
   },
 };
@@ -30,7 +35,6 @@ use komodo_client::entities::{
   user::User,
 };
 use serde::Deserialize;
-use zeroize::Zeroizing;
 
 use crate::{
   encryption,
@@ -76,50 +80,129 @@ pub async fn add_update_without_send(
 
 /// Inserts the Update as it is stored ([stored_update]), under an id
 /// generated here (unless it has one): its texts are sealed bound to
-/// it, before MongoDB would assign one.
+/// it, before MongoDB would assign one. Gives what its list item
+/// shows (with the id).
 async fn insert_update(
   updates: &Collection<Update>,
   mut update: Update,
-) -> anyhow::Result<Update> {
+) -> anyhow::Result<UpdateListFields> {
   if update.id.is_empty() {
     update.id = ObjectId::new().to_hex();
   }
-  let update = stored_update(update)?;
+  let (document, fields) = stored_update(update)?;
   updates
-    .insert_one(&update)
+    .clone_with_type::<Document>()
+    .insert_one(&document)
     .await
     .context("failed to insert update into db")?;
-  Ok(update)
+  Ok(fields)
 }
 
 pub async fn update_update(update: Update) -> anyhow::Result<()> {
-  let update = stored_update(update)?;
-  update_one_by_id(&db_client().updates, &update.id, database::mungos::update::Update::Set(to_document(&update)?), None)
+  let (document, fields) = stored_update(update)?;
+  update_one_by_id(&db_client().updates, &fields.id, rewrite(document), None)
     .await
     .context("failed to update the update on db. the update build process was deleted")?;
   // The broadcast never fails the write it follows.
-  let _ = send_update(update_list_item(update).await).await;
+  let _ = send_update(update_list_item(fields).await).await;
   Ok(())
 }
 
-/// The Update as it is written to the database: its logs shortened to
-/// fit ([fit_update_size]), and its texts sealed ([seal_update]).
-fn stored_update(mut update: Update) -> anyhow::Result<Update> {
+/// The keys of an Update's document which hold texts, besides its
+/// logs: the tomls in their own places, and the texts sealed
+/// together.
+const TEXT_KEYS: [&str; 3] =
+  [UPDATE_PREV_TOML.path, UPDATE_CURRENT_TOML.path, SEALED];
+
+/// The statement which writes a stored Update ([stored_update]) over
+/// the one on the database: every field it has is set (the logs as a
+/// whole), and the [TEXT_KEYS] it doesn't have are removed. So no
+/// text of the Update as it was stored before stays next to the ones
+/// sealed now: a toml in its own place (the stored form never has
+/// one), or texts sealed together when it has none any more.
+fn rewrite(document: Document) -> Document {
+  let unset = TEXT_KEYS
+    .into_iter()
+    .filter(|key| !document.contains_key(*key))
+    .map(|key| (key.to_string(), Bson::from("")))
+    .collect::<Document>();
+  let mut statement = doc! { "$set": document };
+  if !unset.is_empty() {
+    statement.insert("$unset", unset);
+  }
+  statement
+}
+
+/// The Update as it is written to the database, and what its list
+/// item shows: its logs shortened to fit ([fit_update_size]), and its
+/// texts taken from their places and sealed together at
+/// [SEALED] ([take_texts]). They quote what the operation worked on
+/// (eg. a config's environment, the `docker run` command line with
+/// it, a deploy's resolved compose config), which is stored encrypted
+/// on the resources, and an Update is no reason to store it in
+/// plaintext. An Update without any text stores nothing there.
+pub(crate) fn stored_update(
+  mut update: Update,
+) -> anyhow::Result<(Document, UpdateListFields)> {
   if update.id.is_empty() {
     return Err(anyhow!("Update has no id to bind its texts to"));
   }
   fit_update_size(&mut update);
-  seal_update(&mut update)?;
-  Ok(update)
+  let texts = take_texts(&mut update);
+  let mut document =
+    to_document(&update).context("Failed to serialize the Update")?;
+  if !texts.is_empty() {
+    let sealed = seal_texts(&encryption::keys(), &texts, &update.id)?;
+    document.insert(SEALED, sealed_document(sealed));
+  }
+  Ok((document, UpdateListFields::from(update)))
 }
 
-/// The texts of an Update which are stored encrypted, each with its
-/// field: the tomls of a config change, and each log's command and
-/// output ([UPDATE_PREV_TOML]). They quote what the operation worked
-/// on (eg. a config's environment, the `docker run` command line with
-/// it, a deploy's resolved compose config), which is stored encrypted
-/// on the resources, and an Update is no reason to store it in
-/// plaintext.
+/// Takes the texts of an Update from their places, which are left
+/// empty: the tomls of a config change, and each log's command and
+/// output. Command output can be any text, also one which looks
+/// encrypted: sealed with the others, it reads back as it is.
+fn take_texts(update: &mut Update) -> UpdateTexts {
+  use std::mem::take;
+  let mut texts = UpdateTexts::default();
+  texts.prev_toml = take(&mut update.prev_toml);
+  texts.current_toml = take(&mut update.current_toml);
+  texts.logs = update
+    .logs
+    .iter_mut()
+    .map(|log| {
+      [
+        take(&mut log.command),
+        take(&mut log.stdout),
+        take(&mut log.stderr),
+      ]
+    })
+    .collect();
+  texts
+}
+
+/// Puts the texts which were sealed together back into their places:
+/// each into a place which is empty. A text stored in its own place
+/// stays (see [open_update]).
+fn put_texts(update: &mut Update, mut texts: UpdateTexts) {
+  fn put(place: &mut String, text: &mut String) {
+    if place.is_empty() {
+      *place = std::mem::take(text);
+    }
+  }
+  put(&mut update.prev_toml, &mut texts.prev_toml);
+  put(&mut update.current_toml, &mut texts.current_toml);
+  for (log, [command, stdout, stderr]) in
+    update.logs.iter_mut().zip(&mut texts.logs)
+  {
+    put(&mut log.command, command);
+    put(&mut log.stdout, stdout);
+    put(&mut log.stderr, stderr);
+  }
+}
+
+/// The places of the texts of an Update, each with the field a text
+/// sealed on its own there is bound to ([UPDATE_PREV_TOML]).
 fn update_texts(update: &mut Update) -> Vec<(FieldId, &mut String)> {
   let mut texts = Vec::with_capacity(2 + 3 * update.logs.len());
   texts.push((UPDATE_PREV_TOML, &mut update.prev_toml));
@@ -142,34 +225,42 @@ fn texts(update: &Update) -> impl Iterator<Item = &String> {
   )
 }
 
-/// Encrypts the texts of an Update ([update_texts]) before it is
-/// written, bound to its id. Empty texts stay empty, and a text Core
-/// sealed for this field of this Update is left as it is. Anything
-/// else is sealed, also a text which only looks sealed (command
-/// output can be any text), like the cached files
-/// ([crate::resource::contents::seal_info]).
-pub fn seal_update(update: &mut Update) -> anyhow::Result<()> {
-  let id = update.id.clone();
-  for (field, value) in update_texts(update) {
-    if value.is_empty() || encryption::sealed_for(value, field, &id) {
-      continue;
-    }
-    let plaintext = Zeroizing::new(std::mem::take(value));
-    *value = encryption::seal_any(&plaintext, field, &id)?;
-  }
-  Ok(())
+/// Shown in place of each log's output when the texts of an Update
+/// don't decrypt ([open_update]): empty logs would read as a run
+/// without output.
+const UNREADABLE_TEXTS: &str = "The texts of this Update can't be decrypted: they are encrypted with a key which is not configured, or were changed on the database.";
+
+/// The Update a stored document holds, its texts opened
+/// ([open_update]).
+pub(crate) fn read_update(
+  mut document: Document,
+) -> anyhow::Result<Update> {
+  let sealed = document.remove(SEALED);
+  let mut update = from_document::<Update>(document)
+    .context("Failed to read the Update")?;
+  open_update(&mut update, sealed.as_ref());
+  Ok(update)
 }
 
-/// Decrypts the texts of an Update read from the database. Texts
-/// stored in plaintext (Updates written before 2.4, or a log pushed
-/// onto the stored Update, like the shutdown cleanup's) pass through
-/// as they are: the background pass of each start encrypts them
-/// ([encryption::spawn_update_pass]), and they read the same before
-/// and after. A text which fails to decrypt (tampered, or
-/// sealed under a key which is no longer configured) is logged and
-/// left as stored, like the cached files: reading one broken Update
-/// never fails.
-pub fn open_update(update: &mut Update) {
+/// Decrypts the texts of an Update read from the database, whose
+/// document held `sealed` at [SEALED]:
+///
+/// - The texts sealed together (as 2.4 stores them) are opened into
+///   their places.
+/// - A text stored in its own place stays there, as it is when it is
+///   plaintext (an Update written before 2.4, or a log pushed onto the
+///   stored Update, like the shutdown cleanup's), opened when it is
+///   sealed on its own (by a development build of 2.4). The background
+///   pass of each start seals those with the others
+///   ([encryption::spawn_update_pass]), and they read the same before
+///   and after.
+///
+/// What fails to decrypt (tampered, or sealed under a key which is no
+/// longer configured) is logged: a text in its own place is left as
+/// stored, like the cached files, and texts sealed together leave
+/// [UNREADABLE_TEXTS] as the output of each log without one. Reading
+/// one broken Update never fails.
+fn open_update(update: &mut Update, sealed: Option<&Bson>) {
   let id = update.id.clone();
   let mut failed = None;
   for (field, value) in update_texts(update) {
@@ -183,10 +274,29 @@ pub fn open_update(update: &mut Update) {
       }
     }
   }
+  let opened = match stored_sealed(sealed) {
+    Stored::Absent => Ok(None),
+    Stored::Sealed(sealed) => {
+      open_texts(&encryption::keys(), &sealed, &id).map(Some)
+    }
+    Stored::Malformed => Err(anyhow!(
+      "the texts sealed at '{SEALED}' are in a form this version doesn't know"
+    )),
+  };
+  match opened {
+    Ok(Some(texts)) => put_texts(update, texts),
+    Ok(None) => {}
+    Err(e) => {
+      for log in &mut update.logs {
+        if log.stdout.is_empty() && log.stderr.is_empty() {
+          log.stdout = String::from(UNREADABLE_TEXTS);
+        }
+      }
+      failed.get_or_insert(e);
+    }
+  }
   if let Some(e) = failed {
-    warn!(
-      "Update {id} | texts failed to decrypt, left encrypted | {e:#}"
-    );
+    warn!("Update {id} | texts failed to decrypt | {e:#}");
   }
 }
 
@@ -234,39 +344,31 @@ pub fn mask_update_for_access(
 
 /// The Update with the id, its texts opened ([open_update]).
 pub async fn find_update(id: &str) -> anyhow::Result<Option<Update>> {
-  let mut update = find_one_by_id(&db_client().updates, id).await?;
-  if let Some(update) = &mut update {
-    open_update(update);
+  let updates = db_client().updates.clone_with_type::<Document>();
+  match find_one_by_id(&updates, id).await? {
+    Some(document) => read_update(document).map(Some),
+    None => Ok(None),
   }
-  Ok(update)
-}
-
-/// How much longer the Update is stored than serialized as it is:
-/// its texts are sealed ([seal_update]).
-fn sealing_overhead(update: &Update) -> usize {
-  texts(update)
-    .map(|text| sealed_len(text.len()) - text.len())
-    .sum()
 }
 
 /// Command output is not limited in size. An Update which would be
 /// too large to store (eg. a build logging tens of MB) has its largest
 /// log outputs shortened, keeping the start and end of each, rather
 /// than failing the write (and with it, the execution). The size is
-/// the one stored, its texts sealed: about 4 / 3 of the plaintext, so
-/// an Update's texts hold at most about 11 MiB of output. The pass
-/// which encrypts the Updates stored before 2.4 fits them by the same
-/// rule ([database::encryption::updates]).
+/// the one of the Update with its texts in their places, about 15 MiB
+/// of them: sealed together they are compressed and never longer (but
+/// for [sealed_overhead]), so the Update is stored within the limit
+/// however little they compress, and reads back within it as well.
 fn fit_update_size(update: &mut Update) {
+  let overhead = sealed_overhead(2 + 3 * update.logs.len());
   // Cheap upper bound first: most Updates are far below the limit.
-  let approx = texts(update)
-    .map(|text| sealed_len(text.len()))
-    .sum::<usize>()
+  let approx = texts(update).map(String::len).sum::<usize>()
     + update
       .logs
       .iter()
       .map(|log| log.stage.len() + 128)
       .sum::<usize>()
+    + overhead
     + 4096;
   if approx <= MAX_UPDATE_BYTES {
     return;
@@ -275,7 +377,7 @@ fn fit_update_size(update: &mut Update) {
     let Ok(bytes) = database::bson::to_vec(&*update) else {
       return;
     };
-    let size = bytes.len() + sealing_overhead(update);
+    let size = bytes.len() + overhead;
     if size <= MAX_UPDATE_BYTES {
       return;
     }
@@ -300,7 +402,9 @@ fn fit_update_size(update: &mut Update) {
 /// for the username: one which is gone (eg. a workload user removed
 /// with its rule while its execution ran) is listed as "unknown", as
 /// ListUpdates does, rather than failing the write it follows.
-async fn update_list_item(update: Update) -> UpdateListItem {
+async fn update_list_item(
+  update: UpdateListFields,
+) -> UpdateListItem {
   let username = if User::is_service_user(&update.operator) {
     None
   } else {
@@ -316,7 +420,7 @@ async fn update_list_item(update: Update) -> UpdateListItem {
       .flatten()
       .map(|user| user.username)
   };
-  UpdateListFields::from(update).into_list_item(username)
+  update.into_list_item(username)
 }
 
 /// The fields of an [Update] its list item shows. Updates are
@@ -644,14 +748,31 @@ mod tests {
     );
   }
 
-  /// The size of the Update as stored: its texts sealed.
-  fn stored_size(update: &Update) -> usize {
+  /// The Update as it is stored.
+  fn stored(update: &Update) -> Document {
     let mut update = update.clone();
     if update.id.is_empty() {
       update.id = ObjectId::new().to_hex();
     }
-    seal_update(&mut update).unwrap();
-    database::bson::to_vec(&update).unwrap().len()
+    stored_update(update).unwrap().0
+  }
+
+  fn size(document: &Document) -> usize {
+    database::bson::to_vec(document).unwrap().len()
+  }
+
+  /// Text of `len` bytes which repeats nothing: it takes most of its
+  /// length compressed.
+  fn noise(len: usize) -> String {
+    let mut state = 0x9e3779b97f4a7c15u64;
+    (0..len)
+      .map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        char::from(b'!' + (state % 90) as u8)
+      })
+      .collect()
   }
 
   #[test]
@@ -660,70 +781,51 @@ mod tests {
     let mut update = Update {
       logs: vec![
         Log::simple("Small", String::from("ok")),
-        Log::simple("Build", "é".repeat(10 * 1024 * 1024)),
+        Log::simple("Build", "é".repeat(7 * 1024 * 1024)),
         Log::error("Push", "x".repeat(2 * 1024 * 1024)),
       ],
       ..Default::default()
     };
     fit_update_size(&mut update);
-    // Stored sealed (4 / 3 of the plaintext), it fits.
-    let size = stored_size(&update);
-    assert!(size <= MAX_UPDATE_BYTES, "{size}");
+    // With its texts in place it fits, so it reads back within the
+    // limit; stored (they compress) it is far below.
+    let plain = database::bson::to_vec(&update).unwrap().len();
+    assert!(plain <= MAX_UPDATE_BYTES, "{plain}");
+    assert!(plain > 14 * 1024 * 1024, "{plain}");
+    assert!(size(&stored(&update)) < 1024 * 1024);
     // The start and end of the big output are kept, with a note.
     let build = &update.logs[1].stdout;
     assert!(build.starts_with('é') && build.ends_with('é'));
     assert!(build.contains("bytes of output removed"));
     // Small outputs are untouched.
     assert_eq!(update.logs[0].stdout, "ok");
+    assert_eq!(update.logs[2].stderr.len(), 2 * 1024 * 1024);
 
-    // Under the limit in plaintext, over it sealed: shortened too.
-    let mut sealed_over = Update {
+    // Output which hardly compresses is stored within the limit too.
+    let mut noisy = Update {
+      logs: vec![Log::simple("Build", noise(16 * 1024 * 1024))],
+      ..Default::default()
+    };
+    fit_update_size(&mut noisy);
+    assert!(noisy.logs[0].stdout.contains("bytes of output removed"));
+    let stored_size = size(&stored(&noisy));
+    assert!(stored_size <= MAX_UPDATE_BYTES, "{stored_size}");
+    assert!(stored_size > 10 * 1024 * 1024, "{stored_size}");
+
+    // An Update under the limit is left as it is: 13 MiB of output,
+    // which sealed text by text (base64) was over it.
+    let mut whole = Update {
       logs: vec![Log::simple("Build", "x".repeat(13 * 1024 * 1024))],
       ..Default::default()
     };
-    assert!(
-      database::bson::to_vec(&sealed_over).unwrap().len()
-        <= MAX_UPDATE_BYTES
-    );
-    fit_update_size(&mut sealed_over);
-    let size = stored_size(&sealed_over);
-    assert!(size <= MAX_UPDATE_BYTES, "{size}");
-    assert!(
-      sealed_over.logs[0]
-        .stdout
-        .contains("bytes of output removed")
-    );
-
-    // An Update under the limit is left as it is.
-    let mut small = Update {
-      logs: vec![Log::simple("Build", "x".repeat(1024 * 1024))],
-      ..Default::default()
-    };
-    fit_update_size(&mut small);
-    assert_eq!(small.logs[0].stdout.len(), 1024 * 1024);
-  }
-
-  /// [sealed_len] bounds the length of a sealed text.
-  #[test]
-  fn sealed_lengths_are_bounded() {
-    crate::encryption::init_test_keys();
-    for len in [1, 2, 3, 15, 16, 17, 100, 4096, 100_000] {
-      let sealed = crate::encryption::seal_any(
-        &"x".repeat(len),
-        UPDATE_LOG_STDOUT,
-        "65f0c0ffee65f0c0ffee65f0",
-      )
-      .unwrap();
-      assert!(sealed.len() <= sealed_len(len), "{len}");
-      // And not by much.
-      assert!(sealed_len(len) - sealed.len() < 48, "{len}");
-    }
-    assert_eq!(sealed_len(0), 0);
+    fit_update_size(&mut whole);
+    assert_eq!(whole.logs[0].stdout.len(), 13 * 1024 * 1024);
+    assert!(size(&stored(&whole)) < 1024 * 1024);
   }
 
   const ENVIRONMENT: &str = "DB_PASSWORD=hunter2";
 
-  /// An Update with each sealed text set, as a Deployment's config
+  /// An Update with each kind of text set, as a Deployment's config
   /// change and deploy, and a Build's dockerfile write log them.
   fn update_with_every_text() -> Update {
     let mut update = Update {
@@ -759,96 +861,233 @@ mod tests {
     update
   }
 
+  /// The bytes of `document` hold none of the `texts`.
+  fn holds_none(document: &Document, texts: &[&str]) {
+    let raw = database::bson::to_vec(document).unwrap();
+    for text in texts {
+      assert!(
+        !raw.windows(text.len()).any(|w| w == text.as_bytes()),
+        "{text}: {document}"
+      );
+    }
+  }
+
+  const SECRETS: [&str; 5] = [
+    "hunter2",
+    "ghp_dockerfile_secret",
+    "environment",
+    "docker run",
+    "container-id",
+  ];
+
   /// K10-1: the stored Update (as the writers store it) holds none of
-  /// the texts in plaintext: not the environment in its tomls and
+  /// its texts in plaintext: not the environment in its tomls and
   /// logs, nor the `--env` value of the `docker run` command line,
-  /// nor the dockerfile. The rest is stored as it is, and the Update
-  /// reads back as it was.
+  /// nor the dockerfile. They are sealed together at `sealed`, their
+  /// places empty; the rest is stored as it is, and the Update reads
+  /// back as it was.
   #[test]
   fn stored_updates_hold_no_plaintext_texts() {
     crate::encryption::init_test_keys();
     let update = update_with_every_text();
-    let stored = stored_update(update.clone()).unwrap();
-    let document = to_document(&stored).unwrap();
-    let raw = format!("{document}");
-    for secret in ["hunter2", "ghp_dockerfile_secret", "environment"]
-    {
-      assert!(!raw.contains(secret), "{secret}: {raw}");
-    }
-    let mut copy = stored.clone();
-    for (field, value) in update_texts(&mut copy) {
-      assert!(
-        value.is_empty() || is_sealed(value),
-        "{field}: {value}"
-      );
+    let (document, fields) = stored_update(update.clone()).unwrap();
+    assert_eq!(fields.id, update.id);
+    holds_none(&document, &SECRETS);
+    // The tomls take no place, the logs keep theirs, empty.
+    assert!(!document.contains_key("prev_toml"));
+    assert!(!document.contains_key("current_toml"));
+    let logs = document.get_array("logs").unwrap();
+    assert_eq!(logs.len(), 3);
+    for log in logs {
+      let log = log.as_document().unwrap();
+      for text in ["command", "stdout", "stderr"] {
+        assert_eq!(log.get_str(text).unwrap(), "", "{text}");
+      }
     }
     // Stage names, the target and the run are stored as they are.
-    let stages = stored
-      .logs
+    let stages = logs
       .iter()
-      .map(|l| l.stage.as_str())
+      .map(|log| log.as_document().unwrap().get_str("stage").unwrap())
       .collect::<Vec<_>>();
     assert_eq!(
       stages,
       ["Config", "Docker Run", "Dockerfile to write"]
     );
-    assert_eq!(stored.target, update.target);
-    assert_eq!(stored.operation, update.operation);
-    assert!(stored.logs[1].success);
+    assert!(
+      logs[1].as_document().unwrap().get_bool("success").unwrap()
+    );
+    assert_eq!(
+      document.get_str("operation").unwrap(),
+      "UpdateDeployment"
+    );
+    assert_eq!(
+      document
+        .get_document("target")
+        .unwrap()
+        .get_str("id")
+        .unwrap(),
+      "deployment"
+    );
+    // One value for all the texts, under the key's id.
+    let sealed = document.get_document(SEALED).unwrap();
+    assert_eq!(
+      sealed.keys().collect::<Vec<_>>(),
+      ["v", "kid", "key", "data"]
+    );
+    assert_eq!(
+      sealed.get_str("kid").unwrap(),
+      crate::encryption::keys().current_id().to_string()
+    );
 
     // Read back: opened to the texts written.
-    let mut read: Update =
-      database::bson::from_document(document).unwrap();
-    open_update(&mut read);
+    let read = read_update(document.clone()).unwrap();
     assert_eq!(
       serde_json::to_value(&read).unwrap(),
       serde_json::to_value(&update).unwrap()
     );
 
-    // Sealing a stored Update again keeps its texts as they are.
-    let again = stored_update(stored.clone()).unwrap();
+    // Bound to its Update: under another id nothing opens.
+    let mut moved = document;
+    moved.insert("_id", ObjectId::new());
+    let read = read_update(moved).unwrap();
+    assert_eq!(read.current_toml, "");
+    assert_eq!(read.logs[1].command, "");
+    for log in &read.logs {
+      assert_eq!(log.stdout, UNREADABLE_TEXTS);
+    }
+
+    // Output which looks encrypted is text like any other.
+    let mut looks_sealed = Update {
+      id: ObjectId::new().to_hex(),
+      ..Default::default()
+    };
+    looks_sealed.push_simple_log(
+      "Dump",
+      String::from("enc:v1:0123456789abcdef:AA:AA:AA:AA"),
+    );
+    let read = read_update(stored(&looks_sealed)).unwrap();
+    assert_eq!(read.logs[0].stdout, looks_sealed.logs[0].stdout);
+
+    // Without any text nothing is sealed.
+    let mut empty = Update {
+      id: ObjectId::new().to_hex(),
+      ..Default::default()
+    };
+    empty.logs.push(Log::default());
+    let document = stored(&empty);
+    assert!(!document.contains_key(SEALED));
+    let read = read_update(document).unwrap();
+    assert_eq!(read.logs.len(), 1);
+    assert_eq!(read.logs[0].stdout, "");
+  }
+
+  /// A stored Update is written over the one on the database with
+  /// every text key it doesn't have removed, so that no text of
+  /// before stays next to the ones sealed now.
+  #[test]
+  fn rewrites_remove_the_text_keys_an_update_no_longer_has() {
+    crate::encryption::init_test_keys();
+    let update = update_with_every_text();
+    let statement = rewrite(stored(&update));
+    let set = statement.get_document("$set").unwrap();
+    assert!(set.contains_key(SEALED));
+    assert_eq!(set.get_array("logs").unwrap().len(), 3);
     assert_eq!(
-      serde_json::to_value(&again).unwrap(),
-      serde_json::to_value(&stored).unwrap()
+      statement.get_document("$unset").unwrap(),
+      &doc! { "prev_toml": "", "current_toml": "" }
+    );
+    // Without texts: the sealed ones of before go too.
+    let empty = Update {
+      id: ObjectId::new().to_hex(),
+      ..Default::default()
+    };
+    let statement = rewrite(stored(&empty));
+    assert_eq!(
+      statement.get_document("$unset").unwrap(),
+      &doc! { "prev_toml": "", "current_toml": "", "sealed": "" }
+    );
+    assert!(
+      !statement.get_document("$set").unwrap().contains_key(SEALED)
     );
   }
 
-  /// An Update stored before 2.4 (plaintext) reads as it is; a text
-  /// which fails to decrypt (eg. sealed for another Update) is left
-  /// as stored, without failing the read or the other texts.
+  /// An Update stored before 2.4 (plaintext) reads as it is, one a
+  /// development build of 2.4 sealed text by text reads opened; a
+  /// text which fails to decrypt (eg. sealed for another Update) is
+  /// left as stored, without failing the read or the other texts. A
+  /// log pushed in plaintext onto an Update of 2.4 reads with the
+  /// sealed ones.
   #[test]
-  fn unsealed_and_broken_updates_still_read() {
+  fn updates_stored_in_other_forms_still_read() {
     crate::encryption::init_test_keys();
     let update = update_with_every_text();
-    let mut plain = update.clone();
-    open_update(&mut plain);
-    assert_eq!(
-      serde_json::to_value(&plain).unwrap(),
-      serde_json::to_value(&update).unwrap()
-    );
+    let as_written = serde_json::to_value(&update).unwrap();
 
-    let mut stored = stored_update(update.clone()).unwrap();
+    // Before 2.4: the document is the Update.
+    let plain = to_document(&update).unwrap();
+    let read = read_update(plain.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), as_written);
+
+    // Text by text: each sealed for its field of this Update.
+    let mut one_by_one = update.clone();
+    let id = one_by_one.id.clone();
+    for (field, value) in update_texts(&mut one_by_one) {
+      if !value.is_empty() {
+        *value = crate::encryption::seal(value, field, &id).unwrap();
+      }
+    }
+    let mut document = to_document(&one_by_one).unwrap();
+    holds_none(&document, &SECRETS);
+    let read = read_update(document.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), as_written);
+    // One of them moved here from another Update: left as stored.
     let other = crate::encryption::seal(
       "moved here",
       UPDATE_LOG_STDOUT,
       &ObjectId::new().to_hex(),
     )
     .unwrap();
-    stored.logs[1].stdout = other.clone();
-    // A log pushed in plaintext onto the stored Update (the startup
+    let logs = document.get_array_mut("logs").unwrap();
+    logs[1].as_document_mut().unwrap().insert("stdout", &other);
+    let read = read_update(document).unwrap();
+    assert_eq!(read.logs[1].stdout, other);
+    assert_eq!(read.logs[1].command, update.logs[1].command);
+    assert_eq!(read.current_toml, update.current_toml);
+
+    // As 2.4 stores it, with a log pushed in plaintext (the startup
     // cleanup of in progress Updates).
-    stored
-      .logs
-      .push(Log::error("Komodo shutdown", String::from("shutdown")));
-    open_update(&mut stored);
-    assert_eq!(stored.logs[1].stdout, other);
-    assert_eq!(stored.logs[1].command, update.logs[1].command);
-    assert_eq!(stored.current_toml, update.current_toml);
-    assert_eq!(stored.logs[3].stderr, "shutdown");
+    let mut document = stored(&update);
+    let pushed =
+      Log::error("Komodo shutdown", String::from("shutdown"));
+    document
+      .get_array_mut("logs")
+      .unwrap()
+      .push(Bson::Document(to_document(&pushed).unwrap()));
+    let read = read_update(document.clone()).unwrap();
+    assert_eq!(read.logs.len(), 4);
+    assert_eq!(read.logs[3].stderr, "shutdown");
+    assert_eq!(read.logs[1].command, update.logs[1].command);
+    assert_eq!(read.current_toml, update.current_toml);
+
+    // Sealed texts in a form this version doesn't know (a later
+    // one's): the read goes through, the logs say why they are empty,
+    // and the pushed log shows as it is stored.
+    document.get_document_mut(SEALED).unwrap().insert("v", 2);
+    let read = read_update(document).unwrap();
+    assert_eq!(read.logs.len(), 4);
+    for log in &read.logs[..3] {
+      assert_eq!(log.stdout, UNREADABLE_TEXTS);
+    }
+    assert_eq!(read.logs[3].stdout, "");
+    assert_eq!(read.logs[3].stderr, "shutdown");
+    assert_eq!(read.current_toml, "");
   }
 
   /// K10-1 on a real MongoDB: the document an Update is inserted as
   /// holds none of its texts in plaintext, and reads back opened.
+  /// Written again (an execution's next stage) it is replaced as a
+  /// whole, also over a document which still held texts in their own
+  /// places.
   #[tokio::test]
   #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
   async fn inserted_updates_are_sealed_on_mongodb() {
@@ -858,6 +1097,7 @@ mod tests {
         .await;
     let client =
       database::Client::from_database(db.clone()).await.unwrap();
+    let raw_updates = client.updates.clone_with_type::<Document>();
     let mut update = update_with_every_text();
     update.id = String::new();
     let inserted = insert_update(&client.updates, update.clone())
@@ -865,28 +1105,89 @@ mod tests {
       .unwrap();
     assert!(!inserted.id.is_empty());
     let id = ObjectId::parse_str(&inserted.id).unwrap();
-    let raw = client
-      .updates
-      .clone_with_type::<Document>()
+    let raw = raw_updates
       .find_one(doc! { "_id": id })
       .await
       .unwrap()
       .unwrap();
-    let raw = format!("{raw}");
-    for secret in ["hunter2", "ghp_dockerfile_secret", "environment"]
-    {
-      assert!(!raw.contains(secret), "{secret}: {raw}");
-    }
-    let mut read = find_one_by_id(&client.updates, &inserted.id)
-      .await
-      .unwrap()
-      .unwrap();
-    open_update(&mut read);
-    update.id = inserted.id;
+    holds_none(&raw, &SECRETS);
+    assert!(raw.contains_key(SEALED));
+    update.id = inserted.id.clone();
+    let read = read_update(raw).unwrap();
     assert_eq!(
       serde_json::to_value(&read).unwrap(),
       serde_json::to_value(&update).unwrap()
     );
+    // The typed readers (the lists, the run lookups) still read it.
+    let listed = client
+      .updates
+      .clone_with_type::<UpdateListFields>()
+      .find_one(doc! { "_id": id })
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(listed.operation, Operation::UpdateDeployment);
+
+    // A document of before (its tomls and a log in their places),
+    // rewritten by the next stage of its run.
+    raw_updates
+      .update_one(
+        doc! { "_id": id },
+        doc! {
+          "$set": {
+            "prev_toml": "stale = \"hunter2\"",
+            "logs.0.stdout": "stale hunter2",
+          },
+        },
+      )
+      .await
+      .unwrap();
+    let mut next = update.clone();
+    next.prev_toml = String::new();
+    next.push_simple_log("Next", String::from("done"));
+    let (document, _) = stored_update(next.clone()).unwrap();
+    update_one_by_id(
+      &client.updates,
+      &next.id,
+      rewrite(document),
+      None,
+    )
+    .await
+    .unwrap();
+    let raw = raw_updates
+      .find_one(doc! { "_id": id })
+      .await
+      .unwrap()
+      .unwrap();
+    holds_none(&raw, &SECRETS);
+    assert!(!raw.contains_key("prev_toml"));
+    let read = read_update(raw).unwrap();
+    assert_eq!(
+      serde_json::to_value(&read).unwrap(),
+      serde_json::to_value(&next).unwrap()
+    );
+
+    // And without any text left: nothing sealed stays either.
+    let bare = Update {
+      id: next.id.clone(),
+      ..Default::default()
+    };
+    let (document, _) = stored_update(bare).unwrap();
+    update_one_by_id(
+      &client.updates,
+      &next.id,
+      rewrite(document),
+      None,
+    )
+    .await
+    .unwrap();
+    let raw = raw_updates
+      .find_one(doc! { "_id": id })
+      .await
+      .unwrap()
+      .unwrap();
+    assert!(!raw.contains_key(SEALED));
+    assert!(raw.get_array("logs").unwrap().is_empty());
     db.drop().await.unwrap();
   }
 

@@ -2,7 +2,9 @@ use std::{fmt, str::FromStr, sync::Arc};
 
 use anyhow::{Context as _, anyhow};
 use hmac::{Hmac, KeyInit as _, Mac as _};
-use mogh_encryption::{Cipher, EnvelopeEncryptedData, Key, aead};
+use mogh_encryption::{
+  BASE64URL, Cipher, EncryptedData, EnvelopeEncryptedData, Key, aead,
+};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -22,6 +24,37 @@ pub const REDACTED: &str = "##############";
 /// Both envelope layers use XChaCha20-Poly1305: its 192 bit
 /// nonce makes random nonces safe at any volume.
 const CIPHER: Cipher = Cipher::XChaCha20Poly1305;
+
+/// The nonce of [CIPHER], and the tag it adds to what it encrypts.
+const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
+
+/// The length of the key layer of a value sealed as bytes
+/// ([SealedBytes::key]): its nonce, and the 32 byte data key with its
+/// tag.
+pub const KEY_LAYER_LEN: usize = NONCE_LEN + Key::LEN + TAG_LEN;
+
+/// The shortest data layer of a value sealed as bytes
+/// ([SealedBytes::data]): its nonce, and the tag of empty data.
+pub const MIN_DATA_LAYER_LEN: usize = NONCE_LEN + TAG_LEN;
+
+/// A value sealed as bytes ([EncryptionKeys::seal_bytes]): the same
+/// envelope as the text form (`enc:v1:<key id>:<envelope>`), with each
+/// layer as the bytes of its nonce followed by its ciphertext. For a
+/// stored form which holds binary data, where base64 (a third more,
+/// which a database's block compression doesn't take back) is not
+/// needed: the texts of an Update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedBytes {
+  /// The key the value is sealed under.
+  pub kid: KeyId,
+  /// The key layer ([KEY_LAYER_LEN] bytes): the data key, wrapped
+  /// under the key with the id. Random per seal, and again per rewrap,
+  /// so it tells a value from any written in its place.
+  pub key: Vec<u8>,
+  /// The data layer: the data under the data key.
+  pub data: Vec<u8>,
+}
 
 /// The HMAC message deriving a [KeyId]. Versioned, so the
 /// derivation can change without colliding with old ids.
@@ -289,6 +322,129 @@ impl EncryptionKeys {
     aead::envelope_decrypt_string(envelope, key, &aad)
       .with_context(|| auth_failed(kid))
   }
+
+  /// [seal_any] for bytes, into the binary form ([SealedBytes]):
+  /// `data` envelope encrypted under the current key, bound to `aad`.
+  /// Also empty data (it is the caller's to leave it out).
+  ///
+  /// [seal_any]: EncryptionKeys::seal_any
+  pub fn seal_bytes(
+    &self,
+    data: &[u8],
+    aad: &str,
+  ) -> anyhow::Result<SealedBytes> {
+    let envelope =
+      aead::envelope_encrypt(data, &self.current.key, &aad, CIPHER)
+        .context("Failed to encrypt value")?;
+    Ok(SealedBytes {
+      kid: self.current.id,
+      key: layer_bytes(&envelope.key)?,
+      data: layer_bytes(&envelope.data)?,
+    })
+  }
+
+  /// The data of a value sealed as bytes (the `key` and `data` of a
+  /// [SealedBytes], under the key with the id `kid`): opens under the
+  /// current or a previous key, whichever the id names.
+  pub fn open_bytes(
+    &self,
+    kid: KeyId,
+    key: &[u8],
+    data: &[u8],
+    aad: &str,
+  ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let master = self.key(kid).ok_or_else(|| unknown_key(kid))?;
+    let envelope = envelope_of_bytes(key, data)?;
+    aead::envelope_decrypt(&envelope, master, &aad)
+      .with_context(|| auth_failed(kid))
+  }
+
+  /// [rewrap] for a value sealed as bytes under a previous key: its
+  /// key layer under the current key, to store with the current key's
+  /// id. The data layer is kept as it is, and still authenticated. A
+  /// value already under the current key gives its key layer back.
+  ///
+  /// [rewrap]: EncryptionKeys::rewrap
+  pub fn rewrap_bytes(
+    &self,
+    kid: KeyId,
+    key: &[u8],
+    data: &[u8],
+    aad: &str,
+  ) -> anyhow::Result<Vec<u8>> {
+    if kid == self.current.id {
+      return Ok(key.to_vec());
+    }
+    let previous =
+      self.previous_key(kid).ok_or_else(|| unknown_key(kid))?;
+    let envelope = envelope_of_bytes(key, data)?;
+    let envelope = aead::envelope_rewrap(
+      &envelope,
+      previous,
+      &self.current.key,
+      &aad,
+      CIPHER,
+    )
+    .with_context(|| auth_failed(kid))?;
+    layer_bytes(&envelope.key)
+  }
+}
+
+/// The marker the text form of a layer carries before its
+/// ciphertext: `$<cipher>$`.
+fn cipher_marker() -> String {
+  format!("${CIPHER}$")
+}
+
+/// A layer of an envelope as bytes: its nonce, then its ciphertext
+/// (with the tag).
+fn layer_bytes(layer: &EncryptedData) -> anyhow::Result<Vec<u8>> {
+  // Only what this module seals: the one cipher.
+  let ciphertext = layer
+    .data
+    .strip_prefix(&cipher_marker())
+    .context("Encrypted value is not marked with its cipher")?;
+  let mut bytes = BASE64URL
+    .decode(layer.nonce.as_bytes())
+    .context("Encrypted value has an invalid nonce")?;
+  if bytes.len() != NONCE_LEN {
+    return Err(anyhow!("Encrypted value has an invalid nonce"));
+  }
+  let ciphertext = BASE64URL
+    .decode(ciphertext.as_bytes())
+    .context("Encrypted value has invalid data")?;
+  bytes.extend_from_slice(&ciphertext);
+  Ok(bytes)
+}
+
+/// The layer [layer_bytes] made the bytes of.
+fn layer_of_bytes(bytes: &[u8]) -> anyhow::Result<EncryptedData> {
+  if bytes.len() < MIN_DATA_LAYER_LEN {
+    return Err(anyhow!("Encrypted value is malformed"));
+  }
+  let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
+  Ok(EncryptedData {
+    nonce: BASE64URL.encode(nonce),
+    data: format!(
+      "{}{}",
+      cipher_marker(),
+      BASE64URL.encode(ciphertext)
+    ),
+  })
+}
+
+/// The envelope of a value sealed as bytes.
+fn envelope_of_bytes(
+  key: &[u8],
+  data: &[u8],
+) -> anyhow::Result<EnvelopeEncryptedData> {
+  if key.len() != KEY_LAYER_LEN {
+    return Err(anyhow!("Encrypted value is malformed"));
+  }
+  Ok(EnvelopeEncryptedData {
+    key: layer_of_bytes(key)?,
+    data: layer_of_bytes(data)?,
+  })
 }
 
 /// What a stored value is, read without keys.
@@ -637,6 +793,159 @@ mod tests {
     assert!(err.to_string().contains("unknown key id"));
     assert!(rotated.rewrap("plain", "aad").is_err());
     assert!(rotated.rewrap("", "aad").is_err());
+  }
+
+  #[test]
+  fn bytes_seal_and_open() {
+    let keys = keys(1, &[]);
+    for data in [&b""[..], b"x", &[0u8, 159, 146, 150], &[7u8; 5000]]
+    {
+      let sealed = keys.seal_bytes(data, "aad").unwrap();
+      assert_eq!(sealed.kid, keys.current_id());
+      assert_eq!(sealed.key.len(), KEY_LAYER_LEN);
+      // No base64: the data layer is its nonce, the data and the tag.
+      assert_eq!(sealed.data.len(), MIN_DATA_LAYER_LEN + data.len());
+      let opened = keys
+        .open_bytes(sealed.kid, &sealed.key, &sealed.data, "aad")
+        .unwrap();
+      assert_eq!(*opened, data);
+      // Fresh randomness per seal, in both layers.
+      let again = keys.seal_bytes(data, "aad").unwrap();
+      assert_ne!(again.key, sealed.key);
+      assert_ne!(again.data, sealed.data);
+    }
+  }
+
+  /// The binary form is the envelope of the text form: the same
+  /// layers, without the base64 and the cipher markers.
+  #[test]
+  fn bytes_are_the_envelope_of_the_text_form() {
+    let keys = keys(1, &[]);
+    let sealed = keys.seal_bytes(b"secret", "aad").unwrap();
+    let envelope =
+      envelope_of_bytes(&sealed.key, &sealed.data).unwrap();
+    let text = sealed_text(sealed.kid, &envelope);
+    assert_eq!(keys.open(&text, "aad").unwrap().as_str(), "secret");
+    assert_eq!(layer_bytes(&envelope.key).unwrap(), sealed.key);
+    assert_eq!(layer_bytes(&envelope.data).unwrap(), sealed.data);
+    // And back from a value sealed as text.
+    let text = keys.seal("other", "aad").unwrap();
+    let Stored::Sealed(kid, envelope) = parse(&text).unwrap() else {
+      panic!("not sealed");
+    };
+    let key = layer_bytes(&envelope.key).unwrap();
+    let data = layer_bytes(&envelope.data).unwrap();
+    assert_eq!(
+      *keys.open_bytes(kid, &key, &data, "aad").unwrap(),
+      *b"other"
+    );
+    // A layer of another cipher is not taken for one of this.
+    let other = EncryptedData {
+      nonce: envelope.data.nonce.clone(),
+      data: envelope
+        .data
+        .data
+        .replace("xchacha20poly1305", "aes256gcm"),
+    };
+    assert!(layer_bytes(&other).is_err());
+  }
+
+  #[test]
+  fn bytes_fail_under_wrong_aad_key_or_data() {
+    let keys = keys(1, &[]);
+    let sealed = keys.seal_bytes(b"secret", "komodo:a:1").unwrap();
+    let open =
+      |keys: &EncryptionKeys, key: &[u8], data: &[u8], aad| {
+        keys.open_bytes(sealed.kid, key, data, aad)
+      };
+    assert!(
+      open(&keys, &sealed.key, &sealed.data, "komodo:a:1").is_ok()
+    );
+    assert!(
+      open(&keys, &sealed.key, &sealed.data, "komodo:a:2").is_err()
+    );
+    // A changed byte in either layer.
+    for index in [0, 30, sealed.key.len() - 1] {
+      let mut key = sealed.key.clone();
+      key[index] ^= 1;
+      assert!(open(&keys, &key, &sealed.data, "komodo:a:1").is_err());
+    }
+    for index in [0, 30, sealed.data.len() - 1] {
+      let mut data = sealed.data.clone();
+      data[index] ^= 1;
+      assert!(open(&keys, &sealed.key, &data, "komodo:a:1").is_err());
+    }
+    // Layers of the wrong length are malformed, not opened.
+    let err =
+      open(&keys, &sealed.key[1..], &sealed.data, "komodo:a:1")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("malformed"), "{err}");
+    assert!(
+      open(&keys, &sealed.key, &sealed.data[..39], "komodo:a:1")
+        .is_err()
+    );
+    // A key which is not configured is named.
+    let err = open(
+      &super::tests::keys(2, &[]),
+      &sealed.key,
+      &sealed.data,
+      "komodo:a:1",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown key id"), "{err}");
+    assert!(err.contains(&sealed.kid.to_string()), "{err}");
+  }
+
+  #[test]
+  fn bytes_rewrap_moves_the_key_layer_only() {
+    let old = keys(1, &[]).seal_bytes(b"secret", "aad").unwrap();
+    let rotated = keys(2, &[1]);
+    // A previous key opens its values.
+    assert_eq!(
+      *rotated
+        .open_bytes(old.kid, &old.key, &old.data, "aad")
+        .unwrap(),
+      *b"secret"
+    );
+    let key = rotated
+      .rewrap_bytes(old.kid, &old.key, &old.data, "aad")
+      .unwrap();
+    assert_eq!(key.len(), KEY_LAYER_LEN);
+    assert_ne!(key, old.key);
+    // The data layer as it is opens under the new key alone.
+    let current = rotated.current_id();
+    assert_eq!(
+      *keys(2, &[])
+        .open_bytes(current, &key, &old.data, "aad")
+        .unwrap(),
+      *b"secret"
+    );
+    // Under the current key: the key layer comes back as it is.
+    assert_eq!(
+      rotated
+        .rewrap_bytes(current, &key, &old.data, "aad")
+        .unwrap(),
+      key
+    );
+    // Wrong aad, a data layer which doesn't open, an unknown key:
+    // errors, nothing relabelled.
+    assert!(
+      rotated
+        .rewrap_bytes(old.kid, &old.key, &old.data, "other")
+        .is_err()
+    );
+    let other = keys(1, &[]).seal_bytes(b"other!", "aad").unwrap();
+    assert!(
+      rotated
+        .rewrap_bytes(old.kid, &old.key, &other.data, "aad")
+        .is_err()
+    );
+    let err = keys(3, &[])
+      .rewrap_bytes(old.kid, &old.key, &old.data, "aad")
+      .unwrap_err();
+    assert!(err.to_string().contains("unknown key id"));
   }
 
   #[test]

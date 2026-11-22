@@ -819,10 +819,12 @@ impl Resolve<ExecuteArgs> for RotateEncryptionKey {
   }
 }
 
-/// The counts of a pass over the Updates, by key id.
+/// The counts of a pass over the Updates, by key id: of values, each
+/// the texts of an Update encrypted together (or a text encrypted on
+/// its own by a development build of 2.4).
 fn describe_updates_rewrap(report: &UpdatesRewrap) -> String {
   let mut text = format!(
-    "{} texts of {} Updates ({})",
+    "{} values of {} Updates ({})",
     report.rewrapped_total(),
     report.documents,
     UpdatesRewrap::describe(&report.rewrapped)
@@ -830,7 +832,7 @@ fn describe_updates_rewrap(report: &UpdatesRewrap) -> String {
   if report.failed_total() > 0 || report.malformed > 0 {
     let _ = write!(
       &mut text,
-      "; {} texts failed to decrypt ({}) and {} are malformed, left as \
+      "; {} values failed to decrypt ({}) and {} are malformed, left as \
       they are",
       report.failed_total(),
       UpdatesRewrap::describe(&report.failed),
@@ -1109,7 +1111,7 @@ mod tests {
     assert!(log.contains("2 encrypted"), "{log}");
     assert!(!log.contains("decrypted"), "{log}");
     assert!(
-      log.contains(&format!("7 texts of 2 Updates ({old}: 7)")),
+      log.contains(&format!("7 values of 2 Updates ({old}: 7)")),
       "{log}"
     );
 
@@ -1126,11 +1128,11 @@ mod tests {
     assert!(
       step
         .stdout
-        .contains(&format!("10 texts of 4 Updates ({from}: 10)")),
+        .contains(&format!("10 values of 4 Updates ({from}: 10)")),
       "{}",
       step.stdout
     );
-    assert!(step.stdout.contains("1 texts failed to decrypt"));
+    assert!(step.stdout.contains("1 values failed to decrypt"));
     push_updates_rewrap_log(
       &mut update,
       &report,
@@ -1173,7 +1175,7 @@ mod tests {
     let step = update.logs.last().unwrap();
     assert!(!step.success);
     assert!(
-      step.stderr.contains("8 texts of 3 Updates"),
+      step.stderr.contains("8 values of 3 Updates"),
       "{}",
       step.stderr
     );

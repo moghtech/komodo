@@ -141,9 +141,13 @@ fn check_user_query_value(value: &Bson) -> anyhow::Result<()> {
   }
 }
 
-/// The texts of an Update besides its logs' (the tomls), which a non
-/// admin's ListUpdates query may not name ([check_update_query]).
-const UPDATE_TEXT_FIELDS: &[&str] = &["prev_toml", "current_toml"];
+/// The texts of an Update besides its logs', which a non admin's
+/// ListUpdates query may not name ([check_update_query]): the tomls
+/// in their own places, and the texts sealed together (`sealed`:
+/// ciphertext, but a comparison tells its length, and with it how
+/// well the texts compress).
+const UPDATE_TEXT_FIELDS: &[&str] =
+  &["prev_toml", "current_toml", "sealed"];
 
 /// The fields of a log a non admin's ListUpdates query may name: all
 /// but its texts (`command`, `stdout`, `stderr`).
@@ -151,7 +155,8 @@ const LOG_QUERY_FIELDS: &[&str] =
   &["stage", "success", "start_ts", "end_ts"];
 
 /// Refuses (`400`) a non admin's ListUpdates query which names a text
-/// of the Updates: `prev_toml`, `current_toml`, the `logs` as a whole,
+/// of the Updates: `prev_toml`, `current_toml`, `sealed` (where they
+/// are stored encrypted, or anything below it), the `logs` as a whole,
 /// or a log's `command`, `stdout` or `stderr`, at any depth of `$and`
 /// / `$or` / `$nor`, under `$not`, and inside an `$elemMatch` (or an
 /// `$all` of them) on the logs. GetUpdate masks those texts for users
@@ -159,9 +164,8 @@ const LOG_QUERY_FIELDS: &[&str] =
 /// while a query matching on them (eg. a `$regex` on `logs.stdout`)
 /// tells, by which Updates it lists, what they hold character by
 /// character: of the texts stored in plaintext (Updates from before
-/// v2.4 until the pass of a start encrypts them, and the ones left
-/// in plaintext for their size). A query may still match the logs
-/// on their [LOG_QUERY_FIELDS].
+/// v2.4 until the pass of a start encrypts them). A query may still
+/// match the logs on their [LOG_QUERY_FIELDS].
 ///
 /// Run besides [check_user_query], which already refuses the
 /// operators evaluating expressions (`$expr`, `$where`, `$function`,
@@ -1117,7 +1121,7 @@ mod tests {
       ] } },
       doc! { "$nor": [{ "status": "InProgress" }], "version.major": 1 },
       // Fields which only start like a text field.
-      doc! { "prev_tomlx": 1, "logsx.stdout": 1 },
+      doc! { "prev_tomlx": 1, "logsx.stdout": 1, "sealedx": 1 },
     ] {
       check_update_query(&query).unwrap_or_else(|e| {
         panic!("{query} | {e:#}");
@@ -1128,6 +1132,10 @@ mod tests {
       (doc! { "prev_toml": { "$regex": "^a" } }, "prev_toml"),
       (doc! { "current_toml": { "$exists": true } }, "current_toml"),
       (doc! { "current_toml.x": 1 }, "current_toml.x"),
+      // The sealed texts: a comparison would tell their length.
+      (doc! { "sealed": { "$exists": true } }, "sealed"),
+      (doc! { "sealed.data": { "$gt": "x" } }, "sealed.data"),
+      (doc! { "sealed.kid": "0123456789abcdef" }, "sealed.kid"),
       (doc! { "logs.stdout": { "$regex": "^a" } }, "logs.stdout"),
       (doc! { "logs.command": "docker run" }, "logs.command"),
       (doc! { "logs.3.stderr": { "$ne": "" } }, "logs.3.stderr"),
