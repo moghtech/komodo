@@ -175,8 +175,8 @@ pub fn open(
 }
 
 /// The encrypted fields the startup sweep covers: users,
-/// variables, accounts, login providers, trusted issuers, the
-/// supporter key, the resource config secrets, the file contents
+/// variables, accounts, login providers, the supporter key, the
+/// resource config secrets, the file contents
 /// cached on resource infos, a Resource Sync's pending view, and the
 /// environments and file contents written on resource configs. Not
 /// the texts of the Updates ([UPDATE_SEALED]), sealed where they are
@@ -602,9 +602,8 @@ async fn rewrap_update_texts(
       if logged.elapsed() >= UPDATE_PROGRESS_INTERVAL {
         logged = Instant::now();
         info!(
-          "{label} | {} values of {} Updates re-encrypted so far",
-          report.rewrapped_total(),
-          report.documents
+          "{label} | the texts of {} Updates re-encrypted so far",
+          report.rewrapped_total()
         );
       }
     },
@@ -643,8 +642,8 @@ pub async fn rewrap_updates_after_rotation()
 }
 
 /// [rewrap_update_texts], and in the same pass the Update texts
-/// stored in their own places (in plaintext, or encrypted one by one)
-/// are encrypted together under the current key of `keys` (see
+/// stored in their own places (in plaintext) are encrypted together
+/// under the current key of `keys` (see
 /// [database::encryption::updates]). Says so when it finds the first,
 /// then its progress every [UPDATE_PROGRESS_INTERVAL].
 async fn seal_update_texts(
@@ -660,24 +659,17 @@ async fn seal_update_texts(
     kids,
     UPDATE_BATCH,
     |report| {
-      if !announced && report.sealed + report.packed > 0 {
+      if !announced && report.sealed > 0 {
         announced = true;
         logged = Instant::now();
-        if report.sealed > 0 {
-          info!(
-            "Update texts are stored in plaintext (Updates from before v2.4): encrypting them with key id {current}, in the background"
-          );
-        } else {
-          info!(
-            "Update texts are stored encrypted one by one (Updates from a development build of v2.4): encrypting each Update's together with key id {current}, in the background"
-          );
-        }
+        info!(
+          "Update texts are stored in plaintext (Updates from before v2.4): encrypting them with key id {current}, in the background"
+        );
       } else if logged.elapsed() >= UPDATE_PROGRESS_INTERVAL {
         logged = Instant::now();
         info!(
-          "Encrypting the Updates | {} plaintext texts encrypted, {} texts encrypted with their Update's and {} values re-encrypted so far, of {} Updates",
+          "Encrypting the Updates | {} plaintext texts encrypted and the texts of {} Updates re-encrypted so far, of {} Updates",
           report.sealed,
-          report.packed,
           report.rewrapped_total(),
           report.documents
         );
@@ -691,12 +683,11 @@ async fn seal_update_texts(
 /// the Updates under the current key, each Update's encrypted
 /// together as the writers store them. The ones in plaintext are
 /// encrypted (the Updates written before 2.4, also ones a restored
-/// backup brought back, and the log the startup cleanup pushes), the
-/// ones encrypted one by one (by a development build of 2.4) with
-/// them, and the ones still under a previous key
-/// (`last_encryption_key`, the key kept at `.old`) are rewrapped.
-/// Reads take them as they are meanwhile: plaintext as stored, the
-/// others through the key they name.
+/// backup brought back, and the log the startup cleanup pushes), and
+/// the ones still under a previous key (`last_encryption_key`, the
+/// key kept at `.old`) are rewrapped. Reads take them as they are
+/// meanwhile: plaintext as stored, the others through the key they
+/// name.
 ///
 /// Nothing records which Updates are done: each start scans them
 /// once on the database, and with nothing left to do that is all it
@@ -747,8 +738,7 @@ pub const REFUSED_UPDATES_WAY_OUT: &str = "Delete them on the database \
 /// ([spawn_update_pass]), as the lines to log: what was rewrapped
 /// from the `previous` keys (when there are any; never "done" while
 /// an Update the database refused still needs one of them), what was
-/// encrypted from plaintext or from texts encrypted one by one, and
-/// the Updates left as they are.
+/// encrypted from plaintext, and the Updates left as they are.
 fn update_pass_summary(
   report: &UpdatesRewrap,
   previous: &[KeyId],
@@ -774,7 +764,7 @@ fn update_pass_summary(
       rewrapped => (
         Level::INFO,
         format!(
-          "Re-encrypting the Updates done: {rewrapped} values re-encrypted ({})",
+          "Re-encrypting the Updates done: the texts of {rewrapped} Updates re-encrypted ({})",
           UpdatesRewrap::describe(&report.rewrapped)
         ),
       ),
@@ -784,37 +774,24 @@ fn update_pass_summary(
     lines.push((
       Level::WARN,
       format!(
-        "{} values of Updates failed to decrypt with the key their id names ({}), {} are malformed: left as they are, their texts don't show",
+        "The texts of {} Updates failed to decrypt with the key their id names ({}), of {} they are malformed: left as they are, their texts don't show",
         report.failed_total(),
         UpdatesRewrap::describe(&report.failed),
         report.malformed
       ),
     ));
   }
-  match (report.sealed, report.packed) {
-    (0, 0) => lines.push((
+  match report.sealed {
+    0 => lines.push((
       Level::DEBUG,
-      String::from(
-        "No Update text is stored in plaintext or encrypted on its own",
+      String::from("No Update text is stored in plaintext"),
+    )),
+    sealed => lines.push((
+      Level::INFO,
+      format!(
+        "Encrypting the Updates done: {sealed} texts which were stored in plaintext are encrypted"
       ),
     )),
-    (sealed, packed) => {
-      let mut parts = Vec::new();
-      if sealed > 0 {
-        parts.push(format!(
-          "{sealed} texts which were stored in plaintext are encrypted"
-        ));
-      }
-      if packed > 0 {
-        parts.push(format!(
-          "{packed} texts which were encrypted one by one are encrypted with their Update's"
-        ));
-      }
-      lines.push((
-        Level::INFO,
-        format!("Encrypting the Updates done: {}", parts.join(", ")),
-      ));
-    }
   }
   if report.refused > 0 {
     lines.push((
@@ -2032,9 +2009,7 @@ mod tests {
       lines,
       [(
         Level::DEBUG,
-        String::from(
-          "No Update text is stored in plaintext or encrypted on its own"
-        )
+        String::from("No Update text is stored in plaintext")
       )]
     );
     // With a previous key, the rewrap part always reports.
@@ -2066,33 +2041,7 @@ mod tests {
       lines[0].1,
       "Encrypting the Updates done: 120 texts which were stored in plaintext are encrypted"
     );
-    // The texts a development build encrypted one by one, with a
-    // plaintext log among them.
-    let lines = update_pass_summary(
-      &UpdatesRewrap {
-        documents: 40,
-        sealed: 1,
-        packed: 160,
-        ..Default::default()
-      },
-      &[],
-    );
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0].0, Level::INFO);
-    assert!(
-      lines[0]
-        .1
-        .contains("1 texts which were stored in plaintext")
-    );
-    assert!(
-      lines[0].1.ends_with(
-        "160 texts which were encrypted one by one are encrypted with their Update's"
-      ),
-      "{}",
-      lines[0].1
-    );
-
-    // Both kinds, and values which don't open.
+    // Both kinds, and texts which don't open.
     let ids = (0..3).map(|_| ObjectId::new()).collect::<Vec<_>>();
     let lines = update_pass_summary(
       &UpdatesRewrap {
@@ -2107,8 +2056,16 @@ mod tests {
     let levels =
       lines.iter().map(|(level, _)| *level).collect::<Vec<_>>();
     assert_eq!(levels, [Level::INFO, Level::WARN, Level::INFO]);
-    assert!(lines[0].1.contains("7 values re-encrypted"));
-    assert!(lines[1].1.starts_with("1 values of Updates failed"));
+    assert!(
+      lines[0].1.contains("the texts of 7 Updates re-encrypted"),
+      "{}",
+      lines[0].1
+    );
+    assert!(
+      lines[1].1.starts_with("The texts of 1 Updates failed"),
+      "{}",
+      lines[1].1
+    );
     assert!(lines[2].1.contains("9 texts"));
 
     // Updates the database refused: named with their codes and what

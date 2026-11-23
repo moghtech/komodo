@@ -2,18 +2,10 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use database::{
-  encryption::{
-    FieldId,
-    fields::{
-      UPDATE_CURRENT_TOML, UPDATE_LOG_COMMAND, UPDATE_LOG_STDERR,
-      UPDATE_LOG_STDOUT, UPDATE_PREV_TOML,
-    },
-    is_sealed,
-    updates::{
-      MAX_UPDATE_BYTES, SEALED, Stored, UpdateTexts, open_texts,
-      seal_texts, sealed_document, sealed_overhead, shorten_middle,
-      shortened_len, stored_sealed,
-    },
+  encryption::updates::{
+    CURRENT_TOML, MAX_UPDATE_BYTES, PREV_TOML, SEALED, Stored,
+    UpdateTexts, open_texts, seal_texts, sealed_document,
+    sealed_overhead, shorten_middle, shortened_len, stored_sealed,
   },
   mungos::{
     by_id::{find_one_by_id, update_one_by_id},
@@ -111,8 +103,7 @@ pub async fn update_update(update: Update) -> anyhow::Result<()> {
 /// The keys of an Update's document which hold texts, besides its
 /// logs: the tomls in their own places, and the texts sealed
 /// together.
-const TEXT_KEYS: [&str; 3] =
-  [UPDATE_PREV_TOML.path, UPDATE_CURRENT_TOML.path, SEALED];
+const TEXT_KEYS: [&str; 3] = [PREV_TOML, CURRENT_TOML, SEALED];
 
 /// The statement which writes a stored Update ([stored_update]) over
 /// the one on the database: every field it has is set (the logs as a
@@ -183,7 +174,7 @@ fn take_texts(update: &mut Update) -> UpdateTexts {
 
 /// Puts the texts which were sealed together back into their places:
 /// each into a place which is empty. A text stored in its own place
-/// stays (see [open_update]).
+/// (plaintext, see [open_update]) stays.
 fn put_texts(update: &mut Update, mut texts: UpdateTexts) {
   fn put(place: &mut String, text: &mut String) {
     if place.is_empty() {
@@ -201,21 +192,8 @@ fn put_texts(update: &mut Update, mut texts: UpdateTexts) {
   }
 }
 
-/// The places of the texts of an Update, each with the field a text
-/// sealed on its own there is bound to ([UPDATE_PREV_TOML]).
-fn update_texts(update: &mut Update) -> Vec<(FieldId, &mut String)> {
-  let mut texts = Vec::with_capacity(2 + 3 * update.logs.len());
-  texts.push((UPDATE_PREV_TOML, &mut update.prev_toml));
-  texts.push((UPDATE_CURRENT_TOML, &mut update.current_toml));
-  for log in &mut update.logs {
-    texts.push((UPDATE_LOG_COMMAND, &mut log.command));
-    texts.push((UPDATE_LOG_STDOUT, &mut log.stdout));
-    texts.push((UPDATE_LOG_STDERR, &mut log.stderr));
-  }
-  texts
-}
-
-/// [update_texts], to read.
+/// The texts of an Update: the tomls of a config change, and each
+/// log's command and output.
 fn texts(update: &Update) -> impl Iterator<Item = &String> {
   [&update.prev_toml, &update.current_toml].into_iter().chain(
     update
@@ -247,37 +225,22 @@ pub(crate) fn read_update(
 ///
 /// - The texts sealed together (as 2.4 stores them) are opened into
 ///   their places.
-/// - A text stored in its own place stays there, as it is when it is
-///   plaintext (an Update written before 2.4, or a log pushed onto the
-///   stored Update, like the shutdown cleanup's), opened when it is
-///   sealed on its own (by a development build of 2.4). The background
-///   pass of each start seals those with the others
+/// - A text stored in its own place is plaintext, and stays there as
+///   it is: an Update written before 2.4, or a log pushed onto the
+///   stored Update (the startup cleanup's). The background pass of
+///   each start seals those with the others
 ///   ([encryption::spawn_update_pass]), and they read the same before
 ///   and after.
 ///
-/// What fails to decrypt (tampered, or sealed under a key which is no
-/// longer configured) is logged: a text in its own place is left as
-/// stored, like the cached files, and texts sealed together leave
-/// [UNREADABLE_TEXTS] as the output of each log without one. Reading
-/// one broken Update never fails.
+/// Texts which fail to decrypt (tampered, or sealed under a key which
+/// is no longer configured) are logged, and leave [UNREADABLE_TEXTS]
+/// as the output of each log without one. Reading one broken Update
+/// never fails.
 fn open_update(update: &mut Update, sealed: Option<&Bson>) {
-  let id = update.id.clone();
-  let mut failed = None;
-  for (field, value) in update_texts(update) {
-    if !is_sealed(value) {
-      continue;
-    }
-    match encryption::open(value, field, &id) {
-      Ok(plaintext) => *value = plaintext.to_string(),
-      Err(e) => {
-        failed.get_or_insert(e);
-      }
-    }
-  }
   let opened = match stored_sealed(sealed) {
     Stored::Absent => Ok(None),
     Stored::Sealed(sealed) => {
-      open_texts(&encryption::keys(), &sealed, &id).map(Some)
+      open_texts(&encryption::keys(), &sealed, &update.id).map(Some)
     }
     Stored::Malformed => Err(anyhow!(
       "the texts sealed at '{SEALED}' are in a form this version doesn't know"
@@ -292,11 +255,8 @@ fn open_update(update: &mut Update, sealed: Option<&Bson>) {
           log.stdout = String::from(UNREADABLE_TEXTS);
         }
       }
-      failed.get_or_insert(e);
+      warn!("Update {} | texts failed to decrypt | {e:#}", update.id);
     }
-  }
-  if let Some(e) = failed {
-    warn!("Update {id} | texts failed to decrypt | {e:#}");
   }
 }
 
@@ -812,8 +772,7 @@ mod tests {
     assert!(stored_size <= MAX_UPDATE_BYTES, "{stored_size}");
     assert!(stored_size > 10 * 1024 * 1024, "{stored_size}");
 
-    // An Update under the limit is left as it is: 13 MiB of output,
-    // which sealed text by text (base64) was over it.
+    // An Update under the limit is left as it is: 13 MiB of output.
     let mut whole = Update {
       logs: vec![Log::simple("Build", "x".repeat(13 * 1024 * 1024))],
       ..Default::default()
@@ -1011,12 +970,10 @@ mod tests {
     );
   }
 
-  /// An Update stored before 2.4 (plaintext) reads as it is, one a
-  /// development build of 2.4 sealed text by text reads opened; a
-  /// text which fails to decrypt (eg. sealed for another Update) is
-  /// left as stored, without failing the read or the other texts. A
-  /// log pushed in plaintext onto an Update of 2.4 reads with the
-  /// sealed ones.
+  /// An Update stored before 2.4 (plaintext) reads as it is, also a
+  /// text which reads like an encrypted value: nothing is opened in
+  /// its own place. A log pushed in plaintext onto an Update of 2.4
+  /// reads with the sealed ones.
   #[test]
   fn updates_stored_in_other_forms_still_read() {
     crate::encryption::init_test_keys();
@@ -1024,33 +981,18 @@ mod tests {
     let as_written = serde_json::to_value(&update).unwrap();
 
     // Before 2.4: the document is the Update.
-    let plain = to_document(&update).unwrap();
+    let mut plain = to_document(&update).unwrap();
     let read = read_update(plain.clone()).unwrap();
     assert_eq!(serde_json::to_value(&read).unwrap(), as_written);
-
-    // Text by text: each sealed for its field of this Update.
-    let mut one_by_one = update.clone();
-    let id = one_by_one.id.clone();
-    for (field, value) in update_texts(&mut one_by_one) {
-      if !value.is_empty() {
-        *value = crate::encryption::seal(value, field, &id).unwrap();
-      }
-    }
-    let mut document = to_document(&one_by_one).unwrap();
-    holds_none(&document, &SECRETS);
-    let read = read_update(document.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&read).unwrap(), as_written);
-    // One of them moved here from another Update: left as stored.
-    let other = crate::encryption::seal(
-      "moved here",
-      UPDATE_LOG_STDOUT,
-      &ObjectId::new().to_hex(),
-    )
-    .unwrap();
-    let logs = document.get_array_mut("logs").unwrap();
-    logs[1].as_document_mut().unwrap().insert("stdout", &other);
-    let read = read_update(document).unwrap();
-    assert_eq!(read.logs[1].stdout, other);
+    // Output which looks encrypted is output: read as it is stored.
+    let looks_sealed = "enc:v1:0123456789abcdef:AA:AA:AA:AA";
+    let logs = plain.get_array_mut("logs").unwrap();
+    logs[1]
+      .as_document_mut()
+      .unwrap()
+      .insert("stdout", looks_sealed);
+    let read = read_update(plain).unwrap();
+    assert_eq!(read.logs[1].stdout, looks_sealed);
     assert_eq!(read.logs[1].command, update.logs[1].command);
     assert_eq!(read.current_toml, update.current_toml);
 

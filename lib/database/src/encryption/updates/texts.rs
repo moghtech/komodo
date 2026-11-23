@@ -31,9 +31,9 @@
 //! The texts' own places (`prev_toml`, `current_toml`, each log's
 //! `command`, `stdout` and `stderr`) are left empty. A text which is
 //! stored in its place all the same (an Update written before 2.4, a
-//! log pushed without sealing, a text sealed on its own by a
-//! development build of 2.4) reads from there, and the pass of a start
-//! seals it with the others ([super::seal_updates]).
+//! log pushed without sealing) is plaintext: it reads from there as it
+//! is, and the pass of a start seals it with the others
+//! ([super::seal_updates]).
 //!
 //! Compressing before sealing makes the length of `data` depend on how
 //! much the texts repeat, besides how long they are. That tells
@@ -94,6 +94,14 @@ pub fn sealed_binary(bytes: Vec<u8>) -> Binary {
     bytes,
   }
 }
+
+/// The keys of an Update's document which are the places of its
+/// tomls.
+pub const PREV_TOML: &str = "prev_toml";
+pub const CURRENT_TOML: &str = "current_toml";
+
+/// The key of an Update's document which holds its logs.
+pub const LOGS: &str = "logs";
 
 /// The keys of the texts of a log, in the order they are framed.
 pub const LOG_TEXTS: [&str; 3] = ["command", "stdout", "stderr"];

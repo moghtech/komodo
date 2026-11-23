@@ -39,12 +39,14 @@ pub const PIN_BYTES: usize = 256;
 ///   encrypted fields and the Update texts sealed (the stored
 ///   plaintext comes from before v2.4, or a database write), and the
 ///   only plaintext an Update gets is a log appended by the startup
-///   cleanup, at a path of its own. So a concurrent writer replaces a
-///   plaintext value with a sealed one, which starts with
-///   [SEALED_PREFIX](super::SEALED_PREFIX), unlike any plaintext
-///   value the passes pick. (A plaintext value starting with a NUL
-///   has an empty head, and its pin matches any string: no writer
-///   changes it either.)
+///   cleanup, at a path of its own. So a concurrent writer replaces
+///   the plaintext value of a field with a sealed one, which starts
+///   with [SEALED_PREFIX](super::SEALED_PREFIX) unlike any plaintext
+///   value the sweep picks, and a text in its own place of an Update
+///   with an empty one (it seals the texts together, at `sealed`),
+///   unlike any text the passes pick. (A plaintext value starting
+///   with a NUL has an empty head, and its pin matches any string: no
+///   writer changes it either.)
 pub fn pin(stored: &str) -> Bson {
   if stored.len() <= PIN_BYTES {
     return Bson::String(stored.to_string());

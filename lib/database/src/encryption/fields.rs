@@ -51,14 +51,6 @@ pub const USER_PASSKEY: FieldId =
 pub const LOGIN_PROVIDER_CLIENT_SECRET: FieldId =
   FieldId::new("LoginProvider", "config.params.client_secret");
 
-/// The reviewer credential of a trusted issuer verifying tokens with
-/// a cluster's TokenReview API (a Kubernetes service account bearer
-/// token), bound to the issuer's id (`issuer_id`, which the auth
-/// server generates and never changes). Absent for the other key
-/// sources, where `params` is no document.
-pub const TRUSTED_ISSUER_REVIEW_TOKEN: FieldId =
-  FieldId::new("TrustedIssuer", "issuer.keys.params.token");
-
 /// The Mogh supporter key a super admin set in the UI: one
 /// document, holding the key's instance private key.
 pub const SUPPORTER_KEY: FieldId =
@@ -162,22 +154,6 @@ pub const ACTION_FILE_CONTENTS: FieldId =
 /// its texts.
 pub const UPDATE_SEALED: FieldId = FieldId::new("Update", "sealed");
 
-/// The places of the texts of an Update ([UPDATE_SEALED]), which they
-/// were sealed in one by one by the development builds of 2.4, each
-/// bound to its field (and the Update's id). Such a text reads through
-/// its field, until the pass of a start seals it with the others.
-pub const UPDATE_PREV_TOML: FieldId =
-  FieldId::new("Update", "prev_toml");
-pub const UPDATE_CURRENT_TOML: FieldId =
-  FieldId::new("Update", "current_toml");
-/// The log fields: `logs.<field>` of each log.
-pub const UPDATE_LOG_COMMAND: FieldId =
-  FieldId::new("Update", "logs.command");
-pub const UPDATE_LOG_STDOUT: FieldId =
-  FieldId::new("Update", "logs.stdout");
-pub const UPDATE_LOG_STDERR: FieldId =
-  FieldId::new("Update", "logs.stderr");
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -195,10 +171,6 @@ mod tests {
     assert_eq!(
       ALERTER_ENDPOINT_URL.to_string(),
       "Alerter.config.endpoint.params.url"
-    );
-    assert_eq!(
-      TRUSTED_ISSUER_REVIEW_TOKEN.aad("aB3dE5fG7h"),
-      "komodo:TrustedIssuer.issuer.keys.params.token:aB3dE5fG7h"
     );
   }
 }

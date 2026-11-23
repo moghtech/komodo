@@ -27,9 +27,7 @@ pub struct TrustedIssuerRecord {
   pub issuer_id: String,
 
   /// The issuer, as given by the auth server. Komodo refuses the
-  /// TokenReview key source (400); one stored by a development build
-  /// of 2.4 is handed out disabled, its reviewer credential
-  /// (`keys.params.token`) kept encrypted on the database.
+  /// TokenReview key source (400).
   pub issuer: TrustedIssuer,
 
   #[serde(default)]

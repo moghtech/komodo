@@ -24,20 +24,20 @@ fn kid(byte: u8) -> KeyId {
   keys(byte, &[]).current_id()
 }
 
-/// What a rotation's pass picks: the values under `kids`.
+/// What a rotation's pass picks: the sealed texts under `kids`.
 fn under(kids: &[KeyId]) -> Picked<'_> {
   Picked {
     kids,
-    in_place: None,
+    in_place: false,
   }
 }
 
-/// What the startup pass of a Core whose current key is `current`
-/// picks: the texts in their own places, and the values under `kids`.
-fn startup(current: u8, kids: &[KeyId]) -> Picked<'_> {
+/// What the startup pass picks: the texts in their own places, and
+/// the sealed texts under `kids`.
+fn startup(kids: &[KeyId]) -> Picked<'_> {
   Picked {
     kids,
-    in_place: Some(kid(current)),
+    in_place: true,
   }
 }
 
@@ -169,10 +169,7 @@ fn sealed_update(doc: &Document, keys: &EncryptionKeys) -> Document {
   let id = doc.get_object_id("_id").unwrap().to_hex();
   let mut all = UpdateTexts::default();
   let mut stored = doc.clone();
-  for InPlace {
-    place, path, text, ..
-  } in texts(doc)
-  {
+  for InPlace { place, path, text } in in_place(doc) {
     *all.at(place) = text.to_string();
     set_at(&mut stored, &path, "");
   }
@@ -183,47 +180,9 @@ fn sealed_update(doc: &Document, keys: &EncryptionKeys) -> Document {
   stored
 }
 
-/// An Update as a development build of 2.4 stored it: each text
-/// sealed on its own under `keys`' current key, and a log pushed in
-/// plaintext (the startup cleanup).
-fn one_by_one(id: ObjectId, keys: &EncryptionKeys) -> Document {
-  let hex = id.to_hex();
-  let seal = |field: FieldId, text: &str| {
-    keys.seal(text, &field.aad(&hex)).unwrap()
-  };
-  doc! {
-    "_id": id,
-    "operation": "UpdateDeployment",
-    "prev_toml": seal(UPDATE_PREV_TOML, "environment = \"\""),
-    "current_toml": seal(UPDATE_CURRENT_TOML, "environment = \"DB=hunter2\""),
-    "logs": [
-      {
-        "stage": "Docker Run",
-        "command": seal(UPDATE_LOG_COMMAND, "docker run --env DB=hunter2"),
-        "stdout": seal(UPDATE_LOG_STDOUT, "container-id"),
-        "stderr": "",
-        "success": true,
-      },
-      { "stage": "Komodo shutdown", "command": "", "stdout": "", "stderr": "shutdown" },
-    ],
-  }
-}
-
-/// The texts of [one_by_one], as they read.
-const ONE_BY_ONE_TEXTS: [&str; 8] = [
-  "environment = \"\"",
-  "environment = \"DB=hunter2\"",
-  "docker run --env DB=hunter2",
-  "container-id",
-  "",
-  "",
-  "",
-  "shutdown",
-];
-
 /// The texts of the Update as Core reads them, in order (the tomls,
 /// then each log's three): the ones sealed together, and any stored
-/// in its own place from there (opened when it is sealed on its own).
+/// in its own place from there, as it is.
 fn read(doc: &Document, keys: &EncryptionKeys) -> Vec<String> {
   let id = doc.get_object_id("_id").unwrap().to_hex();
   let mut all = match stored_sealed(doc.get(SEALED)) {
@@ -231,14 +190,8 @@ fn read(doc: &Document, keys: &EncryptionKeys) -> Vec<String> {
     Stored::Absent => UpdateTexts::default(),
     Stored::Malformed => panic!("malformed sealed texts"),
   };
-  for InPlace {
-    place, field, text, ..
-  } in texts(doc)
-  {
-    if !text.is_empty() {
-      *all.at(place) =
-        keys.open(text, &field.aad(&id)).unwrap().to_string();
-    }
+  for InPlace { place, text, .. } in in_place(doc) {
+    *all.at(place) = text.to_string();
   }
   let logs = doc.get_array("logs").map(Vec::len).unwrap_or_default();
   let mut flat =
@@ -260,7 +213,7 @@ fn read(doc: &Document, keys: &EncryptionKeys) -> Vec<String> {
 /// Whether every text of the Update is stored sealed together under
 /// the key with the id: none is left in its own place.
 fn sealed_under_key(doc: &Document, kid: KeyId) -> bool {
-  texts(doc).iter().all(|in_place| in_place.text.is_empty())
+  in_place(doc).is_empty()
     && matches!(
       stored_sealed(doc.get(SEALED)),
       Stored::Sealed(sealed) if sealed.kid == kid
@@ -281,119 +234,6 @@ fn sealed_data(doc: &Document) -> Vec<u8> {
   }
 }
 
-#[test]
-fn patterns_pick_by_key_id() {
-  let (a, b, c) = (kid(1), kid(2), kid(3));
-  let regex = |pattern: &str| regex::Regex::new(pattern).unwrap();
-  let under = regex(&sealed_under_pattern(&[a, b]));
-  let outside = regex(&sealed_outside_pattern(&[a, b]));
-  let anything = regex(&sealed_outside_pattern(&[]));
-  for (text, is_under, is_outside) in [
-    (format!("enc:v1:{a}:x:y:z:w"), true, false),
-    (format!("enc:v1:{b}:x"), true, false),
-    (format!("enc:v1:{c}:x:y:z:w"), false, true),
-    // A malformed key id, plaintext, a prefix in the middle.
-    (String::from("enc:v1:nothex0123456789:x"), false, false),
-    (String::from("environment = \"\""), false, false),
-    (format!("log: enc:v1:{c}:x"), false, false),
-  ] {
-    assert_eq!(under.is_match(&text), is_under, "{text}");
-    assert_eq!(outside.is_match(&text), is_outside, "{text}");
-    assert_eq!(
-      anything.is_match(&text),
-      is_under || is_outside,
-      "{text}"
-    );
-  }
-  // Any other key id than the excluded ones: every one which
-  // differs from them at any char.
-  let a = a.to_string();
-  for i in 0..16 {
-    for c in "0123456789abcdef".chars() {
-      let mut other = a.clone().into_bytes();
-      other[i] = c as u8;
-      let other = String::from_utf8(other).unwrap();
-      let text = format!("enc:v1:{other}:x");
-      let excluded = other == a || other == b.to_string();
-      assert_eq!(outside.is_match(&text), !excluded, "{other}");
-    }
-  }
-}
-
-/// The regex of the texts the startup pass takes from their places
-/// matches what [is_plain] tells, and the texts sealed on their own
-/// under the current key or a picked one.
-#[test]
-fn the_pattern_of_the_texts_in_place_matches_them() {
-  // No char of the prefix needs escaping in the pattern.
-  assert!(
-    SEALED_PREFIX
-      .chars()
-      .all(|c| c.is_ascii_alphanumeric() || c == ':')
-  );
-  let (a, b, c) = (kid(1), kid(2), kid(3));
-  let current = startup(1, &[]).text_pattern().unwrap();
-  assert_eq!(
-    current,
-    format!(
-      "^(?:enc:v1:(?:{a}):|[^e]|e(?:[^n]|$)|en(?:[^c]|$)|enc(?:[^:]|$)|enc:(?:[^v]|$)|enc:v(?:[^1]|$)|enc:v1(?:[^:]|$))"
-    )
-  );
-  let with_previous = startup(1, &[b]).text_pattern().unwrap();
-  // A rotation's pass: only the texts under its keys; none without.
-  assert_eq!(
-    under(&[b]).text_pattern().unwrap(),
-    format!("^enc:v1:(?:{b}):")
-  );
-  assert_eq!(under(&[]).text_pattern(), None);
-  let regex = |pattern: &str| regex::Regex::new(pattern).unwrap();
-  let (current, with_previous) =
-    (regex(&current), regex(&with_previous));
-  let mut texts = vec![
-    String::new(),
-    String::from("plain"),
-    String::from("environment = \"\""),
-    String::from("\nenc:v1:after a line break"),
-    String::from("\u{e9}nc:v1:"),
-    String::from("ENC:V1:"),
-    String::from("enc:v2:something"),
-    String::from("enc:v1"),
-    String::from("enc:v1\n"),
-    String::from("e\nnc:v1:"),
-    format!("log: enc:v1:{a}:x"),
-    // Sealed, or carrying the prefix by chance.
-    String::from("enc:v1:"),
-    String::from("enc:v1:nothex0123456789:x"),
-    String::from("enc:v1:\n"),
-    format!("enc:v1:{a}:x:y:z:w"),
-    format!("enc:v1:{b}:x:y:z:w"),
-    format!("enc:v1:{c}:x:y:z:w"),
-  ];
-  // Every start of the prefix, alone and going on otherwise.
-  for end in 1..SEALED_PREFIX.len() {
-    let start = &SEALED_PREFIX[..end];
-    texts.push(start.to_string());
-    texts.push(format!("{start}\n"));
-    texts.push(format!("{start}{start}"));
-    texts.push(format!("{start}{}", &SEALED_PREFIX[end..]));
-  }
-  for text in texts {
-    assert_eq!(
-      current.is_match(&text),
-      is_plain(&text) || picked_kid(&text, &[a]).is_some(),
-      "{text:?}"
-    );
-    assert_eq!(
-      with_previous.is_match(&text),
-      is_plain(&text) || picked_kid(&text, &[a, b]).is_some(),
-      "{text:?}"
-    );
-  }
-  assert!(is_plain("enc:v1"));
-  assert!(!is_plain("enc:v1:"));
-  assert!(!is_plain(""));
-}
-
 /// What each pass picks of the forms an Update is stored in, and the
 /// filter it asks the database with.
 #[test]
@@ -403,73 +243,83 @@ fn passes_pick_by_what_an_update_holds() {
   let plain = plain_update(id);
   let under_a = sealed_update(&plain, &a);
   let under_b = sealed_update(&plain, &b);
-  let texts_a = one_by_one(id, &a);
-  let mut texts_b = one_by_one(id, &b);
-  texts_b.get_array_mut("logs").unwrap().truncate(1);
+  // Sealed under the current key, with a log pushed in plaintext.
+  let mut pushed = under_b.clone();
+  pushed
+    .get_array_mut("logs")
+    .unwrap()
+    .push(Bson::Document(doc! {
+      "stage": "Komodo shutdown",
+      "command": "",
+      "stdout": "",
+      "stderr": "shutdown",
+    }));
+  // A text which reads like a sealed value is a text in its place.
+  let looks_sealed = doc! {
+    "_id": id,
+    "prev_toml": format!("enc:v1:{}:AAAA:AAAA:AAAA:AAAA", kid(1)),
+    "logs": [],
+  };
   let none = doc! {
     "_id": id,
+    "prev_toml": "",
     "logs": [{ "stage": "Pull", "command": "", "stdout": "", "stderr": "" }],
   };
   let previous = [kid(1)];
   let rotation = under(&previous);
-  let start = startup(2, &previous);
+  let start = startup(&previous);
   // (the Update, picked by the rotation's pass, by the startup's)
   for (doc, by_rotation, by_start) in [
     (&plain, false, true),
     (&under_a, true, true),
     (&under_b, false, false),
-    (&texts_a, true, true),
-    (&texts_b, false, true),
+    (&pushed, false, true),
+    (&looks_sealed, false, true),
     (&none, false, false),
   ] {
     assert_eq!(rotation.picks(doc), by_rotation, "{doc}");
     assert_eq!(start.picks(doc), by_start, "{doc}");
   }
-  // A startup pass without previous keys: the texts in place which
-  // the current key reads. Not the ones under another key, but the
-  // plaintext log next to them.
-  assert!(!startup(2, &[]).picks(&under_a));
-  assert!(startup(2, &[]).picks(&plain));
-  assert!(startup(2, &[]).picks(&texts_a));
-  let mut only_texts_a = texts_a.clone();
-  only_texts_a.get_array_mut("logs").unwrap().truncate(1);
-  assert!(!startup(2, &[]).picks(&only_texts_a));
+  // A startup pass without previous keys: the texts in place only.
+  assert!(!startup(&[]).picks(&under_a));
+  assert!(startup(&[]).picks(&plain));
+  assert!(startup(&[]).picks(&pushed));
 
-  // The filters: the key id of the sealed texts, and each text.
-  let filter = rotation.filter();
-  let conditions = filter.get_array("$or").unwrap();
-  assert_eq!(conditions.len(), 6);
+  // The filters: the key id of the sealed texts, and each place of a
+  // text.
   assert_eq!(
-    conditions[0],
-    Bson::Document(
-      doc! { "sealed.kid": { "$in": [kid(1).to_string()] } }
-    )
+    rotation.filter(),
+    doc! {
+      "$or": [{ "sealed.kid": { "$in": [kid(1).to_string()] } }],
+    }
   );
   assert_eq!(
-    conditions[3],
-    Bson::Document(doc! {
-      "logs.command": { "$regex": format!("^enc:v1:(?:{}):", kid(1)) },
-    })
+    startup(&[]).filter(),
+    doc! {
+      "$or": [
+        { "prev_toml": { "$gt": "" } },
+        { "current_toml": { "$gt": "" } },
+        { "logs.command": { "$gt": "" } },
+        { "logs.stdout": { "$gt": "" } },
+        { "logs.stderr": { "$gt": "" } },
+      ],
+    }
   );
-  let filter = startup(2, &[]).filter();
-  assert_eq!(filter.get_array("$or").unwrap().len(), 5);
+  assert_eq!(start.filter().get_array("$or").unwrap().len(), 6);
   // Nothing picked: a filter which matches nothing.
   assert!(under(&[]).is_nothing());
   assert_eq!(under(&[]).filter(), doc! { "_id": { "$in": [] } });
   assert!(!under(&[]).picks(&under_a));
 
   // The Updates which need a key other than the given ones.
-  let outside = sealed_outside_filter(&[kid(2)]);
-  let conditions = outside.get_array("$or").unwrap();
-  assert_eq!(conditions.len(), 6);
   assert_eq!(
-    conditions[5],
-    Bson::Document(doc! {
+    sealed_outside_filter(&[kid(2)]),
+    doc! {
       "sealed.kid": {
         "$regex": "^[0-9a-f]{16}$",
         "$nin": [kid(2).to_string()],
       },
-    })
+    }
   );
 }
 
@@ -540,10 +390,10 @@ fn a_pass_seals_the_plaintext_texts() {
   let keys = keys(2, &[1]);
   let id = ObjectId::new();
   let doc = plain_update(id);
-  assert!(startup(2, &[]).picks(&doc));
+  assert!(startup(&[]).picks(&doc));
   assert!(!under(&[kid(1)]).picks(&doc));
 
-  let write = document_write(&doc, startup(2, &[]), &keys).unwrap();
+  let write = document_write(&doc, startup(&[]), &keys).unwrap();
   assert_eq!(
     counts(&write),
     UpdatesRewrap {
@@ -596,7 +446,7 @@ fn a_pass_seals_the_plaintext_texts() {
   assert!(log.get_bool("success").unwrap());
   assert_eq!(read(&stored, &keys), PLAIN_TEXTS);
   // Done: no pass picks it again.
-  assert!(!startup(2, &[kid(1)]).picks(&stored));
+  assert!(!startup(&[kid(1)]).picks(&stored));
   // The texts sealed for one Update don't open on another.
   let mut other = stored.clone();
   other.insert("_id", ObjectId::new());
@@ -612,145 +462,22 @@ fn a_pass_seals_the_plaintext_texts() {
   assert!(write.is_empty());
   assert_eq!(counts(&write), UpdatesRewrap::default());
 
-  // Texts which carry the prefix without being values of the keys
-  // (output can be any text) are no plaintext to the pass, and stay:
-  // the others are sealed around them.
-  let mut chance = plain_update(id);
-  chance.insert("prev_toml", "enc:v1:not a sealed value");
-  chance.insert(
-    "current_toml",
-    format!("enc:v1:{}:AAAA:AAAA:AAAA:AAAA", kid(9)),
-  );
+  // A text which reads like a sealed value (output can be any text)
+  // is a text in its place like any other: sealed with the others,
+  // and read back as it was.
+  let mut looks_sealed = plain_update(id);
+  let value = format!("enc:v1:{}:AAAA:AAAA:AAAA:AAAA", kid(9));
+  looks_sealed.insert("prev_toml", "enc:v1:not a sealed value");
+  looks_sealed.insert("current_toml", &value);
   let write =
-    document_write(&chance, startup(2, &[]), &keys).unwrap();
-  assert_eq!(counts(&write).sealed, 2);
-  assert_eq!(
-    set_paths(&write),
-    ["logs.0.command", "logs.0.stdout", "sealed"]
-  );
-  let stored = written(&chance, &write);
-  assert_eq!(
-    stored.get_str("prev_toml").unwrap(),
-    "enc:v1:not a sealed value"
-  );
-  assert!(!startup(2, &[]).picks(&stored));
-}
-
-/// The texts a development build of 2.4 sealed one by one are sealed
-/// together: by the startup pass (also the ones under the current
-/// key), and by a rotation's pass the ones under the keys it rotates
-/// from.
-#[test]
-fn texts_sealed_one_by_one_are_sealed_together() {
-  let a = keys(1, &[]);
-  let b = keys(2, &[1]);
-  let id = ObjectId::new();
-  let doc = one_by_one(id, &a);
-  let before = size(&doc);
-
-  // The startup pass under the same key: nothing rotates.
-  let write = document_write(&doc, startup(1, &[]), &a).unwrap();
-  assert_eq!(
-    counts(&write),
-    UpdatesRewrap {
-      packed: 4,
-      sealed: 1,
-      ..Default::default()
-    }
-  );
-  // Each text is pinned as stored (the sealed ones whole: short).
-  assert_eq!(
-    statement(&write).filter.get_str("logs.0.stdout").unwrap(),
-    doc.get_array("logs").unwrap()[0]
-      .as_document()
-      .unwrap()
-      .get_str("stdout")
-      .unwrap()
-  );
-  let stored = written(&doc, &write);
-  assert!(sealed_under_key(&stored, kid(1)));
-  assert_eq!(read(&stored, &a), ONE_BY_ONE_TEXTS);
-  // Five envelopes and their base64 gone: a fraction of the size.
-  assert!(size(&stored) * 2 < before, "{} {before}", size(&stored));
-  assert!(!startup(1, &[]).picks(&stored));
-
-  // A rotation's pass: the texts under the previous key are sealed
-  // together under the current one, the plaintext log stays in its
-  // place.
-  let write = document_write(&doc, under(&[kid(1)]), &b).unwrap();
-  assert_eq!(
-    counts(&write),
-    UpdatesRewrap {
-      rewrapped: BTreeMap::from([(kid(1), 4)]),
-      ..Default::default()
-    }
-  );
-  assert!(!set_paths(&write).contains(&"logs.1.stderr"));
-  let rotated = written(&doc, &write);
-  assert!(!under(&[kid(1)]).picks(&rotated));
-  let only_b = keys(2, &[]);
-  assert_eq!(read(&rotated, &only_b), ONE_BY_ONE_TEXTS);
-  assert_eq!(
-    rotated.get_array("logs").unwrap()[1]
-      .as_document()
-      .unwrap()
-      .get_str("stderr")
-      .unwrap(),
-    "shutdown"
-  );
-  // The next start takes the log in: sealed again with the others,
-  // pinned by the key layer of the sealed texts.
-  let write = document_write(&rotated, startup(2, &[]), &b).unwrap();
-  assert_eq!(
-    counts(&write),
-    UpdatesRewrap {
-      sealed: 1,
-      ..Default::default()
-    }
-  );
-  assert_eq!(
-    statement(&write).filter,
-    doc! {
-      "sealed.key": sealed_binary(sealed_key(&rotated)),
-      "logs.1.stderr": "shutdown",
-    }
-  );
-  let stored = written(&rotated, &write);
+    document_write(&looks_sealed, startup(&[]), &keys).unwrap();
+  assert_eq!(counts(&write).sealed, 4);
+  let stored = written(&looks_sealed, &write);
   assert!(sealed_under_key(&stored, kid(2)));
-  assert_eq!(read(&stored, &only_b), ONE_BY_ONE_TEXTS);
-
-  // In one pass after a restart with the previous key: everything.
-  let write =
-    document_write(&doc, startup(2, &[kid(1)]), &b).unwrap();
-  assert_eq!(
-    counts(&write),
-    UpdatesRewrap {
-      rewrapped: BTreeMap::from([(kid(1), 4)]),
-      sealed: 1,
-      ..Default::default()
-    }
-  );
-  assert!(sealed_under_key(&written(&doc, &write), kid(2)));
-
-  // A text bound to another Update fails, a malformed one is counted,
-  // both are left in their places; the others are sealed together.
-  let mut broken = doc.clone();
-  let other = a
-    .seal("x", &UPDATE_PREV_TOML.aad(&ObjectId::new().to_hex()))
-    .unwrap();
-  broken.insert("prev_toml", &other);
-  broken.insert("current_toml", format!("enc:v1:{}:nope", kid(1)));
-  let write = document_write(&broken, under(&[kid(1)]), &b).unwrap();
-  let counted = counts(&write);
-  assert_eq!(counted.failed, BTreeMap::from([(kid(1), 1)]));
-  assert_eq!(counted.malformed, 1);
-  assert_eq!(counted.rewrapped, BTreeMap::from([(kid(1), 2)]));
-  assert_eq!(
-    set_paths(&write),
-    ["logs.0.command", "logs.0.stdout", "sealed"]
-  );
-  let stored = written(&broken, &write);
-  assert_eq!(stored.get_str("prev_toml").unwrap(), other);
+  let texts = read(&stored, &keys);
+  assert_eq!(texts[0], "enc:v1:not a sealed value");
+  assert_eq!(texts[1], value);
+  assert!(!startup(&[]).picks(&stored));
 }
 
 /// A log pushed in plaintext onto an Update of 2.4 (the startup
@@ -776,7 +503,7 @@ fn a_pushed_log_is_sealed_with_the_others() {
   expected.extend(["", "", "shutdown"]);
   assert_eq!(read(&doc, &a), expected);
 
-  let write = document_write(&doc, startup(1, &[]), &a).unwrap();
+  let write = document_write(&doc, startup(&[]), &a).unwrap();
   assert_eq!(
     counts(&write),
     UpdatesRewrap {
@@ -791,8 +518,7 @@ fn a_pushed_log_is_sealed_with_the_others() {
 
   // After a rotation: the sealed texts move to the current key with
   // the log (counted once), in the one statement.
-  let write =
-    document_write(&doc, startup(2, &[kid(1)]), &b).unwrap();
+  let write = document_write(&doc, startup(&[kid(1)]), &b).unwrap();
   assert_eq!(
     counts(&write),
     UpdatesRewrap {
@@ -808,7 +534,7 @@ fn a_pushed_log_is_sealed_with_the_others() {
   // Sealed texts which don't open (here: no key for them) can't be
   // sealed again with the log: counted, and all is left as it is.
   let only_b = keys(2, &[]);
-  let write = document_write(&doc, startup(2, &[]), &only_b).unwrap();
+  let write = document_write(&doc, startup(&[]), &only_b).unwrap();
   assert!(write.is_empty());
   assert_eq!(
     counts(&write),
@@ -820,7 +546,7 @@ fn a_pushed_log_is_sealed_with_the_others() {
   // The same for sealed texts in a form this version doesn't know.
   let mut later = doc.clone();
   set_at(&mut later, "sealed.v", 2);
-  let write = document_write(&later, startup(1, &[]), &a).unwrap();
+  let write = document_write(&later, startup(&[]), &a).unwrap();
   assert!(write.is_empty());
   assert_eq!(write.left.malformed, 1);
 }
@@ -846,7 +572,7 @@ fn a_large_update_is_sealed_whole() {
   let before = size(&doc);
   assert!(before > 15 * MIB && before < MAX_DOCUMENT, "{before}");
 
-  let write = document_write(&doc, startup(2, &[]), &keys).unwrap();
+  let write = document_write(&doc, startup(&[]), &keys).unwrap();
   assert_eq!(counts(&write).sealed, 4);
   let statement = statement(&write);
   // The output is pinned by its head, not whole.
@@ -1085,7 +811,7 @@ async fn a_large_update_is_sealed_through_the_store() {
   let texts = read(&stored, &keys);
   assert_eq!(texts[0], toml);
   assert_eq!(texts[3], big);
-  assert!(!startup(2, &[]).picks(&stored));
+  assert!(!startup(&[]).picks(&stored));
 
   // And rewrapped by a rotation: megabytes of sealed texts in a
   // statement of a few hundred bytes.
@@ -1401,10 +1127,32 @@ async fn the_pass_resumes_after_an_interruption() {
   assert_eq!(report, UpdatesRewrap::default());
 }
 
-/// The startup pass: the Updates written before 2.4 and the texts
-/// sealed one by one are sealed together, the sealed texts under a
-/// previous key rewrapped, in one pass which goes on after an
-/// interruption and then finds nothing.
+/// The log the startup cleanup pushes onto an in progress Update, in
+/// plaintext.
+fn push_shutdown_log(doc: &mut Document) {
+  doc
+    .get_array_mut("logs")
+    .unwrap()
+    .push(Bson::Document(doc! {
+      "stage": "Komodo shutdown",
+      "command": "",
+      "stdout": "",
+      "stderr": "shutdown",
+      "success": false,
+    }));
+}
+
+/// [PLAIN_TEXTS], and the ones of the log [push_shutdown_log] pushed.
+fn texts_with_shutdown_log() -> Vec<&'static str> {
+  let mut texts = PLAIN_TEXTS.to_vec();
+  texts.extend(["", "", "shutdown"]);
+  texts
+}
+
+/// The startup pass: the texts of the Updates written before 2.4 and
+/// a log pushed in plaintext are sealed with their Update's, the
+/// sealed texts under a previous key rewrapped, in one pass which
+/// goes on after an interruption and then finds nothing.
 #[tokio::test]
 async fn the_startup_pass_seals_the_history() {
   let a = keys(1, &[]);
@@ -1415,13 +1163,12 @@ async fn the_startup_pass_seals_the_history() {
   // Written by 2.4 before a rotation.
   let rotated = ObjectId::new();
   docs.push(sealed_update(&plain_update(rotated), &a));
-  // By a development build before the rotation, text by text, with
-  // the plaintext log the startup cleanup pushed.
-  let texts_a = ObjectId::new();
-  docs.push(one_by_one(texts_a, &a));
-  // And after it: under the current key, text by text.
-  let texts_b = ObjectId::new();
-  docs.push(one_by_one(texts_b, &b));
+  // The same, in progress when Core stopped: closed by the startup
+  // cleanup, with a log in plaintext.
+  let closed = ObjectId::new();
+  let mut doc = sealed_update(&plain_update(closed), &a);
+  push_shutdown_log(&mut doc);
+  docs.push(doc);
   // Written under the current key: nothing to do.
   let current = sealed_update(&plain_update(ObjectId::new()), &b);
   docs.push(current.clone());
@@ -1442,11 +1189,10 @@ async fn the_startup_pass_seals_the_history() {
   let report = seal_updates(&fake, &b, &b.previous_ids(), 2, |_| {})
     .await
     .unwrap();
-  // The 2 old Updates left, the rotated one, the two text by text.
-  assert_eq!(report.documents, 5);
-  assert_eq!(report.sealed, 2 * 4 + 2);
-  assert_eq!(report.packed, 4);
-  assert_eq!(report.rewrapped, BTreeMap::from([(kid(1), 1 + 4)]));
+  // The 2 old Updates left, the rotated one, the closed one.
+  assert_eq!(report.documents, 4);
+  assert_eq!(report.sealed, 2 * 4 + 1);
+  assert_eq!(report.rewrapped, BTreeMap::from([(kid(1), 2)]));
   assert_eq!(report.conflicts, 0);
   assert_eq!(report.refused, 0);
   let only_b = keys(2, &[]);
@@ -1454,8 +1200,8 @@ async fn the_startup_pass_seals_the_history() {
     let id = doc.get_object_id("_id").unwrap();
     assert!(sealed_under_key(doc, kid(2)), "{id}");
     let texts = read(doc, &only_b);
-    if id == texts_a || id == texts_b {
-      assert_eq!(texts, ONE_BY_ONE_TEXTS);
+    if id == closed {
+      assert_eq!(texts, texts_with_shutdown_log());
     } else {
       assert_eq!(texts, PLAIN_TEXTS);
     }
@@ -1568,8 +1314,7 @@ fn picked_ids(all: &[Document], picked: Picked<'_>) -> Vec<ObjectId> {
 }
 
 /// On a real MongoDB (a throwaway one at `KOMODO_TEST_MONGO_URI`):
-/// Updates sealed under key A (as 2.4 writes them, and text by text as
-/// its development builds did), a rotation to B brings them under B
+/// Updates sealed under key A, a rotation to B brings them under B
 /// (the filters pick what [Picked::picks] picks), a second rotation to
 /// C (with only B kept as the previous key, A discarded) leaves every
 /// text readable. Also one with megabytes of output, whose rewrap
@@ -1584,8 +1329,6 @@ async fn rotations_keep_updates_readable_on_mongodb() {
     .iter()
     .map(|id| sealed_update(&plain_update(*id), &a))
     .collect::<Vec<_>>();
-  let texts = ObjectId::new();
-  docs.push(one_by_one(texts, &a));
   // Written before 2.4: plaintext, which a rotation's pass leaves.
   let plain = doc! {
     "_id": ObjectId::new(),
@@ -1610,7 +1353,7 @@ async fn rotations_keep_updates_readable_on_mongodb() {
       "{kids:?}"
     );
   }
-  assert_eq!(picked_ids(&stored, under(&[kid(1)])).len(), 7);
+  assert_eq!(picked_ids(&stored, under(&[kid(1)])).len(), 6);
   assert!(matched(&updates, under(&[]).filter()).await.is_empty());
   assert!(updates_sealed_outside(&updates, &[]).await.unwrap());
   assert!(
@@ -1624,9 +1367,8 @@ async fn rotations_keep_updates_readable_on_mongodb() {
     rewrap_updates(&updates, &b, &b.previous_ids(), 2, |_| {})
       .await
       .unwrap();
-  assert_eq!(report.documents, 7);
-  // 6 sealed texts, and the 4 texts sealed one by one.
-  assert_eq!(report.rewrapped, BTreeMap::from([(kid(1), 6 + 4)]));
+  assert_eq!(report.documents, 6);
+  assert_eq!(report.rewrapped, BTreeMap::from([(kid(1), 6)]));
   assert_eq!(report.refused, 0);
   assert!(
     matched(&updates, under(&[kid(1)]).filter())
@@ -1656,14 +1398,13 @@ async fn rotations_keep_updates_readable_on_mongodb() {
     rewrap_updates(&updates, &c, &c.previous_ids(), 2, |_| {})
       .await
       .unwrap();
-  assert_eq!(report.rewrapped, BTreeMap::from([(kid(2), 7)]));
+  assert_eq!(report.rewrapped, BTreeMap::from([(kid(2), 6)]));
   assert_eq!(report.refused, 0);
   let only_c = keys(3, &[]);
   let after = all(&updates).await;
   for id in &ids {
     assert_eq!(read(&find(&after, *id), &only_c), PLAIN_TEXTS);
   }
-  assert_eq!(read(&find(&after, texts), &only_c), ONE_BY_ONE_TEXTS);
   assert_eq!(read(&find(&after, large), &only_c)[3], big);
   assert_eq!(
     find(&after, plain.get_object_id("_id").unwrap()),
@@ -1681,9 +1422,9 @@ async fn rotations_keep_updates_readable_on_mongodb() {
 /// On a real MongoDB (a throwaway one at `KOMODO_TEST_MONGO_URI`):
 /// the filter of the startup pass picks what [Picked::picks] picks,
 /// the pass seals the Updates written before 2.4 (one of 15.5 MiB
-/// whole, in one statement), the ones sealed text by text and the
-/// ones under a previous key, every text reads back, and a second
-/// pass finds nothing.
+/// whole, in one statement), a log pushed in plaintext and the ones
+/// under a previous key, every text reads back, and a second pass
+/// finds nothing.
 #[tokio::test]
 #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
 async fn the_history_is_sealed_on_mongodb() {
@@ -1694,12 +1435,15 @@ async fn the_history_is_sealed_on_mongodb() {
   let mut docs = (0..5)
     .map(|_| plain_update(ObjectId::new()))
     .collect::<Vec<_>>();
-  // Sealed under the previous key, text by text under it (with a
-  // plaintext log) and under the current one, sealed under the
-  // current key, and nothing but empty texts.
+  // Sealed under the previous key, the same and one under the current
+  // key each with a log pushed in plaintext, sealed under the current
+  // key, and nothing but empty texts.
   docs.push(sealed_update(&plain_update(ObjectId::new()), &a));
-  docs.push(one_by_one(ObjectId::new(), &a));
-  docs.push(one_by_one(ObjectId::new(), &b));
+  for keys in [&a, &b] {
+    let mut doc = sealed_update(&plain_update(ObjectId::new()), keys);
+    push_shutdown_log(&mut doc);
+    docs.push(doc);
+  }
   let current = sealed_update(&plain_update(ObjectId::new()), &b);
   docs.push(current.clone());
   docs.push(doc! {
@@ -1709,18 +1453,22 @@ async fn the_history_is_sealed_on_mongodb() {
     "logs": [{ "stage": "Pull", "command": "", "stdout": "", "stderr": "" }],
   });
   docs.push(doc! { "_id": ObjectId::new(), "logs": [] });
-  // One text each, at every place a text can be: the ones the
-  // patterns must tell apart.
+  // One text each, at every place a text can be: whatever a text
+  // reads like (also like a sealed value), it is a text in its place.
+  let looks_sealed = a.seal("another value", "komodo:x").unwrap();
   let tricky = [
     "e",
+    " ",
+    "0",
+    "\n",
+    "\0starts with a NUL",
     "enc:v1",
-    "enc:v1\n",
     "\nenc:v1:x",
     "\u{e9}nc:v1:x",
-    "ENC:V1:x",
     "enc:v2:x",
     "enc:v1:",
     "enc:v1:nothex0123456789:x",
+    looks_sealed.as_str(),
     "multi\nline\noutput",
   ];
   for (index, text) in tricky.iter().enumerate() {
@@ -1760,19 +1508,24 @@ async fn the_history_is_sealed_on_mongodb() {
     updates.insert_one(doc).await.unwrap();
   }
 
-  // The filter picks what the pure picker picks.
+  // The filter picks what the pure picker picks: the 5 of before 2.4,
+  // the two with a pushed log, each tricky text, the large one, and
+  // with the previous key the one sealed under it.
   let before = all(&updates).await;
-  for kids in [vec![], vec![kid(1)], vec![kid(1), kid(3)]] {
-    for current in [1, 2] {
-      let picked = startup(current, &kids);
-      let by_code = picked_ids(&before, picked);
-      assert_eq!(
-        matched(&updates, picked.filter()).await,
-        by_code,
-        "{current} {kids:?}"
-      );
-      assert!(by_code.len() > 5 + 8, "{current} {kids:?}");
-    }
+  let in_place = 5 + 2 + tricky.len() + 1;
+  for (kids, picks) in [
+    (vec![], in_place),
+    (vec![kid(1)], in_place + 1),
+    (vec![kid(1), kid(3)], in_place + 1),
+  ] {
+    let picked = startup(&kids);
+    let by_code = picked_ids(&before, picked);
+    assert_eq!(
+      matched(&updates, picked.filter()).await,
+      by_code,
+      "{kids:?}"
+    );
+    assert_eq!(by_code.len(), picks, "{kids:?}");
   }
 
   let mut batches = 0;
@@ -1782,49 +1535,32 @@ async fn the_history_is_sealed_on_mongodb() {
     })
     .await
     .unwrap();
-  // 5 of before 2.4, the one sealed under the previous key, the two
-  // text by text, the 8 tricky texts which are plaintext, the large
-  // one.
-  assert_eq!(report.documents, 5 + 1 + 2 + 8 + 1);
-  assert_eq!(report.sealed, 5 * 4 + 2 + 8 + 4);
-  assert_eq!(report.packed, 4);
-  assert_eq!(report.rewrapped, BTreeMap::from([(kid(1), 1 + 4)]));
+  assert_eq!(report.documents as usize, in_place + 1);
+  assert_eq!(report.sealed as usize, 5 * 4 + 2 + tricky.len() + 4);
+  // The one sealed under the previous key, and the one sealed anew
+  // from it with its pushed log.
+  assert_eq!(report.rewrapped, BTreeMap::from([(kid(1), 2)]));
   assert_eq!(report.refused, 0);
   assert_eq!(report.conflicts, 0);
   assert_eq!(report.failed_total(), 0);
-  assert_eq!(batches, 5);
+  assert_eq!(batches, (in_place + 1).div_ceil(4));
 
-  // Nothing is left in plaintext, and all of it reads back under the
-  // current key alone.
+  // No text is left in its own place, and all of it reads back under
+  // the current key alone as it read before.
   let only_b = keys(2, &[]);
   let after = all(&updates).await;
   assert_eq!(after.len(), before.len());
   for (before, after) in before.iter().zip(&after) {
     let id = after.get_object_id("_id").unwrap();
-    for in_place in texts(after) {
-      // Left in their places: empty, or the prefix by chance.
-      assert!(
-        in_place.text.is_empty()
-          || (is_sealed(in_place.text)
-            && picked_kid(in_place.text, &[kid(1), kid(2)])
-              .is_none()),
-        "{id} {}",
-        in_place.path
-      );
-    }
-    // What the texts read as before (under both keys), they read
-    // as now. The ones carrying the prefix by chance don't open
-    // either way: compared as stored.
-    let chance = texts(before).iter().any(|in_place| {
-      is_sealed(in_place.text)
-        && picked_kid(in_place.text, &[kid(1), kid(2)]).is_none()
-    });
-    if chance {
-      assert_eq!(after, before, "{id}");
-      continue;
-    }
+    assert!(super::in_place(after).is_empty(), "{id}");
     assert_eq!(read(after, &only_b), read(before, &b), "{id}");
-    assert!(size(after) <= size(before).max(512), "{id}");
+    // Sealing adds at most its overhead, however little the texts
+    // compress (here: a text which is ciphertext itself).
+    let logs = after.get_array("logs").map(Vec::len).unwrap_or(0);
+    assert!(
+      size(after) <= size(before) + sealed_overhead(2 + 3 * logs),
+      "{id}"
+    );
   }
   let find = |id: ObjectId| {
     after
@@ -1839,7 +1575,7 @@ async fn the_history_is_sealed_on_mongodb() {
 
   // Nothing left to do, for either pass.
   assert!(
-    matched(&updates, startup(2, &[kid(1)]).filter())
+    matched(&updates, startup(&[kid(1)]).filter())
       .await
       .is_empty()
   );
@@ -1870,9 +1606,7 @@ async fn found(
 async fn pins_match_on_mongodb() {
   let (db, updates) = live_updates("komodo_test_update_pins").await;
   let filler = "z".repeat(PIN_BYTES);
-  let sealed = keys(1, &[])
-    .seal(&output(4096), &UPDATE_PREV_TOML.aad("x"))
-    .unwrap();
+  let sealed = keys(1, &[]).seal(&output(4096), "komodo:x").unwrap();
   let texts = [
     format!("^$.*+?()[]{{}}|\\/-:# \t<>=!'\"`~@%&,;_{filler}"),
     format!("first line\nsecond\r\nthird{filler}"),
@@ -1949,7 +1683,7 @@ async fn sealed_pins_match_on_mongodb() {
   assert!(found(&updates, &nothing_sealed).await);
 
   // The statement of the startup pass, as the store sends it.
-  let write = document_write(&plain, startup(1, &[]), &a).unwrap();
+  let write = document_write(&plain, startup(&[]), &a).unwrap();
   let TextsWrite { filter, set, .. } = statement(&write).clone();
   assert_eq!(
     updates.write(id, filter, set).await.unwrap(),

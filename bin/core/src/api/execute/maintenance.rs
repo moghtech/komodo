@@ -819,21 +819,23 @@ impl Resolve<ExecuteArgs> for RotateEncryptionKey {
   }
 }
 
-/// The counts of a pass over the Updates, by key id: of values, each
-/// the texts of an Update encrypted together (or a text encrypted on
-/// its own by a development build of 2.4).
+/// The counts of a pass over the Updates: how many had their texts
+/// re-encrypted, by the id of the key they were encrypted with.
 fn describe_updates_rewrap(report: &UpdatesRewrap) -> String {
-  let mut text = format!(
-    "{} values of {} Updates ({})",
-    report.rewrapped_total(),
-    report.documents,
-    UpdatesRewrap::describe(&report.rewrapped)
-  );
+  let mut text =
+    format!("the texts of {} Updates", report.rewrapped_total());
+  if !report.rewrapped.is_empty() {
+    let _ = write!(
+      &mut text,
+      " ({})",
+      UpdatesRewrap::describe(&report.rewrapped)
+    );
+  }
   if report.failed_total() > 0 || report.malformed > 0 {
     let _ = write!(
       &mut text,
-      "; {} values failed to decrypt ({}) and {} are malformed, left as \
-      they are",
+      "; the texts of {} Updates failed to decrypt ({}) and of {} they \
+      are malformed, left as they are",
       report.failed_total(),
       UpdatesRewrap::describe(&report.failed),
       report.malformed
@@ -1093,7 +1095,7 @@ mod tests {
         }],
       },
       prepared_updates: UpdatesRewrap {
-        documents: 2,
+        documents: 7,
         rewrapped: [(old, 7)].into(),
         ..Default::default()
       },
@@ -1111,12 +1113,12 @@ mod tests {
     assert!(log.contains("2 encrypted"), "{log}");
     assert!(!log.contains("decrypted"), "{log}");
     assert!(
-      log.contains(&format!("7 values of 2 Updates ({old}: 7)")),
+      log.contains(&format!("the texts of 7 Updates ({old}: 7)")),
       "{log}"
     );
 
     let pass = UpdatesRewrap {
-      documents: 4,
+      documents: 11,
       rewrapped: [(from, 10)].into(),
       failed: [(from, 1)].into(),
       ..Default::default()
@@ -1128,11 +1130,17 @@ mod tests {
     assert!(
       step
         .stdout
-        .contains(&format!("10 values of 4 Updates ({from}: 10)")),
+        .contains(&format!("the texts of 10 Updates ({from}: 10)")),
       "{}",
       step.stdout
     );
-    assert!(step.stdout.contains("1 values failed to decrypt"));
+    assert!(
+      step
+        .stdout
+        .contains("the texts of 1 Updates failed to decrypt"),
+      "{}",
+      step.stdout
+    );
     push_updates_rewrap_log(
       &mut update,
       &report,
@@ -1157,7 +1165,7 @@ mod tests {
     // naming them and the way out, the previous key kept.
     let id = database::mungos::mongodb::bson::oid::ObjectId::new();
     let refused = UpdatesRewrap {
-      documents: 3,
+      documents: 9,
       rewrapped: [(from, 8)].into(),
       refused: 1,
       refused_holding_previous: 1,
@@ -1175,7 +1183,7 @@ mod tests {
     let step = update.logs.last().unwrap();
     assert!(!step.success);
     assert!(
-      step.stderr.contains("8 values of 3 Updates"),
+      step.stderr.contains("the texts of 8 Updates"),
       "{}",
       step.stderr
     );

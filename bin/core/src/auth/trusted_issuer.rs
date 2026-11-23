@@ -9,11 +9,8 @@
 //! TokenReview API, with a reviewer credential Core would hold. Its
 //! docs list Discovery, JWKS url and Static only, and its auth api
 //! answers a review through a device with 501. Creating or updating
-//! an issuer with that source is refused ([refuse_token_review]), and
-//! one stored before the refusal (a development database of 2.4) is
-//! handed out disabled ([open_issuer]): no exchange uses it, and its
-//! workload users are refused. The startup encryption sweep keeps its
-//! stored credential encrypted all the same.
+//! an issuer with that source is refused ([refuse_token_review]), so
+//! no stored issuer holds a credential.
 
 use std::time::Duration;
 
@@ -41,56 +38,15 @@ use crate::{
 /// The auth server asks for the stored issuers on every
 /// (unauthenticated) token exchange, and Core on every request
 /// of a workload user ([workload_access::check_workload_user]).
-static CACHE: LoadCache<OpenedIssuers> =
+static CACHE: LoadCache<Vec<TrustedIssuer>> =
   LoadCache::new(Duration::from_secs(30));
 
-/// The stored issuers, as handed out ([open_issuer]). They hold no
-/// reviewer credential; one would be wiped when the cache entry is
-/// replaced or dropped.
-struct OpenedIssuers(Vec<TrustedIssuer>);
-
-impl Drop for OpenedIssuers {
-  fn drop(&mut self) {
-    for issuer in &mut self.0 {
-      if let Some(token) = issuer.keys.review_token_mut() {
-        token.zeroize();
-      }
-    }
-  }
-}
-
-async fn load_issuers() -> mogh_error::Result<OpenedIssuers> {
+async fn load_issuers() -> mogh_error::Result<Vec<TrustedIssuer>> {
   let records =
     find_collect(&db_client().trusted_issuers, None, None)
       .await
       .context("Failed to query database for trusted issuers")?;
-  Ok(OpenedIssuers(
-    records
-      .into_iter()
-      .map(|record| open_issuer(record.issuer))
-      .collect(),
-  ))
-}
-
-/// The auth server's issuer for a stored one. A TokenReview issuer,
-/// which Komodo does not offer (see the module docs), is handed out
-/// disabled and without its reviewer credential, which is never
-/// opened: the auth server skips disabled issuers in an exchange, and
-/// the workload users of a disabled issuer are refused. Super admins
-/// still see it, to give it another key source or delete it.
-fn open_issuer(mut issuer: TrustedIssuer) -> TrustedIssuer {
-  if is_token_review(&issuer) {
-    warn!(
-      "Trusted issuer '{}' ({}) uses the TokenReview key source, which Komodo \
-      does not offer: it is disabled. Give it another key source, or delete it.",
-      issuer.name, issuer.id
-    );
-    if let Some(token) = issuer.keys.review_token_mut() {
-      token.zeroize();
-    }
-    issuer.enabled = false;
-  }
-  issuer
+  Ok(records.into_iter().map(|record| record.issuer).collect())
 }
 
 fn is_token_review(issuer: &TrustedIssuer) -> bool {
@@ -122,7 +78,7 @@ fn refuse_token_review(
 pub async fn list_issuers() -> mogh_error::Result<Vec<TrustedIssuer>>
 {
   CACHE
-    .read_or_load(load_issuers, |issuers| issuers.0.clone())
+    .read_or_load(load_issuers, |issuers| issuers.clone())
     .await
 }
 
@@ -131,7 +87,7 @@ pub async fn read_issuers<R>(
   read: impl Fn(&[TrustedIssuer]) -> R,
 ) -> mogh_error::Result<R> {
   CACHE
-    .read_or_load(load_issuers, |stored| read(&stored.0))
+    .read_or_load(load_issuers, |stored| read(stored))
     .await
 }
 
@@ -351,30 +307,6 @@ mod tests {
       let unchanged = issuer.clone();
       refuse_token_review(&mut issuer).unwrap();
       assert_eq!(issuer, unchanged);
-    }
-  }
-
-  /// A TokenReview issuer on the database (a development database of
-  /// 2.4) is handed out disabled and without its credential (it was
-  /// handed out enabled, its credential opened); the others as they
-  /// are stored.
-  #[test]
-  fn stored_token_review_issuers_are_disabled() {
-    for stored in token_reviews() {
-      let opened = open_issuer(stored.clone());
-      assert!(!opened.enabled);
-      assert_eq!(opened.keys.review_token(), Some(""));
-      assert_eq!(
-        TrustedIssuer {
-          enabled: true,
-          keys: stored.keys.clone(),
-          ..opened
-        },
-        stored
-      );
-    }
-    for stored in with_keys() {
-      assert_eq!(open_issuer(stored.clone()), stored);
     }
   }
 }

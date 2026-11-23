@@ -77,9 +77,8 @@ pub struct SealedField {
 }
 
 /// The fields Core encrypts (users, variables, accounts, login
-/// providers, trusted issuers, the supporter key). The collection
-/// handles keep their physical names (eg. the legacy registry
-/// account collection).
+/// providers, the supporter key). The collection handles keep their
+/// physical names (eg. the legacy registry account collection).
 pub fn registry() -> Vec<SealedField> {
   vec![
     SealedField {
@@ -116,14 +115,6 @@ pub fn registry() -> Vec<SealedField> {
       doc_key: DocKey::Field("provider_id"),
       ..sealed(fields::LOGIN_PROVIDER_CLIENT_SECRET, |client| {
         client.db.collection("LoginProvider")
-      })
-    },
-    // Only TokenReview issuers have the field (with `url`: the
-    // other TokenReview modes store an empty one).
-    SealedField {
-      doc_key: DocKey::Field("issuer_id"),
-      ..sealed(fields::TRUSTED_ISSUER_REVIEW_TOKEN, |client| {
-        client.trusted_issuers.clone_with_type()
       })
     },
     sealed(fields::SUPPORTER_KEY, |client| {
@@ -1594,41 +1585,6 @@ mod tests {
       Desired::Sealed
     );
     assert_eq!((variable.desired)(&doc! {}), Desired::Plain);
-
-    // The TokenReview reviewer credential: always sealed, bound to
-    // the issuer id. Only a TokenReview source has the field: the
-    // others store `params` as a string or an empty document.
-    let review_token = registry()
-      .into_iter()
-      .find(|f| f.field == fields::TRUSTED_ISSUER_REVIEW_TOKEN)
-      .unwrap();
-    assert_eq!(review_token.shape, Shape::Str);
-    assert_eq!(review_token.doc_key, DocKey::Field("issuer_id"));
-    assert_eq!((review_token.desired)(&doc! {}), Desired::Sealed);
-    let issuer = |keys: Document| {
-      doc! { "_id": "x", "issuer_id": "aB3dE5fG7h", "issuer": { "keys": keys } }
-    };
-    let token_review = issuer(doc! {
-      "source": "TokenReview",
-      "params": { "url": "https://10.0.0.1:6443", "token": "reviewer" },
-    });
-    assert_eq!(
-      get_path(&token_review, review_token.field.path),
-      Some(&Bson::from("reviewer"))
-    );
-    assert_eq!(
-      review_token.doc_key(&token_review).unwrap(),
-      "aB3dE5fG7h"
-    );
-    for other in [
-      doc! { "source": "JwksUri", "params": "https://issuer/jwks" },
-      doc! { "source": "Discovery", "params": {} },
-    ] {
-      assert_eq!(
-        get_path(&issuer(other), review_token.field.path),
-        None
-      );
-    }
   }
 
   #[test]
