@@ -47,6 +47,7 @@ pub mod source_file;
 pub mod status;
 pub mod swarm;
 pub mod terminal;
+pub mod timezone;
 pub mod update;
 pub mod user;
 pub mod validations;

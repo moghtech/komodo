@@ -1464,6 +1464,7 @@ var IanaTimezone;
   IanaTimezone2["PacificMarquesas"] = "Pacific/Marquesas";
   IanaTimezone2["AmericaAnchorage"] = "America/Anchorage";
   IanaTimezone2["AmericaLosAngeles"] = "America/Los_Angeles";
+  IanaTimezone2["AmericaVancouver"] = "America/Vancouver";
   IanaTimezone2["AmericaDenver"] = "America/Denver";
   IanaTimezone2["AmericaChicago"] = "America/Chicago";
   IanaTimezone2["AmericaNewYork"] = "America/New_York";

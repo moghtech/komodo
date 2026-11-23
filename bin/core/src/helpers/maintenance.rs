@@ -1,12 +1,18 @@
 use std::str::FromStr;
 
-use anyhow::Context;
-use chrono::{Datelike, Local};
+use jiff::{
+  SignedDuration, Timestamp, ToSpan,
+  civil::{Date, DateTime, Time, Weekday},
+  tz::TimeZone,
+};
 use komodo_client::entities::{
   DayOfWeek, MaintenanceScheduleType, MaintenanceWindow,
 };
 
-use crate::{config::core_config, helpers::status::bad_request};
+use crate::{
+  config::core_config,
+  helpers::{status::bad_request, timezone::named_timezone},
+};
 
 /// Refuses maintenance windows which can't be evaluated as written,
 /// rather than storing them to be read as eg. midnight or Monday.
@@ -46,9 +52,7 @@ pub fn validate_maintenance_windows(
         }
       }
       MaintenanceScheduleType::OneTime => {
-        if chrono::NaiveDate::parse_from_str(&window.date, "%Y-%m-%d")
-          .is_err()
-        {
+        if parse_date(&window.date).is_err() {
           return Err(invalid(format!(
             "date must be YYYY-MM-DD, got '{}'",
             window.date
@@ -57,7 +61,7 @@ pub fn validate_maintenance_windows(
       }
     }
     if !window.timezone.is_empty()
-      && window.timezone.parse::<chrono_tz::Tz>().is_err()
+      && named_timezone(&window.timezone).is_err()
     {
       return Err(invalid(format!(
         "unknown timezone '{}'",
@@ -87,59 +91,54 @@ pub fn is_maintenance_window_active(
     return false;
   }
 
-  let dt = chrono::DateTime::from_timestamp(timestamp / 1000, 0)
-    .unwrap_or_else(chrono::Utc::now);
+  let timestamp = Timestamp::from_second(timestamp / 1000)
+    .unwrap_or_else(|_| Timestamp::now());
 
-  let (local_time, local_date) =
+  let timezone =
     match (window.timezone.as_str(), core_config().timezone.as_str())
     {
-      ("", "") => {
-        let local_dt = dt.with_timezone(&Local);
-        (local_dt.time(), local_dt.date_naive())
-      }
+      ("", "") => TimeZone::system(),
       ("", timezone) | (timezone, _) => {
-        let tz: chrono_tz::Tz = match timezone
-          .parse()
-          .context("Failed to parse timezone")
-        {
-          Ok(tz) => tz,
+        match named_timezone(timezone) {
+          Ok(timezone) => timezone,
           Err(e) => {
             warn!(
               "Failed to parse maintenance window timezone: {e:#}"
             );
             return false;
           }
-        };
-        let local_dt = dt.with_timezone(&tz);
-        (local_dt.time(), local_dt.date_naive())
+        }
       }
     };
+  let local_dt = timezone.to_datetime(timestamp);
+  let local_date = local_dt.date();
 
-  let start_time = chrono::NaiveTime::from_hms_opt(
-    window.hour as u32,
-    window.minute as u32,
+  // An hour / minute out of range starts the window at midnight.
+  let start_time = Time::new(
+    i8::try_from(window.hour).unwrap_or(i8::MAX),
+    i8::try_from(window.minute).unwrap_or(i8::MAX),
+    0,
     0,
   )
-  .unwrap_or(chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+  .unwrap_or(Time::midnight());
   let duration =
-    chrono::Duration::minutes(window.duration_minutes as i64);
+    SignedDuration::from_mins(window.duration_minutes.into());
   // Compare full datetimes, so windows which cross midnight
   // (or span multiple days) are handled uniformly.
-  let local_dt = local_date.and_time(local_time);
-  let in_window = |start: chrono::NaiveDateTime| {
-    start <= local_dt && local_dt <= start + duration
+  let in_window = |start: DateTime| {
+    let since_start = local_dt.duration_since(start);
+    SignedDuration::ZERO <= since_start && since_start <= duration
   };
 
   match window.schedule_type {
     MaintenanceScheduleType::Daily => {
-      if duration >= chrono::Duration::days(1) {
+      if duration >= SignedDuration::from_hours(24) {
         return true;
       }
       // Today's window, or yesterday's which may still be active.
-      in_window(local_date.and_time(start_time))
+      in_window(local_date.to_datetime(start_time))
         || in_window(
-          (local_date - chrono::Duration::days(1))
-            .and_time(start_time),
+          local_date.saturating_sub(1.day()).to_datetime(start_time),
         )
     }
     MaintenanceScheduleType::Weekly => {
@@ -147,28 +146,18 @@ pub fn is_maintenance_window_active(
         DayOfWeek::from_str(&window.day_of_week).unwrap_or_default();
       // The most recent occurrence of the configured day (on or before
       // today), and the one before it for windows longer than a week.
-      let days_back = (0..7).find(|days_back| {
-        convert_day_of_week(
-          (local_date - chrono::Duration::days(*days_back)).weekday(),
-        ) == day_of_week
-      });
-      let Some(days_back) = days_back else {
-        return false;
-      };
-      let start_date = local_date - chrono::Duration::days(days_back);
-      in_window(start_date.and_time(start_time))
+      let days_back =
+        local_date.weekday().since(convert_day_of_week(day_of_week));
+      let start_date = local_date.saturating_sub(days_back.days());
+      in_window(start_date.to_datetime(start_time))
         || in_window(
-          (start_date - chrono::Duration::days(7))
-            .and_time(start_time),
+          start_date.saturating_sub(7.days()).to_datetime(start_time),
         )
     }
     MaintenanceScheduleType::OneTime => {
-      match chrono::NaiveDate::parse_from_str(
-        &window.date,
-        "%Y-%m-%d",
-      ) {
+      match parse_date(&window.date) {
         Ok(maintenance_date) => {
-          in_window(maintenance_date.and_time(start_time))
+          in_window(maintenance_date.to_datetime(start_time))
         }
         Err(_) => false,
       }
@@ -176,15 +165,20 @@ pub fn is_maintenance_window_active(
   }
 }
 
-fn convert_day_of_week(value: chrono::Weekday) -> DayOfWeek {
+/// The date of a `OneTime` window, written `YYYY-MM-DD`.
+fn parse_date(date: &str) -> Result<Date, jiff::Error> {
+  Date::strptime("%Y-%m-%d", date)
+}
+
+fn convert_day_of_week(value: DayOfWeek) -> Weekday {
   match value {
-    chrono::Weekday::Mon => DayOfWeek::Monday,
-    chrono::Weekday::Tue => DayOfWeek::Tuesday,
-    chrono::Weekday::Wed => DayOfWeek::Wednesday,
-    chrono::Weekday::Thu => DayOfWeek::Thursday,
-    chrono::Weekday::Fri => DayOfWeek::Friday,
-    chrono::Weekday::Sat => DayOfWeek::Saturday,
-    chrono::Weekday::Sun => DayOfWeek::Sunday,
+    DayOfWeek::Monday => Weekday::Monday,
+    DayOfWeek::Tuesday => Weekday::Tuesday,
+    DayOfWeek::Wednesday => Weekday::Wednesday,
+    DayOfWeek::Thursday => Weekday::Thursday,
+    DayOfWeek::Friday => Weekday::Friday,
+    DayOfWeek::Saturday => Weekday::Saturday,
+    DayOfWeek::Sunday => Weekday::Sunday,
   }
 }
 
@@ -207,13 +201,10 @@ mod tests {
     }
   }
 
-  fn utc_ms(day: u32, hour: u32, minute: u32) -> i64 {
-    chrono::NaiveDate::from_ymd_opt(2026, 10, day)
-      .unwrap()
-      .and_hms_opt(hour, minute, 0)
-      .unwrap()
-      .and_utc()
-      .timestamp_millis()
+  fn utc_ms(day: i8, hour: i8, minute: i8) -> i64 {
+    let local =
+      jiff::civil::datetime(2026, 10, day, hour, minute, 0, 0);
+    TimeZone::UTC.to_timestamp(local).unwrap().as_millisecond()
   }
 
   /// The UI writes the full day name. 2026-10-06 is a Tuesday.

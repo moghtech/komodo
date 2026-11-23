@@ -12577,6 +12577,9 @@ export type ExecuteRequest = {
  * One representative IANA zone for each distinct base UTC offset in the tz database.
  * https://en.wikipedia.org/wiki/List_of_tz_database_time_zones.
  *
+ * And `America/Vancouver`: British Columbia has had no daylight saving
+ * time since November 2026, so no other zone listed here follows it.
+ *
  * The `serde`/`strum` renames ensure the canonical identifier is used
  * when serializing or parsing from a string such as `"Etc/UTC"`.
  */
@@ -12593,6 +12596,8 @@ export declare enum IanaTimezone {
     AmericaAnchorage = "America/Anchorage",
     /** UTC−08:00 */
     AmericaLosAngeles = "America/Los_Angeles",
+    /** UTC−07:00, without daylight saving time (British Columbia) */
+    AmericaVancouver = "America/Vancouver",
     /** UTC−07:00 */
     AmericaDenver = "America/Denver",
     /** UTC−06:00 */

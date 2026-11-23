@@ -1,7 +1,6 @@
 use std::io::{IsTerminal as _, Read};
 
 use anyhow::{Context, anyhow};
-use chrono::TimeZone;
 use colored::Colorize;
 use comfy_table::{Attribute, Cell, Table};
 use komodo_client::{
@@ -354,11 +353,10 @@ fn matches_wildcards(
 }
 
 fn format_timetamp(ts: i64) -> anyhow::Result<String> {
-  let ts = chrono::Local
-    .timestamp_millis_opt(ts)
-    .single()
+  let ts = jiff::Timestamp::from_millisecond(ts)
     .context("Invalid ts")?
-    .format("%m/%d %H:%M:%S")
+    .to_zoned_datetime(jiff::tz::TimeZone::system())
+    .strftime("%m/%d %H:%M:%S")
     .to_string();
   Ok(ts)
 }

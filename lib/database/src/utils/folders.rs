@@ -107,8 +107,7 @@ pub async fn backup_folders(
 }
 
 fn is_backup_folder_name(name: &str) -> bool {
-  chrono::NaiveDateTime::parse_from_str(name, BACKUP_FOLDER_FORMAT)
-    .is_ok()
+  jiff::civil::DateTime::strptime(BACKUP_FOLDER_FORMAT, name).is_ok()
 }
 
 /// The folders a prune keeping `max_backups` backups removes, from

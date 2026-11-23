@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
 use async_compression::tokio::write::GzipEncoder;
-use chrono::Local;
 use futures_util::{
   SinkExt, Stream, StreamExt, TryStreamExt, stream::FuturesUnordered,
 };
@@ -34,8 +33,11 @@ pub async fn backup(
     .await
     .context("Failed to list collections on source db")?;
 
-  let now_backups_folder = backups_folder
-    .join(Local::now().format(BACKUP_FOLDER_FORMAT).to_string());
+  let now_backups_folder = backups_folder.join(
+    jiff::ZonedDateTime::now()
+      .strftime(BACKUP_FOLDER_FORMAT)
+      .to_string(),
+  );
 
   tokio::fs::DirBuilder::new()
     .recursive(true)

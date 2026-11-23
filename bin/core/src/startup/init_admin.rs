@@ -186,9 +186,9 @@ pub async fn create_init_admin_signing_key(
     } else {
       format!(
         "expires at {}",
-        chrono::DateTime::from_timestamp_millis(signing_key.expires)
-          .map(|at| at.to_rfc3339())
-          .unwrap_or_else(|| signing_key.expires.to_string())
+        jiff::Timestamp::from_millisecond(signing_key.expires)
+          .map(|at| at.to_string())
+          .unwrap_or_else(|_| signing_key.expires.to_string())
       )
     },
     if signing_key.cidr_whitelist.is_empty() {

@@ -5,10 +5,10 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use async_timing_util::Timelength;
-use chrono::Local;
 use croner::{Cron, parser::CronParser};
 use database::mungos::find::find_collect;
 use formatting::format_serror;
+use jiff::{Timestamp, tz::TimeZone};
 use komodo_client::{
   api::execute::{RunAction, RunProcedure},
   entities::{
@@ -26,7 +26,7 @@ use crate::{
   alert::send_alerts,
   api::execute::{ExecuteRequest, run_inline},
   config::core_config,
-  helpers::query::id_or_name_filter,
+  helpers::{query::id_or_name_filter, timezone::named_timezone},
   resource::KomodoResource,
   state::db_client,
 };
@@ -293,7 +293,7 @@ fn cron_parser() -> &'static CronParser {
     CronParser::builder()
       .seconds(croner::parser::Seconds::Required)
       .dom_and_dow(true)
-      // croner v4 requires .sloppy_ranges(true) to accept shortcut
+      // croner v4+ requires .sloppy_ranges(true) to accept shortcut
       // step syntax produced by english_to_cron.
       // https://github.com/moghtech/komodo/issues/1616
       .sloppy_ranges(true)
@@ -350,30 +350,25 @@ fn next_occurrence_ms(
   cron: &Cron,
   timezone: &str,
 ) -> anyhow::Result<i64> {
-  next_occurrence_ms_after(cron, timezone, chrono::Utc::now())
+  next_occurrence_ms_after(cron, timezone, Timestamp::now())
 }
 
 /// Finds the next occurrence of the cron strictly after `after`, in UTC ms.
 fn next_occurrence_ms_after(
   cron: &Cron,
   timezone: &str,
-  after: chrono::DateTime<chrono::Utc>,
+  after: Timestamp,
 ) -> anyhow::Result<i64> {
-  let next = if timezone.is_empty() {
-    let tz_time = after.with_timezone(&Local);
-    cron
-      .find_next_occurrence(&tz_time, false)
-      .context("Failed to find next run time")?
-      .timestamp_millis()
+  let timezone = if timezone.is_empty() {
+    TimeZone::system()
   } else {
-    let tz: chrono_tz::Tz =
-      timezone.parse().context("Failed to parse timezone")?;
-    let tz_time = after.with_timezone(&tz);
-    cron
-      .find_next_occurrence(&tz_time, false)
-      .context("Failed to find next run time")?
-      .timestamp_millis()
+    named_timezone(timezone)?
   };
+  let next = cron
+    .find_next_occurrence(&after.to_zoned_datetime(timezone), false)
+    .context("Failed to find next run time")?
+    .timestamp()
+    .as_millisecond();
   Ok(next)
 }
 
@@ -566,7 +561,7 @@ mod tests {
   /// Every english schedule must also resolve to a real future run time.
   #[test]
   fn english_schedules_find_next_occurrence() {
-    let after = chrono::Utc::now();
+    let after = Timestamp::now();
     for (english, _) in ENGLISH_CASES {
       let cron =
         parse_schedule_cron(ScheduleFormat::English, english)
@@ -583,7 +578,7 @@ mod tests {
             )
           });
         assert!(
-          next > after.timestamp_millis(),
+          next > after.as_millisecond(),
           "Next occurrence for {english:?} in {timezone:?} is not in the future"
         );
       }
@@ -628,6 +623,11 @@ mod tests {
       parse_schedule_cron(ScheduleFormat::Cron, "0 0 99 * * ?")
         .is_err()
     );
+    // A month as the day of week: ran every Monday before croner v5.
+    assert!(
+      parse_schedule_cron(ScheduleFormat::Cron, "0 0 0 * * jan")
+        .is_err()
+    );
     assert!(
       parse_schedule_cron(ScheduleFormat::English, "").is_err()
     );
@@ -647,9 +647,9 @@ mod tests {
       "Every day at 03:00",
     )
     .unwrap();
-    // 2026-09-10T00:00:00Z
-    let after = chrono::DateTime::from_timestamp(1_788_048_000, 0)
-      .expect("valid timestamp");
+    // 2026-08-30T00:00:00Z
+    let after =
+      Timestamp::from_second(1_788_048_000).expect("valid timestamp");
 
     let utc = next_occurrence_ms_after(&cron, "UTC", after).unwrap();
     let new_york =
@@ -658,12 +658,52 @@ mod tests {
     let tokyo =
       next_occurrence_ms_after(&cron, "Asia/Tokyo", after).unwrap();
 
-    // 2026-09-10 03:00 in each zone. New York is UTC-4 (EDT) and
+    // 2026-08-30 03:00 in each zone. New York is UTC-4 (EDT) and
     // Tokyo is UTC+9 on this date, and 03:00 Tokyo has already passed,
     // so it lands on the next day.
     assert_eq!(utc, 1_788_058_800_000);
     assert_eq!(new_york, 1_788_073_200_000);
     assert_eq!(tokyo, 1_788_112_800_000);
+  }
+
+  /// British Columbia has had no daylight saving time since November
+  /// 2026: it stays on UTC-7 while the other Pacific zones go back to
+  /// UTC-8 for the winter. Fails on a tz database from before 2026.
+  #[test]
+  fn british_columbia_has_no_daylight_saving_time() {
+    let cron =
+      parse_schedule_cron(ScheduleFormat::Cron, "0 0 3 * * ?")
+        .unwrap();
+    let at = |at: &str| at.parse::<Timestamp>().unwrap();
+    let next = |timezone: &str, after: &str| {
+      next_occurrence_ms_after(&cron, timezone, at(after)).unwrap()
+    };
+    let utc = |hour: &str| at(hour).as_millisecond();
+
+    // Winter: 03:00 is 10:00 UTC in Vancouver, 11:00 UTC in Los Angeles.
+    let winter = "2026-12-01T00:00:00Z";
+    assert_eq!(
+      next("America/Vancouver", winter),
+      utc("2026-12-01T10:00:00Z")
+    );
+    assert_eq!(
+      next("Canada/Pacific", winter),
+      utc("2026-12-01T10:00:00Z")
+    );
+    assert_eq!(
+      next("America/Los_Angeles", winter),
+      utc("2026-12-01T11:00:00Z")
+    );
+    // Summer: 10:00 UTC in both.
+    let summer = "2027-07-01T00:00:00Z";
+    assert_eq!(
+      next("America/Vancouver", summer),
+      utc("2027-07-01T10:00:00Z")
+    );
+    assert_eq!(
+      next("America/Los_Angeles", summer),
+      utc("2027-07-01T10:00:00Z")
+    );
   }
 
   #[test]

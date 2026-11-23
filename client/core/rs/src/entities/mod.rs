@@ -1140,6 +1140,9 @@ pub enum MaintenanceScheduleType {
 /// One representative IANA zone for each distinct base UTC offset in the tz database.
 /// https://en.wikipedia.org/wiki/List_of_tz_database_time_zones.
 ///
+/// And `America/Vancouver`: British Columbia has had no daylight saving
+/// time since November 2026, so no other zone listed here follows it.
+///
 /// The `serde`/`strum` renames ensure the canonical identifier is used
 /// when serializing or parsing from a string such as `"Etc/UTC"`.
 #[typeshare]
@@ -1184,6 +1187,11 @@ pub enum IanaTimezone {
   #[serde(rename = "America/Los_Angeles")]
   #[strum(serialize = "America/Los_Angeles")]
   AmericaLosAngeles,
+
+  /// UTC−07:00, without daylight saving time (British Columbia)
+  #[serde(rename = "America/Vancouver")]
+  #[strum(serialize = "America/Vancouver")]
+  AmericaVancouver,
 
   /// UTC−07:00
   #[serde(rename = "America/Denver")]
@@ -2042,7 +2050,7 @@ mod tests {
       ("tuesday", DayOfWeek::Tuesday),
       ("Tue", DayOfWeek::Tuesday),
       ("thurs", DayOfWeek::Thursday),
-      // chrono's and the common abbreviation.
+      // The common abbreviation.
       ("Thu", DayOfWeek::Thursday),
       ("thu", DayOfWeek::Thursday),
     ] {
