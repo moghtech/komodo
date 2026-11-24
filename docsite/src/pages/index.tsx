@@ -72,9 +72,9 @@ export default function Home(): JSX.Element {
       <main>
         <div className={styles.upgradeBanner}>
           <div className="container">
-            Running <b>Komodo v1</b>? See the{" "}
+            <b>Komodo v2.4</b> is now available. See the{" "}
             <Link to="/docs/releases/v2.0.0#upgrading-to-komodo-v2">
-              v2 upgrade guide
+              changelog here
             </Link>
             .
           </div>
