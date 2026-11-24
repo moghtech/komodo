@@ -131,7 +131,7 @@ english-to-cron = "0.1.7"
 jiff = "1.0.2"
 
 # MISC
-async-compression = { version = "0.4.52", features = ["tokio", "gzip"] }
+async-compression = { version = "0.4.53", features = ["tokio", "gzip"] }
 flate2 = "1.1.11"
 schemars = { version = "1.2.3", features = ["indexmap2"] }
 # Only 'typeshare-annotation' is needed for `#[typeshare]` attribute.
