@@ -194,9 +194,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arc-swap"
@@ -1202,9 +1202,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.28.1"
+version = "0.28.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ae08722505957590890cad75ed41004873eb481966899cb3a584bedc8dacf61"
+checksum = "af2d7c525f4073f6c4ff5502f94cc338d7eb2a6a144a228ad3a4bf3615825d02"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -1233,9 +1233,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.28.1"
+version = "0.28.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c91d4867e4fead60ab4b29cc5b6bd98949b26bb8553d54bfd7be7c658f9689e9"
+checksum = "0ac85a647a7a213845cac7e24bbf2ecc277a60df7ea7bd80e37ab64bb27ed6eb"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -3827,9 +3827,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "5.0.4"
+version = "5.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64e698378e4c89a7af8071c785f925f25c3a5bee504895304275b41ddf816cd9"
+checksum = "30fef41667323d56e97d32e643c6e1d817c0073c72c9048b6cdb912484f1fbfa"
 dependencies = [
  "cicada_loader",
  "colored",
