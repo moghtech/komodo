@@ -1,25 +1,31 @@
 import { fmtUpperCamelcase } from "mogh_ui";
-import { useExecute, useSelectedResources, useWrite } from "@/lib/hooks";
+import {
+  useExecute,
+  useInvalidate,
+  useRead,
+  useSelectedResources,
+  useWrite,
+} from "@/lib/hooks";
+import { batchFailed, batchPermissionNeeded } from "@/lib/batch";
 import { usableResourceExecuteKey } from "@/lib/utils";
 import { UsableResource } from "@/resources";
 import { ICONS } from "@/lib/icons";
 import {
   Button,
   Divider,
+  Group,
   List,
   Menu,
   Stack,
   Text,
   useMatches,
 } from "@mantine/core";
+import { notifications } from "@mantine/notifications";
 import { Types } from "komodo_client";
 import { ChevronDown } from "lucide-react";
 import { FC, useState } from "react";
 import BatchConfirmModal from "@/components/batch-confirm-modal";
-import {
-  SyncRunPreviewLine,
-  useSyncRunPreviews,
-} from "@/resources/sync/run-preview";
+import { useBatchPreview } from "@/resources/batch-preview";
 
 type Request = Types.ExecuteRequest["type"] | Types.WriteRequest["type"];
 
@@ -35,12 +41,29 @@ export default function BatchExecutions<T extends Request>({
   // Also the Refresh / Delete writes added by the dropdown menu.
   const [execution, setExecution] = useState<Request>();
   const [selected] = useSelectedResources(type);
+  // `ui_write_disabled` locks the writes in the UI for everyone, an
+  // admin too (usePermissions' `canWrite`): the menu offers none of
+  // the requests which need Write (Delete, Commit Sync), as a
+  // resource's own page shows neither button then.
+  const writeDisabled =
+    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
+  const offered = writeDisabled
+    ? executions.filter(
+        ([request]) => batchPermissionNeeded(request) !== "Write",
+      )
+    : executions;
+
+  // Nothing left to offer (the Sync menu always has its Refresh).
+  if (writeDisabled && !offered.length && type !== "ResourceSync") {
+    return null;
+  }
 
   return (
     <>
       <BatchExecutionsDropdownMenu
         type={type}
-        executions={executions}
+        executions={offered}
+        canDelete={!writeDisabled}
         onSelect={setExecution}
         disabled={!selected.length}
       />
@@ -57,11 +80,13 @@ export default function BatchExecutions<T extends Request>({
 function BatchExecutionsDropdownMenu<T extends Request>({
   type,
   executions,
+  canDelete,
   onSelect,
   disabled,
 }: {
   type: UsableResource;
   executions: [T, FC<{ size?: string | number }>][];
+  canDelete: boolean;
   onSelect: (item: Request) => void;
   disabled: boolean;
 }) {
@@ -105,22 +130,26 @@ function BatchExecutionsDropdownMenu<T extends Request>({
             </Menu.Item>
           ))}
 
-          <Divider />
+          {canDelete && (
+            <>
+              <Divider />
 
-          <Menu.Item
-            onClick={() => onSelect(`Delete${type}`)}
-            renderRoot={(props) => (
-              <Button
-                variant="filled"
-                color="red"
-                leftSection={<ICONS.Delete size="1rem" />}
-                fullWidth
-                {...props}
-              />
-            )}
-          >
-            Delete
-          </Menu.Item>
+              <Menu.Item
+                onClick={() => onSelect(`Delete${type}`)}
+                renderRoot={(props) => (
+                  <Button
+                    variant="filled"
+                    color="red"
+                    leftSection={<ICONS.Delete size="1rem" />}
+                    fullWidth
+                    {...props}
+                  />
+                )}
+              >
+                Delete
+              </Menu.Item>
+            </>
+          )}
         </Stack>
       </Menu.Dropdown>
     </Menu>
@@ -139,17 +168,15 @@ function BatchExecutionsModal({
   onClose: () => void;
 }) {
   const [selected, setSelected] = useSelectedResources(type);
+  const inv = useInvalidate();
   const { mutateAsync: execute } = useExecute(
     execution as Types.ExecuteRequest["type"],
   );
   const { mutateAsync: write } = useWrite(
     execution as Types.WriteRequest["type"],
   );
-  // Each sync's pending changes, and a sync whose files declare
-  // nothing refused, like its own Execute button.
-  const syncPreviews = useSyncRunPreviews(
-    type === "ResourceSync" && execution === "RunSync" ? selected : undefined,
-  );
+  // What Core would refuse, told before the requests are sent.
+  const preview = useBatchPreview(type, execution, selected);
 
   if (!execution) return;
 
@@ -174,6 +201,9 @@ function BatchExecutionsModal({
     }
   };
 
+  const deselectRefused = () =>
+    setSelected(selected.filter((name) => !preview.refused.includes(name)));
+
   return (
     <BatchConfirmModal
       opened={!!execution}
@@ -183,25 +213,49 @@ function BatchExecutionsModal({
       items={selected.map((resource) => (
         <List.Item key={resource}>
           {resource}
-          {syncPreviews && (
-            <SyncRunPreviewLine preview={syncPreviews.previews[resource]} />
-          )}
+          {preview.lines[resource]}
         </List.Item>
       ))}
       requireText={!harmless}
-      disabled={syncPreviews?.blocked}
+      disabled={preview.blocked}
       onConfirm={async () => {
-        await Promise.allSettled(selected.map(run));
+        const results = await Promise.allSettled(selected.map(run));
+        const failed = batchFailed(selected, results);
+        if (failed.length) {
+          // Each failed request showed Core's error, without the
+          // resource it was about.
+          notifications.show({
+            title: `${formatted} failed on ${failed.length} of ${selected.length}`,
+            message: failed.join(", "),
+            color: "red",
+          });
+        }
         if (isDelete) {
-          setSelected([]);
+          // The deleted ones are gone, the others stay selected (every
+          // one was deselected, also when its delete failed).
+          setSelected(failed);
+        } else if (harmless) {
+          // Refresh / Check write no Update, so nothing comes in over
+          // the websocket for them: the table (and the Run Sync
+          // preview) kept the state of before until its next poll. Each
+          // one's own button re-queries the same way.
+          inv([`List${type}s`], [`ListFull${type}s`]);
         }
       }}
     >
-      {!!syncPreviews?.refused.length && (
-        <Text c="red">
-          Deselect {syncPreviews.refused.join(", ")} to run the others.
-        </Text>
-      )}
+      {!!preview.refused.length &&
+        (preview.refused.length === selected.length ? (
+          <Text c="red">This can't run on any of the selected.</Text>
+        ) : (
+          <Group gap="sm" wrap="nowrap" align="start">
+            <Text c="red" flex={1}>
+              Deselect {preview.refused.join(", ")} to continue with the others.
+            </Text>
+            <Button size="compact-sm" onClick={deselectRefused}>
+              Deselect
+            </Button>
+          </Group>
+        ))}
     </BatchConfirmModal>
   );
 }

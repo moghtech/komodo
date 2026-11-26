@@ -362,7 +362,7 @@ fn commit_resource_path(
   let fresh_sync = !file_based && config.file_contents_empty();
   if !config.managed && !fresh_sync {
     return Err(conflict(
-      "Cannot commit to sync. Enabled 'managed' mode.",
+      "Cannot commit to sync. Enable 'managed' mode.",
     ));
   }
   if !file_based {

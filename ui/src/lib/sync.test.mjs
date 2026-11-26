@@ -6,6 +6,7 @@ import {
   emptyDeleteRefused,
   fileContentsEmpty,
   syncExecuteView,
+  syncCommitPreview,
   syncFilesDeclareNothing,
   syncFilesHidden,
   syncRunPreview,
@@ -195,5 +196,84 @@ test("the Execute view of a sync whose files can be read", () => {
   assert.equal(
     syncExecuteView(sync({ delete: true }, { remote_contents: stack })),
     "none",
+  );
+});
+
+// As Core's `commit_resource_path` answers CommitSync (its test
+// `commits_need_a_managed_sync_with_a_toml_path` has the same cases).
+test("a commit needs a managed sync with a toml path", () => {
+  const declares = '[[stack]]\nname = "web"';
+  // Defined in the UI, not managed: refused (409 from Core).
+  assert.match(
+    syncCommitPreview(sync({ file_contents: declares }, {})).refused,
+    /managed mode/,
+  );
+  // A fresh one takes its first commit without managed mode.
+  const fresh = syncCommitPreview(
+    sync({ file_contents: "# nothing yet\n" }, {}),
+  );
+  assert.equal(fresh.refused, undefined);
+  assert.equal(fresh.first, true);
+  assert.equal(syncCommitPreview(sync({}, {})).first, true);
+  const managed = syncCommitPreview(
+    sync({ managed: true, file_contents: declares }, {}),
+  );
+  assert.equal(managed.refused, undefined);
+  assert.equal(managed.first, false);
+
+  // A files on host / git sync commits to its first resource path.
+  const git = (resource_path, config = {}) =>
+    syncCommitPreview(
+      sync({ managed: true, repo: "org/infra", resource_path, ...config }, {}),
+    );
+  assert.match(git([]).refused, /no resource path/);
+  assert.match(git(undefined).refused, /no resource path/);
+  // Rust's `Path::extension`: none for a dot file.
+  for (const path of ["resources", "a.yaml", ".toml", "infra/sync"]) {
+    assert.match(git([path]).refused, /'\.toml' file/, path);
+  }
+  for (const path of ["sync.toml", "infra/sync.toml", "infra.toml/"]) {
+    assert.equal(git([path, "b.yaml"]).refused, undefined, path);
+  }
+  // A linked Repo or files on host make it file based too, without `repo`.
+  const based = (config) =>
+    syncCommitPreview(sync({ managed: true, ...config }, {}));
+  assert.match(based({ linked_repo: "infra" }).refused, /no resource path/);
+  assert.match(based({ files_on_host: true }).refused, /no resource path/);
+  assert.equal(
+    based({ files_on_host: true, resource_path: ["sync.toml"] }).refused,
+    undefined,
+  );
+  // Never a first commit: Core reads its files, not `file_contents`.
+  assert.equal(based({ files_on_host: true }).first, false);
+  // Not managed: refused whatever the path.
+  assert.match(
+    git(["infra/sync.toml"], { managed: false }).refused,
+    /managed mode/,
+  );
+});
+
+test("a commit writes the pending changes", () => {
+  const update = {
+    target: { type: "Stack", id: "1" },
+    data: { type: "Update", data: { current: "", proposed: "" } },
+  };
+  const preview = syncCommitPreview(
+    sync(
+      { managed: true, file_contents: "[[stack]]" },
+      {
+        resource_updates: [update, update],
+        variable_updates: [del],
+        user_group_updates: [del],
+        // Only for the Execute direction.
+        pending_deploys: [{ target: { type: "Stack", id: "1" } }],
+      },
+    ),
+  );
+  assert.equal(preview.changes, 4);
+  assert.equal(
+    syncCommitPreview(sync({ managed: true, file_contents: "[[stack]]" }, {}))
+      .changes,
+    0,
   );
 });

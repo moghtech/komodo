@@ -156,3 +156,55 @@ export function syncRunPreview(
         : undefined,
   };
 }
+
+export interface SyncCommitPreview {
+  /** The pending changes (of resources, variables and user groups)
+   * the commit writes into the file. */
+  changes: number;
+  /** A fresh sync taking its first commit: it writes everything the
+   * sync includes. */
+  first: boolean;
+  /** Why Core refuses the commit, if so. */
+  refused?: string;
+}
+
+/** `Path::extension` of Rust, for the last resource path segment. */
+function pathExtension(path: string) {
+  const name = path.split("/").filter(Boolean).pop() ?? "";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1) : undefined;
+}
+
+/**
+ * What committing to a sync does (CommitSync writes the resources it
+ * includes, as they are now, to its file), and why Core refuses it, as
+ * its `commit_resource_path` does: a sync not in managed mode (unless
+ * it is a fresh one defined in the UI, no source and its contents
+ * declaring nothing, which takes its first commit), and a files on
+ * host / git sync whose first resource path isn't a `.toml` file. Read
+ * from the config as a user with Write gets it: Core asks Write for
+ * the commit first, and masks the contents for the others.
+ */
+export function syncCommitPreview(sync: Types.ResourceSync): SyncCommitPreview {
+  const config = sync.config;
+  const fileBased =
+    !!config?.files_on_host || !!config?.repo || !!config?.linked_repo;
+  const first = !fileBased && fileContentsEmpty(config?.file_contents);
+  const changes =
+    (sync.info?.resource_updates?.length ?? 0) +
+    (sync.info?.variable_updates?.length ?? 0) +
+    (sync.info?.user_group_updates?.length ?? 0);
+  const refused = () => {
+    if (!config?.managed && !first) {
+      return "It isn't in managed mode, so Core refuses to commit to it (enable 'Managed' on the sync).";
+    }
+    if (!fileBased) return undefined;
+    const path = config?.resource_path?.[0];
+    if (!path) return "It has no resource path to commit to.";
+    if (pathExtension(path) !== "toml") {
+      return "Its first resource path isn't a '.toml' file, so Core refuses to commit to it.";
+    }
+    return undefined;
+  };
+  return { changes, first, refused: refused() };
+}

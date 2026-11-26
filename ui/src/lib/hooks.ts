@@ -28,6 +28,7 @@ import {
 import { RowSelectionState } from "@tanstack/react-table";
 import type { WebhookIdOrName } from "@/lib/webhook";
 import { knownTagIds } from "@/lib/tags";
+import { rememberDeletedResource } from "@/lib/deleted-resources";
 import { keepRowSelection } from "@/lib/docker-selection";
 import { resourceTypeOfPath } from "@/lib/targets";
 import { atom, PrimitiveAtom, useAtom } from "jotai";
@@ -579,6 +580,10 @@ function resyncAfterWrite(
       qc.setQueryData([`Get${resource}`, { [param]: id }], data);
     }
   }
+
+  // The toast of the delete's Update names it, when the lists no
+  // longer do.
+  if (operation === "Delete") rememberDeletedResource(data);
 
   invalidateResourceReads(qc, resource);
 }
