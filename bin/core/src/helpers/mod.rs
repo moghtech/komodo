@@ -31,6 +31,7 @@ use crate::{
 pub mod action_state;
 pub mod all_resources;
 pub mod builder;
+pub mod cancel;
 pub mod channel;
 pub mod contents;
 pub mod core_key_rotation;

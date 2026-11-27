@@ -24,11 +24,14 @@ use tracing::Instrument;
 
 use crate::{
   config::periphery_config,
+  deploy::RunningDeploy,
   docker::{docker_login, pull_image},
   helpers::{
     push_conversions, push_environment, push_extra_args, push_labels,
   },
 };
+
+use super::remove_container;
 
 impl Resolve<crate::api::Args> for RunContainer {
   #[instrument(
@@ -54,6 +57,11 @@ impl Resolve<crate::api::Args> for RunContainer {
       mut replacers,
       require_pull,
     } = self;
+
+    // CancelDeploy finds the deploy by the Deployment's id until it
+    // returns. Each step below takes its token: a cancel kills the
+    // one running, and the ones after it don't start.
+    let deploy = RunningDeploy::register(&deployment.id, args.id);
 
     let mut interpolator =
       Interpolator::new(None, &periphery_config().secrets);
@@ -95,8 +103,15 @@ impl Resolve<crate::api::Args> for RunContainer {
     // A failed pull deploys the image already on the host (eg. one
     // built there, which no registry has), so it doesn't stop the run,
     // unless the run is only for a newer image (an auto update).
-    let pull = pull_image(image).await;
+    let mut pull = pull_image(image, deploy.cancel()).await;
     debug!("image pulled");
+    // Cancelled during the pull (or before it): nothing after it
+    // runs, so the running container is left as is. The pull log is
+    // what ran.
+    if !pull.success && deploy.is_cancelled() {
+      pull.sanitize(&replacers);
+      return Ok(pull);
+    }
     if !pull.success && require_pull {
       return Ok(Log::error(
         "Docker Pull",
@@ -109,13 +124,22 @@ impl Resolve<crate::api::Args> for RunContainer {
 
     // Remove the existing container under the previously deployed name,
     // in case the name configuration changed since the last deploy.
-    let _ = (RemoveContainer {
-      name: deployment.deployed_name().to_string(),
-      signal: stop_signal,
-      time: stop_time,
-    })
-    .resolve(args)
+    let removal = remove_container(
+      RemoveContainer {
+        name: deployment.deployed_name().to_string(),
+        signal: stop_signal,
+        time: stop_time,
+      },
+      Some(deploy.cancel()),
+    )
     .await;
+    // Cancelled while the container was stopped and removed (or
+    // before that): the new one isn't run, and the removal log shows
+    // how far it got. A removal which went through leaves the
+    // `docker run` below to fail as cancelled.
+    if !removal.success && deploy.is_cancelled() {
+      return Ok(removal);
+    }
     debug!("container stopped and removed");
 
     let command = docker_run_command(&deployment, image)
@@ -125,7 +149,7 @@ impl Resolve<crate::api::Args> for RunContainer {
     let Some(mut log) = run_komodo_command_with_sanitization(
       "Docker Run",
       command,
-      CommandOptions::default(),
+      CommandOptions::default().cancel(deploy.cancel()),
       KomodoCommandMode::Shell,
       &replacers,
     )

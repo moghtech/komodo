@@ -338,6 +338,9 @@ async fn execute_execution(
     Execution::RunBuild(req) => resolve_execute!(RunBuild, req),
     Execution::CancelBuild(req) => resolve_execute!(CancelBuild, req),
     Execution::Deploy(req) => resolve_execute!(Deploy, req),
+    Execution::CancelDeploy(req) => {
+      resolve_execute!(CancelDeploy, req)
+    }
     Execution::PullDeployment(req) => {
       resolve_execute!(PullDeployment, req)
     }
@@ -424,6 +427,9 @@ async fn execute_execution(
     Execution::DeployStack(req) => resolve_execute!(DeployStack, req),
     Execution::DeployStackIfChanged(req) => {
       resolve_execute!(DeployStackIfChanged, req)
+    }
+    Execution::CancelStackDeploy(req) => {
+      resolve_execute!(CancelStackDeploy, req)
     }
     Execution::PullStack(req) => resolve_execute!(PullStack, req),
     Execution::StartStack(req) => resolve_execute!(StartStack, req),

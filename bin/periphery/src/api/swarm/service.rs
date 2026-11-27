@@ -23,10 +23,12 @@ use periphery_client::api::swarm::{
   InspectSwarmService, RemoveSwarmServices,
 };
 use shell_escape::unix::escape;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{
   config::periphery_config,
+  deploy::RunningDeploy,
   docker::docker_login,
   helpers::{
     format_log_grep, push_conversions, push_environment,
@@ -167,22 +169,30 @@ impl Resolve<crate::api::Args> for RemoveSwarmServices {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Log> {
-    let mut command = String::from("docker service rm");
-    // `--` so a service beginning with `-` is not parsed as a flag.
-    command += " --";
-    for service in self.services {
-      command += " ";
-      command += &escape(service.into());
-    }
-    Ok(
-      run_komodo_standard_command(
-        "Remove Swarm Services",
-        command,
-        CommandOptions::default(),
-      )
-      .await,
-    )
+    Ok(remove_swarm_services(self.services, None).await)
   }
+}
+
+/// `docker service rm` of the services. With the `cancel` token of
+/// a deploy replacing one ([RunningDeploy::cancel]), a cancel stops
+/// it, or keeps it from starting.
+async fn remove_swarm_services(
+  services: Vec<String>,
+  cancel: Option<CancellationToken>,
+) -> Log {
+  let mut command = String::from("docker service rm");
+  // `--` so a service beginning with `-` is not parsed as a flag.
+  command += " --";
+  for service in services {
+    command += " ";
+    command += &escape(service.into());
+  }
+  run_komodo_standard_command(
+    "Remove Swarm Services",
+    command,
+    CommandOptions::default().cancel(cancel),
+  )
+  .await
 }
 
 impl Resolve<crate::api::Args> for CreateSwarmService {
@@ -204,6 +214,11 @@ impl Resolve<crate::api::Args> for CreateSwarmService {
       registry_token,
       mut replacers,
     } = self;
+
+    // CancelDeploy finds the deploy by the Deployment's id until it
+    // returns. Each step below takes its token: a cancel kills the
+    // one running, and the ones after it don't start.
+    let deploy = RunningDeploy::register(&deployment.id, args.id);
 
     let mut logs = Vec::new();
 
@@ -265,17 +280,17 @@ impl Resolve<crate::api::Args> for CreateSwarmService {
 
     // Remove the existing service under the previously deployed name,
     // in case the name configuration changed since the last deploy.
-    let log = (RemoveSwarmServices {
-      services: vec![deployment.deployed_name().to_string()],
-    })
-    .resolve(args)
+    let log = remove_swarm_services(
+      vec![deployment.deployed_name().to_string()],
+      Some(deploy.cancel()),
+    )
     .await;
 
     // This is only necessary when it successfully
-    // takes down existing service before redeploy.
-    if let Ok(log) = log
-      && log.success
-    {
+    // takes down existing service before redeploy, or when the
+    // deploy was cancelled: it then shows how far the removal got
+    // (the create below doesn't start).
+    if log.success || deploy.is_cancelled() {
       logs.push(log)
     }
 
@@ -283,7 +298,7 @@ impl Resolve<crate::api::Args> for CreateSwarmService {
     if let Some(log) = run_komodo_command_with_sanitization(
       "Docker Service Create",
       command,
-      CommandOptions::default(),
+      CommandOptions::default().cancel(deploy.cancel()),
       KomodoCommandMode::Shell,
       &replacers,
     )

@@ -13,6 +13,7 @@ use komodo_client::entities::{
 use mogh_resolver::Resolve;
 use periphery_client::api::container::*;
 use shell_escape::unix::escape;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
   docker::{stats::get_container_stats, stop_container_command},
@@ -300,39 +301,48 @@ impl Resolve<crate::api::Args> for RemoveContainer {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Log> {
-    let RemoveContainer { name, signal, time } = self;
-    let name = escape(name.into());
-    let stop_command = stop_container_command(&name, signal, time);
+    Ok(remove_container(self, None).await)
+  }
+}
+
+/// Stops and removes the container. With the `cancel` token of a
+/// deploy replacing it ([crate::deploy::RunningDeploy::cancel]), a
+/// cancel stops it, or keeps it from starting.
+async fn remove_container(
+  RemoveContainer { name, signal, time }: RemoveContainer,
+  cancel: Option<CancellationToken>,
+) -> Log {
+  let name = escape(name.into());
+  let stop_command = stop_container_command(&name, signal, time);
+  let command =
+    format!("{stop_command} && docker container rm -- {name}");
+  let log = run_komodo_shell_command(
+    "Docker Stop and Remove",
+    command,
+    CommandOptions::default().cancel(cancel.clone()),
+  )
+  .await;
+  if log.stderr.contains("unknown flag: --signal") {
+    let stop_command = stop_container_command(&name, None, time);
     let command =
       format!("{stop_command} && docker container rm -- {name}");
-    let log = run_komodo_shell_command(
+    let mut log = run_komodo_shell_command(
       "Docker Stop and Remove",
       command,
-      CommandOptions::default(),
+      CommandOptions::default().cancel(cancel),
     )
     .await;
-    if log.stderr.contains("unknown flag: --signal") {
-      let stop_command = stop_container_command(&name, None, time);
-      let command =
-        format!("{stop_command} && docker container rm -- {name}");
-      let mut log = run_komodo_shell_command(
-        "Docker Stop and Remove",
-        command,
-        CommandOptions::default(),
-      )
-      .await;
-      log.stderr = format!(
-        "Old docker version: unable to use --signal flag{}",
-        if !log.stderr.is_empty() {
-          format!("\n\n{}", log.stderr)
-        } else {
-          String::new()
-        }
-      );
-      Ok(log)
-    } else {
-      Ok(log)
-    }
+    log.stderr = format!(
+      "Old docker version: unable to use --signal flag{}",
+      if !log.stderr.is_empty() {
+        format!("\n\n{}", log.stderr)
+      } else {
+        String::new()
+      }
+    );
+    log
+  } else {
+    log
   }
 }
 

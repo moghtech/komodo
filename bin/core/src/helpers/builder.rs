@@ -1,16 +1,16 @@
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, anyhow};
-use database::mungos::mongodb::bson::{doc, oid::ObjectId};
+use database::mungos::mongodb::bson::oid::ObjectId;
 use formatting::muted;
 use futures_util::{StreamExt, stream::FuturesOrdered};
 use komodo_client::entities::{
-  Operation, ResourceTarget, Version,
+  ResourceTarget, Version,
   alert::{Alert, AlertData, SeverityLevel},
   builder::{AwsBuilderConfig, Builder, BuilderConfig},
   komodo_timestamp,
   server::{Server, ServerState},
-  update::{Log, Update, UpdateStatus},
+  update::{Log, Update},
 };
 use periphery_client::api::{self, GetVersionResponse};
 use tokio::sync::{
@@ -29,10 +29,7 @@ use crate::{
     },
   },
   connection::PeripheryConnectionArgs,
-  helpers::{
-    query::latest_run,
-    update::{UpdateRun, update_update},
-  },
+  helpers::update::update_update,
   periphery::PeripheryClient,
   resource::{self, set_build_state, set_repo_state},
   state::{
@@ -647,73 +644,6 @@ pub async fn end_builder_run(
   Ok(update)
 }
 
-/// Refuses a CancelBuild / CancelRepoBuild before its Update is
-/// stored, when there is nothing to cancel: the latest `run` of the
-/// `target` isn't in progress, or a newer `cancel` of it which didn't
-/// fail exists already. A failed cancel (eg. one sent while nothing
-/// was building) cancelled nothing, so it doesn't count.
-/// `noun` names the run in the messages ("Build", "Repo build").
-pub async fn validate_cancel_run(
-  target: &ResourceTarget,
-  run: Operation,
-  cancel: Operation,
-  noun: &'static str,
-) -> anyhow::Result<()> {
-  let (variant, id) = target.extract_variant_id();
-  let (run, cancel) = tokio::try_join!(
-    latest_run(variant, id, run, doc! {}),
-    latest_run(variant, id, cancel, doc! { "success": true }),
-  )
-  .context("Failed to query the latest run and cancel")?;
-  match cancel_refusal(noun, run.as_ref(), cancel.as_ref()) {
-    None => Ok(()),
-    Some(refusal) => Err(refusal.into()),
-  }
-}
-
-/// Why a cancel has nothing to do. The request conflicts with the
-/// state of the run: the execute API answers it with `409`.
-#[derive(Debug, PartialEq)]
-pub enum CancelRefusal {
-  NothingInProgress(&'static str),
-  AlreadyCancelled(&'static str),
-}
-
-impl std::fmt::Display for CancelRefusal {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match self {
-      CancelRefusal::NothingInProgress(noun) => {
-        write!(f, "No {} in progress", noun.to_lowercase())
-      }
-      CancelRefusal::AlreadyCancelled(noun) => {
-        write!(f, "{noun} has already been cancelled")
-      }
-    }
-  }
-}
-
-impl std::error::Error for CancelRefusal {}
-
-/// Why a cancel has nothing to do, from the latest run and the
-/// latest cancel which didn't fail.
-fn cancel_refusal(
-  noun: &'static str,
-  latest_run: Option<&UpdateRun>,
-  latest_cancel: Option<&UpdateRun>,
-) -> Option<CancelRefusal> {
-  let Some(run) =
-    latest_run.filter(|run| run.status == UpdateStatus::InProgress)
-  else {
-    return Some(CancelRefusal::NothingInProgress(noun));
-  };
-  match latest_cancel {
-    Some(cancel) if cancel.start_ts > run.start_ts => {
-      Some(CancelRefusal::AlreadyCancelled(noun))
-    }
-    _ => None,
-  }
-}
-
 #[derive(Default)]
 pub struct BuilderUsage(Mutex<HashMap<String, usize>>);
 
@@ -743,15 +673,6 @@ impl BuilderUsage {
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  fn update(start_ts: i64, status: UpdateStatus) -> UpdateRun {
-    UpdateRun {
-      start_ts,
-      status,
-      success: true,
-      ..Default::default()
-    }
-  }
 
   /// A Url builder's connection, as `connect_builder_periphery`
   /// leaves it in `periphery_connections()` (without its loop).
@@ -952,36 +873,5 @@ mod tests {
     assert!(!done.is_cancelled());
     drop(run);
     assert!(done.is_cancelled());
-  }
-
-  #[test]
-  fn only_a_newer_cancel_of_a_running_build_refuses() {
-    let running = update(2, UpdateStatus::InProgress);
-    let finished = update(2, UpdateStatus::Complete);
-    let older_cancel = update(1, UpdateStatus::Complete);
-    let newer_cancel = update(3, UpdateStatus::Complete);
-    let refusal = |run, cancel| cancel_refusal("Build", run, cancel);
-    let nothing = Some(CancelRefusal::NothingInProgress("Build"));
-    assert_eq!(refusal(None, None), nothing);
-    assert_eq!(refusal(Some(&finished), None), nothing);
-    assert_eq!(refusal(Some(&running), None), None);
-    assert_eq!(refusal(Some(&running), Some(&older_cancel)), None);
-    assert_eq!(
-      refusal(Some(&running), Some(&newer_cancel)),
-      Some(CancelRefusal::AlreadyCancelled("Build"))
-    );
-    // A finished build is not cancellable, cancelled or not.
-    assert_eq!(
-      refusal(Some(&finished), Some(&newer_cancel)),
-      nothing
-    );
-    assert_eq!(
-      CancelRefusal::NothingInProgress("Repo build").to_string(),
-      "No repo build in progress"
-    );
-    assert_eq!(
-      CancelRefusal::AlreadyCancelled("Build").to_string(),
-      "Build has already been cancelled"
-    );
   }
 }

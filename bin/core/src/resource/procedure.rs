@@ -324,6 +324,7 @@ async fn validate_config(
           (CancelBuild, Build, build),
           // Deployment
           (Deploy, Deployment, deployment),
+          (CancelDeploy, Deployment, deployment),
           (PullDeployment, Deployment, deployment),
           (StartDeployment, Deployment, deployment),
           (RestartDeployment, Deployment, deployment),
@@ -363,6 +364,7 @@ async fn validate_config(
           // Stack
           (DeployStack, Stack, stack),
           (DeployStackIfChanged, Stack, stack),
+          (CancelStackDeploy, Stack, stack),
           (PullStack, Stack, stack),
           (StartStack, Stack, stack),
           (RestartStack, Stack, stack),

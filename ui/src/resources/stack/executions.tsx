@@ -2,6 +2,7 @@ import { serviceContainerActions } from "@/lib/stack-actions";
 import {
   useExecute,
   useInvalidateActionStateAfter,
+  useIsCancelling,
   useRead,
 } from "@/lib/hooks";
 import { Types } from "komodo_client";
@@ -24,11 +25,21 @@ export const DeployStack = ({
     "DeployStack",
     useInvalidateActionStateAfter("GetStackActionState"),
   );
+  const { mutate: cancel, isPending: cancelPending } = useExecute(
+    "CancelStackDeploy",
+    useInvalidateActionStateAfter("GetStackActionState"),
+  );
   const deploying = useRead(
     "GetStackActionState",
     { stack: id },
     { refetchInterval: 5_000 },
   ).data?.deploying;
+  // The whole Stack, or some of its services, deploys.
+  const cancelling = useIsCancelling(
+    { type: "Stack", id },
+    [Types.Operation.DeployStack, Types.Operation.DeployStackService],
+    Types.Operation.CancelStackDeploy,
+  );
   const services = useRead("ListStackServices", { stack: id }).data;
   const container_state =
     (service
@@ -42,6 +53,21 @@ export const DeployStack = ({
     (service !== undefined && !!stack.info.swarm_id)
   ) {
     return null;
+  }
+
+  // The deploy in progress is the Stack's, also on a service's page.
+  if (deploying) {
+    return (
+      <ConfirmButton
+        variant="filled"
+        color="red"
+        icon={<ICONS.Cancel size="1rem" />}
+        onClick={() => cancel({ stack: id })}
+        loading={cancelPending || cancelling}
+      >
+        Cancel Deploy
+      </ConfirmButton>
+    );
   }
   const deployed =
     state !== undefined &&
@@ -64,7 +90,7 @@ export const DeployStack = ({
           deploy({ stack: id, services: service ? [service] : [] })
         }
         disabled={isPending}
-        loading={isPending || deploying}
+        loading={isPending}
       >
         Deploy
       </ConfirmModalWithDisable>
@@ -76,7 +102,7 @@ export const DeployStack = ({
       icon={<ICONS.Deploy size="1rem" />}
       onClick={() => deploy({ stack: id, services: service ? [service] : [] })}
       disabled={isPending}
-      loading={isPending || deploying}
+      loading={isPending}
     >
       Deploy
     </ConfirmButton>

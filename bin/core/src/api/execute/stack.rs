@@ -10,7 +10,7 @@ use interpolate::Interpolator;
 use komodo_client::{
   api::{execute::*, write::RefreshStackCache},
   entities::{
-    FileContents, SwarmOrServer,
+    FileContents, Operation, ResourceTarget, SwarmOrServer,
     permission::PermissionLevel,
     repo::Repo,
     server::Server,
@@ -32,9 +32,11 @@ use reqwest::StatusCode;
 use crate::{
   api::write::WriteArgs,
   helpers::{
+    cancel::{DeployCancels, cancel_deploy, validate_cancel_run},
+    channel::stack_cancel_channel,
     mask::{SecretMasker, mask_logs},
     periphery_client,
-    swarm::swarm_request,
+    swarm::{swarm_deploy_request, swarm_request},
     update::update_update,
   },
   monitor::{refresh_server_cache, refresh_swarm_cache},
@@ -154,6 +156,11 @@ impl Resolve<ExecuteArgs> for DeployStack {
       None
     };
 
+    // Subscribed before the stack is marked deploying (see
+    // [DeployCancels::subscribe]).
+    let mut cancels =
+      DeployCancels::subscribe(stack_cancel_channel(), &stack.id);
+
     // get the action state for the stack (or insert default).
     let action_state =
       action_states().stack.get_or_insert_default(&stack.id).await;
@@ -162,6 +169,9 @@ impl Resolve<ExecuteArgs> for DeployStack {
     // The returned guard will set the action state back to default when dropped.
     let action_guard =
       action_state.update(|state| state.deploying = true)?;
+
+    // From here the cancels of the stack are this deploy's.
+    cancels.deploying();
 
     let mut update = update.clone();
 
@@ -262,8 +272,10 @@ impl Resolve<ExecuteArgs> for DeployStack {
       commit_message,
     } = match &swarm_or_server {
       SwarmOrServer::None => unreachable!(),
+      // Sent with the cancels of the deploy, which stop it on the
+      // Server: the response is then what ran until it stopped.
       SwarmOrServer::Swarm(swarm) => {
-        swarm_request(
+        swarm_deploy_request(
           &swarm.config.server_ids,
           DeploySwarmStack {
             stack: stack.clone(),
@@ -272,20 +284,24 @@ impl Resolve<ExecuteArgs> for DeployStack {
             registry_token,
             replacers,
           },
+          &mut cancels,
         )
         .await?
       }
       SwarmOrServer::Server(server) => {
-        periphery_client(server)
-          .await?
-          .request(ComposeUp {
-            stack: stack.clone(),
-            services: requested.clone(),
-            repo,
-            git_token,
-            registry_token,
-            replacers,
-          })
+        let periphery = periphery_client(server).await?;
+        cancels
+          .request(
+            &periphery,
+            ComposeUp {
+              stack: stack.clone(),
+              services: requested.clone(),
+              repo,
+              git_token,
+              registry_token,
+              replacers,
+            },
+          )
           .await?
       }
     };
@@ -294,6 +310,10 @@ impl Resolve<ExecuteArgs> for DeployStack {
     // which (like the compose output) can hold any secret in plaintext.
     mask_logs(&masker, &mut logs);
     update.logs.extend(logs);
+    // A deploy stopped by a cancel failed as cancelled. What it
+    // deployed until then (`deployed`, when it got through
+    // `compose up`) is recorded below like any other deploy's.
+    cancels.record(&mut update);
 
     // The file contents and the resolved compose config can hold
     // secrets in plaintext. They are stored encrypted
@@ -476,6 +496,79 @@ impl Resolve<ExecuteArgs> for DeployStack {
     // clients to requery action state
     drop(action_guard);
     update_update(update.clone()).await?;
+
+    Ok(update)
+  }
+}
+
+pub async fn validate_cancel_stack_deploy(
+  request: &ExecuteRequest,
+) -> anyhow::Result<()> {
+  if let ExecuteRequest::CancelStackDeploy(req) = request {
+    let stack = resource::get::<Stack>(&req.stack).await?;
+    validate_cancel_run(
+      &ResourceTarget::Stack(stack.id),
+      // The deploy of the whole Stack (DeployStackIfChanged's too),
+      // or of some of its services.
+      &[Operation::DeployStack, Operation::DeployStackService],
+      Operation::CancelStackDeploy,
+      "Stack deploy",
+    )
+    .await?;
+  }
+  Ok(())
+}
+
+impl Resolve<ExecuteArgs> for CancelStackDeploy {
+  #[instrument(
+    "CancelStackDeploy",
+    skip_all,
+    fields(
+      task_id = task_id.to_string(),
+      operator = user.id,
+      update_id = update.id,
+      stack = self.stack,
+    )
+  )]
+  async fn resolve(
+    self,
+    ExecuteArgs {
+      user,
+      update,
+      task_id,
+    }: &ExecuteArgs,
+  ) -> mogh_error::Result<Update> {
+    let stack = get_check_permissions::<Stack>(
+      &self.stack,
+      user,
+      PermissionLevel::Execute.into(),
+    )
+    .await?;
+
+    // make sure the stack is deploying
+    if !action_states()
+      .stack
+      .get(&stack.id)
+      .await
+      .and_then(|s| s.get().ok().map(|s| s.deploying))
+      .unwrap_or_default()
+    {
+      return Err(anyhow!("Stack is not deploying.").into());
+    }
+
+    let mut update = update.clone();
+
+    update.push_simple_log(
+      "Cancel Triggered",
+      "The stack deploy cancel has been triggered",
+    );
+    update_update(update.clone()).await?;
+
+    // The deploy finishes the Update with what came of the cancel,
+    // once it is over.
+    let update =
+      cancel_deploy(stack_cancel_channel(), stack.id, &update)
+        .await?;
 
     Ok(update)
   }

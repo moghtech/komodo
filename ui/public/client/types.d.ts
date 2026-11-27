@@ -452,6 +452,7 @@ export declare enum Operation {
     RefreshStackCache = "RefreshStackCache",
     PullStack = "PullStack",
     DeployStack = "DeployStack",
+    CancelStackDeploy = "CancelStackDeploy",
     StartStack = "StartStack",
     RestartStack = "RestartStack",
     PauseStack = "PauseStack",
@@ -473,6 +474,7 @@ export declare enum Operation {
     RenameDeployment = "RenameDeployment",
     DeleteDeployment = "DeleteDeployment",
     Deploy = "Deploy",
+    CancelDeploy = "CancelDeploy",
     PullDeployment = "PullDeployment",
     StartDeployment = "StartDeployment",
     RestartDeployment = "RestartDeployment",
@@ -965,6 +967,9 @@ export type Execution =
     type: "BatchDeployStackIfChanged";
     params: BatchDeployStackIfChanged;
 } | {
+    type: "CancelStackDeploy";
+    params: CancelStackDeploy;
+} | {
     type: "PullStack";
     params: PullStack;
 } | {
@@ -1002,6 +1007,9 @@ export type Execution =
 } | {
     type: "BatchDeploy";
     params: BatchDeploy;
+} | {
+    type: "CancelDeploy";
+    params: CancelDeploy;
 } | {
     type: "PullDeployment";
     params: PullDeployment;
@@ -6888,6 +6896,27 @@ export interface CancelBuild {
     /** Can be id or name */
     build: string;
 }
+/**
+ * Cancels the deploy of the target Deployment ([Deploy]).
+ * Only does anything if the Deployment is `deploying` when called.
+ * Response: [Update]
+ *
+ * The step the deploy is on is stopped (its process is killed), and
+ * the steps after it don't run. What it did until then stays as it
+ * is: a deploy cancelled during the image pull leaves the running
+ * container as it is, one cancelled while that container is stopped
+ * and removed leaves the Deployment without a running one. The
+ * deploy's Update shows the steps which ran.
+ *
+ * The Update of the cancel completes once the deploy is over (the
+ * Deployment can be deployed again), successful when it stopped the
+ * deploy. Needs Periphery v2.4.0 or newer on the Server: with an
+ * older one the cancel fails, and the deploy goes on.
+ */
+export interface CancelDeploy {
+    /** Name or id */
+    deployment: string;
+}
 /** Cancels the target procedure run. Response: [Update] */
 export interface CancelProcedure {
     /** Id or name */
@@ -6908,6 +6937,27 @@ export interface CancelProcedure {
 export interface CancelRepoBuild {
     /** Can be id or name */
     repo: string;
+}
+/**
+ * Cancels the deploy of the target stack
+ * ([DeployStack] / [DeployStackIfChanged]).
+ * Only does anything if the stack is `deploying` when called.
+ * Response: [Update]
+ *
+ * The step the deploy is on is stopped (its process is killed), and
+ * the steps after it don't run. What it did until then stays as it
+ * is: a deploy cancelled during the image pull changed nothing, one
+ * cancelled during `docker compose up` leaves the services it got to.
+ * The deploy's Update shows the steps which ran.
+ *
+ * The Update of the cancel completes once the deploy is over (the
+ * stack can be deployed again), successful when it stopped the
+ * deploy. Needs Periphery v2.4.0 or newer on the Server: with an
+ * older one the cancel fails, and the deploy goes on.
+ */
+export interface CancelStackDeploy {
+    /** Id or name */
+    stack: string;
 }
 /** Checks for newer image than what is deployed. Response: [CheckDeploymentForUpdateResponse] */
 export interface CheckDeploymentForUpdate {
@@ -12364,6 +12414,9 @@ export type ExecuteRequest = {
     type: "BatchDeployStackIfChanged";
     params: BatchDeployStackIfChanged;
 } | {
+    type: "CancelStackDeploy";
+    params: CancelStackDeploy;
+} | {
     type: "PullStack";
     params: PullStack;
 } | {
@@ -12399,6 +12452,9 @@ export type ExecuteRequest = {
 } | {
     type: "BatchDeploy";
     params: BatchDeploy;
+} | {
+    type: "CancelDeploy";
+    params: CancelDeploy;
 } | {
     type: "PullDeployment";
     params: PullDeployment;

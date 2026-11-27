@@ -440,6 +440,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
   // Deployment
   Deploy: resourceEditor<"Deploy">("Deployment", "deployment"),
   BatchDeploy: batchEditor<"BatchDeploy">("deployments"),
+  CancelDeploy: resourceEditor<"CancelDeploy">("Deployment", "deployment"),
   PullDeployment: resourceEditor<"PullDeployment">("Deployment", "deployment"),
   StartDeployment: resourceEditor<"StartDeployment">(
     "Deployment",
@@ -471,6 +472,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
     "stack",
   ),
   BatchDeployStackIfChanged: batchEditor<"BatchDeployStackIfChanged">("stacks"),
+  CancelStackDeploy: resourceEditor<"CancelStackDeploy">("Stack", "stack"),
   PullStack: stackServicesEditor<"PullStack">(),
   BatchPullStack: batchEditor<"BatchPullStack">("stacks"),
   StartStack: stackServicesEditor<"StartStack">(),

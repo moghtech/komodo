@@ -2057,6 +2057,22 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "CancelStackDeploy"
+            },
+            "params": {
+              "$ref": "#/definitions/CancelStackDeploy"
+            }
+          },
+          "required": [
+            "type",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "PullStack"
             },
             "params": {
@@ -2238,6 +2254,22 @@
             },
             "params": {
               "$ref": "#/definitions/BatchDeploy"
+            }
+          },
+          "required": [
+            "type",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "CancelDeploy"
+            },
+            "params": {
+              "$ref": "#/definitions/CancelDeploy"
             }
           },
           "required": [
@@ -3489,6 +3521,19 @@
         "pattern"
       ]
     },
+    "CancelStackDeploy": {
+      "description": "Cancels the deploy of the target stack\n([DeployStack] / [DeployStackIfChanged]).\nOnly does anything if the stack is `deploying` when called.\nResponse: [Update]\n\nThe step the deploy is on is stopped (its process is killed), and\nthe steps after it don't run. What it did until then stays as it\nis: a deploy cancelled during the image pull changed nothing, one\ncancelled during `docker compose up` leaves the services it got to.\nThe deploy's Update shows the steps which ran.\n\nThe Update of the cancel completes once the deploy is over (the\nstack can be deployed again), successful when it stopped the\ndeploy. Needs Periphery v2.4.0 or newer on the Server: with an\nolder one the cancel fails, and the deploy goes on.",
+      "type": "object",
+      "properties": {
+        "stack": {
+          "description": "Id or name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "stack"
+      ]
+    },
     "PullStack": {
       "description": "Pulls images for the target stack. `docker compose pull`. Response: [Update]\n\nPasses `--ignore-buildable`, so services with a `build` section\nare skipped rather than failing the pull.",
       "type": "object",
@@ -3844,6 +3889,19 @@
       },
       "required": [
         "pattern"
+      ]
+    },
+    "CancelDeploy": {
+      "description": "Cancels the deploy of the target Deployment ([Deploy]).\nOnly does anything if the Deployment is `deploying` when called.\nResponse: [Update]\n\nThe step the deploy is on is stopped (its process is killed), and\nthe steps after it don't run. What it did until then stays as it\nis: a deploy cancelled during the image pull leaves the running\ncontainer as it is, one cancelled while that container is stopped\nand removed leaves the Deployment without a running one. The\ndeploy's Update shows the steps which ran.\n\nThe Update of the cancel completes once the deploy is over (the\nDeployment can be deployed again), successful when it stopped the\ndeploy. Needs Periphery v2.4.0 or newer on the Server: with an\nolder one the cancel fails, and the deploy goes on.",
+      "type": "object",
+      "properties": {
+        "deployment": {
+          "description": "Name or id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "deployment"
       ]
     },
     "PullDeployment": {

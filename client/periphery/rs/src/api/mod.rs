@@ -1,5 +1,5 @@
 use komodo_client::entities::{
-  FileContents,
+  FileContents, NoData,
   config::{GitProvider, ImageRegistry},
   stack::{StackRemoteFileContents, StackServiceNames},
   update::Log,
@@ -85,6 +85,24 @@ pub struct ListSecrets {}
 #[response(Log)]
 #[error(anyhow::Error)]
 pub struct PruneSystem {}
+
+/// Cancels the deploy of a Stack or Deployment running on the
+/// host: a [ComposeUp](compose::ComposeUp),
+/// [DeploySwarmStack](swarm::DeploySwarmStack),
+/// [RunContainer](container::RunContainer) or
+/// [CreateSwarmService](swarm::CreateSwarmService). The step it is
+/// on is killed, and the steps after it don't run: the deploy request
+/// then returns the logs of what ran until then. Errors when no
+/// deploy of it is running.
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[response(NoData)]
+#[error(anyhow::Error)]
+pub struct CancelDeploy {
+  /// The id of the Stack / Deployment being deployed.
+  pub id: String,
+}
+
+//
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeployStackResponse {

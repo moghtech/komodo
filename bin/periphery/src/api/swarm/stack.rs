@@ -25,9 +25,11 @@ use periphery_client::api::{
   swarm::{DeploySwarmStack, InspectSwarmStack, RemoveSwarmStacks},
 };
 use shell_escape::unix::escape;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::{
+  deploy::RunningDeploy,
   helpers::push_extra_args,
   stack::{
     ComposeWrapper, StackRun, maybe_login_registry, prepare_stack,
@@ -108,6 +110,11 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       registry_token,
       mut replacers,
     } = self;
+
+    // CancelDeploy finds the deploy by the Stack's id until it
+    // returns. Each step below takes its token: a cancel kills the
+    // one running, and the ones after it don't start.
+    let deploy = RunningDeploy::register(&stack.id, args.id);
 
     let mut res = DeployStackResponse::default();
 
@@ -228,6 +235,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       &stack.config.pre_deploy,
       &run_directory,
       &replacers,
+      deploy.cancel(),
     )
     .await
     {
@@ -279,7 +287,8 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
         info_span!("GetStackConfig", command = config_command);
       let options = CommandOptions::default()
         .path(run_directory.as_path())
-        .env(&env);
+        .env(&env)
+        .cancel(deploy.cancel());
       // Sanitized only after the services are read: they need the
       // images as interpolated, and the sanitized output has every
       // secret value replaced, including within an image name.
@@ -346,7 +355,9 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
     {
       // Take down the existing stack.
       // This one tries to use the previously deployed project name, to ensure the right stack is taken down.
-      if !remove_stack(&last_project_name, &mut res).await {
+      if !remove_stack(&last_project_name, &mut res, deploy.cancel())
+        .await
+      {
         return Ok(res);
       }
     }
@@ -358,7 +369,8 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       deploy_command,
       CommandOptions::default()
         .path(run_directory.as_path())
-        .env(&env),
+        .env(&env)
+        .cancel(deploy.cancel()),
       KomodoCommandMode::Shell,
       &replacers,
     )
@@ -388,7 +400,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
         let log = run_komodo_standard_command(
           "Force Update Service",
           command,
-          CommandOptions::default(),
+          CommandOptions::default().cancel(deploy.cancel()),
         )
         .await;
         // A failed restart leaves the stack not (fully) redeployed,
@@ -404,6 +416,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
         &stack.config.post_deploy,
         &run_directory,
         &replacers,
+        deploy.cancel(),
       )
       .await
     {
@@ -544,10 +557,12 @@ fn source_env_files(paths: &[&str], kept: &[&str]) -> String {
 
 /// Takes down the existing stack, waiting until it's gone. Returns
 /// whether it succeeded, its log goes in `res`.
-#[instrument("RemoveStack", skip(res))]
+#[instrument("RemoveStack", skip(res, cancel))]
 async fn remove_stack(
   stack: &str,
   res: &mut DeployStackResponse,
+  // The deploy's, see [RunningDeploy::cancel].
+  cancel: CancellationToken,
 ) -> bool {
   let log = run_komodo_standard_command(
     "Remove Stack",
@@ -556,7 +571,7 @@ async fn remove_stack(
       "docker stack rm --detach=false -- {}",
       escape(stack.into())
     ),
-    CommandOptions::default(),
+    CommandOptions::default().cancel(cancel),
   )
   .await;
   let success = log.success;

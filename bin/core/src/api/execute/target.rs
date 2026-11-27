@@ -168,6 +168,7 @@ pub async fn check_execution_target(
       (PruneSystem, Server, server),
       // Deployment
       (Deploy, Deployment, deployment),
+      (CancelDeploy, Deployment, deployment),
       (PullDeployment, Deployment, deployment),
       (StartDeployment, Deployment, deployment),
       (RestartDeployment, Deployment, deployment),
@@ -175,6 +176,8 @@ pub async fn check_execution_target(
       (UnpauseDeployment, Deployment, deployment),
       (StopDeployment, Deployment, deployment),
       (DestroyDeployment, Deployment, deployment),
+      // Stack
+      (CancelStackDeploy, Stack, stack),
       // Build
       (RunBuild, Build, build),
       (CancelBuild, Build, build),

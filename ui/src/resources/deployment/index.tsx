@@ -113,6 +113,7 @@ export const DeploymentComponents: RequiredResourceComponents<
         ["CheckDeploymentForUpdate", ICONS.UpdateAvailable],
         ["PullDeployment", ICONS.Pull],
         ["Deploy", ICONS.Deploy],
+        ["CancelDeploy", ICONS.Cancel],
         ["RestartDeployment", ICONS.Restart],
         ["StopDeployment", ICONS.Stop],
         ["DestroyDeployment", ICONS.Destroy],

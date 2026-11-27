@@ -3,6 +3,7 @@ import { Group, Select, Stack, Text } from "@mantine/core";
 import {
   useExecute,
   useInvalidateActionStateAfter,
+  useIsCancelling,
   useListItem,
   useRead,
 } from "@/lib/hooks";
@@ -31,6 +32,10 @@ export function DeployDeployment({ id }: DeploymentId) {
     "Deploy",
     useInvalidateActionStateAfter("GetDeploymentActionState"),
   );
+  const { mutate: cancel, isPending: cancelPending } = useExecute(
+    "CancelDeploy",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
 
   const deployment_item = useListItem("Deployment", id);
 
@@ -39,10 +44,27 @@ export function DeployDeployment({ id }: DeploymentId) {
     { deployment: id },
     { refetchInterval: 5_000 },
   ).data?.deploying;
-
-  const pending = isPending || deploying;
+  const cancelling = useIsCancelling(
+    { type: "Deployment", id },
+    Types.Operation.Deploy,
+    Types.Operation.CancelDeploy,
+  );
 
   if (!deployment) return null;
+
+  if (deploying) {
+    return (
+      <ConfirmButton
+        variant="filled"
+        color="red"
+        icon={<ICONS.Cancel size="1rem" />}
+        onClick={() => cancel({ deployment: id })}
+        loading={cancelPending || cancelling}
+      >
+        Cancel Deploy
+      </ConfirmButton>
+    );
+  }
 
   // Unknown counts as deployed: Core can't see the container (eg. the
   // Server's docker fails to list them), which says nothing about it
@@ -64,8 +86,8 @@ export function DeployDeployment({ id }: DeploymentId) {
         confirmText={deployment.name}
         icon={<ICONS.Deploy size="1rem" />}
         onConfirm={() => deploy({ deployment: id, stop_signal: signal })}
-        disabled={pending}
-        loading={pending}
+        disabled={isPending}
+        loading={isPending}
         additional={
           term_signal_labels && term_signal_labels.length > 1 ? (
             <TermSignalSelector
@@ -84,8 +106,8 @@ export function DeployDeployment({ id }: DeploymentId) {
       <ConfirmButton
         icon={<ICONS.Deploy size="1rem" />}
         onClick={() => deploy({ deployment: id })}
-        disabled={pending}
-        loading={pending}
+        disabled={isPending}
+        loading={isPending}
       >
         Deploy
       </ConfirmButton>

@@ -4,7 +4,7 @@ use interpolate::Interpolator;
 use komodo_client::{
   api::execute::*,
   entities::{
-    SwarmOrServer, Version,
+    Operation, ResourceTarget, SwarmOrServer, Version,
     build::{Build, ImageRegistryConfig},
     deployment::{
       Deployment, DeploymentActionState, DeploymentImage,
@@ -25,10 +25,14 @@ use uuid::Uuid;
 
 use crate::{
   helpers::{
-    periphery_client, registry_token, swarm::swarm_request,
+    cancel::{DeployCancels, cancel_deploy, validate_cancel_run},
+    channel::deployment_cancel_channel,
+    periphery_client, registry_token,
+    swarm::{swarm_deploy_request, swarm_request},
     update::update_update,
   },
   monitor::{refresh_server_cache, refresh_swarm_cache},
+  permission::get_check_permissions,
   resource::{self, setup_deployment_execution},
   state::action_states,
   variables::{VariablesAndSecrets, get_variables_and_secrets},
@@ -179,6 +183,13 @@ async fn deploy(
     &mut deployment.config,
   )?;
 
+  // Subscribed before the deployment is marked deploying (see
+  // [DeployCancels::subscribe]).
+  let mut cancels = DeployCancels::subscribe(
+    deployment_cancel_channel(),
+    &deployment.id,
+  );
+
   // get the action state for the deployment (or insert default).
   let action_state = action_states()
     .deployment
@@ -189,6 +200,9 @@ async fn deploy(
   // The returned guard will set the action state back to default when dropped.
   let action_guard =
     action_state.update(|state| state.deploying = true)?;
+
+  // From here the cancels of the deployment are this deploy's.
+  cancels.deploying();
 
   let mut update = update.clone();
 
@@ -234,16 +248,19 @@ async fn deploy(
   let prev_deployed_name = deployment.info.deployed_name.clone();
   let mut deployed = false;
 
+  // The request is sent with the cancels of the deploy, which stop
+  // it on the Server: the response is then what ran until it stopped.
   match swarm_or_server {
     SwarmOrServer::None => unreachable!(),
     SwarmOrServer::Swarm(swarm) => {
-      match swarm_request(
+      match swarm_deploy_request(
         &swarm.config.server_ids,
         api::swarm::CreateSwarmService {
           deployment,
           registry_token,
           replacers: secret_replacers.into_iter().collect(),
         },
+        &mut cancels,
       )
       .await
       {
@@ -261,16 +278,19 @@ async fn deploy(
       };
     }
     SwarmOrServer::Server(server) => {
-      match periphery_client(&server)
-        .await?
-        .request(api::container::RunContainer {
-          deployment,
-          stop_signal: request.stop_signal,
-          stop_time: request.stop_time,
-          registry_token,
-          replacers: secret_replacers.into_iter().collect(),
-          require_pull: origin.require_pull(),
-        })
+      let periphery = periphery_client(&server).await?;
+      match cancels
+        .request(
+          &periphery,
+          api::container::RunContainer {
+            deployment,
+            stop_signal: request.stop_signal,
+            stop_time: request.stop_time,
+            registry_token,
+            replacers: secret_replacers.into_iter().collect(),
+            require_pull: origin.require_pull(),
+          },
+        )
         .await
       {
         Ok(log) => {
@@ -287,6 +307,9 @@ async fn deploy(
       };
     }
   }
+
+  // A deploy stopped by a cancel failed as cancelled.
+  cancels.record(&mut update);
 
   if let Err(e) = resource::update_info::<Deployment>(
     &deployment_id,
@@ -316,6 +339,81 @@ async fn deploy(
   update_update(update.clone()).await?;
 
   Ok(update)
+}
+
+pub async fn validate_cancel_deploy(
+  request: &ExecuteRequest,
+) -> anyhow::Result<()> {
+  if let ExecuteRequest::CancelDeploy(req) = request {
+    let deployment =
+      resource::get::<Deployment>(&req.deployment).await?;
+    validate_cancel_run(
+      &ResourceTarget::Deployment(deployment.id),
+      &[Operation::Deploy],
+      Operation::CancelDeploy,
+      "Deploy",
+    )
+    .await?;
+  }
+  Ok(())
+}
+
+impl Resolve<ExecuteArgs> for CancelDeploy {
+  #[instrument(
+    "CancelDeploy",
+    skip_all,
+    fields(
+      task_id = task_id.to_string(),
+      operator = user.id,
+      update_id = update.id,
+      deployment = self.deployment,
+    )
+  )]
+  async fn resolve(
+    self,
+    ExecuteArgs {
+      user,
+      update,
+      task_id,
+    }: &ExecuteArgs,
+  ) -> mogh_error::Result<Update> {
+    let deployment = get_check_permissions::<Deployment>(
+      &self.deployment,
+      user,
+      PermissionLevel::Execute.into(),
+    )
+    .await?;
+
+    // make sure the deployment is deploying
+    if !action_states()
+      .deployment
+      .get(&deployment.id)
+      .await
+      .and_then(|s| s.get().ok().map(|s| s.deploying))
+      .unwrap_or_default()
+    {
+      return Err(anyhow!("Deployment is not deploying.").into());
+    }
+
+    let mut update = update.clone();
+
+    update.push_simple_log(
+      "Cancel Triggered",
+      "The deploy cancel has been triggered",
+    );
+    update_update(update.clone()).await?;
+
+    // The deploy finishes the Update with what came of the cancel,
+    // once it is over.
+    let update = cancel_deploy(
+      deployment_cancel_channel(),
+      deployment.id,
+      &update,
+    )
+    .await?;
+
+    Ok(update)
+  }
 }
 
 /// The image a Deployment runs, and the registry login to pull it.

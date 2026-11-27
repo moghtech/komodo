@@ -30,7 +30,7 @@ use crate::{
   auth::authenticated,
   helpers::mask::SecretMasker,
   helpers::{
-    builder::CancelRefusal,
+    cancel::CancelRefusal,
     query::get_all_tags,
     status::{bad_request, marked_status},
     update::{
@@ -105,6 +105,7 @@ pub enum ExecuteRequest {
   BatchDeployStack(BatchDeployStack),
   DeployStackIfChanged(DeployStackIfChanged),
   BatchDeployStackIfChanged(BatchDeployStackIfChanged),
+  CancelStackDeploy(CancelStackDeploy),
   PullStack(PullStack),
   BatchPullStack(BatchPullStack),
   StartStack(StartStack),
@@ -119,6 +120,7 @@ pub enum ExecuteRequest {
   // ==== DEPLOYMENT ====
   Deploy(Deploy),
   BatchDeploy(BatchDeploy),
+  CancelDeploy(CancelDeploy),
   PullDeployment(PullDeployment),
   StartDeployment(StartDeployment),
   RestartDeployment(RestartDeployment),
@@ -281,6 +283,8 @@ pub fn inner_handler(
     // This ensures no double update created if Cancel is called more than once for the same request.
     build::validate_cancel_build(&request).await?;
     repo::validate_cancel_repo_build(&request).await?;
+    stack::validate_cancel_stack_deploy(&request).await?;
+    deployment::validate_cancel_deploy(&request).await?;
     // An update_id to cancel must exist: 404, not a failed Update.
     action::validate_cancel_action(&request).await?;
 

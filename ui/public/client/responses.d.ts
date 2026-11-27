@@ -273,6 +273,7 @@ export type ExecuteResponses = {
     BatchDeployStack: Types.BatchExecutionResponse;
     DeployStackIfChanged: Types.Update;
     BatchDeployStackIfChanged: Types.BatchExecutionResponse;
+    CancelStackDeploy: Types.Update;
     PullStack: Types.Update;
     BatchPullStack: Types.BatchExecutionResponse;
     StartStack: Types.Update;
@@ -285,6 +286,7 @@ export type ExecuteResponses = {
     RunStackService: Types.Update;
     Deploy: Types.Update;
     BatchDeploy: Types.BatchExecutionResponse;
+    CancelDeploy: Types.Update;
     PullDeployment: Types.Update;
     StartDeployment: Types.Update;
     RestartDeployment: Types.Update;

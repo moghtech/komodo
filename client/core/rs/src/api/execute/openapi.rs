@@ -43,6 +43,7 @@ use crate::api::execute;
     execute::batch_deploy_stack,
     execute::deploy_stack_if_changed,
     execute::batch_deploy_stack_if_changed,
+    execute::cancel_stack_deploy,
     execute::pull_stack,
     execute::batch_pull_stack,
     execute::start_stack,
@@ -56,6 +57,7 @@ use crate::api::execute;
     // deployment
     execute::deploy,
     execute::batch_deploy,
+    execute::cancel_deploy,
     execute::pull_deployment,
     execute::start_deployment,
     execute::restart_deployment,

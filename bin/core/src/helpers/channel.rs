@@ -21,6 +21,24 @@ pub fn repo_cancel_channel()
   REPO_CANCEL_CHANNEL.get_or_init(|| BroadcastChannel::new(100))
 }
 
+/// A channel sending (stack_id, update) of a CancelStackDeploy
+pub fn stack_cancel_channel()
+-> &'static BroadcastChannel<(String, Update)> {
+  static STACK_CANCEL_CHANNEL: OnceLock<
+    BroadcastChannel<(String, Update)>,
+  > = OnceLock::new();
+  STACK_CANCEL_CHANNEL.get_or_init(|| BroadcastChannel::new(100))
+}
+
+/// A channel sending (deployment_id, update) of a CancelDeploy
+pub fn deployment_cancel_channel()
+-> &'static BroadcastChannel<(String, Update)> {
+  static DEPLOYMENT_CANCEL_CHANNEL: OnceLock<
+    BroadcastChannel<(String, Update)>,
+  > = OnceLock::new();
+  DEPLOYMENT_CANCEL_CHANNEL.get_or_init(|| BroadcastChannel::new(100))
+}
+
 pub fn update_channel() -> &'static BroadcastChannel<UpdateListItem> {
   static UPDATE_CHANNEL: OnceLock<BroadcastChannel<UpdateListItem>> =
     OnceLock::new();

@@ -107,6 +107,7 @@ export const StackComponents: RequiredResourceComponents<
         ["CheckStackForUpdate", ICONS.UpdateAvailable],
         ["PullStack", ICONS.Pull],
         ["DeployStack", ICONS.Deploy],
+        ["CancelStackDeploy", ICONS.Cancel],
         ["RestartStack", ICONS.Restart],
         ["StopStack", ICONS.Stop],
         ["DestroyStack", ICONS.Destroy],

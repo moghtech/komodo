@@ -18,10 +18,12 @@ use komodo_client::entities::{
 use mogh_resolver::Resolve;
 use periphery_client::api::{DeployStackResponse, compose::*};
 use shell_escape::unix::escape;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{
   config::periphery_config,
+  deploy::RunningDeploy,
   docker::compose::{
     docker_compose, ignore_buildable, parse_compose_services,
   },
@@ -318,7 +320,7 @@ impl Resolve<crate::api::Args> for ComposePull {
       pull_command,
       &wrapper,
       false,
-      &run_directory,
+      CommandOptions::default().path(run_directory.as_path()),
       &replacers,
     )
     .await
@@ -355,6 +357,11 @@ impl Resolve<crate::api::Args> for ComposeUp {
       registry_token,
       mut replacers,
     } = self;
+
+    // CancelDeploy finds the deploy by the Stack's id until it
+    // returns. Each step below takes its token: a cancel kills the
+    // one running, and the ones after it don't start.
+    let deploy = RunningDeploy::register(&stack.id, args.id);
 
     let mut res = DeployStackResponse::default();
 
@@ -401,6 +408,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       &stack.config.pre_deploy,
       &run_directory,
       &replacers,
+      deploy.cancel(),
     )
     .await
     {
@@ -466,11 +474,14 @@ impl Resolve<crate::api::Args> for ComposeUp {
         }
       };
       let span = info_span!("GetComposeConfig", command);
+      let options = CommandOptions::default()
+        .path(run_directory.as_path())
+        .cancel(deploy.cancel());
       let mut config_log = if wrapped {
         run_komodo_shell_command(
           file_contents_stage::COMPOSE_CONFIG,
           command,
-          CommandOptions::default().path(run_directory.as_path()),
+          options,
         )
         .instrument(span)
         .await
@@ -478,7 +489,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
         run_komodo_standard_command(
           file_contents_stage::COMPOSE_CONFIG,
           command,
-          CommandOptions::default().path(run_directory.as_path()),
+          options,
         )
         .instrument(span)
         .await
@@ -529,7 +540,9 @@ impl Resolve<crate::api::Args> for ComposeUp {
         command,
         &wrapper,
         false,
-        &run_directory,
+        CommandOptions::default()
+          .path(run_directory.as_path())
+          .cancel(deploy.cancel()),
         &replacers,
       )
       .await
@@ -554,7 +567,9 @@ impl Resolve<crate::api::Args> for ComposeUp {
         command,
         &wrapper,
         false,
-        &run_directory,
+        CommandOptions::default()
+          .path(run_directory.as_path())
+          .cancel(deploy.cancel()),
         &replacers,
       )
       .await
@@ -574,7 +589,13 @@ impl Resolve<crate::api::Args> for ComposeUp {
       // to ensure the right stack is taken down.
       // A partial deploy only takes down the services it deploys again
       // (on a rename the filter was cleared above).
-      if !compose_down(&last_project_name, &services, &mut res).await
+      if !compose_down(
+        &last_project_name,
+        &services,
+        &mut res,
+        deploy.cancel(),
+      )
+      .await
       {
         return Ok(res);
       }
@@ -597,7 +618,9 @@ impl Resolve<crate::api::Args> for ComposeUp {
       command,
       &wrapper,
       true,
-      &run_directory,
+      CommandOptions::default()
+        .path(run_directory.as_path())
+        .cancel(deploy.cancel()),
       &replacers,
     )
     .await
@@ -612,6 +635,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
         &stack.config.post_deploy,
         &run_directory,
         &replacers,
+        deploy.cancel(),
       )
       .await
     {
@@ -751,7 +775,7 @@ impl Resolve<crate::api::Args> for ComposeRun {
         pull_command,
         &wrapper,
         false,
-        &run_directory,
+        CommandOptions::default().path(run_directory.as_path()),
         &replacers,
       )
       .await
@@ -839,7 +863,7 @@ impl Resolve<crate::api::Args> for ComposeRun {
       run_command,
       &wrapper,
       true,
-      &run_directory,
+      CommandOptions::default().path(run_directory.as_path()),
       &replacers,
     )
     .await
@@ -995,11 +1019,13 @@ fn env_file_args(
 /// the given services - leaving those dependents stopped. `compose rm`
 /// touches just the given services, and matches `compose down` in leaving
 /// named / anonymous volumes alone.
-#[instrument("ComposeDown", skip(res))]
+#[instrument("ComposeDown", skip(res, cancel))]
 async fn compose_down(
   project: &str,
   services: &[String],
   res: &mut DeployStackResponse,
+  // The deploy's, see [RunningDeploy::cancel].
+  cancel: CancellationToken,
 ) -> bool {
   let docker_compose = docker_compose();
   let (stage, command) = if services.is_empty() {
@@ -1020,7 +1046,7 @@ async fn compose_down(
   let log = run_komodo_standard_command(
     stage,
     command,
-    CommandOptions::default(),
+    CommandOptions::default().cancel(cancel),
   )
   .await;
   let success = log.success;
@@ -1058,7 +1084,13 @@ mod tests {
       .logs
       .push(Log::simple("Pre Deploy", String::from("ran")));
     assert!(
-      !compose_down("Not A Valid Project!", &[], &mut res).await
+      !compose_down(
+        "Not A Valid Project!",
+        &[],
+        &mut res,
+        CancellationToken::new()
+      )
+      .await
     );
     assert_eq!(res.logs.len(), 2);
     assert!(res.logs[0].success);
@@ -1150,6 +1182,102 @@ mod tests {
       "{:?}",
       pulled.logs
     );
+  }
+
+  /// A ComposeUp cancelled (CancelDeploy, by the Stack's id) while
+  /// its pre deploy hook runs returns what ran until then: the hook
+  /// killed, with what it printed, and no step after it. Nothing was
+  /// deployed, and nothing is left to cancel.
+  #[tokio::test]
+  async fn a_cancelled_compose_up_stops_at_its_step() {
+    use komodo_client::entities::SystemCommand;
+
+    let dir = std::env::temp_dir().join(format!(
+      "komodo-cancelled-compose-up-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("compose.yaml"), "services: {}\n")
+      .unwrap();
+    let id = format!("cancelled-compose-up-{}", Uuid::new_v4());
+    let request = ComposeUp {
+      stack: Stack {
+        id: id.clone(),
+        name: String::from("komodo-cancelled-compose-up"),
+        config: StackConfig {
+          files_on_host: true,
+          // Absolute, so it replaces the stack directory.
+          run_directory: dir.display().to_string(),
+          pre_deploy: SystemCommand {
+            path: String::new(),
+            command: String::from(
+              "echo migrating; touch started; sleep 60",
+            ),
+            shell_mode: true,
+          },
+          post_deploy: SystemCommand {
+            path: String::new(),
+            command: String::from("touch deployed"),
+            shell_mode: true,
+          },
+          ..Default::default()
+        },
+        ..Default::default()
+      },
+      repo: None,
+      services: Vec::new(),
+      git_token: None,
+      registry_token: None,
+      replacers: Vec::new(),
+    };
+    let deploy = tokio::spawn(async move {
+      let args = crate::api::Args {
+        core: String::from("test"),
+        id: Uuid::new_v4(),
+      };
+      request.resolve(&args).await
+    });
+    // The hook is running.
+    for _ in 0..200 {
+      if dir.join("started").exists() {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(dir.join("started").exists(), "the hook never started");
+
+    crate::deploy::cancel(&id).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(20), deploy)
+      .await
+      .expect("the cancelled deploy kept running")
+      .unwrap()
+      .unwrap();
+
+    assert!(!res.deployed);
+    let last = res.logs.last().unwrap();
+    assert_eq!(last.stage, "Pre Deploy", "{:?}", res.logs);
+    assert!(!last.success);
+    assert_eq!(last.stdout, "migrating\n");
+    assert!(
+      last
+        .stderr
+        .ends_with("Command cancelled (process group killed)"),
+      "{}",
+      last.stderr
+    );
+    assert!(
+      res.logs.iter().all(|log| log.stage != "Compose Up"),
+      "{:?}",
+      res.logs
+    );
+    assert!(!dir.join("deployed").exists());
+    // The files it read before are still returned.
+    assert_eq!(res.file_contents.len(), 1);
+    // It is no longer running.
+    let e = crate::deploy::cancel(&id).await.unwrap_err();
+    assert_eq!(e.to_string(), "No running deploy found");
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// ComposeRun shares the preparation: the same failure is the

@@ -43,8 +43,8 @@ use crate::{
     builder::{
       BuilderRun, cleanup_builder_instance,
       connect_builder_periphery, end_builder_run,
-      validate_cancel_run,
     },
+    cancel::validate_cancel_run,
     channel::build_cancel_channel,
     git_token_for,
     query::get_deployment_state,
@@ -531,7 +531,7 @@ pub async fn validate_cancel_build(
     let build = resource::get::<Build>(&req.build).await?;
     validate_cancel_run(
       &ResourceTarget::Build(build.id),
-      Operation::RunBuild,
+      &[Operation::RunBuild],
       Operation::CancelBuild,
       "Build",
     )

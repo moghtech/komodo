@@ -22,6 +22,7 @@ use komodo_client::{
   parsers::parse_multiline_command,
 };
 use periphery_client::api::DeployStackResponse;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::{
@@ -139,12 +140,14 @@ fn validate_run_directory(
 
 /// Runs the Stack's Pre Deploy / Post Deploy command (`stage`) in its
 /// path, relative to the run directory, its log sanitized. None when
-/// no command is set (or it is only comments).
+/// no command is set (or it is only comments). `cancel` is the
+/// deploy's ([crate::deploy::RunningDeploy::cancel]).
 pub async fn run_deploy_hook(
   stage: &str,
   hook: &SystemCommand,
   run_directory: &Path,
   replacers: &[(String, String)],
+  cancel: CancellationToken,
 ) -> Option<Log> {
   if hook.is_none() {
     return None;
@@ -153,7 +156,9 @@ pub async fn run_deploy_hook(
   run_komodo_command_with_sanitization(
     stage,
     &hook.command,
-    CommandOptions::default().path(path.as_path()),
+    CommandOptions::default()
+      .path(path.as_path())
+      .cancel(cancel),
     if hook.shell_mode {
       KomodoCommandMode::Shell
     } else {
@@ -202,16 +207,16 @@ impl<'a> ComposeWrapper<'a> {
 
 /// Runs a `docker compose` step: wrapped with the Stack's
 /// compose_cmd_wrapper when it applies to `subcommand`, in a shell
-/// when wrapped (or when `shell`), in the run directory, its log
-/// sanitized. Err: the wrapper is invalid (the log says why), and
-/// nothing ran.
+/// when wrapped (or when `shell`), with `options` (the run directory
+/// as its path, and a deploy's cancel token), its log sanitized.
+/// Err: the wrapper is invalid (the log says why), and nothing ran.
 pub async fn run_compose_step(
   stage: &str,
   subcommand: &str,
   command: String,
   wrapper: &ComposeWrapper<'_>,
   shell: bool,
-  run_directory: &Path,
+  options: CommandOptions<'_>,
   replacers: &[(String, String)],
 ) -> Result<Log, Log> {
   let (command, wrapped) = wrapper.wrap(command, subcommand)?;
@@ -221,11 +226,7 @@ pub async fn run_compose_step(
     KomodoCommandMode::Standard
   };
   let log = run_komodo_command_with_sanitization(
-    stage,
-    command,
-    CommandOptions::default().path(run_directory),
-    mode,
-    replacers,
+    stage, command, options, mode, replacers,
   )
   .instrument(info_span!("RunComposeStep", stage))
   .await
@@ -498,7 +499,7 @@ mod tests {
       String::from("echo pulling hunter2"),
       &wrapper,
       false,
-      &dir,
+      CommandOptions::default().path(dir.as_path()),
       &replacers,
     )
     .await
@@ -514,7 +515,7 @@ mod tests {
       String::from("echo building hunter2"),
       &wrapper,
       false,
-      &dir,
+      CommandOptions::default().path(dir.as_path()),
       &replacers,
     )
     .await
@@ -528,7 +529,7 @@ mod tests {
       String::from("touch should-not-exist"),
       &ComposeWrapper::new(&invalid, "up"),
       false,
-      &dir,
+      CommandOptions::default().path(dir.as_path()),
       &replacers,
     )
     .await
@@ -551,19 +552,114 @@ mod tests {
       command: String::from("pwd\necho hunter2"),
       shell_mode: false,
     };
-    let log = run_deploy_hook("Pre Deploy", &hook, &dir, &replacers)
-      .await
-      .unwrap();
+    let cancel = CancellationToken::new();
+    let log = run_deploy_hook(
+      "Pre Deploy",
+      &hook,
+      &dir,
+      &replacers,
+      cancel.clone(),
+    )
+    .await
+    .unwrap();
     assert!(log.success, "{log:?}");
     assert_eq!(log.stage, "Pre Deploy");
     assert!(log.stdout.contains("/hooks\n"), "{}", log.stdout);
     assert!(log.stdout.contains("<SECRET>"), "{}", log.stdout);
     let none = SystemCommand::default();
     assert!(
-      run_deploy_hook("Post Deploy", &none, &dir, &replacers)
-        .await
-        .is_none()
+      run_deploy_hook(
+        "Post Deploy",
+        &none,
+        &dir,
+        &replacers,
+        cancel.clone()
+      )
+      .await
+      .is_none()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// The steps of a cancelled deploy stop: a hook running is killed
+  /// (with what it printed until then), and one after it doesn't
+  /// start. A compose step takes the token in its options.
+  #[tokio::test]
+  async fn a_cancelled_deploy_stops_its_steps() {
+    let dir = std::env::temp_dir().join(format!(
+      "komodo-cancelled-deploy-steps-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let replacers =
+      [(String::from("hunter2"), String::from("SECRET"))];
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+      let cancel = cancel.clone();
+      async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300))
+          .await;
+        cancel.cancel();
+      }
+    });
+    let hook = SystemCommand {
+      path: String::new(),
+      command: String::from(
+        "echo migrating hunter2; sleep 30; touch finished",
+      ),
+      shell_mode: true,
+    };
+    let start = std::time::Instant::now();
+    let log = run_deploy_hook(
+      "Pre Deploy",
+      &hook,
+      &dir,
+      &replacers,
+      cancel.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert!(!log.success, "{log:?}");
+    assert_eq!(log.stdout, "migrating <SECRET>\n");
+    assert!(
+      log
+        .stderr
+        .ends_with("Command cancelled (process group killed)"),
+      "{}",
+      log.stderr
+    );
+
+    // The steps after it don't start.
+    let stack = Stack::default();
+    let log = run_compose_step(
+      "Compose Up",
+      "up",
+      String::from("touch started"),
+      &ComposeWrapper::new(&stack, "up"),
+      true,
+      CommandOptions::default()
+        .path(dir.as_path())
+        .cancel(cancel.clone()),
+      &replacers,
+    )
+    .await
+    .unwrap();
+    assert!(!log.success, "{log:?}");
+    assert_eq!(log.stage, "Compose Up");
+    assert_eq!(log.stderr, "Command cancelled before it started");
+    let post = SystemCommand {
+      command: String::from("touch started"),
+      ..hook
+    };
+    let log =
+      run_deploy_hook("Post Deploy", &post, &dir, &replacers, cancel)
+        .await
+        .unwrap();
+    assert!(!log.success, "{log:?}");
+    assert!(!dir.join("started").exists());
+    assert!(!dir.join("finished").exists());
     let _ = std::fs::remove_dir_all(&dir);
   }
 

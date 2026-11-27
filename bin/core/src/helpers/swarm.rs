@@ -18,7 +18,7 @@ use periphery_client::api::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-  helpers::periphery_client,
+  helpers::{cancel::DeployCancels, periphery_client},
   resource,
   state::{
     all_resources_cache, periphery_connections, server_status_cache,
@@ -94,6 +94,33 @@ where
   T: std::fmt::Debug + Clone + Serialize + HasResponse + SwarmRequest,
   T::Response: DeserializeOwned,
 {
+  send_swarm_request(server_ids, request, None).await
+}
+
+/// [swarm_request] of a deploy, which is sent along with its
+/// `cancels`: they go to the manager the deploy went to, and stop it
+/// there ([DeployCancels::request]).
+pub async fn swarm_deploy_request<T>(
+  server_ids: &[String],
+  request: T,
+  cancels: &mut DeployCancels,
+) -> anyhow::Result<T::Response>
+where
+  T: std::fmt::Debug + Clone + Serialize + HasResponse + SwarmRequest,
+  T::Response: DeserializeOwned,
+{
+  send_swarm_request(server_ids, request, Some(cancels)).await
+}
+
+async fn send_swarm_request<T>(
+  server_ids: &[String],
+  request: T,
+  mut cancels: Option<&mut DeployCancels>,
+) -> anyhow::Result<T::Response>
+where
+  T: std::fmt::Debug + Clone + Serialize + HasResponse + SwarmRequest,
+  T::Response: DeserializeOwned,
+{
   if server_ids.is_empty() {
     return Err(anyhow!(
       "The Swarm has no manager Servers configured"
@@ -140,7 +167,13 @@ where
       errors.push(format!("{}: {e:#}", server.name));
       continue;
     }
-    match periphery.request(request.clone()).await {
+    let res = match cancels.as_deref_mut() {
+      Some(cancels) => {
+        cancels.request(&periphery, request.clone()).await
+      }
+      None => periphery.request(request.clone()).await,
+    };
+    match res {
       Ok(res) => return Ok(res),
       Err(e) => {
         errors.push(format!("{}: {e:#}", server.name));

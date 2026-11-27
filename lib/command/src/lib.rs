@@ -223,7 +223,9 @@ pub async fn run_shell_command(
 /// spawned (e.g. processes started by a `sh -c` wrapper) are torn down too.
 /// `kill_on_drop(true)` remains set as a backstop to reap the direct child.
 /// A killed command fails with what it printed until then, the reason
-/// it was killed appended to its stderr.
+/// it was killed appended to its stderr. A command whose token is
+/// cancelled already isn't started: it fails the same way, having
+/// printed nothing.
 async fn run_command(
   mut cmd: Command,
   options: CommandOptions<'_>,
@@ -235,6 +237,17 @@ async fn run_command(
     stdin,
     env,
   } = options;
+
+  // The steps of a cancelled run (a build, a deploy) share its token:
+  // the ones after the step which was killed don't start, rather
+  // than run for the moment it takes to kill them.
+  if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+    return CommandOutput::killed(
+      Capture::default(),
+      Capture::default(),
+      CANCELLED_BEFORE_START,
+    );
+  }
 
   cmd.envs(env.iter().map(|(key, value)| (key, value)));
 
@@ -380,6 +393,11 @@ async fn run_command(
 /// How long the output of a killed command is read on for, waiting
 /// for its pipes to close.
 const KILLED_OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+/// The stderr of a command which wasn't started, as its cancel token
+/// was cancelled already.
+const CANCELLED_BEFORE_START: &str =
+  "Command cancelled before it started";
 
 /// Reads the pipe to its end into a [Capture]. A read error, or
 /// `stop`, ends the capture with what was read.
@@ -723,6 +741,58 @@ mod tests {
       out.stderr,
       "Command timed out after 0.1s (process group killed)"
     );
+  }
+
+  /// A command whose cancel token is cancelled already doesn't
+  /// start: the steps after the one a cancel killed share its token.
+  #[tokio::test]
+  async fn a_cancelled_command_does_not_start() {
+    let marker = std::env::temp_dir().join(format!(
+      "komodo-cancelled-before-start-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let command = format!("touch {}", marker.display());
+    for out in [
+      run_shell_command(
+        &command,
+        CommandOptions::default().cancel(cancel.clone()),
+      )
+      .await,
+      run_standard_command(
+        &command,
+        CommandOptions::default().cancel(cancel.clone()),
+      )
+      .await,
+    ] {
+      assert!(!out.success(), "{out:?}");
+      assert_eq!(out.stdout, "");
+      assert_eq!(out.stderr, CANCELLED_BEFORE_START);
+    }
+    assert!(!marker.exists());
+
+    // As a log, it reads as a failed step.
+    let log = run_komodo_shell_command(
+      "Compose Up",
+      command.as_str(),
+      CommandOptions::default().cancel(cancel),
+    )
+    .await;
+    assert!(!log.success);
+    assert_eq!(log.stderr, CANCELLED_BEFORE_START);
+    assert!(!marker.exists());
+
+    // A token which isn't cancelled runs the command.
+    let out = run_shell_command(
+      &command,
+      CommandOptions::default().cancel(CancellationToken::new()),
+    )
+    .await;
+    assert!(out.success(), "{out:?}");
+    assert!(marker.exists());
+    std::fs::remove_file(&marker).unwrap();
   }
 
   /// The output of a killed command stays capped like any other.

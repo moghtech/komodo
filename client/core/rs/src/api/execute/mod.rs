@@ -91,6 +91,7 @@ pub enum Execution {
   BatchDeployStack(BatchDeployStack),
   DeployStackIfChanged(DeployStackIfChanged),
   BatchDeployStackIfChanged(BatchDeployStackIfChanged),
+  CancelStackDeploy(CancelStackDeploy),
   PullStack(PullStack),
   BatchPullStack(BatchPullStack),
   StartStack(StartStack),
@@ -107,6 +108,7 @@ pub enum Execution {
   #[clap(alias = "dp")]
   Deploy(Deploy),
   BatchDeploy(BatchDeploy),
+  CancelDeploy(CancelDeploy),
   PullDeployment(PullDeployment),
   StartDeployment(StartDeployment),
   RestartDeployment(RestartDeployment),

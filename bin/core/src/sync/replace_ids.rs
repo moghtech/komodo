@@ -319,6 +319,7 @@ fn replace_procedure_stage_ids_with_names(
         RunBuild => build, builds;
         CancelBuild => build, builds;
         Deploy => deployment, deployments;
+        CancelDeploy => deployment, deployments;
         PullDeployment => deployment, deployments;
         StartDeployment => deployment, deployments;
         RestartDeployment => deployment, deployments;
@@ -355,6 +356,7 @@ fn replace_procedure_stage_ids_with_names(
         CommitSync => sync, syncs;
         DeployStack => stack, stacks;
         DeployStackIfChanged => stack, stacks;
+        CancelStackDeploy => stack, stacks;
         PullStack => stack, stacks;
         StartStack => stack, stacks;
         RestartStack => stack, stacks;

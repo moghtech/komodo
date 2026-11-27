@@ -9,6 +9,7 @@ use komodo_client::entities::{
   update::Log,
 };
 use shell_escape::unix::escape;
+use tokio_util::sync::CancellationToken;
 
 pub mod compose;
 pub mod config;
@@ -113,13 +114,17 @@ pub async fn docker_login(
   Err(e.context(format!("Registry {domain} login error")))
 }
 
-#[instrument("PullImage")]
-pub async fn pull_image(image: &str) -> Log {
+/// `cancel` is the deploy's ([crate::deploy::RunningDeploy::cancel]).
+#[instrument("PullImage", skip(cancel))]
+pub async fn pull_image(
+  image: &str,
+  cancel: CancellationToken,
+) -> Log {
   let command = format!("docker pull -- {image}");
   run_komodo_standard_command(
     "Docker Pull",
     command,
-    CommandOptions::default(),
+    CommandOptions::default().cancel(cancel),
   )
   .await
 }

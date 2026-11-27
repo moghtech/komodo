@@ -77,6 +77,20 @@ which needs Docker Compose v2.34.0 or newer on the host (only when an `env` is g
 - The names can use letters, digits and `_ . - [ ]`.
 - The `env` only sets the container's environment. It isn't interpolated into the compose files.
 
+## Cancel a Deploy
+
+While a Stack is deploying, **Cancel Deploy** takes the place of the **Deploy** button (`CancelStackDeploy` in the API, `km x cancel-stack-deploy <stack>`).
+The step the deploy is on is stopped (its process is killed), and the steps after it don't run. Nothing is rolled back, what the deploy did until then stays as it is:
+
+- Cancelled during the pre deploy command, `docker compose build` or `docker compose pull`: the running services are untouched.
+- Cancelled during `docker compose up`: the services compose already recreated run the new version, the others are left as they were (or down, with `destroy_before_deploy`).
+
+The deploy's Update shows the steps which ran and ends with **Deploy Cancelled**. Deploy again to bring the Stack to the state of its files.
+The cancel's own Update completes once the deploy is over, so the Stack can be deployed again right after it.
+
+Writing the Stack's files to the host (the clone / pull of a repo) isn't interrupted: a cancel sent during it stops the deploy once they are written.
+Cancelling needs Periphery v2.4 or newer on the Server. With an older Periphery the cancel fails, and the deploy goes on.
+
 ## Importing Existing Projects
 
 To import a running compose project, create a Stack in Komodo with access to the same compose files and attach the correct Server. Komodo matches projects by compose project name — if the running project name differs from the Stack name, set a custom `project_name` in the config. Run `docker compose ls` on the host to find existing project names.

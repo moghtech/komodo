@@ -67,6 +67,7 @@ Komodo tracks container state and provides actions to manage the lifecycle:
 | Action                | Description                                                                                                                               |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | **Deploy / Redeploy** | Destroys the existing container (if any) and creates a new one with the current config. Config changes only take effect after a redeploy. |
+| **Cancel Deploy**     | Stops a deploy in progress at the step it is on. Shown in place of **Deploy** while the Deployment is deploying.                          |
 | **Start**             | Starts a stopped container with its existing config.                                                                                      |
 | **Stop**              | Stops the container but preserves its logs and state.                                                                                     |
 | **Remove**            | Destroys the container entirely.                                                                                                          |
@@ -74,6 +75,16 @@ Komodo tracks container state and provides actions to manage the lifecycle:
 :::note
 Stopping and starting a container does **not** apply config changes — you must redeploy for that.
 :::
+
+### Cancel a Deploy
+
+**Cancel Deploy** (`CancelDeploy` in the API, `km x cancel-deploy <deployment>`) stops the step the deploy is on (its process is killed), and the steps after it don't run. Nothing is rolled back:
+
+- Cancelled during the image pull, the running container is left as it is.
+- Cancelled while the existing container is stopped and removed, that container is left stopped (**Start** brings it back) or removed, and the new one isn't created.
+
+The deploy's Update shows the steps which ran and ends with **Deploy Cancelled**. The cancel's own Update completes once the deploy is over.
+Cancelling needs Periphery v2.4 or newer on the Server. With an older Periphery the cancel fails, and the deploy goes on.
 
 ## Container Health
 

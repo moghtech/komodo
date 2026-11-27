@@ -1,6 +1,7 @@
 use command::{CommandOptions, run_komodo_standard_command};
 use encoding::{EncodedJsonMessage, EncodedResponse};
 use komodo_client::entities::{
+  NoData,
   config::{GitProvider, ImageRegistry},
   stats::SystemProcess,
   update::Log,
@@ -134,6 +135,9 @@ pub enum PeripheryRequest {
   // All in one (Write)
   PruneSystem(PruneSystem),
 
+  // Deploys (ComposeUp, DeploySwarmStack, RunContainer, CreateSwarmService)
+  CancelDeploy(CancelDeploy),
+
   // Swarm (Read)
   PollSwarmStatus(PollSwarmStatus),
   InspectSwarmNode(InspectSwarmNode),
@@ -247,6 +251,24 @@ impl Resolve<Args> for ListSecrets {
     )
   }
 }
+
+impl Resolve<Args> for CancelDeploy {
+  #[instrument(
+    "CancelDeploy",
+    skip_all,
+    fields(
+      id = args.id.to_string(),
+      core = args.core,
+      target_id = self.id,
+    )
+  )]
+  async fn resolve(self, args: &Args) -> anyhow::Result<NoData> {
+    crate::deploy::cancel(&self.id).await?;
+    Ok(NoData {})
+  }
+}
+
+//
 
 impl Resolve<Args> for PruneSystem {
   #[instrument(

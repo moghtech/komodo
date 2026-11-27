@@ -28,8 +28,8 @@ use crate::{
     builder::{
       BuilderRun, cleanup_builder_instance,
       connect_builder_periphery, end_builder_run,
-      validate_cancel_run,
     },
+    cancel::validate_cancel_run,
     channel::repo_cancel_channel,
     git_token_for, periphery_client,
     update::update_update,
@@ -558,7 +558,7 @@ pub async fn validate_cancel_repo_build(
     let repo = resource::get::<Repo>(&req.repo).await?;
     validate_cancel_run(
       &ResourceTarget::Repo(repo.id),
-      Operation::BuildRepo,
+      &[Operation::BuildRepo],
       Operation::CancelRepoBuild,
       "Repo build",
     )

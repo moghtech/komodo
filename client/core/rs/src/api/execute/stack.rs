@@ -218,6 +218,49 @@ pub struct BatchDeployStackIfChanged {
 #[cfg(feature = "utoipa")]
 #[utoipa::path(
   post,
+  path = "/CancelStackDeploy",
+  description = "Cancels the deploy of the target stack.",
+  request_body(content = CancelStackDeploy),
+  responses(
+    (status = 200, description = "The update", body = Update),
+  ),
+)]
+pub fn cancel_stack_deploy() {}
+
+/// Cancels the deploy of the target stack
+/// ([DeployStack] / [DeployStackIfChanged]).
+/// Only does anything if the stack is `deploying` when called.
+/// Response: [Update]
+///
+/// The step the deploy is on is stopped (its process is killed), and
+/// the steps after it don't run. What it did until then stays as it
+/// is: a deploy cancelled during the image pull changed nothing, one
+/// cancelled during `docker compose up` leaves the services it got to.
+/// The deploy's Update shows the steps which ran.
+///
+/// The Update of the cancel completes once the deploy is over (the
+/// stack can be deployed again), successful when it stopped the
+/// deploy. Needs Periphery v2.4.0 or newer on the Server: with an
+/// older one the cancel fails, and the deploy goes on.
+#[typeshare]
+#[derive(
+  Serialize, Deserialize, Debug, Clone, PartialEq, Resolve, Parser,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[empty_traits(KomodoExecuteRequest)]
+#[response(Update)]
+#[error(mogh_error::Error)]
+pub struct CancelStackDeploy {
+  /// Id or name
+  pub stack: String,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
   path = "/PullStack",
   description = "Pulls images for the target stack.",
   request_body(content = PullStack),

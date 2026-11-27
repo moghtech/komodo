@@ -1422,11 +1422,14 @@ export function useDashboardPreferences() {
  * by querying relevant Updates on the target.
  * If a 'Cancel' operation is more recent than
  * an InProgress 'Run' operation, the target
- * is cancelling.
+ * is cancelling. `runOp` may be several operations
+ * (a Stack deploys as DeployStack / DeployStackService).
+ * A cancel which failed cancelled nothing (eg. the Server
+ * couldn't cancel the deploy), so it can be tried again.
  */
 export function useIsCancelling(
   target: Types.ResourceTarget,
-  runOp: Types.Operation,
+  runOp: Types.Operation | Types.Operation[],
   cancelOp: Types.Operation,
 ) {
   const updates = useRead("ListUpdates", {
@@ -1438,12 +1441,14 @@ export function useIsCancelling(
   if (!updates) {
     return true;
   }
+  const runOps = Array.isArray(runOp) ? runOp : [runOp];
   let hasCancel = false;
   for (const update of updates) {
     if (update.operation === cancelOp) {
-      hasCancel = true;
+      // In progress, or went through.
+      hasCancel ||= update.success;
     } else if (
-      update.operation === runOp &&
+      runOps.includes(update.operation) &&
       update.status === Types.UpdateStatus.InProgress
     ) {
       return hasCancel;

@@ -998,6 +998,11 @@ mod tests {
         ],
         doc! {},
       ),
+      // The run a cancel is for (validate_cancel_run).
+      (
+        &[Operation::DeployStack, Operation::DeployStackService],
+        doc! { "status": UpdateStatus::InProgress.as_ref() },
+      ),
     ] {
       let (filter, sort) = latest_runs_query(
         ResourceTargetVariant::Build,
