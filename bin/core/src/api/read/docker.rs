@@ -300,27 +300,44 @@ impl Resolve<ReadArgs> for GetResourceMatchingContainer {
     let stacks =
       read_hosted_stacks(doc! { "config.server_id": &server.id })
         .await?;
+    let is_match = |services: &[StackServiceNames]| {
+      services.iter().any(
+        |StackServiceNames { container_name, .. }| {
+          compose_container_matches(container_name, &self.container)
+        },
+      )
+    };
+    // By the deployed services, and by the latest ones: a service
+    // can run without being recorded as deployed (the monitor
+    // lists those too, see `current_stack_services`). A Stack which
+    // deployed the container comes before one whose files only
+    // declare a service by that name (eg. the Stack a service is
+    // being moved to, not deployed yet).
+    let mut declared_by = None;
     for stack in stacks {
       if !permits.permitted::<Stack>(&stack).await? {
         continue;
       }
-      let is_match = stack
+      if stack
         .info
         .deployed_services
-        .as_ref()
-        .unwrap_or(&stack.info.latest_services)
-        .iter()
-        .any(|StackServiceNames { container_name, .. }| {
-          compose_container_matches(container_name, &self.container)
-        });
-      if is_match {
+        .as_deref()
+        .is_some_and(&is_match)
+      {
         return Ok(GetResourceMatchingContainerResponse {
           resource: ResourceTarget::Stack(stack.id).into(),
         });
       }
+      if declared_by.is_none()
+        && is_match(&stack.info.latest_services)
+      {
+        declared_by = Some(stack.id);
+      }
     }
 
-    Ok(GetResourceMatchingContainerResponse { resource: None })
+    Ok(GetResourceMatchingContainerResponse {
+      resource: declared_by.map(ResourceTarget::Stack),
+    })
   }
 }
 

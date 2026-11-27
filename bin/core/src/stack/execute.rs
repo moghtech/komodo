@@ -20,7 +20,9 @@ use crate::{
   state::action_states,
 };
 
-use super::setup_stack_execution;
+use super::{
+  services::forget_removed_services, setup_stack_execution,
+};
 
 pub trait ExecuteCompose {
   type Extras;
@@ -238,14 +240,21 @@ impl ExecuteCompose for DestroyStack {
     } else {
       ""
     };
-    periphery
+    let log = periphery
       .request(ComposeExecution {
         project: stack.project_name(false),
         command: format!(
           "down{maybe_timeout}{maybe_remove_orphans}{service_args}"
         ),
       })
-      .await
+      .await?;
+    // Nothing is left of the destroyed services its files no longer
+    // declare. After the whole Stack, nothing of any: the monitor
+    // then reads it from its latest files (`current_stack_services`).
+    if log.success && !services.is_empty() {
+      forget_removed_services(&stack, &services).await;
+    }
+    Ok(log)
   }
 }
 

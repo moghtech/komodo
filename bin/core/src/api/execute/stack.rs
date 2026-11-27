@@ -16,6 +16,7 @@ use komodo_client::{
     server::Server,
     stack::{
       Stack, StackFileRequires, StackInfo, StackRemoteFileContents,
+      StackState,
     },
     update::{Log, Update},
     user::User,
@@ -44,9 +45,14 @@ use crate::{
     execute::{
       execute_compose, execute_compose_with_stack_and_server,
     },
-    prepare_stack_run, setup_stack_execution,
+    prepare_stack_run,
+    services::{
+      latest_services_after_deploy, record_deployed_services,
+      with_dependencies,
+    },
+    setup_stack_execution,
   },
-  state::{action_states, db_client},
+  state::{action_states, db_client, stack_status_cache},
   variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
 
@@ -161,9 +167,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
     update_update(update.clone()).await?;
 
-    // Deploying some of the services leaves the others as they were.
-    let partial = !self.services.is_empty();
-    if partial {
+    if !self.services.is_empty() {
       update.logs.push(Log::simple(
         "Service/s",
         format!(
@@ -172,6 +176,39 @@ impl Resolve<ExecuteArgs> for DeployStack {
         ),
       ))
     }
+
+    // A rename of the project moves all of it: the old project comes
+    // down whole, and every service comes up under the new name,
+    // whatever services were requested. Deploying only those would
+    // leave the others running under the old name, where Komodo no
+    // longer finds them. Periphery deploys them all then (since
+    // v2.4): Core asks for it itself, so that what it records below
+    // is what was deployed, whichever version the Periphery is.
+    let last_project_name = stack.project_name(false);
+    let project_name = stack.project_name(true);
+    let requested = if !self.services.is_empty()
+      && last_project_name != project_name
+    {
+      update.logs.push(Log::simple(
+        "Deploy All Services",
+        format!(
+          "Project renamed '{last_project_name}' -> '{project_name}', deploying all services."
+        ),
+      ));
+      Vec::new()
+    } else {
+      self.services
+    };
+    // Deploying some of the services leaves the others as they were.
+    let partial = !requested.is_empty();
+    // Unless there are none: the Stack is down (destroyed, or taken
+    // down outside Komodo), so nothing is left of what its last
+    // deploy recorded. As the monitor last found it, before this
+    // deploy brings anything up.
+    let nothing_deployed = stack_status_cache()
+      .get(&stack.id)
+      .await
+      .is_some_and(|status| status.curr.state == StackState::Down);
 
     // Apply any per run overrides on top of the Stack config.
     // Everything downstream, including Periphery, reads these off the config.
@@ -243,7 +280,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
           .await?
           .request(ComposeUp {
             stack: stack.clone(),
-            services: self.services,
+            services: requested.clone(),
             repo,
             git_token,
             registry_token,
@@ -263,7 +300,22 @@ impl Resolve<ExecuteArgs> for DeployStack {
     // (resource::contents), and opened / masked / removed by
     // permission when the Stack is read (stack::mask).
     let update_info = async {
-      let latest_services = if services.is_empty() {
+      // A deploy which failed before Periphery read the files (eg.
+      // it failed to write them) returns nothing of the Stack: what
+      // the last refresh read of it stays as it is, rather than
+      // emptied until the next one.
+      if !deployed
+        && services.is_empty()
+        && file_contents.is_empty()
+        && remote_errors.is_empty()
+        && missing_files.is_empty()
+      {
+        return anyhow::Ok(());
+      }
+
+      // The services as `docker compose config` resolved them for
+      // this deploy.
+      let resolved = if services.is_empty() {
         // maybe better to do something else here for services.
         stack.info.latest_services.clone()
       } else {
@@ -273,6 +325,12 @@ impl Resolve<ExecuteArgs> for DeployStack {
       // This ensures to get the latest project name,
       // as it may have changed since the last deploy.
       let project_name = stack.project_name(true);
+      let latest_services = latest_services_after_deploy(
+        &stack,
+        &project_name,
+        &resolved,
+        &file_contents,
+      );
 
       let (
         deployed_services,
@@ -282,7 +340,39 @@ impl Resolve<ExecuteArgs> for DeployStack {
         deployed_message,
       ) = if deployed {
         (
-          Some(latest_services.clone()),
+          // The services this deploy brought up, as it resolved them
+          // (their container names, their images): the monitor finds
+          // their containers by them, and the update check looks at
+          // their images. All of them, or the requested ones, with
+          // the others as recorded before.
+          Some(if partial {
+            // Along with the ones they depend on, which compose
+            // brings up with them unless told not to.
+            let no_deps = stack
+              .config
+              .extra_args
+              .iter()
+              .any(|arg| arg == "--no-deps");
+            let brought_up = if no_deps {
+              requested.clone()
+            } else {
+              with_dependencies(
+                &requested,
+                merged_config.as_deref().unwrap_or_default(),
+              )
+            };
+            record_deployed_services(
+              stack
+                .info
+                .deployed_services
+                .clone()
+                .filter(|_| !nothing_deployed),
+              &resolved,
+              &brought_up,
+            )
+          } else {
+            resolved
+          }),
           Some(deployed_file_contents(&stack, &file_contents)),
           merged_config,
           commit_hash.clone(),
@@ -337,6 +427,8 @@ impl Resolve<ExecuteArgs> for DeployStack {
         // still run what the last full deploy recorded, so the next
         // Deploy If Changed must still see the changes waiting for
         // them, rather than taking the latest files as deployed.
+        // It does record the project it deployed to, and the services
+        // it deployed.
         let mut fields = vec![
           "missing_files",
           "latest_services",
@@ -347,6 +439,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
         ];
         if deployed {
           fields.push("deployed_project_name");
+          fields.push("deployed_services");
         }
         resource::update_info_fields::<Stack>(
           &stack.id, &info, &fields,

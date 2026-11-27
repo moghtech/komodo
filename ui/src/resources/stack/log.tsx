@@ -16,9 +16,11 @@ export default function StackLog({ id, ...props }: StackLogProps) {
     key: `stack-${id}-log-services-v1`,
     defaultValue: [],
   });
-  const allServices = useRead("ListStackServices", { stack: id }).data?.map(
-    (s) => s.service,
-  );
+  // Only a service on the host has a log. The Stack also lists the
+  // services which aren't: just added to its files, or missing.
+  const allServices = useRead("ListStackServices", { stack: id })
+    .data?.filter((s) => s.container || s.swarm_service)
+    .map((s) => s.service);
   // A Swarm Stack's log is one service's: the one picked, while it is
   // still a service of the Stack, else the first. None until the
   // services are known (it sent `services: [null]`, which Core refused,

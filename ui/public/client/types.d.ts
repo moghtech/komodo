@@ -3327,8 +3327,12 @@ export interface StackInfo {
      */
     deployed_contents?: FileContents[];
     /**
-     * The deployed service names.
-     * This is updated whenever it is empty, or deployed contents is updated.
+     * The deployed services: their names, container names and images
+     * as Komodo last deployed them.
+     * This is updated whenever Komodo successfully deploys the stack
+     * (a deploy of only some services updates those services and the
+     * ones they depend on), and when it destroys a service which was
+     * removed from its files (dropped).
      */
     deployed_services?: StackServiceNames[];
     /**
@@ -6042,9 +6046,10 @@ export interface StackListItemInfo {
     /** A string given by docker conveying the status of the stack. */
     status?: string;
     /**
-     * The services that are part of the stack.
-     * If deployed, will be `deployed_services`.
-     * Otherwise, its `latest_services`
+     * The services that are part of the stack: every service its
+     * latest files declare (`latest_services`), and the
+     * `deployed_services` they don't declare. With none of its
+     * deployed services on the host, only the `latest_services`.
      */
     services: StackServiceWithUpdate[];
     /** Whether stack has auto_update_all_services enabled. */

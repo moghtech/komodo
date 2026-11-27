@@ -83,10 +83,17 @@ export default function StackConfig({
   });
   const canWrite = useConfigCanWrite({ type: "Stack", id });
   const stack = useFullStack(id);
-  const allServices =
-    (stack?.info?.deployed_services ?? stack?.info?.latest_services)?.map(
-      (s) => s.service_name,
-    ) ?? [];
+  // The services to pick from: the deployed ones, and the ones the
+  // latest files declare, so a service just added to the files can be
+  // configured before it is deployed.
+  const allServices = [
+    ...new Set(
+      [
+        ...(stack?.info?.deployed_services ?? []),
+        ...(stack?.info?.latest_services ?? []),
+      ].map((s) => s.service_name),
+    ),
+  ].sort();
   const config = stack?.config;
   const name = stack?.name;
   const swarmsExist = useRead("ListSwarms", {}).data?.length ? true : false;
@@ -308,7 +315,7 @@ export default function StackConfig({
           description="Add other config files to associate with the Stack, and edit in the UI. Relative to 'Run Directory'."
         >
           <StackConfigFiles
-            id={id}
+            services={allServices}
             value={value}
             set={set}
             disabled={disabled}

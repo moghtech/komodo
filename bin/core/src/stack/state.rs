@@ -4,7 +4,7 @@
 
 use komodo_client::entities::{
   docker::container::{ContainerListItem, ContainerStateStatusEnum},
-  stack::{StackService, StackServiceNames, StackState},
+  stack::{StackService, StackState},
   swarm::SwarmState,
 };
 
@@ -48,29 +48,25 @@ pub fn compose_container_matches(
   rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Can pass all the containers from the same server.
-/// Services in `ignore_services` are excluded.
-pub fn get_stack_state_from_containers(
-  ignore_services: &[String],
-  services: &[StackServiceNames],
-  containers: &[ContainerListItem],
-) -> StackStates {
+/// The states of a Stack, from the containers of each of the
+/// services which count for it (not the ones it ignores, nor the
+/// ones never deployed, see `current_stack_services`). The monitor
+/// passes the containers it takes for each
+/// ([compose_container_matches]), of all those on the Server.
+pub fn get_stack_state_from_service_containers<'a, C>(
+  services: impl IntoIterator<Item = C>,
+) -> StackStates
+where
+  C: IntoIterator<Item = &'a ContainerListItem>,
+{
   // Collect the containers matching each service. A service can have
   // multiple containers (replicas), so they can't just be counted.
   let mut matched_containers = Vec::<&ContainerListItem>::new();
   // A service with no containers isn't deployed.
   let mut any_missing = false;
-  for StackServiceNames { container_name, .. } in
-    services.iter().filter(|service| {
-      !ignore_services.contains(&service.service_name)
-    })
-  {
+  for containers in services {
     let before = matched_containers.len();
-    matched_containers.extend(containers.iter().filter(
-      |container| {
-        compose_container_matches(container_name, &container.name)
-      },
-    ));
+    matched_containers.extend(containers);
     if matched_containers.len() == before {
       any_missing = true;
     }
@@ -189,8 +185,11 @@ pub fn get_stack_state_from_swarm_services(
 
 #[cfg(test)]
 mod tests {
-  use komodo_client::entities::docker::{
-    container::HealthStatusEnum, service::SwarmServiceListItem,
+  use komodo_client::entities::{
+    docker::{
+      container::HealthStatusEnum, service::SwarmServiceListItem,
+    },
+    stack::StackServiceNames,
   };
 
   use super::*;
@@ -216,6 +215,8 @@ mod tests {
     }
   }
 
+  /// The states of a Stack of `services`, without the ones in
+  /// `ignore_services`, given all the `containers` on its Server.
   fn states(
     ignore_services: &[String],
     services: &[StackServiceNames],
@@ -224,10 +225,17 @@ mod tests {
     let StackStates {
       state,
       lifecycle_state,
-    } = get_stack_state_from_containers(
-      ignore_services,
-      services,
-      containers,
+    } = get_stack_state_from_service_containers(
+      services
+        .iter()
+        .filter(|service| {
+          !ignore_services.contains(&service.service_name)
+        })
+        .map(|StackServiceNames { container_name, .. }| {
+          containers.iter().filter(move |container| {
+            compose_container_matches(container_name, &container.name)
+          })
+        }),
     );
     (state, lifecycle_state)
   }

@@ -472,6 +472,10 @@ impl Resolve<ReadArgs> for InspectStackContainer {
 /// `{project}_{service}`. It must be a service of the Stack, as the
 /// name alone doesn't tell Stacks apart: service `b_c` of Stack `a`
 /// is named like service `c` of Stack `a_b`.
+///
+/// Of its deployed services, not of the ones only its latest files
+/// declare (the monitor lists those too): anyone editing the files
+/// can declare a service named as the service of another Stack.
 fn swarm_service_name(
   stack: &Stack,
   service: &str,
