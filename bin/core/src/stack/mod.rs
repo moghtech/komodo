@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
+use database::mungos::mongodb::bson::doc;
 use interpolate::Interpolator;
 use komodo_client::entities::{
   SwarmOrServer, permission::PermissionLevelAndSpecifics, repo::Repo,
@@ -10,7 +11,9 @@ use komodo_client::entities::{
 use crate::{
   helpers::{
     git_token_for, query::get_swarm_or_server, registry_token,
+    status::conflict,
   },
+  monitor::read_hosted_stacks,
   permission::get_check_permissions,
   resource::contents::ensure_opened,
   variables::{VariablesAndSecrets, get_variables_and_secrets},
@@ -110,6 +113,55 @@ pub async fn prepare_stack_run(
   })
 }
 
+/// Refuses a Stack Komodo never deployed while its compose project
+/// (Swarm stack) is one Komodo deployed for another Stack on the
+/// same Server (Swarm). Its project is whatever its config names
+/// until its first deploy, and what reaches the host by the project
+/// name (its logs, Stop, Destroy, ...) would reach the other Stack.
+/// The monitor takes none of that Stack's containers for it either
+/// (`monitor::resources`).
+pub async fn ensure_own_project(stack: &Stack) -> anyhow::Result<()> {
+  if stack.info.deployed_project_name.is_some() {
+    return Ok(());
+  }
+  // The Stacks on the same host: the ones of its Swarm, or else the
+  // ones on its Server which aren't in Swarm mode.
+  let filter = if stack.config.swarm_id.is_empty() {
+    doc! {
+      "config.server_id": &stack.config.server_id,
+      "$or": [
+        { "config.swarm_id": "" },
+        { "config.swarm_id": { "$exists": false } },
+      ],
+    }
+  } else {
+    doc! { "config.swarm_id": &stack.config.swarm_id }
+  };
+  let others = read_hosted_stacks(filter)
+    .await
+    .context("Failed to read the Stacks on the same host")?;
+  if project_of_another_stack(stack, &others) {
+    return Err(conflict(format!(
+      "Stack {} was never deployed by Komodo, and its project name '{}' is the one of another Stack deployed on the same host. Set another project name.",
+      stack.name,
+      stack.project_name(false),
+    )));
+  }
+  Ok(())
+}
+
+/// Whether the project of a Stack Komodo never deployed is one it
+/// deployed for one of the `others` ([ensure_own_project]).
+fn project_of_another_stack(stack: &Stack, others: &[Stack]) -> bool {
+  let project_name = stack.project_name(false);
+  stack.info.deployed_project_name.is_none()
+    && others.iter().any(|other| {
+      other.id != stack.id
+        && other.info.deployed_project_name.as_deref()
+          == Some(project_name.as_str())
+    })
+}
+
 pub async fn setup_stack_execution(
   stack: &str,
   user: &User,
@@ -125,4 +177,57 @@ pub async fn setup_stack_execution(
   .await?;
 
   Ok((stack, swarm_or_server))
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::stack::{StackConfig, StackInfo};
+
+  use super::*;
+
+  fn stack(
+    id: &str,
+    project_name: &str,
+    deployed_project_name: Option<&str>,
+  ) -> Stack {
+    Stack {
+      id: id.to_string(),
+      name: id.to_string(),
+      config: StackConfig {
+        project_name: project_name.to_string(),
+        ..Default::default()
+      },
+      info: StackInfo {
+        deployed_project_name: deployed_project_name
+          .map(str::to_string),
+        ..Default::default()
+      },
+      ..Default::default()
+    }
+  }
+
+  /// A Stack Komodo never deployed doesn't get the project it
+  /// deployed for another Stack. Once deployed, its project is its
+  /// own, whatever its config names since.
+  #[test]
+  fn never_deployed_stack_cant_have_the_project_of_another() {
+    let others = [
+      stack("owner", "", Some("owner")),
+      stack("renamed", "", Some("old-name")),
+      stack("pending", "wanted", None),
+    ];
+    let of_another =
+      |stack: &Stack| project_of_another_stack(stack, &others);
+    assert!(of_another(&stack("claimer", "owner", None)));
+    // By its name alone too.
+    assert!(of_another(&stack("old-name", "", None)));
+    // Not a project nothing was deployed to: neither Stack has it
+    // yet.
+    assert!(!of_another(&stack("claimer", "wanted", None)));
+    assert!(!of_another(&stack("claimer", "", None)));
+    // Itself, as the Stacks on its host include it.
+    assert!(!of_another(&others[2]));
+    // A Stack which was deployed.
+    assert!(!of_another(&stack("twin", "owner", Some("owner"))));
+  }
 }

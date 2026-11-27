@@ -21,7 +21,8 @@ use crate::{
 };
 
 use super::{
-  services::forget_removed_services, setup_stack_execution,
+  ensure_own_project, services::forget_removed_services,
+  setup_stack_execution,
 };
 
 pub trait ExecuteCompose {
@@ -29,10 +30,21 @@ pub trait ExecuteCompose {
 
   async fn execute(
     periphery: PeripheryClient,
-    stack: Stack,
-    services: Vec<String>,
+    stack: &Stack,
+    services: &[String],
     extras: Self::Extras,
   ) -> anyhow::Result<Log>;
+
+  /// Follows up on the execution, once the status of the Stack was
+  /// refreshed from its Server. Returns whether it changed what the
+  /// status is derived from, for it to be refreshed again.
+  async fn after_refresh(
+    _stack: &Stack,
+    _services: &[String],
+    _log: &Log,
+  ) -> bool {
+    false
+  }
 }
 
 pub async fn execute_compose<T: ExecuteCompose>(
@@ -77,6 +89,9 @@ pub async fn execute_compose_with_stack_and_server<
   mut update: Update,
   extras: T::Extras,
 ) -> anyhow::Result<Update> {
+  // These reach the host by the project name of the Stack.
+  ensure_own_project(&stack).await?;
+
   // get the action state for the stack (or insert default).
   let action_state =
     action_states().stack.get_or_insert_default(&stack.id).await;
@@ -100,12 +115,15 @@ pub async fn execute_compose_with_stack_and_server<
     ))
   }
 
-  update
-    .logs
-    .push(T::execute(periphery, stack, services, extras).await?);
+  let log = T::execute(periphery, &stack, &services, extras).await?;
 
   // Ensure cached stack state up to date by updating server cache
   refresh_server_cache(&server, true).await;
+  if T::after_refresh(&stack, &services, &log).await {
+    refresh_server_cache(&server, true).await;
+  }
+
+  update.logs.push(log);
 
   update.finalize();
 
@@ -138,11 +156,11 @@ impl ExecuteCompose for StartStack {
   type Extras = ();
   async fn execute(
     periphery: PeripheryClient,
-    stack: Stack,
-    services: Vec<String>,
+    stack: &Stack,
+    services: &[String],
     _: Self::Extras,
   ) -> anyhow::Result<Log> {
-    let service_args = service_args(&services);
+    let service_args = service_args(services);
     periphery
       .request(ComposeExecution {
         project: stack.project_name(false),
@@ -156,11 +174,11 @@ impl ExecuteCompose for RestartStack {
   type Extras = ();
   async fn execute(
     periphery: PeripheryClient,
-    stack: Stack,
-    services: Vec<String>,
+    stack: &Stack,
+    services: &[String],
     _: Self::Extras,
   ) -> anyhow::Result<Log> {
-    let service_args = service_args(&services);
+    let service_args = service_args(services);
     periphery
       .request(ComposeExecution {
         project: stack.project_name(false),
@@ -174,11 +192,11 @@ impl ExecuteCompose for PauseStack {
   type Extras = ();
   async fn execute(
     periphery: PeripheryClient,
-    stack: Stack,
-    services: Vec<String>,
+    stack: &Stack,
+    services: &[String],
     _: Self::Extras,
   ) -> anyhow::Result<Log> {
-    let service_args = service_args(&services);
+    let service_args = service_args(services);
     periphery
       .request(ComposeExecution {
         project: stack.project_name(false),
@@ -192,11 +210,11 @@ impl ExecuteCompose for UnpauseStack {
   type Extras = ();
   async fn execute(
     periphery: PeripheryClient,
-    stack: Stack,
-    services: Vec<String>,
+    stack: &Stack,
+    services: &[String],
     _: Self::Extras,
   ) -> anyhow::Result<Log> {
-    let service_args = service_args(&services);
+    let service_args = service_args(services);
     periphery
       .request(ComposeExecution {
         project: stack.project_name(false),
@@ -210,11 +228,11 @@ impl ExecuteCompose for StopStack {
   type Extras = Option<i32>;
   async fn execute(
     periphery: PeripheryClient,
-    stack: Stack,
-    services: Vec<String>,
+    stack: &Stack,
+    services: &[String],
     timeout: Self::Extras,
   ) -> anyhow::Result<Log> {
-    let service_args = service_args(&services);
+    let service_args = service_args(services);
     let maybe_timeout = maybe_timeout(timeout);
     periphery
       .request(ComposeExecution {
@@ -229,32 +247,40 @@ impl ExecuteCompose for DestroyStack {
   type Extras = (Option<i32>, bool);
   async fn execute(
     periphery: PeripheryClient,
-    stack: Stack,
-    services: Vec<String>,
+    stack: &Stack,
+    services: &[String],
     (timeout, remove_orphans): Self::Extras,
   ) -> anyhow::Result<Log> {
-    let service_args = service_args(&services);
+    let service_args = service_args(services);
     let maybe_timeout = maybe_timeout(timeout);
     let maybe_remove_orphans = if remove_orphans {
       " --remove-orphans"
     } else {
       ""
     };
-    let log = periphery
+    periphery
       .request(ComposeExecution {
         project: stack.project_name(false),
         command: format!(
           "down{maybe_timeout}{maybe_remove_orphans}{service_args}"
         ),
       })
-      .await?;
-    // Nothing is left of the destroyed services its files no longer
-    // declare. After the whole Stack, nothing of any: the monitor
-    // then reads it from its latest files (`current_stack_services`).
-    if log.success && !services.is_empty() {
-      forget_removed_services(&stack, &services).await;
-    }
-    Ok(log)
+      .await
+  }
+
+  /// Nothing is left of the services its files no longer declare
+  /// which the destroy took down: the given ones, and the ones
+  /// depending on them. After the whole Stack, nothing of any: the
+  /// monitor then reads it from its latest files
+  /// (`current_stack_services`).
+  async fn after_refresh(
+    stack: &Stack,
+    services: &[String],
+    log: &Log,
+  ) -> bool {
+    log.success
+      && !services.is_empty()
+      && forget_removed_services(stack).await
   }
 }
 

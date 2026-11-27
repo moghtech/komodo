@@ -41,7 +41,7 @@ use crate::{
   permission::get_check_permissions,
   resource,
   stack::{
-    StackRun,
+    StackRun, ensure_own_project,
     execute::{
       execute_compose, execute_compose_with_stack_and_server,
     },
@@ -1751,6 +1751,9 @@ impl Resolve<ExecuteArgs> for DestroyStack {
               .status_code(StatusCode::BAD_REQUEST)
           );
         }
+        // The Swarm stack is removed by the project name of the
+        // Stack.
+        ensure_own_project(&stack).await?;
 
         // get the action state for the stack (or insert default).
         let action_state = action_states()

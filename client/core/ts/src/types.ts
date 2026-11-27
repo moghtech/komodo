@@ -3187,8 +3187,8 @@ export interface StackInfo {
 	 * as Komodo last deployed them.
 	 * This is updated whenever Komodo successfully deploys the stack
 	 * (a deploy of only some services updates those services and the
-	 * ones they depend on), and when it destroys a service which was
-	 * removed from its files (dropped).
+	 * ones they depend on), and when a destroy of some services takes
+	 * down ones which were removed from its files (dropped).
 	 */
 	deployed_services?: StackServiceNames[];
 	/**
@@ -4785,6 +4785,13 @@ export interface SwarmServiceListItem {
 	ID?: string;
 	/** Name of the service. */
 	Name?: string;
+	/**
+	 * The Swarm stack the service is of (its
+	 * `com.docker.stack.namespace` label), empty for a service which
+	 * isn't of a stack. `null` when reported by an older Periphery,
+	 * which doesn't tell.
+	 */
+	Stack?: string;
 	/** The image associated with service */
 	Image?: string;
 	/** Runtime is the type of runtime specified for the task executor. */
@@ -5471,6 +5478,13 @@ export interface ContainerListItem {
 	volumes?: string[];
 	/** The container stats, if they can be retreived. */
 	stats?: ContainerStats;
+	/**
+	 * The compose project the container is of (its
+	 * `com.docker.compose.project` label), empty for a container
+	 * which compose didn't create. `null` when reported by an older
+	 * Periphery, which doesn't tell.
+	 */
+	compose_project?: string;
 	/**
 	 * The labels attached to container.
 	 * It's too big to send with container list,

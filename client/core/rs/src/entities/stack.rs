@@ -309,8 +309,8 @@ pub struct StackInfo {
   /// as Komodo last deployed them.
   /// This is updated whenever Komodo successfully deploys the stack
   /// (a deploy of only some services updates those services and the
-  /// ones they depend on), and when it destroys a service which was
-  /// removed from its files (dropped).
+  /// ones they depend on), and when a destroy of some services takes
+  /// down ones which were removed from its files (dropped).
   pub deployed_services: Option<Vec<StackServiceNames>>,
   /// The output of `docker compose config`.
   /// This is updated whenever Komodo successfully deploys the stack.

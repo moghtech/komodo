@@ -70,6 +70,12 @@ pub struct ContainerListItem {
   /// The container stats, if they can be retreived.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stats: Option<ContainerStats>,
+  /// The compose project the container is of (its
+  /// `com.docker.compose.project` label), empty for a container
+  /// which compose didn't create. `null` when reported by an older
+  /// Periphery, which doesn't tell.
+  #[serde(default)]
+  pub compose_project: Option<String>,
   /// The labels attached to container.
   /// It's too big to send with container list,
   /// can get it using InspectContainer

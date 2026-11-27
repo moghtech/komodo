@@ -36,7 +36,8 @@ use crate::{
   permission::{cached_resources_for_user, get_check_permissions},
   resource,
   stack::{
-    services::extract_services_from_stack, setup_stack_execution,
+    ensure_own_project, services::extract_services_from_stack,
+    setup_stack_execution,
   },
   state::{action_states, all_resources_cache, stack_status_cache},
 };
@@ -319,6 +320,8 @@ impl Resolve<ReadArgs> for GetStackLog {
     .await?;
 
     swarm_or_server.verify_has_target()?;
+    // The log is read by the project name of the Stack.
+    ensure_own_project(&stack).await?;
 
     let log = match swarm_or_server {
       SwarmOrServer::None => unreachable!(),
@@ -381,6 +384,8 @@ impl Resolve<ReadArgs> for SearchStackLog {
     .await?;
 
     swarm_or_server.verify_has_target()?;
+    // The log is read by the project name of the Stack.
+    ensure_own_project(&stack).await?;
 
     let log = match swarm_or_server {
       SwarmOrServer::None => unreachable!(),
@@ -582,6 +587,9 @@ impl Resolve<ReadArgs> for InspectStackSwarmInfo {
         .status_code(StatusCode::BAD_REQUEST),
       );
     };
+
+    // The Swarm stack is inspected by the project name of the Stack.
+    ensure_own_project(&stack).await?;
 
     let res = swarm_request(
       &swarm.config.server_ids,

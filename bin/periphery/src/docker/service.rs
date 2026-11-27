@@ -85,14 +85,26 @@ impl DockerClient {
   }
 }
 
+/// The label `docker stack deploy` sets on the services it creates:
+/// the stack they are of.
+const STACK_NAMESPACE_LABEL: &str = "com.docker.stack.namespace";
+
 fn convert_service_list_item(
   service: bollard::models::Service,
 ) -> SwarmServiceListItem {
   let (
     name,
+    stack,
     ((image, configs, secrets), restart, runtime),
     (mode, replicas, max_concurrent),
   ) = if let Some(spec) = service.spec {
+    // The stack `docker stack deploy` created the service for.
+    let stack = spec
+      .labels
+      .as_ref()
+      .and_then(|labels| labels.get(STACK_NAMESPACE_LABEL))
+      .cloned()
+      .unwrap_or_default();
     let task_template = if let Some(template) = spec.task_template {
       let container_spec = if let Some(spec) = template.container_spec
       {
@@ -130,6 +142,7 @@ fn convert_service_list_item(
     };
     (
       spec.name,
+      stack,
       task_template,
       extract_mode_replicas_concurrent(spec.mode.as_ref()),
     )
@@ -158,6 +171,10 @@ fn convert_service_list_item(
   SwarmServiceListItem {
     id: service.id,
     name,
+    // Told to Core as the stack the service is of: the name of a
+    // service alone doesn't tell (`a_b_c` is `b_c` of stack `a`, or
+    // `c` of stack `a_b`).
+    stack: Some(stack),
     image,
     restart,
     runtime,

@@ -81,6 +81,8 @@ which needs Docker Compose v2.34.0 or newer on the host (only when an `env` is g
 
 To import a running compose project, create a Stack in Komodo with access to the same compose files and attach the correct Server. Komodo matches projects by compose project name — if the running project name differs from the Stack name, set a custom `project_name` in the config. Run `docker compose ls` on the host to find existing project names.
 
+Until Komodo deploys the Stack itself, it finds the containers by the service names in the compose files, among the containers of that compose project only. A container of another project isn't shown for the Stack, even when one of its services is named like it (`container_name`), and a project which another Stack deployed can't be imported a second time.
+
 ## Stack State
 
 The Stack state is derived from the containers of each service, excluding any listed in `ignore_services`:
@@ -89,6 +91,8 @@ The Stack state is derived from the containers of each service, excluding any li
 - **Unhealthy**: the containers are in a mix of states, a service is missing its container, or a running container's Docker `healthcheck` reports `unhealthy`. A healthcheck that is still `starting` counts as running.
 - **Stopped**, **Paused**, etc.: all containers share that state.
 - **Down**: no containers exist for the project.
+
+A service which was added to the compose files since the last deploy, and isn't deployed yet, is listed as `Down` without making the Stack `Unhealthy`. So is a service behind an inactive profile.
 
 Changes to the lifecycle state (containers starting, stopping, crashing) trigger a `StackStateChange` alert when `send_alerts` is enabled. When `send_unhealthy_alerts` is enabled, failing healthchecks instead open a `StackUnhealthy` alert once a service has been unhealthy for the core `unhealthy_alert_dwell` (default `1-min`), listing the unhealthy services, and resolve it once all healthchecks pass again. Services in `ignore_services` are excluded. In Swarm mode, a service counts as unhealthy while its tasks don't match their desired state.
 

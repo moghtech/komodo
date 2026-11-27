@@ -5,11 +5,11 @@ use komodo_client::entities::{
   ImageDigest,
   stack::{
     ComposeFile, ComposeService, Stack, StackInfo,
-    StackRemoteFileContents, StackServiceNames,
+    StackRemoteFileContents, StackServiceNames, StackState,
   },
 };
 
-use crate::resource;
+use crate::{resource, state::stack_status_cache};
 
 /// The services of the Stack as recorded by its last deploy (their
 /// container names and images as that deploy resolved them), or else
@@ -49,16 +49,16 @@ pub struct CurrentService {
   ///
   /// A deploy records what it brought up. The files only say what
   /// someone wrote in them: declaring a service by the name of a
-  /// container doesn't make that container one of the Stack. So
-  /// once Komodo has deployed the Stack, the monitor takes no
-  /// container for a declared service.
+  /// container doesn't make that container one of the Stack. So the
+  /// monitor only takes a container for a declared service when it
+  /// is of the compose project of the Stack.
   pub declared: bool,
   /// Whether it counts for the state of the Stack. A service which
-  /// was never deployed (declared by the latest files of a deployed
-  /// Stack, and not recorded by its deploys) doesn't: only added to
-  /// the files, it isn't missing, and neither is the state of the
-  /// Stack that of a service it never brought up (eg. one of an
-  /// inactive profile, run by something else from time to time).
+  /// was never deployed (declared by the latest files of a Stack
+  /// Komodo deployed, and not recorded by its deploys) doesn't: only
+  /// added to the files, it isn't missing, and neither is the state
+  /// of the Stack that of a service it never brought up (eg. one of
+  /// an inactive profile, run by something else from time to time).
   pub counts: bool,
 }
 
@@ -90,9 +90,10 @@ pub struct CurrentService {
 /// With none of the deployed services on the host, nothing of that
 /// deploy is left (the Stack was destroyed, or taken down outside
 /// Komodo), and the Stack is its latest services, as it is before
-/// its first deploy. Each of those counts: with only some of them
-/// up, the others are missing. The deployed services stay stored, as
-/// the rest of what the last deploy recorded: should their
+/// its first deploy, when each of them counts: with only some of
+/// them up, the others are missing. After a deploy, the ones it
+/// never brought up still don't. The deployed services stay stored,
+/// as the rest of what the last deploy recorded: should their
 /// containers come back (eg. a deploy which fails midway), they are
 /// found by them again.
 ///
@@ -114,14 +115,30 @@ pub fn current_stack_services(
     declared: false,
     counts: true,
   };
-  let latest_only =
-    || latest.iter().map(|latest| declared(latest, true)).collect();
-  if stack.info.deployed_services.is_none() {
-    return latest_only();
+  // An empty record (every service it held was destroyed, and
+  // forgotten) is none.
+  if stack
+    .info
+    .deployed_services
+    .as_ref()
+    .is_none_or(|deployed| deployed.is_empty())
+  {
+    return latest
+      .iter()
+      .map(|latest| declared(latest, true))
+      .collect();
   }
   let deployed = extract_services_from_stack(stack);
   if !deployed.iter().any(|deployed| on_host(deployed, false)) {
-    return latest_only();
+    return latest
+      .iter()
+      .map(|latest| {
+        let deployed = deployed.iter().any(|deployed| {
+          deployed.service_name == latest.service_name
+        });
+        declared(latest, deployed)
+      })
+      .collect();
   }
   let declares = |service_name: &str| {
     latest
@@ -262,14 +279,17 @@ pub fn record_deployed_services(
 /// those, and the services they depend on, which `compose up`
 /// creates along with them (or recreates, when their definition
 /// changed). `config` is what compose resolved the files to (`docker
-/// compose config`), where `depends_on` is listed for each service.
+/// compose config`).
 ///
 /// For [record_deployed_services]: a dependency left out of the
-/// record would run without Komodo knowing it for a service of the
-/// Stack (eg. a new one, added to the files with the `depends_on`).
-/// Only the ones `depends_on` declares: the others compose derives
-/// (eg. from `network_mode: service:..`) are found by the next
-/// deploy of the whole Stack.
+/// record would run without counting as a service of the Stack (eg.
+/// a new one, added to the files along with the `depends_on`).
+///
+/// A service depends on the ones its `depends_on` names, and on the
+/// ones it shares something with (`network_mode: service:..`, `ipc`,
+/// `pid`, `volumes_from`, `links`). Current versions of compose list
+/// those under `depends_on` in the config too: they are read from
+/// their own fields as well, for the ones which don't.
 pub fn with_dependencies(
   requested: &[String],
   config: &str,
@@ -279,10 +299,15 @@ pub fn with_dependencies(
     #[serde(default)]
     services: HashMap<String, Service>,
   }
-  #[derive(serde::Deserialize)]
+  #[derive(Default, serde::Deserialize)]
+  #[serde(default)]
   struct Service {
-    #[serde(default)]
     depends_on: DependsOn,
+    network_mode: Option<String>,
+    ipc: Option<String>,
+    pid: Option<String>,
+    volumes_from: Option<Vec<String>>,
+    links: Option<Vec<String>>,
   }
   #[derive(Default, serde::Deserialize)]
   #[serde(untagged)]
@@ -295,24 +320,50 @@ pub fn with_dependencies(
     #[default]
     None,
   }
+  impl Service {
+    fn dependencies(&self) -> Vec<&str> {
+      let mut dependencies = match &self.depends_on {
+        DependsOn::List(services) => {
+          services.iter().map(String::as_str).collect()
+        }
+        DependsOn::Map(services) => {
+          services.keys().map(String::as_str).collect()
+        }
+        DependsOn::None => Vec::new(),
+      };
+      // `service:db`, as opposed to `container:..`, `host`, ..
+      let shared = [&self.network_mode, &self.ipc, &self.pid]
+        .into_iter()
+        .flatten()
+        .filter_map(|mode| mode.strip_prefix("service:"));
+      // `db`, `db:ro` or `db:alias`. `container:..` is no service.
+      let named = [&self.volumes_from, &self.links]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|from| !from.starts_with("container:"))
+        .filter_map(|from| from.split(':').next());
+      dependencies.extend(shared.chain(named));
+      dependencies
+    }
+  }
   let mut services = requested.to_vec();
   let Ok(config) = serde_yaml_ng::from_str::<Config>(config) else {
     return services;
   };
   let mut next = 0;
   while let Some(service) = services.get(next) {
-    let dependencies = match config.services.get(service) {
-      Some(Service {
-        depends_on: DependsOn::List(dependencies),
-      }) => dependencies.iter().collect::<Vec<_>>(),
-      Some(Service {
-        depends_on: DependsOn::Map(dependencies),
-      }) => dependencies.keys().collect(),
-      _ => Vec::new(),
-    };
+    let dependencies = config
+      .services
+      .get(service)
+      .map(Service::dependencies)
+      .unwrap_or_default();
     for dependency in dependencies {
-      if !services.contains(dependency) {
-        services.push(dependency.clone());
+      // Only the services of the config are any.
+      if config.services.contains_key(dependency)
+        && !services.iter().any(|service| service == dependency)
+      {
+        services.push(dependency.to_string());
       }
     }
     next += 1;
@@ -320,25 +371,43 @@ pub fn with_dependencies(
   services
 }
 
-/// Forgets the deployed services among the ones Komodo just
-/// `destroyed` which the files of the Stack no longer declare:
-/// removed from the files, and now from the host, nothing is left of
-/// them. They would otherwise stay with the services of the Stack as
-/// missing until its next deploy ([current_stack_services] keeps the
-/// deployed services the latest files don't declare).
+/// Forgets the deployed services of the Stack which its files no
+/// longer declare and which have no container left, after Komodo
+/// destroyed some of its services: removed from the files, and now
+/// from the host, nothing is left of them. Those are the destroyed
+/// services, and the ones depending on them, which compose takes
+/// down with them. They would otherwise stay with the services of
+/// the Stack as missing until its next deploy
+/// ([current_stack_services] keeps the deployed services the latest
+/// files don't declare).
 ///
 /// Only when the latest services tell what the files declare
 /// ([latest_services_are_complete]). Otherwise a deployed service
 /// they don't hold may well still be declared, and stays, as
 /// missing.
 ///
-/// A failure is only logged: the services are destroyed either way.
-pub async fn forget_removed_services(
-  stack: &Stack,
-  destroyed: &[String],
-) {
-  if undeclared_deployed_services(stack, destroyed).is_empty() {
-    return;
+/// Call it once the status of the Stack was refreshed from its
+/// Server, which tells what is left on the host. Returns whether it
+/// forgot any, for the status to be refreshed again. A failure is
+/// only logged: the services are destroyed either way.
+pub async fn forget_removed_services(stack: &Stack) -> bool {
+  let declares = |service: &StackServiceNames| {
+    stack
+      .info
+      .latest_services
+      .iter()
+      .any(|latest| latest.service_name == service.service_name)
+  };
+  if stack.info.deployed_services.iter().flatten().all(declares) {
+    return false;
+  }
+  // Without a status, or with the containers of the Server unknown,
+  // nothing tells what is left.
+  let Some(status) = stack_status_cache().get(&stack.id).await else {
+    return false;
+  };
+  if status.curr.state == StackState::Unknown {
+    return false;
   }
   // The remote contents are stored encrypted. Ones which fail to
   // open don't read as compose files, and nothing is forgotten.
@@ -347,9 +416,15 @@ pub async fn forget_removed_services(
   let Some(deployed_services) = without_removed_services(
     stack,
     latest_services_are_complete(stack, &info),
-    destroyed,
+    |service| {
+      status.curr.services.iter().any(|listed| {
+        listed.service == service
+          && (listed.container.is_some()
+            || listed.swarm_service.is_some())
+      })
+    },
   ) else {
-    return;
+    return false;
   };
   let info = StackInfo {
     // With none of them left there is no record anymore.
@@ -357,17 +432,21 @@ pub async fn forget_removed_services(
       .filter(|services| !services.is_empty()),
     ..Default::default()
   };
-  if let Err(e) = resource::update_info_fields::<Stack>(
+  match resource::update_info_fields::<Stack>(
     &stack.id,
     &info,
     &["deployed_services"],
   )
   .await
   {
-    warn!(
-      "Failed to forget the removed services of Stack {} after destroying them | {e:#}",
-      stack.name
-    );
+    Ok(()) => true,
+    Err(e) => {
+      warn!(
+        "Failed to forget the removed services of Stack {} after destroying them | {e:#}",
+        stack.name
+      );
+      false
+    }
   }
 }
 
@@ -440,52 +519,32 @@ fn declares_elsewhere(compose_contents: &str) -> bool {
   )
 }
 
-/// The `services` which are deployed services of the Stack its
-/// latest files don't declare.
-fn undeclared_deployed_services<'a>(
-  stack: &Stack,
-  services: &'a [String],
-) -> Vec<&'a String> {
-  let any = |of: &[StackServiceNames], service: &String| {
-    of.iter().any(|s| &s.service_name == service)
-  };
-  let Some(deployed) = &stack.info.deployed_services else {
-    return Vec::new();
-  };
-  services
-    .iter()
-    .filter(|service| {
-      any(deployed, service)
-        && !any(&stack.info.latest_services, service)
-    })
-    .collect()
-}
-
 /// [forget_removed_services]: the deployed services of the Stack
-/// without the `destroyed` ones its files no longer declare, or None
-/// when there is none of those to forget. `latest_complete`: whether
-/// the latest services tell what the files declare
-/// ([latest_services_are_complete]).
+/// without the ones its files no longer declare which aren't
+/// `on_host` either, or None when there is none of those to forget.
+/// `latest_complete`: whether the latest services tell what the
+/// files declare ([latest_services_are_complete]).
 fn without_removed_services(
   stack: &Stack,
   latest_complete: bool,
-  destroyed: &[String],
+  on_host: impl Fn(&str) -> bool,
 ) -> Option<Vec<StackServiceNames>> {
   if !latest_complete {
     return None;
   }
-  let removed = undeclared_deployed_services(stack, destroyed);
-  if removed.is_empty() {
-    return None;
-  }
   let deployed = stack.info.deployed_services.as_ref()?;
-  Some(
+  let kept =
     deployed
       .iter()
-      .filter(|deployed| !removed.contains(&&deployed.service_name))
+      .filter(|deployed| {
+        on_host(&deployed.service_name)
+          || stack.info.latest_services.iter().any(|latest| {
+            latest.service_name == deployed.service_name
+          })
+      })
       .cloned()
-      .collect(),
-  )
+      .collect::<Vec<_>>();
+  (kept.len() < deployed.len()).then_some(kept)
 }
 
 /// The services the compose files among `files` (path, contents)
@@ -731,9 +790,10 @@ mod tests {
   /// never deployed.
   #[test]
   fn stack_taken_down_is_its_latest_services() {
+    // The one its last deploy never brought up doesn't count.
     assert_eq!(
       current(&changed_stack(), &[]),
-      ["web=web:2 declared", "new=new:1 declared"]
+      ["web=web:2 declared", "new=new:1 declared uncounted"]
     );
     // Nothing was deployed by an empty record.
     let empty = stack(Some(Vec::new()), vec![service("web", "")]);
@@ -886,48 +946,55 @@ mod tests {
     )
   }
 
+  /// The deployed services left once the removed ones are
+  /// forgotten, given the ones with a container left on the host.
   fn kept(
     stack: &Stack,
     latest_complete: bool,
-    destroyed: &[&str],
+    on_host: &[&str],
   ) -> Option<Vec<String>> {
-    let destroyed = destroyed
-      .iter()
-      .map(|service| service.to_string())
-      .collect::<Vec<_>>();
-    without_removed_services(stack, latest_complete, &destroyed).map(
-      |services| {
-        services
-          .into_iter()
-          .map(|service| service.service_name)
-          .collect()
-      },
-    )
+    without_removed_services(stack, latest_complete, |service| {
+      on_host.contains(&service)
+    })
+    .map(|services| {
+      services
+        .into_iter()
+        .map(|service| service.service_name)
+        .collect()
+    })
   }
 
-  /// A destroyed service which was removed from the files is
-  /// forgotten: nothing is left of it.
+  /// A service which was removed from the files is forgotten once
+  /// it has no container left: nothing is left of it. Whether it is
+  /// the one Komodo destroyed, or one compose took down with it.
   #[test]
-  fn destroyed_service_removed_from_the_files_is_forgotten() {
+  fn removed_service_without_container_is_forgotten() {
     let stack = stack_with_removed_services();
-    assert_eq!(kept(&stack, true, &["old"]).unwrap(), ["web", "inc"]);
-    assert_eq!(kept(&stack, true, &["old", "inc"]).unwrap(), ["web"]);
+    assert_eq!(
+      kept(&stack, true, &["web", "inc"]).unwrap(),
+      ["web", "inc"]
+    );
+    assert_eq!(kept(&stack, true, &["web"]).unwrap(), ["web"]);
     // Down to none: stored as no record.
     let last =
       self::stack(Some(vec![service("old", "")]), Vec::new());
-    assert!(kept(&last, true, &["old"]).unwrap().is_empty());
+    assert!(kept(&last, true, &[]).unwrap().is_empty());
   }
 
-  /// One the files still declare stays, to show as missing. So does
-  /// every one while the latest services don't tell what the files
-  /// declare: Core can't tell that it was removed from them.
+  /// One which still has a container stays. So does one the files
+  /// still declare, to show as missing. And so does every one while
+  /// the latest services don't tell what the files declare: Core
+  /// can't tell that it was removed from them.
   #[test]
-  fn destroyed_service_possibly_still_declared_is_kept() {
+  fn service_possibly_still_deployed_or_declared_is_kept() {
     let stack = stack_with_removed_services();
-    assert_eq!(kept(&stack, true, &["web"]), None);
-    assert_eq!(kept(&stack, true, &["web", "nope"]), None);
-    assert_eq!(kept(&stack, false, &["old"]), None);
-    assert_eq!(kept(&stack, false, &["old", "inc", "web"]), None);
+    assert_eq!(kept(&stack, true, &["web", "old", "inc"]), None);
+    assert_eq!(kept(&stack, true, &["old", "inc"]), None);
+    assert_eq!(kept(&stack, false, &[]), None);
+    assert_eq!(kept(&stack, false, &["web"]), None);
+    // Nothing to forget without a record.
+    let never = self::stack(None, vec![service("web", "")]);
+    assert_eq!(kept(&never, true, &[]), None);
   }
 
   /// The latest services tell what the files declare when the last
@@ -1288,6 +1355,51 @@ services:
     depends_on: [a]
 ";
     assert_eq!(with(&["a"], cycle), ["a", "b"]);
+  }
+
+  /// A service also depends on the ones it shares something with,
+  /// which compose brings up with it just the same.
+  #[test]
+  fn requested_services_bring_the_services_they_share_with() {
+    let config = "services:
+  app:
+    network_mode: service:vpn
+  vpn: {}
+  web:
+    links:
+      - db
+      - cache:redis
+      - elsewhere
+  db: {}
+  cache: {}
+  backup:
+    volumes_from:
+      - data:ro
+      - container:outside
+  data: {}
+  debug:
+    pid: service:web
+    ipc: service:data
+  host:
+    network_mode: host
+    pid: host
+    ipc: container:outside
+";
+    let with = |service: &str| {
+      let mut services =
+        with_dependencies(&[service.to_string()], config);
+      services.sort();
+      services
+    };
+    assert_eq!(with("app"), ["app", "vpn"]);
+    // Not `elsewhere`, which is no service of the config.
+    assert_eq!(with("web"), ["cache", "db", "web"]);
+    assert_eq!(with("backup"), ["backup", "data"]);
+    assert_eq!(
+      with("debug"),
+      ["cache", "data", "db", "debug", "web"]
+    );
+    assert_eq!(with("host"), ["host"]);
   }
 
   /// Without a record (never deployed, or destroyed since), a deploy

@@ -25,11 +25,74 @@ use crate::{
   state::{CachedDeploymentStatus, CachedStackStatus},
 };
 
+/// The compose projects (Swarm stacks) Komodo deployed for `stacks`,
+/// the Stacks on one Server (Swarm).
+fn deployed_projects(stacks: &[Stack]) -> Vec<String> {
+  stacks
+    .iter()
+    .filter_map(|stack| stack.info.deployed_project_name.clone())
+    .collect()
+}
+
+/// What tells whether a container (or a Swarm service) named like a
+/// service the files of a Stack declare is of that Stack.
+struct OwnProject {
+  /// The compose project (Swarm stack) of the Stack.
+  project_name: String,
+  /// Whether Komodo deployed the Stack before.
+  deployed_before: bool,
+  /// Whether the project is one Komodo deployed for another Stack
+  /// on the same Server (Swarm), while it never deployed this one.
+  of_another_stack: bool,
+}
+
+impl OwnProject {
+  /// `deployed_projects`: the projects Komodo deployed for the
+  /// Stacks on the Server (Swarm) of `stack` ([deployed_projects]).
+  fn of(stack: &Stack, deployed_projects: &[String]) -> OwnProject {
+    let project_name = stack.project_name(false);
+    let deployed_before = stack.info.deployed_project_name.is_some();
+    OwnProject {
+      // A Stack Komodo deployed is its own among them.
+      of_another_stack: !deployed_before
+        && deployed_projects.contains(&project_name),
+      project_name,
+      deployed_before,
+    }
+  }
+
+  /// Whether a container (Swarm service) named like a service the
+  /// files of the Stack declare is taken for it. `project`: the
+  /// compose project (Swarm stack) Periphery tells it is of, empty
+  /// for none, or None when it doesn't tell (before v2.4).
+  ///
+  /// It has to be of the project of the Stack. Which a Stack Komodo
+  /// never deployed can't share with one it did deploy: its project
+  /// is whatever its config names, and naming the project of another
+  /// Stack doesn't make the containers of that one its own.
+  ///
+  /// When Periphery doesn't tell, the name is all there is. That is
+  /// taken, as it always was, for a Stack Komodo never deployed (one
+  /// deployed without it is only found by the names its files
+  /// declare), and not for one it did: what it brought up for that
+  /// one is recorded.
+  fn declared_is_own(&self, project: Option<&str>) -> bool {
+    if self.of_another_stack {
+      return false;
+    }
+    match project {
+      Some(project) => project == self.project_name,
+      None => !self.deployed_before,
+    }
+  }
+}
+
 pub async fn update_swarm_stack_cache(
   stacks: Vec<Stack>,
   swarm_stacks: &[SwarmStackListItem],
   swarm_services: &[SwarmServiceListItem],
 ) {
+  let deployed_projects = deployed_projects(&stacks);
   for stack in stacks {
     let project_name = stack.project_name(false);
     let service_prefix = format!("{project_name}_");
@@ -43,19 +106,21 @@ pub async fn update_swarm_stack_cache(
         .and_then(|name| name.strip_prefix(&service_prefix))
         .is_some_and(|name| name == service_name)
     };
-    // Nothing tells which Stack a Swarm service is of but its name,
-    // and service `b_c` of Stack `a` is named like service `c` of
-    // Stack `a_b`. As for the containers of a Stack on a Server
-    // ([update_server_stack_cache]), one is taken for a service a
-    // deploy recorded, and for one the files declare only before
-    // Komodo ever deployed the Stack.
-    let deployed_before = stack.info.deployed_project_name.is_some();
+    // The name alone doesn't tell which Stack a Swarm service is of:
+    // service `b_c` of Stack `a` is named like service `c` of Stack
+    // `a_b`. As for the containers of a Stack on a Server
+    // ([update_server_stack_cache]), one is taken by its name for a
+    // service a deploy recorded, and for a service the files declare
+    // only when it is of the Swarm stack of this Stack
+    // ([OwnProject::declared_is_own]).
+    let own = OwnProject::of(&stack, &deployed_projects);
     let is_swarm_service =
       |names: &StackServiceNames,
        declared: bool,
        swarm_service: &SwarmServiceListItem| {
-        (!declared || !deployed_before)
-          && is_service(swarm_service, &names.service_name)
+        is_service(swarm_service, &names.service_name)
+          && (!declared
+            || own.declared_is_own(swarm_service.stack.as_deref()))
       };
     let services =
       current_stack_services(&stack, |names, declared| {
@@ -127,7 +192,14 @@ pub async fn update_swarm_stack_cache(
     let StackStates {
       state: current_state,
       lifecycle_state,
-    } = if stack.config.ignore_services.is_empty() {
+    } = if own.of_another_stack {
+      // The Swarm stack by that name is the one of another Stack:
+      // its state isn't the state of this one.
+      StackStates {
+        state: StackState::Down,
+        lifecycle_state: StackState::Down,
+      }
+    } else if stack.config.ignore_services.is_empty() {
       // Periphery derives this from every service in the Stack's
       // Swarm namespace, including any not declared in the compose file.
       let state = swarm_stacks
@@ -190,28 +262,26 @@ pub async fn update_server_stack_cache(
   containers: &[ContainerListItem],
   images: &[ImageListItem],
 ) {
+  let deployed_projects = deployed_projects(&stacks);
   for stack in stacks {
-    // A container is taken for a service a deploy recorded, by its
-    // name. Not for a service the files declare: nothing but the
-    // name tells which Stack a container is of, and anyone editing
-    // the files can declare a service named like the container of
-    // another Stack, which this Stack would then list, and let its
-    // users inspect. A deploy records what it brings up, so the
-    // record is what Komodo knows to be of the Stack.
-    //
-    // Before Komodo ever deployed the Stack there is no record, and
-    // the names its files declare are all there is to find a Stack
-    // deployed without it (eg. before it was added to Komodo).
-    let deployed_before = stack.info.deployed_project_name.is_some();
+    // A container is taken by its name for a service a deploy
+    // recorded: the record is what Komodo brought up for the Stack.
+    // Not so for a service the files declare. Anyone editing them
+    // can declare a service named like the container of another
+    // Stack, which this Stack would then list, and let its users
+    // inspect: the container also has to be of the compose project
+    // of the Stack ([OwnProject::declared_is_own]).
+    let own = OwnProject::of(&stack, &deployed_projects);
     let is_container =
       |names: &StackServiceNames,
        declared: bool,
        container: &ContainerListItem| {
-        (!declared || !deployed_before)
-          && compose_container_matches(
-            &names.container_name,
-            &container.name,
-          )
+        compose_container_matches(
+          &names.container_name,
+          &container.name,
+        ) && (!declared
+          || own
+            .declared_is_own(container.compose_project.as_deref()))
       };
     let services =
       current_stack_services(&stack, |names, declared| {
@@ -450,19 +520,31 @@ mod tests {
     }
   }
 
+  /// A container of the compose project `project`: empty for one
+  /// compose didn't create, None when Periphery doesn't tell.
   fn container(
+    project: Option<&str>,
     name: &str,
     state: ContainerStateStatusEnum,
   ) -> ContainerListItem {
     ContainerListItem {
       name: name.to_string(),
       state,
+      compose_project: project.map(str::to_string),
       ..Default::default()
     }
   }
 
+  /// A running container of the project of the Stack, `app`.
   fn running(name: &str) -> ContainerListItem {
-    container(name, ContainerStateStatusEnum::Running)
+    running_of(Some("app"), name)
+  }
+
+  fn running_of(
+    project: Option<&str>,
+    name: &str,
+  ) -> ContainerListItem {
+    container(project, name, ContainerStateStatusEnum::Running)
   }
 
   /// The cached state of the Stack, and its services with whether a
@@ -563,71 +645,107 @@ mod tests {
   async fn stack_taken_down_lists_its_latest_services() {
     let stack = stack("down", &["a", "b"], &["a", "c"]);
     // The containers of another Stack on the Server.
-    let containers = [running("other-a-1"), running("app-ab-1")];
+    let containers = [
+      running_of(Some("other"), "other-a-1"),
+      running_of(Some("app-ab"), "app-ab-1"),
+    ];
     assert_eq!(
       on_server(stack, &containers).await,
       (StackState::Down, listed(&[("a", false), ("c", false)]))
     );
   }
 
-  /// A service no deploy recorded is listed, but no container is
-  /// taken for it, and it doesn't count for the state of the Stack.
-  /// Not `job` either, a service of an inactive profile which
-  /// something else runs from time to time, and which has exited:
-  /// the Stack stays running, as when such services weren't listed.
+  /// A service no deploy recorded is listed with its container when
+  /// it has one, but doesn't count for the state of the Stack. Not
+  /// `job`, a service of an inactive profile which something else
+  /// runs from time to time, and which has exited: the Stack stays
+  /// running, as when such services weren't listed. And it stays
+  /// down when `job` is all there is of it on the host.
   #[tokio::test]
   async fn service_no_deploy_recorded_doesnt_count() {
-    let stack = stack("unrecorded", &["a"], &["a", "job", "e"]);
-    let containers = [
-      running("app-a-1"),
-      container("app-job-1", ContainerStateStatusEnum::Exited),
-    ];
+    let latest = ["a", "job", "e"];
+    let exited = ContainerStateStatusEnum::Exited;
+    let job = container(Some("app"), "app-job-1", exited);
+    let containers = [running("app-a-1"), job.clone()];
     assert_eq!(
-      on_server(stack, &containers).await,
+      on_server(stack("unrecorded", &["a"], &latest), &containers)
+        .await,
       (
         StackState::Running,
-        listed(&[("a", true), ("e", false), ("job", false)])
+        listed(&[("a", true), ("e", false), ("job", true)])
+      )
+    );
+    assert_eq!(
+      on_server(stack("unrecorded-down", &["a"], &latest), &[job])
+        .await,
+      (
+        StackState::Down,
+        listed(&[("a", false), ("e", false), ("job", true)])
       )
     );
   }
 
   /// Declaring a service by the name of a container doesn't make it
-  /// one of the Stack: no container is taken for a service the
-  /// files declare (`proxy`) which no deploy recorded. Listed for
-  /// it, the inspect and terminal of the Stack would reach the
-  /// container of another one.
+  /// one of the Stack: a container is only taken for a service the
+  /// files declare (`proxy`, which no deploy recorded) when it is of
+  /// the compose project of the Stack. Not one of another project,
+  /// nor one compose didn't create: listed for it, the inspect and
+  /// terminal of the Stack would reach it.
   #[tokio::test]
-  async fn declared_service_doesnt_take_the_container_of_another() {
-    let mut stack = stack("claim", &["a"], &["a"]);
-    stack.info.latest_services.push(StackServiceNames {
-      service_name: String::from("proxy"),
-      container_name: String::from("traefik"),
-      ..Default::default()
-    });
-    let containers = [running("app-a-1"), running("traefik")];
-    assert_eq!(
-      on_server(stack, &containers).await,
-      (
-        StackState::Running,
-        listed(&[("a", true), ("proxy", false)])
-      )
-    );
+  async fn declared_service_only_takes_a_container_of_its_project() {
+    let declares_proxy = |id: &str| {
+      let mut stack = stack(id, &["a"], &["a"]);
+      stack.info.latest_services.push(StackServiceNames {
+        service_name: String::from("proxy"),
+        container_name: String::from("traefik"),
+        ..Default::default()
+      });
+      stack
+    };
+    for (id, project, taken) in [
+      ("claim-other", Some("infra"), false),
+      ("claim-none", Some(""), false),
+      ("claim-own", Some("app"), true),
+      // A Periphery before v2.4 doesn't tell: what Komodo brought
+      // up for a Stack it deployed is recorded.
+      ("claim-untold", None, false),
+    ] {
+      let containers =
+        [running("app-a-1"), running_of(project, "traefik")];
+      assert_eq!(
+        on_server(declares_proxy(id), &containers).await,
+        (
+          StackState::Running,
+          listed(&[("a", true), ("proxy", taken)])
+        ),
+        "{id}"
+      );
+    }
   }
 
-  /// Neither for a Stack Komodo deployed which is left without
-  /// deployed services (each was destroyed, and forgotten): it is
-  /// read from its files, where a container by the name of one of
-  /// its services isn't known to be its own.
+  /// The same for a Stack Komodo deployed which is left without
+  /// deployed services (each was destroyed, and forgotten), read
+  /// from its files: only the containers of its project are its own.
   #[tokio::test]
-  async fn stack_without_record_doesnt_take_the_container_of_another()
+  async fn stack_without_record_only_takes_containers_of_its_project()
   {
-    let mut stack = stack("forgotten", &[], &["a"]);
-    stack.info.deployed_services = None;
-    let containers = [running("app-a-1")];
-    assert_eq!(
-      on_server(stack, &containers).await,
-      (StackState::Down, listed(&[("a", false)]))
-    );
+    let forgotten = |id: &str| {
+      let mut stack = stack(id, &[], &["a"]);
+      stack.info.deployed_services = None;
+      stack
+    };
+    for (id, project, state) in [
+      ("forgotten-other", Some("other"), StackState::Down),
+      ("forgotten-own", Some("app"), StackState::Running),
+      ("forgotten-untold", None, StackState::Down),
+    ] {
+      let containers = [running_of(project, "app-a-1")];
+      assert_eq!(
+        on_server(forgotten(id), &containers).await,
+        (state, listed(&[("a", state == StackState::Running)])),
+        "{id}"
+      );
+    }
   }
 
   /// A destroyed Stack keeps its deployed services. Should some of
@@ -657,24 +775,86 @@ mod tests {
     );
   }
 
-  /// A Stack Komodo never deployed is found by the names its files
-  /// declare, as it always was (eg. one deployed before it was added
-  /// to Komodo).
+  /// A Stack Komodo never deployed (eg. one deployed before it was
+  /// added to Komodo) is found by the names its files declare, among
+  /// the containers of its project. Or among all of them when
+  /// Periphery doesn't tell the project (before v2.4), as it always
+  /// was.
   #[tokio::test]
-  async fn stack_never_deployed_is_found_by_name() {
-    let mut stack = stack("never", &[], &["a", "b"]);
-    stack.info.deployed_services = None;
-    stack.info.deployed_project_name = None;
-    let containers = [running("app-a-1")];
-    assert_eq!(
-      on_server(stack, &containers).await,
-      (StackState::Unhealthy, listed(&[("a", true), ("b", false)]))
-    );
+  async fn stack_never_deployed_is_found_in_its_project() {
+    let never = |id: &str| {
+      let mut stack = stack(id, &[], &["a", "b"]);
+      stack.info.deployed_services = None;
+      stack.info.deployed_project_name = None;
+      stack
+    };
+    for (id, project, found) in [
+      ("never-own", Some("app"), true),
+      ("never-other", Some("other"), false),
+      ("never-none", Some(""), false),
+      ("never-untold", None, true),
+    ] {
+      let containers = [running_of(project, "app-a-1")];
+      let state = if found {
+        StackState::Unhealthy
+      } else {
+        StackState::Down
+      };
+      assert_eq!(
+        on_server(never(id), &containers).await,
+        (state, listed(&[("a", found), ("b", false)])),
+        "{id}"
+      );
+    }
   }
 
+  /// Naming the project of another Stack doesn't make its containers
+  /// those of a Stack Komodo never deployed: the project is the one
+  /// Komodo deployed for the other.
+  #[tokio::test]
+  async fn stack_never_deployed_cant_take_the_project_of_another() {
+    let owner = stack("project-owner", &["a"], &["a"]);
+    let mut claimer = stack("project-claimer", &[], &["a"]);
+    claimer.name = String::from("claimer");
+    claimer.config.project_name = String::from("app");
+    claimer.info.deployed_services = None;
+    claimer.info.deployed_project_name = None;
+    let (owner_id, claimer_id) =
+      (owner.id.clone(), claimer.id.clone());
+    for containers in
+      [[running("app-a-1")], [running_of(None, "app-a-1")]]
+    {
+      update_server_stack_cache(
+        vec![claimer.clone(), owner.clone()],
+        &containers,
+        &[],
+      )
+      .await;
+      assert_eq!(
+        cached(&owner_id).await,
+        (StackState::Running, listed(&[("a", true)]))
+      );
+      assert_eq!(
+        cached(&claimer_id).await,
+        (StackState::Down, listed(&[("a", false)]))
+      );
+    }
+  }
+
+  /// A service of the Swarm stack `app`.
   fn swarm_service(name: &str) -> SwarmServiceListItem {
+    swarm_service_of(Some("app"), name)
+  }
+
+  /// A service of the Swarm stack `stack`: empty for one which is
+  /// of none, None when Periphery doesn't tell.
+  fn swarm_service_of(
+    stack: Option<&str>,
+    name: &str,
+  ) -> SwarmServiceListItem {
     SwarmServiceListItem {
       name: Some(name.to_string()),
+      stack: stack.map(str::to_string),
       state: SwarmState::Healthy,
       ..Default::default()
     }
@@ -763,29 +943,90 @@ mod tests {
     );
   }
 
-  /// A Swarm service is known by its name alone, and service `b_c`
-  /// of Stack `app` is named like service `c` of Stack `app_b`: a
-  /// service the files of a deployed Stack declare doesn't take one.
-  /// Only a Stack Komodo never deployed is found by those names.
+  /// A Stack Komodo never deployed which names the Swarm stack of
+  /// another Stack takes neither its services nor its state.
   #[tokio::test]
-  async fn swarm_stack_takes_no_service_for_a_declared_one() {
-    let swarm_services =
-      [swarm_service("app_a"), swarm_service("app_b_c")];
-    assert_eq!(
-      on_swarm(
-        stack("swarm-claim", &["a"], &["a", "b_c"]),
-        &[],
-        &swarm_services
+  async fn swarm_stack_never_deployed_cant_take_the_stack_of_another()
+  {
+    let swarm = |mut stack: Stack| {
+      stack.config.swarm_id = String::from("swarm");
+      stack
+    };
+    let owner = swarm(stack("swarm-owner", &["a"], &["a"]));
+    let mut claimer = swarm(stack("swarm-claimer", &[], &["a"]));
+    claimer.name = String::from("claimer");
+    claimer.config.project_name = String::from("app");
+    claimer.info.deployed_services = None;
+    claimer.info.deployed_project_name = None;
+    let (owner_id, claimer_id) =
+      (owner.id.clone(), claimer.id.clone());
+    let swarm_stacks = [SwarmStackListItem {
+      name: Some(String::from("app")),
+      state: Some(SwarmState::Healthy),
+      ..Default::default()
+    }];
+    for swarm_services in
+      [[swarm_service("app_a")], [swarm_service_of(None, "app_a")]]
+    {
+      update_swarm_stack_cache(
+        vec![claimer.clone(), owner.clone()],
+        &swarm_stacks,
+        &swarm_services,
       )
-      .await,
-      (StackState::Running, listed(&[("a", true), ("b_c", false)]))
-    );
-    let mut never = stack("swarm-never", &[], &["a", "b_c"]);
-    never.info.deployed_services = None;
-    never.info.deployed_project_name = None;
-    assert_eq!(
-      on_swarm(never, &[], &swarm_services).await,
-      (StackState::Running, listed(&[("a", true), ("b_c", true)]))
-    );
+      .await;
+      assert_eq!(
+        cached(&owner_id).await,
+        (StackState::Running, listed(&[("a", true)]))
+      );
+      assert_eq!(
+        cached(&claimer_id).await,
+        (StackState::Down, listed(&[("a", false)]))
+      );
+    }
+  }
+
+  /// The name of a Swarm service doesn't tell the Stack it is of:
+  /// service `b_c` of Stack `app` is named like service `c` of Stack
+  /// `app_b`. One is only taken for a service the files declare when
+  /// it is of the Swarm stack of the Stack.
+  #[tokio::test]
+  async fn swarm_stack_only_takes_a_declared_service_of_its_own() {
+    let declares = |id: &str| stack(id, &["a"], &["a", "b_c"]);
+    for (id, of, taken) in [
+      ("swarm-claim-other", Some("app_b"), false),
+      ("swarm-claim-own", Some("app"), true),
+      // A Periphery before v2.4 doesn't tell: what Komodo brought
+      // up for a Stack it deployed is recorded.
+      ("swarm-claim-untold", None, false),
+    ] {
+      let swarm_services =
+        [swarm_service("app_a"), swarm_service_of(of, "app_b_c")];
+      assert_eq!(
+        on_swarm(declares(id), &[], &swarm_services).await,
+        (StackState::Running, listed(&[("a", true), ("b_c", taken)])),
+        "{id}"
+      );
+    }
+    // A Stack Komodo never deployed: found by the names its files
+    // declare in its Swarm stack, or by the names alone when
+    // Periphery doesn't tell, as it always was.
+    let never = |id: &str| {
+      let mut stack = stack(id, &[], &["a", "b_c"]);
+      stack.info.deployed_services = None;
+      stack.info.deployed_project_name = None;
+      stack
+    };
+    for (id, of, taken) in [
+      ("swarm-never-other", Some("app_b"), false),
+      ("swarm-never-untold", None, true),
+    ] {
+      let swarm_services =
+        [swarm_service("app_a"), swarm_service_of(of, "app_b_c")];
+      assert_eq!(
+        on_swarm(never(id), &[], &swarm_services).await,
+        (StackState::Running, listed(&[("a", true), ("b_c", taken)])),
+        "{id}"
+      );
+    }
   }
 }

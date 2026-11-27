@@ -13,6 +13,10 @@ use super::{
   convert_resources_ulimits, url_path_name,
 };
 
+/// The label compose sets on the containers it creates: the project
+/// they are of.
+const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
+
 impl DockerClient {
   pub async fn list_containers(
     &self,
@@ -96,6 +100,18 @@ impl DockerClient {
                 .collect()
             })
             .unwrap_or_default(),
+          // Told to Core in place of the labels, which aren't sent
+          // with the list: it takes a container for a service the
+          // files of a Stack declare only when it is of the Stack's
+          // project.
+          compose_project: Some(
+            container
+              .labels
+              .as_ref()
+              .and_then(|labels| labels.get(COMPOSE_PROJECT_LABEL))
+              .cloned()
+              .unwrap_or_default(),
+          ),
           labels: container.labels.unwrap_or_default(),
         })
       })
