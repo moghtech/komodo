@@ -470,7 +470,7 @@ fn convert_task_spec_container_spec(
     mounts: spec.mounts.map(|mounts| mounts.into_iter().map(convert_mount).collect()),
     stop_signal: spec.stop_signal,
     stop_grace_period: spec.stop_grace_period,
-    health_check: spec.health_check.map(convert_health_config),
+    health_check: spec.healthcheck.map(convert_health_config),
     hosts: spec.hosts,
     dns_config: spec.dns_config.map(|config| TaskSpecContainerSpecDnsConfig {
       nameservers: config.nameservers,

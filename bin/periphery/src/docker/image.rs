@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use bollard::query_parameters::ListImagesOptions;
+use bollard::query_parameters::{
+  InspectImageOptions, ListImagesOptions,
+};
 use command::{CommandOptions, run_komodo_standard_command};
 use komodo_client::entities::docker::{
   GraphDriverData, HealthConfig, container::ContainerListItem,
@@ -59,7 +61,10 @@ impl DockerClient {
     &self,
     image_name: &str,
   ) -> anyhow::Result<Image> {
-    let image = self.docker.inspect_image(image_name).await?;
+    let image = self
+      .docker
+      .inspect_image(image_name, None::<InspectImageOptions>)
+      .await?;
     Ok(Image {
       id: image.id,
       descriptor: image.descriptor.map(convert_oci_descriptor),

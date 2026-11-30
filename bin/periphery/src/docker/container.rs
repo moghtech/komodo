@@ -510,7 +510,11 @@ fn convert_summary_container_state(
     bollard::config::ContainerSummaryStateEnum::RESTARTING => {
       ContainerStateStatusEnum::Restarting
     }
-    bollard::config::ContainerSummaryStateEnum::EXITED => {
+    // 'stopped' is new in bollard 0.22.
+    // Its not common to report for now (Docker 29.10 does not),
+    // and functionally the same as Exited, so maps to Exited.
+    bollard::config::ContainerSummaryStateEnum::EXITED
+    | bollard::config::ContainerSummaryStateEnum::STOPPED => {
       ContainerStateStatusEnum::Exited
     }
     bollard::config::ContainerSummaryStateEnum::STOPPING => {
@@ -544,7 +548,9 @@ fn convert_container_state_status(
     bollard::config::ContainerStateStatusEnum::RESTARTING => {
       ContainerStateStatusEnum::Restarting
     }
-    bollard::config::ContainerStateStatusEnum::EXITED => {
+    // 'stopped' is new in bollard 0.22. Not running, same as exited.
+    bollard::config::ContainerStateStatusEnum::EXITED
+    | bollard::config::ContainerStateStatusEnum::STOPPED => {
       ContainerStateStatusEnum::Exited
     }
     bollard::config::ContainerStateStatusEnum::REMOVING => {
