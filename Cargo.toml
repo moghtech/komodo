@@ -106,7 +106,7 @@ bcrypt = "0.19.3"
 zeroize = "1.9.2"
 hmac = "0.13.0"
 sha1 = "0.11.0"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 rand = "0.10.4"
 hex = "0.4.3"
 
@@ -117,7 +117,7 @@ portable-pty = "0.9.0"
 shell-escape = "0.1.5"
 crossterm = "0.29.0"
 bollard = "0.22.0"
-sysinfo = { version = "0.40.4", default-features = false, features = ["system", "disk", "network"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk", "network"] }
 shlex = "2.0.1"
 
 # CLOUD
