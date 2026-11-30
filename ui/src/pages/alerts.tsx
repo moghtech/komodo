@@ -6,7 +6,7 @@ import ResourceLink, { SystemTarget } from "@/resources/link";
 import TargetFilterBar from "@/components/target-filter-bar";
 import { alertTypesOf, resourceTypeParam } from "@/lib/targets";
 import { ICONS } from "@/lib/icons";
-import { DataTable } from "mogh_ui";
+import { DataTable, fmtDateWithMinutes } from "mogh_ui";
 import { LabelledSwitch } from "mogh_ui";
 import { Page } from "mogh_ui";
 import { StatusBadge } from "mogh_ui";
@@ -134,6 +134,10 @@ export default function Alerts() {
             {
               header: "Alert Type",
               accessorKey: "data.type",
+            },
+            {
+              header: "Time",
+              accessorFn: ({ ts }) => fmtDateWithMinutes(new Date(ts)),
             },
           ]}
           onRowClick={(row) => {
