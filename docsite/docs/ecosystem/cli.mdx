@@ -142,7 +142,7 @@ Whenever you want to check how config will be loaded, you can use the `km config
 
 #### File detection
 
-When run, CLI will scan the **current working directory** in addition to `${HOME}/.config/komodo` for any files matching the wildcard pattern **`*komodo.cli*.*`**, parse them into a general representation, and then merge them together. Files which are detected later are merged later, meaning they will override on conflicting fields. By default, files in `${HOME}/.config/komodo` come first in the merge ordering, meaning they are **lower priority** than those detected in the current working directory. You can also override these default paths by passing `km -c /path/to/1/base.config.yaml -c ./overrides ...`.
+When run, CLI will scan the **current working directory** in addition to `${HOME}/.config/komodo` for any files matching the wildcard pattern **`*komodo.cli*.*`**, parse them into a general representation, and then merge them together. Files which are detected later are merged later, meaning they will override on conflicting fields. By default, files in `${HOME}/.config/komodo` come first in the merge ordering, meaning they are **lower priority** than those detected in the current working directory. You can also override these default paths by passing `km -c /path/to/1/base.config.yaml -c ./overrides ...`. A `-c` path can also be a `cicada://` source, which loads the configuration file directly from [Cicada](https://mogh.tech/cicada/docs/intro).
 
 If you want `km` to find configuration files in another directory, you can make a `.kminclude` file inside one of the configured directories.
 

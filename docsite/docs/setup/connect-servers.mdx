@@ -294,6 +294,8 @@ When passing multiple config files, later --config-path given in the command wil
 Directory config files are merged in alphabetical order by name, so `b.config.toml` will override `a.config.toml`.
 A `.peripheryinclude` file in a directory lists more files or directories to load after the directory's own files, one per line.
 
+A path can also be a `cicada://` source, eg. `PERIPHERY_CONFIG_PATHS=/config,cicada://komodo/periphery.config.toml?env=server-1`, which Periphery loads straight from [Cicada](https://mogh.tech/cicada/docs/intro) into memory. Its Cicada device key defaults to `/config/keys/cicada.key`, in the `keys` volume of the Periphery container. The bundled compose files give Core and Periphery the same `keys` volume, so there give Periphery a key file of its own (`CICADA_PRIVATE_KEY=file:/config/keys/cicada-periphery.key`) to make it a separate Cicada device. On a systemd install, where `/config/keys` doesn't exist, set `CICADA_PRIVATE_KEY=file:/etc/komodo/keys/cicada.key`. See [Loading Komodo configuration from Cicada](https://mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada).
+
 There are two settings for merging config files, both on by default:
 
 - `--merge-nested-config` (`PERIPHERY_MERGE_NESTED_CONFIG`): tables are merged key by key, rather than replaced.

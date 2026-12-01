@@ -36,6 +36,8 @@
 ## whose whole name matches one of the config keywords (default: `*config.*`), in name order,
 ## later ones overriding earlier ones. A config file which can't be read,
 ## or doesn't parse, stops Periphery from starting.
+## A path can also be a `cicada://` source, to load the file from Cicada:
+## https://mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada
 ## Docs: https://komo.do/docs/setup/connect-servers#passing-config-files
 
 ## You can also use JSON or YAML if preferred. You can convert here:

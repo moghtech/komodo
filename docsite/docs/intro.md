@@ -15,6 +15,8 @@ Komodo is a web application for managing servers, builds, deployments, and autom
 - [**Manage configuration**](./configuration/variables.md). Shared secrets with interpolation across all resources. Secrets are [encrypted at rest](./configuration/encryption.md).
 - [**Multi-user permissioning**](./configuration/permissioning.md). Give users access only to intended Resources. Supports [OIDC group mapping](./setup/authentication.mdx#oidc-group-mapping).
 
+It works well alongside [Cicada](https://mogh.tech/cicada/docs/intro) for delivering secrets and configuration files securely. Komodo can also [load its own configuration](./setup/advanced.mdx#config-files) directly from Cicada.
+
 There is no limit to the number of servers you can connect, and there never will be.
 
 ## Architecture

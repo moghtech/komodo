@@ -62,10 +62,11 @@ and passes it to compose with `--env-file`. The file starts with the line
 
 When the `environment` is empty, Komodo does not write an env file. If a file is at that path, Komodo gives it to compose. Komodo deletes the file only if it starts with the identifier line above. Files that Komodo wrote before v2.4 do not have the line, so such files must be deleted to stop their use, since compose still loads an `.env` file in the project directory automatically.
 
-`additional_env_files` are passed to compose with `--env-file` as well, before the Stack's own env file, which overrides them.
-Tracked ones (the default) are shown and compared by Komodo. Untracked ones (`track = false`) are only passed to compose,
-eg. a file which a `compose_cmd_wrapper` like `sops exec-file` provides.
-In Swarm mode, `docker stack deploy` takes the env files differently, see [Swarm Stacks](../swarm.md#stacks).
+`additional_env_files` are passed to compose with `--env-file` as well, before the Stack's own env file, which overrides them. Tracked files (the default) are shown by Komodo and compared for `DeployStackIfChanged`. Untracked files (`track = false`) are only passed to compose, eg. a file which a `compose_cmd_wrapper` like `sops exec-file` provides, or a [`.env` file mounted by Cicada](https://mogh.tech/cicada/docs/delivery/mounts#environment-file-mounts).
+
+:::info
+In Swarm mode, `docker stack deploy` passes the env files a bit differently, see [Swarm Stacks](../swarm.md#stacks).
+:::
 
 ### Run Stack Service
 

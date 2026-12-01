@@ -41,6 +41,7 @@ flowchart LR
     KEY_2 = "value_2"
     ```
   - `KEY_1` and `KEY_2` will be available for interpolation on all your resources, as if they were Variables set up in the UI.
+  - The config file can be [loaded directly from Cicada](/docs/setup/advanced#config-files) instead of a plaintext file on the host. This keeps the plaintext data entirely in memory.
 
 - **Mount a config file to Periphery agent**:
   - In the Komodo Periphery config file, you can also configure `secrets` using the same syntax as the Core config file.
