@@ -3,6 +3,7 @@ use std::{
   net::IpAddr,
   path::{Path, PathBuf},
   sync::OnceLock,
+  time::Duration,
 };
 
 use anyhow::{Context as _, anyhow};
@@ -199,7 +200,13 @@ impl Resolve<ExecuteArgs> for RunAction {
         // Keep this stage name as is, the UI will find the latest update log by matching the stage name
         "Execute Action",
         deno_run_command(&path, action.config.reload_deno_deps),
-        CommandOptions::default().cancel(cancel).env(&env),
+        // A cancelled Action is still killed at once: the grace to
+        // stop on SIGTERM ([CommandOptions::cancel_grace]) is for the
+        // steps of a deploy, which may have to clean up after them.
+        CommandOptions::default()
+          .cancel(cancel)
+          .cancel_grace(Duration::ZERO)
+          .env(&env),
       )
       .await;
 

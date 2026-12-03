@@ -529,8 +529,15 @@ pub async fn validate_cancel_build(
 ) -> anyhow::Result<()> {
   if let ExecuteRequest::CancelBuild(req) = request {
     let build = resource::get::<Build>(&req.build).await?;
+    let building = action_states()
+      .build
+      .get(&build.id)
+      .await
+      .and_then(|s| s.get().ok().map(|s| s.building))
+      .unwrap_or_default();
     validate_cancel_run(
       &ResourceTarget::Build(build.id),
+      building,
       &[Operation::RunBuild],
       Operation::CancelBuild,
       "Build",

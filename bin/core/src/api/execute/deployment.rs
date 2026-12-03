@@ -25,7 +25,10 @@ use uuid::Uuid;
 
 use crate::{
   helpers::{
-    cancel::{DeployCancels, cancel_deploy, validate_cancel_run},
+    cancel::{
+      DeployCancels, cancel_deploy, deploy_in_progress,
+      validate_cancel_run,
+    },
     channel::deployment_cancel_channel,
     periphery_client, registry_token,
     swarm::{swarm_deploy_request, swarm_request},
@@ -188,6 +191,7 @@ async fn deploy(
   let mut cancels = DeployCancels::subscribe(
     deployment_cancel_channel(),
     &deployment.id,
+    &update.id,
   );
 
   // get the action state for the deployment (or insert default).
@@ -347,8 +351,15 @@ pub async fn validate_cancel_deploy(
   if let ExecuteRequest::CancelDeploy(req) = request {
     let deployment =
       resource::get::<Deployment>(&req.deployment).await?;
+    let deploying = action_states()
+      .deployment
+      .get(&deployment.id)
+      .await
+      .and_then(|s| s.get().ok().map(|s| s.deploying))
+      .unwrap_or_default();
     validate_cancel_run(
       &ResourceTarget::Deployment(deployment.id),
+      deploying,
       &[Operation::Deploy],
       Operation::CancelDeploy,
       "Deploy",
@@ -384,16 +395,20 @@ impl Resolve<ExecuteArgs> for CancelDeploy {
     )
     .await?;
 
-    // make sure the deployment is deploying
-    if !action_states()
+    // Make sure the deployment is deploying, and find the deploy:
+    // the cancel is for that one only.
+    let deploying = action_states()
       .deployment
       .get(&deployment.id)
       .await
       .and_then(|s| s.get().ok().map(|s| s.deploying))
-      .unwrap_or_default()
-    {
+      .unwrap_or_default();
+    let Some(deploy) = deploying
+      .then(|| deploy_in_progress(&deployment.id))
+      .flatten()
+    else {
       return Err(anyhow!("Deployment is not deploying.").into());
-    }
+    };
 
     let mut update = update.clone();
 
@@ -405,12 +420,9 @@ impl Resolve<ExecuteArgs> for CancelDeploy {
 
     // The deploy finishes the Update with what came of the cancel,
     // once it is over.
-    let update = cancel_deploy(
-      deployment_cancel_channel(),
-      deployment.id,
-      &update,
-    )
-    .await?;
+    let update =
+      cancel_deploy(deployment_cancel_channel(), deploy, &update)
+        .await?;
 
     Ok(update)
   }

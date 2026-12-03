@@ -32,7 +32,10 @@ use reqwest::StatusCode;
 use crate::{
   api::write::WriteArgs,
   helpers::{
-    cancel::{DeployCancels, cancel_deploy, validate_cancel_run},
+    cancel::{
+      DeployCancels, cancel_deploy, deploy_in_progress,
+      validate_cancel_run,
+    },
     channel::stack_cancel_channel,
     mask::{SecretMasker, mask_logs},
     periphery_client,
@@ -43,7 +46,7 @@ use crate::{
   permission::get_check_permissions,
   resource,
   stack::{
-    StackRun, ensure_own_project,
+    StackRun, ensure_deploy_project, ensure_own_project,
     execute::{
       execute_compose, execute_compose_with_stack_and_server,
     },
@@ -146,6 +149,11 @@ impl Resolve<ExecuteArgs> for DeployStack {
       );
     }
 
+    // The deploy reaches the host by the project its config names
+    // now, which mustn't be another Stack's. Before the Stack is
+    // marked deploying, so a refused deploy leaves it as it was.
+    ensure_deploy_project(&stack).await?;
+
     let mut repo = if !stack.config.files_on_host
       && !stack.config.linked_repo.is_empty()
     {
@@ -158,8 +166,11 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
     // Subscribed before the stack is marked deploying (see
     // [DeployCancels::subscribe]).
-    let mut cancels =
-      DeployCancels::subscribe(stack_cancel_channel(), &stack.id);
+    let mut cancels = DeployCancels::subscribe(
+      stack_cancel_channel(),
+      &stack.id,
+      &update.id,
+    );
 
     // get the action state for the stack (or insert default).
     let action_state =
@@ -506,8 +517,15 @@ pub async fn validate_cancel_stack_deploy(
 ) -> anyhow::Result<()> {
   if let ExecuteRequest::CancelStackDeploy(req) = request {
     let stack = resource::get::<Stack>(&req.stack).await?;
+    let deploying = action_states()
+      .stack
+      .get(&stack.id)
+      .await
+      .and_then(|s| s.get().ok().map(|s| s.deploying))
+      .unwrap_or_default();
     validate_cancel_run(
       &ResourceTarget::Stack(stack.id),
+      deploying,
       // The deploy of the whole Stack (DeployStackIfChanged's too),
       // or of some of its services.
       &[Operation::DeployStack, Operation::DeployStackService],
@@ -545,16 +563,19 @@ impl Resolve<ExecuteArgs> for CancelStackDeploy {
     )
     .await?;
 
-    // make sure the stack is deploying
-    if !action_states()
+    // Make sure the stack is deploying, and find the deploy: the
+    // cancel is for that one only.
+    let deploying = action_states()
       .stack
       .get(&stack.id)
       .await
       .and_then(|s| s.get().ok().map(|s| s.deploying))
-      .unwrap_or_default()
-    {
+      .unwrap_or_default();
+    let Some(deploy) =
+      deploying.then(|| deploy_in_progress(&stack.id)).flatten()
+    else {
       return Err(anyhow!("Stack is not deploying.").into());
-    }
+    };
 
     let mut update = update.clone();
 
@@ -567,8 +588,7 @@ impl Resolve<ExecuteArgs> for CancelStackDeploy {
     // The deploy finishes the Update with what came of the cancel,
     // once it is over.
     let update =
-      cancel_deploy(stack_cancel_channel(), stack.id, &update)
-        .await?;
+      cancel_deploy(stack_cancel_channel(), deploy, &update).await?;
 
     Ok(update)
   }
@@ -643,6 +663,11 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
       PermissionLevel::Execute.into(),
     )
     .await?;
+
+    // Refused before anything runs, also when nothing changed: what
+    // it deploys goes to the project the config names now, which
+    // mustn't be another Stack's (as for DeployStack).
+    ensure_deploy_project(&stack).await?;
 
     RefreshStackCache {
       stack: stack.id.clone(),
@@ -1946,6 +1971,10 @@ impl Resolve<ExecuteArgs> for RunStackService {
         .status_code(StatusCode::BAD_REQUEST),
       );
     };
+
+    // The run joins the project the config names now (its network,
+    // its volumes), which mustn't be another Stack's.
+    ensure_deploy_project(&stack).await?;
 
     let mut repo = if !stack.config.files_on_host
       && !stack.config.linked_repo.is_empty()

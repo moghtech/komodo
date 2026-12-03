@@ -628,6 +628,12 @@ mod tests {
       parse_schedule_cron(ScheduleFormat::Cron, "0 0 0 * * jan")
         .is_err()
     );
+    // A weekday as the month: ran every day of January before
+    // croner v5.
+    assert!(
+      parse_schedule_cron(ScheduleFormat::Cron, "0 0 0 * mon *")
+        .is_err()
+    );
     assert!(
       parse_schedule_cron(ScheduleFormat::English, "").is_err()
     );

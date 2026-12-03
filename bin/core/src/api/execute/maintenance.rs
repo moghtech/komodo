@@ -1,4 +1,6 @@
-use std::{fmt::Write as _, sync::OnceLock, time::Duration};
+use std::{
+  ffi::OsString, fmt::Write as _, sync::OnceLock, time::Duration,
+};
 
 use anyhow::{Context, anyhow};
 use command::{CommandOptions, run_komodo_standard_command};
@@ -16,11 +18,12 @@ use komodo_client::{
   },
   entities::{
     SwarmOrServer,
+    config::DatabaseConfig,
     deployment::DeploymentState,
     server::{Server, ServerState},
     stack::StackState,
     swarm::{Swarm, SwarmState},
-    update::Update,
+    update::{Log, Update},
   },
 };
 use mogh_resolver::Resolve;
@@ -160,10 +163,10 @@ impl Resolve<ExecuteArgs> for BackupCoreDatabase {
 
     update_update(update.clone()).await?;
 
-    let res = run_komodo_standard_command(
-      "Backup Core Database",
-      "km database backup --yes",
-      CommandOptions::default(),
+    let res = run_backup(
+      BACKUP_COMMAND,
+      &core_config().database,
+      std::env::vars_os().collect(),
     )
     .await;
 
@@ -174,6 +177,109 @@ impl Resolve<ExecuteArgs> for BackupCoreDatabase {
 
     Ok(update)
   }
+}
+
+/// The backup BackupCoreDatabase runs: the `km` of Core's image.
+const BACKUP_COMMAND: &str = "km database backup --yes";
+
+/// Runs the backup `command` with Core's database settings
+/// ([km_database_env]) added to the environment it inherits
+/// (`inherited`, Core's own, collected: the process environment's
+/// iterator can't be held across the await).
+async fn run_backup(
+  command: &str,
+  database: &DatabaseConfig,
+  inherited: Vec<(OsString, OsString)>,
+) -> Log {
+  let env = km_database_env(database, inherited);
+  run_komodo_standard_command(
+    "Backup Core Database",
+    command,
+    CommandOptions::default().env(&env),
+  )
+  .await
+}
+
+/// The names km reads each database setting by: the current name
+/// first, then its `_FILE` form where km reads the setting from a
+/// file too, and the older `KOMODO_MONGO_` names.
+const KM_DATABASE_URI: &[&str] = &[
+  "KOMODO_DATABASE_URI",
+  "KOMODO_DATABASE_URI_FILE",
+  "KOMODO_MONGO_URI",
+  "KOMODO_MONGO_URI_FILE",
+];
+const KM_DATABASE_ADDRESS: &[&str] =
+  &["KOMODO_DATABASE_ADDRESS", "KOMODO_MONGO_ADDRESS"];
+const KM_DATABASE_USERNAME: &[&str] = &[
+  "KOMODO_DATABASE_USERNAME",
+  "KOMODO_DATABASE_USERNAME_FILE",
+  "KOMODO_MONGO_USERNAME",
+  "KOMODO_MONGO_USERNAME_FILE",
+];
+const KM_DATABASE_PASSWORD: &[&str] = &[
+  "KOMODO_DATABASE_PASSWORD",
+  "KOMODO_DATABASE_PASSWORD_FILE",
+  "KOMODO_MONGO_PASSWORD",
+  "KOMODO_MONGO_PASSWORD_FILE",
+];
+const KM_DATABASE_DB_NAME: &[&str] =
+  &["KOMODO_DATABASE_DB_NAME", "KOMODO_MONGO_DB_NAME"];
+
+/// Core's own database settings, as the variables the `km` it runs
+/// for a backup reads them from (`KOMODO_DATABASE_*`). The km of
+/// Core's image reads its config files from `/config` and the
+/// environment, never Core's config paths: with Core's database
+/// settings in a config file elsewhere (a `cicada://` source, a file
+/// mounted at another path), km would connect to its default
+/// `localhost:27017` without credentials, and every backup fail.
+///
+/// The values go into the command's environment only: the command
+/// line of the Update stays [BACKUP_COMMAND], and Core logs none of
+/// them. km's own output names the address, the username and the
+/// database name it backs up (a uri with its credentials redacted),
+/// never the password, as it does with the settings of core.env.
+///
+/// A setting which has a non-blank variable in the `inherited`
+/// environment, under any name km reads it by, is left out. Core
+/// read the same variable: the environment wins over the config
+/// files, a `_FILE` variable over the plain one, a current name over
+/// an older one, in Core and in km alike. Set again under its current
+/// name, km would warn of the older name next to it. A blank
+/// variable is no setting to Core, but km takes it as one: Core's
+/// value replaces it.
+///
+/// A `uri` is the whole connection ([database::init] takes it over
+/// the rest), so it goes without the address and the credentials,
+/// which km would not use either. Without one, they go with an empty
+/// uri, so a uri in km's own config files can't win over them. The
+/// database name goes in both cases.
+fn km_database_env(
+  database: &DatabaseConfig,
+  inherited: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(String, String)> {
+  let inherited = inherited.into_iter().collect::<Vec<_>>();
+  // km matches the names in any case, as Core does.
+  let set_already = |names: &[&str]| {
+    inherited.iter().any(|(name, value)| {
+      !value.to_string_lossy().trim().is_empty()
+        && names.iter().any(|known| {
+          name.to_string_lossy().eq_ignore_ascii_case(known)
+        })
+    })
+  };
+  let parts = database.uri.is_empty();
+  [
+    (true, KM_DATABASE_URI, &database.uri),
+    (parts, KM_DATABASE_ADDRESS, &database.address),
+    (parts, KM_DATABASE_USERNAME, &database.username),
+    (parts, KM_DATABASE_PASSWORD, &database.password),
+    (true, KM_DATABASE_DB_NAME, &database.db_name),
+  ]
+  .into_iter()
+  .filter(|(passed, names, _)| *passed && !set_already(names))
+  .map(|(_, names, value)| (names[0].to_string(), value.clone()))
+  .collect()
 }
 
 //
@@ -1340,5 +1446,215 @@ mod tests {
     );
     update.finalize();
     assert!(!update.success);
+  }
+
+  fn pair(name: &str, value: &str) -> (String, String) {
+    (name.to_string(), value.to_string())
+  }
+
+  /// The settings of the database Core uses, given as address and
+  /// credentials.
+  fn database_parts() -> DatabaseConfig {
+    DatabaseConfig {
+      address: String::from("mongo.internal:27017"),
+      username: String::from("backup-user-7f3a"),
+      password: String::from("backup-password-c41d"),
+      db_name: String::from("komodo_prod"),
+      ..Default::default()
+    }
+  }
+
+  /// The database settings the backup's `km` gets from Core: Core's
+  /// own, under the names km reads, unless the environment it
+  /// inherits gives km the same setting already.
+  #[test]
+  fn km_gets_cores_database_settings() {
+    let parts = database_parts();
+    let env = |inherited: &[(&str, &str)]| {
+      km_database_env(
+        &parts,
+        inherited.iter().map(|(name, value)| {
+          (OsString::from(name), OsString::from(value))
+        }),
+      )
+    };
+
+    // Nothing inherited: each setting, with an empty uri so that one
+    // in km's own config files can't win over the parts.
+    let all = [
+      pair("KOMODO_DATABASE_URI", ""),
+      pair("KOMODO_DATABASE_ADDRESS", "mongo.internal:27017"),
+      pair("KOMODO_DATABASE_USERNAME", "backup-user-7f3a"),
+      pair("KOMODO_DATABASE_PASSWORD", "backup-password-c41d"),
+      pair("KOMODO_DATABASE_DB_NAME", "komodo_prod"),
+    ];
+    assert_eq!(env(&[]), all);
+
+    // What km reads from the environment already is left out: a
+    // `_FILE` variable, an older name, a name in another case.
+    assert_eq!(
+      env(&[
+        ("KOMODO_DATABASE_PASSWORD_FILE", "/run/secrets/db"),
+        ("KOMODO_MONGO_USERNAME", "backup-user-7f3a"),
+        ("komodo_database_address", "mongo.internal:27017"),
+        ("KOMODO_MONGO_DB_NAME", "komodo_prod"),
+      ]),
+      [pair("KOMODO_DATABASE_URI", "")]
+    );
+
+    // A blank variable is no setting to Core (km takes it as one),
+    // and km reads no `_FILE` form of the address: Core's values go.
+    assert_eq!(
+      env(&[
+        ("KOMODO_DATABASE_PASSWORD", " "),
+        ("KOMODO_DATABASE_URI_FILE", ""),
+        ("KOMODO_DATABASE_ADDRESS_FILE", "/run/secrets/address"),
+      ]),
+      all
+    );
+
+    // A uri is the whole connection: it goes with the database name,
+    // without the address and credentials beside it.
+    let uri = DatabaseConfig {
+      uri: String::from(
+        "mongodb://backup-user-7f3a:backup-password-c41d@mongo.internal:27017",
+      ),
+      ..database_parts()
+    };
+    assert_eq!(
+      km_database_env(&uri, Vec::new()),
+      [
+        pair("KOMODO_DATABASE_URI", &uri.uri),
+        pair("KOMODO_DATABASE_DB_NAME", "komodo_prod"),
+      ]
+    );
+    // Unless the environment gave Core that uri.
+    assert_eq!(
+      km_database_env(
+        &uri,
+        [(
+          OsString::from("KOMODO_MONGO_URI"),
+          OsString::from(&uri.uri)
+        )]
+      ),
+      [pair("KOMODO_DATABASE_DB_NAME", "komodo_prod")]
+    );
+  }
+
+  /// The names are km's: each variable Core passes sets that database
+  /// setting of km's environment (`cli::Env`, which km reads with
+  /// envy: names in any case, the older names as aliases), and each
+  /// name Core counts as one km reads for a setting sets it in km. A
+  /// renamed variable on either side fails here, not in a backup.
+  #[test]
+  fn the_database_variables_are_the_ones_km_reads() {
+    use komodo_client::entities::config::cli::Env;
+    // As envy reads the environment: the names lowercased.
+    let km_reads = |vars: &[(String, String)]| -> Env {
+      serde_json::from_value(serde_json::Value::Object(
+        vars
+          .iter()
+          .map(|(name, value)| {
+            (
+              name.to_lowercase(),
+              serde_json::Value::from(value.as_str()),
+            )
+          })
+          .collect(),
+      ))
+      .unwrap()
+    };
+
+    let passed =
+      km_reads(&km_database_env(&database_parts(), Vec::new()));
+    assert_eq!(passed.komodo_database_uri.as_deref(), Some(""));
+    assert_eq!(
+      passed.komodo_database_address.as_deref(),
+      Some("mongo.internal:27017")
+    );
+    assert_eq!(
+      passed.komodo_database_username.as_deref(),
+      Some("backup-user-7f3a")
+    );
+    assert_eq!(
+      passed.komodo_database_password.as_deref(),
+      Some("backup-password-c41d")
+    );
+    assert_eq!(
+      passed.komodo_database_db_name.as_deref(),
+      Some("komodo_prod")
+    );
+
+    // Whether km's environment holds the setting.
+    type Holds = fn(&Env) -> bool;
+    let settings: [(&[&str], Holds); 5] = [
+      (KM_DATABASE_URI, |env| {
+        env.komodo_database_uri.is_some()
+          || env.komodo_database_uri_file.is_some()
+      }),
+      (KM_DATABASE_ADDRESS, |env| {
+        env.komodo_database_address.is_some()
+      }),
+      (KM_DATABASE_USERNAME, |env| {
+        env.komodo_database_username.is_some()
+          || env.komodo_database_username_file.is_some()
+      }),
+      (KM_DATABASE_PASSWORD, |env| {
+        env.komodo_database_password.is_some()
+          || env.komodo_database_password_file.is_some()
+      }),
+      (KM_DATABASE_DB_NAME, |env| {
+        env.komodo_database_db_name.is_some()
+      }),
+    ];
+    for (names, holds) in settings {
+      for name in names {
+        assert!(
+          holds(&km_reads(&[pair(name, "x")])),
+          "{name} sets no such database setting of km"
+        );
+      }
+    }
+  }
+
+  /// The backup command runs with Core's database settings in its
+  /// environment, and Core puts none of them into the log the Update
+  /// keeps: a stand-in for km writes the variables it got to a file,
+  /// and prints nothing.
+  #[tokio::test]
+  async fn the_backup_gets_the_settings_in_its_environment_only() {
+    let dir = std::env::temp_dir()
+      .join(format!("komodo-backup-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("km.env");
+    let command = format!(
+      "sh -c 'env | grep ^KOMODO_DATABASE_ > \"$0\"' {}",
+      file.display()
+    );
+
+    let log =
+      run_backup(&command, &database_parts(), Vec::new()).await;
+    let got = std::fs::read_to_string(&file).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for line in [
+      "KOMODO_DATABASE_URI=",
+      "KOMODO_DATABASE_ADDRESS=mongo.internal:27017",
+      "KOMODO_DATABASE_USERNAME=backup-user-7f3a",
+      "KOMODO_DATABASE_PASSWORD=backup-password-c41d",
+      "KOMODO_DATABASE_DB_NAME=komodo_prod",
+    ] {
+      assert!(
+        got.lines().any(|got| got == line),
+        "{line} is not in the backup's environment"
+      );
+    }
+    assert!(log.success, "{}", log.stderr);
+    assert_eq!(log.command, command);
+    let logged = serde_json::to_string(&log).unwrap();
+    for setting in ["backup-user-7f3a", "backup-password-c41d"] {
+      assert!(!logged.contains(setting), "{setting} is logged");
+    }
   }
 }

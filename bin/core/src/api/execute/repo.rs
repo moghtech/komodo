@@ -556,8 +556,15 @@ pub async fn validate_cancel_repo_build(
 ) -> anyhow::Result<()> {
   if let ExecuteRequest::CancelRepoBuild(req) = request {
     let repo = resource::get::<Repo>(&req.repo).await?;
+    let building = action_states()
+      .repo
+      .get(&repo.id)
+      .await
+      .and_then(|s| s.get().ok().map(|s| s.building))
+      .unwrap_or_default();
     validate_cancel_run(
       &ResourceTarget::Repo(repo.id),
+      building,
       &[Operation::BuildRepo],
       Operation::CancelRepoBuild,
       "Repo build",
