@@ -3340,7 +3340,8 @@ export interface StackInfo {
      * This is updated whenever Komodo successfully deploys the stack
      * (a deploy of only some services updates those services and the
      * ones they depend on), and when a destroy of some services takes
-     * down ones which were removed from its files (dropped).
+     * down ones which were removed from its files (dropped; an empty
+     * list once none is left). Null until a deploy succeeds.
      */
     deployed_services?: StackServiceNames[];
     /**
@@ -5496,6 +5497,16 @@ export interface StackService {
     state: StackServiceState;
     /** The service image digests */
     image_digests?: ImageDigest[];
+    /**
+     * Whether the latest files declare the service, but no deploy of
+     * the Stack brought it up (eg. it was just added to the files, or
+     * is of an inactive profile). Such a service is listed without
+     * counting for the state of the Stack, shows no image update, and
+     * auto update doesn't deploy it: Komodo's deploys don't touch it.
+     * False for the services of a Stack Komodo never deployed (eg. an
+     * imported one), which are all taken as deployed.
+     */
+    not_deployed?: boolean;
 }
 export type ListAllStackServicesResponse = StackService[];
 /** An api key used to authenticate requests via request headers. */
@@ -6901,8 +6912,9 @@ export interface CancelBuild {
  * Only does anything if the Deployment is `deploying` when called.
  * Response: [Update]
  *
- * The step the deploy is on is stopped (its process is killed), and
- * the steps after it don't run. What it did until then stays as it
+ * The step the deploy is on is stopped: its processes get `SIGTERM`,
+ * and `SIGKILL` after 10 seconds if they still run. The steps after
+ * it don't run. What it did until then stays as it
  * is: a deploy cancelled during the image pull leaves the running
  * container as it is, one cancelled while that container is stopped
  * and removed leaves the Deployment without a running one. The
@@ -6944,10 +6956,29 @@ export interface CancelRepoBuild {
  * Only does anything if the stack is `deploying` when called.
  * Response: [Update]
  *
- * The step the deploy is on is stopped (its process is killed), and
- * the steps after it don't run. What it did until then stays as it
- * is: a deploy cancelled during the image pull changed nothing, one
- * cancelled during `docker compose up` leaves the services it got to.
+ * The step the deploy is on is stopped: its processes get `SIGTERM`,
+ * and `SIGKILL` after 10 seconds if they still run. The steps after
+ * it don't run. Nothing is rolled back:
+ * - Cancelled during the pre deploy command, `docker compose build`
+ * or `pull`, the running services are left as they are.
+ * - Cancelled during `docker compose up`, services can be left
+ * down. Compose replaces the changed services one by one (stops
+ * and removes each old container) before it starts them: one it
+ * created or replaced but did not start yet is left with a new
+ * container which does not run, the one it was replacing with its
+ * old container stopped, and one it did not get to keeps its old
+ * container. Compose leaves the new container of the one it was
+ * replacing under a temporary name (`<id>_<container name>`),
+ * which the deploy removes, so that the next deploy brings the
+ * service up under its own name. With `destroy_before_deploy`,
+ * the services are down already when `docker compose up` starts.
+ * - Cancelled during the post deploy command, the services run the
+ * new version and are recorded as deployed. The deploy still ends
+ * as cancelled.
+ * - In Swarm mode, cancelled while the old stack is removed (with
+ * `destroy_before_deploy`, or when the project name changed), the
+ * stack is left removed.
+ *
  * The deploy's Update shows the steps which ran.
  *
  * The Update of the cancel completes once the deploy is over (the
@@ -10783,14 +10814,20 @@ export interface ListTerminals {
 export interface ListUpdates {
     /**
      * An optional mongo query to filter the updates.
+     * The texts of an update (its tomls, and each log's command and
+     * output) are stored encrypted, so no query matches on them, an
+     * admin's included: filter on eg. `operation`, `target`, `status`,
+     * `logs.stage` or `logs.success`, then read the texts of the
+     * updates found with [GetUpdate].
      * For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
      * `$regex`, `$elemMatch`): operators evaluating expressions
      * (`$expr`, `$where`, `$function`...) are refused with `400`. Nor
-     * may it name the texts of the updates, which [GetUpdate] masks for
-     * users without Write (`prev_toml`, `current_toml`, the `logs` as a
-     * whole, a log's `command`, `stdout` or `stderr`): the logs can be
-     * matched on `logs.stage`, `logs.success`, `logs.start_ts` and
-     * `logs.end_ts` (also inside `$elemMatch`).
+     * may it name the texts, which [GetUpdate] masks for users without
+     * Write (`prev_toml`, `current_toml`, `sealed` where they are
+     * stored encrypted, the `logs` as a whole, a log's `command`,
+     * `stdout` or `stderr`): the logs can be matched on `logs.stage`,
+     * `logs.success`, `logs.start_ts` and `logs.end_ts` (also inside
+     * `$elemMatch`).
      */
     query?: MongoDocument;
     /**

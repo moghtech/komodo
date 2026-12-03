@@ -38,6 +38,26 @@ export function batchPermissionRefusal(
     : undefined;
 }
 
+/** Why a selected resource which Core no longer lists is refused. */
+export const BATCH_NOT_FOUND = "Not found: deleted or renamed.";
+
+/**
+ * The selected resources (by name) which Core's answer to a list of
+ * exactly those (`listed`, its names) lacks: deleted or renamed since
+ * they were selected. The selection is kept by name and outlives its
+ * rows, which the table can no longer untick, so the dialog refuses
+ * them for its Deselect button to drop them, rather than waiting for
+ * their preview forever. None until the list answered.
+ */
+export function batchNotFound(
+  selected: string[],
+  listed: string[] | undefined,
+) {
+  if (!listed) return [];
+  const found = new Set(listed);
+  return selected.filter((name) => !found.has(name));
+}
+
 /**
  * The selected resources whose request failed, of
  * `Promise.allSettled` over them: they stay selected after a batch

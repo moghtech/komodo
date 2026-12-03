@@ -11,9 +11,9 @@ import { ICONS } from "@/lib/icons";
 import { ConfirmButton } from "mogh_ui";
 import { useFullResourceSync } from ".";
 import { useResourceSyncTabsView } from "./hooks";
-import { resourceSyncNoChanges } from "@/lib/utils";
 import {
-  fileContentsEmpty,
+  syncCommitPreview,
+  syncCommitView,
   syncExecuteView,
   syncFilesHidden,
 } from "@/lib/sync";
@@ -125,6 +125,28 @@ function EmptyDeleteRefused({ error }: { error?: string }) {
   );
 }
 
+/**
+ * In place of "Commit Changes" for a commit Core would refuse (eg. a
+ * first resource path which isn't a `.toml` file): why.
+ */
+function CommitRefused({ reason }: { reason: string }) {
+  return (
+    <Stack gap={4} maw={360}>
+      <Button
+        justify="space-between"
+        w={190}
+        rightSection={<ICONS.Commit size="1rem" />}
+        disabled
+      >
+        Commit Changes
+      </Button>
+      <Text c="red" fz="xs" lineClamp={5}>
+        {reason}
+      </Text>
+    </Stack>
+  );
+}
+
 export function CommitSync({ id }: { id: string }) {
   const { mutateAsync: commit, isPending } = useWrite("CommitSync");
   const sync = useFullResourceSync(id);
@@ -135,17 +157,21 @@ export function CommitSync({ id }: { id: string }) {
     return null;
   }
 
-  const freshSync =
-    !sync.config?.files_on_host &&
-    fileContentsEmpty(sync.config?.file_contents) &&
-    !sync.config?.repo &&
-    !sync.config?.linked_repo;
+  // The commit rules of Core (`commit_resource_path`), as the batch
+  // Commit Sync tells them (lib/sync.ts): a button which Core answers
+  // with a refusal shows why instead.
+  const preview = syncCommitPreview(sync);
+  const commitView = syncCommitView(preview);
 
-  if (!freshSync && (!sync.config?.managed || resourceSyncNoChanges(sync))) {
+  if (commitView === "none") {
     return null;
   }
 
-  if (freshSync) {
+  if (commitView === "refused") {
+    return <CommitRefused reason={preview.refused!} />;
+  }
+
+  if (commitView === "first") {
     return (
       <ConfirmButton
         icon={<ICONS.Commit size="1rem" />}

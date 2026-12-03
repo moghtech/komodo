@@ -1,3 +1,4 @@
+import { BATCH_NOT_FOUND, batchNotFound } from "@/lib/batch";
 import { useRead } from "@/lib/hooks";
 import { SyncCommitPreview, syncCommitPreview } from "@/lib/sync";
 import { Text } from "@mantine/core";
@@ -6,7 +7,8 @@ import { Text } from "@mantine/core";
  * What committing to each of these syncs (by name) would do, for the
  * batch "Commit Sync": the batch sent it to every selected sync, and
  * Core refused the ones not in managed mode with a toast which didn't
- * say which. A sync's preview is undefined until it is known.
+ * say which. A sync's preview is undefined until it is known; one Core
+ * no longer lists is refused ([batchNotFound]).
  */
 export function useSyncCommitPreviews(names: string[] | undefined) {
   const { data: syncs } = useRead(
@@ -19,6 +21,14 @@ export function useSyncCommitPreviews(names: string[] | undefined) {
   const previews: Record<string, SyncCommitPreview | undefined> = {};
   for (const sync of syncs ?? []) {
     previews[sync.name] = syncCommitPreview(sync);
+  }
+  // Deleted or renamed since selected: refused for Deselect to drop it,
+  // it would wait for its changes forever.
+  for (const name of batchNotFound(
+    names,
+    syncs?.map((sync) => sync.name),
+  )) {
+    previews[name] = { changes: 0, first: false, refused: BATCH_NOT_FOUND };
   }
   return previews;
 }

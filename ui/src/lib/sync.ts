@@ -164,7 +164,8 @@ export interface SyncCommitPreview {
   /** A fresh sync taking its first commit: it writes everything the
    * sync includes. */
   first: boolean;
-  /** Why Core refuses the commit, if so. */
+  /** Why the commit is refused, if so: by Core, or here when the
+   * pending changes couldn't be computed. */
   refused?: string;
 }
 
@@ -181,9 +182,10 @@ function pathExtension(path: string) {
  * its `commit_resource_path` does: a sync not in managed mode (unless
  * it is a fresh one defined in the UI, no source and its contents
  * declaring nothing, which takes its first commit), and a files on
- * host / git sync whose first resource path isn't a `.toml` file. Read
- * from the config as a user with Write gets it: Core asks Write for
- * the commit first, and masks the contents for the others.
+ * host / git sync whose first resource path isn't a `.toml` file. Also
+ * refused here: a sync whose last refresh failed, see below. Read from
+ * the config as a user with Write gets it: Core asks Write for the
+ * commit first, and masks the contents for the others.
  */
 export function syncCommitPreview(sync: Types.ResourceSync): SyncCommitPreview {
   const config = sync.config;
@@ -194,17 +196,50 @@ export function syncCommitPreview(sync: Types.ResourceSync): SyncCommitPreview {
     (sync.info?.resource_updates?.length ?? 0) +
     (sync.info?.variable_updates?.length ?? 0) +
     (sync.info?.user_group_updates?.length ?? 0);
+  // A refresh which failed (files which can't be read or parsed, or a
+  // deleting sync whose files declare nothing) stores why in
+  // `pending_error` and empties the change lists, so `changes` reads 0
+  // while Core commits all the same: it rewrites the file with every
+  // resource the sync includes, over what it couldn't read. The Sync's
+  // own page offers no commit then. A fresh sync's first commit is that
+  // rewrite on purpose: its contents declare nothing, which is the
+  // refresh's error for a managed one.
+  const refreshFailed =
+    !!sync.info?.pending_error || !!sync.info?.remote_errors?.length;
   const refused = () => {
     if (!config?.managed && !first) {
       return "It isn't in managed mode, so Core refuses to commit to it (enable 'Managed' on the sync).";
     }
-    if (!fileBased) return undefined;
-    const path = config?.resource_path?.[0];
-    if (!path) return "It has no resource path to commit to.";
-    if (pathExtension(path) !== "toml") {
-      return "Its first resource path isn't a '.toml' file, so Core refuses to commit to it.";
+    if (fileBased) {
+      const path = config?.resource_path?.[0];
+      if (!path) return "It has no resource path to commit to.";
+      if (pathExtension(path) !== "toml") {
+        return "Its first resource path isn't a '.toml' file, so Core refuses to commit to it.";
+      }
+    }
+    if (refreshFailed && !first) {
+      return "Its pending changes couldn't be read (see its page): a commit would rewrite its file with the resources it includes.";
     }
     return undefined;
   };
   return { changes, first, refused: refused() };
+}
+
+/**
+ * What the Commit view of a sync's page shows, from its
+ * [syncCommitPreview], the rules the batch Commit Sync tells too:
+ * "none" with nothing to commit (a fresh sync's first commit aside),
+ * "refused" for a commit Core would refuse (the reason in place of the
+ * button, eg. a first resource path which isn't a `.toml` file), else
+ * the button: "first" for a fresh sync's first commit, "commit" for
+ * the others, which take the typed name confirm.
+ */
+export function syncCommitView({
+  changes,
+  first,
+  refused,
+}: SyncCommitPreview): "none" | "refused" | "first" | "commit" {
+  if (!first && !changes) return "none";
+  if (refused) return "refused";
+  return first ? "first" : "commit";
 }

@@ -3,7 +3,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  BATCH_NOT_FOUND,
   batchFailed,
+  batchNotFound,
   batchPermissionNeeded,
   batchPermissionRefusal,
 } from "./batch.ts";
@@ -53,4 +55,17 @@ test("the failed requests of a batch, by resource", () => {
   assert.deepEqual(batchFailed(["a", "b"], [ok, ok]), []);
   assert.deepEqual(batchFailed(["a", "b"], [failed, failed]), ["a", "b"]);
   assert.deepEqual(batchFailed([], []), []);
+});
+
+// The selection is kept by name and outlives its rows: a resource
+// deleted or renamed since it was selected is missing from Core's list
+// of the selected names, and only the Deselect button can drop it.
+test("the selected resources Core no longer lists are not found", () => {
+  // Not answered yet: nothing is known to be missing.
+  assert.deepEqual(batchNotFound(["a", "b"], undefined), []);
+  assert.deepEqual(batchNotFound(["a", "b", "c"], ["c", "a"]), ["b"]);
+  assert.deepEqual(batchNotFound(["a"], []), ["a"]);
+  assert.deepEqual(batchNotFound(["a", "b"], ["a", "b"]), []);
+  assert.deepEqual(batchNotFound([], ["a"]), []);
+  assert.match(BATCH_NOT_FOUND, /deleted or renamed/);
 });

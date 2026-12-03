@@ -201,8 +201,15 @@ function BatchExecutionsModal({
     }
   };
 
-  const deselectRefused = () =>
-    setSelected(selected.filter((name) => !preview.refused.includes(name)));
+  // Also offered when every selected one is refused: a resource deleted
+  // or renamed since it was selected has no row left in the table to
+  // untick it with, so this is the one way to drop it. With nothing left
+  // to run on, the dialog closes.
+  const deselectRefused = () => {
+    const rest = selected.filter((name) => !preview.refused.includes(name));
+    setSelected(rest);
+    if (!rest.length) onClose();
+  };
 
   return (
     <BatchConfirmModal
@@ -243,19 +250,18 @@ function BatchExecutionsModal({
         }
       }}
     >
-      {!!preview.refused.length &&
-        (preview.refused.length === selected.length ? (
-          <Text c="red">This can't run on any of the selected.</Text>
-        ) : (
-          <Group gap="sm" wrap="nowrap" align="start">
-            <Text c="red" flex={1}>
-              Deselect {preview.refused.join(", ")} to continue with the others.
-            </Text>
-            <Button size="compact-sm" onClick={deselectRefused}>
-              Deselect
-            </Button>
-          </Group>
-        ))}
+      {!!preview.refused.length && (
+        <Group gap="sm" wrap="nowrap" align="start">
+          <Text c="red" flex={1}>
+            {preview.refused.length === selected.length
+              ? "This can't run on any of the selected."
+              : `Deselect ${preview.refused.join(", ")} to continue with the others.`}
+          </Text>
+          <Button size="compact-sm" onClick={deselectRefused}>
+            Deselect
+          </Button>
+        </Group>
+      )}
     </BatchConfirmModal>
   );
 }

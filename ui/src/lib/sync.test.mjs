@@ -7,6 +7,7 @@ import {
   fileContentsEmpty,
   syncExecuteView,
   syncCommitPreview,
+  syncCommitView,
   syncFilesDeclareNothing,
   syncFilesHidden,
   syncRunPreview,
@@ -276,4 +277,97 @@ test("a commit writes the pending changes", () => {
       .changes,
     0,
   );
+});
+
+// A refresh which failed stores why in `pending_error` and empties the
+// change lists (Core's `refresh_sync_pending`), while CommitSync still
+// rewrites the file with every resource the sync includes.
+test("a commit is refused while the pending changes couldn't be read", () => {
+  const failed = (config, info) =>
+    syncCommitPreview(sync({ managed: true, ...config }, info));
+  const unreadable = /pending changes couldn't be read/;
+  // A UI defined sync whose contents don't parse.
+  const parse = { pending_error: "failed to parse resource file contents" };
+  assert.match(
+    failed({ file_contents: "[[stack]\nname = 'web'" }, parse).refused,
+    unreadable,
+  );
+  // A files on host sync with a broken file: its read errors too.
+  const host = { files_on_host: true, resource_path: ["sync.toml"] };
+  assert.match(
+    failed(host, {
+      remote_errors: [{ path: "sync.toml", contents: "parse error" }],
+      pending_error: "Remote resources have errors. Cannot compute diffs.",
+    }).refused,
+    unreadable,
+  );
+  assert.match(
+    failed(host, { remote_errors: [{ path: "sync.toml", contents: "x" }] })
+      .refused,
+    unreadable,
+  );
+  // A git sync whose file declares nothing (the empty delete refusal).
+  const emptied = { pending_error: "The delete pass is refused" };
+  assert.match(
+    failed({ repo: "org/infra", resource_path: ["sync.toml"] }, emptied)
+      .refused,
+    unreadable,
+  );
+  // Core's own refusals come first.
+  assert.match(
+    failed({ repo: "org/infra", resource_path: [] }, emptied).refused,
+    /no resource path/,
+  );
+  assert.match(
+    syncCommitPreview(
+      sync({ managed: false, file_contents: "[[stack]]" }, emptied),
+    ).refused,
+    /managed mode/,
+  );
+  // A fresh sync's first commit writes what its empty contents don't
+  // declare: the empty delete refusal of a managed one doesn't stop it.
+  const fresh = failed({ file_contents: "# nothing yet\n" }, emptied);
+  assert.equal(fresh.first, true);
+  assert.equal(fresh.refused, undefined);
+  // A refresh which went through: no refusal.
+  assert.equal(failed(host, { pending_error: "" }).refused, undefined);
+  assert.equal(failed(host, { remote_errors: [] }).refused, undefined);
+});
+
+// The Commit view of a sync's page takes the rules of the batch Commit
+// Sync (`syncCommitPreview`): its own copy didn't know the `.toml` path
+// rule, and showed a button Core answered with a 400.
+test("the Commit view of a sync", () => {
+  const view = (config, info) =>
+    syncCommitView(syncCommitPreview(sync(config, info)));
+  const changed = {
+    resource_updates: [
+      {
+        target: { type: "Stack", id: "1" },
+        data: { type: "Update", data: { current: "", proposed: "" } },
+      },
+    ],
+  };
+  const ui = { managed: true, file_contents: "[[stack]]\nname = 'web'" };
+  // Nothing to commit.
+  assert.equal(view(ui, {}), "none");
+  // The typed name confirm.
+  assert.equal(view(ui, changed), "commit");
+  // A git sync reading a folder: Core refuses the commit (400).
+  const git = { managed: true, repo: "org/infra" };
+  assert.equal(
+    view({ ...git, resource_path: ["resources"] }, changed),
+    "refused",
+  );
+  assert.equal(
+    view({ ...git, resource_path: ["sync.toml"] }, changed),
+    "commit",
+  );
+  // Not managed: Core refuses (409).
+  assert.equal(view({ ...ui, managed: false }, changed), "refused");
+  // A fresh sync's first commit: the two click confirm.
+  assert.equal(view({ managed: true, file_contents: "" }, changed), "first");
+  assert.equal(view({ file_contents: "# nothing yet" }, {}), "first");
+  // A refresh which failed leaves nothing to count: nothing to commit.
+  assert.equal(view(ui, { pending_error: "failed to parse" }), "none");
 });

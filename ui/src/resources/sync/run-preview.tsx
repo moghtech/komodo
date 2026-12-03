@@ -1,3 +1,4 @@
+import { BATCH_NOT_FOUND, batchNotFound } from "@/lib/batch";
 import {
   readQueryOptions,
   useIsAuthenticated,
@@ -13,7 +14,7 @@ import { Types } from "komodo_client";
  * What running each of these syncs (by name) would do, for the batch
  * "Run Sync": the batch ran them without the pending view or the
  * Execute guard. `blocked` until each is known, and when any is
- * refused.
+ * refused (also one Core no longer lists, [batchNotFound]).
  */
 export function useSyncRunPreviews(names: string[] | undefined) {
   const admin = useUser().data?.admin;
@@ -55,6 +56,20 @@ export function useSyncRunPreviews(names: string[] | undefined) {
     }
     previews[sync.name] = syncRunPreview(sync, filesHidden);
   });
+  // Deleted or renamed since selected: refused for Deselect to drop it,
+  // it would wait for its changes forever.
+  for (const name of batchNotFound(
+    names,
+    syncs?.map((sync) => sync.name),
+  )) {
+    previews[name] = {
+      creates: 0,
+      updates: 0,
+      deletes: 0,
+      deploys: 0,
+      refused: BATCH_NOT_FOUND,
+    };
+  }
   const refused = names.filter((name) => previews[name]?.refused);
   return {
     previews,
