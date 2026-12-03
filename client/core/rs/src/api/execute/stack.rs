@@ -232,10 +232,29 @@ pub fn cancel_stack_deploy() {}
 /// Only does anything if the stack is `deploying` when called.
 /// Response: [Update]
 ///
-/// The step the deploy is on is stopped (its process is killed), and
-/// the steps after it don't run. What it did until then stays as it
-/// is: a deploy cancelled during the image pull changed nothing, one
-/// cancelled during `docker compose up` leaves the services it got to.
+/// The step the deploy is on is stopped: its processes get `SIGTERM`,
+/// and `SIGKILL` after 10 seconds if they still run. The steps after
+/// it don't run. Nothing is rolled back:
+/// - Cancelled during the pre deploy command, `docker compose build`
+///   or `pull`, the running services are left as they are.
+/// - Cancelled during `docker compose up`, services can be left
+///   down. Compose replaces the changed services one by one (stops
+///   and removes each old container) before it starts them: one it
+///   created or replaced but did not start yet is left with a new
+///   container which does not run, the one it was replacing with its
+///   old container stopped, and one it did not get to keeps its old
+///   container. Compose leaves the new container of the one it was
+///   replacing under a temporary name (`<id>_<container name>`),
+///   which the deploy removes, so that the next deploy brings the
+///   service up under its own name. With `destroy_before_deploy`,
+///   the services are down already when `docker compose up` starts.
+/// - Cancelled during the post deploy command, the services run the
+///   new version and are recorded as deployed. The deploy still ends
+///   as cancelled.
+/// - In Swarm mode, cancelled while the old stack is removed (with
+///   `destroy_before_deploy`, or when the project name changed), the
+///   stack is left removed.
+///
 /// The deploy's Update shows the steps which ran.
 ///
 /// The Update of the cancel completes once the deploy is over (the

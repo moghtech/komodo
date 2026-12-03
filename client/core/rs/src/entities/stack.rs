@@ -310,7 +310,8 @@ pub struct StackInfo {
   /// This is updated whenever Komodo successfully deploys the stack
   /// (a deploy of only some services updates those services and the
   /// ones they depend on), and when a destroy of some services takes
-  /// down ones which were removed from its files (dropped).
+  /// down ones which were removed from its files (dropped; an empty
+  /// list once none is left). Null until a deploy succeeds.
   pub deployed_services: Option<Vec<StackServiceNames>>,
   /// The output of `docker compose config`.
   /// This is updated whenever Komodo successfully deploys the stack.
@@ -920,6 +921,15 @@ pub struct StackService {
   pub state: StackServiceState,
   /// The service image digests
   pub image_digests: Option<Vec<ImageDigest>>,
+  /// Whether the latest files declare the service, but no deploy of
+  /// the Stack brought it up (eg. it was just added to the files, or
+  /// is of an inactive profile). Such a service is listed without
+  /// counting for the state of the Stack, shows no image update, and
+  /// auto update doesn't deploy it: Komodo's deploys don't touch it.
+  /// False for the services of a Stack Komodo never deployed (eg. an
+  /// imported one), which are all taken as deployed.
+  #[serde(default)]
+  pub not_deployed: bool,
 }
 
 /// Combined state options for

@@ -72,14 +72,20 @@ pub fn list_updates() {}
 #[error(mogh_error::Error)]
 pub struct ListUpdates {
   /// An optional mongo query to filter the updates.
+  /// The texts of an update (its tomls, and each log's command and
+  /// output) are stored encrypted, so no query matches on them, an
+  /// admin's included: filter on eg. `operation`, `target`, `status`,
+  /// `logs.stage` or `logs.success`, then read the texts of the
+  /// updates found with [GetUpdate].
   /// For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
   /// `$regex`, `$elemMatch`): operators evaluating expressions
   /// (`$expr`, `$where`, `$function`...) are refused with `400`. Nor
-  /// may it name the texts of the updates, which [GetUpdate] masks for
-  /// users without Write (`prev_toml`, `current_toml`, the `logs` as a
-  /// whole, a log's `command`, `stdout` or `stderr`): the logs can be
-  /// matched on `logs.stage`, `logs.success`, `logs.start_ts` and
-  /// `logs.end_ts` (also inside `$elemMatch`).
+  /// may it name the texts, which [GetUpdate] masks for users without
+  /// Write (`prev_toml`, `current_toml`, `sealed` where they are
+  /// stored encrypted, the `logs` as a whole, a log's `command`,
+  /// `stdout` or `stderr`): the logs can be matched on `logs.stage`,
+  /// `logs.success`, `logs.start_ts` and `logs.end_ts` (also inside
+  /// `$elemMatch`).
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<serde_json::Value>))]
   pub query: Option<MongoDocument>,
   /// Page of updates. Default is 0, which is the most recent data.

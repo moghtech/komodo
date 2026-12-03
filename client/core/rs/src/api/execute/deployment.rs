@@ -110,8 +110,9 @@ pub fn cancel_deploy() {}
 /// Only does anything if the Deployment is `deploying` when called.
 /// Response: [Update]
 ///
-/// The step the deploy is on is stopped (its process is killed), and
-/// the steps after it don't run. What it did until then stays as it
+/// The step the deploy is on is stopped: its processes get `SIGTERM`,
+/// and `SIGKILL` after 10 seconds if they still run. The steps after
+/// it don't run. What it did until then stays as it
 /// is: a deploy cancelled during the image pull leaves the running
 /// container as it is, one cancelled while that container is stopped
 /// and removed leaves the Deployment without a running one. The
