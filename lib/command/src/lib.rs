@@ -217,13 +217,16 @@ pub async fn run_shell_command(
 ///
 /// With a `timeout` and/or `cancel` token, the child is spawned in its own
 /// process group (via `process_group(0)`, so the child's pid is also its
-/// process group id). If the timeout elapses or the token is cancelled
-/// before the command finishes, the entire process group is killed with
-/// `SIGKILL` — not just the direct child — so any descendants the command
-/// spawned (e.g. processes started by a `sh -c` wrapper) are torn down too.
+/// process group id). If the timeout elapses before the command finishes,
+/// the entire process group is killed with `SIGKILL` — not just the direct
+/// child — so any descendants the command spawned (e.g. processes started
+/// by a `sh -c` wrapper) are torn down too. If the token is cancelled, the
+/// group gets `SIGTERM` first, and `SIGKILL` once the command exited and
+/// its output closed, or at the latest after its `cancel_grace`
+/// ([CommandOptions::cancel_grace]): as `docker stop` stops a container.
 /// `kill_on_drop(true)` remains set as a backstop to reap the direct child.
-/// A killed command fails with what it printed until then, the reason
-/// it was killed appended to its stderr. A command whose token is
+/// A stopped command fails with what it printed until then, the reason
+/// it was stopped appended to its stderr. A command whose token is
 /// cancelled already isn't started: it fails the same way, having
 /// printed nothing.
 async fn run_command(
@@ -234,6 +237,7 @@ async fn run_command(
     path,
     timeout,
     cancel,
+    cancel_grace,
     stdin,
     env,
   } = options;
@@ -342,18 +346,12 @@ async fn run_command(
   // after, so neither result is lost when a control fires in between.
   let mut status = None;
   let mut output = None;
-  let killed_reason = loop {
+  let cancelled = loop {
     tokio::select! {
       res = &mut wait, if status.is_none() => status = Some(res),
       res = &mut reads, if output.is_none() => output = Some(res),
-      _ = &mut on_timeout => break format!(
-        "Command timed out after {:.1}s (process group killed)",
-        // `timeout` is `Some` here, since `on_timeout` only fires when set.
-        timeout.map(|t| t.as_secs_f64()).unwrap_or_default(),
-      ),
-      _ = &mut on_cancel => {
-        break "Command cancelled (process group killed)".to_string()
-      }
+      _ = &mut on_timeout => break false,
+      _ = &mut on_cancel => break true,
     }
     match (status.take(), output.take()) {
       (Some(Ok(status)), Some((stdout, stderr))) => {
@@ -368,7 +366,48 @@ async fn run_command(
     }
   };
 
-  kill_process_group(pid);
+  let killed_reason = if !cancelled {
+    signal_process_group(pid, libc::SIGKILL);
+    format!(
+      "Command timed out after {:.1}s (process group killed)",
+      // `timeout` is `Some` here, since `on_timeout` only fires when set.
+      timeout.map(|t| t.as_secs_f64()).unwrap_or_default(),
+    )
+  } else if cancel_grace.is_zero() {
+    signal_process_group(pid, libc::SIGKILL);
+    String::from("Command cancelled (process group killed)")
+  } else {
+    // The command gets the grace to stop on `SIGTERM` (eg. a script
+    // cleaning up, a `docker run` passing it on to its container):
+    // until its process exited and its output closed, which also
+    // waits for the processes it started which still write there.
+    // The reads go on meanwhile, so one with much to print doesn't
+    // block on a full pipe.
+    signal_process_group(pid, libc::SIGTERM);
+    let stopped = tokio::time::timeout(cancel_grace, async {
+      loop {
+        tokio::select! {
+          res = &mut wait, if status.is_none() => status = Some(res),
+          res = &mut reads, if output.is_none() => output = Some(res),
+          else => break,
+        }
+      }
+    })
+    .await
+    .is_ok();
+    // Whatever is left of the group (it ignored `SIGTERM`, or
+    // doesn't write to the output) is killed, as `docker stop` kills
+    // what is left of a container once its main process exited.
+    signal_process_group(pid, libc::SIGKILL);
+    if stopped {
+      String::from("Command cancelled (process group terminated)")
+    } else {
+      format!(
+        "Command cancelled (process group killed after {:.1}s)",
+        cancel_grace.as_secs_f64()
+      )
+    }
+  };
 
   // The pipes close once the killed group is gone. A process which
   // left the group (eg. through `setsid`) may hold them open: read
@@ -424,19 +463,19 @@ async fn capture(
   }
 }
 
-/// Sends `SIGKILL` to the entire process group led by `pid`.
+/// Sends `signal` to the entire process group led by `pid`.
 ///
 /// A negative pid targets the whole group, so a child spawned with
-/// `process_group(0)` (group leader) is killed along with all of its
+/// `process_group(0)` (group leader) is signalled along with all of its
 /// descendants.
-fn kill_process_group(pid: Option<u32>) {
+fn signal_process_group(pid: Option<u32>, signal: libc::c_int) {
   let Some(pid) = pid else {
     return;
   };
   // SAFETY: `kill` is a simple syscall with no memory safety concerns;
   // we only signal our own child's process group.
   unsafe {
-    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    libc::kill(-(pid as libc::pid_t), signal);
   }
 }
 
@@ -693,7 +732,7 @@ mod tests {
     );
   }
 
-  /// A command killed by its timeout or its cancel token returns
+  /// A command stopped by its timeout or its cancel token returns
   /// what it printed until then, the reason appended to stderr.
   #[tokio::test]
   async fn a_killed_command_keeps_its_output() {
@@ -721,6 +760,30 @@ mod tests {
     let out = run_shell_command(
       command,
       CommandOptions::default().cancel(cancel),
+    )
+    .await;
+    assert!(!out.success(), "{out:?}");
+    assert_eq!(out.stdout, "out-before\n");
+    // It stopped on SIGTERM, within its grace.
+    assert_eq!(
+      out.stderr,
+      "err-before\nCommand cancelled (process group terminated)"
+    );
+
+    // Without a grace, it is killed at once.
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+      let cancel = cancel.clone();
+      async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+      }
+    });
+    let out = run_shell_command(
+      command,
+      CommandOptions::default()
+        .cancel(cancel)
+        .cancel_grace(Duration::ZERO),
     )
     .await;
     assert!(!out.success(), "{out:?}");
@@ -837,7 +900,95 @@ mod tests {
     );
   }
 
-  /// Cancelling the token mid-run must kill the whole process group, just
+  /// A cancelled command gets SIGTERM first: one which handles it
+  /// (eg. a script cleaning up after it) stops within the grace, and
+  /// isn't waited for any longer than it takes.
+  #[tokio::test]
+  async fn a_cancelled_command_cleans_up_within_its_grace() {
+    let marker = std::env::temp_dir()
+      .join(format!("komodo-cancel-cleanup-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+      let cancel = cancel.clone();
+      async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+      }
+    });
+    let start = std::time::Instant::now();
+    let out = run_shell_command(
+      &format!(
+        "trap 'sleep 0.5; echo cleaning; touch {}; exit 0' TERM; \
+        echo started; while true; do sleep 0.1; done",
+        marker.display()
+      ),
+      CommandOptions::default()
+        .cancel(cancel)
+        .cancel_grace(Duration::from_secs(5)),
+    )
+    .await;
+    let elapsed = start.elapsed();
+    assert!(marker.exists(), "the cleanup didn't run: {out:?}");
+    let _ = std::fs::remove_file(&marker);
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert!(!out.success(), "{out:?}");
+    assert_eq!(out.stdout, "started\ncleaning\n");
+    // After what the shell printed of its `sleep` the signal ended.
+    assert!(
+      out
+        .stderr
+        .ends_with("Command cancelled (process group terminated)"),
+      "{out:?}"
+    );
+  }
+
+  /// One which ignores SIGTERM is killed once the grace is over, the
+  /// processes it started too.
+  #[tokio::test]
+  async fn a_cancelled_command_ignoring_sigterm_is_killed_after_its_grace()
+   {
+    let marker = "sleep 51337";
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+      let cancel = cancel.clone();
+      async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+      }
+    });
+    let start = std::time::Instant::now();
+    let out = run_shell_command(
+      &format!("trap '' TERM; echo started; {marker} & sleep 51336"),
+      CommandOptions::default()
+        .cancel(cancel)
+        .cancel_grace(Duration::from_millis(700)),
+    )
+    .await;
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(1000), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    assert!(!out.success(), "{out:?}");
+    assert_eq!(out.stdout, "started\n");
+    assert_eq!(
+      out.stderr,
+      "Command cancelled (process group killed after 0.7s)"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let still_running = std::process::Command::new("pgrep")
+      .args(["-f", marker])
+      .output()
+      .expect("pgrep should run");
+    let pids = String::from_utf8_lossy(&still_running.stdout);
+    let pids = pids.trim();
+    assert!(
+      pids.is_empty(),
+      "a process ignoring SIGTERM survived the grace: pids={pids:?}"
+    );
+  }
+
+  /// Cancelling the token mid-run must stop the whole process group, just
   /// like a timeout does, and return promptly with a cancellation error.
   #[tokio::test]
   async fn cancel_kills_process_group() {
