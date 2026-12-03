@@ -3,7 +3,11 @@
 //! deploy ([DeployCancels]). A build's are in
 //! [BuilderRun](super::builder::BuilderRun).
 
-use std::time::Duration;
+use std::{
+  collections::HashMap,
+  sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+  time::Duration,
+};
 
 use anyhow::Context;
 use database::mungos::mongodb::bson::{Document, doc};
@@ -19,6 +23,7 @@ use tokio::sync::broadcast::{
   self,
   error::{RecvError, TryRecvError},
 };
+use uuid::Uuid;
 
 use crate::{
   helpers::{
@@ -34,30 +39,58 @@ use crate::{
 
 /// Refuses a cancel (CancelBuild, CancelRepoBuild, CancelStackDeploy,
 /// CancelDeploy) before its Update is stored, when there is nothing to
-/// cancel: none of the `runs` of the `target` is in progress, or a
-/// newer `cancel` of it which didn't fail exists already. A failed
-/// cancel (eg. one sent while nothing was building) cancelled
-/// nothing, so it doesn't count.
+/// cancel: the `target` isn't `running` (the flag of its action state
+/// the cancel's resolver checks too, eg. a Stack's `deploying`), none
+/// of its `runs` is in progress, or a newer `cancel` of it which
+/// didn't fail exists already. A failed cancel (eg. one sent while
+/// nothing was building) cancelled nothing, so it doesn't count.
 /// `noun` names the run in the messages ("Build", "Repo build").
 ///
 /// The run in progress isn't always the latest run: one started
 /// while it runs is refused as busy, and leaves a failed Update
-/// after it.
+/// after it. It is looked up by its `status`, which no index of the
+/// Updates holds: with none in progress, the lookup reads every run
+/// of the target. So the flag is checked first, without the
+/// database.
 pub async fn validate_cancel_run(
   target: &ResourceTarget,
+  running: bool,
   runs: &[Operation],
   cancel: Operation,
   noun: &'static str,
 ) -> anyhow::Result<()> {
   let (variant, id) = target.extract_variant_id();
-  let (runs, cancel) = tokio::try_join!(
-    latest_runs(variant, id, runs, in_progress(), 1),
-    latest_run(variant, id, cancel, doc! { "success": true }),
-  )
-  .context(
-    "Failed to query the run in progress and the latest cancel",
-  )?;
-  match cancel_refusal(noun, runs.first(), cancel.as_ref()) {
+  refuse_cancel(noun, running, || async {
+    let (runs, cancel) = tokio::try_join!(
+      latest_runs(variant, id, runs, in_progress(), 1),
+      latest_run(variant, id, cancel, doc! { "success": true }),
+    )
+    .context(
+      "Failed to query the run in progress and the latest cancel",
+    )?;
+    anyhow::Ok((runs.into_iter().next(), cancel))
+  })
+  .await
+}
+
+/// [validate_cancel_run], with `lookup` reading the run in progress
+/// and the latest cancel which didn't fail. It runs only while the
+/// target is `running`.
+async fn refuse_cancel<F>(
+  noun: &'static str,
+  running: bool,
+  lookup: impl FnOnce() -> F,
+) -> anyhow::Result<()>
+where
+  F: Future<
+    Output = anyhow::Result<(Option<UpdateRun>, Option<UpdateRun>)>,
+  >,
+{
+  if !running {
+    return Err(CancelRefusal::NothingInProgress(noun).into());
+  }
+  let (run, cancel) = lookup().await?;
+  match cancel_refusal(noun, run.as_ref(), cancel.as_ref()) {
     None => Ok(()),
     Some(refusal) => Err(refusal.into()),
   }
@@ -128,25 +161,27 @@ const WENT_THROUGH: &str =
 /// ([cancel_deploy]).
 const UNCLAIMED_AFTER: Duration = Duration::from_secs(60);
 
-/// Sends the cancel of the deploy of the Stack / Deployment
-/// `target_id` (CancelStackDeploy / CancelDeploy, with its `update`)
-/// to the deploy, and waits for what comes of it: the deploy finishes
-/// the Update once it is over ([DeployCancels]), which is returned.
-/// So the cancel is complete when its target can be deployed again.
+/// Sends a cancel (CancelStackDeploy / CancelDeploy, with its
+/// `update`) to the deploy whose Update is `deploy`
+/// ([deploy_in_progress]), and waits for what comes of it: the deploy
+/// finishes the Update once it is over ([DeployCancels]), which is
+/// returned. So the cancel is complete when its target can be
+/// deployed again.
 ///
-/// Should no deploy take the cancel (it ended as the cancel was
-/// sent), the Update is finished as failed after a minute, rather
-/// than left in progress.
+/// Only that deploy takes the cancel. Should it not (it ended as the
+/// cancel was sent), the Update is finished as failed after a minute,
+/// rather than left in progress: never taken by the next deploy of
+/// the target, which it isn't for.
 pub async fn cancel_deploy(
   channel: &BroadcastChannel<(String, Update)>,
-  target_id: String,
+  deploy: String,
   update: &Update,
 ) -> anyhow::Result<Update> {
   channel
     .sender
     .lock()
     .await
-    .send((target_id, update.clone()))
+    .send((deploy, update.clone()))
     .context("Failed to send the cancel to the deploy")?;
   let update_id = update.id.clone();
   tokio::spawn(async move {
@@ -180,6 +215,27 @@ fn unclaimed(cancel: &Update) -> bool {
     && cancel.logs.iter().all(|log| log.stage != ACKNOWLEDGED)
 }
 
+/// The deploys in progress: Stack / Deployment id => the id of the
+/// deploy's Update, from [DeployCancels::deploying] until the deploy
+/// is over. Never held across an await.
+fn deploys_in_progress()
+-> MutexGuard<'static, HashMap<String, String>> {
+  static DEPLOYS: OnceLock<Mutex<HashMap<String, String>>> =
+    OnceLock::new();
+  DEPLOYS
+    .get_or_init(Default::default)
+    .lock()
+    // Only ever inserted to / removed from: never left half changed.
+    .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The id of the Update of the deploy of the Stack / Deployment
+/// `target_id` in progress: the deploy a cancel of it is for, which
+/// only that deploy takes ([cancel_deploy]).
+pub fn deploy_in_progress(target_id: &str) -> Option<String> {
+  deploys_in_progress().get(target_id).cloned()
+}
+
 /// The cancels of one deploy (a DeployStack or a Deploy), which it
 /// takes while its request runs on the Server ([Self::request]).
 ///
@@ -199,9 +255,17 @@ fn unclaimed(cancel: &Update) -> bool {
 /// - The Server didn't (eg. an older Periphery, which can't cancel a
 ///   deploy), or the deploy finished first: failed with the reason,
 ///   and the deploy goes on.
+///
+/// A cancel names the deploy it is for by the deploy's Update, and
+/// on the Server by the deploy request: one sent as its deploy ended
+/// never stops the next deploy of the target.
 pub struct DeployCancels {
+  /// The cancels sent ([cancel_deploy]): the id of the Update of the
+  /// deploy each is for, and its own Update.
   receiver: broadcast::Receiver<(String, Update)>,
   target_id: String,
+  /// The id of the deploy's Update, which its cancels name.
+  update_id: String,
   /// The target is marked deploying by this deploy
   /// ([Self::deploying]).
   deploying: bool,
@@ -214,9 +278,10 @@ pub struct DeployCancels {
 }
 
 impl DeployCancels {
-  /// Subscribes to the cancels of the Stack / Deployment
-  /// `target_id` on its cancel channel. Called before the target is
-  /// marked deploying: a cancel request goes by that mark, and a
+  /// Subscribes to the cancels of the deploy with the Update
+  /// `update_id` of the Stack / Deployment `target_id`, on its cancel
+  /// channel. Called before the target is marked deploying: a cancel
+  /// request goes by that mark (and [deploy_in_progress]), and a
   /// broadcast receiver only gets what is sent after it subscribed,
   /// so a cancel sent in between would be lost.
   ///
@@ -225,22 +290,26 @@ impl DeployCancels {
   pub fn subscribe(
     channel: &BroadcastChannel<(String, Update)>,
     target_id: &str,
+    update_id: &str,
   ) -> DeployCancels {
     DeployCancels {
       receiver: channel.receiver.resubscribe(),
       target_id: target_id.to_string(),
+      update_id: update_id.to_string(),
       deploying: false,
       taken: Vec::new(),
       stopped: None,
     }
   }
 
-  /// The deploy marked its target deploying: the cancels received
-  /// since [Self::subscribe] are its own, to take or to refuse.
-  /// Until then they may be another deploy's, the one this one is
-  /// refused for as busy, and are left alone.
+  /// The deploy marked its target deploying: from here a cancel of
+  /// the target is for this deploy ([deploy_in_progress]), until it
+  /// is over (this is dropped). A deploy refused as busy never gets
+  /// here, so no cancel names it.
   pub fn deploying(&mut self) {
     self.deploying = true;
+    deploys_in_progress()
+      .insert(self.target_id.clone(), self.update_id.clone());
   }
 
   /// Sends the deploy `request` to the Server, and returns its
@@ -256,12 +325,19 @@ impl DeployCancels {
     T: std::fmt::Debug + Serialize + HasResponse,
     T::Response: DeserializeOwned,
   {
+    // The Server registers the deploy by the id of its request, and
+    // the cancels name it: one which arrives after this deploy ended
+    // there leaves the next deploy of the target alone.
+    let deploy_request = Uuid::new_v4();
     let id = self.target_id.clone();
     self
       .run(
-        periphery.request(request),
+        periphery.request_on(deploy_request, request),
         move || {
-          let cancel = api::CancelDeploy { id: id.clone() };
+          let cancel = api::CancelDeploy {
+            id: id.clone(),
+            request: Some(deploy_request),
+          };
           async move { periphery.request(cancel).await.map(|_| ()) }
         },
         write_cancel,
@@ -302,21 +378,29 @@ impl DeployCancels {
       }
       // Sent while the deploy goes on, so its response isn't missed
       // while a Server which doesn't answer the cancel is waited for.
+      //
+      // The cancel's answer is taken first. The Server answers it as
+      // soon as it stopped the deploy's step, and the deploy returns
+      // right after, so both can be in when this is polled again:
+      // taking the deploy's response first would record a cancel
+      // which stopped it as one which came too late. A cancel taken
+      // as the deploy finished on its own is told apart afterwards,
+      // by the deploy's logs ([Self::record]).
       let res = tokio::select! {
         biased;
+        res = cancel_on_server() => res,
         res = &mut request => {
           cancel.push_error_log(CANCEL_DEPLOY, FINISHED_FIRST);
           cancel.finalize();
           write(cancel).await;
           return res;
         }
-        res = cancel_on_server() => res,
       };
       match res {
         Ok(()) => {
           cancel.push_simple_log(
             ACKNOWLEDGED,
-            "The deploy is being stopped on the Server: the step it is on is killed, and the steps after it don't run. This completes once the deploy is over, its Update shows what ran.",
+            "The deploy is being stopped on the Server: the step it is on gets SIGTERM (and SIGKILL after 10 seconds if it still runs), and the steps after it don't run. This completes once the deploy is over, its Update shows what ran.",
           );
           // Shown while the deploy stops, finished when it is over.
           write(cancel.clone()).await;
@@ -341,9 +425,13 @@ impl DeployCancels {
   async fn next(&mut self) -> Update {
     loop {
       match self.receiver.recv().await {
-        Ok((id, update)) if id == self.target_id => return update,
-        // Another deploy's. Missed messages can't be read again,
-        // but the cancels sent after them still can.
+        Ok((deploy, update)) if deploy == self.update_id => {
+          return update;
+        }
+        // Another deploy's: of another target, or one of this target
+        // which ended (a cancel sent as it ended). Missed messages
+        // can't be read again, but the cancels sent after them still
+        // can.
         Ok(_) | Err(RecvError::Lagged(_)) => {}
         // No sender is left to cancel anything.
         Err(RecvError::Closed) => std::future::pending().await,
@@ -356,7 +444,7 @@ impl DeployCancels {
     let mut pending = Vec::new();
     loop {
       match self.receiver.try_recv() {
-        Ok((id, update)) if id == self.target_id => {
+        Ok((deploy, update)) if deploy == self.update_id => {
           pending.push(update)
         }
         Ok(_) | Err(TryRecvError::Lagged(_)) => {}
@@ -393,7 +481,7 @@ impl DeployCancels {
   /// too late for it (as it finished up, after its request
   /// returned) as failed.
   fn finish(&mut self) -> Vec<Update> {
-    // Refused as busy: the cancels are the running deploy's.
+    // Refused as busy: no cancel is for it.
     if !self.deploying {
       return Vec::new();
     }
@@ -427,6 +515,16 @@ impl Drop for DeployCancels {
   /// The deploy is over, and its target free for the next one (its
   /// action guard is dropped before): its cancels are finished.
   fn drop(&mut self) {
+    // First, so that a cancel which finds no deploy in progress from
+    // here is refused at once, rather than sent to this one after it
+    // stopped taking them. Unless the next deploy took its place
+    // already.
+    if self.deploying {
+      let mut deploys = deploys_in_progress();
+      if deploys.get(&self.target_id) == Some(&self.update_id) {
+        deploys.remove(&self.target_id);
+      }
+    }
     let finished = self.finish();
     if finished.is_empty() {
       return;
@@ -454,7 +552,7 @@ async fn write_cancel(update: Update) {
 #[cfg(test)]
 mod tests {
   use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
   };
 
@@ -514,6 +612,47 @@ mod tests {
     );
   }
 
+  /// A cancel while nothing runs (its action state's flag isn't set)
+  /// is refused without the database: the lookup of the run in
+  /// progress would read every run of the target to find none. While
+  /// it runs, the lookup decides.
+  #[tokio::test]
+  async fn a_cancel_of_nothing_running_is_refused_without_a_query() {
+    let lookups = AtomicUsize::new(0);
+    let refused = refuse_cancel("Deploy", false, || async {
+      lookups.fetch_add(1, Ordering::SeqCst);
+      anyhow::Ok((Some(update(2, UpdateStatus::InProgress)), None))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+      refused.downcast_ref::<CancelRefusal>(),
+      Some(&CancelRefusal::NothingInProgress("Deploy"))
+    );
+    assert_eq!(lookups.load(Ordering::SeqCst), 0);
+
+    refuse_cancel("Deploy", true, || async {
+      lookups.fetch_add(1, Ordering::SeqCst);
+      anyhow::Ok((Some(update(2, UpdateStatus::InProgress)), None))
+    })
+    .await
+    .unwrap();
+    let refused = refuse_cancel("Deploy", true, || async {
+      lookups.fetch_add(1, Ordering::SeqCst);
+      anyhow::Ok((
+        Some(update(2, UpdateStatus::InProgress)),
+        Some(update(3, UpdateStatus::InProgress)),
+      ))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+      refused.downcast_ref::<CancelRefusal>(),
+      Some(&CancelRefusal::AlreadyCancelled("Deploy"))
+    );
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+  }
+
   /// The Update of a cancel, as the cancel execution sends it.
   fn cancel_update(id: &str) -> Update {
     let mut update = Update {
@@ -527,26 +666,36 @@ mod tests {
     update
   }
 
-  /// The cancels of a deploy which marked `target` deploying.
+  /// A target of its own: the deploys in progress are shared by the
+  /// tests running at once.
+  fn target() -> String {
+    format!("stack-{}", Uuid::new_v4())
+  }
+
+  /// The cancels of the deploy with the Update `deploy`, which marked
+  /// its target deploying.
   fn deploy_cancels(
     channel: &BroadcastChannel<(String, Update)>,
-    target: &str,
+    deploy: &str,
   ) -> DeployCancels {
-    let mut cancels = DeployCancels::subscribe(channel, target);
+    let mut cancels =
+      DeployCancels::subscribe(channel, &target(), deploy);
     cancels.deploying();
     cancels
   }
 
+  /// Sends the cancel with the Update `cancel` to the deploy with the
+  /// Update `deploy`, as [cancel_deploy] does.
   async fn send(
     channel: &BroadcastChannel<(String, Update)>,
-    target: &str,
+    deploy: &str,
     cancel: &str,
   ) {
     channel
       .sender
       .lock()
       .await
-      .send((target.to_string(), cancel_update(cancel)))
+      .send((deploy.to_string(), cancel_update(cancel)))
       .unwrap();
   }
 
@@ -584,8 +733,8 @@ mod tests {
   #[tokio::test]
   async fn a_deploy_without_a_cancel_returns_its_response() {
     let channel = BroadcastChannel::new(10);
-    let mut cancels = deploy_cancels(&channel, "stack-1");
-    send(&channel, "stack-2", "other").await;
+    let mut cancels = deploy_cancels(&channel, "deploy-1");
+    send(&channel, "deploy-2", "other").await;
     let writes = &Writes::default();
     let stopped = &Notify::new();
     let res = cancels
@@ -622,10 +771,10 @@ mod tests {
   async fn a_cancel_stops_the_deploy_on_the_server_and_keeps_its_response()
    {
     let channel = BroadcastChannel::new(10);
-    let mut cancels = deploy_cancels(&channel, "stack-1");
-    send(&channel, "stack-1", "cancel-1").await;
-    send(&channel, "stack-2", "other").await;
-    send(&channel, "stack-1", "cancel-2").await;
+    let mut cancels = deploy_cancels(&channel, "deploy-1");
+    send(&channel, "deploy-1", "cancel-1").await;
+    send(&channel, "deploy-2", "other").await;
+    send(&channel, "deploy-1", "cancel-2").await;
     let writes = &Writes::default();
     let stopped = &Notify::new();
     let sent = &AtomicUsize::new(0);
@@ -708,8 +857,8 @@ mod tests {
   async fn a_cancel_which_came_too_late_fails_and_the_deploy_succeeds()
    {
     let channel = BroadcastChannel::new(10);
-    let mut cancels = deploy_cancels(&channel, "stack-1");
-    send(&channel, "stack-1", "cancel-1").await;
+    let mut cancels = deploy_cancels(&channel, "deploy-1");
+    send(&channel, "deploy-1", "cancel-1").await;
     let writes = &Writes::default();
     let stopped = &Notify::new();
     cancels
@@ -757,8 +906,8 @@ mod tests {
   #[tokio::test]
   async fn a_taken_cancel_is_finished_without_a_response() {
     let channel = BroadcastChannel::new(10);
-    let mut cancels = deploy_cancels(&channel, "stack-1");
-    send(&channel, "stack-1", "cancel-1").await;
+    let mut cancels = deploy_cancels(&channel, "deploy-1");
+    send(&channel, "deploy-1", "cancel-1").await;
     let writes = &Writes::default();
     let stopped = &Notify::new();
     cancels
@@ -789,9 +938,9 @@ mod tests {
   async fn a_cancel_the_server_refuses_fails_and_the_deploy_goes_on()
   {
     let channel = BroadcastChannel::new(10);
-    let mut cancels = deploy_cancels(&channel, "stack-1");
-    send(&channel, "stack-1", "cancel-1").await;
-    send(&channel, "stack-1", "cancel-2").await;
+    let mut cancels = deploy_cancels(&channel, "deploy-1");
+    send(&channel, "deploy-1", "cancel-1").await;
+    send(&channel, "deploy-1", "cancel-2").await;
     let writes = &Writes::default();
     let sent = &AtomicUsize::new(0);
     let res = cancels
@@ -839,8 +988,8 @@ mod tests {
   #[tokio::test]
   async fn a_deploy_which_finishes_first_refuses_the_cancel() {
     let channel = BroadcastChannel::new(10);
-    let mut cancels = deploy_cancels(&channel, "stack-1");
-    send(&channel, "stack-1", "cancel-1").await;
+    let mut cancels = deploy_cancels(&channel, "deploy-1");
+    send(&channel, "deploy-1", "cancel-1").await;
     let writes = &Writes::default();
     let res = cancels
       .run(
@@ -867,16 +1016,93 @@ mod tests {
     );
   }
 
+  /// The Server answers a cancel as soon as it stopped the deploy's
+  /// step, and the deploy returns right after: both answers can be
+  /// in by the next poll. The cancel stopped the deploy, so it is
+  /// taken, and the deploy is marked cancelled, rather than the
+  /// cancel recorded as one which came too late.
+  #[tokio::test]
+  async fn a_cancel_answered_with_the_deploys_response_is_taken() {
+    let channel = BroadcastChannel::new(10);
+    let mut cancels = deploy_cancels(&channel, "deploy-1");
+    send(&channel, "deploy-1", "cancel-1").await;
+    let writes = &Writes::default();
+    // The Server's answer to the cancel, and the deploy's response.
+    let answered = Arc::new(Notify::new());
+    let responded = Arc::new(Notify::new());
+    let res = cancels
+      .run(
+        // The deploy on the Server: returns once its step is killed.
+        async {
+          responded.notified().await;
+          "stopped at Pre Deploy"
+        },
+        || {
+          let answered = answered.clone();
+          let responded = responded.clone();
+          async move {
+            // The Server kills the deploy's step and answers the
+            // cancel, and the deploy returns: both come in before
+            // this is polled again (the test runtime runs the task
+            // once this one waits).
+            tokio::spawn({
+              let answered = answered.clone();
+              async move {
+                answered.notify_one();
+                responded.notify_one();
+              }
+            });
+            answered.notified().await;
+            Ok(())
+          }
+        },
+        |update| writes.write(update),
+      )
+      .await;
+    assert_eq!(res, "stopped at Pre Deploy");
+    assert_eq!(cancels.taken.len(), 1);
+    let writes = writes.take();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    let (id, complete, success, stage, _) = &writes[0];
+    assert_eq!(
+      (id.as_str(), *complete, *success, stage.as_str()),
+      ("cancel-1", false, true, ACKNOWLEDGED)
+    );
+
+    let mut deploy = Update {
+      success: true,
+      ..Default::default()
+    };
+    deploy.push_error_log(
+      "Pre Deploy",
+      "Command cancelled (process group killed)",
+    );
+    cancels.record(&mut deploy);
+    assert_eq!(deploy.logs.last().unwrap().stage, DEPLOY_CANCELLED);
+    let finished =
+      cancels.finish().iter().map(written).collect::<Vec<_>>();
+    assert_eq!(
+      finished,
+      [(
+        String::from("cancel-1"),
+        true,
+        true,
+        String::from(DEPLOY_CANCELLED),
+        String::from("The deploy stopped.")
+      )]
+    );
+  }
+
   /// The cancels which come in after the request returned are left
   /// for the end of the deploy, which refuses them.
   #[tokio::test]
   async fn the_cancels_left_at_the_end_are_refused() {
     let channel = BroadcastChannel::new(10);
-    let mut cancels = deploy_cancels(&channel, "stack-1");
+    let mut cancels = deploy_cancels(&channel, "deploy-1");
     assert!(cancels.finish().is_empty());
-    send(&channel, "stack-2", "other").await;
-    send(&channel, "stack-1", "late-1").await;
-    send(&channel, "stack-1", "late-2").await;
+    send(&channel, "deploy-2", "other").await;
+    send(&channel, "deploy-1", "late-1").await;
+    send(&channel, "deploy-1", "late-2").await;
     let finished =
       cancels.finish().iter().map(written).collect::<Vec<_>>();
     assert_eq!(finished.len(), 2, "{finished:?}");
@@ -894,21 +1120,96 @@ mod tests {
   }
 
   /// A deploy refused as busy (its target is deploying already)
-  /// ends without touching the cancels it received: they are the
-  /// running deploy's.
+  /// ends without touching the cancels of the target, nor the deploy
+  /// in progress: they are the running deploy's.
   #[tokio::test]
   async fn a_deploy_refused_as_busy_leaves_the_cancels() {
     let channel = BroadcastChannel::new(10);
-    let mut running = deploy_cancels(&channel, "stack-1");
-    let mut refused = DeployCancels::subscribe(&channel, "stack-1");
-    send(&channel, "stack-1", "cancel-1").await;
+    let target = target();
+    let mut running =
+      DeployCancels::subscribe(&channel, &target, "deploy-1");
+    running.deploying();
+    let mut refused =
+      DeployCancels::subscribe(&channel, &target, "deploy-2");
+    // A cancel of the target is for the deploy in progress.
+    let deploy = deploy_in_progress(&target).unwrap();
+    assert_eq!(deploy, "deploy-1");
+    send(&channel, &deploy, "cancel-1").await;
     // Refused: `action_state.update` failed, before `deploying`.
     assert!(refused.finish().is_empty());
     drop(refused);
+    assert_eq!(
+      deploy_in_progress(&target).as_deref(),
+      Some("deploy-1")
+    );
     // The running deploy finishes it.
     let finished = running.finish();
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].id, "cancel-1");
+    drop(running);
+    assert_eq!(deploy_in_progress(&target), None);
+  }
+
+  /// A cancel is for the deploy which was in progress when it was
+  /// sent. One which reaches the cancel channel only after that
+  /// deploy ended (it found the deploy in progress, then wrote its
+  /// Update) isn't taken by the next deploy of the target, which a
+  /// cancel of its own would name.
+  #[tokio::test]
+  async fn a_cancel_of_an_ended_deploy_is_not_taken_by_the_next() {
+    let channel = BroadcastChannel::new(10);
+    let target = target();
+    let mut ended =
+      DeployCancels::subscribe(&channel, &target, "deploy-1");
+    ended.deploying();
+    // The cancel finds the deploy in progress...
+    let deploy = deploy_in_progress(&target).unwrap();
+    assert_eq!(deploy, "deploy-1");
+    // ...which ends, and the next deploy of the target starts.
+    drop(ended);
+    assert_eq!(deploy_in_progress(&target), None);
+    let mut next =
+      DeployCancels::subscribe(&channel, &target, "deploy-2");
+    next.deploying();
+    assert_eq!(
+      deploy_in_progress(&target).as_deref(),
+      Some("deploy-2")
+    );
+    // Then the cancel is sent.
+    send(&channel, &deploy, "late").await;
+    let writes = &Writes::default();
+    let sent = &AtomicUsize::new(0);
+    let res = next
+      .run(
+        async {
+          tokio::time::sleep(Duration::from_millis(50)).await;
+          "deployed"
+        },
+        || async {
+          sent.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        },
+        |update| writes.write(update),
+      )
+      .await;
+    assert_eq!(res, "deployed");
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+    assert!(writes.take().is_empty());
+    assert!(next.finish().is_empty());
+
+    // An ended deploy dropped late (after the next one marked the
+    // target deploying) leaves the next one in progress.
+    let mut late =
+      DeployCancels::subscribe(&channel, &target, "deploy-1");
+    late.deploying();
+    next.deploying();
+    drop(late);
+    assert_eq!(
+      deploy_in_progress(&target).as_deref(),
+      Some("deploy-2")
+    );
+    drop(next);
+    assert_eq!(deploy_in_progress(&target), None);
   }
 
   /// A cancel no deploy took is failed after a while. One a deploy

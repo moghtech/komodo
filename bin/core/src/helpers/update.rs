@@ -3,9 +3,9 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use database::{
   encryption::updates::{
-    CURRENT_TOML, MAX_UPDATE_BYTES, PREV_TOML, SEALED, Stored,
-    UpdateTexts, open_texts, seal_texts, sealed_document,
-    sealed_overhead, shorten_middle, shortened_len, stored_sealed,
+    CURRENT_TOML, MAX_UPDATE_BYTES, PREV_TOML, SEALED, UpdateTexts,
+    open_stored_async, seal_texts, sealed_document, sealed_overhead,
+    shorten_middle, shortened_len, work_on_texts,
   },
   mungos::{
     by_id::{find_one_by_id, update_one_by_id},
@@ -81,7 +81,7 @@ async fn insert_update(
   if update.id.is_empty() {
     update.id = ObjectId::new().to_hex();
   }
-  let (document, fields) = stored_update(update)?;
+  let (document, fields) = store_update(update).await?;
   updates
     .clone_with_type::<Document>()
     .insert_one(&document)
@@ -91,7 +91,7 @@ async fn insert_update(
 }
 
 pub async fn update_update(update: Update) -> anyhow::Result<()> {
-  let (document, fields) = stored_update(update)?;
+  let (document, fields) = store_update(update).await?;
   update_one_by_id(&db_client().updates, &fields.id, rewrite(document), None)
     .await
     .context("failed to update the update on db. the update build process was deleted")?;
@@ -149,6 +149,17 @@ pub(crate) fn stored_update(
   Ok((document, UpdateListFields::from(update)))
 }
 
+/// [stored_update], on the blocking pool when the Update holds much
+/// text ([work_on_texts]): the output of a build or a script can be
+/// megabytes, which take a tenth of a second and more to compress,
+/// and every execution writes its Update again after each stage.
+async fn store_update(
+  update: Update,
+) -> anyhow::Result<(Document, UpdateListFields)> {
+  let bytes = texts(&update).map(String::len).sum::<usize>();
+  work_on_texts(Some(bytes), move || stored_update(update)).await?
+}
+
 /// Takes the texts of an Update from their places, which are left
 /// empty: the tomls of a config change, and each log's command and
 /// output. Command output can be any text, also one which looks
@@ -174,7 +185,7 @@ fn take_texts(update: &mut Update) -> UpdateTexts {
 
 /// Puts the texts which were sealed together back into their places:
 /// each into a place which is empty. A text stored in its own place
-/// (plaintext, see [open_update]) stays.
+/// (plaintext, see [put_opened]) stays.
 fn put_texts(update: &mut Update, mut texts: UpdateTexts) {
   fn put(place: &mut String, text: &mut String) {
     if place.is_empty() {
@@ -204,27 +215,76 @@ fn texts(update: &Update) -> impl Iterator<Item = &String> {
 }
 
 /// Shown in place of each log's output when the texts of an Update
-/// don't decrypt ([open_update]): empty logs would read as a run
+/// don't decrypt ([put_opened]): empty logs would read as a run
 /// without output.
 const UNREADABLE_TEXTS: &str = "The texts of this Update can't be decrypted: they are encrypted with a key which is not configured, or were changed on the database.";
 
-/// The Update a stored document holds, its texts opened
-/// ([open_update]).
-pub(crate) fn read_update(
-  mut document: Document,
-) -> anyhow::Result<Update> {
-  let sealed = document.remove(SEALED);
-  let mut update = from_document::<Update>(document)
-    .context("Failed to read the Update")?;
-  open_update(&mut update, sealed.as_ref());
-  Ok(update)
+/// An Update as read from the database, the texts sealed together not
+/// opened yet ([SealedUpdate::open]). What tells who may read it (its
+/// target, operation and operator) is stored in plaintext, so a read
+/// for a user (GetUpdate) checks that first: opening the texts is the
+/// work of decrypting and inflating up to 15 MiB, which a user without
+/// access to the target must not get done.
+pub struct SealedUpdate {
+  /// Its texts are the ones stored in their own places only.
+  update: Update,
+  /// What the document held at [SEALED].
+  sealed: Option<Bson>,
 }
 
-/// Decrypts the texts of an Update read from the database, whose
-/// document held `sealed` at [SEALED]:
+impl SealedUpdate {
+  /// Reads the stored document, without opening anything.
+  pub fn from_document(
+    mut document: Document,
+  ) -> anyhow::Result<SealedUpdate> {
+    let sealed = document.remove(SEALED);
+    let update = from_document::<Update>(document)
+      .context("Failed to read the Update")?;
+    Ok(SealedUpdate { update, sealed })
+  }
+
+  pub fn target(&self) -> &ResourceTarget {
+    &self.update.target
+  }
+
+  pub fn operation(&self) -> Operation {
+    self.update.operation
+  }
+
+  pub fn operator(&self) -> &str {
+    &self.update.operator
+  }
+
+  /// The Update with its texts opened into their places
+  /// ([put_opened]), on the blocking pool when they are large
+  /// ([open_stored_async]).
+  pub async fn open(self) -> Update {
+    let SealedUpdate { mut update, sealed } = self;
+    let opened = open_stored_async(
+      encryption::keys(),
+      sealed,
+      update.id.clone(),
+    )
+    .await;
+    put_opened(&mut update, opened);
+    update
+  }
+}
+
+/// The Update a stored document holds, its texts opened
+/// ([SealedUpdate::open]): how the tests read what was stored.
+#[cfg(test)]
+pub(crate) async fn read_update(
+  document: Document,
+) -> anyhow::Result<Update> {
+  Ok(SealedUpdate::from_document(document)?.open().await)
+}
+
+/// Puts the texts opened from an Update's document (`opened`, from
+/// what it held at [SEALED]) into their places:
 ///
-/// - The texts sealed together (as 2.4 stores them) are opened into
-///   their places.
+/// - The texts sealed together (as 2.4 stores them) go into their
+///   places.
 /// - A text stored in its own place is plaintext, and stays there as
 ///   it is: an Update written before 2.4, or a log pushed onto the
 ///   stored Update (the startup cleanup's). The background pass of
@@ -236,16 +296,10 @@ pub(crate) fn read_update(
 /// is no longer configured) are logged, and leave [UNREADABLE_TEXTS]
 /// as the output of each log without one. Reading one broken Update
 /// never fails.
-fn open_update(update: &mut Update, sealed: Option<&Bson>) {
-  let opened = match stored_sealed(sealed) {
-    Stored::Absent => Ok(None),
-    Stored::Sealed(sealed) => {
-      open_texts(&encryption::keys(), &sealed, &update.id).map(Some)
-    }
-    Stored::Malformed => Err(anyhow!(
-      "the texts sealed at '{SEALED}' are in a form this version doesn't know"
-    )),
-  };
+fn put_opened(
+  update: &mut Update,
+  opened: anyhow::Result<Option<UpdateTexts>>,
+) {
   match opened {
     Ok(Some(texts)) => put_texts(update, texts),
     Ok(None) => {}
@@ -302,11 +356,22 @@ pub fn mask_update_for_access(
   }
 }
 
-/// The Update with the id, its texts opened ([open_update]).
-pub async fn find_update(id: &str) -> anyhow::Result<Option<Update>> {
+/// The Update with the id as stored, its texts not opened yet
+/// ([SealedUpdate]).
+pub async fn find_sealed_update(
+  id: &str,
+) -> anyhow::Result<Option<SealedUpdate>> {
   let updates = db_client().updates.clone_with_type::<Document>();
-  match find_one_by_id(&updates, id).await? {
-    Some(document) => read_update(document).map(Some),
+  find_one_by_id(&updates, id)
+    .await?
+    .map(SealedUpdate::from_document)
+    .transpose()
+}
+
+/// The Update with the id, its texts opened ([SealedUpdate::open]).
+pub async fn find_update(id: &str) -> anyhow::Result<Option<Update>> {
+  match find_sealed_update(id).await? {
+    Some(update) => Ok(Some(update.open().await)),
     None => Ok(None),
   }
 }
@@ -598,7 +663,13 @@ pub fn mask_secrets(
 
 #[cfg(test)]
 mod tests {
-  use std::collections::HashMap;
+  use std::{
+    collections::HashMap,
+    sync::{
+      Arc,
+      atomic::{AtomicBool, Ordering},
+    },
+  };
 
   use anyhow::anyhow;
 
@@ -845,8 +916,8 @@ mod tests {
   /// nor the dockerfile. They are sealed together at `sealed`, their
   /// places empty; the rest is stored as it is, and the Update reads
   /// back as it was.
-  #[test]
-  fn stored_updates_hold_no_plaintext_texts() {
+  #[tokio::test]
+  async fn stored_updates_hold_no_plaintext_texts() {
     crate::encryption::init_test_keys();
     let update = update_with_every_text();
     let (document, fields) = stored_update(update.clone()).unwrap();
@@ -899,7 +970,7 @@ mod tests {
     );
 
     // Read back: opened to the texts written.
-    let read = read_update(document.clone()).unwrap();
+    let read = read_update(document.clone()).await.unwrap();
     assert_eq!(
       serde_json::to_value(&read).unwrap(),
       serde_json::to_value(&update).unwrap()
@@ -908,7 +979,7 @@ mod tests {
     // Bound to its Update: under another id nothing opens.
     let mut moved = document;
     moved.insert("_id", ObjectId::new());
-    let read = read_update(moved).unwrap();
+    let read = read_update(moved).await.unwrap();
     assert_eq!(read.current_toml, "");
     assert_eq!(read.logs[1].command, "");
     for log in &read.logs {
@@ -924,7 +995,7 @@ mod tests {
       "Dump",
       String::from("enc:v1:0123456789abcdef:AA:AA:AA:AA"),
     );
-    let read = read_update(stored(&looks_sealed)).unwrap();
+    let read = read_update(stored(&looks_sealed)).await.unwrap();
     assert_eq!(read.logs[0].stdout, looks_sealed.logs[0].stdout);
 
     // Without any text nothing is sealed.
@@ -935,7 +1006,7 @@ mod tests {
     empty.logs.push(Log::default());
     let document = stored(&empty);
     assert!(!document.contains_key(SEALED));
-    let read = read_update(document).unwrap();
+    let read = read_update(document).await.unwrap();
     assert_eq!(read.logs.len(), 1);
     assert_eq!(read.logs[0].stdout, "");
   }
@@ -974,15 +1045,15 @@ mod tests {
   /// text which reads like an encrypted value: nothing is opened in
   /// its own place. A log pushed in plaintext onto an Update of 2.4
   /// reads with the sealed ones.
-  #[test]
-  fn updates_stored_in_other_forms_still_read() {
+  #[tokio::test]
+  async fn updates_stored_in_other_forms_still_read() {
     crate::encryption::init_test_keys();
     let update = update_with_every_text();
     let as_written = serde_json::to_value(&update).unwrap();
 
     // Before 2.4: the document is the Update.
     let mut plain = to_document(&update).unwrap();
-    let read = read_update(plain.clone()).unwrap();
+    let read = read_update(plain.clone()).await.unwrap();
     assert_eq!(serde_json::to_value(&read).unwrap(), as_written);
     // Output which looks encrypted is output: read as it is stored.
     let looks_sealed = "enc:v1:0123456789abcdef:AA:AA:AA:AA";
@@ -991,7 +1062,7 @@ mod tests {
       .as_document_mut()
       .unwrap()
       .insert("stdout", looks_sealed);
-    let read = read_update(plain).unwrap();
+    let read = read_update(plain).await.unwrap();
     assert_eq!(read.logs[1].stdout, looks_sealed);
     assert_eq!(read.logs[1].command, update.logs[1].command);
     assert_eq!(read.current_toml, update.current_toml);
@@ -1005,7 +1076,7 @@ mod tests {
       .get_array_mut("logs")
       .unwrap()
       .push(Bson::Document(to_document(&pushed).unwrap()));
-    let read = read_update(document.clone()).unwrap();
+    let read = read_update(document.clone()).await.unwrap();
     assert_eq!(read.logs.len(), 4);
     assert_eq!(read.logs[3].stderr, "shutdown");
     assert_eq!(read.logs[1].command, update.logs[1].command);
@@ -1015,7 +1086,7 @@ mod tests {
     // one's): the read goes through, the logs say why they are empty,
     // and the pushed log shows as it is stored.
     document.get_document_mut(SEALED).unwrap().insert("v", 2);
-    let read = read_update(document).unwrap();
+    let read = read_update(document).await.unwrap();
     assert_eq!(read.logs.len(), 4);
     for log in &read.logs[..3] {
       assert_eq!(log.stdout, UNREADABLE_TEXTS);
@@ -1023,6 +1094,57 @@ mod tests {
     assert_eq!(read.logs[3].stdout, "");
     assert_eq!(read.logs[3].stderr, "shutdown");
     assert_eq!(read.current_toml, "");
+  }
+
+  /// Runs `work`, and tells whether it let the other tasks of this
+  /// runtime (one thread, in a test) run before it was done: whether
+  /// it handed what it does to the blocking pool and waited for it,
+  /// rather than doing it on this thread.
+  async fn yields<T>(work: impl Future<Output = T>) -> (T, bool) {
+    let ran = Arc::new(AtomicBool::new(false));
+    tokio::spawn({
+      let ran = ran.clone();
+      async move { ran.store(true, Ordering::SeqCst) }
+    });
+    let out = work.await;
+    (out, ran.load(Ordering::SeqCst))
+  }
+
+  /// K-A-2: the texts of a large Update are sealed and opened on the
+  /// blocking pool, so the thread of the async runtime goes on with
+  /// its other tasks meanwhile: output which repeats nothing (long
+  /// sealed), and output which repeats one line (short sealed, long
+  /// unpacked). A small Update stays on this thread. Each reads back
+  /// as it was written.
+  #[tokio::test]
+  async fn large_updates_are_sealed_and_opened_off_the_runtime() {
+    crate::encryption::init_test_keys();
+    let small = update_with_every_text();
+    let mut noisy = update_with_every_text();
+    noisy.push_simple_log("Build", noise(200_000));
+    let mut repeated = update_with_every_text();
+    repeated.push_simple_log(
+      "Build",
+      "#7 [builder 3/9] RUN cargo build --release\n".repeat(50_000),
+    );
+    for (update, large) in
+      [(small, false), (noisy, true), (repeated, true)]
+    {
+      let (stored, yielded) =
+        yields(store_update(update.clone())).await;
+      let (document, _) = stored.unwrap();
+      assert_eq!(yielded, large, "{}", update.logs.len());
+      let sealed = SealedUpdate::from_document(document).unwrap();
+      assert_eq!(sealed.target(), &update.target);
+      assert_eq!(sealed.operation(), update.operation);
+      assert_eq!(sealed.operator(), update.operator);
+      let (read, yielded) = yields(sealed.open()).await;
+      assert_eq!(yielded, large);
+      assert_eq!(
+        serde_json::to_value(&read).unwrap(),
+        serde_json::to_value(&update).unwrap()
+      );
+    }
   }
 
   /// K10-1 on a real MongoDB: the document an Update is inserted as
@@ -1055,7 +1177,7 @@ mod tests {
     holds_none(&raw, &SECRETS);
     assert!(raw.contains_key(SEALED));
     update.id = inserted.id.clone();
-    let read = read_update(raw).unwrap();
+    let read = read_update(raw).await.unwrap();
     assert_eq!(
       serde_json::to_value(&read).unwrap(),
       serde_json::to_value(&update).unwrap()
@@ -1103,7 +1225,7 @@ mod tests {
       .unwrap();
     holds_none(&raw, &SECRETS);
     assert!(!raw.contains_key("prev_toml"));
-    let read = read_update(raw).unwrap();
+    let read = read_update(raw).await.unwrap();
     assert_eq!(
       serde_json::to_value(&read).unwrap(),
       serde_json::to_value(&next).unwrap()
