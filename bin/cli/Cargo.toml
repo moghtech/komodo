@@ -48,7 +48,8 @@ rustls.workspace = true
 tokio.workspace = true
 serde.workspace = true
 clap.workspace = true
-jiff.workspace = true
+# With the tz database compiled in, as Core has it (see src/timezone.rs).
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 envy.workspace = true
 
 [dev-dependencies]

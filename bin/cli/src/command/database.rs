@@ -68,7 +68,12 @@ async fn backup(yes: bool) -> anyhow::Result<()> {
 
   let backup = async {
     let db = database::init(&config.database).await?;
-    database::utils::backup(&db, &config.backups_folder).await
+    database::utils::backup(
+      &db,
+      &config.backups_folder,
+      crate::timezone::local_timezone(),
+    )
+    .await
   }
   .await;
 

@@ -355,7 +355,7 @@ fn matches_wildcards(
 fn format_timetamp(ts: i64) -> anyhow::Result<String> {
   let ts = jiff::Timestamp::from_millisecond(ts)
     .context("Invalid ts")?
-    .to_zoned_datetime(jiff::tz::TimeZone::system())
+    .to_zoned_datetime(crate::timezone::local_timezone().clone())
     .strftime("%m/%d %H:%M:%S")
     .to_string();
   Ok(ts)

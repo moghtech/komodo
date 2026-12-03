@@ -10,6 +10,7 @@ use crate::config::cli_config;
 mod command;
 mod config;
 mod secret;
+mod timezone;
 
 async fn app() -> anyhow::Result<()> {
   rustls::crypto::aws_lc_rs::default_provider()

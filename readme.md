@@ -10,7 +10,7 @@ A tool to build and deploy software across many servers.
 
 🦎 [Join the Discord](https://discord.gg/DRqE8Fvg5c)
 
-🦎 [Check out Cicada](https://docs.mogh.tech/cicada): Securely deliver secrets and configuration files straight to your applications, including Komodo.
+🦎 [Check out Cicada](https://mogh.tech/cicada): Securely deliver secrets and configuration files straight to your applications, including Komodo.
 
 ## About
 
