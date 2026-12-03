@@ -129,7 +129,9 @@ impl NamedKey {
 /// rotated away from (`last_encryption_key`, and the key a runtime
 /// rotation kept at `<key file>.old`): values under them are
 /// rewrapped under `current`, and they are kept until none remain.
-#[derive(Debug)]
+/// Cloning shares the keys ([NamedKey]), eg. for work handed to
+/// another thread.
+#[derive(Debug, Clone)]
 pub struct EncryptionKeys {
   current: NamedKey,
   /// Distinct ids, none of them the current id.

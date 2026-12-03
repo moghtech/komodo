@@ -14,7 +14,7 @@ use tokio_util::codec::{FramedWrite, LinesCodec};
 use tracing::{error, info, warn};
 
 use super::folders::{
-  BACKUP_FOLDER_FORMAT, mark_complete, mark_started,
+  backup_folder_name, mark_complete, mark_started,
 };
 
 /// The backups are a full dump of the database. Secrets stay
@@ -24,20 +24,21 @@ use super::folders::{
 const BACKUP_DIR_MODE: u32 = 0o700;
 const BACKUP_FILE_MODE: u32 = 0o600;
 
+/// Backs up every collection of `db` into a new dated folder of
+/// `backups_folder`, named for the time now in `timezone`
+/// ([backup_folder_name]).
 pub async fn backup(
   db: &Database,
   backups_folder: &Path,
+  timezone: &jiff::tz::TimeZone,
 ) -> anyhow::Result<()> {
   let collections = db
     .list_collection_names()
     .await
     .context("Failed to list collections on source db")?;
 
-  let now_backups_folder = backups_folder.join(
-    jiff::ZonedDateTime::now()
-      .strftime(BACKUP_FOLDER_FORMAT)
-      .to_string(),
-  );
+  let now_backups_folder = backups_folder
+    .join(backup_folder_name(jiff::Timestamp::now(), timezone));
 
   tokio::fs::DirBuilder::new()
     .recursive(true)

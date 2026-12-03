@@ -1022,20 +1022,13 @@ mod tests {
 
   /// A uri which doesn't parse (a password with an unencoded `?`)
   /// fails without any part of it in the error km prints and Core
-  /// logs: the driver's own message quotes them.
+  /// logs. The driver's own message quoted them up to mongodb
+  /// 3.10.1; 3.10.2 follows the driver spec on credential
+  /// disclosure and leaves them out, so this holds whatever the
+  /// driver version.
   #[tokio::test]
   async fn database_uri_errors_leave_out_the_uri() {
     let uri = "mongodb://admin:hunter?2secret@mongo:27017";
-    let driver = format!(
-      "{:#}",
-      MongoBuilder::default()
-        .uri(uri)
-        .build()
-        .await
-        .err()
-        .unwrap()
-    );
-    assert!(driver.contains("hunter"), "{driver}");
     let config = DatabaseConfig {
       uri: String::from(uri),
       ..Default::default()
@@ -1064,7 +1057,8 @@ mod tests {
     );
     assert!(!e.contains("hunter"), "{e}");
     // The address form gets the password url encoded: nothing to
-    // hide, the driver's message stays.
+    // hide, the driver's message stays. (It names the problem, and
+    // since mongodb 3.10.2 not the address it found it in.)
     let config = DatabaseConfig {
       address: String::from("mongo:27x17"),
       username: String::from("admin"),
@@ -1072,7 +1066,7 @@ mod tests {
       ..Default::default()
     };
     let e = format!("{:#}", init(&config).await.err().unwrap());
-    assert!(e.contains("27x17"), "{e}");
+    assert!(e.contains("the port must be"), "{e}");
     assert!(!e.contains("hunter"), "{e}");
   }
 }

@@ -1,4 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{
+  Arc, Mutex,
+  atomic::{AtomicBool, Ordering},
+};
 
 use mogh_encryption::Key;
 use mungos::mongodb::error::{
@@ -826,6 +829,152 @@ async fn a_large_update_is_sealed_through_the_store() {
   assert_eq!(report.rewrapped, BTreeMap::from([(kid(2), 1)]));
   let stored = fake.get(id).unwrap();
   assert_eq!(read(&stored, &self::keys(3, &[]))[3], big);
+}
+
+/// Text which repeats nothing: `len` chars drawn from 90 printable
+/// ones, other ones for another `seed`. As little as the texts of an
+/// Update compress: they are UTF-8, so DEFLATE still takes back the
+/// bits of every byte which no char uses.
+fn noise(seed: u64, len: usize) -> String {
+  let mut state = 0x9e3779b97f4a7c15u64 ^ (seed << 32 | seed);
+  (0..len)
+    .map(|_| {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      char::from(b'!' + (state % 90) as u8)
+    })
+    .collect()
+}
+
+/// An Update of before 2.4 with 40 000 logs of 250 chars of output
+/// which repeats nothing: 10 MB of short texts.
+fn many_short_texts(id: ObjectId) -> Document {
+  let logs = (0..40_000u64)
+    .map(|seed| {
+      doc! {
+        "stage": "Run",
+        "command": "",
+        "stdout": noise(seed, 250),
+        "stderr": "",
+        "success": true,
+      }
+    })
+    .collect::<Vec<_>>();
+  doc! { "_id": id, "operation": "RunProcedure", "logs": logs }
+}
+
+/// How much text a write works on, which decides whether it runs on
+/// the blocking pool ([work_on_texts]): the texts it takes from their
+/// places, or the sealed texts it rewraps. Sealed texts it opens to
+/// seal again with taken ones are as long as they unpack to, which
+/// isn't known before: that goes to the blocking pool too.
+#[test]
+fn a_write_tells_how_much_text_it_works_on() {
+  let a = keys(1, &[]);
+  let plain = plain_update(ObjectId::new());
+  let texts =
+    PLAIN_TEXTS.iter().map(|text| text.len()).sum::<usize>();
+  assert_eq!(write_work(&plain, startup(&[])), Some(texts));
+  // A rotation's pass takes nothing from the places.
+  assert_eq!(write_work(&plain, under(&[kid(1)])), Some(0));
+  let sealed = sealed_update(&plain, &a);
+  let data = sealed_data(&sealed).len();
+  assert_eq!(write_work(&sealed, under(&[kid(1)])), Some(data));
+  assert_eq!(write_work(&sealed, startup(&[kid(1)])), Some(data));
+  let mut pushed = sealed.clone();
+  push_shutdown_log(&mut pushed);
+  assert_eq!(write_work(&pushed, startup(&[])), None);
+  assert_eq!(write_work(&pushed, under(&[kid(1)])), Some(data));
+  // Megabytes of output of before 2.4: the blocking pool.
+  let mut large = plain_update(ObjectId::new());
+  set_at(&mut large, "logs.0.stdout", output(2 * MIB));
+  assert!(
+    write_work(&large, startup(&[])).unwrap() > INLINE_TEXT_BYTES
+  );
+}
+
+/// The pass seals and opens large texts on the blocking pool, so the
+/// thread of the async runtime goes on with its other tasks meanwhile
+/// (Core serves requests on them while the pass runs): a spawned task
+/// runs before the pass is done. Small texts stay on this thread, and
+/// the fake store never yields: then the task waits for the pass.
+#[tokio::test]
+async fn the_pass_works_on_large_texts_off_the_runtime() {
+  let keys = keys(2, &[]);
+  for (stdout, large) in
+    [(String::from("ok"), false), (output(2 * MIB), true)]
+  {
+    let mut doc = plain_update(ObjectId::new());
+    set_at(&mut doc, "logs.0.stdout", &stdout);
+    let fake = Fake::new(vec![doc]);
+    let ran = Arc::new(AtomicBool::new(false));
+    tokio::spawn({
+      let ran = ran.clone();
+      async move { ran.store(true, Ordering::SeqCst) }
+    });
+    let report =
+      seal_updates(&fake, &keys, &[], 4, |_| {}).await.unwrap();
+    assert_eq!(report.sealed, 4);
+    assert_eq!(ran.load(Ordering::SeqCst), large);
+  }
+}
+
+/// An Update of before 2.4 of almost 16 MiB, all of it output which
+/// repeats nothing, is sealed all the same: texts compress some
+/// whatever they hold, so sealed together the Update is smaller than
+/// it was, and the statement stays under the command limit.
+#[tokio::test]
+async fn an_update_of_output_which_repeats_nothing_is_sealed() {
+  let keys = keys(2, &[]);
+  let id = ObjectId::new();
+  let mut doc = plain_update(id);
+  let output = noise(1, 16 * MIB - 2048);
+  set_at(&mut doc, "logs.0.stdout", &output);
+  let before = size(&doc);
+  assert!(before <= MAX_DOCUMENT, "{before}");
+  assert!(before > MAX_DOCUMENT - 4096, "{before}");
+  let fake = Fake::new(vec![doc]);
+  let report =
+    seal_updates(&fake, &keys, &[], 4, |_| {}).await.unwrap();
+  assert_eq!(report.refused, 0);
+  assert_eq!(report.sealed, 4);
+  let stored = fake.get(id).unwrap();
+  assert!(sealed_under_key(&stored, kid(2)));
+  assert!(size(&stored) < before - MIB, "{}", size(&stored));
+  assert_eq!(read(&stored, &keys)[3], output);
+}
+
+/// An Update of before 2.4 of tens of thousands of short texts: the
+/// statement pins each whole in its filter, next to all of them
+/// sealed, and is over the command limit of MongoDB 4.4 / 7.0. Refused
+/// for it, the Update is named and left as it is (in plaintext), and
+/// the pass goes on with the next one.
+#[tokio::test]
+async fn an_update_of_many_short_texts_is_refused_and_skipped() {
+  let keys = keys(2, &[]);
+  let many = ObjectId::new();
+  let next = ObjectId::new();
+  let doc = many_short_texts(many);
+  assert!(size(&doc) < MAX_DOCUMENT);
+  let fake = Fake::new(vec![doc.clone(), plain_update(next)]);
+  let report =
+    seal_updates(&fake, &keys, &[], 4, |_| {}).await.unwrap();
+  assert_eq!(report.documents, 2);
+  assert_eq!(report.refused, 1);
+  assert_eq!(report.refused_holding_previous, 0);
+  assert_eq!(
+    report.refused_updates,
+    [RefusedUpdate {
+      id: many,
+      code: 10334,
+      code_name: String::from("BSONObjectTooLarge"),
+      holds_previous: false,
+    }]
+  );
+  assert_eq!(fake.get(many).unwrap(), doc);
+  assert!(sealed_under_key(&fake.get(next).unwrap(), kid(2)));
+  assert_eq!(report.sealed, 4);
 }
 
 /// The key layer tells the sealed texts read from what a writer
@@ -1724,5 +1873,56 @@ async fn sealed_pins_match_on_mongodb() {
   let rotated = updates.find_one(by_id).await.unwrap().unwrap();
   assert_eq!(rotated, written(&stored, &write));
   assert_eq!(read(&rotated, &keys(2, &[])), PLAIN_TEXTS);
+  db.drop().await.unwrap();
+}
+
+/// On a real MongoDB (a throwaway one at `KOMODO_TEST_MONGO_URI`):
+/// the two Updates of before 2.4 a pass could be refused for. One of
+/// almost 16 MiB of output which repeats nothing is sealed (texts
+/// compress some, whatever they hold). One of tens of thousands of
+/// short texts makes a statement over the command limit of 4.4 / 7.0
+/// (each text pinned whole, next to all of them sealed): those servers
+/// refuse it, and the pass names it, leaves it as it is and goes on
+/// with the next Update; later servers take it.
+#[tokio::test]
+#[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+async fn updates_at_the_limits_are_sealed_or_named_on_mongodb() {
+  let (db, updates) = live_updates("komodo_test_update_limits").await;
+  let keys = keys(2, &[]);
+  let large = ObjectId::new();
+  let many = ObjectId::new();
+  let next = ObjectId::new();
+  let output = noise(1, 16 * MIB - 2048);
+  let mut large_doc = plain_update(large);
+  set_at(&mut large_doc, "logs.0.stdout", &output);
+  let many_doc = many_short_texts(many);
+  for doc in [&large_doc, &many_doc, &plain_update(next)] {
+    updates.insert_one(doc).await.unwrap();
+  }
+
+  let report =
+    seal_updates(&updates, &keys, &[], 4, |_| {}).await.unwrap();
+  assert_eq!(report.documents, 3);
+  assert_eq!(report.conflicts, 0);
+  let stored = all(&updates).await;
+  let find = |id: ObjectId| {
+    stored
+      .iter()
+      .find(|doc| doc.get_object_id("_id").unwrap() == id)
+      .unwrap()
+  };
+  assert!(sealed_under_key(find(large), kid(2)));
+  assert_eq!(read(find(large), &keys)[3], output);
+  assert!(sealed_under_key(find(next), kid(2)));
+  match report.refused {
+    0 => assert!(sealed_under_key(find(many), kid(2))),
+    1 => {
+      let refused = &report.refused_updates[0];
+      assert_eq!(refused.id, many);
+      assert_eq!(refused.code, 10334, "{refused}");
+      assert_eq!(find(many), &many_doc);
+    }
+    refused => panic!("{refused} Updates refused"),
+  }
   db.drop().await.unwrap();
 }

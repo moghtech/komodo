@@ -60,10 +60,11 @@ use super::{
 mod texts;
 
 pub use texts::{
-  CURRENT_TOML, LOG_TEXTS, LOGS, PREV_TOML, Place, SEALED,
-  SEALED_KEY, SEALED_KID, SEALED_SUBTYPE, SEALED_VERSION, Stored,
-  StoredSealed, UpdateTexts, open_texts, seal_texts, sealed_binary,
-  sealed_document, sealed_overhead, stored_sealed,
+  CURRENT_TOML, INLINE_TEXT_BYTES, LOG_TEXTS, LOGS, PREV_TOML, Place,
+  SEALED, SEALED_KEY, SEALED_KID, SEALED_SUBTYPE, SEALED_VERSION,
+  Stored, StoredSealed, UpdateTexts, open_stored_async, open_texts,
+  seal_texts, sealed_binary, sealed_document, sealed_overhead,
+  stored_sealed, work_on_texts,
 };
 
 /// The conditions an Update meets one of when it holds a text in its
@@ -768,6 +769,48 @@ async fn pass<S: UpdateStore>(
   }
 }
 
+/// How many bytes of texts [document_write] seals or opens for the
+/// (raw) Update, for [work_on_texts]: the texts it takes from their
+/// places, or the sealed texts it rewraps (their data layer is
+/// decrypted, to authenticate it). `None` when it also opens sealed
+/// texts to seal them again with taken ones: how long those are
+/// unpacked only shows once they are decrypted.
+fn write_work(doc: &Document, picked: Picked<'_>) -> Option<usize> {
+  let taken = if picked.in_place {
+    in_place(doc).iter().map(|taken| taken.text.len()).sum()
+  } else {
+    0
+  };
+  match stored_sealed(doc.get(SEALED)) {
+    Stored::Sealed(_) if taken > 0 => None,
+    Stored::Sealed(sealed) => Some(sealed.data.len()),
+    Stored::Absent | Stored::Malformed => Some(taken),
+  }
+}
+
+/// [document_write] for the Update, on the blocking pool when it seals
+/// or opens much text ([write_work]): the pass runs while Core serves
+/// requests, on the threads which serve them, and an Update of before
+/// 2.4 can hold megabytes of output to compress.
+async fn planned_write(
+  doc: Document,
+  picked: Picked<'_>,
+  keys: &EncryptionKeys,
+) -> anyhow::Result<DocumentWrite> {
+  let bytes = write_work(&doc, picked);
+  let keys = keys.clone();
+  let kids = picked.kids.to_vec();
+  let in_place = picked.in_place;
+  work_on_texts(bytes, move || {
+    let picked = Picked {
+      kids: &kids,
+      in_place,
+    };
+    document_write(&doc, picked, &keys)
+  })
+  .await?
+}
+
 /// Writes one Update ([document_write]). A statement which another
 /// writer beat reads the Update again and computes what is left to
 /// do. One the database refuses ends the Update, counted and named in
@@ -782,7 +825,7 @@ async fn write_one<S: UpdateStore>(
 ) -> anyhow::Result<()> {
   for attempt in 0..=RETRIES {
     let DocumentWrite { statement, left } =
-      document_write(&doc, picked, keys)?;
+      planned_write(doc, picked, keys).await?;
     let Some(TextsWrite {
       filter,
       set,

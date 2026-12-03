@@ -110,6 +110,19 @@ fn is_backup_folder_name(name: &str) -> bool {
   jiff::civil::DateTime::strptime(BACKUP_FOLDER_FORMAT, name).is_ok()
 }
 
+/// The name of the dated folder of a backup made `at`: its wall clock
+/// time in `timezone` (the zone `km` runs in, which the caller
+/// resolves), in the [BACKUP_FOLDER_FORMAT].
+pub fn backup_folder_name(
+  at: jiff::Timestamp,
+  timezone: &jiff::tz::TimeZone,
+) -> String {
+  timezone
+    .to_datetime(at)
+    .strftime(BACKUP_FOLDER_FORMAT)
+    .to_string()
+}
+
 /// The folders a prune keeping `max_backups` backups removes, from
 /// `folders` oldest first ([backup_folders]):
 ///
@@ -248,6 +261,21 @@ mod tests {
 
   fn day(month: u32, day: u32) -> String {
     format!("2026-{month:02}-{day:02}_01-00-00")
+  }
+
+  /// A backup is named for its wall clock time in the zone it is
+  /// given, in the format the dated folders are told apart by.
+  #[test]
+  fn backup_folders_are_named_in_the_given_zone() {
+    use jiff::tz::{TimeZone, offset};
+    let at: jiff::Timestamp = "2026-12-01T11:00:05Z".parse().unwrap();
+    let name = backup_folder_name(at, &TimeZone::fixed(offset(-8)));
+    assert_eq!(name, "2026-12-01_03-00-05");
+    assert!(is_backup_folder_name(&name));
+    assert_eq!(
+      backup_folder_name(at, &TimeZone::UTC),
+      "2026-12-01_11-00-05"
+    );
   }
 
   #[tokio::test]

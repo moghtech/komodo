@@ -43,7 +43,10 @@
 //! the database's own compression of the plaintext stored before 2.4
 //! told the same.
 
-use std::io::{Read as _, Write as _};
+use std::{
+  io::{Read as _, Write as _},
+  sync::Arc,
+};
 
 use anyhow::{Context as _, anyhow};
 use flate2::{
@@ -348,6 +351,34 @@ fn unpack(packed: &[u8]) -> anyhow::Result<Zeroizing<Vec<u8>>> {
   }
 }
 
+/// Up to how many bytes of an Update's texts are sealed or opened on
+/// the thread which asks for it ([work_on_texts]). DEFLATE takes about
+/// a millisecond per 100 KB of text, so this holds a thread of the
+/// async runtime for a sixth of a millisecond at most, and the texts
+/// of most Updates (a command, a few lines of output) are far shorter.
+/// The output of a build or a script can be megabytes, a tenth of a
+/// second and more of work, which would stall every other task
+/// scheduled on that thread meanwhile: it goes to the blocking pool.
+pub const INLINE_TEXT_BYTES: usize = 16 * 1024;
+
+/// Runs `work`, which seals or opens `bytes` bytes of the texts of an
+/// Update, on this thread when they are at most [INLINE_TEXT_BYTES],
+/// else on tokio's blocking pool. `None`: how many isn't known before
+/// the work is done (sealed texts opened to be sealed again with
+/// others: only their frame tells how long they are), so it goes to
+/// the blocking pool too.
+pub async fn work_on_texts<T: Send + 'static>(
+  bytes: Option<usize>,
+  work: impl FnOnce() -> T + Send + 'static,
+) -> anyhow::Result<T> {
+  if bytes.is_some_and(|bytes| bytes <= INLINE_TEXT_BYTES) {
+    return Ok(work());
+  }
+  tokio::task::spawn_blocking(work)
+    .await
+    .context("Failed to seal or open the texts of an Update")
+}
+
 /// Seals the texts of the Update with the id (the hex of its `_id`)
 /// together under the current key, bound to the Update. Store the
 /// result at [SEALED] ([sealed_document]), and the texts' own places
@@ -371,13 +402,105 @@ pub fn open_texts(
   sealed: &StoredSealed<'_>,
   id: &str,
 ) -> anyhow::Result<UpdateTexts> {
-  let packed = keys.open_bytes(
-    sealed.kid,
-    sealed.key,
-    sealed.data,
-    &UPDATE_SEALED.aad(id),
-  )?;
-  UpdateTexts::from_frame(&unpack(&packed)?)
+  open_packed(keys, sealed, id)?.unpack()
+}
+
+/// [open_texts] in two steps: the texts decrypted, still packed. How
+/// long they are unpacked ([PackedTexts::frame_len]) only shows once
+/// they are decrypted (how well they compressed), and tells how much
+/// work unpacking them is before it is done.
+fn open_packed(
+  keys: &EncryptionKeys,
+  sealed: &StoredSealed<'_>,
+  id: &str,
+) -> anyhow::Result<PackedTexts> {
+  keys
+    .open_bytes(
+      sealed.kid,
+      sealed.key,
+      sealed.data,
+      &UPDATE_SEALED.aad(id),
+    )
+    .map(PackedTexts)
+}
+
+/// The texts of an Update decrypted, still packed ([pack]). Wiped when
+/// dropped.
+struct PackedTexts(Zeroizing<Vec<u8>>);
+
+impl PackedTexts {
+  /// How long the frame of the texts is once unpacked: what
+  /// [PackedTexts::unpack] inflates and reads. As the packing claims it
+  /// (unpacking checks it), and 0 for packing which doesn't parse,
+  /// which unpacking refuses at once.
+  fn frame_len(&self) -> usize {
+    match self.0.split_first() {
+      Some((&DEFLATE, rest)) => {
+        FrameReader { rest }.varint().unwrap_or_default()
+      }
+      Some((_, rest)) => rest.len(),
+      None => 0,
+    }
+  }
+
+  /// The texts.
+  fn unpack(self) -> anyhow::Result<UpdateTexts> {
+    UpdateTexts::from_frame(&unpack(&self.0)?)
+  }
+}
+
+/// The error of sealed texts this version can't read: another `v`
+/// ([Stored::Malformed]).
+fn unknown_form() -> anyhow::Error {
+  anyhow!(
+    "The texts sealed at '{SEALED}' are in a form this version doesn't know"
+  )
+}
+
+/// [open_texts] of what an Update's document holds at [SEALED]
+/// (`value`, see [stored_sealed]): none when nothing is sealed there.
+fn open_stored(
+  keys: &EncryptionKeys,
+  value: Option<&Bson>,
+  id: &str,
+) -> anyhow::Result<Option<UpdateTexts>> {
+  match stored_sealed(value) {
+    Stored::Absent => Ok(None),
+    Stored::Sealed(sealed) => open_texts(keys, &sealed, id).map(Some),
+    Stored::Malformed => Err(unknown_form()),
+  }
+}
+
+/// [open_stored] for an async caller, with the work on the blocking
+/// pool when it is large ([work_on_texts]): sealed texts which are
+/// short are decrypted on this thread, and unpacked on it too when
+/// they are short unpacked (output which repeats one line is some
+/// hundred times longer than its sealed form).
+pub async fn open_stored_async(
+  keys: Arc<EncryptionKeys>,
+  value: Option<Bson>,
+  id: String,
+) -> anyhow::Result<Option<UpdateTexts>> {
+  let packed = match stored_sealed(value.as_ref()) {
+    Stored::Absent => return Ok(None),
+    Stored::Malformed => return Err(unknown_form()),
+    Stored::Sealed(sealed)
+      if sealed.data.len() <= INLINE_TEXT_BYTES =>
+    {
+      open_packed(&keys, &sealed, &id)?
+    }
+    Stored::Sealed(sealed) => {
+      let bytes = sealed.data.len();
+      return work_on_texts(Some(bytes), move || {
+        open_stored(&keys, value.as_ref(), &id)
+      })
+      .await?;
+    }
+  };
+  let bytes = packed.frame_len();
+  work_on_texts(Some(bytes), move || packed.unpack())
+    .await?
+    .map(Some)
 }
 
 /// The document stored at [SEALED].
@@ -989,5 +1112,119 @@ mod tests {
     };
     let line = serde_json::to_string(&generic).unwrap();
     assert_eq!(line, r#"{"key":[1,2,3]}"#);
+  }
+
+  /// Output repeating one line: a short sealed form, a long frame.
+  fn repeated_output() -> UpdateTexts {
+    let line = "Step 7/12 : RUN cargo build --release\n";
+    texts("", "", &[["make", &line.repeat(20_000), ""]])
+  }
+
+  /// Work on at most [INLINE_TEXT_BYTES] of texts runs on the thread
+  /// which asks for it; on more, or on an amount not known before, on
+  /// the blocking pool, which leaves the threads of the async runtime
+  /// to their other tasks. (A test's runtime is its own thread.)
+  #[tokio::test]
+  async fn large_work_on_texts_goes_to_the_blocking_pool() {
+    let here = std::thread::current().id();
+    let ran_on = async |bytes| {
+      work_on_texts(bytes, || std::thread::current().id())
+        .await
+        .unwrap()
+    };
+    assert_eq!(ran_on(Some(0)).await, here);
+    assert_eq!(ran_on(Some(INLINE_TEXT_BYTES)).await, here);
+    assert_ne!(ran_on(Some(INLINE_TEXT_BYTES + 1)).await, here);
+    assert_ne!(ran_on(None).await, here);
+  }
+
+  /// Decrypted, the texts tell how long they are unpacked before they
+  /// are unpacked: also when that is far longer than their sealed
+  /// form, which the length of the sealed form can't tell.
+  #[test]
+  fn packed_texts_tell_how_long_they_unpack() {
+    let keys = keys(1, &[]);
+    let id = ObjectId::new().to_hex();
+    for texts in [
+      deploy(),
+      repeated_output(),
+      texts("", "", &[["", &noise(1, 70_000), ""]]),
+      UpdateTexts::default(),
+    ] {
+      let sealed = seal_texts(&keys, &texts, &id).unwrap();
+      let document = doc! { SEALED: sealed_document(sealed) };
+      let packed =
+        open_packed(&keys, &stored(&document), &id).unwrap();
+      assert_eq!(packed.frame_len(), texts.frame().len());
+      assert_eq!(packed.unpack().unwrap(), texts);
+    }
+    let repeated = repeated_output();
+    let sealed = seal_texts(&keys, &repeated, &id).unwrap();
+    assert!(sealed.data.len() <= INLINE_TEXT_BYTES);
+    assert!(repeated.frame().len() > 20 * INLINE_TEXT_BYTES);
+    // Packing which doesn't parse claims no length (or the rest of an
+    // unknown packing's), and unpacking refuses it.
+    for (bytes, len) in [
+      (vec![], 0),
+      (vec![DEFLATE], 0),
+      (vec![DEFLATE, 0xff], 0),
+      (vec![7, 1, 2], 2),
+    ] {
+      let packed = PackedTexts(Zeroizing::new(bytes));
+      assert_eq!(packed.frame_len(), len);
+      assert!(packed.unpack().is_err());
+    }
+  }
+
+  /// Sealed texts open the same whichever way: the async one hands the
+  /// work on long ones to the blocking pool, nothing else. Long sealed
+  /// texts, and short sealed texts which are long unpacked.
+  #[tokio::test]
+  async fn stored_texts_open_alike_on_the_blocking_pool() {
+    let keys = keys(1, &[]);
+    let shared = Arc::new(keys.clone());
+    let id = ObjectId::new().to_hex();
+    let other = ObjectId::new().to_hex();
+    for texts in [
+      deploy(),
+      repeated_output(),
+      texts(&noise(2, 40_000), "", &[["", &noise(3, 70_000), ""]]),
+    ] {
+      let sealed = seal_texts(&keys, &texts, &id).unwrap();
+      let value = Bson::Document(sealed_document(sealed));
+      assert_eq!(
+        open_stored(&keys, Some(&value), &id).unwrap().as_ref(),
+        Some(&texts)
+      );
+      let opened = open_stored_async(
+        shared.clone(),
+        Some(value.clone()),
+        id.clone(),
+      )
+      .await
+      .unwrap();
+      assert_eq!(opened, Some(texts));
+      // Bound to their Update, either way.
+      assert!(
+        open_stored_async(shared.clone(), Some(value), other.clone())
+          .await
+          .is_err()
+      );
+    }
+    // Nothing sealed, and a later version's form.
+    assert_eq!(
+      open_stored_async(shared.clone(), None, id.clone())
+        .await
+        .unwrap(),
+      None
+    );
+    let sealed = seal_texts(&keys, &deploy(), &id).unwrap();
+    let mut later = sealed_document(sealed);
+    later.insert("v", 2);
+    let err = open_stored_async(shared, Some(later.into()), id)
+      .await
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("doesn't know"), "{err}");
   }
 }
