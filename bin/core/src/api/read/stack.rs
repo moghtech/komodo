@@ -30,15 +30,12 @@ use crate::{
     log_search::periphery_log_search_terms,
     periphery_client,
     query::{get_all_tags, get_cached_stack_state, get_stack_state},
-    status::{NotFoundContext as _, not_found},
+    status::NotFoundContext as _,
     swarm::swarm_request,
   },
   permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  stack::{
-    ensure_own_project, services::extract_services_from_stack,
-    setup_stack_execution,
-  },
+  stack::{ensure_own_project, setup_stack_execution},
   state::{action_states, all_resources_cache, stack_status_cache},
 };
 
@@ -335,7 +332,7 @@ impl Resolve<ReadArgs> for GetStackLog {
         swarm_request(
           &swarm.config.server_ids,
           periphery_client::api::swarm::GetSwarmServiceLog {
-            service: swarm_service_name(&stack, &service)?,
+            service: swarm_service_name(&stack, &service).await?,
             tail: cmp::min(tail, MAX_LOG_LENGTH),
             timestamps,
             no_task_ids: false,
@@ -399,7 +396,7 @@ impl Resolve<ReadArgs> for SearchStackLog {
         swarm_request(
           &swarm.config.server_ids,
           periphery_client::api::swarm::GetSwarmServiceLogSearch {
-            service: swarm_service_name(&stack, &service)?,
+            service: swarm_service_name(&stack, &service).await?,
             terms,
             combinator,
             invert,
@@ -473,28 +470,23 @@ impl Resolve<ReadArgs> for InspectStackContainer {
   }
 }
 
-/// The name of a service of the Stack on the Swarm:
-/// `{project}_{service}`. It must be a service of the Stack, as the
-/// name alone doesn't tell Stacks apart: service `b_c` of Stack `a`
-/// is named like service `c` of Stack `a_b`.
-///
-/// Of its deployed services, not of the ones only its latest files
-/// declare (the monitor lists those too): anyone editing the files
-/// can declare a service named as the service of another Stack.
-fn swarm_service_name(
+/// The name of the Swarm service of a service of the Stack: the one
+/// the monitor attributed to it (`monitor::resources`), by the record
+/// of the Stack's deploys, or, for a service only its files declare,
+/// by the Swarm stack Periphery tells the Swarm service is of. Never
+/// one built from the names, `{project}_{service}`: the name alone
+/// doesn't tell Stacks apart (service `b_c` of Stack `app` is named
+/// like service `c` of Stack `app_b`), and anyone editing the files of
+/// a Stack Komodo never deployed can declare a service named so.
+/// Errors as [cached_service_name].
+async fn swarm_service_name(
   stack: &Stack,
   service: &str,
 ) -> anyhow::Result<String> {
-  if !extract_services_from_stack(stack)
-    .iter()
-    .any(|s| s.service_name == service)
-  {
-    return Err(not_found(format!(
-      "No service found matching '{service}' in Stack {}",
-      stack.name
-    )));
-  }
-  Ok(format!("{}_{service}", stack.project_name(false)))
+  cached_service_name(&stack.id, service, |s| {
+    s.swarm_service.as_ref().and_then(|s| s.name.clone())
+  })
+  .await
 }
 
 /// The `name` of the Stack service's container / swarm service,
@@ -546,10 +538,7 @@ impl Resolve<ReadArgs> for InspectStackSwarmService {
       );
     };
 
-    let service = cached_service_name(&stack.id, &service, |s| {
-      s.swarm_service.as_ref().and_then(|c| c.name.clone())
-    })
-    .await?;
+    let service = swarm_service_name(&stack, &service).await?;
 
     let service = swarm_request(
       &swarm.config.server_ids,
@@ -711,9 +700,15 @@ async fn stacks_summary(
 mod tests {
   use std::collections::HashMap;
 
-  use komodo_client::entities::stack::StackConfig;
+  use komodo_client::entities::{
+    docker::service::SwarmServiceListItem,
+    stack::{StackConfig, StackInfo, StackServiceNames},
+  };
 
-  use crate::state::{CachedStackStatus, History};
+  use crate::{
+    helpers::status::marked_status,
+    state::{CachedStackStatus, History},
+  };
 
   use super::*;
 
@@ -778,5 +773,72 @@ mod tests {
     assert_eq!(res.down, 1);
     // A template's unknown state isn't counted.
     assert_eq!(res.unknown, 1);
+  }
+
+  /// A Swarm Stack's log reaches only the Swarm service the monitor
+  /// attributed to the service. Not one named like it: a Stack
+  /// Komodo never deployed whose files declare `b_c` (project `app`)
+  /// doesn't get the log of `app_b_c`, service `c` of Stack `app_b`,
+  /// which the monitor didn't attribute to it (its Swarm stack is
+  /// `app_b`).
+  #[tokio::test]
+  async fn swarm_log_reaches_only_the_attributed_service() {
+    let names = |service: &str| StackServiceNames {
+      service_name: service.to_string(),
+      container_name: format!("app_{service}"),
+      ..Default::default()
+    };
+    let stack = Stack {
+      id: String::from("swarm-log-never-deployed"),
+      name: String::from("app"),
+      config: StackConfig {
+        swarm_id: String::from("swarm"),
+        ..Default::default()
+      },
+      info: StackInfo {
+        latest_services: vec![names("a"), names("b_c")],
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let service =
+      |service: &str, swarm_service: Option<&str>| StackService {
+        stack_id: stack.id.clone(),
+        service: service.to_string(),
+        swarm_service: swarm_service.map(|name| {
+          SwarmServiceListItem {
+            name: Some(name.to_string()),
+            stack: Some(String::from("app")),
+            ..Default::default()
+          }
+        }),
+        ..Default::default()
+      };
+    stack_status_cache()
+      .insert(
+        stack.id.clone(),
+        History {
+          curr: CachedStackStatus {
+            id: stack.id.clone(),
+            state: StackState::Running,
+            services: vec![
+              service("a", Some("app_a")),
+              service("b_c", None),
+            ],
+            ..Default::default()
+          },
+          prev: None,
+        }
+        .into(),
+      )
+      .await;
+    assert_eq!(
+      swarm_service_name(&stack, "a").await.unwrap(),
+      "app_a"
+    );
+    assert!(swarm_service_name(&stack, "b_c").await.is_err());
+    // Not a service of the Stack at all.
+    let e = swarm_service_name(&stack, "nope").await.unwrap_err();
+    assert_eq!(marked_status(e.into()).status, StatusCode::NOT_FOUND);
   }
 }

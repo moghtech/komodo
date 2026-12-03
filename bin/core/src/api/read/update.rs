@@ -30,7 +30,9 @@ use crate::{
       check_update_query, user_query_error, user_query_max_time,
     },
     status::{NotFoundContext as _, request_object_id},
-    update::{UpdateListFields, find_update, mask_update_for_access},
+    update::{
+      UpdateListFields, find_sealed_update, mask_update_for_access,
+    },
   },
   permission::{
     check_user_target_access, is_own_send_alert,
@@ -159,8 +161,11 @@ impl Resolve<ReadArgs> for GetUpdate {
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Update> {
     request_object_id(&self.id)?;
-    // Its texts opened (stored encrypted).
-    let update = find_update(&self.id)
+    // Its texts are stored encrypted, and opened only once the user's
+    // access is checked on the fields stored in plaintext: opening
+    // them is work (up to 15 MiB to decrypt and inflate) which a user
+    // without access must not get done.
+    let stored = find_sealed_update(&self.id)
       .await
       .context("failed to query to db")?
       .not_found_context("no update exists with given id")?;
@@ -168,16 +173,16 @@ impl Resolve<ReadArgs> for GetUpdate {
     // which keeps System targets admin only.
     if user.admin
       || is_own_send_alert(
-        &update.target,
-        update.operation,
-        &update.operator,
+        stored.target(),
+        stored.operation(),
+        stored.operator(),
         user,
       )
     {
-      return Ok(update);
+      return Ok(stored.open().await);
     }
     check_user_target_access(
-      &update.target,
+      stored.target(),
       user,
       PermissionLevel::Read.into(),
     )
@@ -185,14 +190,13 @@ impl Resolve<ReadArgs> for GetUpdate {
     // The texts quote the config, and some the files: masked without
     // Write, the files hidden without Inspect too.
     let access =
-      target_file_contents_access(&update.target, user).await?;
+      target_file_contents_access(stored.target(), user).await?;
+    let mut update = stored.open().await;
     if access != FileContentsAccess::Write {
       let masker = SecretMasker::load()
         .await
         .context("Failed to load the secrets to mask the Update")?;
-      let mut update = update;
       mask_update_for_access(&mut update, access, &masker);
-      return Ok(update);
     }
     Ok(update)
   }

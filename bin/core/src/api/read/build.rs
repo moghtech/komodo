@@ -602,7 +602,7 @@ mod tests {
       FileContentsAccess::Inspect,
       FileContentsAccess::None,
     ] {
-      let mut update = read_update(stored.clone()).unwrap();
+      let mut update = read_update(stored.clone()).await.unwrap();
       mask_update_for_access(&mut update, access, &masker);
       let dockerfile = &update.logs[0].stdout;
       match access {

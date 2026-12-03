@@ -47,7 +47,10 @@ use crate::{
   permission::get_check_permissions,
   resource::{self, list_full_for_user_using_pattern},
   stack::{
-    services::extract_services_from_stack, setup_stack_execution,
+    services::{
+      extract_services_from_stack, service_update_available,
+    },
+    setup_stack_execution,
   },
   state::{db_client, image_digest_cache, stack_status_cache},
 };
@@ -750,37 +753,22 @@ pub async fn check_stack_for_update_inner(
   let mut services = Vec::new();
 
   for service in status.curr.services.iter() {
-    let mut service_with_update = StackServiceWithUpdate {
+    // Not for a service no deploy of the Stack brought up: no alert,
+    // and auto update doesn't deploy it (see
+    // [service_update_available]).
+    let service_with_update = StackServiceWithUpdate {
       service: service.service.clone(),
       image: service.image.clone(),
-      update_available: false,
+      update_available: service_update_available(
+        service,
+        &stack.info.latest_services,
+      ),
       latest_image: find_latest_image(
         &service.service,
         &service.image,
         &stack.info.latest_services,
       ),
     };
-
-    let Some(current_digests) = &service.image_digests else {
-      services.push(service_with_update);
-      continue;
-    };
-
-    let Some(latest_digest) =
-      stack.info.latest_services.iter().find_map(|s| {
-        if s.service_name == service.service {
-          s.image_digest.clone()
-        } else {
-          None
-        }
-      })
-    else {
-      services.push(service_with_update);
-      continue;
-    };
-
-    service_with_update.update_available =
-      latest_digest.update_available(current_digests);
 
     if service_with_update.update_available
       && (skip_auto_update || !stack.config.auto_update)
