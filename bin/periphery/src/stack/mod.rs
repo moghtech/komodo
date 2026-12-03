@@ -581,7 +581,7 @@ mod tests {
     let _ = std::fs::remove_dir_all(&dir);
   }
 
-  /// The steps of a cancelled deploy stop: a hook running is killed
+  /// The steps of a cancelled deploy stop: a hook running is stopped
   /// (with what it printed until then), and one after it doesn't
   /// start. A compose step takes the token in its options.
   #[tokio::test]
@@ -623,10 +623,11 @@ mod tests {
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
     assert!(!log.success, "{log:?}");
     assert_eq!(log.stdout, "migrating <SECRET>\n");
+    // It stopped on SIGTERM, within its grace.
     assert!(
       log
         .stderr
-        .ends_with("Command cancelled (process group killed)"),
+        .ends_with("Command cancelled (process group terminated)"),
       "{}",
       log.stderr
     );

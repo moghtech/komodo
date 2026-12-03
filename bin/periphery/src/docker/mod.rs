@@ -43,10 +43,15 @@ impl DockerClient {
 /// node, task or secret name / id) which a request puts into a
 /// bollard url path, before it does.
 ///
-/// bollard puts it there as is (`/containers/{name}/json`), so a name
-/// holding `/`, `?`, `#` or `%`, or a `.` / `..` segment, pointed the
-/// request at another GET endpoint of the Docker API (`../swarm`,
-/// `x/archive?path=...#`). Docker accepts none of them in these
+/// bollard up to 0.21 put it there as is (`/containers/{name}/json`),
+/// so a name holding `/`, `?`, `#` or `%`, or a `.` / `..` segment,
+/// pointed the request at another GET endpoint of the Docker API
+/// (`../swarm`, `x/archive?path=...#`). bollard 0.22 percent-encodes
+/// the name as one path segment and refuses a `.` / `..` segment
+/// itself, so this check is a second line now. It stays to refuse
+/// such a name before any request, with an error which names the
+/// kind of object, and to keep the guard if a later bollard changes
+/// its escaping. Docker accepts none of these characters in these
 /// names, so no real one is refused. Image names are not checked
 /// here: they hold `/`.
 fn url_path_name<'a>(

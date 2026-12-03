@@ -59,7 +59,7 @@ impl Resolve<crate::api::Args> for RunContainer {
     } = self;
 
     // CancelDeploy finds the deploy by the Deployment's id until it
-    // returns. Each step below takes its token: a cancel kills the
+    // returns. Each step below takes its token: a cancel stops the
     // one running, and the ones after it don't start.
     let deploy = RunningDeploy::register(&deployment.id, args.id);
 

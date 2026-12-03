@@ -1,6 +1,7 @@
 use std::{
   collections::{HashMap, HashSet},
   path::PathBuf,
+  time::Duration,
 };
 
 use anyhow::{Context, anyhow};
@@ -271,6 +272,12 @@ impl Resolve<crate::api::Args> for build::Build {
     build_cancel_cache()
       .insert(build.id.clone(), cancel.clone())
       .await;
+    // A cancelled build is killed at once, rather than given the
+    // grace of a cancelled deploy step: its cancel is found by the
+    // Build's id, which the next build of it (Core runs it as soon as
+    // this one is cancelled) registers again, and this one would
+    // unregister when it ends.
+    let cancel_grace = Duration::ZERO;
 
     // Pre Build
     if !pre_build.is_none() {
@@ -281,7 +288,8 @@ impl Resolve<crate::api::Args> for build::Build {
         &pre_build.command,
         CommandOptions::default()
           .path(pre_build_path.as_path())
-          .cancel(cancel.clone()),
+          .cancel(cancel.clone())
+          .cancel_grace(cancel_grace),
         if pre_build.shell_mode {
           KomodoCommandMode::Shell
         } else {
@@ -382,7 +390,8 @@ impl Resolve<crate::api::Args> for build::Build {
       command,
       CommandOptions::default()
         .path(build_path.as_path())
-        .cancel(cancel),
+        .cancel(cancel)
+        .cancel_grace(cancel_grace),
       KomodoCommandMode::Shell,
       &replacers,
     )

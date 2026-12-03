@@ -260,10 +260,11 @@ impl Resolve<Args> for CancelDeploy {
       id = args.id.to_string(),
       core = args.core,
       target_id = self.id,
+      request = self.request.map(|request| request.to_string()),
     )
   )]
   async fn resolve(self, args: &Args) -> anyhow::Result<NoData> {
-    crate::deploy::cancel(&self.id).await?;
+    crate::deploy::cancel(&self.id, self.request).await?;
     Ok(NoData {})
   }
 }

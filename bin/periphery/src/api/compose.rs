@@ -11,7 +11,9 @@ use command::{
 use formatting::format_serror;
 use komodo_client::entities::{
   FileContents, all_logs_success, random_string,
-  stack::{AdditionalEnvFile, StackRemoteFileContents},
+  stack::{
+    AdditionalEnvFile, StackRemoteFileContents, StackServiceNames,
+  },
   to_path_compatible_name,
   update::{Log, file_contents_stage},
 };
@@ -359,7 +361,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
     } = self;
 
     // CancelDeploy finds the deploy by the Stack's id until it
-    // returns. Each step below takes its token: a cancel kills the
+    // returns. Each step below takes its token: a cancel stops the
     // one running, and the ones after it don't start.
     let deploy = RunningDeploy::register(&stack.id, args.id);
 
@@ -628,6 +630,18 @@ impl Resolve<crate::api::Args> for ComposeUp {
 
     res.deployed = log.success;
     res.logs.push(log);
+
+    // A cancel during `compose up` can leave a service compose was
+    // replacing down, under a container which the next deploy
+    // doesn't bring back (see [remove_cancelled_replacements]).
+    if !res.deployed
+      && deploy.is_cancelled()
+      && let Some(log) =
+        remove_cancelled_replacements(&project_name, &res.services)
+          .await
+    {
+      res.logs.push(log);
+    }
 
     if res.deployed
       && let Some(log) = run_deploy_hook(
@@ -1054,6 +1068,98 @@ async fn compose_down(
   success
 }
 
+/// How long the commands of [remove_cancelled_replacements] may take.
+const REMOVE_REPLACEMENTS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Removes what a cancel during `docker compose up` of the `project`
+/// left of a service compose was replacing. Compose creates the new
+/// container under a temporary name (`<12 hex of the old container's
+/// id>_<container name>`), stops and removes the old one, and only
+/// then names the new one. Stopped in between, the new container is
+/// left created under the temporary name, and the next `compose up`
+/// doesn't recover it: it removes the old container, and leaves the
+/// service down with only the temporary one (a further `up` starts
+/// it under that name, where Komodo doesn't find it). Without it, the
+/// next deploy brings the service up under its own name again.
+///
+/// Only the project's containers (by its compose project label)
+/// which are created, not running, and named that way for one of
+/// the Stack's `services` ([is_replacement_leftover]) are removed. The
+/// log is None when there were none.
+async fn remove_cancelled_replacements(
+  project: &str,
+  services: &[StackServiceNames],
+) -> Option<Log> {
+  const STAGE: &str = "Remove Cancelled Replacements";
+  // Not with the deploy's token, which is cancelled: these must run.
+  let options =
+    CommandOptions::default().timeout(REMOVE_REPLACEMENTS_TIMEOUT);
+  let list = run_komodo_standard_command(
+    STAGE,
+    format!(
+      "docker ps --all --filter status=created --filter label=com.docker.compose.project={} --format {{{{.Names}}}}",
+      escape(project.into())
+    ),
+    options.clone(),
+  )
+  .await;
+  // The listing's own log says why it failed.
+  if !list.success {
+    return Some(list);
+  }
+  let leftovers = list
+    .stdout
+    .lines()
+    .map(str::trim)
+    .filter(|name| is_replacement_leftover(name, services))
+    .map(|name| escape(name.into()).into_owned())
+    .collect::<Vec<_>>();
+  if leftovers.is_empty() {
+    return None;
+  }
+  Some(
+    run_komodo_standard_command(
+      STAGE,
+      // Not forced: one which was started meanwhile stays.
+      format!("docker rm -- {}", leftovers.join(" ")),
+      options,
+    )
+    .await,
+  )
+}
+
+/// Whether `name` is the temporary name compose gives the new
+/// container of a service it replaces: the old container's id (12
+/// lowercase hex) and `_` before the name of a container of one of
+/// the `services` (its `container_name`, or `<project>-<service>`
+/// and the replica number).
+fn is_replacement_leftover(
+  name: &str,
+  services: &[StackServiceNames],
+) -> bool {
+  let Some((id, container)) = name.split_once('_') else {
+    return false;
+  };
+  if id.len() != 12
+    || !id
+      .bytes()
+      .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+  {
+    return false;
+  }
+  services.iter().any(|service| {
+    let Some(rest) = container.strip_prefix(&service.container_name)
+    else {
+      return false;
+    };
+    rest.is_empty()
+      || rest.strip_prefix('-').is_some_and(|number| {
+        !number.is_empty()
+          && number.bytes().all(|b| b.is_ascii_digit())
+      })
+  })
+}
+
 /// Shell escape each service name. Services come straight off the
 /// request and are interpolated into commands which may run
 /// through `sh -c` (eg. when a compose command wrapper is set).
@@ -1186,7 +1292,7 @@ mod tests {
 
   /// A ComposeUp cancelled (CancelDeploy, by the Stack's id) while
   /// its pre deploy hook runs returns what ran until then: the hook
-  /// killed, with what it printed, and no step after it. Nothing was
+  /// stopped, with what it printed, and no step after it. Nothing was
   /// deployed, and nothing is left to cancel.
   #[tokio::test]
   async fn a_cancelled_compose_up_stops_at_its_step() {
@@ -1231,10 +1337,12 @@ mod tests {
       registry_token: None,
       replacers: Vec::new(),
     };
+    // The deploy request's id, which Core's cancel names.
+    let request_id = Uuid::new_v4();
     let deploy = tokio::spawn(async move {
       let args = crate::api::Args {
         core: String::from("test"),
-        id: Uuid::new_v4(),
+        id: request_id,
       };
       request.resolve(&args).await
     });
@@ -1247,7 +1355,7 @@ mod tests {
     }
     assert!(dir.join("started").exists(), "the hook never started");
 
-    crate::deploy::cancel(&id).await.unwrap();
+    crate::deploy::cancel(&id, Some(request_id)).await.unwrap();
     let res = tokio::time::timeout(Duration::from_secs(20), deploy)
       .await
       .expect("the cancelled deploy kept running")
@@ -1259,10 +1367,11 @@ mod tests {
     assert_eq!(last.stage, "Pre Deploy", "{:?}", res.logs);
     assert!(!last.success);
     assert_eq!(last.stdout, "migrating\n");
+    // It stopped on SIGTERM, within its grace.
     assert!(
       last
         .stderr
-        .ends_with("Command cancelled (process group killed)"),
+        .ends_with("Command cancelled (process group terminated)"),
       "{}",
       last.stderr
     );
@@ -1275,9 +1384,230 @@ mod tests {
     // The files it read before are still returned.
     assert_eq!(res.file_contents.len(), 1);
     // It is no longer running.
-    let e = crate::deploy::cancel(&id).await.unwrap_err();
+    let e = crate::deploy::cancel(&id, Some(request_id))
+      .await
+      .unwrap_err();
     assert_eq!(e.to_string(), "No running deploy found");
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// A ComposeUp cancelled while compose replaces a service (its new
+  /// container created under the temporary name, the old one
+  /// stopping) stops on SIGTERM and removes the new container, and a
+  /// plain deploy after it brings the service up under its own name.
+  /// Runs real `docker compose` against a throwaway daemon:
+  /// `KOMODO_TEST_DOCKER_HOST=tcp://127.0.0.1:23751
+  /// DOCKER_HOST=tcp://127.0.0.1:23751 cargo test -p komodo_periphery
+  /// cancelled_compose_up_recovers -- --ignored`, with the image
+  /// `KOMODO_TEST_DOCKER_IMAGE` (default `alpine:3.20`, it needs
+  /// `sleep`) present in it: nothing is pulled.
+  #[tokio::test]
+  #[ignore = "needs a throwaway Docker daemon at KOMODO_TEST_DOCKER_HOST"]
+  async fn a_cancelled_compose_up_recovers_on_the_next_deploy() {
+    let Ok(host) = std::env::var("KOMODO_TEST_DOCKER_HOST") else {
+      eprintln!("KOMODO_TEST_DOCKER_HOST is unset, skipping");
+      return;
+    };
+    // The docker commands of the deploy go where DOCKER_HOST points.
+    assert_eq!(
+      std::env::var("DOCKER_HOST").ok(),
+      Some(host),
+      "DOCKER_HOST must be the throwaway daemon"
+    );
+    let image = std::env::var("KOMODO_TEST_DOCKER_IMAGE")
+      .unwrap_or_else(|_| String::from("alpine:3.20"));
+    let project =
+      format!("komodo-cancel-test-{}", std::process::id());
+
+    fn docker(args: &[&str]) -> String {
+      let out = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .unwrap();
+      String::from_utf8_lossy(&out.stdout).to_string()
+    }
+    let states = || {
+      docker(&[
+        "ps",
+        "--all",
+        "--filter",
+        &format!("label=com.docker.compose.project={project}"),
+        "--format",
+        "{{.Names}} {{.State}}",
+      ])
+    };
+    /// Takes the project down however the test ends.
+    struct Down(String);
+    impl Drop for Down {
+      fn drop(&mut self) {
+        docker(&["compose", "-p", &self.0, "down", "-t", "0"]);
+      }
+    }
+    let _down = Down(project.clone());
+
+    let dir = std::env::temp_dir().join(&project);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_compose = |version: &str| {
+      let service = |name: &str| {
+        format!(
+          "  {name}:\n    image: {image}\n    entrypoint: [\"sleep\", \"3600\"]\n    stop_grace_period: 20s\n    environment:\n      VERSION: \"{version}\"\n"
+        )
+      };
+      std::fs::write(
+        dir.join("compose.yaml"),
+        format!(
+          "services:\n{}{}    depends_on:\n      - db\n",
+          service("db"),
+          service("web")
+        ),
+      )
+      .unwrap();
+    };
+    let id = format!("cancelled-compose-up-{}", Uuid::new_v4());
+    let compose_up = |request: Uuid| {
+      let request_up = ComposeUp {
+        stack: Stack {
+          id: id.clone(),
+          name: project.clone(),
+          config: StackConfig {
+            files_on_host: true,
+            run_directory: dir.display().to_string(),
+            project_name: project.clone(),
+            auto_pull: false,
+            ..Default::default()
+          },
+          ..Default::default()
+        },
+        repo: None,
+        services: Vec::new(),
+        git_token: None,
+        registry_token: None,
+        replacers: Vec::new(),
+      };
+      async move {
+        request_up
+          .resolve(&crate::api::Args {
+            core: String::from("test"),
+            id: request,
+          })
+          .await
+          .unwrap()
+      }
+    };
+
+    write_compose("1");
+    let res = compose_up(Uuid::new_v4()).await;
+    assert!(res.deployed, "{:?}", res.logs);
+
+    // The redeploy, cancelled while compose replaces db.
+    write_compose("2");
+    let request = Uuid::new_v4();
+    let deploy = tokio::spawn(compose_up(request));
+    let temporary = format!("_{project}-db-1 created");
+    for _ in 0..400 {
+      if states().contains(&temporary) {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(states().contains(&temporary), "{}", states());
+    crate::deploy::cancel(&id, Some(request)).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(30), deploy)
+      .await
+      .expect("the cancelled deploy kept running")
+      .unwrap();
+    assert!(!res.deployed);
+    let up = res
+      .logs
+      .iter()
+      .find(|log| log.stage == "Compose Up")
+      .unwrap();
+    // Compose stopped on SIGTERM.
+    assert!(
+      up.stderr
+        .ends_with("Command cancelled (process group terminated)"),
+      "{up:?}"
+    );
+    let removal = res.logs.last().unwrap();
+    assert_eq!(removal.stage, "Remove Cancelled Replacements");
+    assert!(removal.success, "{removal:?}");
+    assert!(!states().contains(&temporary), "{}", states());
+
+    // Once the old db stopped, a plain deploy brings it up under its
+    // own name.
+    let old = format!("{project}-db-1 running");
+    for _ in 0..300 {
+      if !states().contains(&old) {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let res = compose_up(Uuid::new_v4()).await;
+    assert!(res.deployed, "{:?}", res.logs);
+    let states = states();
+    assert!(states.contains(&old), "{states}");
+    assert!(
+      states.contains(&format!("{project}-web-1 running")),
+      "{states}"
+    );
+    let db_env = docker(&[
+      "inspect",
+      &format!("{project}-db-1"),
+      "--format",
+      "{{json .Config.Env}}",
+    ]);
+    assert!(db_env.contains("VERSION=2"), "{db_env}");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// After a cancelled `compose up`, only the containers compose
+  /// left under its temporary name for a replaced service are taken
+  /// for removal: `<12 hex>_` and the name of a container of one of
+  /// the Stack's services, with its replica number or as its
+  /// `container_name`.
+  #[test]
+  fn only_temporary_replacement_names_are_leftovers() {
+    let services = [
+      StackServiceNames {
+        service_name: String::from("db"),
+        container_name: String::from("app-db"),
+        image: String::new(),
+        image_digest: None,
+      },
+      StackServiceNames {
+        service_name: String::from("cache"),
+        container_name: String::from("my-cache"),
+        image: String::new(),
+        image_digest: None,
+      },
+    ];
+    for name in [
+      "9643a577e32b_app-db-1",
+      "9643a577e32b_app-db-12",
+      "93553148b95b_my-cache",
+    ] {
+      assert!(is_replacement_leftover(name, &services), "{name}");
+    }
+    for name in [
+      // The service's own containers.
+      "app-db-1",
+      "my-cache",
+      // Not compose's temporary form.
+      "9643a577e32_app-db-1",
+      "9643a577e32bb_app-db-1",
+      "9643A577E32B_app-db-1",
+      "9643a577e32g_app-db-1",
+      "9643a577e32b-app-db-1",
+      // Not a container of one of the services.
+      "9643a577e32b_other-db-1",
+      "9643a577e32b_app-dbx-1",
+      "9643a577e32b_app-db-",
+      "9643a577e32b_app-db-1a",
+      "9643a577e32b_my-cache-old",
+    ] {
+      assert!(!is_replacement_leftover(name, &services), "{name}");
+    }
   }
 
   /// ComposeRun shares the preparation: the same failure is the
