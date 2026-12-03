@@ -1,8 +1,6 @@
 //! The refresh of a Stack's cached contents: what its files (on the
 //! host, in its repo, or in the UI) and their services are now.
 
-use std::collections::HashMap;
-
 use anyhow::Context as _;
 use formatting::format_serror;
 use komodo_client::entities::{
@@ -19,7 +17,10 @@ use crate::{
   resource::{self, contents},
   stack::{
     remote::{RemoteComposeContents, get_repo_compose_contents},
-    services::extract_services_into_res,
+    services::{
+      declared_services, extract_services_into_res,
+      latest_image_digests,
+    },
   },
 };
 
@@ -56,15 +57,7 @@ pub async fn refresh_stack_cache(
   }
 
   let mut missing_files = Vec::new();
-  let service_image_digests = stack
-    .info
-    .latest_services
-    .iter()
-    .filter_map(|s| {
-      let digest = s.image_digest.clone()?;
-      Some((s.service_name.clone(), digest))
-    })
-    .collect::<HashMap<_, _>>();
+  let service_image_digests = latest_image_digests(&stack);
 
   let (
     latest_services,
@@ -102,28 +95,14 @@ pub async fn refresh_stack_cache(
             }],
           },
         };
-      let project_name = stack.project_name(true);
-
-      let mut services = Vec::new();
-
-      for contents in &contents {
-        // Don't include additional files in service parsing
-        if !stack.is_compose_file(&contents.path) {
-          continue;
-        }
-        if let Err(e) = extract_services_into_res(
-          &project_name,
-          &contents.contents,
-          &service_image_digests,
-          &mut services,
-        ) {
-          warn!(
-            stack = stack.id,
-            stack_name = stack.name,
-            "Failed to extract stack services | {e:#}",
-          );
-        }
-      }
+      let services = declared_services(
+        &stack,
+        &stack.project_name(true),
+        contents
+          .iter()
+          .map(|file| (file.path.as_str(), file.contents.as_str())),
+        &service_image_digests,
+      );
 
       (services, Some(contents), Some(errors), None, None)
     } else {
@@ -155,27 +134,14 @@ pub async fn refresh_stack_cache(
     )
     .await?;
 
-    let project_name = stack.project_name(true);
-
-    let mut services = Vec::new();
-
-    for contents in &remote_contents {
-      // Don't include additional files in service parsing
-      if !stack.is_compose_file(&contents.path) {
-        continue;
-      }
-      if let Err(e) = extract_services_into_res(
-        &project_name,
-        &contents.contents,
-        &service_image_digests,
-        &mut services,
-      ) {
-        warn!(
-          "failed to extract stack services, things won't works correctly. stack: {} | {e:#}",
-          stack.name
-        );
-      }
-    }
+    let services = declared_services(
+      &stack,
+      &stack.project_name(true),
+      remote_contents
+        .iter()
+        .map(|file| (file.path.as_str(), file.contents.as_str())),
+      &service_image_digests,
+    );
 
     (
       services,

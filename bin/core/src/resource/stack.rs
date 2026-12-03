@@ -35,6 +35,7 @@ use crate::{
     },
     swarm::swarm_request,
   },
+  stack::services::service_update_available,
   state::{
     action_states, all_resources_cache, db_client,
     server_status_cache, stack_status_cache,
@@ -201,19 +202,10 @@ impl super::KomodoResource for Stack {
             } else {
               None
             };
-            let update_available = current_service
-              .image_digests
-              .as_ref()
-              .and_then(|current_digests| {
-                latest_service.as_ref().and_then(|latest_service| {
-                  latest_service
-                    .image_digest
-                    .as_ref()?
-                    .update_available(current_digests)
-                    .into()
-                })
-              })
-              .unwrap_or_default();
+            let update_available = service_update_available(
+              current_service,
+              &stack.info.latest_services,
+            );
             StackServiceWithUpdate {
               service: current_service.service.clone(),
               image: current_service.image.clone(),

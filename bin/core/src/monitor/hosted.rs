@@ -526,6 +526,141 @@ mod tests {
     db.drop().await.unwrap();
   }
 
+  /// On a real MongoDB, as `ensure_own_project` and
+  /// `ensure_deploy_project` read them: a Stack Komodo never deployed
+  /// is refused (`409`) on the project Komodo deployed another Stack
+  /// on its host to: on its Server among the Stacks not in Swarm mode
+  /// (also a document without `swarm_id`), on its Swarm among the
+  /// Swarm's. Not for a project deployed on another host. A deploy is
+  /// refused on the project it goes to, also for a Stack Komodo
+  /// deployed elsewhere before, never to its own deployed project.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn own_project_is_checked_among_the_stacks_of_the_host_on_mongodb()
+   {
+    use futures_util::TryStreamExt as _;
+    use reqwest::StatusCode;
+
+    use crate::{
+      helpers::status::marked_status,
+      stack::{host_stacks_filter, own_project_or_conflict},
+    };
+
+    let db =
+      crate::helpers::index_use::live_database("own_project").await;
+    let client =
+      database::Client::from_database(db.clone()).await.unwrap();
+    let stack = |name: &str,
+                 server_id: &str,
+                 swarm_id: &str,
+                 project_name: &str,
+                 deployed: Option<&str>| Stack {
+      name: name.to_string(),
+      config: StackConfig {
+        server_id: server_id.to_string(),
+        swarm_id: swarm_id.to_string(),
+        project_name: project_name.to_string(),
+        ..Default::default()
+      },
+      info: StackInfo {
+        deployed_project_name: deployed.map(str::to_string),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    for deployed in [
+      // Compose on Server `s`, Swarm `w` (whose manager is `s`), and
+      // another Server.
+      stack("owner", "s", "", "", Some("app")),
+      stack("swarm-owner", "s", "w", "", Some("swarmed")),
+      stack("elsewhere", "t", "", "", Some("other")),
+    ] {
+      client.stacks.insert_one(&deployed).await.unwrap();
+    }
+    // A Stack written before `swarm_id` existed.
+    client
+      .stacks
+      .clone_with_type::<Document>()
+      .insert_one(doc! {
+        "name": "legacy",
+        "config": { "server_id": "s" },
+        "info": { "deployed_project_name": "legacy" },
+      })
+      .await
+      .unwrap();
+    let check = async |stack: &Stack, fresh: bool| {
+      let host_stacks = client
+        .stacks
+        .clone_with_type::<HostedStack>()
+        .find(host_stacks_filter(stack))
+        .projection(HostedStack::projection())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(Projected::into_resource)
+        .collect::<Vec<_>>();
+      // `ensure_own_project` checks the project of the Stack,
+      // `ensure_deploy_project` the one a deploy goes to.
+      own_project_or_conflict(
+        stack,
+        &stack.project_name(fresh),
+        &host_stacks,
+      )
+      .map_err(|e| marked_status(e.into()).status)
+    };
+    let conflict = Err(StatusCode::CONFLICT);
+    for (stack, expected) in [
+      (stack("claimer", "s", "", "app", None), conflict),
+      (stack("legacy-claimer", "s", "", "legacy", None), conflict),
+      (stack("swarm-claimer", "", "w", "swarmed", None), conflict),
+      // The Swarm's project isn't one of the Server's, nor the
+      // reverse, nor one of another Server.
+      (stack("not-swarm", "s", "", "swarmed", None), Ok(())),
+      (stack("in-swarm", "s", "w", "app", None), Ok(())),
+      (stack("other-server", "s", "", "other", None), Ok(())),
+      // A project nothing was deployed to.
+      (stack("fresh", "s", "", "fresh", None), Ok(())),
+    ] {
+      // Never deployed: the same for its executions and its deploy.
+      for fresh in [false, true] {
+        assert_eq!(
+          check(&stack, fresh).await,
+          expected,
+          "{} {fresh}",
+          stack.name
+        );
+      }
+    }
+    // Deployed, its project name edited since: its executions still
+    // reach its own project, a deploy may not move it to another's.
+    for (stack, deploy) in [
+      (stack("moved", "s", "", "app", Some("moved")), conflict),
+      (
+        stack("moved-legacy", "s", "", "legacy", Some("ml")),
+        conflict,
+      ),
+      (
+        stack("swarm-moved", "", "w", "swarmed", Some("sm")),
+        conflict,
+      ),
+      (stack("moved-fresh", "s", "", "fresh", Some("mf")), Ok(())),
+      // Deployed to `app` too (eg. by a Core before v2.4): its own.
+      (stack("twin", "s", "", "app", Some("app")), Ok(())),
+    ] {
+      assert_eq!(
+        check(&stack, false).await,
+        Ok(()),
+        "{}",
+        stack.name
+      );
+      assert_eq!(check(&stack, true).await, deploy, "{}", stack.name);
+    }
+    db.drop().await.unwrap();
+  }
+
   /// A Stack with everything the refresh reads, and contents it
   /// doesn't.
   fn full_stack() -> Stack {

@@ -4,7 +4,7 @@
 
 use komodo_client::entities::{
   docker::container::{ContainerListItem, ContainerStateStatusEnum},
-  stack::{StackService, StackState},
+  stack::{StackService, StackServiceNames, StackState},
   swarm::SwarmState,
 };
 
@@ -48,11 +48,45 @@ pub fn compose_container_matches(
   rest.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Whether the container named `name` is one of the containers of
+/// the compose `service`, by its name. A service compose names
+/// itself (`{project}-{service}`) has its containers named so with
+/// the replica number ([compose_container_matches]). A service with
+/// a `container_name` has the one container of exactly that name:
+/// compose doesn't scale such a service, so a container named like
+/// it with a number (`postgres16` next to `postgres`) is another
+/// one, eg. of another Stack or Deployment, which the Stack's
+/// terminal and inspect must not reach.
+pub fn service_container_matches(
+  service: &StackServiceNames,
+  name: &str,
+) -> bool {
+  if named_by_compose(service) {
+    compose_container_matches(&service.container_name, name)
+  } else {
+    service.container_name == name
+  }
+}
+
+/// Whether the containers of `service` are named as compose names
+/// them without a `container_name`: `{project}-{service}`, which is
+/// how Core and Periphery list such a service. Told by the name
+/// alone: a record made before the project was renamed has the old
+/// project as its prefix.
+fn named_by_compose(service: &StackServiceNames) -> bool {
+  service
+    .container_name
+    .strip_suffix(&service.service_name)
+    .is_some_and(|project| {
+      project.len() > 1 && project.ends_with('-')
+    })
+}
+
 /// The states of a Stack, from the containers of each of the
 /// services which count for it (not the ones it ignores, nor the
 /// ones never deployed, see `current_stack_services`). The monitor
 /// passes the containers it takes for each
-/// ([compose_container_matches]), of all those on the Server.
+/// ([service_container_matches]), of all those on the Server.
 pub fn get_stack_state_from_service_containers<'a, C>(
   services: impl IntoIterator<Item = C>,
 ) -> StackStates
@@ -185,11 +219,8 @@ pub fn get_stack_state_from_swarm_services(
 
 #[cfg(test)]
 mod tests {
-  use komodo_client::entities::{
-    docker::{
-      container::HealthStatusEnum, service::SwarmServiceListItem,
-    },
-    stack::StackServiceNames,
+  use komodo_client::entities::docker::{
+    container::HealthStatusEnum, service::SwarmServiceListItem,
   };
 
   use super::*;
@@ -512,6 +543,58 @@ mod tests {
     assert_eq!(
       states(&[], &services, &containers),
       (StackState::Down, StackState::Down)
+    );
+  }
+
+  /// A service compose names itself takes its replicas. One with a
+  /// `container_name` takes only the container of that name: one
+  /// named like it with a number is another container.
+  #[test]
+  fn container_name_is_matched_exactly() {
+    let named = |service: &str, container: &str| StackServiceNames {
+      service_name: service.to_string(),
+      container_name: container.to_string(),
+      ..Default::default()
+    };
+    let matches = |service: &StackServiceNames, names: &[&str]| {
+      names
+        .iter()
+        .filter(|name| service_container_matches(service, name))
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>()
+    };
+    let names = [
+      "app-web",
+      "app-web-1",
+      "app-web-2",
+      "app-web12",
+      "app-web-x",
+      "postgres",
+      "postgres16",
+      "postgres-2",
+    ];
+    assert_eq!(
+      matches(&named("web", "app-web"), &names),
+      ["app-web", "app-web-1", "app-web-2", "app-web12"]
+    );
+    assert_eq!(
+      matches(&named("db", "postgres"), &names),
+      ["postgres"]
+    );
+    // A replica recorded as a service by a Periphery before v2.4.
+    assert_eq!(
+      matches(&named("web-1", "app-web-1"), &names),
+      ["app-web-1"]
+    );
+    // Neither a bare service name nor a prefix without the project
+    // is a name compose gives.
+    assert_eq!(
+      matches(&named("web", "web"), &["web", "web-1"]),
+      ["web"]
+    );
+    assert_eq!(
+      matches(&named("web", "-web"), &["-web", "-web-1"]),
+      ["-web"]
     );
   }
 

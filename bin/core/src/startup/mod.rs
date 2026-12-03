@@ -147,6 +147,7 @@ pub async fn on_startup() {
     v2_init_missing_resource_info(),
     dangling_references::clean_up_dangling_references(),
     remove_legacy_passkeys(),
+    clear_projects_of_failed_deploys(),
   );
 
   // Standard startup tasks
@@ -784,6 +785,57 @@ async fn remove_legacy_passkeys() {
   }
 }
 
+/// Before v2.4, every deploy attempt of a Stack wrote the project it
+/// went to (`info.deployed_project_name`), failed ones included, and
+/// only a successful one its services (`info.deployed_services`).
+/// v2.4 reads a deployed project as "Komodo deployed this Stack": the
+/// monitor then finds its containers only by what a deploy recorded,
+/// and its executions don't count it as claiming another Stack's
+/// project. So a Stack whose deploys all failed before the upgrade
+/// (eg. an imported project, where Deploy was tried once) is made one
+/// Komodo never deployed: found by the services its files declare,
+/// within its compose project, until a deploy succeeds.
+///
+/// Only a Core before v2.4 leaves that shape: v2.4 writes both on a
+/// successful deploy, and keeps an emptied record as an empty list.
+/// One could also leave it after a Stack's first successful deploy,
+/// when a cache refresh overlapped the deploy and wrote back what it
+/// had read before it: that Stack is read the same way, until its
+/// next deploy records it again. Runs on every start, and changes
+/// nothing once done.
+async fn clear_projects_of_failed_deploys() {
+  match clear_failed_deploy_projects(&db_client().stacks).await {
+    Ok(0) => {}
+    Ok(cleared) => info!(
+      "Cleared the deployed project name of {cleared} Stack(s) without a successful deploy (as Komodo wrote it before v2.4): they are treated as never deployed by Komodo"
+    ),
+    Err(e) => error!(
+      "Failed to clear the deployed project name of the Stacks without a successful deploy | {e:#}"
+    ),
+  }
+}
+
+/// [clear_projects_of_failed_deploys] on `stacks`: how many Stacks it
+/// changed.
+async fn clear_failed_deploy_projects(
+  stacks: &database::mungos::mongodb::Collection<Stack>,
+) -> anyhow::Result<u64> {
+  let res = stacks
+    .update_many(
+      doc! {
+        "info.deployed_project_name": { "$type": "string" },
+        "$or": [
+          { "info.deployed_services": null },
+          { "info.deployed_services": { "$exists": false } },
+        ],
+      },
+      doc! { "$unset": { "info.deployed_project_name": "" } },
+    )
+    .await
+    .context("Failed to update the Stacks")?;
+  Ok(res.modified_count)
+}
+
 /// v1.17.5 removes the ServerTemplate resource.
 /// References to this resource type need to be cleaned up
 /// to avoid type errors reading from the database.
@@ -889,6 +941,98 @@ mod tests {
   use komodo_client::entities::alert::AlertData;
 
   use super::*;
+
+  /// On a real MongoDB: the deployed project name is cleared on the
+  /// Stacks a Core before v2.4 left with one but without a record of
+  /// deployed services (every deploy failed), and on no other. Run
+  /// again, it changes nothing.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn projects_of_failed_deploys_are_cleared_on_mongodb() {
+    use futures_util::TryStreamExt as _;
+    let db = crate::helpers::index_use::live_database(
+      "failed_deploy_projects",
+    )
+    .await;
+    let client =
+      database::Client::from_database(db.clone()).await.unwrap();
+    let raw = client.stacks.clone_with_type::<Document>();
+    let service = doc! {
+      "service_name": "web",
+      "container_name": "deployed-web",
+      "image": "web:1",
+    };
+    raw
+      .insert_many([
+        // Every deploy failed (before v2.4).
+        doc! { "name": "failed", "info": {
+          "deployed_project_name": "failed",
+        } },
+        doc! { "name": "failed-null", "info": {
+          "deployed_project_name": "failed-null",
+          "deployed_services": null,
+        } },
+        // Deployed: a record, also one emptied by destroys (v2.4).
+        doc! { "name": "deployed", "info": {
+          "deployed_project_name": "deployed",
+          "deployed_services": [service],
+        } },
+        doc! { "name": "emptied", "info": {
+          "deployed_project_name": "emptied",
+          "deployed_services": [],
+        } },
+        // Never deployed at all.
+        doc! { "name": "never", "info": {} },
+        doc! { "name": "never-null", "info": {
+          "deployed_project_name": null,
+        } },
+      ])
+      .await
+      .unwrap();
+    assert_eq!(
+      clear_failed_deploy_projects(&client.stacks).await.unwrap(),
+      2
+    );
+    let mut projects = raw
+      .find(doc! {})
+      .await
+      .unwrap()
+      .try_collect::<Vec<_>>()
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|stack| {
+        let name = stack.get_str("name").unwrap().to_string();
+        let info = stack.get_document("info").unwrap();
+        // Present or not, as stored.
+        let project = info.get("deployed_project_name").map(|p| {
+          p.as_str().map(str::to_string).unwrap_or_default()
+        });
+        (name, project)
+      })
+      .collect::<Vec<_>>();
+    projects.sort();
+    let project = |name: &str, project: Option<&str>| {
+      (name.to_string(), project.map(str::to_string))
+    };
+    assert_eq!(
+      projects,
+      [
+        project("deployed", Some("deployed")),
+        project("emptied", Some("emptied")),
+        project("failed", None),
+        project("failed-null", None),
+        project("never", None),
+        // A null stays as it is: there is nothing to clear.
+        project("never-null", Some("")),
+      ]
+    );
+    assert_eq!(
+      clear_failed_deploy_projects(&client.stacks).await.unwrap(),
+      0
+    );
+    db.drop().await.unwrap();
+  }
 
   /// K4-1: the startup cleanup resolves only the open alerts the
   /// monitoring derives again, once their resource is gone; a failed

@@ -83,6 +83,23 @@ impl PeripheryClient {
     T: std::fmt::Debug + Serialize + HasResponse,
     T::Response: DeserializeOwned,
   {
+    self.request_on(Uuid::new_v4(), request).await
+  }
+
+  /// [Self::request], on the response channel `channel_id` chosen by
+  /// the caller, which must be unique (a fresh [Uuid::new_v4]).
+  /// Periphery handles the request by that id: a deploy is
+  /// registered by it there, so a cancel can name the deploy it is
+  /// for ([api::CancelDeploy::request]).
+  pub async fn request_on<T>(
+    &self,
+    channel_id: Uuid,
+    request: T,
+  ) -> anyhow::Result<T::Response>
+  where
+    T: std::fmt::Debug + Serialize + HasResponse,
+    T::Response: DeserializeOwned,
+  {
     let connection =
       periphery_connections().get(&self.id).await.with_context(
         || format!("No connection found for server {}", self.id),
@@ -91,7 +108,6 @@ impl PeripheryClient {
     // Polls connected 3 times before bailing
     connection.bail_if_not_connected().await?;
 
-    let channel_id = Uuid::new_v4();
     let (response_sender, mut response_receiever) = channel();
     // On the connection the request goes out on, where Periphery's
     // response comes back.

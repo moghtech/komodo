@@ -5,7 +5,8 @@ use komodo_client::entities::{
   ImageDigest,
   stack::{
     ComposeFile, ComposeService, Stack, StackInfo,
-    StackRemoteFileContents, StackServiceNames, StackState,
+    StackRemoteFileContents, StackService, StackServiceNames,
+    StackState,
   },
 };
 
@@ -13,14 +14,20 @@ use crate::{resource, state::stack_status_cache};
 
 /// The services of the Stack as recorded by its last deploy (their
 /// container names and images as that deploy resolved them), or else
-/// the services its latest files declare.
+/// the services its latest files declare. An empty record (every
+/// service it held was destroyed, and forgotten) is none.
 ///
 /// The record says what Komodo deployed, not what is on the host
 /// now: see [current_stack_services] for that.
 pub fn extract_services_from_stack(
   stack: &Stack,
 ) -> Vec<StackServiceNames> {
-  if let Some(mut services) = stack.info.deployed_services.clone() {
+  if let Some(mut services) = stack
+    .info
+    .deployed_services
+    .clone()
+    .filter(|services| !services.is_empty())
+  {
     for service in services.iter_mut().filter(|s| s.image.is_empty())
     {
       service.image = stack
@@ -35,6 +42,35 @@ pub fn extract_services_from_stack(
   } else {
     stack.info.latest_services.clone()
   }
+}
+
+/// Whether an image update is available for `service`, as the
+/// monitor lists it: the digest the last update check found for its
+/// image (on the `latest_services` of the Stack) is none of the
+/// digests of the image it runs.
+///
+/// Never for a service no deploy of the Stack brought up
+/// ([StackService::not_deployed], eg. one of an inactive profile
+/// which something else runs): Komodo's deploys don't touch it, so
+/// the update would never clear, and auto update would redeploy the
+/// Stack for it on every run, or start it by deploying it by name.
+pub fn service_update_available(
+  service: &StackService,
+  latest_services: &[StackServiceNames],
+) -> bool {
+  if service.not_deployed {
+    return false;
+  }
+  let Some(current_digests) = &service.image_digests else {
+    return false;
+  };
+  latest_services
+    .iter()
+    .find(|latest| latest.service_name == service.service)
+    .and_then(|latest| latest.image_digest.as_ref())
+    .is_some_and(|latest_digest| {
+      latest_digest.update_available(current_digests)
+    })
 }
 
 /// A service of a Stack as the monitor lists it
@@ -426,12 +462,7 @@ pub async fn forget_removed_services(stack: &Stack) -> bool {
   ) else {
     return false;
   };
-  let info = StackInfo {
-    // With none of them left there is no record anymore.
-    deployed_services: Some(deployed_services)
-      .filter(|services| !services.is_empty()),
-    ..Default::default()
-  };
+  let info = forgotten_info(deployed_services);
   match resource::update_info_fields::<Stack>(
     &stack.id,
     &info,
@@ -447,6 +478,19 @@ pub async fn forget_removed_services(stack: &Stack) -> bool {
       );
       false
     }
+  }
+}
+
+/// The info [forget_removed_services] writes: the deployed services
+/// it `kept`. With none of them left the record is empty, which reads
+/// as no record ([current_stack_services]), but is still one: none
+/// (null) stays what a Stack none of whose deploys succeeded has, as
+/// a Core before v2.4 left it, which the startup clears the deployed
+/// project name of (`startup::clear_projects_of_failed_deploys`).
+fn forgotten_info(kept: Vec<StackServiceNames>) -> StackInfo {
+  StackInfo {
+    deployed_services: Some(kept),
+    ..Default::default()
   }
 }
 
@@ -549,27 +593,58 @@ fn without_removed_services(
 
 /// The services the compose files among `files` (path, contents)
 /// declare, as Core reads them from the files: what the cache
-/// refresh lists as the latest services. A file it fails to read
-/// declares none.
+/// refresh lists as the latest services, and what a deploy adds to
+/// the ones it resolved ([latest_services_after_deploy]). One
+/// function for both, or the latest services would change with every
+/// deploy and change back with the next refresh. A file it fails to
+/// read declares none. `image_digests`: the latest image digest of
+/// each service known so far ([latest_image_digests]), kept on it.
 pub fn declared_services<'a>(
   stack: &Stack,
   project_name: &str,
   files: impl IntoIterator<Item = (&'a str, &'a str)>,
+  image_digests: &HashMap<String, ImageDigest>,
 ) -> Vec<StackServiceNames> {
-  let digests = HashMap::new();
   let mut services = Vec::new();
   for (path, contents) in files {
     // The additional files aren't read for services.
-    if stack.is_compose_file(path) {
-      let _ = extract_services_into_res(
-        project_name,
-        contents,
-        &digests,
-        &mut services,
+    if !stack.is_compose_file(path) {
+      continue;
+    }
+    if let Err(e) = extract_services_into_res(
+      project_name,
+      contents,
+      image_digests,
+      &mut services,
+    ) {
+      warn!(
+        stack = stack.id,
+        stack_name = stack.name,
+        path,
+        "Failed to read the services of a compose file | {e:#}",
       );
     }
   }
   services
+}
+
+/// The latest image digest of each service of the Stack, which the
+/// update check stored on its latest services: kept when they are
+/// read again from the files ([declared_services]).
+pub fn latest_image_digests(
+  stack: &Stack,
+) -> HashMap<String, ImageDigest> {
+  stack
+    .info
+    .latest_services
+    .iter()
+    .filter_map(|service| {
+      Some((
+        service.service_name.clone(),
+        service.image_digest.clone()?,
+      ))
+    })
+    .collect()
 }
 
 /// The latest services to store after a deploy: the ones it
@@ -592,6 +667,7 @@ pub fn latest_services_after_deploy(
     files
       .iter()
       .map(|file| (file.path.as_str(), file.contents.as_str())),
+    &latest_image_digests(stack),
   );
   for service in declared {
     if !latest
@@ -867,6 +943,24 @@ mod tests {
     );
   }
 
+  /// An empty record (each of its services destroyed and forgotten)
+  /// reads as none: the services are the latest ones.
+  #[test]
+  fn empty_record_reads_as_none() {
+    let latest = vec![service("web", "web:2")];
+    let names = |stack: &Stack| {
+      extract_services_from_stack(stack)
+        .into_iter()
+        .map(|service| service.service_name)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+      names(&stack(Some(Vec::new()), latest.clone())),
+      ["web"]
+    );
+    assert_eq!(names(&stack(None, latest)), ["web"]);
+  }
+
   /// An image the deploy didn't resolve comes from the latest files.
   #[test]
   fn deployed_service_without_image_takes_the_latest() {
@@ -975,10 +1069,27 @@ mod tests {
       ["web", "inc"]
     );
     assert_eq!(kept(&stack, true, &["web"]).unwrap(), ["web"]);
-    // Down to none: stored as no record.
+    // Down to none: stored as an empty record.
     let last =
       self::stack(Some(vec![service("old", "")]), Vec::new());
     assert!(kept(&last, true, &[]).unwrap().is_empty());
+  }
+
+  /// Forgetting the last deployed service stores an empty record, not
+  /// none: a Stack Komodo deployed keeps a record.
+  #[test]
+  fn forgetting_every_service_stores_an_empty_record() {
+    let update = crate::resource::partial_info_update(
+      &forgotten_info(Vec::new()),
+      &["deployed_services"],
+    )
+    .unwrap();
+    assert_eq!(
+      update,
+      database::mungos::mongodb::bson::doc! {
+        "$set": { "info.deployed_services": [] }
+      }
+    );
   }
 
   /// One which still has a container stays. So does one the files
@@ -1221,6 +1332,65 @@ services:
     );
   }
 
+  /// The services read from the files keep the image digest the
+  /// update check stored on the latest services, in the cache
+  /// refresh and after a deploy alike: one function reads them for
+  /// both.
+  #[test]
+  fn declared_services_keep_the_latest_image_digests() {
+    let stack = stack(
+      None,
+      vec![StackServiceNames {
+        service_name: String::from("debug"),
+        container_name: String::from("app-debug"),
+        image: String::from("debug:1"),
+        image_digest: Some(ImageDigest::new("debug:1", "sha256:abc")),
+      }],
+    );
+    let files = [StackRemoteFileContents {
+      path: String::from("compose.yaml"),
+      contents: String::from(
+        "services:
+  web:
+    image: web:1
+  debug:
+    image: debug:1
+    profiles: [debug]
+",
+      ),
+      ..Default::default()
+    }];
+    let digest_of_debug = |services: &[StackServiceNames]| {
+      services
+        .iter()
+        .find(|service| service.service_name == "debug")
+        .and_then(|service| service.image_digest.as_ref())
+        .and_then(|digest| digest.digest().map(str::to_string))
+    };
+    let deployed = latest_services_after_deploy(
+      &stack,
+      "app",
+      &[service("web", "web:1")],
+      &files,
+    );
+    assert_eq!(
+      digest_of_debug(&deployed).as_deref(),
+      Some("sha256:abc")
+    );
+    let refreshed = declared_services(
+      &stack,
+      "app",
+      files
+        .iter()
+        .map(|file| (file.path.as_str(), file.contents.as_str())),
+      &latest_image_digests(&stack),
+    );
+    assert_eq!(
+      digest_of_debug(&refreshed).as_deref(),
+      Some("sha256:abc")
+    );
+  }
+
   fn recorded(
     recorded: Option<Vec<StackServiceNames>>,
     resolved: &[StackServiceNames],
@@ -1400,6 +1570,56 @@ services:
       ["cache", "data", "db", "debug", "web"]
     );
     assert_eq!(with("host"), ["host"]);
+  }
+
+  /// An update is available for a service whose image the update
+  /// check found a newer digest of. Not for one no deploy of the
+  /// Stack brought up: an exited job of an inactive profile would
+  /// otherwise have auto update redeploy the Stack on every run, or
+  /// start the job.
+  #[test]
+  fn update_available_only_for_deployed_services() {
+    let latest = |digest: &str| StackServiceNames {
+      service_name: String::from("job"),
+      image_digest: Some(ImageDigest::new("org/job:1", digest)),
+      ..Default::default()
+    };
+    let running = |digest: &str, not_deployed: bool| StackService {
+      service: String::from("job"),
+      image_digests: Some(vec![ImageDigest::new(
+        "org/job:1",
+        digest,
+      )]),
+      not_deployed,
+      ..Default::default()
+    };
+    let newer = [latest("sha256:new")];
+    assert!(service_update_available(
+      &running("sha256:old", false),
+      &newer
+    ));
+    assert!(!service_update_available(
+      &running("sha256:old", true),
+      &newer
+    ));
+    // Running the latest digest already.
+    assert!(!service_update_available(
+      &running("sha256:new", false),
+      &newer
+    ));
+    // Not checked yet, or no container (no digests).
+    assert!(!service_update_available(
+      &running("sha256:old", false),
+      &[StackServiceNames {
+        service_name: String::from("job"),
+        ..Default::default()
+      }]
+    ));
+    let no_container = StackService {
+      service: String::from("job"),
+      ..Default::default()
+    };
+    assert!(!service_update_available(&no_container, &newer));
   }
 
   /// Without a record (never deployed, or destroyed since), a deploy
