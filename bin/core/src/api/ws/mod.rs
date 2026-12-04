@@ -98,9 +98,12 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybeSignedLogin {
 /// server's middleware authenticates a signed http request: the
 /// signature is verified over the `GET` (an empty body), its signer
 /// authenticated like on the request apis ([authenticate_session]:
-/// the key usable and its whitelist, the user enabled), and the
-/// signature refused a second time (the replay check, through
-/// [accept_signed_request]). The socket then carries a [SignedLogin],
+/// the key usable, its post-quantum key compared with the key's
+/// enrollment and its whitelist, the user enabled), and the request
+/// refused a second time (the replay check, through
+/// [accept_signed_request], which then enrolls the key of a first
+/// upgrade signed with both keys).
+/// The socket then carries a [SignedLogin],
 /// and is told `LOGGED_IN` once it opens. A refused upgrade is
 /// answered before the switch (a `4xx`), which the client reads like
 /// a refused login message.
@@ -380,10 +383,13 @@ mod tests {
             on: ApiListener,
             require_user_enabled: bool| async move {
         assert_eq!(on, listener);
-        let RequestAuthentication::PublicKey(public_key) = auth
-        else {
+        let RequestAuthentication::PublicKey(signed_by) = auth else {
           panic!("not authenticated by its signature");
         };
+        // Signed with both keys, as the clients sign: the lookup
+        // (the auth server's `get_signing_key`) gets the
+        // post-quantum key to compare with the key's enrollment.
+        assert!(signed_by.post_quantum.is_some());
         let user = User {
           id: String::from("65f1c0ffee0000000000abcd"),
           enabled,
@@ -394,7 +400,8 @@ mod tests {
         }
         let credential = Credential::SigningKey {
           id: user.id.clone(),
-          public_key,
+          public_key: signed_by.public_key,
+          post_quantum: signed_by.post_quantum,
           ip,
         };
         Ok((user, credential))
@@ -413,9 +420,17 @@ mod tests {
     .unwrap();
     let login = req.extensions().get::<SignedLogin>().unwrap();
     assert!(login.user.enabled);
+    let fingerprint = keys
+      .hybrid_public_key(mogh_pki::PkiKind::Signature)
+      .unwrap()
+      .post_quantum
+      .unwrap()
+      .into_inner();
     assert!(matches!(
       &login.credential,
-      Credential::SigningKey { public_key, .. } if public_key == keys.public()
+      Credential::SigningKey { public_key, post_quantum, .. }
+        if public_key == keys.public()
+          && post_quantum.as_deref() == Some(fingerprint.as_str())
     ));
     // The same signed upgrade again.
     let e = authenticate_signed_upgrade(

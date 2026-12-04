@@ -17,8 +17,9 @@ use reqwest::StatusCode;
 
 use crate::{
   auth::{
-    KomodoAuthImpl, api_key::delete_api_key,
-    signing_key::delete_signing_key,
+    KomodoAuthImpl,
+    api_key::delete_api_key,
+    signing_key::{delete_signing_key, stored_public_key},
   },
   helpers::{
     status::{
@@ -308,9 +309,12 @@ impl Resolve<WriteArgs> for DeleteSigningKeyForServiceUser {
       );
     }
 
+    // As listed, or with the fingerprint of its post-quantum key.
     let signing_key = db_client()
       .signing_keys
-      .find_one(doc! { "public_key": &self.public_key })
+      .find_one(
+        doc! { "public_key": stored_public_key(&self.public_key) },
+      )
       .await
       .context("Failed to query db for signing key")?;
     let signing_key = service_user_key(

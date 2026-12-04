@@ -6,9 +6,7 @@ use komodo_client::{
     DeleteOnboardingKey, DeleteOnboardingKeyResponse,
     UpdateOnboardingKey, UpdateOnboardingKeyResponse,
   },
-  entities::{
-    komodo_timestamp, onboarding_key::OnboardingKey, random_string,
-  },
+  entities::{komodo_timestamp, onboarding_key::OnboardingKey},
 };
 use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_pki::EncodedKeyPair;
@@ -29,8 +27,22 @@ use crate::{
 /// forms it takes and never the value.
 const INVALID_CHOSEN_KEY: &str = "Invalid onboarding private key: give it as PKCS#8 (PEM or base64 DER, as 'km key gen' or 'openssl genpkey -algorithm X25519' write it) or exactly 32 raw bytes, or leave it empty to have one generated";
 
-/// The onboarding key pair of a create: the private key handed back
-/// once, and the public key Core stores.
+/// The onboarding key pair of a create ([onboarding_key_pair]).
+#[derive(Debug)]
+struct OnboardingKeyPair {
+  /// The private key, handed back once.
+  private_key: String,
+  /// The public key Core stores.
+  public_key: String,
+  /// The fingerprint of the post-quantum key the private key
+  /// carries, stored with the public key
+  /// ([OnboardingKey::post_quantum]): a Periphery onboarding with
+  /// the key has to prove it too. Empty for a private key without
+  /// one.
+  post_quantum: String,
+}
+
+/// The onboarding key pair of a create.
 ///
 /// A chosen private key (`chosen`, given in the UI or with
 /// `km create onboarding-key -k`) is parsed as mogh_pki parses a key
@@ -48,35 +60,44 @@ const INVALID_CHOSEN_KEY: &str = "Invalid onboarding private key: give it as PKC
 /// reason, never the value. An empty one is no choice: a key is
 /// generated.
 ///
-/// The generated key (`O_..._O`, 32 random characters) keeps the
-/// lenient parse it is made for, as Periphery parses the onboarding
-/// key it is given.
+/// The generated key is one as `km key gen` makes it (PKCS#8, base64
+/// DER), which carries a post-quantum key: its fingerprint is stored
+/// with the public key, so somebody who broke the X25519 key alone
+/// can't onboard with it. A Periphery before v2.4 can't read such a
+/// key: for one, a key of 32 raw bytes is chosen, which is its
+/// X25519 key alone (so is a chosen PKCS#8 key without a
+/// post-quantum key).
 fn onboarding_key_pair(
   chosen: Option<String>,
-) -> mogh_error::Result<(String, String)> {
+) -> mogh_error::Result<OnboardingKeyPair> {
+  let mutual = mogh_pki::PkiKind::Mutual;
   let chosen =
     chosen.filter(|private_key| !private_key.trim().is_empty());
-  if let Some(private_key) = chosen {
-    let public_key = EncodedKeyPair::from_inline_key(
-      mogh_pki::PkiKind::Mutual,
-      &private_key,
-    )
-    .map_err(|e| {
-      e.context(INVALID_CHOSEN_KEY)
-        .status_code(StatusCode::BAD_REQUEST)
-    })?
-    .public
-    .into_inner();
-    return Ok((private_key, public_key));
-  }
-  let private_key = format!("O_{}_O", random_string(28));
-  let public_key = EncodedKeyPair::from_private_key(
-    mogh_pki::PkiKind::Mutual,
-    &private_key,
-  )?
-  .public
-  .into_inner();
-  Ok((private_key, public_key))
+  let (private_key, pair) = match chosen {
+    Some(private_key) => {
+      let pair =
+        EncodedKeyPair::from_inline_key(mutual, &private_key)
+          .map_err(|e| {
+            e.context(INVALID_CHOSEN_KEY)
+              .status_code(StatusCode::BAD_REQUEST)
+          })?;
+      (private_key, pair)
+    }
+    None => {
+      let pair = EncodedKeyPair::generate(mutual)?;
+      (pair.private().to_string(), pair)
+    }
+  };
+  let post_quantum = pair
+    .hybrid_public_key(mutual)?
+    .post_quantum
+    .map(|fingerprint| fingerprint.into_inner())
+    .unwrap_or_default();
+  Ok(OnboardingKeyPair {
+    private_key,
+    public_key: pair.public.into_inner(),
+    post_quantum,
+  })
 }
 
 impl Resolve<WriteArgs> for CreateOnboardingKey {
@@ -103,8 +124,11 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
       );
     }
     check_can_make_credentials(admin)?;
-    let (private_key, public_key) =
-      onboarding_key_pair(self.private_key)?;
+    let OnboardingKeyPair {
+      private_key,
+      public_key,
+      post_quantum,
+    } = onboarding_key_pair(self.private_key)?;
     let tags = if self.tags.is_empty() {
       self.tags
     } else {
@@ -122,6 +146,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     };
     let onboarding_key = OnboardingKey {
       public_key,
+      post_quantum,
       name: self.name,
       enabled: true,
       onboarded: Default::default(),
@@ -322,37 +347,68 @@ mod tests {
       assert!(message.contains(INVALID_CHOSEN_KEY), "{message}");
       assert!(!message.contains(weak), "{message}");
     }
-    // PKCS#8, as `km key gen` writes it: its own public key.
+    // PKCS#8, as `km key gen` writes it: its own public key, and
+    // the fingerprint of the post-quantum key it carries.
     let generated = EncodedKeyPair::generate(mutual).unwrap();
-    let (private_key, public_key) =
-      onboarding_key_pair(Some(generated.private().to_string()))
+    let hybrid = generated.hybrid_public_key(mutual).unwrap();
+    let fingerprint = hybrid.post_quantum.clone().unwrap();
+    for private_key in
+      [generated.private().to_string(), generated.private.as_pem()]
+    {
+      let pair =
+        onboarding_key_pair(Some(private_key.clone())).unwrap();
+      assert_eq!(pair.private_key, private_key);
+      assert_eq!(pair.public_key, generated.public());
+      assert_eq!(pair.post_quantum, fingerprint.as_str());
+    }
+    // PKCS#8 without a post-quantum key (`openssl genpkey -algorithm
+    // X25519`): the X25519 key alone.
+    let classical = EncodedKeyPair::from_private_key(
+      mutual,
+      "0123456789abcdef0123456789abcdeX",
+    )
+    .unwrap();
+    let pair =
+      onboarding_key_pair(Some(classical.private().to_string()))
         .unwrap();
-    assert_eq!(private_key, generated.private());
-    assert_eq!(public_key, generated.public());
+    assert_eq!(pair.private_key, classical.private());
+    assert_eq!(pair.public_key, classical.public());
+    assert_eq!(pair.post_quantum, "");
     // Exactly 32 raw bytes, used as given: Periphery's lenient parse
-    // of the same value makes the same key.
+    // of the same value makes the same key. No post-quantum key: the
+    // key a Periphery before v2.4 can onboard with.
     let raw = "0123456789abcdef0123456789abcdef";
-    let (private_key, public_key) =
-      onboarding_key_pair(Some(raw.to_string())).unwrap();
-    assert_eq!(private_key, raw);
+    let pair = onboarding_key_pair(Some(raw.to_string())).unwrap();
+    assert_eq!(pair.private_key, raw);
     let lenient =
       EncodedKeyPair::from_private_key(mutual, raw).unwrap();
-    assert_eq!(public_key, lenient.public());
-    // None or blank: a generated key, which its public key matches.
+    assert_eq!(pair.public_key, lenient.public());
+    assert_eq!(pair.post_quantum, "");
+    // None or blank: a generated key with a post-quantum key, which
+    // the public key and the fingerprint match as Periphery reads
+    // the private key.
     for chosen in
       [None, Some(String::new()), Some(String::from("  "))]
     {
-      let (private_key, public_key) =
-        onboarding_key_pair(chosen).unwrap();
-      assert!(
-        private_key.starts_with("O_") && private_key.ends_with("_O"),
-        "{private_key}"
-      );
-      assert_eq!(private_key.len(), 32);
-      let pair =
-        EncodedKeyPair::from_private_key(mutual, &private_key)
+      let pair = onboarding_key_pair(chosen).unwrap();
+      let read =
+        EncodedKeyPair::from_private_key(mutual, &pair.private_key)
           .unwrap();
-      assert_eq!(public_key, pair.public());
+      assert_eq!(pair.public_key, read.public());
+      let fingerprint =
+        read.hybrid_public_key(mutual).unwrap().post_quantum.expect(
+          "a generated onboarding key has a post-quantum key",
+        );
+      assert_eq!(pair.post_quantum, fingerprint.as_str());
+      // One line of base64, as it goes into a config or a command.
+      assert!(
+        pair
+          .private_key
+          .chars()
+          .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)),
+        "{}",
+        pair.private_key
+      );
     }
   }
 }

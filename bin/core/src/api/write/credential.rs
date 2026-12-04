@@ -46,7 +46,10 @@ use mogh_error::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  auth::{KomodoAuthImpl, api_key::whitelist_description},
+  auth::{
+    KomodoAuthImpl, api_key::whitelist_description,
+    signing_key::stored_public_key,
+  },
   state::db_client,
 };
 
@@ -143,9 +146,11 @@ impl Resolve<WriteArgs> for UpdateSigningKey {
     }: &WriteArgs,
   ) -> mogh_error::Result<UpdateSigningKeyResponse> {
     let db = db_client();
+    // As listed, or with the fingerprint of its post-quantum key.
+    let public_key = stored_public_key(&self.public_key);
     let signing_key = db
       .signing_keys
-      .find_one(doc! { "public_key": &self.public_key })
+      .find_one(doc! { "public_key": &public_key })
       .await
       .context("Failed to query db for signing key")?;
     let signing_key = managed_key(
@@ -164,7 +169,7 @@ impl Resolve<WriteArgs> for UpdateSigningKey {
         let write = db
           .signing_keys
           .find_one_and_update(
-            judged.filter("public_key", &self.public_key),
+            judged.filter("public_key", &public_key),
             update.document(),
           )
           .return_document(ReturnDocument::After);
@@ -175,7 +180,7 @@ impl Resolve<WriteArgs> for UpdateSigningKey {
       || {
         let read = db
           .signing_keys
-          .find_one(doc! { "public_key": &self.public_key });
+          .find_one(doc! { "public_key": &public_key });
         async {
           let key = read
             .await

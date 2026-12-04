@@ -44,10 +44,11 @@ use crate::{
       rotate_core_keys,
     },
     query::find_swarm_or_server,
+    status::NotFound,
     update::update_update,
   },
   resource::{
-    ServerKeyRotation, lock_key_rotation, rotate_server_keys,
+    self, ServerKeyRotation, lock_key_rotation, rotate_server_keys,
   },
   state::{
     db_client, deployment_status_cache, server_status_cache,
@@ -575,6 +576,32 @@ impl Resolve<ExecuteArgs> for RotateAllServerKeys {
         Ok(server) => server,
         Err(e) => {
           warn!("Failed to parse Server | {e:#}");
+          continue;
+        }
+      };
+      // The query read this Server before the ones ahead of it were
+      // rotated. It is read again now, so its rotation works from
+      // the keys the Server has (the next key is stored only on
+      // those), and from whether it is still rotated at all.
+      let server = match resource::get::<Server>(&server.id).await {
+        Ok(server) => server,
+        Err(e) if e.downcast_ref::<NotFound>().is_some() => {
+          let _ = write!(
+            &mut log,
+            "\nSkipping {}: Server Deleted ⚙️",
+            bold(&server.name)
+          );
+          continue;
+        }
+        Err(e) => {
+          record_server_key_rotation(
+            &mut update,
+            &mut log,
+            &server.name,
+            Err(e.context(
+              "Failed to read the Server before rotating its keys",
+            )),
+          );
           continue;
         }
       };

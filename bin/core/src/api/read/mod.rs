@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use crate::{
   auth::authenticated,
-  config::{core_config, core_keys},
+  config::{core_config, core_public_key},
   helpers::{
     query::{
       get_action_state, get_all_tags, get_cached_stack_state,
@@ -452,7 +452,7 @@ impl Resolve<ReadArgs> for GetCoreInfo {
       enable_fancy_toml: config.enable_fancy_toml,
       timezone: config.timezone.clone(),
       default_pagination_limit: config.default_pagination_limit,
-      public_key: core_keys().load().public.to_string(),
+      public_key: core_public_key(),
     };
     Ok(info)
   }

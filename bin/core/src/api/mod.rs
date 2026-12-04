@@ -23,7 +23,7 @@ pub mod write;
 
 mod listener;
 mod terminal;
-mod ws;
+pub(crate) mod ws;
 
 pub fn app() -> Router {
   let config = core_config();

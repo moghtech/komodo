@@ -41,6 +41,27 @@ pub fn db_client() -> &'static database::Client {
   })
 }
 
+/// For an ignored test running Core's own code (which reads
+/// [db_client]) against the throwaway MongoDB at
+/// `KOMODO_TEST_MONGO_URI`: a database of its own (`name`, emptied
+/// first) with Komodo's collections and indexes. The client is bound
+/// to the runtime of the test which makes it (its connections end
+/// with it), so one test of a run does this: it panics when the
+/// client is set already.
+#[cfg(test)]
+pub async fn init_test_db_client(
+  name: &str,
+) -> &'static database::Client {
+  let db = crate::helpers::index_use::live_database(name).await;
+  let client = database::Client::from_database(db)
+    .await
+    .expect("Failed to create the collections");
+  if DB_CLIENT.set(client).is_err() {
+    panic!("db_client was set already: one test of a run sets it");
+  }
+  db_client()
+}
+
 /// Must be called in app startup sequence.
 pub async fn init_db_client() {
   let init = async {

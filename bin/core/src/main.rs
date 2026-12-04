@@ -80,9 +80,14 @@ async fn app() -> anyhow::Result<()> {
       ));
     }
 
-    // Init + log public key. Will crash if invalid private key here.
-    info!("Public Key: {}", core_keys().load().public);
+    // Init the key pair. Will crash if invalid private key here.
+    let _ = core_keys();
     resolve_interrupted_core_key_rotation();
+    // A key file from before v2.4 gets its post-quantum key.
+    config::add_core_post_quantum_key();
+    // With the fingerprint of the post-quantum key behind it: the
+    // form to give a Periphery's 'core_public_keys'.
+    info!("Public Key: {}", config::core_public_key());
 
     if config::example_webhook_secret_dropped() {
       error!(
