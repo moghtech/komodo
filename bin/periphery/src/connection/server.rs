@@ -25,9 +25,8 @@ use transport::{
     ServerLoginFlow, is_binding_failure,
   },
   websocket::{
-    Websocket, WebsocketExt,
     axum::{AxumWebsocket, limit_message_size},
-    login::LoginWebsocketExt,
+    session::SessionWebsocket,
   },
 };
 
@@ -123,7 +122,7 @@ async fn handler(
   );
 
   Ok(ws.on_upgrade(move |socket| async move {
-    let mut socket = AxumWebsocket(socket);
+    let mut socket = SessionWebsocket::new(AxumWebsocket(socket));
 
     // Make sure receiver locked over the login.
     let mut receiver = match channel.receiver() {
@@ -214,7 +213,7 @@ fn login_identifiers(
   fields(direction = "CoreToPeriphery")
 )]
 async fn handle_login(
-  socket: &mut AxumWebsocket,
+  socket: &mut SessionWebsocket<AxumWebsocket>,
   identifiers: ConnectionIdentifiers<'_>,
 ) -> anyhow::Result<()> {
   socket

@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use axum::http::{HeaderValue, StatusCode};
+use mogh_pki::SpkiPublicKey;
 use periphery_client::{
   CONNECTION_RETRY_SECONDS, transport::LoginMessage,
 };
@@ -12,10 +13,7 @@ use transport::{
     ConnectionIdentifiers, LoginFlow, LoginFlowArgs,
   },
   fix_ws_address,
-  websocket::{
-    WebsocketExt, login::LoginWebsocketExt,
-    tungstenite::TungsteniteWebsocket,
-  },
+  websocket::tungstenite::{Connected, TungsteniteWebsocket},
 };
 
 use crate::{
@@ -175,7 +173,7 @@ pub async fn handler(
 
 #[instrument("OnboardingFlow", skip_all)]
 async fn handle_onboarding(
-  mut socket: TungsteniteWebsocket,
+  mut socket: Connected,
   identifiers: ConnectionIdentifiers<'_>,
 ) -> anyhow::Result<bool> {
   let config = periphery_config();
@@ -195,11 +193,23 @@ async fn handle_onboarding(
   .await
   .context("Onboarding failed")?;
 
-  // Post onboarding login 1: Send public key
+  // A Core before v2.4 knows no session: the public key crosses as
+  // it is, and whoever sits between the two can put its own in its
+  // place, as in every version before v2.4.
+  if socket.legacy() {
+    warn!(
+      "Komodo Core {} runs a version before v2.4, which doesn't encrypt the connection with the keys of the login: the public key this Periphery sends to onboard is protected by TLS alone. Update Core to v2.4 or newer.",
+      String::from_utf8_lossy(identifiers.host)
+    );
+  }
+
+  // Post onboarding login 1: Send public key, in the session of the
+  // login like its outcome, so it arrives as sent.
   socket
-    .send_message(LoginMessage::PublicKey(
-      periphery_keys().load().public.clone(),
-    ))
+    .send_message(LoginMessage::PublicKey(onboarding_public_key(
+      &periphery_keys().load(),
+      socket.legacy(),
+    )?))
     .await
     .context("Failed to send public key bytes")?;
 
@@ -216,9 +226,26 @@ async fn handle_onboarding(
   Ok(true)
 }
 
+/// The public key Periphery onboards with. To a Core from v2.4 on
+/// it comes with the fingerprint of its post-quantum key
+/// (`<public key>.<fingerprint>`), which Core pins with it: the
+/// logins of the Server have to prove both from the first one. A
+/// Core before v2.4 (`legacy`) takes the public key alone.
+fn onboarding_public_key(
+  keys: &mogh_pki::EncodedKeyPair,
+  legacy: bool,
+) -> anyhow::Result<SpkiPublicKey> {
+  if legacy {
+    return Ok(keys.public.clone());
+  }
+  let public_key = crate::state::hybrid_public_key(keys)?;
+  // The message carries the string as it is.
+  Ok(SpkiPublicKey::from(public_key.to_string()))
+}
+
 async fn connect_websocket(
   url: &str,
-) -> anyhow::Result<(TungsteniteWebsocket, HeaderValue)> {
+) -> anyhow::Result<(Connected, HeaderValue)> {
   let config = periphery_config();
   TungsteniteWebsocket::connect_maybe_tls_insecure(url, config.core_tls_insecure_skip_verify)
     .await

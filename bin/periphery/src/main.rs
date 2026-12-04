@@ -42,7 +42,18 @@ async fn app() -> anyhow::Result<()> {
     config::log_unknown_config_keys();
 
     // Init + log public key. Will crash if invalid private key here.
-    info!("Public Key: {}", periphery_keys().load().public);
+    let keys = periphery_keys();
+    // A key file from before v2.4 gets its post-quantum key.
+    state::add_post_quantum_key(keys);
+    // With the fingerprint of the post-quantum key behind it: the
+    // form Core shows for the Server once it pinned both.
+    match state::hybrid_public_key(&keys.load()) {
+      Ok(public_key) => info!("Public Key: {public_key}"),
+      Err(e) => {
+        warn!("{e:#}");
+        info!("Public Key: {}", keys.load().public);
+      }
+    }
 
     // Init core public keys. Will crash if invalid core public keys here.
     core_public_keys();

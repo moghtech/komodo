@@ -1,7 +1,8 @@
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use anyhow::anyhow;
 use encoding::{CastBytes as _, Decode as _, Encode as _};
+use mogh_pki::{SpkiPublicKey, pq::HybridPublicKey};
 use mogh_resolver::Resolve;
 use periphery_client::transport::{
   EncodedRequestMessage, EncodedTransportMessage, RequestMessage,
@@ -15,13 +16,17 @@ use transport::{
   channel::{BufferedReceiver, Sender, UndeliveredMessage},
   websocket::{
     Websocket, WebsocketReceiverExt as _, WebsocketSender as _,
+    session::SessionWebsocket,
   },
 };
 
 use crate::{
   api::{Args, PeripheryRequest},
   config::periphery_config,
-  state::{CorePublicKeys, core_public_keys, periphery_keys},
+  state::{
+    CoreKeyVerdict, CorePublicKeys, PostQuantumPin, core_public_keys,
+    periphery_keys,
+  },
 };
 
 pub mod client;
@@ -29,23 +34,113 @@ pub mod server;
 
 impl PublicKeyValidator for &CorePublicKeys {
   type ValidationResult = ();
-  #[instrument("ValidateCorePublicKey", skip(self))]
-  async fn validate(&self, public_key: String) -> anyhow::Result<()> {
-    if self.is_valid(&public_key).await {
+
+  /// A Core whose key this Periphery doesn't pin is refused before
+  /// Periphery sends its own key (a login to Core). Pins nothing.
+  #[instrument(
+    "LookAtCorePublicKey",
+    skip_all,
+    fields(public_key = %public_key)
+  )]
+  async fn validate_classical(
+    &self,
+    public_key: &SpkiPublicKey,
+  ) -> anyhow::Result<()> {
+    if self.could_accept(public_key) {
       Ok(())
     } else {
-      Err(
-        anyhow!("{public_key} is invalid")
-          .context("Ensure public key matches one of the 'core_public_keys' in periphery config (PERIPHERY_CORE_PUBLIC_KEYS)")
-          .context("Periphery failed to validate Core public key"),
-      )
+      Err(unknown_core_key(public_key))
+    }
+  }
+
+  #[instrument(
+    "ValidateCorePublicKey",
+    skip_all,
+    fields(public_key = %public_key)
+  )]
+  async fn validate(
+    &self,
+    public_key: HybridPublicKey,
+  ) -> anyhow::Result<()> {
+    match self.check(&public_key).await {
+      CoreKeyVerdict::Accepted => Ok(()),
+      CoreKeyVerdict::Unknown => Err(unknown_core_key(&public_key)),
+      CoreKeyVerdict::PostQuantumRequired { pinned } => {
+        Err(post_quantum_key_not_proved(
+          &public_key,
+          &pinned,
+          self.post_quantum_pins_path(),
+        ))
+      }
+      CoreKeyVerdict::PostQuantumPinsUnreadable { error } => {
+        Err(post_quantum_pins_unreadable(&public_key, error))
+      }
     }
   }
 }
 
+/// The login error for a Core key this Periphery doesn't pin.
+fn unknown_core_key(
+  public_key: impl std::fmt::Display,
+) -> anyhow::Error {
+  anyhow!("{public_key} is invalid")
+    .context("Ensure public key matches one of the 'core_public_keys' in periphery config (PERIPHERY_CORE_PUBLIC_KEYS)")
+    .context("Periphery failed to validate Core public key")
+}
+
+/// The login error for a Core which proved a pinned public key
+/// without the post-quantum key pinned with it (`pinned`): it says
+/// which one is pinned, what Core proved, and how to accept this
+/// Core when it is the right one (`pins`: the file Periphery
+/// records the post-quantum keys in).
+fn post_quantum_key_not_proved(
+  proved: &HybridPublicKey,
+  pinned: &PostQuantumPin,
+  pins: &Path,
+) -> anyhow::Error {
+  let got = match &proved.post_quantum {
+    Some(other) => format!("it proved another one ({other})"),
+    None => String::from(
+      "it proved none (a Core before v2.4, or one whose private key lost its post-quantum key)",
+    ),
+  };
+  let fix = if pinned.given {
+    String::from(
+      "If this is your Core, set the fingerprint behind its public key in 'core_public_keys' (PERIPHERY_CORE_PUBLIC_KEYS, or the key file it names) to the one Core shows (Komodo Settings page), or remove the fingerprint, and restart Periphery",
+    )
+  } else {
+    format!(
+      "If this is your Core, remove the line of its public key from {pins:?} on the Periphery host and restart Periphery: it pins the post-quantum key Core proves next"
+    )
+  };
+  anyhow!(
+    "Core proved the public key {}, which this Periphery trusts, but not the post-quantum key pinned with it ({}): {got}",
+    proved.public_key,
+    pinned.fingerprint
+  )
+  .context(fix)
+  .context("Periphery failed to validate Core public key")
+}
+
+/// The login error for a Core which proved a pinned public key
+/// this Periphery knows no post-quantum key for, while the file
+/// these are recorded in can't be read (`error`, which names the
+/// file and what to do).
+fn post_quantum_pins_unreadable(
+  proved: &HybridPublicKey,
+  error: String,
+) -> anyhow::Error {
+  anyhow!(error)
+    .context(format!(
+      "Core proved the public key {}, which this Periphery trusts, but Periphery can't read which post-quantum key is pinned with it",
+      proved.public_key
+    ))
+    .context("Periphery failed to validate Core public key")
+}
+
 #[instrument("StandardCoreLoginFlow", skip(socket, identifiers))]
 async fn handle_login<W: Websocket, L: LoginFlow>(
-  socket: &mut W,
+  socket: &mut SessionWebsocket<W>,
   identifiers: ConnectionIdentifiers<'_>,
   should_close: bool,
 ) -> anyhow::Result<()> {
@@ -59,12 +154,28 @@ async fn handle_login<W: Websocket, L: LoginFlow>(
   .await
 }
 
+/// Runs the connection over the socket Core logged in on: every
+/// message goes through the session of the login from here on too.
 async fn handle_socket<W: Websocket>(
-  socket: W,
+  socket: SessionWebsocket<W>,
   core: &str,
   sender: &Sender<EncodedTransportMessage>,
   receiver: &mut BufferedReceiver<EncodedTransportMessage>,
 ) {
+  let legacy = socket.legacy();
+  let (mut ws_write, mut ws_read) = match socket.into_connection() {
+    Ok(halves) => halves,
+    Err(e) => {
+      warn!("No connection with Komodo Core {core} | {e:#}");
+      return;
+    }
+  };
+  if legacy {
+    warn!(
+      "Komodo Core {core} runs a version before v2.4, which doesn't encrypt the connection with the keys of the login: it is protected by TLS alone. Update Core to v2.4 or newer."
+    );
+  }
+
   let config = periphery_config();
   info!(
     "Logged in to Komodo Core {core} websocket{}",
@@ -78,8 +189,6 @@ async fn handle_socket<W: Websocket>(
   );
 
   crate::health::core_connected(core).await;
-
-  let (mut ws_write, mut ws_read) = socket.split();
 
   let forward_writes = async {
     // A resend cut off by the last connection closing,
@@ -336,5 +445,51 @@ mod tests {
       format!("{e:#}").contains("doesn't know the PollSwarmStatusV9"),
       "{e:#}"
     );
+  }
+
+  /// A Core whose key has no post-quantum key pinned yet is refused
+  /// while the file these are recorded in can't be read, with an
+  /// error which names the file.
+  #[tokio::test]
+  async fn a_core_is_refused_while_the_recorded_keys_are_unreadable()
+  {
+    use komodo_client::entities::config::periphery::PeripheryConfig;
+    use mogh_pki::{EncodedKeyPair, PkiKind};
+
+    let root = std::env::temp_dir().join(format!(
+      "komodo_periphery_connection_test_{}_unreadable",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("keys")).unwrap();
+    let core = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let proved = core.hybrid_public_key(PkiKind::Mutual).unwrap();
+    let config: &'static PeripheryConfig =
+      Box::leak(Box::new(PeripheryConfig {
+        root_directory: root.clone(),
+        core_addresses: vec![String::from(
+          "wss://komodo.example.com",
+        )],
+        core_public_keys: Some(vec![core.public.to_string()]),
+        ..Default::default()
+      }));
+    let keys = CorePublicKeys::try_new(config).ok().unwrap();
+
+    let path = root.join("keys/core.pq");
+    std::fs::write(&path, [0xff]).unwrap();
+    let e = (&keys).validate(proved.clone()).await.unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+      e.starts_with(&format!(
+        "Periphery failed to validate Core public key: Core proved the public key {}, which this Periphery trusts, but Periphery can't read which post-quantum key is pinned with it: Failed to read the post-quantum keys pinned for Core at {path:?}.",
+        core.public
+      )),
+      "{e}"
+    );
+
+    std::fs::remove_file(&path).unwrap();
+    (&keys).validate(proved).await.unwrap();
+
+    let _ = std::fs::remove_dir_all(&root);
   }
 }

@@ -27,7 +27,7 @@ command.workspace = true
 mogh_config.workspace = true
 mogh_logger = { workspace = true, features = ["init", "custom_ca"] }
 mogh_cache.workspace = true
-mogh_pki.workspace = true
+mogh_pki = { workspace = true, features = ["hybrid"] }
 mogh_rate_limit.workspace = true
 git.workspace = true
 # mogh

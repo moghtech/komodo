@@ -6,7 +6,9 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use komodo_client::entities::NoData;
-use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
+use mogh_pki::{
+  EncodedKeyPair, PkiKind, RotatableKeyPair, pq::HybridPublicKey,
+};
 use mogh_resolver::Resolve;
 use periphery_client::api::keys::{
   AbortCorePublicKeyRotation, BeginPrivateKeyRotation,
@@ -17,7 +19,9 @@ use periphery_client::api::keys::{
 
 use crate::{
   config::periphery_config,
-  state::{core_public_keys, periphery_keys, rotation_pin},
+  state::{
+    core_public_keys, hybrid_public_key, periphery_keys, rotation_pin,
+  },
 };
 
 //
@@ -83,17 +87,21 @@ impl Resolve<crate::api::Args> for CommitPrivateKeyRotation {
 /// Core skips the Server then, rather than failing on it at every
 /// rotation (a key file in a read-only secret mount was a key given
 /// inline before v2.4, which was skipped).
+///
+/// Both keys are answered as Core pins them ([public_key_for_core]):
+/// the next key comes with the fingerprint of its post-quantum key,
+/// so Core requires both from its first login.
 fn begin_rotation(
   keys: &RotatableKeyPair,
 ) -> anyhow::Result<BeginPrivateKeyRotationResponse> {
   // A key given inline, which can't be rotated: its commit is
   // the key in use, which changes nothing.
   let Some(path) = keys.path() else {
-    return Ok(not_rotated(keys, None));
+    return not_rotated(keys, None);
   };
   if let Some(reason) = not_rotatable_key_file(path) {
     drop_candidate(keys);
-    return Ok(not_rotated(keys, Some(reason)));
+    return not_rotated(keys, Some(reason));
   }
   finish_previous_rotation(keys)?;
   let rotation = match keys.begin_rotation() {
@@ -106,12 +114,12 @@ fn begin_rotation(
         "Periphery can't write beside its key file {path:?} ({blocked}), where a key rotation writes the next key, so its key isn't rotated. Keep the key file in a directory Periphery can write to, to rotate it"
       );
       log_not_rotatable(&reason);
-      return Ok(not_rotated(keys, Some(reason)));
+      return not_rotated(keys, Some(reason));
     }
   };
   Ok(BeginPrivateKeyRotationResponse {
-    public_key: rotation.previous().public.as_str().to_owned(),
-    next_public_key: rotation.candidate().public.as_str().to_owned(),
+    public_key: public_key_for_core(&rotation.previous())?,
+    next_public_key: public_key_for_core(rotation.candidate())?,
     not_rotatable: None,
   })
   // Dropped uncommitted, the rotation leaves its next key in place
@@ -124,20 +132,32 @@ fn begin_rotation(
 fn not_rotated(
   keys: &RotatableKeyPair,
   reason: Option<String>,
-) -> BeginPrivateKeyRotationResponse {
-  let public_key = keys.load().public.as_str().to_owned();
-  BeginPrivateKeyRotationResponse {
+) -> anyhow::Result<BeginPrivateKeyRotationResponse> {
+  let public_key = public_key_for_core(&keys.load())?;
+  Ok(BeginPrivateKeyRotationResponse {
     next_public_key: public_key.clone(),
     public_key,
     not_rotatable: reason,
-  }
+  })
+}
+
+/// The public key of `keys` as a key rotation tells it to Core: the
+/// form Core pins ([hybrid_public_key]), `<public key>`, or
+/// `<public key>.<fingerprint>` for a key with a post-quantum key.
+fn public_key_for_core(
+  keys: &EncodedKeyPair,
+) -> anyhow::Result<String> {
+  hybrid_public_key(keys).map(|public_key| public_key.to_string())
 }
 
 /// [CommitPrivateKeyRotation] of `public_key` for `keys`: switches to
 /// the rotation's next key (the live key file is replaced, the key in
 /// use from then on), when `public_key` is that key. Committing the
 /// key in use is done already (a commit whose response didn't reach
-/// Core); any other key is refused, changing nothing.
+/// Core); any other key is refused, changing nothing. `public_key`
+/// is the key as [BeginPrivateKeyRotation] answered it, or the X25519
+/// key alone: a fingerprint it names has to be the one of the next
+/// key's post-quantum key (Core pinned it with the key).
 ///
 /// A key file which turns out not to be replaceable at the switch
 /// (one [not_rotatable_key_file] couldn't tell, eg. without a
@@ -149,16 +169,18 @@ fn commit_rotation(
   keys: &RotatableKeyPair,
   public_key: &str,
 ) -> anyhow::Result<CommitPrivateKeyRotationResponse> {
-  let public_key =
-    SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, public_key)
-      .context("Invalid public key to commit")?;
+  let named = HybridPublicKey::parse(PkiKind::Mutual, public_key)
+    .context("Invalid public key to commit")?;
+  let public_key = named.public_key.clone();
   if keys.load().public != public_key {
     finish_previous_rotation(keys)?;
     let rotation = keys.begin_rotation()?;
-    if rotation.candidate().public != public_key {
+    let candidate = hybrid_public_key(rotation.candidate())?;
+    if candidate.public_key != public_key
+      || (named.is_post_quantum() && named != candidate)
+    {
       return Err(anyhow!(
-        "{public_key} is not the next key of this Periphery's key rotation, {}: begin the rotation again",
-        rotation.candidate().public
+        "{named} is not the next key of this Periphery's key rotation, {candidate}: begin the rotation again"
       ));
     }
     if let Err(e) = rotation.commit() {
@@ -374,22 +396,18 @@ impl Resolve<crate::api::Args> for RotateCorePublicKey {
   ) -> anyhow::Result<NoData> {
     // Checked before it is pinned: a pin file which doesn't load
     // stops a Periphery server at every start.
-    let public_key = SpkiPublicKey::from_maybe_pem(
-      PkiKind::Mutual,
-      &self.public_key,
-    )
-    .context("Invalid Core public key")?;
+    let public_key =
+      HybridPublicKey::parse(PkiKind::Mutual, &self.public_key)
+        .context("Invalid Core public key")?;
     let previous = self
       .previous_public_key
       .as_deref()
-      .map(|previous| {
-        SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, previous)
-          .context("Invalid previous Core public key")
-      })
-      .transpose()?;
+      .map(|previous| core_key(previous, "previous"))
+      .transpose()?
+      .map(|previous| previous.public_key);
 
     // Already pinned, eg. a retried rotation.
-    if core_public_keys().load().contains(&public_key) {
+    if core_public_keys().load().contains(&public_key.public_key) {
       return Ok(NoData {});
     }
 
@@ -401,7 +419,7 @@ impl Resolve<crate::api::Args> for RotateCorePublicKey {
 
     // Core is told if its next login wouldn't be accepted,
     // rather than answered as if it would.
-    if !core_public_keys().load().contains(&public_key) {
+    if !core_public_keys().load().contains(&public_key.public_key) {
       return Err(anyhow::anyhow!(
         "Wrote the new Core public key to {path:?}, but it isn't pinned after reloading the Core public keys"
       ));
@@ -413,12 +431,14 @@ impl Resolve<crate::api::Args> for RotateCorePublicKey {
 
 //
 
-/// A Core public key a Core key rotation request names.
+/// A Core public key a Core key rotation request names: as Core
+/// shows it, `<public key>`, or `<public key>.<fingerprint>` when
+/// the key has a post-quantum key.
 fn core_key(
   public_key: &str,
   what: &str,
-) -> anyhow::Result<SpkiPublicKey> {
-  SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, public_key)
+) -> anyhow::Result<HybridPublicKey> {
+  HybridPublicKey::parse(PkiKind::Mutual, public_key)
     .with_context(|| format!("Invalid {what} Core public key"))
 }
 
@@ -437,7 +457,8 @@ impl Resolve<crate::api::Args> for PrepareCorePublicKeyRotation {
     args: &crate::api::Args,
   ) -> anyhow::Result<NoData> {
     let next = core_key(&self.public_key, "next")?;
-    let previous = core_key(&self.previous_public_key, "previous")?;
+    let previous =
+      core_key(&self.previous_public_key, "previous")?.public_key;
     let pin = core_public_keys()
       .prepare_rotation(&next, &previous)
       .await?;
@@ -462,7 +483,7 @@ impl Resolve<crate::api::Args> for CommitCorePublicKeyRotation {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<NoData> {
-    let next = core_key(&self.public_key, "new")?;
+    let next = core_key(&self.public_key, "new")?.public_key;
     if core_public_keys().commit_rotation(&next).await? {
       info!(
         "Core switched to its new public key {next}: pinned it, the previous Core key is no longer accepted"
@@ -486,7 +507,7 @@ impl Resolve<crate::api::Args> for AbortCorePublicKeyRotation {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<NoData> {
-    let candidate = core_key(&self.public_key, "next")?;
+    let candidate = core_key(&self.public_key, "next")?.public_key;
     if core_public_keys().abort_rotation(&candidate).await? {
       info!(
         "Core aborted its key rotation: its next public key {candidate} is no longer accepted"
@@ -501,7 +522,7 @@ mod tests {
   use std::path::{Path, PathBuf};
 
   use komodo_client::entities::config::periphery::PeripheryConfig;
-  use mogh_pki::EncodedKeyPair;
+  use mogh_pki::{EncodedKeyPair, SpkiPublicKey};
 
   use crate::state::{
     abort_core_rotation, candidate_keys, candidate_pin,
@@ -528,6 +549,18 @@ mod tests {
       .unwrap()
   }
 
+  /// The X25519 key of a public key as a rotation answers it
+  /// (`<public key>.<fingerprint>`).
+  fn classical(public_key: &str) -> String {
+    let public_key =
+      HybridPublicKey::parse(PkiKind::Mutual, public_key).unwrap();
+    assert!(
+      public_key.is_post_quantum(),
+      "a key Periphery generates has a post-quantum key"
+    );
+    public_key.public_key.into_inner()
+  }
+
   /// Periphery keeps its key until the commit: a begin whose response
   /// is lost, or a Core which never commits (its database write
   /// failed), leave it logging in with the key Core has, also after
@@ -539,8 +572,15 @@ mod tests {
     let current = keys.load().public.clone();
 
     let begun = begin_rotation(&keys).unwrap();
-    assert_eq!(begun.public_key, current.as_str());
-    assert_ne!(begun.next_public_key, begun.public_key);
+    // Both keys as Core pins them: with the fingerprint of their
+    // post-quantum key.
+    assert_eq!(
+      begun.public_key,
+      hybrid_public_key(&keys.load()).unwrap().to_string()
+    );
+    assert_eq!(classical(&begun.public_key), current.as_str());
+    let next_key = classical(&begun.next_public_key);
+    assert_ne!(next_key, current.as_str());
     assert_eq!(keys.load().public, current);
     assert_eq!(load(&spec).load().public, current);
     // Begun again (the response didn't arrive): the same next key.
@@ -549,26 +589,51 @@ mod tests {
       begun.next_public_key
     );
 
-    // Another key isn't committed.
+    // Another key isn't committed, nor the next key named with
+    // another post-quantum key than its own.
     let other = key();
     assert!(commit_rotation(&keys, other.as_str()).is_err());
+    let other_fingerprint = hybrid_public_key(
+      &EncodedKeyPair::generate(PkiKind::Mutual).unwrap(),
+    )
+    .unwrap()
+    .post_quantum
+    .unwrap();
+    assert!(
+      commit_rotation(
+        &keys,
+        &format!("{next_key}.{other_fingerprint}")
+      )
+      .is_err()
+    );
     assert_eq!(keys.load().public, current);
+    assert_eq!(load(&spec).load().public, current);
 
     commit_rotation(&keys, &begun.next_public_key).unwrap();
-    assert_eq!(keys.load().public.as_str(), begun.next_public_key);
+    assert_eq!(keys.load().public.as_str(), next_key);
+    assert_eq!(load(&spec).load().public.as_str(), next_key);
+    // The key Periphery switched to proves the post-quantum key
+    // the begin named.
     assert_eq!(
-      load(&spec).load().public.as_str(),
+      hybrid_public_key(&load(&spec).load()).unwrap().to_string(),
       begun.next_public_key
     );
     assert!(!keys.rotation_pending());
     // Committed again (the response didn't arrive): done already.
     commit_rotation(&keys, &begun.next_public_key).unwrap();
-    assert_eq!(keys.load().public.as_str(), begun.next_public_key);
+    assert_eq!(keys.load().public.as_str(), next_key);
 
     // The next rotation starts from the new key.
     let next = begin_rotation(&keys).unwrap();
     assert_eq!(next.public_key, begun.next_public_key);
     assert_ne!(next.next_public_key, begun.next_public_key);
+    // Committed by the X25519 key alone too.
+    commit_rotation(&keys, &classical(&next.next_public_key))
+      .unwrap();
+    assert_eq!(
+      keys.load().public.as_str(),
+      classical(&next.next_public_key)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
   }
@@ -580,11 +645,14 @@ mod tests {
     let (dir, spec) = key_file("restart");
     let begun = begin_rotation(&load(&spec)).unwrap();
     let restarted = load(&spec);
-    assert_eq!(restarted.load().public.as_str(), begun.public_key);
+    assert_eq!(
+      restarted.load().public.as_str(),
+      classical(&begun.public_key)
+    );
     commit_rotation(&restarted, &begun.next_public_key).unwrap();
     assert_eq!(
       load(&spec).load().public.as_str(),
-      begun.next_public_key
+      classical(&begun.next_public_key)
     );
     let _ = std::fs::remove_dir_all(&dir);
   }
@@ -596,9 +664,10 @@ mod tests {
     let pair = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
     let keys = load(pair.private());
     let begun = begin_rotation(&keys).unwrap();
-    assert_eq!(begun.public_key, pair.public());
-    assert_eq!(begun.next_public_key, pair.public());
+    assert_eq!(classical(&begun.public_key), pair.public());
+    assert_eq!(begun.next_public_key, begun.public_key);
     commit_rotation(&keys, pair.public()).unwrap();
+    commit_rotation(&keys, &begun.next_public_key).unwrap();
     assert!(commit_rotation(&keys, key().as_str()).is_err());
     assert_eq!(keys.load().public.as_str(), pair.public());
   }
@@ -665,7 +734,7 @@ mod tests {
       .collect::<Vec<_>>();
     set_mode(0o700);
     let begun = begun.unwrap();
-    assert_eq!(begun.public_key, current.as_str());
+    assert_eq!(classical(&begun.public_key), current.as_str());
     assert_eq!(begun.next_public_key, begun.public_key);
     let reason = begun.not_rotatable.unwrap();
     assert!(reason.contains("can't write beside"), "{reason}");
@@ -781,7 +850,7 @@ mod tests {
     let keys = load(&format!("file:{target}"));
     let current = keys.load().public.clone();
     let begun = begin_rotation(&keys).unwrap();
-    assert_eq!(begun.next_public_key, current.as_str());
+    assert_eq!(classical(&begun.next_public_key), current.as_str());
     let reason = begun.not_rotatable.unwrap();
     assert!(reason.contains("single file mount"), "{reason}");
     assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 1);
@@ -796,7 +865,7 @@ mod tests {
     assert!(committed.aborted.is_none());
     assert_eq!(
       load(&format!("file:{target}")).load().public.as_str(),
-      begun.next_public_key
+      classical(&begun.next_public_key)
     );
 
     // Read-only only by the commit.
@@ -819,7 +888,7 @@ mod tests {
     assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 1);
     // The next rotation is skipped, with why, writing nothing.
     let begun = begin_rotation(&keys).unwrap();
-    assert_eq!(begun.next_public_key, current.as_str());
+    assert_eq!(classical(&begun.next_public_key), current.as_str());
     assert_eq!(begun.not_rotatable.as_deref(), Some(reason.as_str()));
     assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 1);
   }
