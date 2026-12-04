@@ -304,6 +304,7 @@ mod tests {
     "KOMODO_INIT_ADMIN_SIGNING_KEY_CIDR_WHITELIST" = "10.0.0.0/8, 192.168.1.1" => |c| c.init_admin_signing_key_cidr_whitelist == ["10.0.0.0/8", "192.168.1.1"];
     "KOMODO_EXTRA_HOSTS" = "http://komodo-core:9120, http://10.0.0.5:9120" => |c| c.extra_hosts == ["http://komodo-core:9120", "http://10.0.0.5:9120"];
     "KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS" = "5000" => |c| c.signed_request_timestamp_tolerance_ms == 5000;
+    "KOMODO_SIGNING_KEY_POST_QUANTUM_SIGNATURES" = "required" => |c| c.signing_key_post_quantum_signatures == mogh_auth_client::config::PostQuantumSignatures::Required;
     "KOMODO_OIDC_ENABLED" = "true" => |c| c.oidc.enabled;
     "KOMODO_OIDC_PROVIDER" = "https://oidc.env.example" => |c| c.oidc.provider == "https://oidc.env.example";
     "KOMODO_OIDC_REDIRECT_HOST" = "https://oidc.public.example" => |c| c.oidc.redirect_host == "https://oidc.public.example";

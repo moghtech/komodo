@@ -2,7 +2,7 @@ use std::{
   ffi::OsString,
   path::{Path, PathBuf},
   sync::{
-    OnceLock,
+    Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
   },
 };
@@ -16,7 +16,10 @@ use mogh_config::{
   ConfigLoader, EnvSource, Loaded, LoaderEnv, LoaderSettings,
   UnknownKey,
 };
-use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
+use mogh_pki::{
+  EncodedKeyPair, PkiKind, RotatableKeyPair, SpkiPublicKey,
+  pq::HybridPublicKey,
+};
 use serde::de::DeserializeOwned;
 
 mod env;
@@ -31,6 +34,100 @@ pub fn core_keys() -> &'static RotatableKeyPair {
     )
     .unwrap()
   })
+}
+
+/// The public key of a Core key pair as a Periphery pins it: the
+/// X25519 key, with the fingerprint of the ML-DSA-65 key behind it
+/// when the private key carries one (`<public key>.<fingerprint>`).
+/// A Periphery before v2.4 takes the part before the `.`.
+///
+/// To show the key. A post-quantum key which doesn't load is logged,
+/// and the public key told alone: what tells a key for a Periphery
+/// to pin takes [pinned_public_key].
+pub fn hybrid_public_key(keys: &EncodedKeyPair) -> String {
+  pinned_public_key(keys).unwrap_or_else(|e| {
+    warn!("{e:#} | Telling its public key alone");
+    keys.public.to_string()
+  })
+}
+
+/// [hybrid_public_key] for a key which a Periphery is told to pin
+/// (the next key of a Core key rotation): an error when its
+/// post-quantum key doesn't load. Told alone, the Periphery would
+/// pin the key without it, and accept Core's logins with less than
+/// they prove now.
+pub fn pinned_public_key(
+  keys: &EncodedKeyPair,
+) -> anyhow::Result<String> {
+  keys
+    .hybrid_public_key(PkiKind::Mutual)
+    .map(|public_key| public_key.to_string())
+    .context(
+      "Failed to load the post-quantum key of Core's private key",
+    )
+}
+
+/// [hybrid_public_key] of the key Core logs in with ([core_keys]):
+/// what `GetCoreInfo` and the startup log tell, to copy into a
+/// Periphery's `core_public_keys`. The post-quantum key is made from
+/// its seed to tell its fingerprint, so the result is kept until the
+/// key changes (a rotation, [add_core_post_quantum_key]).
+pub fn core_public_key() -> String {
+  let keys = core_keys().load();
+  let mut told = TOLD_CORE_PUBLIC_KEY
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  if let Some((public_key, hybrid)) = told.as_ref()
+    && *public_key == keys.public
+  {
+    return hybrid.clone();
+  }
+  let hybrid = hybrid_public_key(&keys);
+  *told = Some((keys.public.clone(), hybrid.clone()));
+  hybrid
+}
+
+/// [core_public_key] as last told, by the X25519 key it is of.
+static TOLD_CORE_PUBLIC_KEY: Mutex<Option<(SpkiPublicKey, String)>> =
+  Mutex::new(None);
+
+/// Gives Core's private key file a post-quantum (ML-DSA-65) key when
+/// it has none: a key file from before v2.4. The public key stays
+/// the same, so every Periphery still accepts Core, and pins the
+/// post-quantum key at the next login. Call at startup, before any
+/// connection.
+///
+/// A failure is logged: Core keeps its key, and its logins prove the
+/// X25519 key alone (eg. a key file it can't write, like a read-only
+/// secret mount). So is a key given inline, which is left as it is.
+pub fn add_core_post_quantum_key() {
+  let keys = core_keys();
+  match keys.add_post_quantum_key() {
+    Ok(true) => info!(
+      "Added a post-quantum (ML-DSA-65) key to the private key file{}: logins prove it too from now on, and each Periphery pins it at the next one. A Core before v2.4 can't read the file anymore (see the v2.4 release notes on downgrading)",
+      keys
+        .path()
+        .map(|path| format!(" {path:?}"))
+        .unwrap_or_default()
+    ),
+    Ok(false) => {}
+    Err(e) => warn!(
+      "Failed to add a post-quantum key to the private key: logins prove the X25519 key alone until it has one | {e:#}"
+    ),
+  }
+  // The same X25519 key, told with another fingerprint now.
+  *TOLD_CORE_PUBLIC_KEY
+    .lock()
+    .unwrap_or_else(|e| e.into_inner()) = None;
+  let post_quantum = keys
+    .load()
+    .hybrid_public_key(PkiKind::Mutual)
+    .is_ok_and(|public_key| public_key.is_post_quantum());
+  if !post_quantum && keys.path().is_none() {
+    info!(
+      "The private key given inline has no post-quantum key, so logins prove the X25519 key alone. Replace it by a new one (`km key gen`), or use a key file, to prove both"
+    );
+  }
 }
 
 /// The query Core connects to Periphery with, naming the host of
@@ -54,13 +151,23 @@ pub fn core_connection_query() -> anyhow::Result<&'static str> {
 }
 
 /// The `periphery_public_keys` of the config: each a key (pem or base64
-/// der) or `file:/path` (pki's own spec rule, `SpkiPublicKey::from_spec`:
+/// der) or `file:/path` (pki's own spec rule, `HybridPublicKey::from_spec`:
 /// the path trimmed, read and parse errors name the file). One which
 /// can't be read is left out with a warning: no Periphery logs in
 /// with it.
-pub fn periphery_public_keys() -> Option<&'static [SpkiPublicKey]> {
-  static PERIPHERY_PUBLIC_KEYS: OnceLock<Option<Vec<SpkiPublicKey>>> =
-    OnceLock::new();
+///
+/// A key may come with the fingerprint of its post-quantum key
+/// behind it (`<public key>.<fingerprint>`, as Periphery logs its
+/// key at startup): a Periphery let in by it has to prove both.
+/// Where the key reads and what stands behind it doesn't (a
+/// mistyped fingerprint), the key stays listed with a fingerprint no
+/// key has: its Periphery is refused until the entry is corrected,
+/// rather than let in by another entry of the key, or held to
+/// whichever post-quantum key it proves first.
+pub fn periphery_public_keys() -> Option<&'static [HybridPublicKey]> {
+  static PERIPHERY_PUBLIC_KEYS: OnceLock<
+    Option<Vec<HybridPublicKey>>,
+  > = OnceLock::new();
   PERIPHERY_PUBLIC_KEYS
     .get_or_init(|| {
       core_config()
@@ -71,17 +178,47 @@ pub fn periphery_public_keys() -> Option<&'static [SpkiPublicKey]> {
     .as_deref()
 }
 
-fn read_public_keys(specs: &[String]) -> Vec<SpkiPublicKey> {
+fn read_public_keys(specs: &[String]) -> Vec<HybridPublicKey> {
   specs
     .iter()
     .filter_map(|spec| {
-      SpkiPublicKey::from_spec(PkiKind::Mutual, spec)
-        .inspect_err(|e| {
-          warn!("Failed to read periphery public key | {e:#}")
-        })
-        .ok()
+      let e = match HybridPublicKey::from_spec(PkiKind::Mutual, spec)
+      {
+        Ok(key) => return Some(key),
+        Err(e) => e,
+      };
+      let Some(public_key) = key_before_unread_fingerprint(spec)
+      else {
+        warn!("Failed to read periphery public key | {e:#}");
+        return None;
+      };
+      warn!(
+        "Failed to read the post-quantum key fingerprint given with periphery public key {public_key} | {e:#} | A Periphery with this key is refused until the entry is corrected"
+      );
+      Some(HybridPublicKey {
+        public_key,
+        post_quantum: Some(
+          crate::connection::unprovable_fingerprint(),
+        ),
+      })
     })
     .collect()
+}
+
+/// The public key of an entry of `periphery_public_keys` which
+/// reads as `<public key>.<fingerprint>` up to the fingerprint:
+/// split as `HybridPublicKey::parse` splits it.
+fn key_before_unread_fingerprint(
+  spec: &str,
+) -> Option<SpkiPublicKey> {
+  let contents = match mogh_pki::key_spec_path(spec).ok()? {
+    Some(path) => std::fs::read_to_string(path).ok()?,
+    None => spec.to_string(),
+  };
+  let (public_key, _) = contents
+    .trim()
+    .rsplit_once(mogh_pki::pq::HYBRID_SEPARATOR)?;
+  SpkiPublicKey::from_maybe_pem(PkiKind::Mutual, public_key).ok()
 }
 
 pub fn monitoring_interval() -> async_timing_util::Timelength {
@@ -429,7 +566,9 @@ mod tests {
   /// Periphery public keys are read with pki's spec rule: a file
   /// spec with whitespace around its path is the file (it was taken
   /// as a path with the spaces), inline keys as they are, and a key
-  /// which can't be read is left out.
+  /// which can't be read is left out. A key which reads, followed by
+  /// what is no fingerprint, stays listed with a fingerprint nothing
+  /// proves.
   #[test]
   fn periphery_public_keys_are_read_like_pki_specs() {
     let dir = TestDir::new("periphery_keys");
@@ -439,13 +578,88 @@ mod tests {
     file_key.public.write_pem_sync(&path).unwrap();
     let inline_key =
       mogh_pki::EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    // As Periphery logs its key: with the fingerprint of its
+    // post-quantum key.
+    let pinned = mogh_pki::EncodedKeyPair::generate(PkiKind::Mutual)
+      .unwrap()
+      .hybrid_public_key(PkiKind::Mutual)
+      .unwrap();
+    assert!(pinned.is_post_quantum());
+    let pinned_path = dir.0.join("pinned.pub");
+    std::fs::write(&pinned_path, format!("{pinned}\n")).unwrap();
+    // A file with a fingerprint cut short.
+    let mistyped_path = dir.0.join("mistyped.pub");
+    let mistyped = pinned.to_string();
+    std::fs::write(
+      &mistyped_path,
+      format!("{}\n", &mistyped[..mistyped.len() - 2]),
+    )
+    .unwrap();
     let keys = read_public_keys(&[
       format!(" file: {} ", path.display()),
       inline_key.public.to_string(),
+      pinned.to_string(),
+      format!("file:{}", pinned_path.display()),
       format!("file:{}", dir.0.join("missing.pub").display()),
       String::from("file:"),
+      // What follows the key is no fingerprint: inline, with
+      // nothing behind the separator, and in a file.
+      format!("{}.not-a-fingerprint", inline_key.public),
+      format!("{}.", file_key.public),
+      format!(" file:{} ", mistyped_path.display()),
+      // No key in front of it.
+      String::from("not-a-key.not-a-fingerprint"),
+      format!("not-a-key.{}", pinned.post_quantum.as_ref().unwrap()),
+      format!("file:{}", dir.0.join("missing.pub.x").display()),
     ]);
-    assert_eq!(keys, [file_key.public, inline_key.public]);
+    let unprovable = |public_key: &SpkiPublicKey| HybridPublicKey {
+      public_key: public_key.clone(),
+      post_quantum: Some(crate::connection::unprovable_fingerprint()),
+    };
+    assert_eq!(
+      keys,
+      [
+        HybridPublicKey::classical(file_key.public.clone()),
+        HybridPublicKey::classical(inline_key.public.clone()),
+        pinned.clone(),
+        pinned.clone(),
+        unprovable(&inline_key.public),
+        unprovable(&file_key.public),
+        unprovable(&pinned.public_key),
+      ]
+    );
+    // No post-quantum key has that fingerprint, and it is none of a
+    // key which reads.
+    assert_ne!(
+      Some(crate::connection::unprovable_fingerprint()),
+      pinned.post_quantum
+    );
+  }
+
+  /// A Core key whose post-quantum key doesn't load is shown alone,
+  /// and is an error where a Periphery would pin it like that (the
+  /// next key of a Core key rotation).
+  #[test]
+  fn a_key_is_not_told_for_pinning_without_its_post_quantum_key() {
+    let keys =
+      mogh_pki::EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let hybrid =
+      keys.hybrid_public_key(PkiKind::Mutual).unwrap().to_string();
+    assert_ne!(hybrid, keys.public.to_string());
+    assert_eq!(hybrid_public_key(&keys), hybrid);
+    assert_eq!(pinned_public_key(&keys).unwrap(), hybrid);
+
+    // A private key which doesn't read.
+    let broken = mogh_pki::EncodedKeyPair {
+      private: String::from("no private key").into(),
+      public: keys.public.clone(),
+    };
+    assert_eq!(hybrid_public_key(&broken), keys.public.to_string());
+    let e = pinned_public_key(&broken).unwrap_err();
+    assert_eq!(
+      e.to_string(),
+      "Failed to load the post-quantum key of Core's private key"
+    );
   }
 
   /// The init admin's signing key is trimmed (a PEM ends in a

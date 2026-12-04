@@ -9,10 +9,7 @@ use transport::{
     ConnectionIdentifiers,
   },
   fix_ws_address,
-  websocket::{
-    Websocket, login::LoginWebsocketExt,
-    tungstenite::TungsteniteWebsocket,
-  },
+  websocket::tungstenite::{Connected, TungsteniteWebsocket},
 };
 
 use crate::{
@@ -129,7 +126,7 @@ impl PeripheryConnection {
   )]
   async fn client_login(
     &self,
-    socket: &mut TungsteniteWebsocket,
+    socket: &mut Connected,
     identifiers: ConnectionIdentifiers<'_>,
   ) -> anyhow::Result<()> {
     // Get the required auth type

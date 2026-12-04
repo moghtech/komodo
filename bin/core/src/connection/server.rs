@@ -23,13 +23,17 @@ use komodo_client::{
     builder::{PartialBuilderConfig, PartialServerBuilderConfig},
     komodo_timestamp,
     onboarding_key::OnboardingKey,
-    server::{PartialServerConfig, Server},
+    server::{PartialServerConfig, Server, ServerInfo},
     update::Update,
     user::system_user,
   },
 };
 use mogh_auth_server::request_ip::{RequestIp, TrustedProxies};
 use mogh_error::{AddStatusCode, AddStatusCodeError};
+use mogh_pki::{
+  PkiKind, SpkiPublicKey,
+  pq::{HybridPublicKey, PinVerdict, PqFingerprint},
+};
 use mogh_rate_limit::{RateLimiter, WithFailureRateLimit as _};
 use mogh_resolver::Resolve;
 use partial_derive2::MaybeNone;
@@ -43,9 +47,9 @@ use transport::{
     PublicKeyValidator, ServerLoginFlow, is_binding_failure,
   },
   websocket::{
-    Websocket, WebsocketExt as _,
+    Websocket,
     axum::{AxumWebsocket, limit_message_size},
-    login::LoginWebsocketExt,
+    session::SessionWebsocket,
   },
 };
 
@@ -58,13 +62,15 @@ use crate::{
   },
   monitor::refresh_server_cache,
   resource::{
-    self, KomodoResource, key_pin_lock, key_taken, server_with_key,
-    update_server_public_key,
+    self, KomodoResource, PeripheryKey, key_pin_lock, key_taken,
+    pins_post_quantum, server_with_key, update_server_public_key,
   },
   state::{db_client, periphery_connections},
 };
 
-use super::PeripheryConnectionArgs;
+use super::{
+  LoginKeyStore as _, PeripheryConnectionArgs, ServerKeys,
+};
 
 /// Refused Periphery logins allowed from one client ip (an IPv4
 /// address, or an IPv6 /64) within [LOGIN_FAILURE_WINDOW]. Past it,
@@ -182,6 +188,25 @@ fn log_failed_login(
   }
 }
 
+/// Logs an onboarding login of a Periphery before v2.4 as a warning.
+/// That version knows no session ([SessionWebsocket::legacy]), so
+/// the public key it sends after the login, which Core stores for
+/// the Server, crosses as it is: whoever sits between the two can
+/// put its own in its place, as in every version before v2.4. The
+/// connection of such a Periphery is logged the same way
+/// ([super::PeripheryConnection::handle_socket]).
+fn warn_onboarding_without_session<W: Websocket>(
+  socket: &SessionWebsocket<W>,
+  ip: &IpAddr,
+  server_query: &str,
+) {
+  if socket.legacy() {
+    warn!(
+      "The Periphery at {ip} onboarding as Server {server_query} runs a version before v2.4, which doesn't encrypt the connection with the keys of the login: the public key it sends for the Server is protected by TLS alone. Update Periphery to v2.4 or newer."
+    );
+  }
+}
+
 pub async fn handler(
   Query(PeripheryConnectionQuery {
     server: server_query,
@@ -277,7 +302,7 @@ async fn existing_server_handler(
   Ok(ws.on_upgrade(move |socket| async move {
     let query =
       format!("server={}", urlencoding::encode(&server_query));
-    let mut socket = AxumWebsocket(socket);
+    let mut socket = SessionWebsocket::new(AxumWebsocket(socket));
 
     if let Err(e) = socket
       .send_message(LoginMessage::OnboardingFlow(false))
@@ -322,9 +347,10 @@ async fn existing_server_handler(
       if is_binding_failure(&login_error) {
         log_failed_login(&ip, &server_query, &identifiers, &login_error);
       }
-      // First need to receive login error msg from Periphery
-      // so onboarding flow works correctly.
-      let _ = socket.recv_login_message().await;
+      // The refused login left the socket open and ready (it took
+      // Periphery's answer to the refusal off it), so Periphery can
+      // log in again on it with its onboarding key. From v2.4 on
+      // that login runs inside the session of the refused one.
       match ServerLoginFlow::login(LoginFlowArgs {
         socket: &mut socket,
         identifiers: identifiers.build(query.as_bytes()),
@@ -336,7 +362,7 @@ async fn existing_server_handler(
       })
       .await
       {
-        Ok(_) => Ok(Some(login_error)),
+        Ok(onboarding_key) => Ok(Some((login_error, onboarding_key))),
         Err(e) => {
           debug!("Server {server_query} has invalid public key and failed to onboard | {e:#}");
           connection.set_error(login_error).await;
@@ -346,7 +372,7 @@ async fn existing_server_handler(
     })
     .await;
 
-    let login_error = match login {
+    let onboarding = match login {
       // Logged in with the Server's key: a refusal of a fix of it
       // later on is something new, logged again.
       Ok(None) => {
@@ -354,7 +380,7 @@ async fn existing_server_handler(
         None
       }
       // Logged in with a privileged onboarding key.
-      Ok(Some(login_error)) => Some(login_error),
+      Ok(Some(onboarding)) => Some(onboarding),
       Err(e) => {
         debug!(
           "Refused Periphery login from {ip} as Server {server_query} | {:#}",
@@ -364,22 +390,20 @@ async fn existing_server_handler(
       }
     };
 
-    if let Some(login_error) = login_error {
+    if let Some((login_error, onboarding_key)) = onboarding {
+      warn_onboarding_without_session(&socket, &ip, &server_query);
+
       // Post onboarding login 1: Receive public key
-      let public_key = match socket
-        .recv_login_public_key()
-        .await
-      {
-        Ok(public_key) => public_key,
-        Err(e) => {
-          warn!("Server {server_query} failed to onboard | failed to receive Server public key | {e:#}");
-          connection.set_error(login_error).await;
-          return;
-        }
+      let Some(public_key) =
+        recv_server_public_key(&mut socket, &server_query).await
+      else {
+        connection.set_error(login_error).await;
+        return;
       };
 
       let fixed =
-        fix_server(&DatabaseFix, server, public_key.into_inner()).await;
+        fix_server(&DatabaseFix, server, public_key, &onboarding_key)
+          .await;
       answer_fix(&mut socket, &server_query, fixed).await;
 
       return;
@@ -406,11 +430,14 @@ async fn fix_existing_server_handler(
   Ok(ws.on_upgrade(move |socket| async move {
     let query =
       format!("server={}", urlencoding::encode(&server_query));
-    let mut socket = AxumWebsocket(socket);
+    let mut socket = SessionWebsocket::new(AxumWebsocket(socket));
 
-    if let Err(e) = socket.send_message(LoginMessage::OnboardingFlow(true)).await.context(
-      "Failed to send Login OnboardingFlow true message",
-    ).context("Server onboarding error") {
+    if let Err(e) = socket
+      .send_message(LoginMessage::OnboardingFlow(true))
+      .await
+      .context("Failed to send Login OnboardingFlow true message")
+      .context("Server onboarding error")
+    {
       warn!("{e:#}");
       return;
     };
@@ -429,25 +456,25 @@ async fn fix_existing_server_handler(
       }),
     )
     .await;
-    if let Err(e) = login {
-      log_failed_login(&ip, &server_query, &identifiers, &e.error);
-      return;
-    };
-
-    // Post onboarding login 1: Receive public key
-    let public_key = match socket
-      .recv_login_public_key()
-      .await
-    {
-      Ok(public_key) => public_key,
+    let onboarding_key = match login {
+      Ok(onboarding_key) => onboarding_key,
       Err(e) => {
-        warn!("Server {server_query} failed to onboard | failed to receive Server public key | {e:#}");
+        log_failed_login(&ip, &server_query, &identifiers, &e.error);
         return;
       }
     };
+    warn_onboarding_without_session(&socket, &ip, &server_query);
+
+    // Post onboarding login 1: Receive public key
+    let Some(public_key) =
+      recv_server_public_key(&mut socket, &server_query).await
+    else {
+      return;
+    };
 
     let fixed =
-        fix_server(&DatabaseFix, server, public_key.into_inner()).await;
+      fix_server(&DatabaseFix, server, public_key, &onboarding_key)
+        .await;
     if !answer_fix(&mut socket, &server_query, fixed).await {
       return;
     }
@@ -458,6 +485,52 @@ async fn fix_existing_server_handler(
   }))
 }
 
+/// Post onboarding login 1: receives the public key the Periphery
+/// logs in with as the Server from now on ([server_public_key]). A
+/// failure is logged, and what is no public key is told to the
+/// Periphery too: `None` then.
+async fn recv_server_public_key<W: Websocket>(
+  socket: &mut SessionWebsocket<W>,
+  server_query: &str,
+) -> Option<String> {
+  let public_key = match socket.recv_login_public_key().await {
+    Ok(public_key) => public_key,
+    Err(e) => {
+      warn!(
+        "Server {server_query} failed to onboard | failed to receive Server public key | {e:#}"
+      );
+      return None;
+    }
+  };
+  match server_public_key(public_key.as_str()) {
+    Ok(public_key) => Some(public_key),
+    Err(e) => {
+      warn!("Server {server_query} failed to onboard | {e:#}");
+      if let Err(e) = socket.send_login_error(&e).await {
+        warn!(
+          "Server {server_query} onboarding notice | Failed to send onboarding error to Periphery | {e:#}"
+        )
+      }
+      None
+    }
+  }
+}
+
+/// The public key a Periphery sent after its onboarding login, in
+/// the form a Server keeps it ([PeripheryKey]): its X25519 key, with
+/// the fingerprint of its post-quantum key behind it when it named
+/// one (a Periphery from v2.4 on whose key carries one). It is the
+/// Periphery's word, as the key itself: whoever holds the onboarding
+/// key decides which Periphery the Server is. What is no public key
+/// is refused, never stored: it could match no login.
+fn server_public_key(public_key: &str) -> anyhow::Result<String> {
+  HybridPublicKey::parse(PkiKind::Mutual, public_key)
+    .map(|key| key.to_string())
+    .context(
+      "Periphery sent a Server public key which is no X25519 public key",
+    )
+}
+
 /// Answers Periphery's onboarding login with the outcome of
 /// [fix_server]: `Success`, or the error, which Periphery logs as a
 /// failed onboarding (and tries again). A failed fix must never
@@ -465,7 +538,7 @@ async fn fix_existing_server_handler(
 /// ([FixFailed::Refused]) was logged by [fix_server] (once, not at
 /// every retry).
 async fn answer_fix<W: Websocket>(
-  socket: &mut W,
+  socket: &mut SessionWebsocket<W>,
   server_query: &str,
   fixed: Result<(), FixFailed>,
 ) -> bool {
@@ -500,10 +573,11 @@ async fn answer_fix<W: Websocket>(
 enum FixFailed {
   /// Refused, nothing written and no Update recorded: another Server
   /// has the key the Periphery logged in with (a Periphery is the
-  /// identity of one Server, `409`, D-K7), or the Server is disabled
-  /// with nothing to fix (D-K11). Periphery tries the fix again every
-  /// few seconds, so [fix_server] logs it once per Server and reason
-  /// ([RefusedFixes]), not at each try.
+  /// identity of one Server, `409`, D-K7), the Server is disabled
+  /// with nothing to fix (D-K11), or the onboarding key has no
+  /// post-quantum key while the Server has one pinned. Periphery
+  /// tries the fix again every few seconds, so [fix_server] logs it
+  /// once per Server and reason ([RefusedFixes]), not at each try.
   Refused(anyhow::Error),
   /// Anything else, recorded on the fix's Update as before.
   Other(anyhow::Error),
@@ -515,18 +589,33 @@ enum FixFailed {
 /// Core from now on; kept as the external address when that is
 /// empty, for the container links). Never `enabled`: a Server an admin
 /// disabled stays disabled.
+///
+/// The public key in its string form ([PeripheryKey]), and another
+/// one also when only the post-quantum key differs from the one
+/// pinned with the Server's key: the Periphery named another one, or
+/// none (one before v2.4, or one whose private key lost it), which a
+/// login refused for it is fixed by.
 #[derive(Debug, Default)]
 struct ServerFix {
   public_key: Option<String>,
   config: PartialServerConfig,
 }
 
+/// The Periphery public key of `server`, with the post-quantum key
+/// pinned with it.
+fn pinned_key(server: &Server) -> PeripheryKey<'_> {
+  PeripheryKey {
+    public_key: &server.info.public_key,
+    post_quantum: &server.info.public_key_post_quantum,
+  }
+}
+
 impl ServerFix {
   fn of(server: &Server, public_key: &str) -> ServerFix {
     let address = &server.config.address;
+    let key = PeripheryKey::split(public_key);
     ServerFix {
-      public_key: (server.info.public_key != public_key)
-        .then(|| public_key.to_string()),
+      public_key: (pinned_key(server) != key).then(|| key.shown()),
       config: PartialServerConfig {
         address: (!address.is_empty()).then(String::new),
         external_address: (server.config.external_address.is_empty()
@@ -548,9 +637,9 @@ impl ServerFix {
     );
     if let Some(public_key) = &self.public_key {
       let previous = if server.info.public_key.is_empty() {
-        "none"
+        String::from("none")
       } else {
-        server.info.public_key.as_str()
+        pinned_key(server).shown()
       };
       log.push_str(&format!(
         "\n- Periphery public key: {previous} -> {}",
@@ -584,15 +673,24 @@ impl ServerFix {
 /// disabled Server is an error which says so: Periphery logs it,
 /// rather than a success followed by a login which never gets in.
 ///
-/// That, and a key another Server has, are refused before anything is
-/// written or recorded ([FixFailed::Refused]), and logged once per
-/// Server and reason ([refused_fixes]): Periphery tries the fix again
-/// every few seconds, and an Update (or a warning) at each try would
-/// fill the Updates and the log for as long as it does.
+/// An `onboarding_key` without a post-quantum key (a private key of
+/// 32 characters, or one made by a Core before v2.4) changes no key
+/// of a Server which has a post-quantum key pinned, with its key or
+/// with the next one of its rotation: the X25519 key alone is all it
+/// takes to log in with such an onboarding key, which is what the
+/// Server's pin is there not to rely on.
+///
+/// That, a disabled Server with nothing to fix and a key another
+/// Server has are refused before anything is written or recorded
+/// ([FixFailed::Refused]), and logged once per Server and reason
+/// ([refused_fixes]): Periphery tries the fix again every few
+/// seconds, and an Update (or a warning) at each try would fill the
+/// Updates and the log for as long as it does.
 async fn fix_server(
   store: &impl FixStore,
   server: Server,
   public_key: String,
+  onboarding_key: &OnboardingKey,
 ) -> Result<(), FixFailed> {
   let fix = ServerFix::of(&server, &public_key);
   if fix.is_none() {
@@ -620,18 +718,48 @@ async fn fix_server(
     Some(new_key) => {
       // The check and the write under one lock, as
       // UpdateServerPublicKey: a key another Server has is refused.
+      // The key the Server has already (with another post-quantum
+      // key) is no change of it, also when another Server shares it.
       let _pin = key_pin_lock().lock().await;
-      match store.key_holder(&new_key, &server.id).await {
+      let key = PeripheryKey::split(&new_key).public_key;
+      // What the Server pins now, not when the Periphery connected:
+      // its own Periphery may have logged in since.
+      let pinned = if onboarding_key.post_quantum.is_empty() {
+        store.stored_keys(&server.id).await.map(|stored| {
+          stored.as_ref().is_some_and(pins_post_quantum)
+        })
+      } else {
+        Ok(false)
+      };
+      let holder = match pinned {
+        Ok(true) => {
+          log_refused_fix(
+            &server,
+            "onboarding key without post-quantum key",
+            format_args!(
+              "Its Periphery logged in with the privileged onboarding key {}, which has no post-quantum key, and the public key {new_key}. The Server has a post-quantum key pinned, which only an onboarding key with one replaces. Create a privileged onboarding key which Komodo generates (v2.4 or later: it comes with a post-quantum key), or set the Periphery's public key on the Server's page, after comparing it with the one the Periphery logs at startup",
+              onboarding_key.public_key
+            ),
+          );
+          return Err(FixFailed::Refused(
+            onboarding_key_without_post_quantum(&server),
+          ));
+        }
+        Ok(false) if key == server.info.public_key => Ok(None),
+        Ok(false) => store.key_holder(key, &server.id).await,
+        Err(e) => Err(e),
+      };
+      match holder {
         Ok(Some(_)) => {
           log_refused_fix(
             &server,
-            &format!("key taken: {new_key}"),
+            &format!("key taken: {key}"),
             format_args!(
-              "Its Periphery logged in with a privileged onboarding key and the public key {new_key}, which another Server has already: a Periphery is the identity of one Server, so it isn't given this one. Give that Periphery a key of its own (move its key file away and restart it), or remove the onboarding key from its config"
+              "Its Periphery logged in with a privileged onboarding key and the public key {key}, which another Server has already: a Periphery is the identity of one Server, so it isn't given this one. Give that Periphery a key of its own (move its key file away and restart it), or remove the onboarding key from its config"
             ),
           );
           // Named for no one: the error goes to the Periphery.
-          return Err(FixFailed::Refused(key_taken(&new_key, None)));
+          return Err(FixFailed::Refused(key_taken(key, None)));
         }
         Ok(None) => store.write_key(&server.id, &new_key).await,
         Err(e) => Err(e),
@@ -658,6 +786,18 @@ async fn fix_server(
     );
   }
   applied.map_err(FixFailed::Other)
+}
+
+/// What a Periphery is told whose onboarding key has no post-quantum
+/// key, when the fix would change a key of `server`, which has one
+/// pinned ([fix_server]).
+fn onboarding_key_without_post_quantum(
+  server: &Server,
+) -> anyhow::Error {
+  anyhow!(
+    "This onboarding key has no post-quantum key, and Server '{}' has one pinned, which only an onboarding key with one replaces: create a privileged onboarding key which Komodo generates (v2.4 or later: it comes with a post-quantum key), or set this Periphery's public key on the Server's page in Komodo",
+    server.name
+  )
 }
 
 /// Logs the refusal of the fix of `server` (`message`), unless it was
@@ -730,6 +870,12 @@ fn refused_fixes() -> &'static RefusedFixes {
 /// What [fix_server] reads and writes: the database ([DatabaseFix]),
 /// or a test's.
 trait FixStore {
+  /// The keys of the Server `server_id` as stored now. None when no
+  /// such Server exists.
+  fn stored_keys(
+    &self,
+    server_id: &str,
+  ) -> impl Future<Output = anyhow::Result<Option<ServerInfo>>> + Send;
   /// The id of a Server other than `except` which has `public_key`
   /// ([crate::resource::server_with_key]).
   fn key_holder(
@@ -737,7 +883,9 @@ trait FixStore {
     public_key: &str,
     except: &str,
   ) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
-  /// Gives the Server `server_id` the Periphery `public_key`.
+  /// Gives the Server `server_id` the Periphery `public_key` (its
+  /// string form, [PeripheryKey]: with the post-quantum key pinned
+  /// with it, or none).
   fn write_key(
     &self,
     server_id: &str,
@@ -760,6 +908,13 @@ trait FixStore {
 struct DatabaseFix;
 
 impl FixStore for DatabaseFix {
+  async fn stored_keys(
+    &self,
+    server_id: &str,
+  ) -> anyhow::Result<Option<ServerInfo>> {
+    ServerKeys.stored(server_id).await
+  }
+
   async fn key_holder(
     &self,
     public_key: &str,
@@ -816,11 +971,14 @@ async fn onboard_new_server_handler(
   Ok(ws.on_upgrade(move |socket| async move {
     let query =
       format!("server={}", urlencoding::encode(&server_query));
-    let mut socket = AxumWebsocket(socket);
+    let mut socket = SessionWebsocket::new(AxumWebsocket(socket));
 
-    if let Err(e) = socket.send_message(LoginMessage::OnboardingFlow(true)).await.context(
-      "Failed to send Login OnboardingFlow true message",
-    ).context("Server onboarding error") {
+    if let Err(e) = socket
+      .send_message(LoginMessage::OnboardingFlow(true))
+      .await
+      .context("Failed to send Login OnboardingFlow true message")
+      .context("Server onboarding error")
+    {
       warn!("{e:#}");
       return;
     };
@@ -846,40 +1004,37 @@ async fn onboard_new_server_handler(
         return;
       }
     };
+    warn_onboarding_without_session(&socket, &ip, &server_query);
 
     // Post onboarding login 1: Receive public key
-    let public_key = match socket
-      .recv_login_public_key()
-      .await
-    {
-      Ok(public_key) => public_key,
-      Err(e) => {
-        warn!("Server {server_query} failed to onboard | failed to receive Server public key | {e:#}");
-        return;
-      }
+    let Some(public_key) =
+      recv_server_public_key(&mut socket, &server_query).await
+    else {
+      return;
     };
 
-    let server_id = match create_server_maybe_builder(
-      server_query,
-      public_key.into_inner(),
-      onboarding_key.copy_server,
-      onboarding_key.tags,
-      onboarding_key.create_builder
-    ).await {
-      Ok(server_id) => server_id,
-      Err(e) => {
-        warn!("{e:#}");
-        if let Err(e) = socket
-          .send_login_error(&e)
-          .await
-          .context("Failed to send Server creation failed to client")
-        {
-          // Log additional error
+    let server_id =
+      match create_server_maybe_builder(
+        server_query,
+        public_key,
+        onboarding_key.copy_server,
+        onboarding_key.tags,
+        onboarding_key.create_builder,
+      )
+      .await
+      {
+        Ok(server_id) => server_id,
+        Err(e) => {
           warn!("{e:#}");
+          if let Err(e) = socket.send_login_error(&e).await.context(
+            "Failed to send Server creation failed to client",
+          ) {
+            // Log additional error
+            warn!("{e:#}");
+          }
+          return;
         }
-        return;
-      }
-    };
+      };
 
     if let Err(e) = socket
       .send_message(LoginMessage::Success)
@@ -900,7 +1055,8 @@ async fn onboard_new_server_handler(
       .update_one(
         doc! { "public_key": &onboarding_key.public_key },
         doc! { "$push": { "onboarded": server_id } },
-      ).await;
+      )
+      .await;
     if let Err(e) = res {
       warn!("Failed to update onboarding key 'onboarded' | {e:?}");
     }
@@ -1014,29 +1170,96 @@ struct OnboardingKeyValidator {
 
 impl PublicKeyValidator for OnboardingKeyValidator {
   type ValidationResult = OnboardingKey;
+
+  /// Never called: Core is the server of every onboarding login.
+  async fn validate_classical(
+    &self,
+    _: &SpkiPublicKey,
+  ) -> anyhow::Result<()> {
+    Ok(())
+  }
+
   async fn validate(
     &self,
-    public_key: String,
+    public_key: HybridPublicKey,
   ) -> anyhow::Result<Self::ValidationResult> {
     let onboarding_key = db_client()
       .onboarding_keys
-      .find_one(doc! { "public_key": &public_key })
+      .find_one(doc! { "public_key": public_key.public_key.as_str() })
       .await
       .context("Failed to query database for Server onboarding keys")?
       .context("Matching Server onboarding key not found")?;
-    // Check enabled and not expired.
-    if !onboarding_key.enabled
-      || (onboarding_key.expires != 0
-        && onboarding_key.expires <= komodo_timestamp())
-    {
-      return Err(anyhow!("Onboarding key is invalid"));
+    check_onboarding_key(
+      onboarding_key,
+      &public_key,
+      self.privileged_required,
+      komodo_timestamp(),
+    )
+  }
+}
+
+/// Whether the Periphery which proved to hold `proved` may onboard
+/// with `onboarding_key` (the one with that public key) at `now`:
+/// the key is enabled and not expired, privileged where the login
+/// fixes an existing Server, and the Periphery proved the
+/// post-quantum key the onboarding key was created with, if any.
+///
+/// That one is known from the start (it comes with the private key
+/// the admin copies to the Periphery), so there is nothing to pin at
+/// the first use: a key created with one requires it, and a key
+/// without one (a private key of 32 characters, or made by a Core
+/// before v2.4) is its public key alone, as before. Such a key
+/// replaces no post-quantum key pinned on a Server ([fix_server]).
+fn check_onboarding_key(
+  onboarding_key: OnboardingKey,
+  proved: &HybridPublicKey,
+  privileged_required: bool,
+  now: i64,
+) -> anyhow::Result<OnboardingKey> {
+  // Check enabled and not expired.
+  if !onboarding_key.enabled
+    || (onboarding_key.expires != 0 && onboarding_key.expires <= now)
+  {
+    return Err(anyhow!("Onboarding key is invalid"));
+  }
+  if privileged_required && !onboarding_key.privileged {
+    return Err(anyhow!(
+      "Onboarding key not able to fix existing servers"
+    ));
+  }
+  let pinned = match onboarding_key.post_quantum.as_str() {
+    "" => None,
+    // One which doesn't read as a fingerprint (the database edited
+    // by hand) is one nothing proves: it stays required.
+    fingerprint => Some(
+      PqFingerprint::parse(fingerprint)
+        .unwrap_or_else(|_| super::unprovable_fingerprint()),
+    ),
+  };
+  let pin = HybridPublicKey {
+    public_key: SpkiPublicKey::from(
+      onboarding_key.public_key.clone(),
+    ),
+    post_quantum: pinned,
+  };
+  match pin.check(proved) {
+    PinVerdict::Match | PinVerdict::MatchUnpinned => {
+      Ok(onboarding_key)
     }
-    if self.privileged_required && !onboarding_key.privileged {
-      return Err(anyhow!(
-        "Onboarding key not able to fix existing servers"
-      ));
+    PinVerdict::PostQuantumRequired => {
+      Err(match &proved.post_quantum {
+        None => anyhow!(
+          "This onboarding key comes with a post-quantum key, which the Periphery didn't prove to hold: it takes Periphery v2.4 or later, with the onboarding key as Komodo showed it. For an older Periphery, create an onboarding key from a private key of your own (32 characters)"
+        ),
+        Some(_) => anyhow!(
+          "The Periphery proved another post-quantum key than the one this onboarding key was created with: give it the onboarding key as Komodo showed it"
+        ),
+      })
     }
-    Ok(onboarding_key)
+    // Not reached: the key was looked up by the one proved.
+    PinVerdict::OtherKey => {
+      Err(anyhow!("Matching Server onboarding key not found"))
+    }
   }
 }
 
@@ -1057,7 +1280,8 @@ mod tests {
 
   use super::*;
 
-  /// A socket recording what is sent on it.
+  /// A socket recording what is sent on it (as it is: no login
+  /// ran on it, so it has no session).
   #[derive(Default)]
   struct Recorder {
     sent: Vec<Bytes>,
@@ -1305,8 +1529,13 @@ mod tests {
     server.config.enabled = false;
     let store = FakeFix::default();
     for _ in 0..2 {
-      let Err(FixFailed::Refused(e)) =
-        fix_server(&store, server.clone(), String::from("key")).await
+      let Err(FixFailed::Refused(e)) = fix_server(
+        &store,
+        server.clone(),
+        String::from("key"),
+        &generated_key(),
+      )
+      .await
       else {
         panic!("a disabled Server with nothing to fix was fixed");
       };
@@ -1322,7 +1551,7 @@ mod tests {
       Instant::now()
     ));
     server.config.enabled = true;
-    fix_server(&store, server, String::from("key"))
+    fix_server(&store, server, String::from("key"), &generated_key())
       .await
       .unwrap();
     assert!(store.calls().is_empty(), "{:?}", store.calls());
@@ -1345,10 +1574,10 @@ mod tests {
         "Failed to update Server public key"
       )),
     ] {
-      let mut socket = Recorder::default();
+      let mut socket = SessionWebsocket::new(Recorder::default());
       let fixed = answer_fix(&mut socket, "web-1", Err(failed)).await;
       assert!(!fixed);
-      let Err(e) = login_answer(&socket.sent) else {
+      let Err(e) = login_answer(&socket.socket().sent) else {
         panic!("a failed fix was answered with a login message");
       };
       assert!(
@@ -1358,10 +1587,10 @@ mod tests {
       );
     }
 
-    let mut socket = Recorder::default();
+    let mut socket = SessionWebsocket::new(Recorder::default());
     assert!(answer_fix(&mut socket, "web-1", Ok(())).await);
     assert!(matches!(
-      login_answer(&socket.sent).unwrap(),
+      login_answer(&socket.socket().sent).unwrap(),
       LoginMessage::Success
     ));
   }
@@ -1370,6 +1599,9 @@ mod tests {
   /// failures to answer, what was called and the Updates recorded.
   #[derive(Default)]
   struct FakeFix {
+    /// The keys of the Server as stored now.
+    stored: std::sync::Mutex<Option<ServerInfo>>,
+    fail_stored: std::sync::atomic::AtomicBool,
     /// `(key, holder id)`.
     holders: std::sync::Mutex<Vec<(String, String)>>,
     fail_lookup: std::sync::atomic::AtomicBool,
@@ -1391,9 +1623,29 @@ mod tests {
     fn call(&self, call: String) {
       self.calls.lock().unwrap().push(call);
     }
+
+    /// A store in which the Server has the keys `info`.
+    fn storing(info: &ServerInfo) -> FakeFix {
+      let store = FakeFix::default();
+      *store.stored.lock().unwrap() = Some(info.clone());
+      store
+    }
   }
 
   impl FixStore for FakeFix {
+    async fn stored_keys(
+      &self,
+      server_id: &str,
+    ) -> anyhow::Result<Option<ServerInfo>> {
+      self.call(format!("stored_keys {server_id}"));
+      if self.fail_stored.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(anyhow!(
+          "Failed to query the database for the Server"
+        ));
+      }
+      Ok(self.stored.lock().unwrap().clone())
+    }
+
     async fn key_holder(
       &self,
       public_key: &str,
@@ -1453,6 +1705,27 @@ mod tests {
     }
   }
 
+  /// A privileged onboarding key as Komodo generates it: with a
+  /// post-quantum key.
+  fn generated_key() -> OnboardingKey {
+    OnboardingKey {
+      public_key: String::from("onboarding"),
+      post_quantum: fp(9),
+      enabled: true,
+      privileged: true,
+      ..Default::default()
+    }
+  }
+
+  /// A privileged onboarding key without a post-quantum key: from a
+  /// private key of 32 characters, or made by a Core before v2.4.
+  fn key_without_post_quantum() -> OnboardingKey {
+    OnboardingKey {
+      post_quantum: String::new(),
+      ..generated_key()
+    }
+  }
+
   /// An outbound Server whose Periphery logs in with a privileged
   /// onboarding key and `new-key` (the fix re-keys it and clears its
   /// address).
@@ -1485,6 +1758,7 @@ mod tests {
         &store,
         server_to_fix("web-key-taken"),
         String::from("new-key"),
+        &generated_key(),
       )
       .await
       else {
@@ -1550,6 +1824,7 @@ mod tests {
         &store,
         server_to_fix("web-2"),
         String::from("new-key"),
+        &generated_key(),
       )
       .await
       else {
@@ -1575,6 +1850,7 @@ mod tests {
       &store,
       server_to_fix("web-2"),
       String::from("new-key"),
+      &generated_key(),
     )
     .await
     .unwrap();
@@ -1606,5 +1882,395 @@ mod tests {
     assert!(!refused.should_log("web-4", "disabled", at(60)));
     assert!(refused.should_log("web-4", "key taken: k", at(65)));
     assert!(!refused.should_log("web-4", "key taken: k", at(70)));
+  }
+
+  /// The fingerprint of a post-quantum key (of no real one: 32
+  /// times `byte`).
+  fn fp(byte: u8) -> String {
+    data_encoding::BASE64.encode(&[byte; 32])
+  }
+
+  /// The fix flow of a privileged onboarding key gives the Server
+  /// the key the Periphery sent with the post-quantum key it named:
+  /// another one than the pinned one is fixed too (also none, for a
+  /// Periphery which has none anymore), without the key rule's
+  /// lookup when the key itself stays.
+  #[tokio::test]
+  async fn a_fix_pins_the_post_quantum_key_the_periphery_names() {
+    let (old_fp, new_fp) = (fp(1), fp(2));
+    // Another key, named with its post-quantum key: both stored,
+    // the key rule checked by the key alone.
+    let store = FakeFix::default();
+    let hybrid = format!("new-key.{new_fp}");
+    fix_server(
+      &store,
+      server_to_fix("web-pq-1"),
+      hybrid.clone(),
+      &generated_key(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      store.calls(),
+      [
+        String::from("key_holder new-key"),
+        format!("write_key web-pq-1 {hybrid}"),
+        String::from("update_config web-pq-1"),
+      ]
+    );
+    let [update] = store.recorded().try_into().unwrap();
+    assert!(update.logs[0].stdout.contains("old-key -> "));
+    assert!(update.logs[0].stdout.contains(&hybrid));
+
+    // The key the Server has, its post-quantum key another one (the
+    // login was refused for it), a new one, or gone.
+    let pinned = |post_quantum: &str| {
+      let mut server = server_to_fix("web-pq-2");
+      server.config.address = String::new();
+      server.info.public_key = String::from("key");
+      server.info.public_key_post_quantum = post_quantum.to_string();
+      server
+    };
+    for (stored, sent) in [
+      (old_fp.as_str(), format!("key.{new_fp}")),
+      ("", format!("key.{new_fp}")),
+      (old_fp.as_str(), String::from("key")),
+    ] {
+      let store = FakeFix::default();
+      // Another Server sharing the key (from before the key rule)
+      // doesn't stand in the way: the key itself doesn't change.
+      store
+        .holders
+        .lock()
+        .unwrap()
+        .push((String::from("key"), String::from("web-1")));
+      let server = pinned(stored);
+      let fix = ServerFix::of(&server, &sent);
+      assert_eq!(fix.public_key.as_deref(), Some(sent.as_str()));
+      let previous = if stored.is_empty() {
+        String::from("key")
+      } else {
+        format!("key.{stored}")
+      };
+      let log = fix.log(&server);
+      assert!(log.contains(&format!("{previous} -> ")), "{log}");
+      fix_server(&store, server, sent.clone(), &generated_key())
+        .await
+        .unwrap();
+      assert_eq!(
+        store.calls(),
+        [format!("write_key web-pq-2 {sent}")],
+        "{stored} -> {sent}"
+      );
+    }
+    // The same pair: nothing to fix.
+    for (stored, sent) in [
+      (old_fp.as_str(), format!("key.{old_fp}")),
+      ("", String::from("key")),
+    ] {
+      assert!(ServerFix::of(&pinned(stored), &sent).is_none());
+    }
+
+    // A key another Server has is refused by the key alone.
+    let store = FakeFix::default();
+    store
+      .holders
+      .lock()
+      .unwrap()
+      .push((String::from("new-key"), String::from("web-1")));
+    let Err(FixFailed::Refused(_)) = fix_server(
+      &store,
+      server_to_fix("web-pq-3"),
+      hybrid,
+      &generated_key(),
+    )
+    .await
+    else {
+      panic!("a taken key was not refused as taken");
+    };
+    assert_eq!(store.calls(), [String::from("key_holder new-key")]);
+    assert!(!refused_fixes().should_log(
+      "web-pq-3",
+      "key taken: new-key",
+      Instant::now()
+    ));
+  }
+
+  /// An onboarding key without a post-quantum key changes no key of
+  /// a Server which has a post-quantum key pinned, with its key or
+  /// with the next one of its rotation: the fix is refused, nothing
+  /// is written or recorded, and it is logged once. Judged by what
+  /// the Server pins when the fix is written. Such a key still fixes
+  /// what is no key (the address) and the Servers which have none
+  /// pinned, and an onboarding key with a post-quantum key fixes
+  /// them all.
+  #[tokio::test]
+  async fn an_onboarding_key_without_a_post_quantum_key_replaces_no_pinned_one()
+   {
+    use std::sync::atomic::Ordering;
+    let (pinned_fp, other_fp) = (fp(1), fp(2));
+    let without = key_without_post_quantum();
+    let reason = "onboarding key without post-quantum key";
+    // An inbound Server with `key`, and what it pins with it.
+    let server = |id: &str, post_quantum: &str| {
+      let mut server = server_to_fix(id);
+      server.config.address = String::new();
+      server.info.public_key = String::from("key");
+      server.info.public_key_post_quantum = post_quantum.to_string();
+      server
+    };
+    let refused = async |store: &FakeFix,
+                         server: Server,
+                         sent: &str| {
+      let name = server.name.clone();
+      let Err(FixFailed::Refused(e)) =
+        fix_server(store, server, sent.to_string(), &without).await
+      else {
+        panic!("{sent}: the fix was not refused");
+      };
+      assert_eq!(
+        e.to_string(),
+        format!(
+          "This onboarding key has no post-quantum key, and Server '{name}' has one pinned, which only an onboarding key with one replaces: create a privileged onboarding key which Komodo generates (v2.4 or later: it comes with a post-quantum key), or set this Periphery's public key on the Server's page in Komodo"
+        )
+      );
+    };
+
+    // Pinned with the Server's key: another key, another
+    // post-quantum key for the same one, or none.
+    let pinned = server("web-pq-4", &pinned_fp);
+    for sent in [
+      String::from("new-key"),
+      format!("new-key.{other_fp}"),
+      format!("key.{other_fp}"),
+      String::from("key"),
+    ] {
+      let store = FakeFix::storing(&pinned.info);
+      refused(&store, pinned.clone(), &sent).await;
+      assert_eq!(store.calls(), ["stored_keys web-pq-4"], "{sent}");
+      assert!(store.recorded().is_empty(), "{sent}");
+    }
+    // Logged at the first refusal only.
+    assert!(!refused_fixes().should_log(
+      "web-pq-4",
+      reason,
+      Instant::now()
+    ));
+
+    // Pinned with the next key of the Server's rotation.
+    let mut rotating = server("web-pq-5", "");
+    rotating.info.pending_public_key = String::from("next");
+    rotating.info.pending_public_key_post_quantum = pinned_fp.clone();
+    let store = FakeFix::storing(&rotating.info);
+    refused(&store, rotating, &format!("new-key.{other_fp}")).await;
+    assert_eq!(store.calls(), ["stored_keys web-pq-5"]);
+    assert!(store.recorded().is_empty());
+
+    // Pinned since the Periphery connected (its own Periphery logged
+    // in meanwhile): what is stored now counts.
+    let store = FakeFix::storing(&pinned.info);
+    refused(&store, server("web-pq-6", ""), "new-key").await;
+    assert_eq!(store.calls(), ["stored_keys web-pq-6"]);
+    assert!(store.recorded().is_empty());
+
+    // The pinned pair itself: no key changes, the address is fixed.
+    let mut outbound = server("web-pq-7", &pinned_fp);
+    outbound.config.address = String::from("https://10.0.0.3:8120");
+    let store = FakeFix::storing(&outbound.info);
+    fix_server(
+      &store,
+      outbound,
+      format!("key.{pinned_fp}"),
+      &without,
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.calls(), ["update_config web-pq-7"]);
+
+    // Nothing pinned: fixed as before, also to a key with a
+    // post-quantum key.
+    for (sent, calls) in [
+      (
+        String::from("new-key"),
+        vec![
+          String::from("stored_keys web-pq-8"),
+          String::from("key_holder new-key"),
+          String::from("write_key web-pq-8 new-key"),
+        ],
+      ),
+      (
+        format!("key.{other_fp}"),
+        vec![
+          String::from("stored_keys web-pq-8"),
+          format!("write_key web-pq-8 key.{other_fp}"),
+        ],
+      ),
+    ] {
+      let unpinned = server("web-pq-8", "");
+      let store = FakeFix::storing(&unpinned.info);
+      fix_server(&store, unpinned, sent, &without).await.unwrap();
+      assert_eq!(store.calls(), calls);
+      let [update] = store.recorded().try_into().unwrap();
+      assert!(update.success);
+    }
+
+    // An onboarding key with a post-quantum key replaces a pinned
+    // one, as before.
+    let store = FakeFix::storing(&pinned.info);
+    fix_server(
+      &store,
+      pinned.clone(),
+      format!("new-key.{other_fp}"),
+      &generated_key(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      store.calls(),
+      [
+        String::from("key_holder new-key"),
+        format!("write_key web-pq-4 new-key.{other_fp}"),
+      ]
+    );
+
+    // What the Server pins can't be read: nothing is written, and
+    // the failure is recorded as any other.
+    let store = FakeFix::storing(&pinned.info);
+    store.fail_stored.store(true, Ordering::SeqCst);
+    let Err(FixFailed::Other(e)) = fix_server(
+      &store,
+      server("web-pq-9", &pinned_fp),
+      String::from("new-key"),
+      &without,
+    )
+    .await
+    else {
+      panic!("a failed read of the Server's keys was no failure");
+    };
+    assert!(
+      format!("{e:#}").contains("Failed to query the database"),
+      "{e:#}"
+    );
+    assert_eq!(store.calls(), ["stored_keys web-pq-9"]);
+    let [update] = store.recorded().try_into().unwrap();
+    assert!(!update.success);
+  }
+
+  /// The public key a Periphery sends after its onboarding login is
+  /// stored only when it is one: an X25519 public key, alone or with
+  /// the fingerprint of its post-quantum key.
+  #[test]
+  fn the_public_key_a_periphery_onboards_with_is_checked() {
+    let mutual = PkiKind::Mutual;
+    let pair = mogh_pki::EncodedKeyPair::generate(mutual).unwrap();
+    let hybrid = pair.hybrid_public_key(mutual).unwrap();
+    assert!(hybrid.is_post_quantum());
+    // As a Periphery from v2.4 on sends it, and one before.
+    assert_eq!(
+      server_public_key(&hybrid.to_string()).unwrap(),
+      hybrid.to_string()
+    );
+    assert_eq!(
+      server_public_key(pair.public()).unwrap(),
+      pair.public()
+    );
+    let signature_key =
+      mogh_pki::EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    for no_key in [
+      String::new(),
+      String::from("new-key"),
+      format!("{}.short", pair.public()),
+      format!("{}.{}", pair.public(), fp(0).replace('A', "*")),
+      signature_key.public().to_string(),
+    ] {
+      let e = server_public_key(&no_key).unwrap_err();
+      assert!(
+        format!("{e:#}").contains("which is no X25519 public key"),
+        "{no_key}: {e:#}"
+      );
+    }
+  }
+
+  /// An onboarding key created with a post-quantum key (one Komodo
+  /// generates, a chosen key which carries one) is held to it: the
+  /// Periphery has to prove both. One without is its X25519 key
+  /// alone. The checks from before come first.
+  #[test]
+  fn an_onboarding_key_is_held_to_its_post_quantum_key() {
+    let (key_fp, other_fp) = (fp(1), fp(2));
+    let now = 1_000_000;
+    let onboarding_key = |post_quantum: &str| OnboardingKey {
+      public_key: String::from("onboarding"),
+      post_quantum: post_quantum.to_string(),
+      enabled: true,
+      ..Default::default()
+    };
+    let proved = |post_quantum: Option<&str>| HybridPublicKey {
+      public_key: SpkiPublicKey::from(String::from("onboarding")),
+      post_quantum: post_quantum
+        .map(|fp| PqFingerprint::parse(fp).unwrap()),
+    };
+    let check = |key: OnboardingKey, post_quantum: Option<&str>| {
+      check_onboarding_key(key, &proved(post_quantum), false, now)
+        .map(|key| key.public_key)
+        .map_err(|e| format!("{e:#}"))
+    };
+    let ok = Ok(String::from("onboarding"));
+    // Created with one.
+    assert_eq!(check(onboarding_key(&key_fp), Some(&key_fp)), ok);
+    let none = check(onboarding_key(&key_fp), None).unwrap_err();
+    assert!(none.contains("Periphery v2.4 or later"), "{none}");
+    assert!(none.contains("32 characters"), "{none}");
+    let another =
+      check(onboarding_key(&key_fp), Some(&other_fp)).unwrap_err();
+    assert!(
+      another.contains("another post-quantum key"),
+      "{another}"
+    );
+    // Created without one: the X25519 key alone, whatever else the
+    // Periphery proves.
+    assert_eq!(check(onboarding_key(""), None), ok);
+    assert_eq!(check(onboarding_key(""), Some(&key_fp)), ok);
+    // What reads as no fingerprint is one nothing proves.
+    for post_quantum in [None, Some(key_fp.as_str())] {
+      assert!(
+        check(onboarding_key("garbage"), post_quantum).is_err()
+      );
+    }
+
+    // Disabled, expired, not privileged: refused as before, also
+    // with both keys proved.
+    let both = proved(Some(&key_fp));
+    let refused = |key: OnboardingKey, privileged_required: bool| {
+      check_onboarding_key(key, &both, privileged_required, now)
+        .unwrap_err()
+        .to_string()
+    };
+    let disabled = OnboardingKey {
+      enabled: false,
+      ..onboarding_key(&key_fp)
+    };
+    assert_eq!(refused(disabled, false), "Onboarding key is invalid");
+    let expired = OnboardingKey {
+      expires: now,
+      ..onboarding_key(&key_fp)
+    };
+    assert_eq!(refused(expired, false), "Onboarding key is invalid");
+    let later = OnboardingKey {
+      expires: now + 1,
+      ..onboarding_key(&key_fp)
+    };
+    assert!(check_onboarding_key(later, &both, false, now).is_ok());
+    assert_eq!(
+      refused(onboarding_key(&key_fp), true),
+      "Onboarding key not able to fix existing servers"
+    );
+    let privileged = OnboardingKey {
+      privileged: true,
+      ..onboarding_key(&key_fp)
+    };
+    assert!(
+      check_onboarding_key(privileged, &both, true, now).is_ok()
+    );
   }
 }
