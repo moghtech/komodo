@@ -82,6 +82,8 @@ def parse_args():
 			"base64 SPKI keys (Core's is on the Komodo Settings page), or 'file:/path/to/core.pub' (PEM). "
 			"A key is written to <root directory>/keys/core.pub (a second one to keys/core-2.pub, ...), "
 			"a file Periphery updates when Core rotates its key; a file which holds another key stops the installer. "
+			"A key given as '<key>.<fingerprint>' (as Core 2.4 and later shows it) also pins Core's post-quantum key, "
+			"in keys/core.pq: Core has to prove both from its first login. "
 			"Given again on a re-run, it replaces the Core public keys of the existing config. "
 			"Without them, Periphery trusts the first Core which connects, and pins its key there."
 		)
@@ -257,11 +259,39 @@ def toml_string(value):
 # 32 byte key.
 X25519_SPKI_PREFIX = bytes.fromhex("302a300506032b656e032100")
 
+# The SHA-256 of nothing, as base64: what a fingerprint recipe gives when
+# the command before the digest failed. Never the fingerprint of a key.
+SHA256_OF_NOTHING = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+
+def split_core_public_key(entry):
+	"""
+	A Core public key as the Komodo Settings page shows it: the X25519 key
+	(base64 SPKI DER), which Core 2.4 and later follows with a '.' and the
+	fingerprint of its post-quantum (ML-DSA-65) key (the base64 SHA-256 of
+	that public key). Gives (key, fingerprint) in their canonical form, the
+	fingerprint None when the entry has none. ValueError for what is
+	neither form.
+	"""
+	key, dot, fingerprint = entry.partition(".")
+	der = base64.b64decode(key, validate=True)
+	if len(der) != len(X25519_SPKI_PREFIX) + 32 or not der.startswith(X25519_SPKI_PREFIX):
+		raise ValueError("not an X25519 public key")
+	key = base64.b64encode(der).decode("ascii")
+	if not dot:
+		return key, None
+	digest = base64.b64decode(fingerprint, validate=True)
+	fingerprint = base64.b64encode(digest).decode("ascii")
+	if len(digest) != 32 or fingerprint == SHA256_OF_NOTHING:
+		raise ValueError("not the fingerprint of a post-quantum key")
+	return key, fingerprint
+
 def parse_core_public_keys(value):
 	"""
 	The entries of '--core-public-keys' (comma separated, as Periphery
 	reads 'core_public_keys'): ("file", spec) for a 'file:' spec, kept as
-	given, and ("key", base64 SPKI DER) for a key, in its canonical form.
+	given, and ("key", key) for a key, in its canonical form: base64 SPKI
+	DER, followed by '.<fingerprint>' when it was given with the
+	fingerprint of Core's post-quantum key (split_core_public_key).
 	An entry which is neither is a ValueError naming it (a public key is
 	no secret). Empty: no entries.
 	"""
@@ -276,15 +306,13 @@ def parse_core_public_keys(value):
 			entries.append(("file", entry))
 			continue
 		try:
-			der = base64.b64decode(entry, validate=True)
+			key, fingerprint = split_core_public_key(entry)
 		except ValueError:
-			der = b""
-		if len(der) != len(X25519_SPKI_PREFIX) + 32 or not der.startswith(X25519_SPKI_PREFIX):
 			raise ValueError(
 				f"'{entry}' in --core-public-keys is neither a Core public key (base64, as on the Komodo Settings page)"
 				" nor a 'file:/path/to/core.pub'."
-			)
-		entries.append(("key", base64.b64encode(der).decode("ascii")))
+			) from None
+		entries.append(("key", key if fingerprint is None else f"{key}.{fingerprint}"))
 	return entries
 
 def core_key_pem(key):
@@ -315,6 +343,9 @@ def core_pin_plan(entries, root_dir, explicit):
 	and later, which a Core key rotation updates where it is. `explicit`
 	(Periphery before 2.4, which has no default pin) names the file anyway.
 	Several entries name every file, 'file:' specs as given.
+	A file holds the X25519 key alone, as every Periphery version reads it:
+	the fingerprint a key was given with goes to the file of post-quantum
+	pins (post_quantum_pins).
 	"""
 	files = []
 	specs = []
@@ -324,13 +355,149 @@ def core_pin_plan(entries, root_dir, explicit):
 			continue
 		name = "core.pub" if not files else f"core-{len(files) + 1}.pub"
 		path = f"{root_dir}/keys/{name}"
-		files.append((path, value))
+		files.append((path, value.partition(".")[0]))
 		specs.append(f"file:{path}")
 	if not specs:
 		return files, None
 	if len(specs) == 1 and files and not explicit:
 		return files, None
 	return files, ", ".join(specs)
+
+# What Periphery starts its file of post-quantum pins with.
+POST_QUANTUM_PINS_HEADER = (
+	"# The post-quantum (ML-DSA-65) keys this Periphery pinned for the Core public keys it trusts,\n"
+	"# as <public key>.<fingerprint>: a Core has to prove the one of its key when it logs in.\n"
+	"# Written by Periphery. Remove a line to accept that Core without (then restart Periphery).\n"
+)
+
+def post_quantum_pins(entries):
+	"""The keys of '--core-public-keys' (parse_core_public_keys) which were
+	given with the fingerprint of Core's post-quantum key, each as
+	'<key>.<fingerprint>'."""
+	return [value for kind, value in entries if kind == "key" and "." in value]
+
+def post_quantum_pins_file(root_dir):
+	"""Where Periphery 2.4 and later keeps the post-quantum keys it requires
+	of the Cores it trusts, a '<key>.<fingerprint>' on each line: beside the
+	default Core public key file. It adds the one a Core proves first there
+	itself, so a key given with its fingerprint is written there too. A
+	Periphery before 2.4 doesn't read the file."""
+	return f"{root_dir}/keys/core.pq"
+
+# The fingerprint no key has (32 zero bytes), which Periphery writes for a
+# line of its file of post-quantum pins whose fingerprint it couldn't read.
+UNPROVABLE_FINGERPRINT = "A" * 43 + "="
+
+# The characters of base64: a line of the file of post-quantum pins starts
+# with a key when the run of these it starts with is one.
+BASE64_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+
+def canonical_base64(text):
+	"""The bytes `text` is the base64 of, when it is their one canonical
+	spelling (padded, no bits left over in the last character): the only one
+	Periphery reads. None for anything else, also the other spellings of the
+	same bytes which Python's decoder takes."""
+	try:
+		data = base64.b64decode(text, validate=True)
+	except ValueError:
+		return None
+	return data if base64.b64encode(data).decode("ascii") == text else None
+
+def is_core_public_key(text):
+	"""Whether `text` is an X25519 public key as Periphery reads one in its
+	file of post-quantum pins: base64 SPKI DER, in its canonical spelling."""
+	der = canonical_base64(text)
+	return der is not None and len(der) == len(X25519_SPKI_PREFIX) + 32 and der.startswith(X25519_SPKI_PREFIX)
+
+def is_post_quantum_fingerprint(text):
+	"""Whether `text` is the fingerprint of a post-quantum key as Periphery
+	reads one: the base64 of 32 bytes in its canonical spelling (44
+	characters), other than the SHA-256 of nothing."""
+	digest = canonical_base64(text)
+	return digest is not None and len(digest) == 32 and text != SHA256_OF_NOTHING
+
+def post_quantum_pin_line(line):
+	"""
+	A line of the file of post-quantum pins, as Periphery reads it:
+	- (key, fingerprint) for a pin, '<key>.<fingerprint>'.
+	- (key, None) for a line which starts with a key, followed by something
+	  which is no fingerprint. Periphery keeps that key pinned, to a
+	  fingerprint no key has: no Core logs in with the key until the line is
+	  corrected or removed.
+	- None for a line which pins nothing: empty, a comment, a key alone, or
+	  what starts with no key.
+	"""
+	line = line.strip()
+	if not line or line.startswith("#"):
+		return None
+	key, dot, fingerprint = line.rpartition(".")
+	if dot:
+		key = key.strip()
+		if is_core_public_key(key) and is_post_quantum_fingerprint(fingerprint):
+			return key, fingerprint
+	elif is_core_public_key(line):
+		return None
+	end = 0
+	while end < len(line) and line[end] in BASE64_CHARACTERS:
+		end += 1
+	return (line[:end], None) if is_core_public_key(line[:end]) else None
+
+def add_post_quantum_pins(path, contents, pins):
+	"""
+	The text of the file of post-quantum pins at `path` (holding `contents`,
+	None when there is no file) with the `pins` it doesn't hold yet added,
+	or None when it holds them all. The lines are read as Periphery reads
+	them (post_quantum_pin_line): the first line of a key counts, and lines
+	which pin nothing are skipped. The installer never replaces a line
+	(Periphery recorded it of a Core it trusted), so these are a ValueError:
+	- A file which pins another post-quantum key for one of the keys.
+	- A line which starts with a key, followed by something which is no
+	  fingerprint: Periphery accepts no Core with that key, so the file
+	  never counts as holding its pin, and a pin added below the line
+	  would not be read.
+	"""
+	pinned = {}
+	for line in (contents or "").split("\n"):
+		entry = post_quantum_pin_line(line)
+		if entry is None:
+			continue
+		key, fingerprint = entry
+		if key in pinned:
+			continue
+		if fingerprint is None:
+			raise ValueError(
+				f"The line '{line.strip()}' of {path} starts with a Core public key, but what follows is no fingerprint of a"
+				" post-quantum key (the base64 of 32 bytes, 44 characters): Periphery accepts no Core with that public key"
+				" while the line is there. Correct the line ('<public key>.<fingerprint>', as the Komodo Settings page shows"
+				" Core's key) or remove it."
+			)
+		pinned[key] = fingerprint
+	added = []
+	for pin in pins:
+		key, fingerprint = pin.split(".")
+		if key not in pinned:
+			pinned[key] = fingerprint
+			added.append(pin)
+		elif pinned[key] == fingerprint:
+			continue
+		elif pinned[key] == UNPROVABLE_FINGERPRINT:
+			raise ValueError(
+				f"{path} pins the Core public key {key} to the fingerprint no post-quantum key has ({UNPROVABLE_FINGERPRINT}):"
+				" Periphery wrote it for a line whose fingerprint it couldn't read, and accepts no Core with that public key."
+				" Remove that line to pin the given one."
+			)
+		else:
+			raise ValueError(
+				f"{path} pins another post-quantum key ({pinned[key]}) for the Core public key {key},"
+				" eg. the one this Core proved at its first login. Give the key without the fingerprint to keep it,"
+				" or remove that line to pin the given one."
+			)
+	if not added:
+		return None
+	updated = POST_QUANTUM_PINS_HEADER if contents is None else contents
+	if updated and not updated.endswith("\n"):
+		updated += "\n"
+	return updated + "".join(f"{pin}\n" for pin in added)
 
 def config_root_directory(config):
 	"""The top-level 'root_directory' of an existing config's text, or None
@@ -506,6 +673,43 @@ def write_core_key_files(files):
 			f.write(core_key_pem(key))
 		print(f'pinned the Core public key {key} at {path}, a file Periphery updates when Core rotates its key')
 
+def read_post_quantum_pins(path):
+	"""The text of the file of post-quantum pins, None when there is none.
+	ValueError for one which can't be read."""
+	if not os.path.lexists(path):
+		return None
+	try:
+		return read_text_file(path)
+	except (OSError, UnicodeDecodeError) as e:
+		raise ValueError(
+			f"{path} exists and can't be read ({e}): fix or remove it to pin the given post-quantum key there."
+		) from None
+
+def write_post_quantum_pins(path, pins, checked):
+	"""Adds the post-quantum `pins` (post_quantum_pins) which the file at
+	`path` doesn't hold yet (add_post_quantum_pins), through a new file
+	renamed over it, readable by its owner only. `checked` says whether the
+	installed Periphery checks them (2.4 and later)."""
+	if not pins:
+		return
+	updated = add_post_quantum_pins(path, read_post_quantum_pins(path), pins)
+	if updated is None:
+		print(f"{path} already pins the post-quantum key given with the Core public key, keeping it")
+		return
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	new_file = f"{path}.new"
+	if os.path.lexists(new_file):
+		os.remove(new_file)
+	fd = os.open(new_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+	with open(fd, "w", encoding="utf-8", newline="\n") as f:
+		f.write(updated)
+		f.flush()
+		os.fsync(f.fileno())
+	os.replace(new_file, path)
+	print(f"pinned the post-quantum key given with the Core public key at {path}: Core has to prove both from its first login")
+	if not checked:
+		print("Note. A Periphery before 2.4 doesn't check the post-quantum key: it is required once Periphery is updated.")
+
 def update_core_public_keys(config_file, spec):
 	"""A re-run given '--core-public-keys' with an existing config: sets its
 	'core_public_keys' to `spec` (or unsets it for the default file pin), and
@@ -632,8 +836,16 @@ def main():
 	)
 	# Before anything is installed: the key files, and the edit of an
 	# existing config.
+	core_post_quantum_pins = post_quantum_pins(core_pins)
+	core_post_quantum_file = post_quantum_pins_file(pin_root)
 	try:
 		check_core_key_files(core_key_files)
+		if core_post_quantum_pins:
+			add_post_quantum_pins(
+				core_post_quantum_file,
+				read_post_quantum_pins(core_post_quantum_file),
+				core_post_quantum_pins,
+			)
 		if existing_config is not None:
 			set_core_public_keys(existing_config, args.core_public_keys_spec)
 	except ValueError as e:
@@ -655,6 +867,15 @@ def main():
 	download_binary(args, bin_dir)
 	new_config = write_config(args, home_dir, config_dir)
 	write_core_key_files(core_key_files)
+	try:
+		write_post_quantum_pins(
+			core_post_quantum_file,
+			core_post_quantum_pins,
+			pins_first_core(args.version),
+		)
+	except ValueError as e:
+		print(f"ERROR: {e}")
+		sys.exit(1)
 	if not new_config and core_pins:
 		try:
 			update_core_public_keys(config_file, args.core_public_keys_spec)

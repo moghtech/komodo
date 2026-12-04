@@ -37,9 +37,11 @@ options:
                         Comma separated list of the Core public keys Periphery accepts: base64 SPKI keys (Core's is on
                         the Komodo Settings page), or 'file:/path/to/core.pub' (PEM). A key is written to <root
                         directory>/keys/core.pub (a second one to keys/core-2.pub, ...), a file Periphery updates when
-                        Core rotates its key; a file which holds another key stops the installer. Given again on a re-
-                        run, it replaces the Core public keys of the existing config. Without them, Periphery trusts the
-                        first Core which connects, and pins its key there. (default: )
+                        Core rotates its key; a file which holds another key stops the installer. A key given as
+                        '<key>.<fingerprint>' (as Core 2.4 and later shows it) also pins Core's post-quantum key, in
+                        keys/core.pq: Core has to prove both from its first login. Given again on a re-run, it
+                        replaces the Core public keys of the existing config. Without them, Periphery trusts the first
+                        Core which connects, and pins its key there. (default: )
 ```
 
 These scripts will set up Komodo Periphery on your hosts, managed by systemd.
@@ -70,6 +72,12 @@ updates that file where it is, which it can't do for a key written into `core_pu
 `keys/core.pub`, `keys/core-2.pub`, ..., named in `core_public_keys` (each rotation updates the file of the Core rotating);
 `file:` entries are kept as given. A file which already holds another key is never written over: the installer stops and says so
 (eg. Core rotated its key since: leave `--core-public-keys` out to keep it).
+Core 2.4 and later shows its key as `<key>.<fingerprint>`, with the fingerprint of its post-quantum key. Given in this form, the
+key goes to the file as before, and `<key>.<fingerprint>` to `<root directory>/keys/core.pq`, where Periphery 2.4 and later keeps the
+post-quantum keys it requires: Core then has to prove both from its first login. Without the fingerprint, Periphery pins the
+post-quantum key Core proves first. A `core.pq` which holds another fingerprint for the key stops the installer too. So does a line
+of `core.pq` which starts with a key but has no fingerprint after it which Periphery can read: Periphery accepts no Core with that key
+until the line is corrected or removed.
 Given on a re-run, the flag also replaces `core_public_keys` of the existing config: a key an earlier installer wrote into it
 is commented out, and the file pin used instead (the installer prints what it changed).
 
