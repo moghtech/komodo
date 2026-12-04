@@ -9,7 +9,11 @@ import { ICONS } from "@/lib/icons";
 import { Group } from "@mantine/core";
 import { useIsServerAvailable } from "./hooks";
 import ConfigMaintenanceWindows from "@/components/maintenance-windows";
-import { PERIPHERY_PUBLIC_KEY_DESCRIPTION } from "@/lib/server-identity";
+import {
+  PERIPHERY_PUBLIC_KEY_DESCRIPTION,
+  pinnedPublicKey,
+  removesPostQuantumKey,
+} from "@/lib/server-identity";
 
 export default function ServerConfig({
   id,
@@ -24,12 +28,14 @@ export default function ServerConfig({
   const server = useFullServer(id);
   const config = server?.config;
   const [publicKey, setPublicKey] = useState("");
+  // With the post-quantum key pinned with it, as it is saved.
+  const pinned = pinnedPublicKey(server?.info);
 
   useEffect(() => {
-    if (server?.info?.public_key) {
-      setPublicKey(server.info.public_key);
+    if (pinned) {
+      setPublicKey(pinned);
     }
-  }, [server?.info?.public_key]);
+  }, [pinned]);
   const [update, setUpdate] = useLocalDraft<Partial<Types.ServerConfig>>({
     key: `server-${id}-update-v1`,
     defaultValue: {},
@@ -91,10 +97,17 @@ export default function ServerConfig({
                             updatePublicKey({
                               server: id,
                               public_key: publicKey,
+                              // The fingerprint was taken out of
+                              // the field: Core keeps the
+                              // post-quantum key otherwise.
+                              remove_post_quantum: removesPostQuantumKey(
+                                pinned,
+                                publicKey,
+                              ),
                             })
                           }
                           loading={updatePublicPending}
-                          disabled={publicKey === server?.info?.public_key}
+                          disabled={publicKey === pinned}
                         >
                           Save
                         </ConfirmButton>

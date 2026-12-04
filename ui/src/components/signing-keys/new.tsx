@@ -17,6 +17,7 @@ import { useState } from "react";
 import {
   CidrWhitelistInput,
   CopyButton,
+  PUBLIC_KEY_FINGERPRINT_DESCRIPTION,
   RevealOnce,
   publicKeyError,
   publicKeyHints,
@@ -40,7 +41,9 @@ const KEY_HINTS = publicKeyHints("komodo.key");
  * `CreateSigningKeyForServiceUser` (an admin, for a service user).
  * Without a public key Core generates the pair and shows the private
  * key once; with one, the private key never leaves the user's
- * machine. */
+ * machine. A public key followed by the fingerprint of its
+ * post-quantum key (`<public key>.<fingerprint>`) registers the key
+ * enrolled. */
 export default function NewSigningKey({ userId }: NewSigningKeyProps) {
   const [opened, { open, close: _close }] = useDisclosure();
   const [name, setName] = useState("");
@@ -139,8 +142,8 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
 
               <Textarea
                 label="Public key"
-                description="Optional. Your own Ed25519 public key (openssl genpkey -algorithm ed25519 -out komodo.key && openssl pkey -in komodo.key -pubout), so the private key never leaves your machine. Empty: Komodo generates the pair and shows the private key once."
-                placeholder="MCowBQYDK2VwAyEA… or -----BEGIN PUBLIC KEY-----"
+                description={`Optional. Your own Ed25519 public key (openssl genpkey -algorithm ed25519 -out komodo.key && openssl pkey -in komodo.key -pubout), so the private key never leaves your machine. ${PUBLIC_KEY_FINGERPRINT_DESCRIPTION} Empty: Komodo generates the pair and shows the private key once.`}
+                placeholder="MCowBQYDK2VwAyEA…(.<fingerprint>) or -----BEGIN PUBLIC KEY-----"
                 value={publicKey}
                 onChange={(e) => setPublicKey(e.target.value)}
                 error={keyError}
@@ -210,10 +213,13 @@ function CreatedSigningKey({
       onDone={close}
     >
       <Text size="sm" c="dimmed">
-        Clients sign each request with the private key, which itself is never
-        sent. A request is signed for the address the client reaches Komodo at,
-        which has to be Core&apos;s <code>host</code> or one of its{" "}
-        <code>extra_hosts</code>. For <code>km</code>, set{" "}
+        Clients sign each request with the private key and the post-quantum
+        (ML-DSA-65) key derived from it, which are never sent. Once the key is
+        enrolled (by its first request signed with both keys, or at once when
+        registered with its fingerprint), Komodo refuses its requests signed
+        with the Ed25519 key alone. A request is signed for the address the
+        client reaches Komodo at, which has to be Core&apos;s <code>host</code>{" "}
+        or one of its <code>extra_hosts</code>. For <code>km</code>, set{" "}
         <code>KOMODO_CLI_SIGNING_KEY</code> (or <code>signing_key</code> in its
         config) instead of an api key.
       </Text>

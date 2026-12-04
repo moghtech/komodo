@@ -12,7 +12,80 @@
  * refuses (409) a key another Server has.
  */
 export const PERIPHERY_PUBLIC_KEY_DESCRIPTION =
-  "Periphery's public key: left empty, the key of its first accepted connection is saved.";
+  "Periphery's public key: left empty, the key of its first accepted connection is saved. The part behind the '.' is the fingerprint of its post-quantum key, which it has to prove too.";
+
+/**
+ * The key pinned on a Server as its "Periphery Public Key" field shows
+ * and saves it: the X25519 key, followed by `.` and the fingerprint of
+ * the post-quantum key pinned with it when there is one (the form
+ * Periphery logs its key in, and `UpdateServerPublicKey` takes).
+ */
+export function pinnedPublicKey(
+  info: { public_key?: string; public_key_post_quantum?: string } | undefined,
+) {
+  const publicKey = info?.public_key ?? "";
+  const postQuantum = info?.public_key_post_quantum ?? "";
+  return publicKey && postQuantum ? `${publicKey}.${postQuantum}` : publicKey;
+}
+
+/** `<public key>` or `<public key>.<fingerprint>`, as the Server list gives a key. */
+function splitPublicKey(key: string | undefined) {
+  const [publicKey, postQuantum] = (key ?? "").trim().split(".", 2);
+  return [publicKey, postQuantum ?? ""];
+}
+
+/**
+ * Whether saving `given` on a Server which has the key `saved` (both
+ * `<public key>` or `<public key>.<fingerprint>`) removes its
+ * post-quantum key: the saved public key, given without the
+ * fingerprint the saved one has. Core keeps the post-quantum key then,
+ * unless `UpdateServerPublicKey` is sent with `remove_post_quantum`,
+ * which is this: the user confirmed a login without it, or took the
+ * fingerprint out of the field.
+ */
+export function removesPostQuantumKey(
+  saved: string | undefined,
+  given: string | undefined,
+) {
+  const [savedKey, savedPostQuantum] = splitPublicKey(saved);
+  const [givenKey, givenPostQuantum] = splitPublicKey(given);
+  return (
+    !!savedKey &&
+    savedKey === givenKey &&
+    !!savedPostQuantum &&
+    !givenPostQuantum
+  );
+}
+
+/**
+ * What the confirm dialog of a refused login says about the key which
+ * was tried (`attempted_public_key`) beside the key the Server has,
+ * both as the Server list gives them. The saved public key with
+ * another post-quantum key, or with none, is also all that somebody
+ * has who computed the private key from the public key, so the dialog
+ * says when to confirm it. Nothing for another public key (the dialog
+ * shows the key), or when the Server has no post-quantum key.
+ */
+export function attemptedKeyNote(
+  saved: string | undefined,
+  attempted: string | undefined,
+) {
+  // Confirming it removes the post-quantum key ([removesPostQuantumKey]).
+  if (removesPostQuantumKey(saved, attempted)) {
+    return "The saved public key, without its post-quantum key: a Periphery before v2.4. Confirm it only if this Periphery was downgraded: the Server then stops requiring the post-quantum key.";
+  }
+  const [savedKey, savedPostQuantum] = splitPublicKey(saved);
+  const [attemptedKey, attemptedPostQuantum] = splitPublicKey(attempted);
+  if (
+    !savedKey ||
+    savedKey !== attemptedKey ||
+    !savedPostQuantum ||
+    savedPostQuantum === attemptedPostQuantum
+  ) {
+    return undefined;
+  }
+  return "The saved public key, with another post-quantum key. Confirm it only if this Periphery's private key file was restored or converted: otherwise it is not the Server's Periphery.";
+}
 
 /**
  * The note of the copy dialog of a Server (`CopyServer`, also from a

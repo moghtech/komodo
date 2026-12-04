@@ -9,7 +9,14 @@ import {
   fmtDateWithMinutes,
   SortableHeader,
 } from "mogh_ui";
-import { Badge, Group, Switch, TextInput, useMatches } from "@mantine/core";
+import {
+  Badge,
+  Group,
+  Switch,
+  TextInput,
+  Tooltip,
+  useMatches,
+} from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { ColumnDef } from "@tanstack/react-table";
 import { Types } from "komodo_client";
@@ -100,6 +107,18 @@ export default function SettingsOnboardingKeys() {
         ),
       },
       {
+        accessorKey: "post_quantum",
+        // Never wrapped at its hyphen: the header's line clamp would cut
+        // it to "Post-…" in a crowded table.
+        header: () => (
+          <span style={{ whiteSpace: "nowrap" }}>Post-Quantum</span>
+        ),
+        enableSorting: false,
+        cell: ({ row }) => (
+          <PostQuantumKey fingerprint={row.original.post_quantum} />
+        ),
+      },
+      {
         accessorKey: "create_builder",
         header: ({ column }) => (
           <SortableHeader column={column} title="Create Builder" />
@@ -179,6 +198,36 @@ export default function SettingsOnboardingKeys() {
         getRowId={(key) => key.public_key}
       />
     </Section>
+  );
+}
+
+/**
+ * Whether an onboarding key has a post-quantum key (the fingerprint
+ * Core keeps of it), and what that means on hover.
+ */
+function PostQuantumKey({ fingerprint }: { fingerprint?: string }) {
+  return (
+    <Tooltip
+      multiline
+      w={300}
+      openDelay={300}
+      // A fingerprint has no space to break at.
+      styles={{ tooltip: { overflowWrap: "anywhere" } }}
+      label={
+        fingerprint
+          ? `Has a post-quantum key (ML-DSA-65, fingerprint ${fingerprint}). Periphery proves both to onboard, which takes Periphery v2.4 or later.`
+          : "Has no post-quantum key: the X25519 key alone onboards. If privileged, it doesn't change the public key of a Server which has a post-quantum key saved."
+      }
+    >
+      <Badge
+        variant="light"
+        color={fingerprint ? "green" : "gray"}
+        size="sm"
+        miw="max-content"
+      >
+        {fingerprint ? "Yes" : "No"}
+      </Badge>
+    </Tooltip>
   );
 }
 

@@ -36,6 +36,8 @@ function signingKeyRow(key: Types.SigningKey): SigningKeyRow {
     cidr_whitelist: key.cidr_whitelist,
     created_at: key.created_at,
     updated_at: key.updated_at,
+    // The fingerprint of the post-quantum key it is enrolled with.
+    post_quantum: key.post_quantum,
   };
 }
 
@@ -58,8 +60,10 @@ const PUBLIC_KEY_COLUMN: CredentialKeyColumn<SigningKeyRow> = {
 };
 
 /** The user's signing keys: Ed25519 key pairs whose private key
- * signs each request (`km`, the Rust client), where Core only keeps
- * the public key. Managed like the api keys next to it. */
+ * signs each request (`km`, the Rust and TypeScript clients), with the
+ * post-quantum (ML-DSA-65) key derived from it too, where Core only
+ * keeps the public key and, once the key is enrolled, the fingerprint
+ * of its post-quantum key. Managed like the api keys next to it. */
 export default function SigningKeysSection({
   userId,
   ...sectionProps
@@ -94,8 +98,10 @@ export default function SigningKeysSection({
       description={
         <Text c="dimmed" size="sm">
           A signing key is an Ed25519 key pair. Clients (<code>km</code>, the
-          Rust client) sign each request with the private key, which is never
-          sent; Komodo keeps only the public key.
+          Rust and TypeScript clients) sign each request with the private key
+          and the post-quantum key derived from it, which are never sent; Komodo
+          keeps only the public key. Once a key is enrolled, Komodo refuses its
+          requests signed with the Ed25519 key alone.
         </Text>
       }
       withBorder
@@ -108,6 +114,7 @@ export default function SigningKeysSection({
           noBorder
           data={rows}
           keyColumn={PUBLIC_KEY_COLUMN}
+          postQuantumColumn
           nameError={keyNameError}
           label={(key) => key.name || publicKeyExcerpt(key.public_key)}
           update={({ id, ...changes }) =>
