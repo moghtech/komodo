@@ -82,9 +82,14 @@ pub struct ServerListItemInfo {
   /// The Periphery public key the Server's connection logged in
   /// with (the key Periphery proved it holds), else the one pinned on
   /// the Server. Never the key Periphery reports of itself.
+  ///
+  /// Followed by a `.` and the fingerprint of Periphery's
+  /// post-quantum (ML-DSA-65) key when it proved one (Periphery from
+  /// v2.4 on), or one is pinned: `<public key>.<fingerprint>`.
   pub public_key: Option<String>,
   /// If a Periphery fails to authenticate to Core with invalid Periphery public key,
-  /// it will be stored here to accept the connection later on.
+  /// it will be stored here to accept the connection later on. In
+  /// the form of `public_key`: what the Periphery proved to hold.
   pub attempted_public_key: Option<String>,
   /// Whether server is configured to send unreachable alerts.
   /// Whether terminals are disabled for this Server.
@@ -99,7 +104,9 @@ pub struct ServerListItemInfo {
 pub struct ServerInfo {
   /// If a Periphery fails to authenticate to Core
   /// for a disconnected server with invalid Periphery public key,
-  /// it will be stored here to accept the connection later on.
+  /// it will be stored here to accept the connection later on:
+  /// the key it proved to hold, followed by a `.` and the
+  /// fingerprint of its post-quantum key when it proved one.
   #[serde(default)]
   pub attempted_public_key: String,
   /// The expected public key associated with
@@ -110,6 +117,15 @@ pub struct ServerInfo {
   /// Periphery is the identity of one Server.
   #[serde(default)]
   pub public_key: String,
+  /// The fingerprint of the post-quantum (ML-DSA-65) key pinned
+  /// with `public_key`: Periphery has to prove both to log in, so
+  /// its X25519 private key alone (computed from the public key by
+  /// a quantum computer some day) logs nobody in. Pinned the first
+  /// time the Periphery proves one (v2.4 or newer), or set with the
+  /// key (`<public key>.<fingerprint>`). Empty while none is pinned:
+  /// the X25519 key alone is accepted.
+  #[serde(default)]
+  pub public_key_post_quantum: String,
   /// The next public key of a Periphery key rotation in progress
   /// (RotateServerKeys, RotateAllServerKeys), accepted as well as
   /// `public_key`: Periphery switches to it after Core stored it, so
@@ -119,6 +135,11 @@ pub struct ServerInfo {
   /// rotation in progress.
   #[serde(default)]
   pub pending_public_key: String,
+  /// The fingerprint of the post-quantum key pinned with
+  /// `pending_public_key` (see `public_key_post_quantum`), as
+  /// Periphery named it when it began the rotation.
+  #[serde(default)]
+  pub pending_public_key_post_quantum: String,
 }
 
 #[typeshare(serialized_as = "Partial<ServerConfig>")]
@@ -453,8 +474,9 @@ pub struct ServerHealth {
 pub struct PeripheryInformation {
   /// The Periphery version.
   pub version: String,
-  /// The public key of Periphery, as it reports it (its claim). The
-  /// key it logged in with is the Server list item's `public_key`.
+  /// The public key of Periphery, as it reports it (its claim): the
+  /// X25519 key alone. The key it logged in with is the Server list
+  /// item's `public_key`.
   pub public_key: String,
   /// Whether terminals are disabled on this Periphery server
   pub terminals_disabled: bool,

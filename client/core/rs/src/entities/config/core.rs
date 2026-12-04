@@ -16,7 +16,8 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use mogh_auth_client::config::{
-  NamedOauthConfig, OidcConfig, TokenExchangeConfig,
+  NamedOauthConfig, OidcConfig, PostQuantumSignatures,
+  TokenExchangeConfig,
 };
 use mogh_logger::redact_url_credentials;
 use serde::{Deserialize, Serialize};
@@ -196,6 +197,10 @@ pub struct CoreConfig {
   /// Supports openssl generated pem file, `openssl pkey -in private.key -pubout -out public.key`.
   /// To load from file, include `file:/path/to/public.key` in the list.
   ///
+  /// A key given as Periphery logs it at startup, with the fingerprint
+  /// of its post-quantum key behind it (`<public key>.<fingerprint>`),
+  /// requires the Periphery to prove both.
+  ///
   /// Note: If used, the accepted public key can still be overridden on individual Servers / Builders
   #[serde(
     default,
@@ -279,7 +284,10 @@ pub struct CoreConfig {
 
   /// The public key of a signing key to create for the init admin
   /// with the user (an Ed25519 key, PEM or base64 SPKI), so an
-  /// automation holds a credential before anyone logs in. The
+  /// automation holds a credential before anyone logs in. Given as
+  /// `<public key>.<fingerprint>` (with the fingerprint of its
+  /// post-quantum key), the key is enrolled from the start, see
+  /// `signing_key_post_quantum_signatures`. The
   /// private key stays with the automation, which signs its requests
   /// with it (eg. `km` with `KOMODO_CLI_SIGNING_KEY`). The key is
   /// created with the user, with `init_admin_signing_key_name`,
@@ -406,6 +414,24 @@ pub struct CoreConfig {
   /// Default: 1000 (1 second)
   #[serde(default = "default_signed_request_timestamp_tolerance_ms")]
   pub signed_request_timestamp_tolerance_ms: u64,
+
+  /// Which requests signed with a signing key Core takes without the
+  /// post-quantum (ML-DSA-65) signature. A key is enrolled once Core
+  /// stores the fingerprint of its post-quantum key: registered as
+  /// `<public key>.<fingerprint>`, or by its first request signed
+  /// with both keys (`km` and the clients sign with both).
+  /// - `optional`: the Ed25519 signature alone is taken from every
+  ///   key, also an enrolled one.
+  /// - `enrolled`: an enrolled key has to sign with both keys.
+  /// - `required`: only enrolled keys, signing with both: a new key
+  ///   is registered with its fingerprint (one Core generates is
+  ///   stored with it), and a key which is not enrolled is refused.
+  ///
+  /// Whatever this says, a request signed with another post-quantum
+  /// key than the enrolled one is refused.
+  /// Default: `enrolled`
+  #[serde(default)]
+  pub signing_key_post_quantum_signatures: PostQuantumSignatures,
 
   /// Number of days to keep login records, or 0 to disable pruning.
   /// Default: 90
@@ -1029,6 +1055,7 @@ impl Default for CoreConfig {
         default_reauthentication_window_seconds(),
       signed_request_timestamp_tolerance_ms:
         default_signed_request_timestamp_tolerance_ms(),
+      signing_key_post_quantum_signatures: Default::default(),
       keep_login_records_for_days:
         default_keep_login_records_for_days(),
       oidc: Default::default(),
@@ -1136,6 +1163,8 @@ impl CoreConfig {
         .reauthentication_window_seconds,
       signed_request_timestamp_tolerance_ms: config
         .signed_request_timestamp_tolerance_ms,
+      signing_key_post_quantum_signatures: config
+        .signing_key_post_quantum_signatures,
       keep_login_records_for_days: config.keep_login_records_for_days,
       internet_interface: config.internet_interface,
       resource_poll_interval: config.resource_poll_interval,
@@ -1508,6 +1537,19 @@ mod tests {
       sanitized.signed_request_timestamp_tolerance_ms,
       1_000
     );
+    assert_eq!(
+      sanitized.signing_key_post_quantum_signatures,
+      PostQuantumSignatures::Enrolled
+    );
+    let required = CoreConfig {
+      signing_key_post_quantum_signatures:
+        PostQuantumSignatures::Required,
+      ..Default::default()
+    };
+    assert_eq!(
+      required.sanitized().signing_key_post_quantum_signatures,
+      PostQuantumSignatures::Required
+    );
     // A config file without them has the defaults too.
     let from_file: CoreConfig =
       serde_json::from_value(serde_json::json!({})).unwrap();
@@ -1518,6 +1560,31 @@ mod tests {
     assert_eq!(
       from_file.signed_request_timestamp_tolerance_ms,
       1_000
+    );
+    assert_eq!(
+      from_file.signing_key_post_quantum_signatures,
+      PostQuantumSignatures::Enrolled
+    );
+    // The policy is spelled in snake case.
+    for (spelled, policy) in [
+      ("optional", PostQuantumSignatures::Optional),
+      ("enrolled", PostQuantumSignatures::Enrolled),
+      ("required", PostQuantumSignatures::Required),
+    ] {
+      let from_file: CoreConfig = serde_json::from_value(
+        serde_json::json!({ "signing_key_post_quantum_signatures": spelled }),
+      )
+      .unwrap();
+      assert_eq!(
+        from_file.signing_key_post_quantum_signatures,
+        policy
+      );
+    }
+    assert!(
+      serde_json::from_value::<CoreConfig>(
+        serde_json::json!({ "signing_key_post_quantum_signatures": "always" }),
+      )
+      .is_err()
     );
   }
 

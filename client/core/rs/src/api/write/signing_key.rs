@@ -47,8 +47,14 @@ pub struct CreateSigningKeyForServiceUser {
   #[serde(default)]
   pub cidr_whitelist: Vec<String>,
   /// Optionally provide a pre-existing public key: an Ed25519
-  /// key (spki, base64 or pem). Otherwise, a private key will be
-  /// generated and returned in the response.
+  /// key (spki, base64 or pem), alone or followed by `.` and the
+  /// fingerprint of its post-quantum key
+  /// (`<public key>.<fingerprint>`), which enrolls the key from the
+  /// start (see Core's `signing_key_post_quantum_signatures`).
+  /// Otherwise, a private key will be generated and returned in the
+  /// response. Core's `signing_key_post_quantum_signatures =
+  /// "required"` refuses a public key without its fingerprint (`400`),
+  /// and stores a generated key enrolled.
   #[serde(default)]
   pub public_key: String,
 }
@@ -80,7 +86,8 @@ pub fn delete_signing_key_for_service_user() {}
 #[response(DeleteSigningKeyForServiceUserResponse)]
 #[error(mogh_error::Error)]
 pub struct DeleteSigningKeyForServiceUser {
-  /// The public key of the signing key to delete.
+  /// The public key of the signing key to delete, as listed, or
+  /// with the fingerprint of its post-quantum key.
   pub public_key: String,
 }
 
@@ -129,7 +136,7 @@ pub fn update_signing_key() {}
 #[error(mogh_error::Error)]
 pub struct UpdateSigningKey {
   /// The signing key to update (its `public_key`, base64 spki der
-  /// as listed).
+  /// as listed, or with the fingerprint of its post-quantum key).
   pub public_key: String,
   /// Rename the signing key. Validated like the name
   /// `CreateSigningKey` takes (at most 200 characters, `400`

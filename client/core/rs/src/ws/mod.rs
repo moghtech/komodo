@@ -92,9 +92,10 @@ enum WsLogin {
   /// The login message (a jwt or an api key), sent first thing after
   /// the socket opens.
   Message(String),
-  /// The upgrade request is signed with the signing key (the five
-  /// signature headers, over the `GET` of `path_and_query` with an
-  /// empty body): Core logs the socket in from it, and sends
+  /// The upgrade request is signed with the signing key (the six
+  /// signature headers of a signature by both of its keys, over the
+  /// `GET` of `path_and_query` with an empty body: about 7 KB): Core
+  /// logs the socket in from it, and sends
   /// `LOGGED_IN` without a login message.
   Signed {
     keys: Arc<EncodedKeyPair>,

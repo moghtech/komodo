@@ -52,7 +52,10 @@ pub struct CreateSigningKey {
   pub expires: Option<i64>,
   /// Use an existing key pair: its public key (an Ed25519 key, pem or
   /// base64 spki, or `file:/path/to/key.pub`), so the private key
-  /// never leaves your machine. Otherwise a pair is generated and the
+  /// never leaves your machine. Given as `<public key>.<fingerprint>`
+  /// (with the fingerprint of its post-quantum key) the key is
+  /// enrolled from the start: Komodo then only takes requests it
+  /// signs with both keys. Otherwise a pair is generated and the
   /// private key printed once. (alias: `pub`)
   #[arg(long, alias = "pub", short = 'k', value_name = "PUBLIC_KEY")]
   pub public_key: Option<String>,

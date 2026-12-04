@@ -98,8 +98,10 @@ enum Credentials {
   /// on every request.
   ApiKey { key: String, secret: String },
   /// A signing key: every request is signed with its private key
-  /// (an Ed25519 key), which is never sent. Core verifies the
-  /// signature with the public key it stores for the key.
+  /// (an Ed25519 key) and the post-quantum (ML-DSA-65) key derived
+  /// from it, neither of which is sent. Core verifies the signatures
+  /// with the public keys, and the post-quantum key against the one
+  /// it keeps for the key.
   SigningKey {
     keys: Arc<EncodedKeyPair>,
     /// The host requests are signed for: the lowercase `host[:port]`
@@ -170,7 +172,12 @@ impl KomodoClient {
   /// Every request (the websockets' upgrade too) is signed with the
   /// key, right before it is sent, for the host of `address`: Core
   /// accepts it when that is the host of its `host` or one of its
-  /// `extra_hosts`. The key itself is never sent. A request Core
+  /// `extra_hosts`. The key itself is never sent. Each request is
+  /// signed with both the Ed25519 key and the post-quantum
+  /// (ML-DSA-65) key derived from it (mogh_auth_client's
+  /// `SignatureScheme::Hybrid`): the first one enrolls a key Core
+  /// doesn't know the post-quantum key of yet, which from then on
+  /// only signs with both. A request Core
   /// refused for its timestamp (its clock and the client's apart by
   /// more than Core's `signed_request_timestamp_tolerance_ms`, or a
   /// slow connect) is sent once more, signed anew.

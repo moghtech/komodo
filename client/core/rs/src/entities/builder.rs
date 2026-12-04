@@ -391,6 +391,10 @@ pub struct UrlBuilderConfig {
   pub address: String,
   /// An expected public key associated with Periphery private key.
   /// If empty, doesn't validate Periphery public key.
+  ///
+  /// Given as Periphery logs it at startup: with the fingerprint of
+  /// its post-quantum key behind it (`<public key>.<fingerprint>`),
+  /// Periphery has to prove both.
   #[serde(default)]
   #[builder(default)]
   pub periphery_public_key: String,
@@ -580,6 +584,10 @@ pub struct AwsBuilderConfig {
 
   /// An expected public key associated with Periphery private key.
   /// If empty, doesn't validate Periphery public key.
+  ///
+  /// Given as Periphery logs it at startup: with the fingerprint of
+  /// its post-quantum key behind it (`<public key>.<fingerprint>`),
+  /// Periphery has to prove both.
   #[serde(default)]
   pub periphery_public_key: String,
 

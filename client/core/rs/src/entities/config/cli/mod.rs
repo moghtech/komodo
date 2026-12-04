@@ -256,7 +256,10 @@ pub struct CliConfig {
   /// The private key of a signing key for the CLI to use instead of
   /// an api key (the `private_key` of `km create signing-key` or the
   /// profile page, pkcs8 pem or base64 der), or `file:/path/to/key`.
-  /// Every request is signed with it, the key is never sent. When
+  /// Every request is signed with it and the post-quantum (ML-DSA-65)
+  /// key derived from it, which enrolls the key at Core with its
+  /// first request (see Core's `signing_key_post_quantum_signatures`);
+  /// the key is never sent. When
   /// set, it is used over `cli_key` / `cli_secret`, unless `km x
   /// --key` names an api key. (alias: `signing_key`)
   #[serde(
