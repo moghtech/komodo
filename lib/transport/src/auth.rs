@@ -1,28 +1,111 @@
-//! Implementes both sides of Noise handshake
-//! using asymmetric private-public key authentication.
+//! The login of a connection between Core and Periphery: both sides
+//! of a Noise handshake using asymmetric private-public key
+//! authentication, bound to the identifiers of the connection
+//! ([ConnectionIdentifiers]).
+//!
+//! ## From v2.4 on
+//!
+//! The handshake ([HybridNoiseHandshake]) proves each side's key to
+//! the other, and leaves the two with keys nobody else holds. Every
+//! message after it goes through the session of these keys
+//! ([SessionWebsocket]), starting with the outcome of the login: who
+//! sits between the two sides can pass the login on, and then neither
+//! read nor change what follows. An ML-KEM-768 exchange is mixed into
+//! the keys, so a connection recorded today stays private when X25519
+//! is broken later.
+//!
+//! Each side also proves the ML-DSA-65 key its private key carries
+//! (the two messages after the three of Noise), so the key a side
+//! is known by ([HybridPublicKey]) names both: whoever computes the
+//! X25519 private key from its public key some day still can't log
+//! in as a side pinned with both. A key from before v2.4 carries no
+//! ML-DSA-65 key, and proves the X25519 key alone, as before.
+//!
+//! ## With a side before v2.4
+//!
+//! Those versions do a handshake without a session (`legacy`), and a
+//! side from v2.4 on still logs in with them that way, so Core and
+//! Periphery can be updated one after the other. Such a connection is
+//! what it was before v2.4 ([SessionWebsocket::legacy]).
+//!
+//! Two sides from v2.4 on can't be made to log in that way. The
+//! server tells which handshake it does with the nonce it sends
+//! first (`nonce`), which both handshakes bind (the prologue), and
+//! the client tells with its first handshake message:
+//!
+//! - A client from v2.4 on does the old handshake only for a nonce
+//!   without the mark. Its server sent a nonce with the mark, so the
+//!   two bind different nonces, and that handshake fails.
+//! - A server from v2.4 on does the old handshake only for the first
+//!   message of one, which its client never sends for a nonce with
+//!   the mark.
+//! - Neither does the old handshake on a socket with a session: the
+//!   other side did the handshake of v2.4 on it before (a login
+//!   which was refused, and left the socket open for the next), so
+//!   it is no version before v2.4. Otherwise whoever did that first
+//!   handshake could pass the old one of somebody else on inside its
+//!   own session, and stay in a connection which counts as one with
+//!   a session.
+//!
+//! So an old handshake which completes has a side before v2.4 in it,
+//! or someone holding a private key the other side accepts.
+//!
+//! What that leaves, for as long as the old handshake is supported:
+//! where a holder of a private key the other side accepts runs a
+//! version before v2.4, whoever sits in between can pass the old
+//! handshake on to it, and is in the connection from there on, as
+//! before v2.4. That holder need not be the side meant: any instance
+//! with the same key will do. Once every holder of an accepted key
+//! runs v2.4, nobody is left to pass an old handshake on to.
 
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use axum::http::HeaderMap;
 use data_encoding::BASE64;
 use mogh_pki::{
-  PkiKind, SpkiPublicKey, mutual::MutualNoiseHandshake,
+  PkiKind, SpkiPublicKey,
+  mutual::{HybridNoiseHandshake, LegacyHandshake},
+  pq::HybridPublicKey,
 };
 use periphery_client::transport::LoginMessage;
 use rand::Rng as _;
 use sha2::{Digest, Sha256};
 use tracing::debug;
 
-use crate::websocket::{
-  Websocket, WebsocketExt, login::LoginWebsocketExt,
-};
+use crate::websocket::{Websocket, session::SessionWebsocket};
 
+mod legacy;
+
+/// Decides whether the key the other side of a login proved to hold
+/// is one this side accepts.
 pub trait PublicKeyValidator {
   type ValidationResult;
+
+  /// The first look of the client of a login at the server's key:
+  /// its X25519 key alone, which is all the server proved when the
+  /// client is about to send its own key. An error ends the login
+  /// there, so a server nobody knows never learns the client's key.
+  /// Accepting is no verdict yet: [Self::validate] follows with all
+  /// the server proved. A client whose key is no secret can accept
+  /// every key here, and refuse in [Self::validate]: it then knows
+  /// the ML-DSA-65 key of the server it refuses too. Never called
+  /// by the server of a login, nor with a side before v2.4 (whose
+  /// handshake proves no more than this key: it goes to
+  /// [Self::validate] at once).
+  fn validate_classical(
+    &self,
+    public_key: &SpkiPublicKey,
+  ) -> impl Future<Output = anyhow::Result<()>>;
+
+  /// The verdict on the key the other side proved to hold: its
+  /// X25519 key, with the fingerprint of its ML-DSA-65 key when it
+  /// proved one (a side from v2.4 on whose key carries one). Compare
+  /// it with the pinned key ([HybridPublicKey::check]): a pin which
+  /// names an ML-DSA-65 key refuses a side which proved none.
   fn validate(
     &self,
-    public_key: String,
+    public_key: HybridPublicKey,
   ) -> impl Future<Output = anyhow::Result<Self::ValidationResult>>;
 }
 
@@ -30,8 +113,11 @@ pub struct LoginFlowArgs<'a, 's, V, W> {
   pub identifiers: ConnectionIdentifiers<'a>,
   pub private_key: &'a str,
   pub public_key_validator: V,
+  /// Whether a failed login closes the socket. Otherwise the server
+  /// leaves it ready for another login: it takes the client's answer
+  /// to the refused login off the socket.
   pub should_close: bool,
-  pub socket: &'s mut W,
+  pub socket: &'s mut SessionWebsocket<W>,
 }
 
 pub trait LoginFlow {
@@ -54,87 +140,206 @@ impl LoginFlow for ServerLoginFlow {
       socket,
     }: LoginFlowArgs<'a, 's, V, W>,
   ) -> anyhow::Result<V::ValidationResult> {
-    // Server generates random nonce / uuid and sends to client
-    let nonce = nonce();
+    // Whether the client waits for a message of this side: it
+    // answers a login error sent then with its own.
+    let mut client_waits = false;
 
-    let res = async {
-      socket
-        .send_message(LoginMessage::Nonce(nonce))
-        .await
-        .context("[Server] Failed to send connection nonce")?;
-
-      let mut handshake = MutualNoiseHandshake::new_responder(
-        private_key,
-        // Builds the handshake using the connection-unique prologue hash.
-        // The prologue must be the same on both sides of connection.
-        &identifiers.hash(&nonce),
-      )
-      .context("[Server] Failed to initialize handshake")?;
-
-      // Receive and read handshake_m1
-      let handshake_m1 = socket
-        .recv_login_handshake_bytes()
-        .await
-        .context("[Server] Failed to get handshake_m1")?;
-      handshake
-        .read_message(&handshake_m1)
-        .context("[Server] Failed to read handshake_m1")?;
-
-      // Send handshake_m2
-      let handshake_m2 = handshake
-        .next_message()
-        .context("[Server] Failed to write handshake_m2")?;
-      socket
-        .send_message(LoginMessage::Handshake(handshake_m2))
-        .await
-        .context("[Server] Failed to send handshake_m2")?;
-
-      // Receive and read handshake_m3
-      let handshake_m3 = socket
-        .recv_login_handshake_bytes()
-        .await
-        .context("[Server] Failed to get handshake_m3")?;
-      handshake
-        .read_message(&handshake_m3)
-        .context("[Server] Failed to read handshake_m3")?;
-
-      // Server now has client public key
-      let public_key = SpkiPublicKey::from_raw_bytes(
-        PkiKind::Mutual,
-        handshake.remote_public_key()?,
-      )
-      .context("[Server] Invalid public key")?
-      .into_inner();
-
-      public_key_validator.validate(public_key).await
-    }
+    let res = server_login(
+      socket,
+      identifiers,
+      private_key,
+      &public_key_validator,
+      &mut client_waits,
+    )
     .await;
 
     match res {
-      Ok(res) => {
+      Ok((res, handshake)) => {
         socket.send_message(LoginMessage::Success).await.context(
           "[Server] Failed to send login successful to client",
         )?;
+        // The login succeeded once its outcome is sent: an error up
+        // to here leaves a socket which carries no connection.
+        match handshake {
+          Handshake::Session => socket.logged_in(),
+          Handshake::Legacy => socket.logged_in_legacy(),
+        }
         Ok(res)
       }
       Err(e) => {
-        if let Err(e) = socket
+        let sent = socket
           .send_login_error(&e)
           .await
           .context("[Server] Failed to send login failed to client")
-        {
           // Log additional error
-          debug!("{e:#}");
-        }
+          .inspect_err(|e| debug!("{e:#}"))
+          .is_ok();
+        // The client's answer: read off a socket which stays open
+        // for another login, and for the host the client bound.
+        // There is none to an error which wasn't sent.
+        let bound_differently = is_binding_failure(&e);
+        let answer = if sent
+          && client_waits
+          && (bound_differently || !should_close)
+        {
+          socket.recv_login_error().await
+        } else {
+          None
+        };
         if should_close {
           // Close socket
           let _ = socket.close().await;
         }
-        // Return the original error
-        Err(e)
+        match answer {
+          Some(answer) if bound_differently => Err(anyhow!(
+            "{e:#} | The other side answered: {}",
+            as_sent(&answer)
+          )),
+          // Return the original error
+          _ => Err(e),
+        }
       }
     }
   }
+}
+
+/// A login error the other side sent, as it sent it: without the
+/// note that it was received, which decoding it puts in front.
+fn as_sent(e: &anyhow::Error) -> String {
+  let skip = if e.chain().len() > 1 { 1 } else { 0 };
+  e.chain()
+    .skip(skip)
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join(": ")
+}
+
+/// The handshake a login was done with.
+#[derive(Clone, Copy)]
+enum Handshake {
+  /// The one from v2.4 on, which ends in a session.
+  Session,
+  /// The one of a version before v2.4, without ([legacy]).
+  Legacy,
+}
+
+/// The server side up to the outcome, which [ServerLoginFlow] sends.
+async fn server_login<V: PublicKeyValidator, W: Websocket>(
+  socket: &mut SessionWebsocket<W>,
+  identifiers: ConnectionIdentifiers<'_>,
+  private_key: &str,
+  public_key_validator: &V,
+  client_waits: &mut bool,
+) -> anyhow::Result<(V::ValidationResult, Handshake)> {
+  // Server generates random nonce and sends to client
+  let nonce = nonce();
+  socket
+    .send_message(LoginMessage::Nonce(nonce))
+    .await
+    .context("[Server] Failed to send connection nonce")?;
+
+  // Builds the handshake using the connection-unique prologue hash.
+  // The prologue must be the same on both sides of connection.
+  let prologue = identifiers.hash(&nonce);
+  let mut handshake =
+    HybridNoiseHandshake::new_responder(private_key, &prologue)
+      .context("[Server] Failed to initialize handshake")?;
+
+  // Receive and read handshake_m1
+  let handshake_m1 = socket
+    .recv_login_handshake_bytes()
+    .await
+    .context("[Server] Failed to get handshake_m1")?;
+  *client_waits = true;
+  if let Err(e) = handshake.read_message(&handshake_m1) {
+    // A client before v2.4, which knows no other handshake.
+    if e.is::<LegacyHandshake>() {
+      // It knows no session either: whoever sends its handshake
+      // inside one did the handshake of v2.4 on this socket before.
+      if socket.in_session() {
+        return Err(anyhow!(
+          "[Server] Got the first handshake message of a version before v2.4 {INSIDE_A_SESSION}"
+        ));
+      }
+      return legacy::server_login(
+        socket,
+        &prologue,
+        private_key,
+        public_key_validator,
+        &handshake_m1,
+        client_waits,
+      )
+      .await
+      .map(|res| (res, Handshake::Legacy));
+    }
+    // The first message the prologue (the connection identifiers)
+    // authenticates: one the other side bound differently fails
+    // here. The host is named, for the other side's log too.
+    return Err(e.context(format!(
+      "{READ_M1_FAILED}: this side bound the host {:?}",
+      String::from_utf8_lossy(identifiers.host)
+    )));
+  }
+
+  // Send handshake_m2
+  let handshake_m2 = handshake
+    .next_message()
+    .context("[Server] Failed to write handshake_m2")?;
+  socket
+    .send_message(LoginMessage::Handshake(handshake_m2))
+    .await
+    .context("[Server] Failed to send handshake_m2")?;
+
+  // Receive and read handshake_m3
+  *client_waits = false;
+  let handshake_m3 = socket
+    .recv_login_handshake_bytes()
+    .await
+    .context("[Server] Failed to get handshake_m3")?;
+  *client_waits = true;
+  handshake
+    .read_message(&handshake_m3)
+    .context("[Server] Failed to read the third handshake message")?;
+
+  // Send handshake_m4: the proof of this side's ML-DSA-65 key.
+  let handshake_m4 = handshake
+    .next_message()
+    .context("[Server] Failed to write handshake_m4")?;
+  socket
+    .send_message(LoginMessage::Handshake(handshake_m4))
+    .await
+    .context("[Server] Failed to send handshake_m4")?;
+
+  // Receive and read handshake_m5: the client's proof. A client
+  // which refuses this side's key sends its login error instead.
+  *client_waits = false;
+  let handshake_m5 = socket
+    .recv_login_handshake_bytes()
+    .await
+    .context("[Server] Failed to get handshake_m5")?;
+  *client_waits = true;
+  handshake
+    .read_message(&handshake_m5)
+    .context("[Server] Failed to read the fifth handshake message")?;
+
+  // Server now has the key the client proved: its X25519 key, with
+  // its ML-DSA-65 key when its private key carries one.
+  let public_key = handshake
+    .remote_hybrid_public_key()
+    .context("[Server] Invalid public key")?;
+
+  // The handshake is over, and the client started the session when
+  // it sent the last message: the outcome of the login is the first
+  // message in it, whichever it is.
+  socket.start_session(
+    handshake
+      .into_session()
+      .context("[Server] Failed to start the session")?,
+  );
+
+  let validation_result =
+    public_key_validator.validate(public_key).await?;
+  Ok((validation_result, Handshake::Session))
 }
 
 pub struct ClientLoginFlow;
@@ -149,79 +354,24 @@ impl LoginFlow for ClientLoginFlow {
       socket,
     }: LoginFlowArgs<'a, 's, V, W>,
   ) -> anyhow::Result<V::ValidationResult> {
-    let res = async {
-      // Receive nonce and channel from server
-      let nonce = socket
-        .recv_login_nonce()
-        .await
-        .context("[Client] Failed to receive connection nonce")?;
+    // What to answer a server which refused the login with, when it
+    // isn't the error itself.
+    let mut answer = None;
 
-      let mut handshake = MutualNoiseHandshake::new_initiator(
-        private_key,
-        // Builds the handshake using the connection-unique prologue hash.
-        // The prologue must be the same on both sides of connection.
-        &identifiers.hash(&nonce),
-      )
-      .context("[Client] Failed to initialize handshake")?;
-
-      // Send handshake_m1
-      let handshake_m1 = handshake
-        .next_message()
-        .context("[Client] Failed to write handshake m1")?;
-      socket
-        .send_message(LoginMessage::Handshake(handshake_m1))
-        .await
-        .context("[Client] Failed to send handshake_m1")?;
-
-      // Receive and read handshake_m2
-      let handshake_m2 = socket
-        .recv_login_handshake_bytes()
-        .await
-        .context("[Client] Failed to get handshake_m2")?;
-      // The first message the prologue (the connection identifiers)
-      // authenticates: one the other side bound differently fails
-      // here. The host is named, for the other side's log too.
-      handshake.read_message(&handshake_m2).with_context(|| {
-        format!(
-          "{READ_M2_FAILED}, bound to the host {:?}",
-          String::from_utf8_lossy(identifiers.host)
-        )
-      })?;
-
-      // Client now has server public key.
-      // Perform validation before proceeding.
-      let public_key = SpkiPublicKey::from_raw_bytes(
-        PkiKind::Mutual,
-        handshake.remote_public_key()?,
-      )
-      .context("[Client] Invalid public key")?
-      .into_inner();
-      let validation_result =
-        public_key_validator.validate(public_key).await?;
-
-      // Send handshake_m3
-      let handshake_m3 = handshake
-        .next_message()
-        .context("[Client] Failed to write handshake_m3")?;
-      socket
-        .send_message(LoginMessage::Handshake(handshake_m3))
-        .await
-        .context("[Client] Failed to send handshake_m3")?;
-
-      // Receive login sucessful
-      socket.recv_login_success().await.context(
-        "[Client] Failed to receive Login Success message",
-      )?;
-
-      anyhow::Ok(validation_result)
-    }
+    let res = client_login(
+      socket,
+      identifiers,
+      private_key,
+      &public_key_validator,
+      &mut answer,
+    )
     .await;
 
     match res {
       Ok(res) => Ok(res),
       Err(e) => {
         if let Err(e) = socket
-          .send_login_error(&e)
+          .send_login_error(answer.as_ref().unwrap_or(&e))
           .await
           .context("[Client] Failed to send login failed to client")
         {
@@ -239,29 +389,204 @@ impl LoginFlow for ClientLoginFlow {
   }
 }
 
-/// The start of the error of a client which couldn't read the
-/// server's `m2`: the first handshake message authenticated with the
-/// prologue, so the one a connection bound to other identifiers (a
-/// host, mostly) fails on. Sent to the server as the login error, see
-/// [is_binding_failure].
-const READ_M2_FAILED: &str = "[Client] Failed to read handshake_m2";
+/// The client side up to the outcome the server sends.
+async fn client_login<V: PublicKeyValidator, W: Websocket>(
+  socket: &mut SessionWebsocket<W>,
+  identifiers: ConnectionIdentifiers<'_>,
+  private_key: &str,
+  public_key_validator: &V,
+  answer: &mut Option<anyhow::Error>,
+) -> anyhow::Result<V::ValidationResult> {
+  // Receive nonce and channel from server
+  let nonce = socket
+    .recv_login_nonce()
+    .await
+    .context("[Client] Failed to receive connection nonce")?;
+
+  // Builds the handshake using the connection-unique prologue hash.
+  // The prologue must be the same on both sides of connection.
+  let prologue = identifiers.hash(&nonce);
+
+  // A server before v2.4, which knows no other handshake.
+  if !has_session_mark(&nonce) {
+    // It knows no session either: whoever sends its nonce inside
+    // one did the handshake of v2.4 on this socket before.
+    if socket.in_session() {
+      return Err(anyhow!(
+        "[Client] Got the nonce of a version before v2.4 {INSIDE_A_SESSION}"
+      ));
+    }
+    return legacy::client_login(
+      socket,
+      identifiers,
+      &prologue,
+      private_key,
+      public_key_validator,
+    )
+    .await;
+  }
+
+  let mut handshake =
+    HybridNoiseHandshake::new_initiator(private_key, &prologue)
+      .context("[Client] Failed to initialize handshake")?;
+
+  // Send handshake_m1
+  let handshake_m1 = handshake
+    .next_message()
+    .context("[Client] Failed to write handshake m1")?;
+  socket
+    .send_message(LoginMessage::Handshake(handshake_m1))
+    .await
+    .context("[Client] Failed to send handshake_m1")?;
+
+  // Receive and read handshake_m2
+  let handshake_m2 = match socket.recv_login_handshake_bytes().await {
+    Ok(handshake_m2) => handshake_m2,
+    // The server couldn't read the first message, bound to other
+    // connection identifiers. The host is named, for its log too.
+    Err(e) if is_binding_failure(&e) => {
+      let bound = format!(
+        "this side bound the host {:?}",
+        String::from_utf8_lossy(identifiers.host)
+      );
+      *answer = Some(anyhow!(
+        "[Client] The handshake is bound to another connection: {bound}"
+      ));
+      return Err(e.context(format!(
+        "[Client] Failed to get handshake_m2: {bound}"
+      )));
+    }
+    Err(e) => {
+      return Err(e.context("[Client] Failed to get handshake_m2"));
+    }
+  };
+  handshake.read_message(&handshake_m2).context(
+    "[Client] Failed to read the second handshake message",
+  )?;
+
+  // Client now has the server's X25519 public key. A first look
+  // before this side sends its own key: where the validator refuses
+  // here, a server nobody knows gets no further.
+  let public_key = SpkiPublicKey::from_raw_bytes(
+    PkiKind::Mutual,
+    handshake.remote_public_key()?,
+  )
+  .context("[Client] Invalid public key")?;
+  public_key_validator.validate_classical(&public_key).await?;
+
+  // Send handshake_m3
+  let handshake_m3 = handshake
+    .next_message()
+    .context("[Client] Failed to write handshake_m3")?;
+  socket
+    .send_message(LoginMessage::Handshake(handshake_m3))
+    .await
+    .context("[Client] Failed to send handshake_m3")?;
+
+  // Receive and read handshake_m4: the proof of the server's
+  // ML-DSA-65 key.
+  let handshake_m4 = socket
+    .recv_login_handshake_bytes()
+    .await
+    .context("[Client] Failed to get handshake_m4")?;
+  handshake.read_message(&handshake_m4).context(
+    "[Client] Failed to read the fourth handshake message",
+  )?;
+
+  // Client now has the key the server proved: its X25519 key, with
+  // its ML-DSA-65 key when its private key carries one.
+  // Perform validation before proceeding.
+  let public_key = handshake
+    .remote_hybrid_public_key()
+    .context("[Client] Invalid public key")?;
+  let validation_result =
+    public_key_validator.validate(public_key).await?;
+
+  // Send handshake_m5: the proof of this side's ML-DSA-65 key.
+  let handshake_m5 = handshake
+    .next_message()
+    .context("[Client] Failed to write handshake_m5")?;
+  let session = handshake
+    .into_session()
+    .context("[Client] Failed to start the session")?;
+  socket
+    .send_message(LoginMessage::Handshake(handshake_m5))
+    .await
+    .context("[Client] Failed to send handshake_m5")?;
+
+  // The handshake is over, and the server starts the session when
+  // it reads the last message: its answer is the first message in
+  // it.
+  socket.start_session(session);
+
+  // Receive login sucessful
+  socket
+    .recv_login_success()
+    .await
+    .context("[Client] Failed to receive Login Success message")?;
+  // The server accepted this side's key, as this side did the
+  // server's: the login succeeded, and the socket carries a
+  // connection.
+  socket.logged_in();
+
+  Ok(validation_result)
+}
+
+/// The end of the error of a side which got the handshake of a
+/// version before v2.4 on a socket with a session, see the
+/// [module](self).
+const INSIDE_A_SESSION: &str =
+  "inside the session of a handshake from v2.4 on";
+
+/// The start of the error of a server from v2.4 on which couldn't
+/// read the client's first handshake message: the first message of
+/// its handshake authenticated with the prologue, so the one a
+/// connection bound to other identifiers (a host, mostly) fails on.
+/// Sent to the client as the login error, see [is_binding_failure].
+const READ_M1_FAILED: &str =
+  "[Server] Failed to read the first handshake message";
 
 /// Whether a failed login failed on the connection identifiers the
 /// handshake binds (the prologue: host, query, `Sec-WebSocket-Accept`,
-/// nonce), rather than on a key: the client couldn't read the server's
-/// `m2`. On the server side, the client's login error says so. In
-/// practice the host: the client binds the host it connected to, the
-/// server the one the request names ([HeaderConnectionIdentifiers]),
-/// and a proxy between them which rewrites the `Host` header makes
-/// them differ.
+/// nonce), rather than on a key: the server couldn't read the
+/// client's first handshake message (with a side before v2.4, the
+/// client couldn't read the server's `m2`). The other side's login
+/// error says so too. In practice the host: the client binds the
+/// host it connected to, the server the one the request names
+/// ([HeaderConnectionIdentifiers]), and a proxy between them which
+/// rewrites the `Host` header makes them differ.
 pub fn is_binding_failure(e: &anyhow::Error) -> bool {
-  e.chain().any(|e| e.to_string().contains(READ_M2_FAILED))
+  e.chain().any(|e| {
+    let e = e.to_string();
+    e.contains(READ_M1_FAILED) || e.contains(legacy::READ_M2_FAILED)
+  })
 }
 
+/// The last bytes of the nonce of a server from v2.4 on, see
+/// [nonce].
+const SESSION_MARK: [u8; 8] = *b"KMD-HS-2";
+
+/// The nonce the server sends before the handshake, which both
+/// sides bind the handshake to (the prologue): random, to identify
+/// the connection.
+///
+/// A server from v2.4 on ends it with a fixed mark, which says it
+/// does the handshake with a session. A client from v2.4 on then
+/// does that handshake and no other, see the [module](self). To a
+/// client before v2.4 these are 32 bytes like any other, and a
+/// server before v2.4 sends the mark once in 2^64 nonces (its client
+/// then fails that one login).
 fn nonce() -> [u8; 32] {
   let mut out = [0u8; 32];
   rand::rng().fill_bytes(&mut out);
+  out[32 - SESSION_MARK.len()..].copy_from_slice(&SESSION_MARK);
   out
+}
+
+/// Whether the server which sent `nonce` does the handshake with a
+/// session ([nonce]).
+fn has_session_mark(nonce: &[u8; 32]) -> bool {
+  nonce.ends_with(&SESSION_MARK)
 }
 
 #[derive(Clone, Copy)]
@@ -331,6 +656,15 @@ impl AddressConnectionIdentifiers {
   }
 }
 
+/// The most bytes of a `Host` or `X-Forwarded-Host` header a login
+/// request comes with: several times the longest host and port (a
+/// proxy chain's `X-Forwarded-Host` lists more than one). Whoever
+/// sends the request didn't log in, and the host is bound, named in
+/// the login error of this side, in its log and the other side's,
+/// and kept as the error of the Server: a request with a longer
+/// header is refused ([HeaderConnectionIdentifiers::extract]).
+pub const MAX_HOST_HEADER_LEN: usize = 1024;
+
 /// Used to extract owned connection identifier
 /// in server side connection handler.
 pub struct HeaderConnectionIdentifiers {
@@ -377,6 +711,9 @@ impl HeaderConnectionIdentifiers {
   /// its `Host` header anyway, with or without the port. A proxy which
   /// terminates TLS in front of a server serving plain http needs it
   /// for an address written with `:443`, trusted or not.
+  ///
+  /// An error for a `Host` or `X-Forwarded-Host` header above
+  /// [MAX_HOST_HEADER_LEN], used or not.
   pub fn extract(
     headers: &mut HeaderMap,
     tls: bool,
@@ -385,6 +722,12 @@ impl HeaderConnectionIdentifiers {
     let header = |value: Option<axum::http::HeaderValue>| {
       value
         .map(|value| {
+          if value.len() > MAX_HOST_HEADER_LEN {
+            return Err(anyhow!(
+              "Got a host header of {} bytes, where none is longer than {MAX_HOST_HEADER_LEN}",
+              value.len()
+            ));
+          }
           value
             .to_str()
             .map(str::to_string)
@@ -545,229 +888,11 @@ pub fn compute_sec_websocket_accept(
 }
 
 #[cfg(test)]
+mod login_tests;
+
+#[cfg(test)]
 mod tests {
-  use std::sync::atomic::{AtomicUsize, Ordering};
-
-  use anyhow::anyhow;
-  use bytes::Bytes;
-  use encoding::CastBytes as _;
-  use mogh_pki::EncodedKeyPair;
-  use periphery_client::transport::EncodedTransportMessage;
-  use tokio::sync::mpsc;
-  use tokio_util::sync::CancellationToken;
-
-  use crate::{
-    timeout::MaybeWithTimeout,
-    websocket::{
-      WebsocketMessage, WebsocketReceiver, WebsocketSender,
-    },
-  };
-
   use super::*;
-
-  /// One end of an in-memory websocket pair ([socket_pair]).
-  struct MemorySocket {
-    tx: mpsc::UnboundedSender<Bytes>,
-    rx: mpsc::UnboundedReceiver<Bytes>,
-  }
-
-  fn socket_pair() -> (MemorySocket, MemorySocket) {
-    let (a_tx, a_rx) = mpsc::unbounded_channel();
-    let (b_tx, b_rx) = mpsc::unbounded_channel();
-    (
-      MemorySocket { tx: a_tx, rx: b_rx },
-      MemorySocket { tx: b_tx, rx: a_rx },
-    )
-  }
-
-  /// The login flows never split the socket.
-  struct Unsplit;
-
-  impl WebsocketSender for Unsplit {
-    async fn ping(&mut self) -> anyhow::Result<()> {
-      unreachable!()
-    }
-    async fn send(&mut self, _: Bytes) -> anyhow::Result<()> {
-      unreachable!()
-    }
-    async fn close(&mut self) -> anyhow::Result<()> {
-      unreachable!()
-    }
-  }
-
-  impl WebsocketReceiver for Unsplit {
-    type CloseFrame = ();
-    fn set_cancel(&mut self, _: CancellationToken) {}
-    async fn recv(&mut self) -> anyhow::Result<WebsocketMessage> {
-      unreachable!()
-    }
-  }
-
-  impl Websocket for MemorySocket {
-    fn split(self) -> (impl WebsocketSender, impl WebsocketReceiver) {
-      (Unsplit, Unsplit)
-    }
-
-    async fn send(&mut self, bytes: Bytes) -> anyhow::Result<()> {
-      self.tx.send(bytes).map_err(|_| anyhow!("Peer is gone"))
-    }
-
-    async fn close(&mut self) -> anyhow::Result<()> {
-      Ok(())
-    }
-
-    fn recv_inner(
-      &mut self,
-    ) -> MaybeWithTimeout<
-      impl Future<Output = anyhow::Result<WebsocketMessage>> + Send,
-    > {
-      MaybeWithTimeout::new(async {
-        Ok(match self.rx.recv().await {
-          Some(bytes) => WebsocketMessage::Message(
-            EncodedTransportMessage::from_vec(bytes.into()),
-          ),
-          None => WebsocketMessage::Closed,
-        })
-      })
-    }
-  }
-
-  /// Accepts only `expected`, counting the keys it is asked about.
-  struct Expect<'a> {
-    expected: &'a str,
-    asked: &'a AtomicUsize,
-  }
-
-  impl PublicKeyValidator for Expect<'_> {
-    type ValidationResult = String;
-    async fn validate(
-      &self,
-      public_key: String,
-    ) -> anyhow::Result<String> {
-      self.asked.fetch_add(1, Ordering::SeqCst);
-      if public_key == self.expected {
-        Ok(public_key)
-      } else {
-        Err(anyhow!("{public_key} is invalid"))
-      }
-    }
-  }
-
-  struct Side<'a> {
-    keys: &'a EncodedKeyPair,
-    /// The peer key it accepts.
-    expects: &'a str,
-    identifiers: ConnectionIdentifiers<'a>,
-    asked: AtomicUsize,
-  }
-
-  impl<'a> Side<'a> {
-    fn new(keys: &'a EncodedKeyPair, expects: &'a str) -> Self {
-      Side {
-        keys,
-        expects,
-        identifiers: ConnectionIdentifiers {
-          host: b"komodo.example.com",
-          query: b"server=web-1",
-          accept: b"accept",
-        },
-        asked: AtomicUsize::new(0),
-      }
-    }
-  }
-
-  /// Runs the client's and the server's login against each other.
-  async fn login(
-    client: &Side<'_>,
-    server: &Side<'_>,
-  ) -> (anyhow::Result<String>, anyhow::Result<String>) {
-    let (mut client_socket, mut server_socket) = socket_pair();
-    let client_login = ClientLoginFlow::login(LoginFlowArgs {
-      identifiers: client.identifiers,
-      private_key: client.keys.private.as_str(),
-      public_key_validator: Expect {
-        expected: client.expects,
-        asked: &client.asked,
-      },
-      should_close: true,
-      socket: &mut client_socket,
-    });
-    let server_login = ServerLoginFlow::login(LoginFlowArgs {
-      identifiers: server.identifiers,
-      private_key: server.keys.private.as_str(),
-      public_key_validator: Expect {
-        expected: server.expects,
-        asked: &server.asked,
-      },
-      should_close: true,
-      socket: &mut server_socket,
-    });
-    tokio::time::timeout(Duration::from_secs(10), async {
-      tokio::join!(client_login, server_login)
-    })
-    .await
-    .expect("a login flow hung")
-  }
-
-  /// K4-12: the Noise login of both sides, run against each other:
-  /// each side logs in only with the peer key it accepts, and only
-  /// over a handshake bound to the same connection identifiers.
-  #[tokio::test]
-  async fn logins_need_the_expected_keys_and_identifiers() {
-    let generate =
-      || EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
-    let (client_keys, server_keys, other) =
-      (generate(), generate(), generate());
-    let (client_public, server_public, other_public) = (
-      client_keys.public.as_str(),
-      server_keys.public.as_str(),
-      other.public.as_str(),
-    );
-
-    // Each accepts the other's key: both log in, with that key.
-    let client = Side::new(&client_keys, server_public);
-    let server = Side::new(&server_keys, client_public);
-    let (client_res, server_res) = login(&client, &server).await;
-    assert_eq!(client_res.unwrap(), server_public);
-    assert_eq!(server_res.unwrap(), client_public);
-
-    // The server refuses the client's key: neither logs in.
-    let client = Side::new(&client_keys, server_public);
-    let server = Side::new(&server_keys, other_public);
-    let (client_res, server_res) = login(&client, &server).await;
-    let e = server_res.unwrap_err();
-    assert!(format!("{e:#}").contains("is invalid"), "{e:#}");
-    let e = client_res.unwrap_err();
-    assert!(format!("{e:#}").contains("is invalid"), "{e:#}");
-
-    // The client refuses the server's key, before it sends its own
-    // last handshake message: the server never gets to check it.
-    let client = Side::new(&client_keys, other_public);
-    let server = Side::new(&server_keys, client_public);
-    let (client_res, server_res) = login(&client, &server).await;
-    let e = client_res.unwrap_err();
-    assert!(format!("{e:#}").contains("is invalid"), "{e:#}");
-    assert!(server_res.is_err());
-    assert_eq!(client.asked.load(Ordering::SeqCst), 1);
-    assert_eq!(server.asked.load(Ordering::SeqCst), 0);
-
-    // Any identifier differing (the handshake prologue): the
-    // handshake itself fails, no key is ever checked.
-    for differ in 0..3 {
-      let client = Side::new(&client_keys, server_public);
-      let mut server = Side::new(&server_keys, client_public);
-      match differ {
-        0 => server.identifiers.host = b"relay.example.com",
-        1 => server.identifiers.query = b"server=web-2",
-        _ => server.identifiers.accept = b"other-accept",
-      }
-      let (client_res, server_res) = login(&client, &server).await;
-      assert!(client_res.is_err(), "{differ}");
-      assert!(server_res.is_err(), "{differ}");
-      assert_eq!(client.asked.load(Ordering::SeqCst), 0, "{differ}");
-      assert_eq!(server.asked.load(Ordering::SeqCst), 0, "{differ}");
-    }
-  }
 
   /// The host the server binds a connection to is the one the
   /// client bound it to, from the `Host` header the client sends.
@@ -826,6 +951,49 @@ mod tests {
       "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
     );
     map
+  }
+
+  /// The host headers of a login request have a largest size: who
+  /// sends them didn't log in, and they are named in the login
+  /// errors and the logs.
+  #[test]
+  fn a_host_header_above_the_limit_is_refused() {
+    let extract = |name: &'static str, len: usize, trusted: bool| {
+      let mut headers = header_map(&[("host", "komodo.example.com")]);
+      headers.insert(name, "h".repeat(len).parse().unwrap());
+      HeaderConnectionIdentifiers::extract(
+        &mut headers,
+        true,
+        trusted,
+      )
+    };
+    for name in ["host", "x-forwarded-host"] {
+      for trusted in [false, true] {
+        // The longest is taken, and bound where it is the host.
+        let identifiers =
+          extract(name, MAX_HOST_HEADER_LEN, trusted).unwrap();
+        let bound = name == "host" || trusted;
+        assert_eq!(
+          identifiers.host().len(),
+          if bound {
+            MAX_HOST_HEADER_LEN
+          } else {
+            "komodo.example.com".len()
+          },
+          "{name} {trusted}"
+        );
+        // A longer one is refused, also where nothing would use
+        // it: the log names it all the same. The error doesn't.
+        let e = extract(name, MAX_HOST_HEADER_LEN + 1, trusted)
+          .err()
+          .unwrap();
+        assert_eq!(
+          format!("{e:#}"),
+          "Got a host header of 1025 bytes, where none is longer than 1024",
+          "{name} {trusted}"
+        );
+      }
+    }
   }
 
   #[test]
@@ -1030,47 +1198,5 @@ mod tests {
         .binding_hint()
         .contains("keeps the port")
     );
-  }
-
-  /// D-K13: a login which fails on the host binding is told apart
-  /// from one which fails on a key, on the server side too (from the
-  /// client's login error), and the client's error names its host.
-  #[tokio::test]
-  async fn binding_failures_are_told_apart_from_key_refusals() {
-    let generate =
-      || EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
-    let (client_keys, server_keys, other) =
-      (generate(), generate(), generate());
-
-    let client = Side::new(&client_keys, server_keys.public.as_str());
-    let mut server =
-      Side::new(&server_keys, client_keys.public.as_str());
-    server.identifiers.host = b"relay.example.net";
-    let (client_res, server_res) = login(&client, &server).await;
-    let client_e = client_res.unwrap_err();
-    assert!(is_binding_failure(&client_e), "{client_e:#}");
-    assert!(
-      format!("{client_e:#}")
-        .contains("bound to the host \"komodo.example.com\""),
-      "{client_e:#}"
-    );
-    let server_e = server_res.unwrap_err();
-    assert!(is_binding_failure(&server_e), "{server_e:#}");
-    assert!(
-      format!("{server_e:#}").contains("komodo.example.com"),
-      "{server_e:#}"
-    );
-
-    // A key refused, on either side, is no binding failure.
-    for (client_expects, server_expects) in [
-      (server_keys.public.as_str(), other.public.as_str()),
-      (other.public.as_str(), client_keys.public.as_str()),
-    ] {
-      let client = Side::new(&client_keys, client_expects);
-      let server = Side::new(&server_keys, server_expects);
-      let (client_res, server_res) = login(&client, &server).await;
-      assert!(!is_binding_failure(&client_res.unwrap_err()));
-      assert!(!is_binding_failure(&server_res.unwrap_err()));
-    }
   }
 }

@@ -23,10 +23,11 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{MAX_MESSAGE_SIZE, timeout::MaybeWithTimeout};
+use crate::{MAX_FRAME_SIZE, timeout::MaybeWithTimeout};
 
 use super::{
   Websocket, WebsocketMessage, WebsocketReceiver, WebsocketSender,
+  session::SessionWebsocket,
 };
 
 pub type InnerWebsocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -179,11 +180,15 @@ impl WebsocketReceiver for TungsteniteWebsocketReceiver {
 /// else races it.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A websocket which just connected: the socket the login runs on,
+/// and the connection after it.
+pub type Connected = SessionWebsocket<TungsteniteWebsocket>;
+
 impl TungsteniteWebsocket {
   pub async fn connect_maybe_tls_insecure(
     url: &str,
     insecure: bool,
-  ) -> mogh_error::Result<(Self, HeaderValue)> {
+  ) -> mogh_error::Result<(Connected, HeaderValue)> {
     if insecure {
       Self::connect_tls_insecure(url).await
     } else {
@@ -193,13 +198,13 @@ impl TungsteniteWebsocket {
 
   pub async fn connect(
     url: &str,
-  ) -> mogh_error::Result<(Self, HeaderValue)> {
+  ) -> mogh_error::Result<(Connected, HeaderValue)> {
     Self::connect_within(url, None, CONNECT_TIMEOUT).await
   }
 
   pub async fn connect_tls_insecure(
     url: &str,
-  ) -> mogh_error::Result<(Self, HeaderValue)> {
+  ) -> mogh_error::Result<(Connected, HeaderValue)> {
     Self::connect_within(
       url,
       Some(insecure_connector()),
@@ -214,7 +219,7 @@ impl TungsteniteWebsocket {
     url: &str,
     connector: Option<Connector>,
     timeout: Duration,
-  ) -> mogh_error::Result<(Self, HeaderValue)> {
+  ) -> mogh_error::Result<(Connected, HeaderValue)> {
     let connect = tokio_tungstenite::connect_async_tls_with_config(
       make_request(url)?,
       Some(websocket_config()),
@@ -240,7 +245,7 @@ impl TungsteniteWebsocket {
       (WebSocketStream<MaybeTlsStream<TcpStream>>, Response),
       tungstenite::Error,
     >,
-  ) -> mogh_error::Result<(Self, HeaderValue)> {
+  ) -> mogh_error::Result<(Connected, HeaderValue)> {
     let (ws, mut response) = res
       .map_err(|e| {
         let status = if let tungstenite::Error::Http(response) = &e {
@@ -265,7 +270,7 @@ impl TungsteniteWebsocket {
       .remove("sec-websocket-accept")
       .context("Headers do not contain Sec-Websocket-Accept")?;
 
-    Ok((Self(ws), accept))
+    Ok((SessionWebsocket::new(Self(ws)), accept))
   }
 }
 
@@ -292,12 +297,13 @@ fn display_url(url: &str) -> String {
   url.to_string()
 }
 
-/// Receives messages up to [MAX_MESSAGE_SIZE], the limit the server
-/// side applies too ([super::axum::limit_message_size]).
+/// Receives messages up to [MAX_FRAME_SIZE] (the largest message,
+/// as the session sends it), the limit the server side applies too
+/// ([super::axum::limit_message_size]).
 fn websocket_config() -> WebSocketConfig {
   WebSocketConfig::default()
-    .max_message_size(Some(MAX_MESSAGE_SIZE))
-    .max_frame_size(Some(MAX_MESSAGE_SIZE))
+    .max_message_size(Some(MAX_FRAME_SIZE))
+    .max_frame_size(Some(MAX_FRAME_SIZE))
 }
 
 pub(crate) fn make_request(
