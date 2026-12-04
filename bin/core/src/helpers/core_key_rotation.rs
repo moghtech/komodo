@@ -34,7 +34,7 @@ use periphery_client::api::keys::{
   PrepareCorePublicKeyRotation,
 };
 
-use crate::helpers::periphery_client;
+use crate::{config::pinned_public_key, helpers::periphery_client};
 
 /// Which Servers a Core key rotation asks to prepare, from their
 /// states.
@@ -76,6 +76,8 @@ impl<'a> CoreKeyRotationPlan<'a> {
 /// The steps of a Core key rotation on one Server's Periphery.
 pub trait CoreKeyRotationSteps {
   /// Phase 1: Periphery accepts `next` too, beside `previous`.
+  /// `next` as Core tells its key ([crate::config::hybrid_public_key]),
+  /// here and in the other steps.
   fn prepare(
     &self,
     server: &Server,
@@ -219,7 +221,27 @@ pub async fn rotate_core_keys<'a>(
     .begin_rotation()
     .context("Failed to begin the Core key rotation")?;
   let previous = rotation.previous().public.to_string();
-  let next = rotation.candidate().public.to_string();
+  // With the fingerprint of its post-quantum key: each Periphery
+  // pins both, so Core's first login with the key has to prove both.
+  // A next key whose post-quantum key doesn't load is told to no
+  // Periphery, and removed: the next rotation makes a new one.
+  let next = match pinned_public_key(rotation.candidate()) {
+    Ok(next) => next,
+    Err(e) => {
+      let removed = match rotation.abort() {
+        Ok(()) => "removed it",
+        Err(abort) => {
+          warn!(
+            "Failed to remove Core's next key, whose post-quantum key doesn't load | {abort:#}"
+          );
+          "failed to remove it"
+        }
+      };
+      return Err(e.context(format!(
+        "Core's next key can't be told with its post-quantum key ({removed}): the Core key wasn't rotated"
+      )));
+    }
+  };
 
   let answers = join_all(plan.ask.iter().map(|server| async {
     (*server, steps.prepare(server, &next, &previous).await)
@@ -338,6 +360,7 @@ mod tests {
   use mogh_pki::PkiKind;
 
   use super::*;
+  use crate::config::hybrid_public_key;
 
   fn server(name: &str) -> Server {
     Server {
@@ -524,10 +547,14 @@ mod tests {
     else {
       panic!("not committed");
     };
-    assert_eq!(keys.load().public.as_str(), next);
-    assert_ne!(next, current);
+    // The new key as Core tells it: with its post-quantum key.
+    assert_eq!(hybrid_public_key(&keys.load()), next);
+    let (public_key, fingerprint) = next.split_once('.').unwrap();
+    assert_eq!(keys.load().public.as_str(), public_key);
+    assert!(mogh_pki::pq::PqFingerprint::parse(fingerprint).is_ok());
+    assert_ne!(public_key, current);
     // A restart loads the new key.
-    assert_eq!(load(&spec).load().public.as_str(), next);
+    assert_eq!(hybrid_public_key(&load(&spec).load()), next);
     assert!(!keys.rotation_pending());
     assert_eq!(prepared.len(), 2);
     assert_eq!(

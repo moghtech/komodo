@@ -9,7 +9,10 @@
 //! the user is created: a key setting Core refuses creates neither,
 //! so a fixed config and a restart give both, where a user without
 //! its key would never be retried (nothing is created once a user
-//! exists).
+//! exists). Given as `<public key>.<fingerprint>` (the fingerprint of
+//! its post-quantum key), the key is enrolled from the start, and
+//! under `signing_key_post_quantum_signatures = "required"` it has to
+//! be.
 
 use anyhow::Context as _;
 use komodo_client::entities::{
@@ -17,6 +20,7 @@ use komodo_client::entities::{
   komodo_timestamp,
   signing_key::SigningKey,
 };
+use mogh_auth_client::config::PostQuantumSignatures;
 use mogh_auth_server::{
   AuthImpl as _, validations::normalize_cidr_whitelist,
 };
@@ -31,7 +35,8 @@ use crate::auth::{KomodoAuthImpl, signing_key::insert_signing_key};
 pub struct InitAdminSigningKey {
   /// The key's name (`init_admin_signing_key_name`).
   pub name: String,
-  /// The public key, an Ed25519 key as PEM or base64 SPKI
+  /// The public key, an Ed25519 key as PEM or base64 SPKI, alone or
+  /// followed by `.` and the fingerprint of its post-quantum key
   /// (`init_admin_signing_key`).
   pub public_key: String,
   /// The expiry (`init_admin_signing_key_expires`), see
@@ -40,6 +45,9 @@ pub struct InitAdminSigningKey {
   /// The source ip whitelist
   /// (`init_admin_signing_key_cidr_whitelist`).
   pub cidr_whitelist: Vec<String>,
+  /// Which keys Core takes (`signing_key_post_quantum_signatures`):
+  /// under `required`, only one given with its fingerprint.
+  pub post_quantum_signatures: PostQuantumSignatures,
 }
 
 /// The key as [InitAdminSigningKey::validated] checked it, ready to
@@ -53,6 +61,9 @@ pub struct ValidatedSigningKey {
   /// When the key expires, unix ms, `0` for never.
   pub expires: i64,
   pub cidr_whitelist: Vec<String>,
+  /// The fingerprint of its post-quantum key, when it was given with
+  /// it: the key is enrolled.
+  pub post_quantum: Option<String>,
 }
 
 impl InitAdminSigningKey {
@@ -69,20 +80,36 @@ impl InitAdminSigningKey {
       cidr_whitelist: config
         .init_admin_signing_key_cidr_whitelist
         .clone(),
+      post_quantum_signatures: config
+        .signing_key_post_quantum_signatures,
     })
   }
 
   /// The key validated as `CreateSigningKey` validates one, the
   /// error naming the setting: the name as a key name, the public
   /// key an Ed25519 key, stored as a signed request names its signer
-  /// (base64 spki der), the expiry counted from now, and the
+  /// (base64 spki der) with the fingerprint given with it (required
+  /// under `required`), the expiry counted from now, and the
   /// whitelist trimmed with each entry a CIDR range or ip.
   pub fn validated(self) -> anyhow::Result<ValidatedSigningKey> {
     setting(
       KomodoAuthImpl.validate_api_key_name(&self.name),
       "init_admin_signing_key_name",
     )?;
-    let public_key = normalize_public_key(&self.public_key)?;
+    let (public_key, post_quantum) =
+      normalize_public_key(&self.public_key)?;
+    if post_quantum.is_none()
+      && self.post_quantum_signatures
+        == PostQuantumSignatures::Required
+    {
+      return Err(anyhow::anyhow!(
+        "Invalid 'init_admin_signing_key': \
+        'signing_key_post_quantum_signatures' is 'required', which \
+        only takes keys registered with their post-quantum key: give \
+        the public key with its fingerprint \
+        (<public key>.<fingerprint>)"
+      ));
+    }
     let expires = expires_at(&self.expires)?;
     let cidr_whitelist = setting(
       normalize_cidr_whitelist(&KomodoAuthImpl, self.cidr_whitelist),
@@ -93,6 +120,7 @@ impl InitAdminSigningKey {
       public_key,
       expires,
       cidr_whitelist,
+      post_quantum,
     })
   }
 }
@@ -107,16 +135,27 @@ fn setting<T>(
 
 /// The public key as signed requests are matched with (base64 spki
 /// der), so a key given as PEM is stored in the form the middleware
-/// returns, as the auth server's `CreateSigningKey` stores one. An
-/// error if it isn't an Ed25519 public key: signatures only verify
-/// with one. The value is never repeated: it is public, but an
-/// operator may have pasted the wrong thing.
-fn normalize_public_key(public_key: &str) -> anyhow::Result<String> {
-  mogh_pki::SpkiPublicKey::from_maybe_pem(
+/// returns, as the auth server's `CreateSigningKey` stores one, and
+/// the fingerprint of its post-quantum key when it is given with it
+/// (`<public key>.<fingerprint>`). An error if it isn't an Ed25519
+/// public key: signatures only verify with one. The value is never
+/// repeated: it is public, but an operator may have pasted the wrong
+/// thing.
+fn normalize_public_key(
+  public_key: &str,
+) -> anyhow::Result<(String, Option<String>)> {
+  mogh_pki::pq::HybridPublicKey::parse(
     mogh_pki::PkiKind::Signature,
-    public_key.trim(),
+    public_key,
   )
-  .map(mogh_pki::SpkiPublicKey::into_inner)
+  .map(|key| {
+    (
+      key.public_key.into_inner(),
+      key
+        .post_quantum
+        .map(mogh_pki::pq::PqFingerprint::into_inner),
+    )
+  })
   .map_err(|e| {
     if e.is::<mogh_pki::WrongKeyAlgorithm>() {
       e.context(
@@ -126,7 +165,8 @@ fn normalize_public_key(public_key: &str) -> anyhow::Result<String> {
     } else {
       e.context(
         "Invalid 'init_admin_signing_key': not an Ed25519 public key \
-        (PEM or base64 SPKI)",
+        (PEM or base64 SPKI, optionally followed by \
+        .<post-quantum fingerprint>)",
       )
     }
   })
@@ -168,6 +208,7 @@ pub async fn create_init_admin_signing_key(
     updated_at: created_at,
     expires: key.expires,
     cidr_whitelist: key.cidr_whitelist,
+    post_quantum: key.post_quantum,
   };
   if let Err(e) = insert_signing_key(&signing_key).await {
     error!(
@@ -179,7 +220,7 @@ pub async fn create_init_admin_signing_key(
   }
   info!(
     "Created the signing key '{}' of the init admin user '{username}' \
-    from the config: {}, {}",
+    from the config: {}, {}, {}",
     signing_key.name,
     if signing_key.expires == 0 {
       String::from("never expires")
@@ -198,7 +239,10 @@ pub async fn create_init_admin_signing_key(
         "accepted from {}",
         signing_key.cidr_whitelist.join(", ")
       )
-    }
+    },
+    crate::auth::signing_key::enrollment_description(
+      signing_key.post_quantum.as_deref()
+    ),
   );
 }
 
@@ -224,6 +268,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect(),
+          post_quantum_signatures: PostQuantumSignatures::Enrolled,
         }
       };
     let before = komodo_timestamp();
@@ -246,10 +291,51 @@ mod tests {
     assert_eq!(valid.public_key, pair.public.as_str());
     assert_eq!(valid.expires, 0);
     assert!(valid.cidr_whitelist.is_empty());
+    assert_eq!(valid.post_quantum, None);
+    // With the fingerprint of its post-quantum key: stored enrolled,
+    // also where only enrolled keys are taken.
+    let hybrid = pair.hybrid_public_key(PkiKind::Signature).unwrap();
+    let fingerprint =
+      hybrid.post_quantum.clone().unwrap().into_inner();
+    for policy in [
+      PostQuantumSignatures::Enrolled,
+      PostQuantumSignatures::Required,
+    ] {
+      let valid = InitAdminSigningKey {
+        post_quantum_signatures: policy,
+        ..key(&format!(" {hybrid}\n"), "0", &[])
+      }
+      .validated()
+      .unwrap();
+      assert_eq!(valid.public_key, pair.public.as_str());
+      assert_eq!(
+        valid.post_quantum.as_deref(),
+        Some(fingerprint.as_str())
+      );
+    }
+    // Without, refused where only enrolled keys are taken.
+    let message = format!(
+      "{:#}",
+      InitAdminSigningKey {
+        post_quantum_signatures: PostQuantumSignatures::Required,
+        ..key(pair.public.as_str(), "0", &[])
+      }
+      .validated()
+      .unwrap_err()
+    );
+    assert!(message.contains("init_admin_signing_key"), "{message}");
+    assert!(
+      message.contains("<public key>.<fingerprint>"),
+      "{message}"
+    );
 
     let x25519 = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
     for (key, setting) in [
       (key("not a key", "0", &[]), "init_admin_signing_key"),
+      (
+        key(&format!("{}.not a key", pair.public.as_str()), "0", &[]),
+        "init_admin_signing_key",
+      ),
       (
         key(x25519.public.as_str(), "0", &[]),
         "init_admin_signing_key",
@@ -294,5 +380,17 @@ mod tests {
     assert_eq!(key.name, "init-admin");
     assert_eq!(key.expires, "0");
     assert!(key.cidr_whitelist.is_empty());
+    assert_eq!(
+      key.post_quantum_signatures,
+      PostQuantumSignatures::Enrolled
+    );
+    config.signing_key_post_quantum_signatures =
+      PostQuantumSignatures::Required;
+    assert_eq!(
+      InitAdminSigningKey::from_config(&config)
+        .unwrap()
+        .post_quantum_signatures,
+      PostQuantumSignatures::Required
+    );
   }
 }

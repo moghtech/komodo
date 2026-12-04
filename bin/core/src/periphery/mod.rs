@@ -44,9 +44,7 @@ impl PeripheryClient {
     };
 
     // Ensure the connection args are unchanged.
-    if args.matches(&connection.args)
-      || connection.logged_in_key_still_accepted(args)
-    {
+    if connection.serves(args) {
       return Ok(PeripheryClient { id });
     }
 

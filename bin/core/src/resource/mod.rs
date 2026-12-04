@@ -107,9 +107,10 @@ pub use repo::{
   spawn_repo_state_refresh_loop,
 };
 pub use server::{
-  ServerKeyRotation, check_key_free, key_pin_lock, key_taken,
-  lock_key_rotation, may_name_server, promote_pending_public_key,
-  rotate_server_keys, server_with_key, update_server_public_key,
+  PeripheryKey, ServerKeyRotation, check_key_free, key_pin_lock,
+  key_taken, lock_key_rotation, may_name_server, pins_post_quantum,
+  promote_pending_public_key, rotate_server_keys, server_with_key,
+  update_server_key, update_server_public_key,
 };
 pub use sync::diff_texts;
 

@@ -3,7 +3,7 @@ use std::str::FromStr;
 use anyhow::Context;
 use database::mungos::mongodb::{
   Collection,
-  bson::{Document, doc, oid::ObjectId},
+  bson::{Bson, Document, doc, oid::ObjectId},
 };
 use indexmap::IndexSet;
 use komodo_client::entities::{
@@ -105,7 +105,7 @@ impl super::KomodoResource for Server {
       periphery_connections()
         .get(&server.id)
         .await
-        .and_then(|connection| connection.logged_in_key()),
+        .and_then(|connection| connection.proved_key()),
       &server.info,
     );
     ServerListItem {
@@ -353,12 +353,84 @@ impl super::KomodoResource for Server {
 /// The Periphery public key shown for a Server: the one its
 /// connection logged in with (Periphery proved it holds it), else the
 /// one pinned on it. Never the key Periphery reports in its status,
-/// which is only its claim.
+/// which is only its claim. In the form of [PeripheryKey::shown]:
+/// with the fingerprint of the post-quantum key Periphery proved (or
+/// which is pinned) behind it.
 fn shown_public_key(
   logged_in: Option<String>,
   info: &ServerInfo,
 ) -> Option<String> {
-  logged_in.or_else(|| optional_string(&info.public_key))
+  logged_in.or_else(|| {
+    (!info.public_key.is_empty()).then(|| {
+      PeripheryKey {
+        public_key: &info.public_key,
+        post_quantum: &info.public_key_post_quantum,
+      }
+      .shown()
+    })
+  })
+}
+
+/// A Periphery public key with the post-quantum key which goes with
+/// it, as a Server stores the two (`public_key` and
+/// `public_key_post_quantum`, or the `pending_` pair).
+///
+/// Its string form is how a side from v2.4 on tells a key
+/// ([mogh_pki::pq::HybridPublicKey]): the X25519 public key, alone or
+/// followed by a `.` and the fingerprint of its ML-DSA-65 key
+/// (`<public key>.<fingerprint>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeripheryKey<'a> {
+  /// The X25519 public key (base64 spki der).
+  pub public_key: &'a str,
+  /// The fingerprint of the ML-DSA-65 key, empty for none.
+  pub post_quantum: &'a str,
+}
+
+impl<'a> PeripheryKey<'a> {
+  /// Splits the string form. What follows the last `.` is the
+  /// fingerprint when it reads as one. Nothing is checked to be a
+  /// key: what isn't one matches no login, and what a user gives is
+  /// parsed first (`HybridPublicKey::parse`).
+  pub fn split(key: &'a str) -> PeripheryKey<'a> {
+    let key = key.trim();
+    match key.rsplit_once(mogh_pki::pq::HYBRID_SEPARATOR) {
+      Some((public_key, post_quantum))
+        if mogh_pki::pq::PqFingerprint::parse(post_quantum)
+          .is_ok() =>
+      {
+        PeripheryKey {
+          public_key,
+          post_quantum,
+        }
+      }
+      _ => PeripheryKey {
+        public_key: key,
+        post_quantum: "",
+      },
+    }
+  }
+
+  /// The string form.
+  pub fn shown(self) -> String {
+    if self.post_quantum.is_empty() {
+      self.public_key.to_string()
+    } else {
+      format!(
+        "{}{}{}",
+        self.public_key,
+        mogh_pki::pq::HYBRID_SEPARATOR,
+        self.post_quantum
+      )
+    }
+  }
+}
+
+/// Whether a Server with these keys has a post-quantum key pinned:
+/// with its key, or with the next key of its rotation.
+pub fn pins_post_quantum(info: &ServerInfo) -> bool {
+  !info.public_key_post_quantum.is_empty()
+    || !info.pending_public_key_post_quantum.is_empty()
 }
 
 /// Serializes giving a Server its Periphery public key with the check
@@ -490,23 +562,48 @@ pub async fn check_key_free(
 
 /// Sets the Periphery public key of the Server by hand (or from its
 /// onboarding): only this key is accepted from now on, also over the
-/// next key of a key rotation in progress.
+/// next key of a key rotation in progress. `public_key` in its
+/// string form ([PeripheryKey]): the post-quantum key pinned with
+/// the Server's key is replaced too, by the one named with the key,
+/// or by none (the next one Periphery proves is pinned then).
 pub async fn update_server_public_key(
   server_id: &str,
   public_key: &str,
+) -> anyhow::Result<()> {
+  update_server_key(server_id, PeripheryKey::split(public_key)).await
+}
+
+/// [update_server_public_key] for a key with its post-quantum key
+/// apart, as the Server stores them.
+pub async fn update_server_key(
+  server_id: &str,
+  key: PeripheryKey<'_>,
 ) -> anyhow::Result<()> {
   db_client()
     .servers
     .update_one(
       doc! { "_id": ObjectId::from_str(server_id)? },
-      doc! { "$set": {
-        "info.public_key": public_key,
-        "info.pending_public_key": "",
-      } },
+      set_key_update(key),
     )
     .await
     .context("Failed to update Server public key on database")?;
   Ok(())
+}
+
+/// The update giving a Server the Periphery `public_key` (string
+/// form, [PeripheryKey]) as its only key.
+fn set_public_key_update(public_key: &str) -> Document {
+  set_key_update(PeripheryKey::split(public_key))
+}
+
+/// The update giving a Server the Periphery `key` as its only key.
+fn set_key_update(key: PeripheryKey<'_>) -> Document {
+  doc! { "$set": {
+    "info.public_key": key.public_key,
+    "info.public_key_post_quantum": key.post_quantum,
+    "info.pending_public_key": "",
+    "info.pending_public_key_post_quantum": "",
+  } }
 }
 
 /// Serializes the key rotations of Core and the Servers
@@ -566,6 +663,15 @@ pub enum ServerKeyRotation {
 /// stays reachable. After 2, the next key becomes the `public_key`
 /// at Periphery's next login with it, or the next rotation completes
 /// it (Periphery resumes its next key until it switched).
+///
+/// Periphery tells its keys with the fingerprint of their
+/// post-quantum key ([PeripheryKey]): the next key is stored with
+/// it, so its first login has to prove both.
+///
+/// Step 2 is stored on the keys of `server` as they were read: when
+/// they changed since (set by hand, or pinned by a login), nothing
+/// is stored and the key isn't rotated. So `server` is read right
+/// before the rotation.
 pub async fn rotate_server_keys(
   server: &Server,
 ) -> anyhow::Result<ServerKeyRotation> {
@@ -592,17 +698,22 @@ pub(crate) trait KeyRotationSteps {
     >,
   > + Send;
   /// The key the connection logged in with, the one Periphery proved
-  /// it holds. The `current` key Periphery answers `begin` with is
-  /// only its claim.
+  /// it holds, with the post-quantum key it proved
+  /// ([PeripheryKey]'s string form). The `current` key Periphery
+  /// answers `begin` with is only its claim.
   fn logged_in_key(
     &self,
   ) -> impl Future<Output = Option<String>> + Send;
-  /// Step 2: Core accepts `public_key` and `pending`.
+  /// Step 2: Core accepts `public_key` and `pending`, while the
+  /// Server has the keys the rotation read (`read`). Whether it
+  /// had: keys which changed meanwhile are kept, and nothing is
+  /// stored.
   fn store_pending(
     &self,
+    read: &ServerInfo,
     public_key: &str,
     pending: &str,
-  ) -> impl Future<Output = anyhow::Result<()>> + Send;
+  ) -> impl Future<Output = anyhow::Result<bool>> + Send;
   /// Step 3: Periphery switches to `public_key`, or answers that it
   /// couldn't and aborted the rotation (`aborted`).
   fn commit(
@@ -646,21 +757,25 @@ impl KeyRotationSteps for ServerKeyRotationSteps<'_> {
     periphery_connections()
       .get(&self.periphery.id)
       .await?
-      .logged_in_key()
+      .proved_key()
   }
 
   async fn store_pending(
     &self,
+    read: &ServerInfo,
     public_key: &str,
     pending: &str,
-  ) -> anyhow::Result<()> {
+  ) -> anyhow::Result<bool> {
     let (filter, update) = store_pending_public_key_update(
       ObjectId::from_str(self.server_id)?,
+      read,
       public_key,
       pending,
     );
-    db_client().servers.update_one(filter, update).await?;
-    Ok(())
+    let res = db_client().servers.update_one(filter, update).await?;
+    // Matched, rather than modified: a rotation which is run again
+    // stores the keys the Server has already.
+    Ok(res.matched_count > 0)
   }
 
   async fn commit(
@@ -708,15 +823,23 @@ pub(crate) async fn rotate_keys(
   )?;
   // The key stored as the Server's is the one Periphery logged in
   // with, not the one it reports: for a Server without a key pinned
-  // yet, the reported one would be stored unchecked.
-  let logged_in = steps.logged_in_key().await;
-  if logged_in.as_deref() != Some(current.as_str()) {
-    return Err(anyhow::anyhow!(
-      "Periphery reports {current} as its key, but its connection logged in with {}: the key wasn't rotated",
-      logged_in.as_deref().unwrap_or("no key")
-    ));
-  }
-  if next == current {
+  // yet, the reported one would be stored unchecked. So is the
+  // post-quantum key stored with it the one the login proved.
+  let current = PeripheryKey::split(&current).public_key;
+  let logged_in = match steps.logged_in_key().await {
+    Some(logged_in)
+      if PeripheryKey::split(&logged_in).public_key == current =>
+    {
+      logged_in
+    }
+    other => {
+      return Err(anyhow::anyhow!(
+        "Periphery reports {current} as its key, but its connection logged in with {}: the key wasn't rotated",
+        other.as_deref().unwrap_or("no key")
+      ));
+    }
+  };
+  if PeripheryKey::split(&next).public_key == current {
     // Not rotated: a next key Core still has from an earlier
     // rotation, which Periphery dropped (or never switched to), is
     // one no Periphery logs in with. Kept, it would also count as
@@ -743,9 +866,41 @@ pub(crate) async fn rotate_keys(
       "Periphery logs in with {current}, which isn't the Server's public key: the key wasn't rotated"
     ));
   }
-  steps.store_pending(&current, &next).await.context(
-    "Failed to store the next Periphery public key: the key wasn't rotated, Periphery keeps logging in with its current key",
-  )?;
+  // Step 2 stores the key the connection logged in with as the
+  // Server's key, with the post-quantum key it proved: never in
+  // place of one pinned on the Server which it didn't prove.
+  if let Some(pinned) =
+    unproved_post_quantum(info, PeripheryKey::split(&logged_in))
+  {
+    return Err(anyhow::anyhow!(
+      "The Server has the post-quantum key {pinned} pinned, which the connection of its Periphery didn't prove (it logged in with {logged_in}): the key wasn't rotated, as that would put the key it logged in with in place of the pinned one. If that key is the Periphery's (eg. its post-quantum key is the one `periphery_public_keys` gives), save it on the Server, then rotate again"
+    ));
+  }
+  // A rotation takes no post-quantum key off a Server: where the
+  // key Periphery logs in with has one (proved by its connection,
+  // or pinned on the Server), its next key is named with one too.
+  if PeripheryKey::split(&next).post_quantum.is_empty()
+    && (!PeripheryKey::split(&logged_in).post_quantum.is_empty()
+      || pins_post_quantum(info))
+  {
+    return Err(anyhow::anyhow!(
+      "Periphery named its next key {next} without a post-quantum key, while its current key has one: the key wasn't rotated, as the Server would lose its post-quantum key. A next key left beside Periphery's key file by a version which made none is named like this: remove it on the Periphery host (`<key file>.next`) and rotate again, Periphery then makes one with a post-quantum key"
+    ));
+  }
+  let stored = steps
+    .store_pending(info, &logged_in, &next)
+    .await
+    .context(
+      "Failed to store the next Periphery public key: the key wasn't rotated, Periphery keeps logging in with its current key",
+    )?;
+  // A key set meanwhile is kept, never overwritten by the one the
+  // connection logged in with. Periphery keeps its next key beside
+  // its key file, and the next rotation resumes it.
+  if !stored {
+    return Err(anyhow::anyhow!(
+      "The Server's public key changed while its key was rotated (set by hand or pinned by a login, or the Server was deleted): nothing was stored and the key wasn't rotated, Periphery keeps logging in with its current key. Rotate again"
+    ));
+  }
   let committed = steps.commit(&next).await.context(
     "Failed to switch Periphery to its next key. Core accepts both its current and its next key, so the Server stays reachable: the next key becomes its key at its next login with it, or with the next rotation",
   )?;
@@ -764,19 +919,83 @@ pub(crate) async fn rotate_keys(
   Ok(ServerKeyRotation::Rotated(next))
 }
 
+/// The post-quantum key pinned on a Server with the keys `info`
+/// which a connection that logged in with `logged_in` didn't prove,
+/// if there is one. Step 2 of a key rotation ([rotate_server_keys])
+/// makes the key the connection logged in with the Server's key,
+/// with the post-quantum key it proved: in place of this one, or
+/// taking it off the Server.
+fn unproved_post_quantum<'a>(
+  info: &'a ServerInfo,
+  logged_in: PeripheryKey<'_>,
+) -> Option<&'a str> {
+  // Pinned with the key it logged in with: the Server's key, or the
+  // next key of an earlier rotation.
+  let own = if logged_in.public_key == info.public_key {
+    info.public_key_post_quantum.as_str()
+  } else if logged_in.public_key == info.pending_public_key {
+    info.pending_public_key_post_quantum.as_str()
+  } else {
+    ""
+  };
+  if !own.is_empty() && own != logged_in.post_quantum {
+    return Some(own);
+  }
+  // The next key of an earlier rotation becomes the Server's key:
+  // not without a post-quantum key when the key it replaces has one.
+  let replaced = info.public_key_post_quantum.as_str();
+  (logged_in.public_key != info.public_key
+    && logged_in.post_quantum.is_empty()
+    && !replaced.is_empty())
+  .then_some(replaced)
+}
+
+/// A key or fingerprint of a Server as a filter finds it stored:
+/// as it was read, where none is an empty field or no field (as in
+/// the other filters which pin a key).
+fn stored_as(read: &str) -> Bson {
+  if read.is_empty() {
+    Bson::Document(doc! { "$in": ["", null] })
+  } else {
+    Bson::String(read.to_string())
+  }
+}
+
 /// The update of step 2 of a key rotation ([rotate_server_keys]) on
 /// the Server `id`: Core accepts `public_key`, the key Periphery logs
-/// in with until it switches, and the next key `pending`.
+/// in with until it switches, and the next key `pending`. Both in
+/// their string form ([PeripheryKey]), each stored with its
+/// post-quantum key.
+///
+/// Only while the Server has the keys the rotation read (`read`),
+/// each with its post-quantum key: a key set by hand meanwhile, or a
+/// post-quantum key pinned by a login, is kept, and the rotation
+/// then stores nothing.
 fn store_pending_public_key_update(
   id: ObjectId,
+  read: &ServerInfo,
   public_key: &str,
   pending: &str,
 ) -> (Document, Document) {
+  let (key, pending) = (
+    PeripheryKey::split(public_key),
+    PeripheryKey::split(pending),
+  );
   (
-    doc! { "_id": id },
+    doc! {
+      "_id": id,
+      "info.public_key": stored_as(&read.public_key),
+      "info.public_key_post_quantum":
+        stored_as(&read.public_key_post_quantum),
+      "info.pending_public_key": stored_as(&read.pending_public_key),
+      "info.pending_public_key_post_quantum":
+        stored_as(&read.pending_public_key_post_quantum),
+    },
     doc! { "$set": {
-      "info.public_key": public_key,
-      "info.pending_public_key": pending,
+      "info.public_key": key.public_key,
+      "info.public_key_post_quantum": key.post_quantum,
+      "info.pending_public_key": pending.public_key,
+      "info.pending_public_key_post_quantum": pending.post_quantum,
     } },
   )
 }
@@ -789,12 +1008,10 @@ fn promote_pending_public_key_update(
   id: ObjectId,
   public_key: &str,
 ) -> (Document, Document) {
+  let key = PeripheryKey::split(public_key);
   (
-    doc! { "_id": id, "info.pending_public_key": public_key },
-    doc! { "$set": {
-      "info.public_key": public_key,
-      "info.pending_public_key": "",
-    } },
+    doc! { "_id": id, "info.pending_public_key": key.public_key },
+    set_public_key_update(public_key),
   )
 }
 
@@ -805,15 +1022,21 @@ fn drop_pending_public_key_update(
   id: ObjectId,
   pending: &str,
 ) -> (Document, Document) {
+  let pending = PeripheryKey::split(pending).public_key;
   (
     doc! { "_id": id, "info.pending_public_key": pending },
-    doc! { "$set": { "info.pending_public_key": "" } },
+    doc! { "$set": {
+      "info.pending_public_key": "",
+      "info.pending_public_key_post_quantum": "",
+    } },
   )
 }
 
 /// Makes a key rotation's next key the Server's key (step 4 of
 /// [rotate_server_keys], or at Periphery's first login with it).
-/// Whether it was still the pending key.
+/// Whether it was still the pending key. `public_key` in its string
+/// form ([PeripheryKey]): the key with the post-quantum key pinned
+/// with it (as the rotation stored it, and as the login proved it).
 pub async fn promote_pending_public_key(
   server_id: &str,
   public_key: &str,
@@ -835,6 +1058,12 @@ mod tests {
   use std::sync::Mutex;
 
   use super::*;
+
+  /// The fingerprint of a post-quantum key (of no real one: 32
+  /// times `byte`).
+  fn fp(byte: u8) -> String {
+    data_encoding::BASE64.encode(&[byte; 32])
+  }
 
   /// Where a fake rotation step fails.
   #[derive(Clone, Copy, PartialEq)]
@@ -867,6 +1096,10 @@ mod tests {
     /// Why Periphery couldn't switch, which `commit` answers after
     /// dropping its next key.
     commit_aborts: Mutex<Option<String>>,
+    /// The keys the Server gets while the rotation runs, after it
+    /// read them (`stored`'s form): set by hand, or pinned by a
+    /// login.
+    meanwhile: Mutex<Option<(String, String)>>,
   }
 
   impl Fake {
@@ -880,6 +1113,7 @@ mod tests {
         reported: Mutex::new(None),
         not_rotatable: Mutex::new(None),
         commit_aborts: Mutex::new(None),
+        meanwhile: Mutex::new(None),
       }
     }
 
@@ -892,12 +1126,21 @@ mod tests {
       *self.failure.lock().unwrap() == failure
     }
 
+    /// The Server as the database has it: each stored key split
+    /// from the post-quantum key stored with it.
     fn info(&self) -> ServerInfo {
-      let (public_key, pending_public_key) =
-        self.stored.lock().unwrap().clone();
+      let (public_key, pending) = self.stored.lock().unwrap().clone();
+      let (key, pending) = (
+        PeripheryKey::split(&public_key),
+        PeripheryKey::split(&pending),
+      );
       ServerInfo {
-        public_key,
-        pending_public_key,
+        public_key: key.public_key.to_string(),
+        public_key_post_quantum: key.post_quantum.to_string(),
+        pending_public_key: pending.public_key.to_string(),
+        pending_public_key_post_quantum: pending
+          .post_quantum
+          .to_string(),
         ..Default::default()
       }
     }
@@ -914,11 +1157,24 @@ mod tests {
     }
   }
 
+  /// The keys of a Server, each with its post-quantum key.
+  fn keys(info: &ServerInfo) -> [&str; 4] {
+    [
+      &info.public_key,
+      &info.public_key_post_quantum,
+      &info.pending_public_key,
+      &info.pending_public_key_post_quantum,
+    ]
+  }
+
   impl KeyRotationSteps for Fake {
     async fn begin(
       &self,
     ) -> anyhow::Result<api::keys::BeginPrivateKeyRotationResponse>
     {
+      if let Some(keys) = self.meanwhile.lock().unwrap().take() {
+        *self.stored.lock().unwrap() = keys;
+      }
       if let Some(reason) = self.not_rotatable.lock().unwrap().clone()
       {
         // Writes nothing, drops a next key left from before.
@@ -956,15 +1212,20 @@ mod tests {
 
     async fn store_pending(
       &self,
+      read: &ServerInfo,
       public_key: &str,
       pending: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
       if self.fails(Failure::StorePending) {
         return Err(anyhow::anyhow!("database error"));
       }
+      // As the update's filter: only on the keys the rotation read.
+      if keys(&self.info()) != keys(read) {
+        return Ok(false);
+      }
       *self.stored.lock().unwrap() =
         (public_key.to_string(), pending.to_string());
-      Ok(())
+      Ok(true)
     }
 
     async fn commit(
@@ -1118,9 +1379,10 @@ mod tests {
       }
       async fn store_pending(
         &self,
+        _: &ServerInfo,
         _: &str,
         _: &str,
-      ) -> anyhow::Result<()> {
+      ) -> anyhow::Result<bool> {
         panic!("nothing to store")
       }
       async fn commit(
@@ -1236,15 +1498,22 @@ mod tests {
   #[test]
   fn a_dropped_next_key_is_dropped_only_while_pending() {
     let id = ObjectId::new();
-    let (filter, update) = drop_pending_public_key_update(id, "next");
-    assert_eq!(
-      filter,
-      doc! { "_id": id, "info.pending_public_key": "next" }
-    );
-    assert_eq!(
-      update,
-      doc! { "$set": { "info.pending_public_key": "" } }
-    );
+    // With its post-quantum key, however the next key is named.
+    for next in [String::from("next"), format!("next.{}", fp(2))] {
+      let (filter, update) =
+        drop_pending_public_key_update(id, &next);
+      assert_eq!(
+        filter,
+        doc! { "_id": id, "info.pending_public_key": "next" }
+      );
+      assert_eq!(
+        update,
+        doc! { "$set": {
+          "info.pending_public_key": "",
+          "info.pending_public_key_post_quantum": "",
+        } }
+      );
+    }
   }
 
   /// K4-2: the key stored is the one the connection logged in with.
@@ -1298,19 +1567,462 @@ mod tests {
       update,
       doc! { "$set": {
         "info.public_key": "next",
+        "info.public_key_post_quantum": "",
         "info.pending_public_key": "",
+        "info.pending_public_key_post_quantum": "",
       } }
     );
-    let (filter, update) =
-      store_pending_public_key_update(id, "current", "next");
-    assert_eq!(filter, doc! { "_id": id });
+    let (filter, update) = store_pending_public_key_update(
+      id,
+      &ServerInfo::default(),
+      "current",
+      "next",
+    );
+    assert_eq!(filter.get_object_id("_id").unwrap(), id);
     assert_eq!(
       update,
       doc! { "$set": {
         "info.public_key": "current",
+        "info.public_key_post_quantum": "",
         "info.pending_public_key": "next",
+        "info.pending_public_key_post_quantum": "",
       } }
     );
+  }
+
+  /// The next key is stored on the Server while it has the keys the
+  /// rotation read, each with its post-quantum key: a key without
+  /// one is found as an empty field, or none.
+  #[test]
+  fn the_next_key_is_stored_on_the_keys_the_rotation_read() {
+    let id = ObjectId::new();
+    let none = doc! { "$in": ["", null] };
+    let (current_fp, earlier_fp) = (fp(1), fp(2));
+    // A Server without a key yet (its first login pins one).
+    let (filter, _) = store_pending_public_key_update(
+      id,
+      &ServerInfo::default(),
+      "current",
+      "next",
+    );
+    assert_eq!(
+      filter,
+      doc! {
+        "_id": id,
+        "info.public_key": &none,
+        "info.public_key_post_quantum": &none,
+        "info.pending_public_key": &none,
+        "info.pending_public_key_post_quantum": &none,
+      }
+    );
+    // Its key alone, as a Periphery before v2.4 has it.
+    let read = ServerInfo {
+      public_key: String::from("current"),
+      ..Default::default()
+    };
+    let (filter, _) =
+      store_pending_public_key_update(id, &read, "current", "next");
+    assert_eq!(
+      filter,
+      doc! {
+        "_id": id,
+        "info.public_key": "current",
+        "info.public_key_post_quantum": &none,
+        "info.pending_public_key": &none,
+        "info.pending_public_key_post_quantum": &none,
+      }
+    );
+    // With its post-quantum key, and the next key of an earlier
+    // rotation with its own.
+    let read = ServerInfo {
+      public_key_post_quantum: current_fp.clone(),
+      pending_public_key: String::from("earlier"),
+      pending_public_key_post_quantum: earlier_fp.clone(),
+      ..read
+    };
+    let (filter, update) = store_pending_public_key_update(
+      id,
+      &read,
+      &format!("current.{current_fp}"),
+      "next",
+    );
+    assert_eq!(
+      filter,
+      doc! {
+        "_id": id,
+        "info.public_key": "current",
+        "info.public_key_post_quantum": &current_fp,
+        "info.pending_public_key": "earlier",
+        "info.pending_public_key_post_quantum": &earlier_fp,
+      }
+    );
+    // What is read is only what the update is found by: the keys
+    // stored are the one logged in with and the next one.
+    assert_eq!(
+      update,
+      doc! { "$set": {
+        "info.public_key": "current",
+        "info.public_key_post_quantum": &current_fp,
+        "info.pending_public_key": "next",
+        "info.pending_public_key_post_quantum": "",
+      } }
+    );
+  }
+
+  /// Every update which gives a Server a key gives it the
+  /// post-quantum key named with it too (or none): the two never
+  /// come apart.
+  #[test]
+  fn a_key_is_stored_with_its_post_quantum_key() {
+    let id = ObjectId::new();
+    let (current_fp, next_fp) = (fp(1), fp(2));
+    let current = format!("current.{current_fp}");
+    let next = format!("next.{next_fp}");
+    let (_, update) = store_pending_public_key_update(
+      id,
+      &ServerInfo::default(),
+      &current,
+      &next,
+    );
+    assert_eq!(
+      update,
+      doc! { "$set": {
+        "info.public_key": "current",
+        "info.public_key_post_quantum": &current_fp,
+        "info.pending_public_key": "next",
+        "info.pending_public_key_post_quantum": &next_fp,
+      } }
+    );
+    // Found by the key alone, also when it is promoted with the
+    // post-quantum key the login proved.
+    let (filter, update) =
+      promote_pending_public_key_update(id, &next);
+    assert_eq!(
+      filter,
+      doc! { "_id": id, "info.pending_public_key": "next" }
+    );
+    let promoted = doc! { "$set": {
+      "info.public_key": "next",
+      "info.public_key_post_quantum": &next_fp,
+      "info.pending_public_key": "",
+      "info.pending_public_key_post_quantum": "",
+    } };
+    assert_eq!(update, promoted);
+    // Set by hand (or by the onboarding fix): the same update.
+    assert_eq!(set_public_key_update(&next), promoted);
+    // The key alone clears the post-quantum key pinned before.
+    assert_eq!(
+      set_public_key_update("next"),
+      doc! { "$set": {
+        "info.public_key": "next",
+        "info.public_key_post_quantum": "",
+        "info.pending_public_key": "",
+        "info.pending_public_key_post_quantum": "",
+      } }
+    );
+  }
+
+  /// The string form of a key splits at the fingerprint only: what
+  /// follows a `.` and reads as none is part of the key (which then
+  /// matches no login), and nothing is checked to be a key.
+  #[test]
+  fn a_periphery_key_splits_at_its_fingerprint() {
+    let fingerprint = fp(7);
+    let hybrid = format!("MCow.{fingerprint}");
+    let key = PeripheryKey::split(&hybrid);
+    assert_eq!(key.public_key, "MCow");
+    assert_eq!(key.post_quantum, fingerprint);
+    assert_eq!(key.shown(), hybrid);
+    assert_eq!(PeripheryKey::split(&format!(" {hybrid}\n")), key);
+    for alone in ["MCow", "MCow.", "MCow.short", "new-key", ""] {
+      let key = PeripheryKey::split(alone);
+      assert_eq!(key.public_key, alone);
+      assert_eq!(key.post_quantum, "");
+      assert_eq!(key.shown(), alone);
+    }
+  }
+
+  /// A Periphery tells its keys with their post-quantum keys: the
+  /// rotation stores the next key with the one told for it, and the
+  /// current key with the one its login proved, never the one told.
+  #[tokio::test]
+  async fn a_rotation_stores_the_post_quantum_keys() {
+    let (current_fp, next_fp, told_fp) = (fp(1), fp(2), fp(3));
+    let current = format!("periphery.{current_fp}");
+    let next = format!("next.{next_fp}");
+    let fake = Fake::new(&current);
+    *fake.next.lock().unwrap() = Some(next.clone());
+    // Stops after Core stored both keys.
+    fake.failing(Failure::Commit);
+    assert!(rotate(&fake).await.is_err());
+    assert_eq!(
+      *fake.stored.lock().unwrap(),
+      (current.clone(), next.clone())
+    );
+    let info = fake.info();
+    assert_eq!(info.public_key, "periphery");
+    assert_eq!(info.public_key_post_quantum, current_fp);
+    assert_eq!(info.pending_public_key, "next");
+    assert_eq!(info.pending_public_key_post_quantum, next_fp);
+    // Carried through: the next key is the key, with its own.
+    fake.failing(Failure::None);
+    assert_eq!(
+      rotate(&fake).await.unwrap(),
+      ServerKeyRotation::Rotated(next.clone())
+    );
+    assert_eq!(*fake.stored.lock().unwrap(), (next, String::new()));
+
+    // The current key told with another post-quantum key than the
+    // login proved: the proved one is stored.
+    let fake = Fake::new(&current);
+    *fake.reported.lock().unwrap() =
+      Some(format!("periphery.{told_fp}"));
+    fake.failing(Failure::Commit);
+    assert!(rotate(&fake).await.is_err());
+    assert_eq!(fake.stored.lock().unwrap().0, current);
+    // Told as another key: refused, as without post-quantum keys.
+    let fake = Fake::new(&current);
+    *fake.reported.lock().unwrap() =
+      Some(format!("attacker.{current_fp}"));
+    let e = rotate(&fake).await.unwrap_err();
+    assert!(
+      e.to_string().contains("Periphery reports attacker"),
+      "{e}"
+    );
+  }
+
+  /// A rotation takes no post-quantum key off a Server: a next key
+  /// named without one is not stored when the key Periphery logs in
+  /// with has one, proved by its connection or pinned on the Server.
+  /// Where no post-quantum key is in play, it rotates as before.
+  #[tokio::test]
+  async fn a_rotation_keeps_the_post_quantum_key() {
+    let (current_fp, next_fp) = (fp(1), fp(2));
+    let current = format!("periphery.{current_fp}");
+    let alone = String::from("periphery");
+    for (logged_in, stored) in [
+      // Proved by the connection, and pinned.
+      (&current, (current.clone(), String::new())),
+      // Proved, and not pinned yet.
+      (&current, (alone.clone(), String::new())),
+      // Pinned with the next key of an earlier rotation.
+      (&alone, (alone.clone(), format!("earlier.{next_fp}"))),
+    ] {
+      let fake = Fake::new(logged_in);
+      *fake.stored.lock().unwrap() = stored.clone();
+      *fake.next.lock().unwrap() = Some(String::from("next"));
+      let e = rotate(&fake).await.unwrap_err().to_string();
+      assert!(
+        e.starts_with(
+          "Periphery named its next key next without a post-quantum key, while its current key has one: the key wasn't rotated"
+        ),
+        "{e}"
+      );
+      assert_eq!(*fake.stored.lock().unwrap(), stored);
+      assert_eq!(fake.periphery_key(), *logged_in);
+      // Named with one, it is rotated.
+      let next = format!("next.{next_fp}");
+      *fake.next.lock().unwrap() = Some(next.clone());
+      assert_eq!(
+        rotate(&fake).await.unwrap(),
+        ServerKeyRotation::Rotated(next.clone())
+      );
+      assert_eq!(*fake.stored.lock().unwrap(), (next, String::new()));
+    }
+    // No post-quantum key in play (a Periphery whose key has none).
+    let fake = Fake::new("periphery");
+    *fake.next.lock().unwrap() = Some(String::from("next"));
+    assert_eq!(
+      rotate(&fake).await.unwrap(),
+      ServerKeyRotation::Rotated(String::from("next"))
+    );
+    assert_eq!(
+      *fake.stored.lock().unwrap(),
+      (String::from("next"), String::new())
+    );
+  }
+
+  /// The rotation makes the key the connection logged in with the
+  /// Server's key, with the post-quantum key it proved: never in
+  /// place of one pinned on the Server which it didn't prove. The
+  /// key isn't rotated, and nothing is stored.
+  #[tokio::test]
+  async fn a_rotation_replaces_no_pinned_post_quantum_key() {
+    let (proved_fp, pinned_fp, next_fp) = (fp(1), fp(2), fp(3));
+    let proved = format!("periphery.{proved_fp}");
+    let pinned = format!("periphery.{pinned_fp}");
+    let earlier = String::from("earlier");
+    for (logged_in, stored) in [
+      // Another one pinned with the Server's key, or one pinned
+      // while none was proved.
+      (proved.as_str(), (pinned.clone(), String::new())),
+      ("periphery", (pinned.clone(), String::new())),
+      // The same, logged in with the next key of an earlier
+      // rotation.
+      (proved.as_str(), (earlier.clone(), pinned.clone())),
+      ("periphery", (earlier.clone(), pinned.clone())),
+      // That next key, without a post-quantum key, in place of a
+      // key which has one.
+      (
+        "periphery",
+        (format!("earlier.{pinned_fp}"), String::from("periphery")),
+      ),
+    ] {
+      let fake = Fake::new(logged_in);
+      *fake.stored.lock().unwrap() = stored.clone();
+      *fake.next.lock().unwrap() = Some(format!("next.{next_fp}"));
+      let e = rotate(&fake).await.unwrap_err().to_string();
+      assert!(
+        e.starts_with(&format!(
+          "The Server has the post-quantum key {pinned_fp} pinned, which the connection of its Periphery didn't prove (it logged in with {logged_in}): the key wasn't rotated"
+        )),
+        "{e}"
+      );
+      assert_eq!(*fake.stored.lock().unwrap(), stored);
+      assert_eq!(fake.periphery_key(), logged_in);
+    }
+  }
+
+  /// A post-quantum key a connection proved, or none pinned with
+  /// the key it logged in with: nothing the rotation would replace.
+  #[test]
+  fn a_proved_post_quantum_key_is_none_a_rotation_replaces() {
+    let (a, b) = (fp(1), fp(2));
+    let info =
+      |key: &str, pq: &str, pending: &str, pending_pq: &str| {
+        ServerInfo {
+          public_key: key.to_string(),
+          public_key_post_quantum: pq.to_string(),
+          pending_public_key: pending.to_string(),
+          pending_public_key_post_quantum: pending_pq.to_string(),
+          ..Default::default()
+        }
+      };
+    for (logged_in, info) in [
+      // The Server's key: pinned and proved, proved and not pinned
+      // yet, none in play.
+      (format!("key.{a}"), info("key", &a, "", "")),
+      (format!("key.{a}"), info("key", "", "", "")),
+      (String::from("key"), info("key", "", "", "")),
+      // The one of its next key is not the one of its key.
+      (String::from("key"), info("key", "", "next", &b)),
+      (format!("key.{a}"), info("key", &a, "next", &b)),
+      // The next key of an earlier rotation: pinned and proved,
+      // proved and not pinned, none in play.
+      (format!("next.{b}"), info("key", &a, "next", &b)),
+      (format!("next.{b}"), info("key", &a, "next", "")),
+      (format!("next.{b}"), info("key", "", "next", "")),
+      (String::from("next"), info("key", "", "next", "")),
+      // A Server without a key yet.
+      (format!("key.{a}"), info("", "", "", "")),
+      (String::from("key"), info("", "", "", "")),
+    ] {
+      assert_eq!(
+        unproved_post_quantum(&info, PeripheryKey::split(&logged_in)),
+        None,
+        "{logged_in} {info:?}"
+      );
+    }
+    // Not proved: the one pinned is told.
+    assert_eq!(
+      unproved_post_quantum(
+        &info("key", &a, "next", &b),
+        PeripheryKey::split(&format!("key.{b}"))
+      ),
+      Some(a.as_str())
+    );
+    assert_eq!(
+      unproved_post_quantum(
+        &info("key", &a, "next", &b),
+        PeripheryKey::split(&format!("next.{a}"))
+      ),
+      Some(b.as_str())
+    );
+    assert_eq!(
+      unproved_post_quantum(
+        &info("key", &a, "next", ""),
+        PeripheryKey::split("next")
+      ),
+      Some(a.as_str())
+    );
+  }
+
+  /// The next key is stored on the keys the rotation read: a key
+  /// the Server got since (set by hand, or pinned by a login) is
+  /// kept, and the key isn't rotated.
+  #[tokio::test]
+  async fn a_key_set_while_the_rotation_runs_is_kept() {
+    let (proved_fp, set_fp, next_fp) = (fp(1), fp(2), fp(3));
+    let proved = format!("periphery.{proved_fp}");
+    let alone = String::from("periphery");
+    let next = format!("next.{next_fp}");
+    let none = String::new;
+    for (read, meanwhile) in [
+      // Another key, set by hand.
+      ((proved.clone(), none()), (String::from("by-hand"), none())),
+      // The same key with another post-quantum key, without one,
+      // or no key at all.
+      (
+        (proved.clone(), none()),
+        (format!("periphery.{set_fp}"), none()),
+      ),
+      ((proved.clone(), none()), (alone.clone(), none())),
+      ((proved.clone(), none()), (none(), none())),
+      // Its post-quantum key pinned by a login.
+      ((alone.clone(), none()), (proved.clone(), none())),
+      // The next key of an earlier rotation: dropped, or stored.
+      (
+        (proved.clone(), format!("earlier.{set_fp}")),
+        (proved.clone(), none()),
+      ),
+      (
+        (proved.clone(), none()),
+        (proved.clone(), format!("earlier.{set_fp}")),
+      ),
+    ] {
+      let fake = Fake::new(&proved);
+      *fake.stored.lock().unwrap() = read;
+      *fake.next.lock().unwrap() = Some(next.clone());
+      *fake.meanwhile.lock().unwrap() = Some(meanwhile.clone());
+      let e = rotate(&fake).await.unwrap_err().to_string();
+      assert!(
+        e.starts_with(
+          "The Server's public key changed while its key was rotated"
+        ),
+        "{e}"
+      );
+      assert_eq!(*fake.stored.lock().unwrap(), meanwhile);
+      assert_eq!(fake.periphery_key(), proved);
+    }
+
+    // Run again, the rotation reads the keys the Server has now. A
+    // post-quantum key pinned meanwhile is the one the connection
+    // proved: rotated.
+    let fake = Fake::new(&proved);
+    *fake.stored.lock().unwrap() = (alone.clone(), none());
+    *fake.next.lock().unwrap() = Some(next.clone());
+    *fake.meanwhile.lock().unwrap() = Some((proved.clone(), none()));
+    assert!(rotate(&fake).await.is_err());
+    assert_eq!(
+      rotate(&fake).await.unwrap(),
+      ServerKeyRotation::Rotated(next.clone())
+    );
+    assert_eq!(*fake.stored.lock().unwrap(), (next.clone(), none()));
+    // Another one set meanwhile stays, whichever way it is run.
+    let fake = Fake::new(&proved);
+    let set = (format!("periphery.{set_fp}"), none());
+    *fake.next.lock().unwrap() = Some(next.clone());
+    *fake.meanwhile.lock().unwrap() = Some(set.clone());
+    assert!(rotate(&fake).await.is_err());
+    let e = rotate(&fake).await.unwrap_err().to_string();
+    assert!(
+      e.starts_with(&format!(
+        "The Server has the post-quantum key {set_fp} pinned"
+      )),
+      "{e}"
+    );
+    assert_eq!(*fake.stored.lock().unwrap(), set);
+    assert_eq!(fake.periphery_key(), proved);
   }
 
   /// D-K7, K4-2: the public key shown for a Server is the one its
@@ -1331,6 +2043,19 @@ mod tests {
       Some("pinned")
     );
     assert_eq!(shown_public_key(None, &ServerInfo::default()), None);
+    // With the post-quantum key: the one the login proved, else the
+    // one pinned with the key.
+    let fingerprint = fp(1);
+    let info = ServerInfo {
+      public_key_post_quantum: fingerprint.clone(),
+      ..info
+    };
+    let pinned = format!("pinned.{fingerprint}");
+    assert_eq!(shown_public_key(None, &info), Some(pinned.clone()));
+    assert_eq!(
+      shown_public_key(Some(pinned.clone()), &info),
+      Some(pinned)
+    );
   }
 
   /// D-K7: the Servers which have a key: as their key, or as the
@@ -1434,6 +2159,115 @@ mod tests {
     assert_eq!(
       stored().await,
       (String::from("current"), String::new())
+    );
+    db.drop().await.unwrap();
+  }
+
+  /// On a real MongoDB: the next key of a rotation is stored only
+  /// while the Server has the keys the rotation read. A key it
+  /// doesn't have is found whether its field is empty or missing (a
+  /// Server stored before v2.4 has none of the newer fields).
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn the_next_key_is_stored_on_the_keys_read_on_mongodb() {
+    let db = crate::helpers::index_use::live_database(
+      "server_store_pending",
+    )
+    .await;
+    let client =
+      database::Client::from_database(db.clone()).await.unwrap();
+    let id = client
+      .servers
+      .insert_one(Server {
+        name: String::from("web-1"),
+        info: ServerInfo {
+          public_key: String::from("current"),
+          ..Default::default()
+        },
+        ..Default::default()
+      })
+      .await
+      .unwrap()
+      .inserted_id
+      .as_object_id()
+      .unwrap();
+    // As stored before v2.4: without the newer fields.
+    client
+      .servers
+      .update_one(
+        doc! { "_id": id },
+        doc! { "$unset": {
+          "info.public_key_post_quantum": "",
+          "info.pending_public_key": "",
+          "info.pending_public_key_post_quantum": "",
+        } },
+      )
+      .await
+      .unwrap();
+    let info = async || {
+      client
+        .servers
+        .find_one(doc! { "_id": id })
+        .await
+        .unwrap()
+        .unwrap()
+        .info
+    };
+    let store =
+      async |read: &ServerInfo, public_key: &str, pending: &str| {
+        let (filter, update) = store_pending_public_key_update(
+          id, read, public_key, pending,
+        );
+        client
+          .servers
+          .update_one(filter, update)
+          .await
+          .unwrap()
+          .matched_count
+      };
+    let (a, b) = (fp(1), fp(2));
+    let read = info().await;
+    assert_eq!(keys(&read), ["current", "", "", ""]);
+    // Other keys than the Server has: nothing is stored.
+    for other in [
+      ServerInfo::default(),
+      ServerInfo {
+        public_key: String::from("other"),
+        ..Default::default()
+      },
+      ServerInfo {
+        public_key_post_quantum: a.clone(),
+        ..read.clone()
+      },
+      ServerInfo {
+        pending_public_key: String::from("earlier"),
+        ..read.clone()
+      },
+      ServerInfo {
+        pending_public_key_post_quantum: b.clone(),
+        ..read.clone()
+      },
+    ] {
+      assert_eq!(store(&other, "current", "next").await, 0);
+      assert_eq!(keys(&info().await), ["current", "", "", ""]);
+    }
+    // The keys it has, the missing fields found as no key.
+    let (current, next) =
+      (format!("current.{a}"), format!("next.{b}"));
+    assert_eq!(store(&read, &current, &next).await, 1);
+    let stored = info().await;
+    assert_eq!(
+      keys(&stored),
+      ["current", a.as_str(), "next", b.as_str()]
+    );
+    // Stored again by a rotation which is run again: found, though
+    // nothing changes.
+    assert_eq!(store(&stored, &current, &next).await, 1);
+    // The keys as they were read before are no longer found.
+    assert_eq!(store(&read, "current", "newer").await, 0);
+    assert_eq!(
+      keys(&info().await),
+      ["current", a.as_str(), "next", b.as_str()]
     );
     db.drop().await.unwrap();
   }
