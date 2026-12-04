@@ -38,8 +38,13 @@ import {
 
 export * as MoghAuth from "mogh_auth_client";
 export * as Types from "./types.js";
-export { generateSigningKey, signingKeys } from "mogh_auth_client";
-export type { SigningKeys } from "mogh_auth_client";
+export {
+  generateSigningKey,
+  hybridPublicKey,
+  postQuantumSignaturesSupported,
+  signingKeys,
+} from "mogh_auth_client";
+export type { SignatureScheme, SigningKeys } from "mogh_auth_client";
 
 export type {
   ExecuteResponses,
@@ -160,8 +165,18 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  *   its `extra_hosts`), `auth.manage` and the terminal executions
  *   included, and the key itself is never sent. A request Core
  *   refused for its timestamp (a slow connect, clocks apart) is sent
- *   once more, signed anew. Signing uses WebCrypto: node 22 or later,
- *   Deno, Bun. `subscribe_to_update_websocket` logs the socket in by
+ *   once more, signed anew. Signing uses WebCrypto (node 22 or later,
+ *   Deno, Bun). Where the runtime's WebCrypto has ML-DSA-65
+ *   (`postQuantumSignaturesSupported`: eg. node 24.7 or later built
+ *   with OpenSSL 3.5 or later, Deno 2.9), a request is signed with both
+ *   keys of the private key, the Ed25519 key and the post-quantum
+ *   (ML-DSA-65) key derived from it: six headers, about 7 KB. Elsewhere
+ *   with the Ed25519 key alone, which Core refuses (`401`, "A
+ *   post-quantum signature is required") for a key which is enrolled:
+ *   one which signed with both keys before, or was registered with the
+ *   fingerprint of its post-quantum key (Core's
+ *   `signing_key_post_quantum_signatures`).
+ *   `subscribe_to_update_websocket` logs the socket in by
  *   its signed upgrade, which needs a `WebSocket` sending the headers
  *   it is given (node's does, a browser's can't: the subscription
  *   rejects there); `get_update_websocket` and `connect_terminal` take
@@ -244,7 +259,10 @@ export function KomodoClient(url: string, options: InitOptions) {
   /**
    * Rejects with a [RequestError]. Sent by mogh_auth_client's
    * `fetchJsonWithCredential`, as the terminal executions are: signed
-   * with a signing key (`state.sign`), otherwise with the jwt / api key
+   * with a signing key (`state.sign`: with both keys where the runtime
+   * has ML-DSA-65, with the Ed25519 key alone otherwise, see
+   * [InitOptions]; a refusal of the Ed25519 key alone says why in the
+   * first line of its `trace`), otherwise with the jwt / api key
    * headers and `credentials: "include"`. A request with a credential
    * (a jwt, an api key or a signature) follows no redirect: the
    * credential or the body would go along to wherever it points.
@@ -453,7 +471,11 @@ export function KomodoClient(url: string, options: InitOptions) {
    * The update websocket, opened: with a signing key, its upgrade is
    * signed (node's `WebSocket` sends the headers it is given, as the
    * Rust client's does), and Core logs the socket in from it, no login
-   * message. Otherwise the first message logs in
+   * message. Signed as the requests are: with both keys where the
+   * runtime has ML-DSA-65 (six headers, about 7 KB, which a proxy in
+   * front of Core has to let through), with the Ed25519 key alone
+   * otherwise, which Core refuses before the switch for an enrolled
+   * key. Otherwise the first message logs in
    * ([attach_update_handlers]).
    */
   const open_update_websocket = async (): Promise<WebSocket> => {

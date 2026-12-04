@@ -1432,6 +1432,15 @@ export type DeleteImageRegistryAccountResponse = ImageRegistryAccount;
 export interface OnboardingKey {
 	/** Unique public key associated the creation private key. */
 	public_key: string;
+	/**
+	 * The fingerprint of the post-quantum (ML-DSA-65) key of the
+	 * private key, when it has one: a key Komodo generated from v2.4
+	 * on, or a chosen PKCS#8 key which carries one (`km key gen`).
+	 * A login with the onboarding key has to prove it too, which
+	 * takes Periphery v2.4 or newer. Empty for a key without one:
+	 * the X25519 key alone is accepted.
+	 */
+	post_quantum?: string;
 	/** Disable the onboarding key when not in use. */
 	enabled?: boolean;
 	/** Expiry of key, or 0 if never expires */
@@ -2268,8 +2277,9 @@ export interface PeripheryInformation {
 	/** The Periphery version. */
 	version: string;
 	/**
-	 * The public key of Periphery, as it reports it (its claim). The
-	 * key it logged in with is the Server list item's `public_key`.
+	 * The public key of Periphery, as it reports it (its claim): the
+	 * X25519 key alone. The key it logged in with is the Server list
+	 * item's `public_key`.
 	 */
 	public_key: string;
 	/** Whether terminals are disabled on this Periphery server */
@@ -2737,7 +2747,9 @@ export interface ServerInfo {
 	/**
 	 * If a Periphery fails to authenticate to Core
 	 * for a disconnected server with invalid Periphery public key,
-	 * it will be stored here to accept the connection later on.
+	 * it will be stored here to accept the connection later on:
+	 * the key it proved to hold, followed by a `.` and the
+	 * fingerprint of its post-quantum key when it proved one.
 	 */
 	attempted_public_key?: string;
 	/**
@@ -2750,6 +2762,16 @@ export interface ServerInfo {
 	 */
 	public_key?: string;
 	/**
+	 * The fingerprint of the post-quantum (ML-DSA-65) key pinned
+	 * with `public_key`: Periphery has to prove both to log in, so
+	 * its X25519 private key alone (computed from the public key by
+	 * a quantum computer some day) logs nobody in. Pinned the first
+	 * time the Periphery proves one (v2.4 or newer), or set with the
+	 * key (`<public key>.<fingerprint>`). Empty while none is pinned:
+	 * the X25519 key alone is accepted.
+	 */
+	public_key_post_quantum?: string;
+	/**
 	 * The next public key of a Periphery key rotation in progress
 	 * (RotateServerKeys, RotateAllServerKeys), accepted as well as
 	 * `public_key`: Periphery switches to it after Core stored it, so
@@ -2759,6 +2781,12 @@ export interface ServerInfo {
 	 * rotation in progress.
 	 */
 	pending_public_key?: string;
+	/**
+	 * The fingerprint of the post-quantum key pinned with
+	 * `pending_public_key` (see `public_key_post_quantum`), as
+	 * Periphery named it when it began the rotation.
+	 */
+	pending_public_key_post_quantum?: string;
 }
 
 export type Server = Resource<ServerConfig, ServerInfo>;
@@ -6068,11 +6096,16 @@ export interface ServerListItemInfo {
 	 * The Periphery public key the Server's connection logged in
 	 * with (the key Periphery proved it holds), else the one pinned on
 	 * the Server. Never the key Periphery reports of itself.
+	 * 
+	 * Followed by a `.` and the fingerprint of Periphery's
+	 * post-quantum (ML-DSA-65) key when it proved one (Periphery from
+	 * v2.4 on), or one is pinned: `<public key>.<fingerprint>`.
 	 */
 	public_key?: string;
 	/**
 	 * If a Periphery fails to authenticate to Core with invalid Periphery public key,
-	 * it will be stored here to accept the connection later on.
+	 * it will be stored here to accept the connection later on. In
+	 * the form of `public_key`: what the Periphery proved to hold.
 	 */
 	attempted_public_key?: string;
 	/**
@@ -6095,6 +6128,13 @@ export type ListServersResponse = ServerListItem[];
  * `X-API-HOST` / `X-API-TIMESTAMP` / `X-API-NONCE` /
  * `X-API-SIGNATURE`); Core keeps the public key only, verifies the
  * signature with it, and recognizes the signer by it.
+ * 
+ * The private key also has an ML-DSA-65 (post-quantum) key, derived
+ * from it, which clients sign with too (`X-API-PQ-PUBLIC-KEY`, and
+ * both signatures in `X-API-SIGNATURE`). Once Core keeps that key's
+ * fingerprint ([SigningKey::post_quantum]) the key is enrolled, and
+ * Core's `signing_key_post_quantum_signatures` says whether a
+ * request signed with the Ed25519 key alone is still taken.
  * 
  * Like an api key, a signing key carries the full permissions of
  * its user, and can expire and be limited to source ips.
@@ -6132,6 +6172,19 @@ export interface SigningKey {
 	 * Empty (the default) means all ips are allowed.
 	 */
 	cidr_whitelist?: string[];
+	/**
+	 * The fingerprint of the post-quantum (ML-DSA-65) key which goes
+	 * with the public key (the base64 sha256 of its spki der, 44
+	 * characters): the key is enrolled, its requests have to be signed
+	 * with that key too (unless `signing_key_post_quantum_signatures`
+	 * is `optional`), and a request signed with another post-quantum
+	 * key is refused. Set when the key is registered as
+	 * `<public key>.<fingerprint>`, or by its first request signed
+	 * with both keys, and never changed after: to take it back, delete
+	 * the key and create it again. `None` for a key which is not
+	 * enrolled.
+	 */
+	post_quantum?: string;
 }
 
 export type ListSigningKeysForServiceUserResponse = SigningKey[];
@@ -6667,6 +6720,10 @@ export interface AwsBuilderConfig {
 	/**
 	 * An expected public key associated with Periphery private key.
 	 * If empty, doesn't validate Periphery public key.
+	 * 
+	 * Given as Periphery logs it at startup: with the fingerprint of
+	 * its post-quantum key behind it (`<public key>.<fingerprint>`),
+	 * Periphery has to prove both.
 	 */
 	periphery_public_key?: string;
 	/** Whether to validate the Periphery tls certificates. */
@@ -7672,8 +7729,9 @@ export interface CopyServer {
 	/** The id of the server to copy. */
 	id: string;
 	/**
-	 * Initial public key to assign to Server. A key another Server
-	 * has already is refused (`409`).
+	 * Initial public key to assign to Server, as
+	 * [CreateServer]'s. A key another Server has already is refused
+	 * (`409`).
 	 */
 	public_key?: string;
 }
@@ -7917,6 +7975,11 @@ export interface CreateServer {
 	 * has already is refused (`409`): a Periphery is the identity of
 	 * one Server. Without one, the key of the Server's first login is
 	 * pinned.
+	 * 
+	 * Given as Periphery logs it at startup, `<public key>` or
+	 * `<public key>.<fingerprint>`: with the fingerprint of its
+	 * post-quantum key, the Server's logins have to prove both from
+	 * the first one.
 	 */
 	public_key?: string;
 }
@@ -7957,8 +8020,14 @@ export interface CreateSigningKeyForServiceUser {
 	cidr_whitelist?: string[];
 	/**
 	 * Optionally provide a pre-existing public key: an Ed25519
-	 * key (spki, base64 or pem). Otherwise, a private key will be
-	 * generated and returned in the response.
+	 * key (spki, base64 or pem), alone or followed by `.` and the
+	 * fingerprint of its post-quantum key
+	 * (`<public key>.<fingerprint>`), which enrolls the key from the
+	 * start (see Core's `signing_key_post_quantum_signatures`).
+	 * Otherwise, a private key will be generated and returned in the
+	 * response. Core's `signing_key_post_quantum_signatures =
+	 * "required"` refuses a public key without its fingerprint (`400`),
+	 * and stores a generated key enrolled.
 	 */
 	public_key?: string;
 }
@@ -8246,7 +8315,10 @@ export interface DeleteServer {
  * Response: [NoData].
  */
 export interface DeleteSigningKeyForServiceUser {
-	/** The public key of the signing key to delete. */
+	/**
+	 * The public key of the signing key to delete, as listed, or
+	 * with the fingerprint of its post-quantum key.
+	 */
 	public_key: string;
 }
 
@@ -8931,7 +9003,14 @@ export interface GetCoreInfoResponse {
 	enable_fancy_toml: boolean;
 	/** TZ identifier Core is using, if manually set. */
 	timezone: string;
-	/** Public key for Core / Periphery authentication. */
+	/**
+	 * Public key for Core / Periphery authentication, followed by a
+	 * `.` and the fingerprint of Core's post-quantum (ML-DSA-65) key
+	 * when its private key has one: `<public key>.<fingerprint>`. A
+	 * Periphery pinning this form requires both from Core's first
+	 * login. For a Periphery before v2.4, give it the part before
+	 * the `.`.
+	 */
 	public_key: string;
 	/** Default pagination limit for the UI to use. */
 	default_pagination_limit: U64;
@@ -12805,13 +12884,41 @@ export interface UpdateServer {
  * Server has already (as its key, or the next key of its rotation)
  * is refused (`409`): a Periphery is the identity of one Server. The
  * other Server is named only to a user who can read it.
+ * 
+ * A key given with a fingerprint (`<public key>.<fingerprint>`)
+ * pins that post-quantum key with it, in place of the one pinned
+ * before. One which the Core config's `periphery_public_keys` give
+ * with other fingerprints is refused (`400`).
+ * 
+ * A key the Server has, given alone, keeps the post-quantum key
+ * pinned with it: only `remove_post_quantum` removes it, and the
+ * next one the Periphery proves is pinned then. Any other key given
+ * alone replaces the Server's key and its post-quantum key. So
+ * saving the Server's `attempted_public_key` accepts a Periphery
+ * which was refused for its post-quantum key, with
+ * `remove_post_quantum` when it proved none (eg. its key file
+ * replaced by one from before v2.4).
+ * 
+ * The Update tells what became of the post-quantum key. A
+ * connection of the Server which logged in with a key it no longer
+ * accepts is closed.
  * Response: [Update]
  */
 export interface UpdateServerPublicKey {
 	/** Server Id or name */
 	server: string;
-	/** Spki base64 public key */
+	/**
+	 * Spki base64 public key (or pem), alone or followed by a `.`
+	 * and the fingerprint of the post-quantum key: as Periphery logs
+	 * it at startup, and as the Server shows its keys.
+	 */
 	public_key: string;
+	/**
+	 * Remove the post-quantum key pinned with `public_key`, when the
+	 * key is given without a fingerprint. Without this it is kept, so
+	 * saving a key again never removes it unnoticed.
+	 */
+	remove_post_quantum?: boolean;
 }
 
 /**
@@ -12848,7 +12955,7 @@ export interface UpdateServiceUserDescription {
 export interface UpdateSigningKey {
 	/**
 	 * The signing key to update (its `public_key`, base64 spki der
-	 * as listed).
+	 * as listed, or with the fingerprint of its post-quantum key).
 	 */
 	public_key: string;
 	/**
@@ -13003,6 +13110,10 @@ export interface UrlBuilderConfig {
 	/**
 	 * An expected public key associated with Periphery private key.
 	 * If empty, doesn't validate Periphery public key.
+	 * 
+	 * Given as Periphery logs it at startup: with the fingerprint of
+	 * its post-quantum key behind it (`<public key>.<fingerprint>`),
+	 * Periphery has to prove both.
 	 */
 	periphery_public_key?: string;
 	/** Whether to validate the Periphery tls certificates. */

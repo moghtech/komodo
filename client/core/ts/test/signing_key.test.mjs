@@ -8,9 +8,20 @@ import {
   KomodoClient,
   MoghAuth,
   generateSigningKey,
+  hybridPublicKey,
+  postQuantumSignaturesSupported,
+  signingKeys,
 } from "../dist/lib.js";
 
-const { privateKey, publicKey } = await generateSigningKey();
+const { privateKey, publicKey, postQuantumFingerprint } =
+  await generateSigningKey();
+
+/**
+ * How the client signs here: with both keys (`hybrid`) where the
+ * runtime's WebCrypto has ML-DSA-65, with the Ed25519 key alone
+ * otherwise.
+ */
+const SCHEME = (await postQuantumSignaturesSupported()) ? "hybrid" : "ed25519";
 
 /**
  * A local http server answering requests with `handle` and websocket
@@ -34,6 +45,7 @@ async function server(handle, upgrade) {
         headers: req.headers,
         body,
         verified: await verified(req, body),
+        scheme: schemeOf(req),
       });
       handle(req, res);
     });
@@ -45,6 +57,7 @@ async function server(handle, upgrade) {
       url: req.url,
       headers: req.headers,
       verified: await verified(req, ""),
+      scheme: schemeOf(req),
       frames: [],
     };
     upgrades.push(record);
@@ -74,28 +87,75 @@ async function server(handle, upgrade) {
   };
 }
 
+/**
+ * Whether the signature of a request verifies as Core verifies one,
+ * with node:crypto rather than the client. With `X-API-PQ-PUBLIC-KEY`
+ * (signed with both keys): the Ed25519 half and the ML-DSA-65 half of
+ * the signature, both over the hybrid message, which names the public
+ * key and the fingerprint of the ML-DSA-65 key. Without: the Ed25519
+ * signature over the message of the Ed25519 key alone.
+ */
 async function verified(req, body) {
   const { headers } = req;
   if (!headers["x-api-signature"]) return false;
-  const message = await MoghAuth.signedMessage({
+  const request = {
     host: headers["x-api-host"],
     method: req.method,
     pathAndQuery: req.url,
     timestamp: Number(headers["x-api-timestamp"]),
     nonce: headers["x-api-nonce"],
     body,
-  });
+  };
+  const publicKey = headers["x-api-public-key"];
+  const signature = Buffer.from(headers["x-api-signature"], "base64");
+  const postQuantum = headers["x-api-pq-public-key"];
+  if (postQuantum === undefined) {
+    return verifies(
+      publicKey,
+      await MoghAuth.signedMessage(request),
+      signature,
+    );
+  }
+  const message = await MoghAuth.hybridSignedMessage(
+    request,
+    publicKey,
+    fingerprintOf(postQuantum),
+  );
+  return (
+    signature.length === 64 + 3309 &&
+    verifies(publicKey, message, signature.subarray(0, 64)) &&
+    verifies(postQuantum, message, signature.subarray(64))
+  );
+}
+
+/** Whether `signature` is `publicKey`'s (base64 spki) over `message`. */
+function verifies(publicKey, message, signature) {
   const key = createPublicKey({
-    key: Buffer.from(headers["x-api-public-key"], "base64"),
+    key: Buffer.from(publicKey, "base64"),
     format: "der",
     type: "spki",
   });
-  return nodeVerify(
-    null,
-    Buffer.from(message),
-    key,
-    Buffer.from(headers["x-api-signature"], "base64"),
-  );
+  return nodeVerify(null, Buffer.from(message), key, signature);
+}
+
+/** The fingerprint of an ML-DSA-65 public key: base64 sha256 of its spki. */
+function fingerprintOf(postQuantumPublicKey) {
+  return createHash("sha256")
+    .update(Buffer.from(postQuantumPublicKey, "base64"))
+    .digest("base64");
+}
+
+/**
+ * How a request was signed, as Core tells: `hybrid` when it carries
+ * the ML-DSA-65 public key of the signing key (the fingerprint of the
+ * key's own), `ed25519` otherwise.
+ */
+function schemeOf(req) {
+  const postQuantum = req.headers["x-api-pq-public-key"];
+  if (postQuantum === undefined) return "ed25519";
+  return fingerprintOf(postQuantum) === postQuantumFingerprint
+    ? "hybrid"
+    : "another post-quantum key";
 }
 
 const json = (res, body, status = 200) => {
@@ -179,6 +239,7 @@ test("requests are signed as the user, the auth and terminal apis included", asy
     );
     for (const request of komodo.requests) {
       assert.ok(request.verified, request.url);
+      assert.equal(request.scheme, SCHEME, request.url);
       assert.equal(request.headers["x-api-host"], komodo.host);
       assert.equal(request.headers["x-api-public-key"], publicKey);
       assert.equal(request.headers["x-api-key"], undefined);
@@ -191,6 +252,42 @@ test("requests are signed as the user, the auth and terminal apis included", asy
       JSON.stringify({ id: "b", config: {} }),
     );
     assert.equal(komodo.requests[3].body, "");
+  } finally {
+    komodo.end();
+  }
+});
+
+test("requests are signed with both keys where the runtime has ML-DSA-65", async () => {
+  const keys = await signingKeys(privateKey);
+  if (SCHEME === "ed25519") {
+    // Signed with the Ed25519 key alone: the key has no ML-DSA-65 key
+    // here, and so no form to register it enrolled.
+    assert.equal(keys.postQuantum, undefined);
+    assert.throws(() => hybridPublicKey(keys), /ML-DSA-65/);
+    return;
+  }
+  // What Core takes to register the key enrolled.
+  assert.equal(hybridPublicKey(keys), `${publicKey}.${postQuantumFingerprint}`);
+  const komodo = await server((_req, res) => json(res, { version: "2.4.0" }));
+  try {
+    assert.equal(await signingKey(komodo.url).core_version(), "2.4.0");
+    const signature = Object.entries(komodo.requests[0].headers).filter(
+      ([name]) => name.startsWith("x-api-"),
+    );
+    assert.deepEqual(signature.map(([name]) => name).sort(), [
+      "x-api-host",
+      "x-api-nonce",
+      "x-api-pq-public-key",
+      "x-api-public-key",
+      "x-api-signature",
+      "x-api-timestamp",
+    ]);
+    // About 7 KB: `name: value\r\n` of the six.
+    const size = signature.reduce(
+      (total, [name, value]) => total + name.length + value.length + 4,
+      0,
+    );
+    assert.ok(size > 7000 && size < 8000, `${size} bytes`);
   } finally {
     komodo.end();
   }
@@ -303,6 +400,7 @@ test("the update websocket logs in by its signed upgrade", async () => {
     const [upgrade] = komodo.upgrades;
     assert.equal(upgrade.url, "/ws/update");
     assert.ok(upgrade.verified);
+    assert.equal(upgrade.scheme, SCHEME);
     assert.equal(upgrade.headers["x-api-host"], komodo.host);
     // No login message: the first frame the client sent is its close.
     assert.deepEqual(upgrade.frames.slice(0, 1), [8]);
