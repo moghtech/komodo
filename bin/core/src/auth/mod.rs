@@ -16,7 +16,7 @@ use komodo_client::entities::{
   user::{NewUserParams, User, UserConfig, admin_service_user},
 };
 use mogh_auth_client::config::{
-  ExternalLoginProvider, TrustedIssuer,
+  ExternalLoginProvider, PostQuantumSignatures, TrustedIssuer,
 };
 use mogh_auth_server::{
   AcceptedSignature, AuthImpl, CredentialChange, DynFuture, Login,
@@ -246,10 +246,14 @@ pub enum Credential {
   ApiKey { id: String, key: String, ip: IpAddr },
   /// The user on the database with this `id`, by a request signed
   /// with a signing key (its `public_key`, see [signing_key]), from
-  /// the client `ip`, as for an api key.
+  /// the client `ip`, as for an api key. `post_quantum` is the
+  /// fingerprint of the post-quantum key the request was signed with
+  /// too (`None` for the Ed25519 key alone): a connection opened with
+  /// it checks it against the key's enrollment again.
   SigningKey {
     id: String,
     public_key: String,
+    post_quantum: Option<String>,
     ip: IpAddr,
   },
   /// A running Action ([action_key]) by its `key`, which
@@ -276,7 +280,9 @@ impl Credential {
 /// user it names ([session::check], the user checks). Refused once a
 /// login token expired (its `exp`), an api key or signing key was
 /// disabled, deleted or expired, or its cidr whitelist no longer
-/// accepts the ip the connection came from ([api_key::usable]), or an
+/// accepts the ip the connection came from ([api_key::usable]), a
+/// signing key's enrollment no longer takes the signature the
+/// connection was opened with ([signing_key::usable]), or an
 /// Action's run ended (its credential dropped): an attacker holding a
 /// leaked one keeps no open shell or update stream after the owner
 /// disables or deletes the key, or narrows its whitelist to hold it
@@ -299,15 +305,28 @@ pub async fn check_credential(
         ));
       }
     }
-    Credential::SigningKey { public_key, ip, .. } => {
+    Credential::SigningKey {
+      public_key,
+      post_quantum,
+      ip,
+      ..
+    } => {
       let signing_key =
         signing_key::find_signing_key(public_key).await?;
-      if !signing_key
-        .is_some_and(|key| signing_key::usable(&key, *ip))
-      {
+      let policy =
+        KomodoAuthImpl.signing_key_post_quantum_signatures();
+      if !signing_key.is_some_and(|key| {
+        signing_key::usable(
+          &key,
+          *ip,
+          post_quantum.as_deref(),
+          policy,
+        )
+      }) {
         return Err(anyhow!(
           "The signing key was disabled or deleted, has expired, \
-          or no longer accepts this connection's ip"
+          no longer accepts this connection's ip, or was enrolled \
+          with its post-quantum key since (sign with both keys)"
         ));
       }
     }
@@ -349,11 +368,19 @@ fn unix_seconds() -> u64 {
 ///   the database ([KomodoAuthImpl::find_signing_key]), which the
 ///   auth server authenticates (`get_key_user_id`, through its
 ///   default `get_signing_key`): the key enabled and unexpired
-///   (refused uncounted otherwise, as an api key), and the key's cidr
-///   whitelist enforced against `ip`. Its signature is refused a
-///   second time ([mogh_auth_server::replay], through
+///   (refused uncounted otherwise, as an api key), the post-quantum
+///   key the request was signed with compared with the key's
+///   enrollment (`check_post_quantum_pin`, by
+///   [KomodoAuthImpl::signing_key_post_quantum_signatures]), and the
+///   key's cidr whitelist enforced against `ip`. The request is
+///   refused a second time ([mogh_auth_server::replay], through
 ///   [KomodoAuthImpl::accept_signed_request]), once the user
-///   authenticated.
+///   authenticated. Then, where it is the first one its key signed
+///   with both keys, it enrolls the key
+///   ([KomodoAuthImpl::pin_signing_key_post_quantum]): a request
+///   which is refused enrolls nothing, nor does one of a disabled
+///   user which a route answers all the same
+///   ([middleware::authenticate_session]).
 ///
 /// A jwt or database key must name the id of a user on the
 /// database ([is_credential_user_id]), never a built in admin user.
@@ -398,10 +425,15 @@ pub async fn resolve_credential(
       let id = get_key_user_id(&KomodoAuthImpl, auth, ip).await?;
       Credential::ApiKey { id, key, ip }
     }
-    RequestAuthentication::PublicKey(public_key) => {
-      let auth = RequestAuthentication::PublicKey(public_key.clone());
+    RequestAuthentication::PublicKey(signed_by) => {
+      let auth = RequestAuthentication::PublicKey(signed_by.clone());
       let id = get_key_user_id(&KomodoAuthImpl, auth, ip).await?;
-      Credential::SigningKey { id, public_key, ip }
+      Credential::SigningKey {
+        id,
+        public_key: signed_by.public_key,
+        post_quantum: signed_by.post_quantum,
+        ip,
+      }
     }
   };
   // Whichever credential named it, the user id must be one of a
@@ -1539,11 +1571,12 @@ impl AuthImpl for KomodoAuthImpl {
   // ================
 
   /// Users' signing keys sign their requests (mogh_auth's signed
-  /// requests, see [signing_key]). Each is an Ed25519 signature,
-  /// verified with the key's public key alone: Core holds nothing
-  /// which could sign for a user. A request is signed for the host of
-  /// the address the client reaches Core at, and accepted for `host`
-  /// and `extra_hosts`.
+  /// requests, see [signing_key]). Each is an Ed25519 signature, and
+  /// by default an ML-DSA-65 one of the post-quantum key derived from
+  /// the same private key, verified with the public keys alone: Core
+  /// holds nothing which could sign for a user. A request is signed
+  /// for the host of the address the client reaches Core at, and
+  /// accepted for `host` and `extra_hosts`.
   fn signing_keys_enabled(&self) -> bool {
     true
   }
@@ -1561,16 +1594,35 @@ impl AuthImpl for KomodoAuthImpl {
     core_config().signed_request_timestamp_tolerance_ms
   }
 
+  /// `signing_key_post_quantum_signatures` (default `enrolled`):
+  /// which signed requests are taken without the post-quantum
+  /// signature. The auth server's default `get_signing_key` applies
+  /// it, and so does an open websocket's check
+  /// ([signing_key::usable]).
+  fn signing_key_post_quantum_signatures(
+    &self,
+  ) -> PostQuantumSignatures {
+    // The policy a test runs its requests under.
+    #[cfg(test)]
+    if let Ok(policy) = signing_key::tests::POLICY.try_with(|p| *p) {
+      return policy;
+    }
+    core_config().signing_key_post_quantum_signatures
+  }
+
   /// A signed request whose signer authenticated, right before it is
-  /// handled: a second one with its signature is a replay, refused
-  /// (401), and one completed later than the timestamp tolerance plus
-  /// the body timeout after its timestamp is refused for its time
-  /// ([mogh_auth_server::replay], in the memory of this Core
-  /// process: right after a restart a replay can land where the
-  /// signature wasn't seen, TLS stays the primary protection). The
-  /// auth server calls this once for every signed request, on the
-  /// request apis, the auth management api and the supporter api
-  /// alike, and the websockets' signed upgrade does too.
+  /// handled: a second one of the same key, timestamp and nonce
+  /// (its `replay_key`, never its signature: whoever broke one of
+  /// the two algorithms of a hybrid signature makes that half anew)
+  /// is a replay, refused (401), and one completed later than the
+  /// timestamp tolerance plus the body timeout after its timestamp is
+  /// refused for its time ([mogh_auth_server::replay], in the memory
+  /// of this Core process: right after a restart a replay can land
+  /// where the request wasn't seen, TLS stays the primary
+  /// protection). The auth server calls this once for every signed
+  /// request, on the request apis, the auth management api and the
+  /// supporter api alike, and the websockets' signed upgrade does
+  /// too.
   fn accept_signed_request(
     &self,
     accepted: AcceptedSignature,
@@ -1583,9 +1635,11 @@ impl AuthImpl for KomodoAuthImpl {
   /// A new signing key of the user (the auth server validated the
   /// name and whitelist, and normalized the public key, an Ed25519
   /// key, or generated the pair). Unique by public key (`409`).
-  /// Workload users are refused (403) here as well as by the auth
-  /// server: they only act through the short lived tokens of their
-  /// exchanges ([check_can_make_credentials]).
+  /// Enrolled with `post_quantum` when the public key was given with
+  /// the fingerprint of its post-quantum key (and for a generated
+  /// pair under `required`). Workload users are refused (403) here as
+  /// well as by the auth server: they only act through the short
+  /// lived tokens of their exchanges ([check_can_make_credentials]).
   ///
   /// [check_can_make_credentials]: crate::helpers::user::check_can_make_credentials
   fn create_signing_key(
@@ -1593,19 +1647,47 @@ impl AuthImpl for KomodoAuthImpl {
     user_id: String,
     body: mogh_auth_client::api::manage::CreateApiKey,
     public_key: String,
+    post_quantum: Option<String>,
   ) -> DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
       let user = get_user(&user_id).await?;
       crate::helpers::user::check_can_make_credentials(&user)?;
-      signing_key::create_signing_key(user_id, body, public_key)
+      signing_key::create_signing_key(
+        user_id,
+        body,
+        public_key,
+        post_quantum,
+      )
+      .await
+      .map(|_| ())
+      .map_err(Into::into)
+    })
+  }
+
+  /// The first request of a signing key signed with both of its
+  /// keys which Core accepted (the user authenticated, no replay):
+  /// the auth server enrolls the key with the post-quantum one,
+  /// which its requests then have to be signed with too
+  /// ([signing_key::pin_post_quantum]: set only where none is
+  /// stored, in one update), and compares the fingerprint the key
+  /// has after that with the request's: of two first requests
+  /// arriving together with different post-quantum keys, one is
+  /// refused. Failing to store it fails the request
+  /// ([authentication_failed]).
+  fn pin_signing_key_post_quantum(
+    &self,
+    public_key: String,
+    fingerprint: String,
+  ) -> DynFuture<mogh_error::Result<Option<String>>> {
+    Box::pin(async move {
+      signing_key::pin_post_quantum(&public_key, &fingerprint)
         .await
-        .map(|_| ())
-        .map_err(Into::into)
+        .map_err(authentication_failed)
     })
   }
 
   /// The signing keys on the database, expired and disabled ones
-  /// included, with their enabled state
+  /// included, with their enabled state and enrollment
   /// ([stored_signing_key](signing_key::stored_signing_key)). The
   /// auth server's default `get_signing_key` authenticates the signer
   /// of a request whose signature verified with `public_key` with
@@ -1695,6 +1777,7 @@ mod tests {
         updated_at: 1,
         expires,
         cidr_whitelist: vec![String::from("10.0.0.0/8")],
+        post_quantum: None,
       })
     };
     let verified = verify_signing_key(Some(stored(true, 0))).unwrap();
@@ -1719,6 +1802,7 @@ mod tests {
     let credential = Credential::SigningKey {
       id: owner.clone(),
       public_key: String::from("MCowBQYDK2VwAyEApublic"),
+      post_quantum: None,
       ip: LOCALHOST,
     };
     assert_eq!(credential.user_id(), Some(owner.as_str()));
@@ -1754,9 +1838,12 @@ mod tests {
 
   /// Signed requests are on: the auth server reads their body and
   /// verifies the signature, within the configured tolerance (which
-  /// Core starts with), and Core refuses a signature the second time
-  /// it sees it, or once its request completed later than the
-  /// tolerance plus the 30 second body timeout after its timestamp.
+  /// Core starts with), and Core refuses a request the second time
+  /// it sees it (its key, timestamp and nonce), or once it completed
+  /// later than the tolerance plus the 30 second body timeout after
+  /// its timestamp. A copy of a hybrid request with another signature
+  /// (one half made anew by whoever broke that algorithm, or the
+  /// randomized ML-DSA-65 half signed again) is the same request.
   #[tokio::test]
   async fn signed_requests_are_accepted_once() {
     assert!(KomodoAuthImpl.signing_keys_enabled());
@@ -1771,12 +1858,19 @@ mod tests {
     let window_ms =
       KomodoAuthImpl.signing_key_timestamp_tolerance_ms() as i64
         + 30_000;
-    let signed_ago = |ago_ms: i64| AcceptedSignature {
-      public_key: String::from("MCowBQYDK2VwAyEApublic"),
-      host: String::from("komodo.example.com"),
-      timestamp: komodo_timestamp() - ago_ms,
-      nonce: String::from("0123456789abcdef0123456789abcdef"),
-      signature: format!("replay-test-{}", uuid::Uuid::new_v4()),
+    let signed_ago = |ago_ms: i64| {
+      AcceptedSignature::new(
+        "MCowBQYDK2VwAyEApublic",
+        Some(String::from(
+          "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=",
+        )),
+        "komodo.example.com",
+        komodo_timestamp() - ago_ms,
+        // What makes the request unique (the store is shared by the
+        // tests of this process).
+        uuid::Uuid::new_v4().simple().to_string(),
+        "signature",
+      )
     };
     // A slow body, within the window: accepted.
     KomodoAuthImpl
@@ -1801,11 +1895,29 @@ mod tests {
       .await
       .unwrap();
     let e = KomodoAuthImpl
-      .accept_signed_request(accepted)
+      .accept_signed_request(accepted.clone())
       .await
       .unwrap_err();
     assert_eq!(e.status, StatusCode::UNAUTHORIZED);
     assert_eq!(e.error.to_string(), "Invalid client credentials");
+    // The same request with another signature, or the Ed25519 half
+    // alone: still a replay.
+    let mut resigned = accepted.clone();
+    resigned.signature = String::from("another signature");
+    let mut classical = accepted.clone();
+    classical.post_quantum = None;
+    classical.signature = String::from("the ed25519 half");
+    for altered in [resigned, classical] {
+      let e = KomodoAuthImpl
+        .accept_signed_request(altered)
+        .await
+        .unwrap_err();
+      assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    }
+    // Another nonce is another request.
+    let mut another = accepted;
+    another.nonce = uuid::Uuid::new_v4().simple().to_string();
+    KomodoAuthImpl.accept_signed_request(another).await.unwrap();
   }
 
   /// A jwt subject or api key owner must be a database user id:
@@ -2091,13 +2203,21 @@ mod tests {
       enabled: true,
       ..Default::default()
     };
-    assert!(signing_key::usable(&key, leaked_from));
+    let usable = |key: &SigningKey, ip| {
+      signing_key::usable(
+        key,
+        ip,
+        None,
+        PostQuantumSignatures::Enrolled,
+      )
+    };
+    assert!(usable(&key, leaked_from));
     key.cidr_whitelist = vec![String::from("10.0.0.0/8")];
-    assert!(!signing_key::usable(&key, leaked_from));
-    assert!(signing_key::usable(&key, inside));
+    assert!(!usable(&key, leaked_from));
+    assert!(usable(&key, inside));
     // A whitelist which can't be parsed accepts no ip.
     key.cidr_whitelist = vec![String::from("not-a-cidr")];
-    assert!(!signing_key::usable(&key, inside));
+    assert!(!usable(&key, inside));
   }
 
   /// Two sign ups (or renames) of one username at the same time both

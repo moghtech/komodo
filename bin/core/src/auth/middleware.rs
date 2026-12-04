@@ -59,12 +59,26 @@ pub async fn authenticate_user(
 /// [authenticate_user], also giving the credential, for connections
 /// which outlive the request and check it again
 /// ([check_credential][crate::auth::check_credential]).
+///
+/// The signed request of a disabled user enrolls no signing key
+/// (`SignedBy::enroll_nothing`), also where the route answers it
+/// (`/user`): otherwise whoever holds the Ed25519 key of a disabled
+/// user's signing key enrolls it with a post-quantum key of their
+/// own, ahead of the day the user is enabled again.
 pub async fn authenticate_session(
   auth: RequestAuthentication,
   ip: IpAddr,
   listener: ApiListener,
   require_user_enabled: bool,
 ) -> mogh_error::Result<(User, Credential)> {
+  // The signer of a signed request: its clones are one request, so
+  // what is marked here, the request's acceptance reads.
+  let signed_by = match &auth {
+    RequestAuthentication::PublicKey(signed_by) => {
+      Some(signed_by.clone())
+    }
+    _ => None,
+  };
   let credential = resolve_credential(auth, ip, listener).await?;
   let user = match &credential {
     Credential::Session { id, session } => {
@@ -79,6 +93,11 @@ pub async fn authenticate_session(
     // Only resolved on the Action listener.
     Credential::Action { .. } => action_user().to_owned(),
   };
+  if !user.enabled
+    && let Some(signed_by) = &signed_by
+  {
+    signed_by.enroll_nothing();
+  }
   if require_user_enabled && !user.enabled {
     return Err(user_not_enabled());
   }
