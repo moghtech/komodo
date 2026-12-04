@@ -39,7 +39,7 @@
 ## later ones overriding earlier ones. A config file which can't be read,
 ## or doesn't parse, stops Core from starting.
 ## A path can also be a `cicada://` source, to load the file from Cicada:
-## https://mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada
+## https://docs.mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada
 ## Docs: https://komo.do/docs/setup/advanced#config-files
 
 ## Can also use JSON or YAML if preferred. You can convert here:
@@ -113,6 +113,8 @@ trusted_proxies = []
 ## would make a guessable key, and stops Core. A key file holds PEM or base64 DER, or
 ## exactly 32 raw bytes (one trailing line break allowed). A KOMODO_PRIVATE_KEY_FILE
 ## holding a shorter raw value (before v2.4 it was trimmed and zero padded) stops Core.
+## At startup, Core adds a post-quantum key to a key file which has none (the public key stays).
+## Docs: https://komo.do/docs/setup/connect-servers#post-quantum-authentication
 ## Env: KOMODO_PRIVATE_KEY or KOMODO_PRIVATE_KEY_FILE
 ## Default: file:/config/keys/core.key
 private_key = "file:/config/keys/core.key"
@@ -158,6 +160,8 @@ encryption_key = "file:/config/keys/encryption.key"
 ##
 ## Note: If used, the public key can still be overridden on individual Servers / Builders
 ##
+## A key followed by `.<fingerprint>` (as Periphery logs it from v2.4) also requires its post-quantum key.
+## Docs: https://komo.do/docs/setup/connect-servers#post-quantum-authentication
 ## Env: KOMODO_PERIPHERY_PUBLIC_KEYS (comma separated; the older KOMODO_PERIPHERY_PUBLIC_KEY works too)
 ## Default: None
 # periphery_public_keys = ["file:/config/keys/periphery.pub"]
@@ -304,6 +308,7 @@ init_admin_password = "changeme"
 ## key as PEM or base64 SPKI (`openssl genpkey -algorithm ed25519 -out komodo.key`,
 ## then `openssl pkey -in komodo.key -pubout`). The automation holding the private key
 ## (eg. `km` with KOMODO_CLI_SIGNING_KEY) then has a credential before anyone logs in.
+## As `<public key>.<fingerprint>` it is created enrolled for post-quantum signatures.
 ## The key is created with the user: a key setting Core refuses creates neither,
 ## with the reason in the log. Needs `init_admin_username`.
 ## Docs: https://komo.do/docs/ecosystem/api#signing-keys
@@ -429,6 +434,14 @@ reauthentication_window_seconds = 900
 ## Env: KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
 ## Default: 1000 (1 second)
 signed_request_timestamp_tolerance_ms = 1000
+
+## Which signed requests Core takes without the post-quantum (ML-DSA-65) signature:
+## `optional`, `enrolled` (a key which signed with both keys before, or was
+## registered with its fingerprint, must keep doing so) or `required`.
+## Docs: https://komo.do/docs/setup/advanced#post-quantum-signatures
+## Env: KOMODO_SIGNING_KEY_POST_QUANTUM_SIGNATURES
+## Default: enrolled
+signing_key_post_quantum_signatures = "enrolled"
 
 ## Every login is recorded (user, ip, login method), viewable in Settings / Login.
 ## The number of days to keep login records around, or 0 to disable pruning.

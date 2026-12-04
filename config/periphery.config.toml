@@ -37,7 +37,7 @@
 ## later ones overriding earlier ones. A config file which can't be read,
 ## or doesn't parse, stops Periphery from starting.
 ## A path can also be a `cicada://` source, to load the file from Cicada:
-## https://mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada
+## https://docs.mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada
 ## Docs: https://komo.do/docs/setup/connect-servers#passing-config-files
 
 ## You can also use JSON or YAML if preferred. You can convert here:
@@ -163,6 +163,8 @@ exclude_disk_mounts = []
 ## exactly 32 raw bytes (one trailing line break allowed). A PERIPHERY_PRIVATE_KEY_FILE
 ## holding a shorter raw value (before v2.4 it was trimmed and zero padded) stops
 ## Periphery. An inline key is never rotated.
+## At startup, Periphery adds a post-quantum key to a key file which has none (the public key stays).
+## Docs: https://komo.do/docs/setup/connect-servers#post-quantum-authentication
 ## Env: PERIPHERY_PRIVATE_KEY or PERIPHERY_PRIVATE_KEY_FILE
 ## Default: "file:${root_directory}/keys/periphery.key"
 ## The Periphery image sets PERIPHERY_PRIVATE_KEY="file:/config/keys/periphery.key" (matching
@@ -188,6 +190,8 @@ exclude_disk_mounts = []
 ## (`<file>.next`, accepted too until Core switches), then into the pin: a Core key given inline
 ## here can't be rotated (the rotation is aborted): use a `file:` pin for it, or disable this
 ## Server in Komodo for the rotation, then add Core's new key here and enable it again.
+## A key followed by `.<fingerprint>` (as Core shows it from v2.4) also requires Core's post-quantum key.
+## Docs: https://komo.do/docs/setup/connect-servers#post-quantum-authentication
 # core_public_keys = "MCowBQYDK2VuAyEATZgrjGHeF0KJUe0+n77+qAWOg3YzEzXOmQWaRgO3OGQ=, file:/path/to/key2.pub"
 
 #################
