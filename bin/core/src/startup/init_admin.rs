@@ -11,8 +11,8 @@
 //! its key would never be retried (nothing is created once a user
 //! exists). Given as `<public key>.<fingerprint>` (the fingerprint of
 //! its post-quantum key), the key is enrolled from the start, and
-//! under `signing_key_post_quantum_signatures = "required"` it has to
-//! be.
+//! under `signed_request_post_quantum_signatures = "required"` it has
+//! to be.
 
 use anyhow::Context as _;
 use komodo_client::entities::{
@@ -45,8 +45,9 @@ pub struct InitAdminSigningKey {
   /// The source ip whitelist
   /// (`init_admin_signing_key_cidr_whitelist`).
   pub cidr_whitelist: Vec<String>,
-  /// Which keys Core takes (`signing_key_post_quantum_signatures`):
-  /// under `required`, only one given with its fingerprint.
+  /// Which keys Core takes
+  /// (`signed_request_post_quantum_signatures`): under `required`,
+  /// only one given with its fingerprint.
   pub post_quantum_signatures: PostQuantumSignatures,
 }
 
@@ -81,7 +82,7 @@ impl InitAdminSigningKey {
         .init_admin_signing_key_cidr_whitelist
         .clone(),
       post_quantum_signatures: config
-        .signing_key_post_quantum_signatures,
+        .signed_request_post_quantum_signatures,
     })
   }
 
@@ -104,9 +105,9 @@ impl InitAdminSigningKey {
     {
       return Err(anyhow::anyhow!(
         "Invalid 'init_admin_signing_key': \
-        'signing_key_post_quantum_signatures' is 'required', which \
-        only takes keys registered with their post-quantum key: give \
-        the public key with its fingerprint \
+        'signed_request_post_quantum_signatures' is 'required', \
+        which only takes keys registered with their post-quantum \
+        key: give the public key with its fingerprint \
         (<public key>.<fingerprint>)"
       ));
     }
@@ -384,7 +385,7 @@ mod tests {
       key.post_quantum_signatures,
       PostQuantumSignatures::Enrolled
     );
-    config.signing_key_post_quantum_signatures =
+    config.signed_request_post_quantum_signatures =
       PostQuantumSignatures::Required;
     assert_eq!(
       InitAdminSigningKey::from_config(&config)

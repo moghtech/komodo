@@ -6016,7 +6016,7 @@ export type ListServersResponse = ServerListItem[];
  * from it, which clients sign with too (`X-API-PQ-PUBLIC-KEY`, and
  * both signatures in `X-API-SIGNATURE`). Once Core keeps that key's
  * fingerprint ([SigningKey::post_quantum]) the key is enrolled, and
- * Core's `signing_key_post_quantum_signatures` says whether a
+ * Core's `signed_request_post_quantum_signatures` says whether a
  * request signed with the Ed25519 key alone is still taken.
  *
  * Like an api key, a signing key carries the full permissions of
@@ -6059,13 +6059,13 @@ export interface SigningKey {
      * The fingerprint of the post-quantum (ML-DSA-65) key which goes
      * with the public key (the base64 sha256 of its spki der, 44
      * characters): the key is enrolled, its requests have to be signed
-     * with that key too (unless `signing_key_post_quantum_signatures`
-     * is `optional`), and a request signed with another post-quantum
-     * key is refused. Set when the key is registered as
-     * `<public key>.<fingerprint>`, or by its first request signed
-     * with both keys, and never changed after: to take it back, delete
-     * the key and create it again. `None` for a key which is not
-     * enrolled.
+     * with that key too (unless
+     * `signed_request_post_quantum_signatures` is `optional`), and a
+     * request signed with another post-quantum key is refused. Set
+     * when the key is registered as `<public key>.<fingerprint>`, or
+     * by its first request signed with both keys, and never changed
+     * after: to take it back, delete the key and create it again.
+     * `None` for a key which is not enrolled.
      */
     post_quantum?: string;
 }
@@ -7758,9 +7758,9 @@ export interface CreateSigningKeyForServiceUser {
      * key (spki, base64 or pem), alone or followed by `.` and the
      * fingerprint of its post-quantum key
      * (`<public key>.<fingerprint>`), which enrolls the key from the
-     * start (see Core's `signing_key_post_quantum_signatures`).
+     * start (see Core's `signed_request_post_quantum_signatures`).
      * Otherwise, a private key will be generated and returned in the
-     * response. Core's `signing_key_post_quantum_signatures =
+     * response. Core's `signed_request_post_quantum_signatures =
      * "required"` refuses a public key without its fingerprint (`400`),
      * and stores a generated key enrolled.
      */

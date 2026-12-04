@@ -287,7 +287,7 @@ pub struct CoreConfig {
   /// automation holds a credential before anyone logs in. Given as
   /// `<public key>.<fingerprint>` (with the fingerprint of its
   /// post-quantum key), the key is enrolled from the start, see
-  /// `signing_key_post_quantum_signatures`. The
+  /// `signed_request_post_quantum_signatures`. The
   /// private key stays with the automation, which signs its requests
   /// with it (eg. `km` with `KOMODO_CLI_SIGNING_KEY`). The key is
   /// created with the user, with `init_admin_signing_key_name`,
@@ -431,7 +431,7 @@ pub struct CoreConfig {
   /// key than the enrolled one is refused.
   /// Default: `enrolled`
   #[serde(default)]
-  pub signing_key_post_quantum_signatures: PostQuantumSignatures,
+  pub signed_request_post_quantum_signatures: PostQuantumSignatures,
 
   /// Number of days to keep login records, or 0 to disable pruning.
   /// Default: 90
@@ -1055,7 +1055,7 @@ impl Default for CoreConfig {
         default_reauthentication_window_seconds(),
       signed_request_timestamp_tolerance_ms:
         default_signed_request_timestamp_tolerance_ms(),
-      signing_key_post_quantum_signatures: Default::default(),
+      signed_request_post_quantum_signatures: Default::default(),
       keep_login_records_for_days:
         default_keep_login_records_for_days(),
       oidc: Default::default(),
@@ -1163,8 +1163,8 @@ impl CoreConfig {
         .reauthentication_window_seconds,
       signed_request_timestamp_tolerance_ms: config
         .signed_request_timestamp_tolerance_ms,
-      signing_key_post_quantum_signatures: config
-        .signing_key_post_quantum_signatures,
+      signed_request_post_quantum_signatures: config
+        .signed_request_post_quantum_signatures,
       keep_login_records_for_days: config.keep_login_records_for_days,
       internet_interface: config.internet_interface,
       resource_poll_interval: config.resource_poll_interval,
@@ -1538,16 +1538,16 @@ mod tests {
       1_000
     );
     assert_eq!(
-      sanitized.signing_key_post_quantum_signatures,
+      sanitized.signed_request_post_quantum_signatures,
       PostQuantumSignatures::Enrolled
     );
     let required = CoreConfig {
-      signing_key_post_quantum_signatures:
+      signed_request_post_quantum_signatures:
         PostQuantumSignatures::Required,
       ..Default::default()
     };
     assert_eq!(
-      required.sanitized().signing_key_post_quantum_signatures,
+      required.sanitized().signed_request_post_quantum_signatures,
       PostQuantumSignatures::Required
     );
     // A config file without them has the defaults too.
@@ -1562,7 +1562,7 @@ mod tests {
       1_000
     );
     assert_eq!(
-      from_file.signing_key_post_quantum_signatures,
+      from_file.signed_request_post_quantum_signatures,
       PostQuantumSignatures::Enrolled
     );
     // The policy is spelled in snake case.
@@ -1572,17 +1572,17 @@ mod tests {
       ("required", PostQuantumSignatures::Required),
     ] {
       let from_file: CoreConfig = serde_json::from_value(
-        serde_json::json!({ "signing_key_post_quantum_signatures": spelled }),
+        serde_json::json!({ "signed_request_post_quantum_signatures": spelled }),
       )
       .unwrap();
       assert_eq!(
-        from_file.signing_key_post_quantum_signatures,
+        from_file.signed_request_post_quantum_signatures,
         policy
       );
     }
     assert!(
       serde_json::from_value::<CoreConfig>(
-        serde_json::json!({ "signing_key_post_quantum_signatures": "always" }),
+        serde_json::json!({ "signed_request_post_quantum_signatures": "always" }),
       )
       .is_err()
     );

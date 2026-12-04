@@ -50,9 +50,9 @@ pub struct CreateSigningKeyForServiceUser {
   /// key (spki, base64 or pem), alone or followed by `.` and the
   /// fingerprint of its post-quantum key
   /// (`<public key>.<fingerprint>`), which enrolls the key from the
-  /// start (see Core's `signing_key_post_quantum_signatures`).
+  /// start (see Core's `signed_request_post_quantum_signatures`).
   /// Otherwise, a private key will be generated and returned in the
-  /// response. Core's `signing_key_post_quantum_signatures =
+  /// response. Core's `signed_request_post_quantum_signatures =
   /// "required"` refuses a public key without its fingerprint (`400`),
   /// and stores a generated key enrolled.
   #[serde(default)]

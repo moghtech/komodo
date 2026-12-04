@@ -15,8 +15,9 @@
 //! authenticated, and the request is no replay, so a request which is
 //! refused enrolls nothing). The auth server compares the
 //! post-quantum key of every request with it, by
-//! `signing_key_post_quantum_signatures` (its `check_post_quantum_pin`,
-//! which [usable] applies to the open websockets too).
+//! `signed_request_post_quantum_signatures` (its
+//! `check_post_quantum_pin`, which [usable] applies to the open
+//! websockets too).
 //!
 //! [KomodoAuthImpl]: super::KomodoAuthImpl
 
@@ -267,7 +268,7 @@ pub(crate) mod tests {
   use super::*;
 
   tokio::task_local! {
-    /// The `signing_key_post_quantum_signatures` of
+    /// The `signed_request_post_quantum_signatures` of
     /// [KomodoAuthImpl](crate::auth::KomodoAuthImpl) within a test,
     /// over the config's.
     pub(crate) static POLICY: PostQuantumSignatures;

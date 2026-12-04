@@ -175,7 +175,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  *   post-quantum signature is required") for a key which is enrolled:
  *   one which signed with both keys before, or was registered with the
  *   fingerprint of its post-quantum key (Core's
- *   `signing_key_post_quantum_signatures`).
+ *   `signed_request_post_quantum_signatures`).
  *   `subscribe_to_update_websocket` logs the socket in by
  *   its signed upgrade, which needs a `WebSocket` sending the headers
  *   it is given (node's does, a browser's can't: the subscription

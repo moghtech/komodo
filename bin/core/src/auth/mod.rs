@@ -1594,7 +1594,7 @@ impl AuthImpl for KomodoAuthImpl {
     core_config().signed_request_timestamp_tolerance_ms
   }
 
-  /// `signing_key_post_quantum_signatures` (default `enrolled`):
+  /// `signed_request_post_quantum_signatures` (default `enrolled`):
   /// which signed requests are taken without the post-quantum
   /// signature. The auth server's default `get_signing_key` applies
   /// it, and so does an open websocket's check
@@ -1607,7 +1607,7 @@ impl AuthImpl for KomodoAuthImpl {
     if let Ok(policy) = signing_key::tests::POLICY.try_with(|p| *p) {
       return policy;
     }
-    core_config().signing_key_post_quantum_signatures
+    core_config().signed_request_post_quantum_signatures
   }
 
   /// A signed request whose signer authenticated, right before it is
