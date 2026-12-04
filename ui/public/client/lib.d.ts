@@ -4,8 +4,8 @@ import { KOMODO_EXIT_CODE, TerminalCallbacks } from "./terminal.js";
 import { BatchExecutionResponseItem, ConnectTerminalQuery, ExecuteRequest, ExecuteTerminalBody, ReadRequest, Update, UpdateListItem, User, WriteRequest } from "./types.js";
 export * as MoghAuth from "./mogh_auth_client.lib.js";
 export * as Types from "./types.js";
-export { generateSigningKey, signingKeys } from "./mogh_auth_client.lib.js";
-export type { SigningKeys } from "./mogh_auth_client.lib.js";
+export { generateSigningKey, hybridPublicKey, postQuantumSignaturesSupported, signingKeys, } from "./mogh_auth_client.lib.js";
+export type { SignatureScheme, SigningKeys } from "./mogh_auth_client.lib.js";
 export type { ExecuteResponses, ReadResponses, WriteResponses, TerminalCallbacks, RequestError, };
 export { KOMODO_EXIT_CODE };
 /**
@@ -58,8 +58,18 @@ export type UpdateSubscriptionEnd = {
  *   its `extra_hosts`), `auth.manage` and the terminal executions
  *   included, and the key itself is never sent. A request Core
  *   refused for its timestamp (a slow connect, clocks apart) is sent
- *   once more, signed anew. Signing uses WebCrypto: node 22 or later,
- *   Deno, Bun. `subscribe_to_update_websocket` logs the socket in by
+ *   once more, signed anew. Signing uses WebCrypto (node 22 or later,
+ *   Deno, Bun). Where the runtime's WebCrypto has ML-DSA-65
+ *   (`postQuantumSignaturesSupported`: eg. node 24.7 or later built
+ *   with OpenSSL 3.5 or later, Deno 2.9), a request is signed with both
+ *   keys of the private key, the Ed25519 key and the post-quantum
+ *   (ML-DSA-65) key derived from it: six headers, about 7 KB. Elsewhere
+ *   with the Ed25519 key alone, which Core refuses (`401`, "A
+ *   post-quantum signature is required") for a key which is enrolled:
+ *   one which signed with both keys before, or was registered with the
+ *   fingerprint of its post-quantum key (Core's
+ *   `signing_key_post_quantum_signatures`).
+ *   `subscribe_to_update_websocket` logs the socket in by
  *   its signed upgrade, which needs a `WebSocket` sending the headers
  *   it is given (node's does, a browser's can't: the subscription
  *   rejects there); `get_update_websocket` and `connect_terminal` take

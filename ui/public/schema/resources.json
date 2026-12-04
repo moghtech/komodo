@@ -6054,7 +6054,7 @@
           ]
         },
         "periphery_public_key": {
-          "description": "An expected public key associated with Periphery private key.\nIf empty, doesn't validate Periphery public key.",
+          "description": "An expected public key associated with Periphery private key.\nIf empty, doesn't validate Periphery public key.\n\nGiven as Periphery logs it at startup: with the fingerprint of\nits post-quantum key behind it (`<public key>.<fingerprint>`),\nPeriphery has to prove both.",
           "type": [
             "string",
             "null"
@@ -6176,7 +6176,7 @@
           ]
         },
         "periphery_public_key": {
-          "description": "An expected public key associated with Periphery private key.\nIf empty, doesn't validate Periphery public key.",
+          "description": "An expected public key associated with Periphery private key.\nIf empty, doesn't validate Periphery public key.\n\nGiven as Periphery logs it at startup: with the fingerprint of\nits post-quantum key behind it (`<public key>.<fingerprint>`),\nPeriphery has to prove both.",
           "type": [
             "string",
             "null"

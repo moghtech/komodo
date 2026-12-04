@@ -178,7 +178,18 @@ export declare function refuseUrlCredentials(url: string | URL): void;
  * sent along: behind a proxy doing basic auth, pass its credentials as
  * `Authorization: Basic ...`, which the server passes over next to the
  * signature. A url with credentials (`user:password@`) is refused,
- * naming that header: `fetch` does not send one.
+ * naming that header: `fetch` does not send one. The signature's own
+ * headers among `init.headers` are dropped: the signer's replace them.
+ *
+ * Nothing is sent again with the other signature scheme: a server is
+ * upgraded before its clients. But the two refusals which say the
+ * scheme is the matter get a first line in their `trace` saying what
+ * to do: a request signed with the Ed25519 key alone which the server
+ * refuses (`401`, `POST_QUANTUM_SIGNATURE_REQUIRED`: the key is
+ * enrolled, or the server takes nothing else), and a request signed
+ * with both keys which a server before mogh_auth 12 refuses (`401
+ * X-API-SIGNATURE is not a signature (64 bytes, base64)`). The server's
+ * `error` stays as it is.
  */
 export declare function fetchSignedResponse(input: string | URL, init: RequestInit, sign: RequestSigner): Promise<Response>;
 /**

@@ -506,7 +506,20 @@ export interface CreateSigningKey {
     /**
      * Optionally provide a pre-existing public key: an Ed25519
      * key (spki, base64 or pem). Otherwise, a private key will be
-     * generated and returned in the response
+     * generated and returned in the response.
+     *
+     * Given as `<public key>.<fingerprint>` (the fingerprint of the
+     * ML-DSA-65 key which goes with the private key, as the client
+     * holding it prints the public key), the key is enrolled from the
+     * start: its requests have to carry the post-quantum signature
+     * too. Without the fingerprint it is enrolled by the first
+     * request it signs with both keys which the server accepts.
+     *
+     * A generated key's private key (the Ed25519 seed its ML-DSA-65
+     * key is derived from) travels in the response, so it is as
+     * secret as the connection which delivered it: a key which should
+     * hold against a quantum computer is made on the client and
+     * registered as `<public key>.<fingerprint>`.
      */
     public_key?: string;
 }
@@ -1149,6 +1162,41 @@ export type ManageRequest = {
     type: "DeleteSigningKey";
     params: DeleteSigningKey;
 };
+/**
+ * Which requests signed with a signing key a server takes without
+ * the post-quantum signature (see [crate::signature]): one signed
+ * with the Ed25519 key alone, which whoever finds that private key
+ * from its public key (a quantum computer) can make too.
+ *
+ * A key is enrolled once the server keeps the fingerprint of its
+ * ML-DSA-65 key: from its registration (a public key given as
+ * `<public key>.<fingerprint>`), or from the first request it
+ * signed with both keys. Whatever this says, a request signed with
+ * another ML-DSA-65 key than the one kept for its key is refused.
+ */
+export declare enum PostQuantumSignatures {
+    /**
+     * The Ed25519 signature alone is taken from every key, also an
+     * enrolled one: for a transition in which some clients of a key
+     * can't make the post-quantum signature.
+     */
+    Optional = "optional",
+    /**
+     * An enrolled key has to sign with both keys. A key which is not
+     * enrolled is taken with the Ed25519 signature alone, until its
+     * first request signed with both. The default.
+     */
+    Enrolled = "enrolled",
+    /**
+     * Only enrolled keys are taken, signing with both keys: nothing
+     * is left which the Ed25519 key alone is good for. A key which is
+     * not enrolled is refused (also where it signs with both: its
+     * first such request would enroll whichever ML-DSA-65 key came
+     * with it), and a new key is registered with its fingerprint.
+     * For once every key in use is enrolled.
+     */
+    Required = "required"
+}
 /** JSON containing either an authentication token or the required 2fa auth check. */
 export type UserIdOrTwoFactor = {
     type: "UserId";

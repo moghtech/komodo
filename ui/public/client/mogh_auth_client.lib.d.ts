@@ -7,8 +7,8 @@ export { LOGIN_TOKENS, createLoginTokens, extractUserIdFromJwt, isTokenRefusal, 
 export type { LoginToken, LoginTokensStore } from "./mogh_auth_client.tokens.js";
 export { OTHER_CREDENTIALS, credentialHeaders, credentialSigner, fetchJson, fetchJsonWithCredential, fetchResponse, fetchResponseWithCredential, fetchSignedJson, fetchSignedResponse, requestFailed, responseError, responseJson, } from "./mogh_auth_client.request.js";
 export type { ClientCredential, RequestError } from "./mogh_auth_client.request.js";
-export { API_HOST_HEADER, API_NONCE_HEADER, API_PUBLIC_KEY_HEADER, API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, SIGNED_AT_ANOTHER_TIME, SIGNED_FOR_ANOTHER_HOST, SIGNED_REQUEST_VERSION, bodySha256, checkSignedRequest, generateSigningKey, looksLikeAPath, randomNonce, requestSigner, signRequest, signedMessage, signedRequestHeaders, signedRequestHeadersForUrl, signingKeys, urlHost, urlPathAndQuery, validHost, validNonce, } from "./mogh_auth_client.signature.js";
-export type { RequestSigner, SignedRequest, SigningKeys } from "./mogh_auth_client.signature.js";
+export { API_HOST_HEADER, API_NONCE_HEADER, API_PQ_PUBLIC_KEY_HEADER, API_PUBLIC_KEY_HEADER, API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, HYBRID_SIGNED_REQUEST_VERSION, POST_QUANTUM_SIGNATURE_REQUIRED, SIGNED_AT_ANOTHER_TIME, SIGNED_FOR_ANOTHER_HOST, SIGNED_REQUEST_HEADERS, SIGNED_REQUEST_VERSION, bodySha256, checkSignedRequest, generateSigningKey, hybridPublicKey, hybridSignedMessage, looksLikeAPath, postQuantumSignaturesSupported, randomNonce, requestSigner, signRequest, signRequestHybrid, signatureScheme, signedMessage, signedRequestHeaders, signedRequestHeadersForUrl, signingKeys, urlHost, urlPathAndQuery, validHost, validNonce, } from "./mogh_auth_client.signature.js";
+export type { HybridRequestSignature, PostQuantumKey, RequestSigner, SignatureOptions, SignatureScheme, SignedRequest, SigningKeys, } from "./mogh_auth_client.signature.js";
 export type { LoginResponses, ManageResponses };
 /**
  * The error message of a manage request refused with `403` because it
