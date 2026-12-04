@@ -6,7 +6,7 @@ use komodo_client::{
     signing_key::SigningKey,
   },
 };
-use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+use mogh_pki::{EncodedKeyPair, PkiKind, pq::HybridPublicKey};
 use serde_json::json;
 
 use crate::config::cli_config;
@@ -23,14 +23,16 @@ pub async fn create(
   let expires = super::expires_at(*expires)?;
 
   // The public key of a pair kept elsewhere, read like Core reads a
-  // public key: inline (pem or base64 spki) or `file:/path`. An
+  // public key: inline (pem or base64 spki, alone or followed by
+  // `.<fingerprint>` of its post-quantum key) or `file:/path`. An
   // X25519 key (`km key gen` makes those, for Core / Periphery) is
   // refused: requests are signed with Ed25519 keys.
   let public_key = public_key
     .as_deref()
     .map(|spec| {
-      SpkiPublicKey::from_spec(PkiKind::Signature, spec).context(
-        "Invalid public key: expected an Ed25519 public key (pem or base64 spki), \
+      HybridPublicKey::from_spec(PkiKind::Signature, spec).context(
+        "Invalid public key: expected an Ed25519 public key (pem or base64 spki, \
+        optionally followed by .<post-quantum fingerprint>), \
         or `file:/path/to/key.pub`. Leave it out to generate a pair",
       )
     })
@@ -60,8 +62,10 @@ pub async fn create(
           name: name.clone().unwrap_or_default(),
           expires,
           cidr_whitelist: Default::default(),
+          // With its fingerprint when it was given with it: Core
+          // stores the key enrolled.
           public_key: public_key
-            .map(SpkiPublicKey::into_inner)
+            .map(|key| key.to_string())
             .unwrap_or_default(),
         },
       )
@@ -100,7 +104,7 @@ pub async fn create(
     println!(
       "{}",
       serde_json::to_string_pretty(&json!({
-        "public_key": signing_key.public_key,
+        "public_key": registration_string(&signing_key),
         "private_key": private_key,
       }))
       .context("Failed to serialize signing key to JSON")?
@@ -110,6 +114,19 @@ pub async fn create(
   Ok(())
 }
 
+/// The public key of the signing key as it is registered: with the
+/// fingerprint of its post-quantum key when it is enrolled
+/// (`<public key>.<fingerprint>`), which the update and delete
+/// requests also take.
+fn registration_string(signing_key: &SigningKey) -> String {
+  match &signing_key.post_quantum {
+    Some(fingerprint) => {
+      format!("{}.{fingerprint}", signing_key.public_key)
+    }
+    None => signing_key.public_key.clone(),
+  }
+}
+
 /// A new signing key of `user_id` to write to the database, and the
 /// private key of its pair when km generated it (shown once: only
 /// the public key is stored, which verifies and can't sign), made as
@@ -117,24 +134,34 @@ pub async fn create(
 /// Ed25519 pair, the public key stored as base64 spki der (the form
 /// a signed request names its signer by), with a name its rules
 /// allow ([super::api_key::validate_api_key_name]).
+///
+/// The key is enrolled with its post-quantum key (the fingerprint
+/// stored) when km generated the pair, whose private key it holds,
+/// and when the public key was given with the fingerprint: Core then
+/// takes its requests signed with both keys (as km and the clients
+/// sign), not with the Ed25519 key alone. A public key given without
+/// is enrolled by its first request signed with both.
 fn new_signing_key(
   name: String,
   user_id: String,
   expires: i64,
-  public_key: Option<SpkiPublicKey>,
+  public_key: Option<HybridPublicKey>,
 ) -> anyhow::Result<(SigningKey, Option<String>)> {
   super::api_key::validate_api_key_name(&name)?;
   let (public_key, private_key) = match public_key {
-    Some(public_key) => (public_key.into_inner(), None),
+    Some(public_key) => (public_key, None),
     None => {
       let pair = EncodedKeyPair::generate(PkiKind::Signature)
         .context("Failed to generate the signing key pair")?;
-      (pair.public.into_inner(), Some(pair.private.into_inner()))
+      let public_key = pair
+        .hybrid_public_key(PkiKind::Signature)
+        .context("Failed to derive the post-quantum key")?;
+      (public_key, Some(pair.private.into_inner()))
     }
   };
   let created_at = komodo_timestamp();
   let signing_key = SigningKey {
-    public_key,
+    public_key: public_key.public_key.into_inner(),
     user_id,
     name,
     enabled: true,
@@ -142,17 +169,24 @@ fn new_signing_key(
     updated_at: created_at,
     expires,
     cidr_whitelist: Default::default(),
+    post_quantum: public_key
+      .post_quantum
+      .map(mogh_pki::pq::PqFingerprint::into_inner),
   };
   Ok((signing_key, private_key))
 }
 
 #[cfg(test)]
 mod tests {
+  use mogh_pki::SpkiPublicKey;
+
   use super::*;
 
   /// A generated key is an Ed25519 pair whose private key signs what
   /// the stored public key verifies (as Core verifies a request
-  /// signature), the public key in the form Core stores.
+  /// signature), the public key in the form Core stores. km holds its
+  /// private key, so it is stored enrolled with the post-quantum key
+  /// derived from it, and printed with its fingerprint.
   #[test]
   fn generated_keys_sign_for_the_stored_public_key() {
     let (signing_key, private_key) = new_signing_key(
@@ -182,15 +216,30 @@ mod tests {
       &signature,
     )
     .unwrap();
+    let hybrid = pair.hybrid_public_key(PkiKind::Signature).unwrap();
+    let fingerprint = hybrid.post_quantum.clone().unwrap();
+    assert_eq!(
+      signing_key.post_quantum.as_deref(),
+      Some(fingerprint.as_str())
+    );
+    assert_eq!(fingerprint.as_str().len(), 44);
+    assert_eq!(registration_string(&signing_key), hybrid.to_string());
+    assert_eq!(
+      registration_string(&signing_key),
+      format!("{}.{fingerprint}", signing_key.public_key)
+    );
   }
 
   /// A public key brought along is stored as given (normalized to
   /// base64 spki), and no private key comes back: it never left its
-  /// owner. A pem is read, an X25519 key refused.
+  /// owner. A pem is read, an X25519 key refused. Given with the
+  /// fingerprint of its post-quantum key, it is stored enrolled;
+  /// without, it is not (its first request signed with both keys
+  /// enrolls it).
   #[test]
   fn given_public_keys_are_stored_without_a_private_key() {
     let pair = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
-    let public_key = SpkiPublicKey::from_spec(
+    let public_key = HybridPublicKey::from_spec(
       PkiKind::Signature,
       &pair.public.as_pem(),
     )
@@ -204,12 +253,48 @@ mod tests {
     .unwrap();
     assert_eq!(signing_key.public_key, pair.public.as_str());
     assert_eq!(signing_key.expires, 1_700_000_000_000);
+    assert_eq!(signing_key.post_quantum, None);
+    assert_eq!(
+      registration_string(&signing_key),
+      pair.public.as_str()
+    );
     assert!(private_key.is_none());
+
+    let hybrid = pair.hybrid_public_key(PkiKind::Signature).unwrap();
+    let (signing_key, private_key) = new_signing_key(
+      String::from("terraform"),
+      String::from("user-id"),
+      0,
+      Some(
+        HybridPublicKey::from_spec(
+          PkiKind::Signature,
+          &hybrid.to_string(),
+        )
+        .unwrap(),
+      ),
+    )
+    .unwrap();
+    assert_eq!(signing_key.public_key, pair.public.as_str());
+    assert_eq!(
+      signing_key.post_quantum.as_deref(),
+      hybrid.post_quantum.as_ref().map(|f| f.as_str())
+    );
+    assert_eq!(registration_string(&signing_key), hybrid.to_string());
+    assert!(private_key.is_none());
+
     let x25519 = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
     assert!(
-      SpkiPublicKey::from_spec(
+      HybridPublicKey::from_spec(
         PkiKind::Signature,
         x25519.public.as_str()
+      )
+      .is_err()
+    );
+    // A fingerprint which isn't one is refused.
+    assert!(
+      HybridPublicKey::from_spec(
+        PkiKind::Signature,
+        &format!("{}.nope", pair.public.as_str())
       )
       .is_err()
     );
