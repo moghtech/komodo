@@ -31,12 +31,12 @@ git = { path = "lib/git" }
 # MOGH
 slack = { version = "2.1.0", package = "slack_client_rs", default-features = false, features = ["rustls"] }
 mogh_logger = { version = "2.1.0", default-features = false }
-mogh_server = { version = "4.0.1", features = ["openapi"] }
+mogh_server = { version = "4.0.2", features = ["openapi"] }
 mogh_config = { version = "5.1.0", features = ["cicada"] }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
-mogh_auth_client = "12.0.0"
-mogh_auth_server = "12.0.0"
+mogh_auth_client = "12.1.0"
+mogh_auth_server = "12.1.0"
 mogh_secret_file = "2.0.0"
 mogh_validations = "2.0.0"
 mogh_encryption = "3.1.0"
@@ -44,15 +44,20 @@ mogh_env_parser = "1.1.0"
 mogh_rate_limit = "3.0.0"
 mogh_request_ip = "3.1.0"
 partial_derive2 = "0.5.0"
-mogh_supporter = "6.0.0"
+mogh_supporter = "7.0.0"
 mongo_indexed = "2.2.0"
 mogh_resolver = "2.0.1"
 toml_pretty = "2.0.0"
 mogh_cache = "3.0.0"
 mogh_error = "2.0.1"
-mogh_pki = "4.2.0"
+mogh_pki = "4.2.1"
 mungos = "3.9.1"
 svi = "1.2.0"
+
+# DATABASE
+# Used through mungos (keep in sync with its version), and listed for the feature
+# only: the driver's default TLS provider has no post-quantum key exchange.
+mongodb = { version = "3.9.1", default-features = false, features = ["rustls-tls-aws-lc"] }
 
 # ASYNC
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "form", "query", "rustls"] }

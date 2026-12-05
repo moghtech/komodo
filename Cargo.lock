@@ -57,9 +57,9 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.15"
+version = "0.8.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
+checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "getrandom 0.4.3",
@@ -1796,8 +1796,10 @@ dependencies = [
  "komodo_client",
  "mogh_encryption",
  "mongo_indexed",
+ "mongodb",
  "mungos",
  "regex",
+ "rustls",
  "serde_json",
  "sha2 0.11.3",
  "tokio",
@@ -3648,9 +3650,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "12.0.0"
+version = "12.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79998c46ded40c1117992724aee0b4f9b00aa2b1557f5acc4007e61059fa7228"
+checksum = "78ac7162568134b44823b20fda55a7c30dfcbc8ccfe9aad6d3c4d454e8344c93"
 dependencies = [
  "anyhow",
  "mogh_error",
@@ -3670,9 +3672,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "12.0.0"
+version = "12.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e9f5436eff9d234f79594c274c5659d7d3eafeb9350663a73938463e0a2206"
+checksum = "152a6d860f25c6472b3c39640267ab9b198cc8a1106b79111432a8806b070e64"
 dependencies = [
  "anyhow",
  "axum",
@@ -3805,9 +3807,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_pki"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f93ea221980f5e5c13ea61f6391730b46f9f11f84356a92a0478bdfe3dcff09"
+checksum = "51e6ada608a5bda0d20cfdcf6c0403a398fbb8ab03dd663e2807a4fff4e7fc54"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3889,9 +3891,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_server"
-version = "4.0.1"
+version = "4.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b699e93ef30cc51cd9c653538a60c3f2a42f5a0b92c75c8b49ae2123a23dc313"
+checksum = "8bfbbcc5164f1cecabf0a0c968457bb63ff118155b463795c1a1ff8d2a3e3daa"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3915,9 +3917,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_supporter"
-version = "6.0.0"
+version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db92eb9283a980818bbbcde8a6189c9de250e63ceb3e6d2b79d1aea4a88266e1"
+checksum = "15ff3d3b195af64c7c85f2fe3d2e44755bf870f5a13c911018db336790d7f12f"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5192,9 +5194,9 @@ dependencies = [
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.3"
+version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 
 [[package]]
 name = "rustc_version"
@@ -5775,9 +5777,9 @@ dependencies = [
 
 [[package]]
 name = "signal-hook-registry"
-version = "1.4.8"
+version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
  "errno",
  "libc",
@@ -6005,9 +6007,9 @@ dependencies = [
 
 [[package]]
 name = "sync_wrapper"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
+checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 dependencies = [
  "futures-core",
 ]
