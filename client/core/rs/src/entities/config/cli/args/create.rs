@@ -55,10 +55,28 @@ pub struct CreateSigningKey {
   /// never leaves your machine. Given as `<public key>.<fingerprint>`
   /// (with the fingerprint of its post-quantum key) the key is
   /// enrolled from the start: Komodo then only takes requests it
-  /// signs with both keys. Otherwise a pair is generated and the
-  /// private key printed once. (alias: `pub`)
+  /// signs with both keys. Without `--public-key`, km generates the
+  /// pair (enrolled unless `--enrolled false`) and prints the private
+  /// key once. (alias: `pub`)
   #[arg(long, alias = "pub", short = 'k', value_name = "PUBLIC_KEY")]
   pub public_key: Option<String>,
+  /// Whether the key pair km generates is enrolled for post-quantum
+  /// signatures: Komodo stores the fingerprint of its post-quantum
+  /// key, and then only takes requests it signs with both keys (as km
+  /// and the Rust client sign). `false` makes a key for a client
+  /// which signs with the Ed25519 key alone: Komodo takes such
+  /// requests until the first one signed with both keys enrolls the
+  /// key. Where Core's `signed_request_post_quantum_signatures` is
+  /// "required", a key which is not enrolled never authenticates. Not
+  /// with `--public-key`, whose value decides
+  /// (`<public key>.<fingerprint>` is enrolled).
+  #[arg(
+    long,
+    default_value_t = true,
+    action = clap::ArgAction::Set,
+    conflicts_with = "public_key"
+  )]
+  pub enrolled: bool,
   /// Use the Komodo API rather than direct database connection.
   /// This requires existing km credentials.
   #[arg(long, short = 'a', default_value_t = false)]

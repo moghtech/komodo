@@ -44,7 +44,7 @@ export {
   postQuantumSignaturesSupported,
   signingKeys,
 } from "mogh_auth_client";
-export type { SignatureScheme, SigningKeys } from "mogh_auth_client";
+export type { SigningKeys } from "mogh_auth_client";
 
 export type {
   ExecuteResponses,

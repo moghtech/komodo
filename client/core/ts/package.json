@@ -15,7 +15,7 @@
     "test": "tsc && node --test \"test/*.test.mjs\""
   },
   "dependencies": {
-    "mogh_auth_client": "^12.0.0"
+    "mogh_auth_client": "^12.1.0"
   },
   "devDependencies": {
     "typescript": "^7.0.2"
