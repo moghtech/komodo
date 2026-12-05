@@ -208,6 +208,7 @@ fn load_config_files(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::test_dir::test_dir;
 
   /// The config template (config/periphery.config.toml, copied to
   /// eg. /config/periphery.config.toml) holds no key Periphery
@@ -216,12 +217,7 @@ mod tests {
   /// value.
   #[test]
   fn config_file_keys_periphery_does_not_take_are_reported() {
-    let dir = std::env::temp_dir().join(format!(
-      "komodo_periphery_unknown_keys_{}",
-      std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = test_dir("config_unknown_keys");
     let file = dir.join("periphery.config.toml");
     let args = CliArgs::parse_from(["periphery"]);
     let load = || {
@@ -266,7 +262,6 @@ mod tests {
         .iter()
         .all(|key| !key.to_string().contains("hunter2"))
     );
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// mogh_pki's key subcommands say nothing of what the keys are
@@ -322,13 +317,10 @@ mod tests {
     let e = format!("{e:#} | {e:?}");
     assert!(e.contains("isn't taken on the command line"), "{e}");
     assert!(!e.contains(keys.private.as_str()), "{e}");
-    let file = std::env::temp_dir().join(format!(
-      "periphery-key-compute-{}.key",
-      std::process::id()
-    ));
+    let dir = test_dir("config_key_compute");
+    let file = dir.join("periphery.key");
     std::fs::write(&file, keys.private.as_str()).unwrap();
     compute(&format!("file:{}", file.display())).await.unwrap();
-    let _ = std::fs::remove_file(&file);
   }
 
   /// The loader redacts values from parse errors, as they may be
@@ -404,11 +396,7 @@ mod tests {
   /// file, never a value in it.
   #[test]
   fn a_periphery_config_file_which_does_not_parse_fails_the_load() {
-    let dir = std::env::temp_dir().join(format!(
-      "komodo_periphery_config_test_{}",
-      std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = test_dir("config_does_not_parse");
     let file = dir.join("periphery.config.toml");
     let args = CliArgs::parse_from(["periphery"]);
     let loader = loader_env()
@@ -430,7 +418,7 @@ mod tests {
       let paths = if keyword.is_empty() {
         [file.as_path()]
       } else {
-        [dir.as_path()]
+        [&*dir]
       };
       std::fs::write(
         &file,
@@ -444,6 +432,5 @@ mod tests {
       assert!(e.contains(&file.display().to_string()), "{e}");
       assert!(!e.contains("hunter2"), "{e}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
   }
 }

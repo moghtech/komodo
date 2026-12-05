@@ -23,9 +23,9 @@ use transport::{
 use crate::{
   api::{Args, PeripheryRequest},
   config::periphery_config,
-  state::{
-    CoreKeyVerdict, CorePublicKeys, PostQuantumPin, core_public_keys,
-    periphery_keys,
+  keys::{
+    CoreKeyVerdict, CorePublicKeys, core_public_keys, periphery_keys,
+    post_quantum::PostQuantumPin,
   },
 };
 
@@ -104,14 +104,13 @@ fn post_quantum_key_not_proved(
       "it proved none (a Core before v2.4, or one whose private key lost its post-quantum key)",
     ),
   };
-  let fix = if pinned.given {
-    String::from(
-      "If this is your Core, set the fingerprint behind its public key in 'core_public_keys' (PERIPHERY_CORE_PUBLIC_KEYS, or the key file it names) to the one Core shows (Komodo Settings page), or remove the fingerprint, and restart Periphery",
-    )
-  } else {
-    format!(
+  let fix = match &pinned.given {
+    Some(given_in) => format!(
+      "If this is your Core, set the fingerprint behind its public key in {given_in} to the one Core shows (Komodo Settings page), or remove the fingerprint, and restart Periphery"
+    ),
+    None => format!(
       "If this is your Core, remove the line of its public key from {pins:?} on the Periphery host and restart Periphery: it pins the post-quantum key Core proves next"
-    )
+    ),
   };
   anyhow!(
     "Core proved the public key {}, which this Periphery trusts, but not the post-quantum key pinned with it ({}): {got}",
@@ -386,6 +385,7 @@ mod tests {
   use uuid::Uuid;
 
   use super::*;
+  use crate::test_dir::test_dir;
 
   fn error(json: &str) -> String {
     let e =
@@ -447,6 +447,62 @@ mod tests {
     );
   }
 
+  /// A Core which proves its public key without the post-quantum key
+  /// pinned with it is refused with the place that one is pinned in,
+  /// where the operator can change it: the Core public key file (also
+  /// the default one, with 'core_public_keys' unset), the config, or
+  /// the file Periphery records these keys in.
+  #[tokio::test]
+  async fn a_refused_post_quantum_key_names_where_it_is_pinned() {
+    use komodo_client::entities::config::periphery::PeripheryConfig;
+    use mogh_pki::{EncodedKeyPair, PkiKind};
+
+    let root = test_dir("connection_pinned_in");
+    let core = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let proved = core.hybrid_public_key(PkiKind::Mutual).unwrap();
+    let default = root.join("keys/core.pub");
+    let file = root.join("keys/my-core.pub");
+    let recorded = root.join("keys/core.pq");
+    let in_config = "'core_public_keys' (PERIPHERY_CORE_PUBLIC_KEYS)";
+    for (core_public_keys, pinned_in) in [
+      (None, format!("{default:?}")),
+      (
+        Some(format!("file:{}", file.display())),
+        format!("{file:?}"),
+      ),
+      (Some(proved.to_string()), in_config.to_string()),
+      (Some(core.public.to_string()), format!("{recorded:?}")),
+    ] {
+      let _ = std::fs::remove_dir_all(&root);
+      std::fs::create_dir_all(root.join("keys")).unwrap();
+      for file in [&default, &file] {
+        std::fs::write(file, proved.to_string()).unwrap();
+      }
+      let config: &'static PeripheryConfig =
+        Box::leak(Box::new(PeripheryConfig {
+          root_directory: root.to_path_buf(),
+          core_addresses: vec![String::from(
+            "wss://komodo.example.com",
+          )],
+          core_public_keys: core_public_keys.map(|key| vec![key]),
+          ..Default::default()
+        }));
+      let keys = CorePublicKeys::try_new(config).ok().unwrap();
+      (&keys).validate(proved.clone()).await.unwrap();
+      let e =
+        (&keys).validate(proved.to_classical()).await.unwrap_err();
+      let e = format!("{e:#}");
+      for place in [
+        format!("{default:?}"),
+        format!("{file:?}"),
+        in_config.to_string(),
+        format!("{recorded:?}"),
+      ] {
+        assert_eq!(e.contains(&place), place == pinned_in, "{e}");
+      }
+    }
+  }
+
   /// A Core whose key has no post-quantum key pinned yet is refused
   /// while the file these are recorded in can't be read, with an
   /// error which names the file.
@@ -456,17 +512,13 @@ mod tests {
     use komodo_client::entities::config::periphery::PeripheryConfig;
     use mogh_pki::{EncodedKeyPair, PkiKind};
 
-    let root = std::env::temp_dir().join(format!(
-      "komodo_periphery_connection_test_{}_unreadable",
-      std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = test_dir("connection_unreadable");
     std::fs::create_dir_all(root.join("keys")).unwrap();
     let core = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
     let proved = core.hybrid_public_key(PkiKind::Mutual).unwrap();
     let config: &'static PeripheryConfig =
       Box::leak(Box::new(PeripheryConfig {
-        root_directory: root.clone(),
+        root_directory: root.to_path_buf(),
         core_addresses: vec![String::from(
           "wss://komodo.example.com",
         )],
@@ -489,7 +541,5 @@ mod tests {
 
     std::fs::remove_file(&path).unwrap();
     (&keys).validate(proved).await.unwrap();
-
-    let _ = std::fs::remove_dir_all(&root);
   }
 }

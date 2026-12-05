@@ -6,7 +6,7 @@ use tracing::Instrument;
 
 use crate::{
   config::periphery_args,
-  state::{core_public_keys, periphery_keys},
+  keys::{core_public_keys, periphery_keys},
 };
 
 #[macro_use]
@@ -19,10 +19,13 @@ mod deploy;
 mod docker;
 mod health;
 mod helpers;
+mod keys;
 mod stack;
 mod state;
 mod stats;
 mod terminal;
+#[cfg(test)]
+mod test_dir;
 
 async fn app() -> anyhow::Result<()> {
   let config = config::periphery_config();
@@ -44,10 +47,10 @@ async fn app() -> anyhow::Result<()> {
     // Init + log public key. Will crash if invalid private key here.
     let keys = periphery_keys();
     // A key file from before v2.4 gets its post-quantum key.
-    state::add_post_quantum_key(keys);
+    keys::add_post_quantum_key(keys);
     // With the fingerprint of the post-quantum key behind it: the
     // form Core shows for the Server once it pinned both.
-    match state::hybrid_public_key(&keys.load()) {
+    match keys::hybrid_public_key(&keys.load()) {
       Ok(public_key) => info!("Public Key: {public_key}"),
       Err(e) => {
         warn!("{e:#}");

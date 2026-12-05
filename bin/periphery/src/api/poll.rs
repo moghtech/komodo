@@ -13,9 +13,8 @@ use tokio::sync::RwLock;
 use crate::{
   config::periphery_config,
   docker::{DockerClient, compose::list_compose_projects},
-  state::{
-    docker_client, host_public_ip, periphery_keys, stats_client,
-  },
+  keys::periphery_keys,
+  state::{docker_client, host_public_ip, stats_client},
   stats::StatsClient,
 };
 

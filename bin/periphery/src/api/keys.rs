@@ -19,8 +19,9 @@ use periphery_client::api::keys::{
 
 use crate::{
   config::periphery_config,
-  state::{
-    core_public_keys, hybrid_public_key, periphery_keys, rotation_pin,
+  keys::{
+    core_public_keys, hybrid_public_key, periphery_keys,
+    pins::rotation_pin,
   },
 };
 
@@ -82,11 +83,11 @@ impl Resolve<crate::api::Args> for CommitPrivateKeyRotation {
 ///
 /// A key which can't be rotated is answered as such (its next key is
 /// itself), with nothing written: a key given inline, and a key file
-/// which can't be rotated where it is ([not_rotatable_key_file]: a
-/// read-only directory, a single file mount Periphery can't write).
-/// Core skips the Server then, rather than failing on it at every
-/// rotation (a key file in a read-only secret mount was a key given
-/// inline before v2.4, which was skipped).
+/// which can't be rotated where it is ([not_rotatable_key_file]: one
+/// under /run/secrets/, a read-only directory, a single file mount
+/// Periphery can't write). Core skips the Server then, rather than
+/// failing on it at every rotation (a key file in a read-only secret
+/// mount was a key given inline before v2.4, which was skipped).
 ///
 /// Both keys are answered as Core pins them ([public_key_for_core]):
 /// the next key comes with the fingerprint of its post-quantum key,
@@ -218,10 +219,15 @@ fn commit_rotation(
 }
 
 /// Why the key file at `path` (resolved) can't be rotated where it
-/// is, when that is known before anything is written: its commit
-/// failed since Periphery started ([commit_rotation]), or it is a
-/// single file mount Periphery can't write ([unwritable_mount]).
+/// is, when that is known before anything is written: it is under
+/// /run/secrets/ ([docker_secret_key_file]), its commit failed since
+/// Periphery started ([commit_rotation]), or it is a single file
+/// mount Periphery can't write ([unwritable_mount]).
 fn not_rotatable_key_file(path: &Path) -> Option<String> {
+  if let Some(reason) = docker_secret_key_file(path) {
+    log_not_rotatable(&reason);
+    return Some(reason);
+  }
   if let Some(reason) = uncommittable_key_files()
     .lock()
     .unwrap_or_else(|e| e.into_inner())
@@ -232,6 +238,35 @@ fn not_rotatable_key_file(path: &Path) -> Option<String> {
   let reason = unwritable_mount(path)?;
   log_not_rotatable(&reason);
   Some(reason)
+}
+
+/// Where Docker puts the secrets of a container: Docker Compose (the
+/// default `target` of a secret) and Swarm services.
+const DOCKER_SECRETS: &str = "/run/secrets";
+
+/// Why the key file at `path` (resolved) isn't rotated when it is
+/// under [DOCKER_SECRETS], whatever its mode and whatever mount it is
+/// on: it may be a copy of a secret. Docker Compose writes a secret
+/// given by `environment:` into the container's own files at each
+/// start of the container, with the compose file's `mode` (writable
+/// too), and root writes it either way. A rotation would go through,
+/// and the next start would bring back the previous key, which Core
+/// no longer accepts after the rotation: Core would lose this
+/// Periphery.
+///
+/// This is mogh_pki's rule from 4.2.1 (`under_docker_secrets`: the
+/// resolved path, by its components, so `/run/secrets2` is another
+/// directory), where `begin_rotation` refuses such a key file with an
+/// error. Komodo builds on mogh_pki 4.2.0, which writes it: checked
+/// here first, so the rotation is answered as not rotated with why,
+/// which Core skips, rather than failing (with 4.2.1's error too) at
+/// every daily "Rotate Server Keys".
+fn docker_secret_key_file(path: &Path) -> Option<String> {
+  path.starts_with(DOCKER_SECRETS).then(|| {
+    format!(
+      "Periphery's key file {path:?} is under {DOCKER_SECRETS}/, where Docker puts secrets, so its key isn't rotated: it may be a copy of a secret, which Docker Compose writes again at each start of the container, and that copy would bring back the previous key, which Core no longer accepts after the rotation. Rotate the secret itself (put a new private key in it, and give Core its public key in place of the previous one), or keep the key file in a directory which persists, outside {DOCKER_SECRETS}/, to rotate it"
+    )
+  })
 }
 
 /// The key files whose rotation couldn't be committed, with why, kept
@@ -395,7 +430,7 @@ impl Resolve<crate::api::Args> for RotateCorePublicKey {
     args: &crate::api::Args,
   ) -> anyhow::Result<NoData> {
     // Checked before it is pinned: a pin file which doesn't load
-    // stops a Periphery server at every start.
+    // stops Periphery at every start.
     let public_key =
       HybridPublicKey::parse(PkiKind::Mutual, &self.public_key)
         .context("Invalid Core public key")?;
@@ -519,26 +554,16 @@ impl Resolve<crate::api::Args> for AbortCorePublicKeyRotation {
 
 #[cfg(test)]
 mod tests {
-  use std::path::{Path, PathBuf};
-
-  use komodo_client::entities::config::periphery::PeripheryConfig;
-  use mogh_pki::{EncodedKeyPair, SpkiPublicKey};
-
-  use crate::state::{
-    abort_core_rotation, candidate_keys, candidate_pin,
-    commit_core_rotation, prepare_core_rotation,
+  use crate::{
+    keys::pins::tests::key,
+    test_dir::{TestDir, test_dir},
   };
 
   use super::*;
 
   /// A key pair in a key file of its own, as Periphery's default.
-  fn key_file(name: &str) -> (PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!(
-      "komodo-periphery-key-rotation-{}-{name}",
-      std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+  fn key_file(name: &str) -> (TestDir, String) {
+    let dir = test_dir(&format!("key_rotation_{name}"));
     let spec =
       format!("file:{}", dir.join("periphery.key").display());
     (dir, spec)
@@ -567,7 +592,7 @@ mod tests {
   /// a restart. The commit switches, in memory and in the key file.
   #[test]
   fn the_key_changes_only_on_the_commit() {
-    let (dir, spec) = key_file("commit");
+    let (_dir, spec) = key_file("commit");
     let keys = load(&spec);
     let current = keys.load().public.clone();
 
@@ -634,15 +659,13 @@ mod tests {
       keys.load().public.as_str(),
       classical(&next.next_public_key)
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// A Periphery restarted between the phases still holds the next
   /// key Core stored, and commits it.
   #[test]
   fn a_restart_between_the_phases_keeps_the_next_key() {
-    let (dir, spec) = key_file("restart");
+    let (_dir, spec) = key_file("restart");
     let begun = begin_rotation(&load(&spec)).unwrap();
     let restarted = load(&spec);
     assert_eq!(
@@ -654,7 +677,6 @@ mod tests {
       load(&spec).load().public.as_str(),
       classical(&begun.next_public_key)
     );
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// A private key given inline can't be rotated: its next key is
@@ -670,10 +692,6 @@ mod tests {
     commit_rotation(&keys, &begun.next_public_key).unwrap();
     assert!(commit_rotation(&keys, key().as_str()).is_err());
     assert_eq!(keys.load().public.as_str(), pair.public());
-  }
-
-  fn key() -> SpkiPublicKey {
-    EncodedKeyPair::generate(PkiKind::Mutual).unwrap().public
   }
 
   /// K-C-1: the mount points of a mountinfo, its escapes decoded (a
@@ -747,40 +765,80 @@ mod tests {
     let begun = begin_rotation(&keys).unwrap();
     assert!(begun.not_rotatable.is_none());
     assert_ne!(begun.next_public_key, begun.public_key);
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
-  /// The directory of [a_key_file_mount_which_cannot_be_written_is_not_rotated]
-  /// in its mount namespace.
+  /// The directory of a test [run_in_namespace] runs, in its mount
+  /// namespace.
   const MOUNT_TEST_DIR: &str = "KOMODO_PERIPHERY_KEY_MOUNT_TEST_DIR";
 
   /// K-C-1: a key file which is a single file mount Periphery can't
   /// write (eg. a docker secret mounted read-only into a writable
-  /// directory) isn't rotated. Runs
-  /// [key_file_mounts_in_namespace] in a new user and mount
-  /// namespace (where it can bind mount), skipped where these aren't
-  /// available.
+  /// directory) isn't rotated. Runs [key_file_mounts_in_namespace].
   #[test]
   fn a_key_file_mount_which_cannot_be_written_is_not_rotated() {
-    let dir = std::env::temp_dir().join(format!(
-      "komodo-periphery-key-mount-{}",
-      std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    run_in_namespace(
+      "api::keys::tests::key_file_mounts_in_namespace",
+    );
+  }
+
+  /// O-K-14: a key file under /run/secrets/ isn't rotated, whatever
+  /// its mode: it may be a copy of a secret, which Docker Compose
+  /// writes again at each start of the container, and that copy
+  /// would bring back the previous key, which Core no longer accepts
+  /// after the rotation. The begin answers why, and writes nothing,
+  /// so Core skips the Server. Before, the rotation went through.
+  /// Runs [key_files_under_run_secrets_in_namespace], with real files
+  /// at the real path.
+  #[test]
+  fn a_key_file_under_run_secrets_is_not_rotated() {
+    run_in_namespace(
+      "api::keys::tests::key_files_under_run_secrets_in_namespace",
+    );
+  }
+
+  /// O-K-14: mogh_pki's rule (4.2.1), on the resolved path, by its
+  /// components.
+  #[test]
+  fn key_files_under_run_secrets_are_told_by_the_path() {
+    for path in ["/run/secrets/periphery.key", "/run/secrets/a/k"] {
+      let reason = docker_secret_key_file(Path::new(path)).unwrap();
+      assert!(
+        reason.contains(&format!("{path:?} is under /run/secrets/")),
+        "{reason}"
+      );
+    }
+    for path in [
+      "/run/secrets2/periphery.key",
+      "/run/secretsx",
+      "/run/periphery.key",
+      "/config/keys/periphery.key",
+      "/etc/komodo/run/secrets/periphery.key",
+    ] {
+      assert!(
+        docker_secret_key_file(Path::new(path)).is_none(),
+        "{path}"
+      );
+    }
+  }
+
+  /// Runs the ignored test `test` (its full name) as root of a new
+  /// user and mount namespace, where it can mount, with a directory
+  /// of its own ([MOUNT_TEST_DIR]). Skipped where unshare or user
+  /// namespaces aren't available.
+  fn run_in_namespace(test: &str) {
+    let dir = test_dir("key_mount");
     let output = std::process::Command::new("unshare")
       .args(["--user", "--map-root-user", "--mount", "--"])
       .arg(std::env::current_exe().unwrap())
       .args([
         "--exact",
-        "api::keys::tests::key_file_mounts_in_namespace",
+        test,
         "--ignored",
         "--nocapture",
         "--test-threads=1",
       ])
-      .env(MOUNT_TEST_DIR, &dir)
+      .env(MOUNT_TEST_DIR, dir.as_os_str())
       .output();
-    let _ = std::fs::remove_dir_all(&dir);
     let output = match output {
       Ok(output) => output,
       Err(e) => {
@@ -893,228 +951,110 @@ mod tests {
     assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 1);
   }
 
-  fn file(path: &Path) -> String {
-    format!("file:{}", path.display())
-  }
-
-  /// The pin files are read with pki's spec rule: whitespace around
-  /// the spec or its path (a stray space in the env) is no part of
-  /// the path.
+  /// Run by [a_key_file_under_run_secrets_is_not_rotated] as root of
+  /// a mount namespace of its own, with a tmpfs over `/run` (as a
+  /// container has its own), which no other process sees:
+  /// - A key file in `/run/secrets/` (as Docker Compose copies a
+  ///   secret there: modes 0600 and 0444, also through a symlink from
+  ///   outside, and as a read-only single file mount) isn't rotated:
+  ///   the begin answers why, and nothing there changes. As root,
+  ///   each of them was writable.
+  /// - In `/run/` and in `/run/secrets2/`, the same key file rotates.
   #[test]
-  fn pin_files_are_read_like_pki_specs() {
-    let spec = [String::from(" file: /config/keys/core.pub ")];
-    assert_eq!(
-      rotation_pin(&spec, None).unwrap(),
-      PathBuf::from("/config/keys/core.pub")
-    );
-  }
-
-  /// A Periphery trusting two Cores (a pin file each): a rotation
-  /// rewrites the pin of the Core rotating, never the other one.
-  #[test]
-  fn a_rotation_rewrites_the_pin_of_the_rotating_core() {
-    let dir = std::env::temp_dir()
-      .join(format!("komodo-rotation-pin-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let (core_a, core_b) = (key(), key());
-    let (pin_a, pin_b) =
-      (dir.join("core-a.pub"), dir.join("core-b.pub"));
-    core_a.write_pem_sync(&pin_a).unwrap();
-    core_b.write_pem_sync(&pin_b).unwrap();
-    let spec = [file(&pin_a), file(&pin_b)];
-
-    assert_eq!(rotation_pin(&spec, Some(&core_b)).unwrap(), pin_b);
-    assert_eq!(rotation_pin(&spec, Some(&core_a)).unwrap(), pin_a);
-    // An older Core, which doesn't say which key it replaces.
-    assert!(rotation_pin(&spec, None).is_err());
-    assert_eq!(rotation_pin(&[file(&pin_a)], None).unwrap(), pin_a);
-    // A key no pin holds, with every pin file in place.
-    assert!(rotation_pin(&spec, Some(&key())).is_err());
-
-    // A Core pinned inline: its pin is the config's.
-    let inline = [core_a.to_string(), file(&pin_b)];
-    assert!(rotation_pin(&inline, Some(&core_a)).is_err());
-    assert_eq!(rotation_pin(&inline, Some(&core_b)).unwrap(), pin_b);
-
-    // No file holds it, and a pin file doesn't exist yet (the first
-    // Core's pin, eg. kept in memory as it couldn't be written).
-    let pending = dir.join("core.pub");
-    let spec = [file(&pin_a), file(&pending)];
-    assert_eq!(rotation_pin(&spec, Some(&core_b)).unwrap(), pending);
-
-    let _ = std::fs::remove_dir_all(&dir);
-  }
-
-  /// The Core keys a Periphery accepts with the pin files of `spec`
-  /// (as a start, or [crate::state::CorePublicKeys::refresh], reads
-  /// them): the pins, then the next keys of rotations in progress.
-  fn accepted(spec: &[String]) -> Vec<SpkiPublicKey> {
-    let mut keys = spec
-      .iter()
-      .filter_map(|entry| {
-        let path = mogh_pki::key_spec_path(entry).ok().flatten()?;
-        SpkiPublicKey::from_file(PkiKind::Mutual, path).ok()
-      })
-      .collect::<Vec<_>>();
-    keys.extend(candidate_keys(spec).into_iter().map(|(_, key)| key));
-    keys
-  }
-
-  fn pin_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-      "komodo-core-rotation-{}-{name}",
-      std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-  }
-
-  /// D-K12: Periphery's Core keys through a two phase Core key
-  /// rotation. Prepared, the current and the next key are accepted,
-  /// so a Core (re)starting on either logs in, also after a Periphery
-  /// restart (the keys are read from the files). Committed, only the
-  /// new one; aborted, only the current one. Repeating a step changes
-  /// nothing, and nothing is committed which wasn't prepared.
-  #[test]
-  fn a_core_key_rotation_prepares_then_commits_or_aborts() {
-    let dir = pin_dir("phases");
-    let pin = dir.join("core.pub");
-    let current = key();
-    current.write_pem_sync(&pin).unwrap();
-    let spec = [file(&pin)];
-    assert_eq!(accepted(&spec), std::slice::from_ref(&current));
-
-    let next = key();
-    assert_eq!(
-      prepare_core_rotation(&spec, &next, &current).unwrap(),
-      pin
-    );
-    assert_eq!(accepted(&spec), [current.clone(), next.clone()]);
-    assert_eq!(
-      std::fs::read_dir(&dir).unwrap().count(),
-      2,
-      "the pin and its next key"
-    );
-    // Prepared again (the response didn't arrive): the same.
-    prepare_core_rotation(&spec, &next, &current).unwrap();
-    assert_eq!(accepted(&spec), [current.clone(), next.clone()]);
-    // Nothing which wasn't prepared is committed.
-    assert!(commit_core_rotation(&spec, &key()).is_err());
-    assert_eq!(accepted(&spec), [current.clone(), next.clone()]);
-
-    assert!(commit_core_rotation(&spec, &next).unwrap());
-    assert_eq!(accepted(&spec), std::slice::from_ref(&next));
-    assert!(!candidate_pin(&pin).exists());
-    // Committed again (the response didn't arrive, or Core logged in
-    // with the new key first): done already.
-    assert!(!commit_core_rotation(&spec, &next).unwrap());
-    assert_eq!(accepted(&spec), std::slice::from_ref(&next));
-
-    // The next rotation, aborted: back to the key in use.
-    let aborted = key();
-    prepare_core_rotation(&spec, &aborted, &next).unwrap();
-    assert_eq!(accepted(&spec), [next.clone(), aborted.clone()]);
-    assert!(abort_core_rotation(&spec, &aborted).unwrap());
-    assert_eq!(accepted(&spec), std::slice::from_ref(&next));
-    assert!(!abort_core_rotation(&spec, &aborted).unwrap());
-    // An abort of another key leaves a prepared one alone.
-    let prepared = key();
-    prepare_core_rotation(&spec, &prepared, &next).unwrap();
-    assert!(!abort_core_rotation(&spec, &key()).unwrap());
-    assert_eq!(accepted(&spec), [next.clone(), prepared.clone()]);
-    // A later prepare replaces a next key left there.
-    let replacing = key();
-    prepare_core_rotation(&spec, &replacing, &next).unwrap();
-    assert_eq!(accepted(&spec), [next, replacing]);
-
-    let _ = std::fs::remove_dir_all(&dir);
-  }
-
-  /// D-K12: a Periphery the commit didn't reach (eg. not connected
-  /// then) still accepts the Core's new key, and the Core's next
-  /// rotation, naming that key as the one it replaces, finishes the
-  /// missed commit first.
-  #[test]
-  fn a_missed_commit_is_finished_by_the_next_rotation() {
-    let dir = pin_dir("missed");
-    let pin = dir.join("core.pub");
-    let (current, first, second) = (key(), key(), key());
-    current.write_pem_sync(&pin).unwrap();
-    let spec = [file(&pin)];
-    prepare_core_rotation(&spec, &first, &current).unwrap();
-    // Core committed `first`, the commit never arrived.
-    assert!(accepted(&spec).contains(&first));
-
-    prepare_core_rotation(&spec, &second, &first).unwrap();
-    assert_eq!(accepted(&spec), [first.clone(), second.clone()]);
-    assert_eq!(
-      SpkiPublicKey::from_file(PkiKind::Mutual, &pin).unwrap(),
-      first
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-  }
-
-  /// D-K12: a Periphery trusting two Cores: a rotation prepares,
-  /// commits and aborts beside the pin of the Core rotating, never
-  /// the other one. An inline pin can't be prepared (the rotation is
-  /// aborted, the key added in the config by hand).
-  #[test]
-  fn a_core_key_rotation_touches_the_rotating_core_only() {
-    let dir = pin_dir("two-cores");
-    let (core_a, core_b) = (key(), key());
-    let (pin_a, pin_b) =
-      (dir.join("core-a.pub"), dir.join("core-b.pub"));
-    core_a.write_pem_sync(&pin_a).unwrap();
-    core_b.write_pem_sync(&pin_b).unwrap();
-    let spec = [file(&pin_a), file(&pin_b)];
-    let next_b = key();
-    assert_eq!(
-      prepare_core_rotation(&spec, &next_b, &core_b).unwrap(),
-      pin_b
-    );
-    assert!(!candidate_pin(&pin_a).exists());
-    assert!(commit_core_rotation(&spec, &next_b).unwrap());
-    assert_eq!(accepted(&spec), [core_a.clone(), next_b.clone()]);
-
-    let inline = [core_a.to_string(), file(&pin_b)];
-    let e = prepare_core_rotation(&inline, &key(), &core_a)
-      .unwrap_err()
-      .to_string();
-    assert_eq!(candidate_keys(&inline), []);
-    // K-C-4: the ways out which work, never a new key to add while
-    // the rotation is aborted (Core keeps its key, there is none).
-    for says in [
-      "inline",
-      "<root_directory>/keys/core.pub",
-      "'file:<path>'",
-      "disable this Server",
-      "once Core has its new key",
-      "enable the Server again",
-    ] {
-      assert!(e.contains(says), "{e}");
-    }
-    assert!(!e.contains("add the new key"), "{e}");
-    let _ = std::fs::remove_dir_all(&dir);
-  }
-
-  /// The default pin, of a Periphery without 'core_public_keys'.
-  #[test]
-  fn the_default_pin_is_rotated() {
-    let outbound = PeripheryConfig {
-      core_addresses: vec![String::from("wss://komodo.example.com")],
-      root_directory: PathBuf::from("/nonexistent/komodo"),
-      ..Default::default()
+  #[ignore = "run in a mount namespace by a_key_file_under_run_secrets_is_not_rotated"]
+  fn key_files_under_run_secrets_in_namespace() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let Some(dir) = std::env::var_os(MOUNT_TEST_DIR) else {
+      eprintln!("Not in a mount namespace, skipping");
+      return;
     };
-    let spec = outbound.core_public_keys_spec().unwrap();
-    assert_eq!(
-      rotation_pin(&spec, Some(&key())).unwrap(),
-      PathBuf::from("/nonexistent/komodo/keys/core.pub")
-    );
-    assert_eq!(
-      rotation_pin(&spec, None).unwrap(),
-      PathBuf::from("/nonexistent/komodo/keys/core.pub")
-    );
+    let dir = PathBuf::from(dir);
+    mount(&["-t", "tmpfs", "tmpfs", "/run"]);
+    let secrets = Path::new(DOCKER_SECRETS);
+    std::fs::create_dir(secrets).unwrap();
+    assert_eq!(std::fs::metadata(secrets).unwrap().uid(), 0);
+    let source = dir.join("source.key");
+    load(&format!("file:{}", source.display()));
+    // The key file copied to `path` with `mode`.
+    let copy = |path: &Path, mode: u32| {
+      std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+      std::fs::copy(&source, path).unwrap();
+      std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(mode),
+      )
+      .unwrap();
+    };
+    // What a rotation could change: the files in the directory, and
+    // the key file's bytes, inode, mode and modification time.
+    let state = |path: &Path| {
+      let mut names = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+      names.sort();
+      let metadata = std::fs::metadata(path).unwrap();
+      (
+        names,
+        std::fs::read(path).unwrap(),
+        metadata.ino(),
+        metadata.mode(),
+        (metadata.mtime(), metadata.mtime_nsec()),
+      )
+    };
+    let not_rotated = |spec: &str, key_file: &Path| {
+      let before = state(key_file);
+      let keys = load(spec);
+      let current = keys.load().public.clone();
+      let begun = begin_rotation(&keys).unwrap();
+      assert_eq!(classical(&begun.public_key), current.as_str());
+      assert_eq!(begun.next_public_key, begun.public_key);
+      let reason = begun.not_rotatable.unwrap();
+      assert!(
+        reason
+          .contains(&format!("{key_file:?} is under /run/secrets/")),
+        "{reason}"
+      );
+      assert!(!keys.rotation_pending());
+      assert_eq!(keys.load().public, current);
+      assert_eq!(state(key_file), before);
+    };
+
+    let key_file = secrets.join("periphery.key");
+    let link = dir.join("link.key");
+    std::os::unix::fs::symlink(&key_file, &link).unwrap();
+    for mode in [0o600, 0o444] {
+      copy(&key_file, mode);
+      not_rotated(&format!("file:{}", key_file.display()), &key_file);
+      not_rotated(&format!("file:{}", link.display()), &key_file);
+      std::fs::remove_file(&key_file).unwrap();
+    }
+
+    // A read-only single file mount there: the same answer, as the
+    // file may be a copy all the same.
+    let mounted = secrets.join("mounted.key");
+    std::fs::write(&mounted, "").unwrap();
+    let (from, onto) =
+      (source.display().to_string(), mounted.display().to_string());
+    mount(&["--bind", &from, &onto]);
+    mount(&["-o", "remount,bind,ro", &onto]);
+    not_rotated(&format!("file:{onto}"), &mounted);
+
+    // Beside it: rotated.
+    for path in ["/run/periphery.key", "/run/secrets2/periphery.key"]
+    {
+      let path = Path::new(path);
+      copy(path, 0o600);
+      let spec = format!("file:{}", path.display());
+      let keys = load(&spec);
+      let begun = begin_rotation(&keys).unwrap();
+      assert!(begun.not_rotatable.is_none(), "{path:?}");
+      assert_ne!(begun.next_public_key, begun.public_key);
+      commit_rotation(&keys, &begun.next_public_key).unwrap();
+      assert_eq!(
+        load(&spec).load().public.as_str(),
+        classical(&begun.next_public_key)
+      );
+    }
   }
 }
