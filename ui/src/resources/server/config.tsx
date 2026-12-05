@@ -31,11 +31,9 @@ export default function ServerConfig({
   // With the post-quantum key pinned with it, as it is saved.
   const pinned = pinnedPublicKey(server?.info);
 
-  useEffect(() => {
-    if (pinned) {
-      setPublicKey(pinned);
-    }
-  }, [pinned]);
+  // Also when the key is cleared elsewhere: the field would show the
+  // old one as if it were typed here, with Save enabled.
+  useEffect(() => setPublicKey(pinned), [pinned]);
   const [update, setUpdate] = useLocalDraft<Partial<Types.ServerConfig>>({
     key: `server-${id}-update-v1`,
     defaultValue: {},

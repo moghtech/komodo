@@ -21,9 +21,16 @@ import LoginRecordsTable from "@/components/login-records/table";
 import { ICONS } from "@/lib/icons";
 
 export default function User() {
+  const userId = useParams().id as string;
+  // Keyed by the user, like the resource page: the route keeps the page
+  // mounted when it moves to another user. A dialog which is open then
+  // (eg. for a new signing key) would act on the next user.
+  return <UserInner key={userId} userId={userId} />;
+}
+
+function UserInner({ userId }: { userId: string }) {
   const adminUser = useUser().data;
   const inv = useInvalidate();
-  const userId = useParams().id as string;
   const { data: users, isPending } = useRead("ListUsers", {});
   const user = users?.find((user) => user._id?.$oid === userId);
   // The admin status, groups and whether a workload user is enabled

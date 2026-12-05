@@ -1,13 +1,15 @@
 // Run with: `npm test` (in `ui/`). The bundle tests need the client
 // built and installed (`runfile gen-client` / `npm run build-client`).
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
@@ -74,8 +76,30 @@ test("the package's own declarations import the served names", () => {
   );
 });
 
-test("the version and modules come from the installed package", () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "komodo-client-"));
+/** The folders the tests of this file made ([scratchDir]). */
+const scratchDirs = [];
+
+/** A folder of its own for the test `t` in the system's temporary
+ * folder, removed once the test ends, also when it fails (node:test
+ * runs a test's `after` hooks then too). Each run of this file left
+ * one there before. */
+function scratchDir(t, prefix) {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  scratchDirs.push(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+after(() => {
+  // A run of this file leaves none of its folders behind.
+  assert.deepEqual(
+    scratchDirs.filter((dir) => existsSync(dir)),
+    [],
+  );
+});
+
+test("the version and modules come from the installed package", (t) => {
+  const dir = scratchDir(t, "komodo-client-");
   assert.throws(() => moghAuthClientVersion(dir), /run npm install/);
   const pkg = path.join(dir, "node_modules/mogh_auth_client");
   mkdirSync(path.join(pkg, "dist"), { recursive: true });

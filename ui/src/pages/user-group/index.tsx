@@ -20,9 +20,15 @@ import SpecificPermissionsSection from "@/components/permissions/specific-sectio
 import DeleteUserGroup from "@/components/user/delete-group";
 
 export default function UserGroup() {
+  const groupId = useParams().id as string;
+  // Keyed by the group, like the resource page: an open dialog or an
+  // unsaved name belongs to the group it was opened for.
+  return <UserGroupInner key={groupId} groupId={groupId} />;
+}
+
+function UserGroupInner({ groupId }: { groupId: string }) {
   const adminUser = useUser().data;
   const inv = useInvalidate();
-  const groupId = useParams().id as string;
   const group = useRead("ListUserGroups", {}).data?.find(
     (group) => group._id?.$oid === groupId,
   );

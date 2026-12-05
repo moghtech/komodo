@@ -100,8 +100,7 @@ export default function SigningKeysSection({
           A signing key is an Ed25519 key pair. Clients (<code>km</code>, the
           Rust and TypeScript clients) sign each request with the private key
           and the post-quantum key derived from it, which are never sent; Komodo
-          keeps only the public key. Once a key is enrolled, Komodo refuses its
-          requests signed with the Ed25519 key alone.
+          keeps only the public key.
         </Text>
       }
       withBorder

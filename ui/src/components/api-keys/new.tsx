@@ -4,7 +4,13 @@ import { Button, Group, Modal, Stack, Text, TextInput } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { useState } from "react";
-import { CidrWhitelistInput, RevealOnce, useManageAuth } from "mogh_ui";
+import {
+  CidrWhitelistInput,
+  HoldOpen,
+  RevealOnce,
+  useHoldOpen,
+  useManageAuth,
+} from "mogh_ui";
 import ExpirySelect from "@/components/expiry-select";
 import { API_KEY_EXPIRY_DAYS, ExpiryDays, expiresAt } from "@/lib/expiry";
 import { keyNameError } from "@/lib/key-name";
@@ -57,6 +63,11 @@ export default function NewApiKey({ userId }: { userId?: string }) {
     }
   };
 
+  // The secret shown once must not vanish on a stray click or Escape:
+  // only its Done closes the dialog then, once the user said it is
+  // saved (RevealOnce's confirmSaved).
+  const { held, setHeld } = useHoldOpen();
+
   const close = () => {
     setName("");
     setExpires(90);
@@ -70,6 +81,9 @@ export default function NewApiKey({ userId }: { userId?: string }) {
       <Modal
         opened={opened}
         onClose={close}
+        closeOnClickOutside={!held}
+        closeOnEscape={!held}
+        withCloseButton={!held}
         title={
           <Text size="lg">
             {!created && "Create API Key" + (userId ? " for Service User" : "")}
@@ -120,23 +134,26 @@ export default function NewApiKey({ userId }: { userId?: string }) {
           )}
 
           {created && (
-            <RevealOnce
-              message={
-                <>
-                  Copy the API key and secret.{" "}
-                  <b>The secret will not be shown again.</b>
-                </>
-              }
-              values={[
-                { label: "API key", value: created.key, monospace: true },
-                {
-                  label: "API secret",
-                  value: created.secret,
-                  monospace: true,
-                },
-              ]}
-              onDone={close}
-            />
+            <HoldOpen.Provider value={setHeld}>
+              <RevealOnce
+                confirmSaved
+                message={
+                  <>
+                    Copy the API key and secret.{" "}
+                    <b>The secret will not be shown again.</b>
+                  </>
+                }
+                values={[
+                  { label: "API key", value: created.key, monospace: true },
+                  {
+                    label: "API secret",
+                    value: created.secret,
+                    monospace: true,
+                  },
+                ]}
+                onDone={close}
+              />
+            </HoldOpen.Provider>
           )}
         </Stack>
       </Modal>

@@ -5,7 +5,7 @@ import { BatchExecutionResponseItem, ConnectTerminalQuery, ExecuteRequest, Execu
 export * as MoghAuth from "./mogh_auth_client.lib.js";
 export * as Types from "./types.js";
 export { generateSigningKey, hybridPublicKey, postQuantumSignaturesSupported, signingKeys, } from "./mogh_auth_client.lib.js";
-export type { SignatureScheme, SigningKeys } from "./mogh_auth_client.lib.js";
+export type { SigningKeys } from "./mogh_auth_client.lib.js";
 export type { ExecuteResponses, ReadResponses, WriteResponses, TerminalCallbacks, RequestError, };
 export { KOMODO_EXIT_CODE };
 /**

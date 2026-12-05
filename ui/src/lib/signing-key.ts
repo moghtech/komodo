@@ -6,9 +6,10 @@
 // No `@/` or package imports: `node --test src/lib/signing-key.test.mjs`
 // loads this file directly.
 
-/** The environment `km` and the Rust client read for a signing key.
- * `privateKey` is missing when the user brought their own pair: the
- * snippet then reads the key file. */
+/** The environment the Rust client reads for a signing key
+ * (`KomodoClient::new_from_env`). `km` has its own variables, which the
+ * dialog names beside the snippet. `privateKey` is missing when the
+ * user brought their own pair: the snippet then reads the key file. */
 export function signingKeySnippet({
   address,
   privateKey,

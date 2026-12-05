@@ -54,7 +54,7 @@ export default function UrlBuilderConfig({ id }: { id: string }) {
               periphery_public_key: {
                 label: "Periphery Public Key",
                 description:
-                  "If provided, the associated private key must be set as Periphery 'private_key'. For Periphery -> Core connection, either this or using 'periphery_public_key' in Core config is required for Periphery to be able to connect.",
+                  "If provided, the associated private key must be set as Periphery 'private_key'. For Periphery -> Core connection, either this or using 'periphery_public_keys' in Core config is required for Periphery to be able to connect.",
                 placeholder: "custom-public-key",
               },
               insecure_tls: {

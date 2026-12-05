@@ -17,11 +17,13 @@ import { useState } from "react";
 import {
   CidrWhitelistInput,
   CopyButton,
+  HoldOpen,
   PUBLIC_KEY_FINGERPRINT_DESCRIPTION,
   RevealOnce,
   publicKeyError,
   publicKeyHints,
   publicKeyValue,
+  useHoldOpen,
   useManageAuth,
 } from "mogh_ui";
 import ExpirySelect from "@/components/expiry-select";
@@ -90,6 +92,11 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
     }
   };
 
+  // The private key shown once must not vanish on a stray click or
+  // Escape: only its Done closes the dialog then, once the user said
+  // it is saved (RevealOnce's confirmSaved).
+  const { held, setHeld } = useHoldOpen();
+
   const close = () => {
     setName("");
     setExpires(90);
@@ -105,6 +112,9 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
         opened={opened}
         onClose={close}
         size="lg"
+        closeOnClickOutside={!held}
+        closeOnEscape={!held}
+        withCloseButton={!held}
         title={
           <Text size="lg">
             {!created &&
@@ -168,7 +178,11 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
             </>
           )}
 
-          {created && <CreatedSigningKey created={created} close={close} />}
+          {created && (
+            <HoldOpen.Provider value={setHeld}>
+              <CreatedSigningKey created={created} close={close} />
+            </HoldOpen.Provider>
+          )}
         </Stack>
       </Modal>
 
@@ -195,6 +209,7 @@ function CreatedSigningKey({
   });
   return (
     <RevealOnce
+      confirmSaved
       message={
         privateKey ? (
           <>
@@ -214,14 +229,11 @@ function CreatedSigningKey({
     >
       <Text size="sm" c="dimmed">
         Clients sign each request with the private key and the post-quantum
-        (ML-DSA-65) key derived from it, which are never sent. Once the key is
-        enrolled (by its first request signed with both keys, or at once when
-        registered with its fingerprint), Komodo refuses its requests signed
-        with the Ed25519 key alone. A request is signed for the address the
-        client reaches Komodo at, which has to be Core&apos;s <code>host</code>{" "}
-        or one of its <code>extra_hosts</code>. For <code>km</code>, set{" "}
-        <code>KOMODO_CLI_SIGNING_KEY</code> (or <code>signing_key</code> in its
-        config) instead of an api key.
+        (ML-DSA-65) key derived from it, which are never sent. A request is
+        signed for the address the client reaches Komodo at, which has to be
+        Core&apos;s <code>host</code> or one of its <code>extra_hosts</code>.
+        For <code>km</code>, set <code>KOMODO_CLI_SIGNING_KEY</code> (or{" "}
+        <code>signing_key</code> in its config) instead of an api key.
       </Text>
       <Group justify="end">
         <CopyButton content={snippet} label="snippet" />

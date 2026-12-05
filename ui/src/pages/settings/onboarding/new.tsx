@@ -1,6 +1,6 @@
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { RevealOnce } from "mogh_ui";
+import { HoldOpen, RevealOnce, useHoldOpen } from "mogh_ui";
 import {
   Button,
   Group,
@@ -43,6 +43,11 @@ export default function NewOnboardingKey() {
       private_key: privateKey || undefined,
     });
 
+  // The onboarding key shown once must not vanish on a stray click or
+  // Escape: only its Done closes the dialog then, once the user said it
+  // is saved (RevealOnce's confirmSaved).
+  const { held, setHeld } = useHoldOpen();
+
   const close = () => {
     setName("");
     setPrivateKey("");
@@ -58,6 +63,9 @@ export default function NewOnboardingKey() {
       <Modal
         opened={opened}
         onClose={close}
+        closeOnClickOutside={!held}
+        closeOnEscape={!held}
+        withCloseButton={!held}
         title={
           <Text size="lg">
             {!created && "Create Onboarding Key"}
@@ -111,21 +119,24 @@ export default function NewOnboardingKey() {
           )}
 
           {created && (
-            <RevealOnce
-              message={
-                <>
-                  Copy the onboarding key. <b>It won't be shown again.</b>
-                </>
-              }
-              values={[
-                {
-                  label: "Onboarding key",
-                  value: created.private_key,
-                  monospace: true,
-                },
-              ]}
-              onDone={close}
-            />
+            <HoldOpen.Provider value={setHeld}>
+              <RevealOnce
+                confirmSaved
+                message={
+                  <>
+                    Copy the onboarding key. <b>It won't be shown again.</b>
+                  </>
+                }
+                values={[
+                  {
+                    label: "Onboarding key",
+                    value: created.private_key,
+                    monospace: true,
+                  },
+                ]}
+                onDone={close}
+              />
+            </HoldOpen.Provider>
           )}
         </Stack>
       </Modal>

@@ -72,7 +72,7 @@ export function attemptedKeyNote(
 ) {
   // Confirming it removes the post-quantum key ([removesPostQuantumKey]).
   if (removesPostQuantumKey(saved, attempted)) {
-    return "The saved public key, without its post-quantum key: a Periphery before v2.4. Confirm it only if this Periphery was downgraded: the Server then stops requiring the post-quantum key.";
+    return "The saved public key, without its post-quantum key. Confirm it only if this Periphery was downgraded, or its private key was replaced by one from before v2.4. The Server then stops requiring the post-quantum key.";
   }
   const [savedKey, savedPostQuantum] = splitPublicKey(saved);
   const [attemptedKey, attemptedPostQuantum] = splitPublicKey(attempted);

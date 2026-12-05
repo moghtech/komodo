@@ -33,7 +33,11 @@ export default function Resource() {
   if (!type) return <ResourceNotFound type={undefined} />;
   if (!id) return null;
 
-  return <ResourceInner type={type} id={id} />;
+  // Keyed by the resource: the route keeps the page mounted when it
+  // moves to another resource whose list item is cached. What the
+  // components of the page keep (an open dialog, the text of a field)
+  // belongs to the resource before, and would be saved on this one.
+  return <ResourceInner key={`${type}:${id}`} type={type} id={id} />;
 }
 
 function ResourceInner({ type, id }: { type: UsableResource; id: string }) {
@@ -90,13 +94,7 @@ function ResourceInner({ type, id }: { type: UsableResource; id: string }) {
       }
       actions={
         <>
-          {canCreate && (
-            // Keyed by the resource it copies: the page stays mounted
-            // when the route moves to another resource whose list item
-            // is cached, and the dialog kept the first one as its
-            // source (disabled, so it couldn't be corrected).
-            <NewResource key={`${type}:${id}`} type={type} copyId={id} />
-          )}
+          {canCreate && <NewResource type={type} copyId={id} />}
           {showExport && <ExportToml targets={[{ type, id }]} />}
         </>
       }
