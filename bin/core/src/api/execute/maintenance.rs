@@ -41,7 +41,7 @@ use crate::{
   helpers::{
     core_key_rotation::{
       CoreKeyRotation, CoreKeyRotationPlan, PeripherySteps,
-      rotate_core_keys,
+      check_key_file_outside_docker_secrets, rotate_core_keys,
     },
     query::find_swarm_or_server,
     status::NotFound,
@@ -661,9 +661,10 @@ impl Resolve<ExecuteArgs> for RotateAllServerKeys {
 /// Records how the rotation of the Server `name`'s keys went, in
 /// RotateAllServerKeys: a line of `log`, or an error log of `update`
 /// for a rotation which failed. A key which isn't rotated (given
-/// inline, or a key file Periphery can't rotate where it is, eg. a
-/// read-only secret mount) is a skip with why, never a failure: the
-/// daily "Rotate Server Keys" Procedure asks again every day.
+/// inline, a key file Periphery can't rotate where it is, eg. a
+/// read-only secret mount, or a Periphery before v2.4) is a skip
+/// with why, never a failure: the daily "Rotate Server Keys"
+/// Procedure asks again every day.
 fn record_server_key_rotation(
   update: &mut Update,
   log: &mut String,
@@ -685,6 +686,13 @@ fn record_server_key_rotation(
       let _ = write!(
         log,
         "\nSkipping {}: Key File Not Rotatable ⚙️ {reason}",
+        bold(name)
+      );
+    }
+    Ok(ServerKeyRotation::PeripheryBeforeV2_4(known)) => {
+      let _ = write!(
+        log,
+        "\nSkipping {}: Periphery Before v2.4 ⚙️ It can't rotate its keys ({known}). Update Periphery to v2.4 or newer",
         bold(name)
       );
     }
@@ -730,6 +738,9 @@ impl Resolve<ExecuteArgs> for RotateCoreKeys {
     if !core_keys.rotatable() {
       return Err(anyhow!("Core `private_key` must be pointing to file, for example 'file:/config/keys/core.key'").into());
     };
+    // At once, before the Servers are read: refused whatever their
+    // state (rotate_core_keys refuses it too).
+    check_key_file_outside_docker_secrets(core_keys)?;
 
     let server_status_cache = server_status_cache();
     let servers =
@@ -872,13 +883,29 @@ const PREPARE_FAILED: &str = "These Servers couldn't prepare the rotation, so Co
 /// didn't reach (not reachable with `force`, or disabled), and what to
 /// do for each: their Peripheries still pin the previous Core key
 /// only, and refuse the new one.
+///
+/// `public_key` as Core tells its key, with the fingerprint of its
+/// post-quantum key ([crate::config::pinned_public_key]). A Periphery
+/// before v2.4 gets through a rotation with its Server disabled
+/// ([PREPARE_FAILED]), and can't read the fingerprint: given the
+/// whole key, it doesn't start, or trusts the next Core which
+/// connects. Core doesn't know the version of a Periphery it doesn't
+/// reach, so the log names both forms.
 fn not_reached_log(
   why: &str,
   servers: &[&Server],
   public_key: &str,
 ) -> String {
+  let before_v2_4 = match public_key
+    .split_once(mogh_pki::pq::HYBRID_SEPARATOR)
+  {
+    Some((public_key, _)) => format!(
+      " A Periphery before v2.4 can't read the part from the '.' on: give it only {public_key}."
+    ),
+    None => String::new(),
+  };
   let mut log = format!(
-    "{why}, so their Peripheries still pin the previous Core key and will refuse Core's new one. For each, put the new Core public key ({public_key}, also on the Settings page) where its Periphery pins Core's key: its Core public key file (by default <root_directory>/keys/core.pub, or the file its 'core_public_keys' names), or 'core_public_keys' itself when it holds the key inline. Then restart Periphery, and enable a disabled Server again:"
+    "{why}, so their Peripheries still pin the previous Core key and will refuse Core's new one. For each, put the new Core public key ({public_key}, also on the Settings page) where its Periphery pins Core's key: its Core public key file (by default <root_directory>/keys/core.pub, or the file its 'core_public_keys' names), or 'core_public_keys' itself when it holds the key inline.{before_v2_4} Then restart Periphery, and enable a disabled Server again:"
   );
   for server in servers {
     let _ = write!(&mut log, "\n{}", bold(&server.name));
@@ -1421,6 +1448,21 @@ mod tests {
     ] {
       assert!(log.contains(says), "{log}");
     }
+    assert!(!log.contains("before v2.4"), "{log}");
+
+    // Core's key is told with the fingerprint of its post-quantum
+    // key, which a Periphery before v2.4 can't read.
+    let log = not_reached_log(
+      "These Servers are disabled",
+      &[&server],
+      "K.F",
+    );
+    for says in [
+      "(K.F, also on the Settings page)",
+      "A Periphery before v2.4 can't read the part from the '.' on: give it only K.",
+    ] {
+      assert!(log.contains(says), "{log}");
+    }
   }
 
   /// K-C-1: in the rotation of all Servers' keys, a key file Periphery
@@ -1473,6 +1515,32 @@ mod tests {
     );
     update.finalize();
     assert!(!update.success);
+  }
+
+  /// O-K-18: in the rotation of all Servers' keys, a Server whose
+  /// Periphery runs a version before v2.4 is a skip line with how
+  /// Core knows: no "Key Rotation Failure" every day for a Periphery
+  /// which can't rotate.
+  #[test]
+  fn peripheries_before_v2_4_are_skipped() {
+    let mut update = Update::default();
+    let mut log = String::new();
+    record_server_key_rotation(
+      &mut update,
+      &mut log,
+      "web-1",
+      Ok(ServerKeyRotation::PeripheryBeforeV2_4(String::from(
+        "it reported version 2.3.4",
+      ))),
+    );
+    assert!(update.logs.is_empty());
+    assert!(
+      log.contains("Periphery Before v2.4 ⚙️ It can't rotate its keys (it reported version 2.3.4)"),
+      "{log}"
+    );
+    update.push_simple_log("Rotate Server Keys", log);
+    update.finalize();
+    assert!(update.success);
   }
 
   fn pair(name: &str, value: &str) -> (String, String) {

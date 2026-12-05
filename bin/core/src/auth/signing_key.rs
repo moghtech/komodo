@@ -21,24 +21,32 @@
 //!
 //! [KomodoAuthImpl]: super::KomodoAuthImpl
 
-use std::net::IpAddr;
+use std::{collections::HashMap, net::IpAddr, str::FromStr as _};
 
 use anyhow::Context as _;
-use database::bson::doc;
+use database::{
+  bson::{doc, oid::ObjectId},
+  mungos::find::find_collect,
+};
 use komodo_client::entities::{
   komodo_timestamp, signing_key::SigningKey, user::User,
 };
 use mogh_auth_client::api::manage::CreateApiKey;
 use mogh_auth_client::config::PostQuantumSignatures;
 use mogh_auth_server::{
+  AuthImpl as _,
   api_key::StoredSigningKey,
   middleware::{check_cidr_whitelist, check_post_quantum_pin},
 };
+use mogh_pki::{PkiKind, SpkiPublicKey};
 
 use crate::{
-  auth::api_key::{
-    deletion_description, expiry_description, stored_expires,
-    whitelist_description,
+  auth::{
+    KomodoAuthImpl,
+    api_key::{
+      deletion_description, expiry_description, stored_expires,
+      whitelist_description,
+    },
   },
   helpers::status::conflict_on_duplicate,
   state::db_client,
@@ -140,6 +148,104 @@ pub async fn pin_post_quantum(
     .map(Some)
 }
 
+/// How many keys [log_keys_without_post_quantum] names.
+const NAMED_KEYS: usize = 10;
+
+/// Logs at startup which signing keys have no post-quantum key.
+///
+/// With `required` Core refuses every request they sign, and tells
+/// only the client why. With `enrolled` the line says which keys a
+/// change to `required` would lock out. An admin finds them nowhere
+/// else: a user's keys are listed to that user alone, and only a
+/// service user's to admins.
+pub async fn log_keys_without_post_quantum() {
+  let required =
+    match KomodoAuthImpl.signing_key_post_quantum_signatures() {
+      PostQuantumSignatures::Optional => return,
+      PostQuantumSignatures::Enrolled => false,
+      PostQuantumSignatures::Required => true,
+    };
+  let mut names = match keys_without_post_quantum().await {
+    Ok(names) => names,
+    Err(e) => {
+      warn!(
+        "Failed to check the post-quantum keys of the signing keys | {e:#}"
+      );
+      return;
+    }
+  };
+  let count = names.len();
+  if count == 0 {
+    return;
+  }
+  names.truncate(NAMED_KEYS);
+  let more = match count - names.len() {
+    0 => String::new(),
+    more => format!(" and {more} more"),
+  };
+  // `{:?}`: users choose the names, and can't add a line to the log.
+  if required {
+    warn!(
+      "{count} signing key(s) have no post-quantum key, and can not authenticate: 'signed_request_post_quantum_signatures' is \"required\". Delete them and create them again, as a new key pair or with their fingerprint (<public key>.<fingerprint>): each user on the profile page, an admin for a service user. Or set \"enrolled\" until each of them signed a request with both keys | {names:?}{more}"
+    );
+  } else {
+    info!(
+      "{count} signing key(s) have no post-quantum key yet: their first request signed with both keys adds it. Until then, 'signed_request_post_quantum_signatures' = \"required\" would lock them out | {names:?}{more}"
+    );
+  }
+}
+
+/// The signing keys without a post-quantum key, each as `<username>:
+/// <key name>`, in this order. Only those which could authenticate
+/// otherwise: enabled and not expired ([active]), of an enabled user,
+/// and an Ed25519 key.
+async fn keys_without_post_quantum() -> anyhow::Result<Vec<String>> {
+  let mut keys = find_collect(
+    &db_client().signing_keys,
+    doc! { "post_quantum": null },
+    None,
+  )
+  .await
+  .context("Failed to query database for signing keys")?;
+  keys.retain(|key| {
+    active(key)
+      && SpkiPublicKey::from_maybe_pem(
+        PkiKind::Signature,
+        &key.public_key,
+      )
+      .is_ok()
+  });
+  let user_ids = keys
+    .iter()
+    .filter_map(|key| ObjectId::from_str(&key.user_id).ok())
+    .collect::<Vec<_>>();
+  let usernames = find_collect(
+    &db_client().users,
+    doc! { "_id": { "$in": user_ids }, "enabled": true },
+    None,
+  )
+  .await
+  .context("Failed to query database for the users of signing keys")?
+  .into_iter()
+  .map(|user| (user.id, user.username))
+  .collect::<HashMap<_, _>>();
+  let mut names = keys
+    .iter()
+    .filter_map(|key| {
+      let username = usernames.get(&key.user_id)?;
+      // The name is optional, the public key tells the key apart too.
+      let name = if key.name.is_empty() {
+        &key.public_key
+      } else {
+        &key.name
+      };
+      Some(format!("{username}: {name}"))
+    })
+    .collect::<Vec<_>>();
+  names.sort();
+  Ok(names)
+}
+
 /// Inserts the key. Requests are recognized by the public key
 /// alone, so one stored already (for any user) is refused with a
 /// `409`: the unique index on it keeps two creates racing each other
@@ -189,28 +295,33 @@ pub async fn find_signing_key(
     .context("Failed to query database for signing key")
 }
 
-/// Whether the signing key still authenticates a connection opened
-/// with it from `ip` ([super::check_credential]): enabled, not
+/// Whether the signing key authenticates at all: enabled, and not
 /// expired by the auth server's rule (`expires` unix ms, `0` never, a
-/// negative one long expired), and its cidr whitelist still accepting
-/// `ip`, as for an api key ([super::api_key::usable]). And its
-/// enrollment taking the signature the connection was opened with
-/// (`post_quantum`: the fingerprint of the post-quantum key which
-/// signed it too, `None` for the Ed25519 key alone), by `policy`, as
-/// the auth server judges a request: a socket opened with the Ed25519
-/// key alone closes once the key is enrolled (by another client
-/// signing with both), unless the policy is `optional`, and one
-/// opened with another post-quantum key than the enrolled one
-/// closes.
+/// negative one long expired).
+fn active(signing_key: &SigningKey) -> bool {
+  let expires = stored_signing_key(signing_key.clone()).expires;
+  signing_key.enabled
+    && (expires == 0 || expires > komodo_timestamp() as u64)
+}
+
+/// Whether the signing key still authenticates a connection opened
+/// with it from `ip` ([super::check_credential]): [active], and its
+/// cidr whitelist still accepting `ip`, as for an api key
+/// ([super::api_key::usable]). And its enrollment taking the
+/// signature the connection was opened with (`post_quantum`: the
+/// fingerprint of the post-quantum key which signed it too, `None`
+/// for the Ed25519 key alone), by `policy`, as the auth server judges
+/// a request: a socket opened with the Ed25519 key alone closes once
+/// the key is enrolled (by another client signing with both), unless
+/// the policy is `optional`, and one opened with another post-quantum
+/// key than the enrolled one closes.
 pub fn usable(
   signing_key: &SigningKey,
   ip: IpAddr,
   post_quantum: Option<&str>,
   policy: PostQuantumSignatures,
 ) -> bool {
-  let expires = stored_signing_key(signing_key.clone()).expires;
-  signing_key.enabled
-    && (expires == 0 || expires > komodo_timestamp() as u64)
+  active(signing_key)
     && check_cidr_whitelist(ip, &signing_key.cidr_whitelist).is_ok()
     && check_post_quantum_pin(
       policy,
@@ -333,11 +444,6 @@ pub(crate) mod tests {
     assert!(!usable(&signing_key(0), IpAddr::from([203, 0, 113, 9])));
   }
 
-  /// A connection keeps being taken as a request signed like its
-  /// upgrade would be: once the key is enrolled, one opened with the
-  /// Ed25519 key alone closes (unless the policy is `optional`), one
-  /// opened with another post-quantum key closes whatever the policy,
-  /// and under `required` one of a key which is not enrolled closes.
   #[test]
   fn update_and_delete_find_keys_by_any_form_of_their_public_key() {
     let pair = mogh_pki::EncodedKeyPair::generate(
@@ -363,6 +469,11 @@ pub(crate) mod tests {
     );
   }
 
+  /// A connection keeps being taken as a request signed like its
+  /// upgrade would be: once the key is enrolled, one opened with the
+  /// Ed25519 key alone closes (unless the policy is `optional`), one
+  /// opened with another post-quantum key closes whatever the policy,
+  /// and under `required` one of a key which is not enrolled closes.
   #[test]
   fn open_connections_follow_the_enrollment() {
     use PostQuantumSignatures::*;

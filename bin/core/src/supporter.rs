@@ -83,6 +83,11 @@ fn branding_collection() -> Collection<SupporterBrandingRecord> {
 /// Mogh. Its id is derived from it, and logged at startup: compare
 /// it with the id Mogh published. Rotation adds an entry, and the
 /// old one is removed a few releases later.
+///
+/// An entry can also carry the root's ML-DSA-65 public key, behind a
+/// `.`: only keys which carry both signatures then verify under it.
+/// Without it, an Ed25519 signature is all a key needs, and a quantum
+/// computer can make one.
 const SUPPORTER_ROOT_KEYS: &[&str] =
   &["MCowBQYDK2VwAyEACmDni0R+FXPhdd3G2tU6hFPLZRXYgaQRekvch/+4DxI="];
 
@@ -198,8 +203,10 @@ mod tests {
   #[test]
   fn the_root_keys_are_valid() {
     // Every entry is a key, listed once, and none is the public test
-    // root of the fixture.
-    mogh_supporter::check_root_keys(SUPPORTER_ROOT_KEYS).unwrap();
+    // root of the fixture. A refused list fails with the reason (the
+    // error's message), where `unwrap` shows its Debug form.
+    mogh_supporter::check_root_keys(SUPPORTER_ROOT_KEYS)
+      .unwrap_or_else(|e| panic!("{e}"));
   }
 
   /// The entries of `SUPPORTER_ROOT_KEYS` in the UI's source.

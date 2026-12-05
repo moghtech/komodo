@@ -1,9 +1,13 @@
 //! Core's signing keys on a real MongoDB (a throwaway one at
 //! `KOMODO_TEST_MONGO_URI`), through the request api's middleware and
 //! the websockets' signed upgrade, as served: the enrollment with the
-//! post-quantum key and the three policies.
+//! post-quantum key and the three policies, and what the startup log
+//! says about the keys which are not enrolled.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+  net::{IpAddr, SocketAddr},
+  sync::{Arc, Mutex},
+};
 
 use axum::{
   Extension, Router,
@@ -23,7 +27,7 @@ use mogh_auth_client::{
   },
 };
 use mogh_auth_server::{
-  AuthImpl as _, api::manage::api_key::create_signing_key as create,
+  api::manage::api_key::create_signing_key as create,
   middleware::POST_QUANTUM_KEY_NOT_REGISTERED,
 };
 use mogh_pki::{EncodedKeyPair, PkiKind};
@@ -905,4 +909,261 @@ async fn signing_keys_are_enrolled_on_mongodb() {
   };
   assert_eq!(listed_with(&generated), fingerprint(&generated));
   assert_eq!(listed_with(&not_enrolled), serde_json::Value::Null);
+}
+
+/// Keeps the lines Core logs on the thread it is set for, each as
+/// `<LEVEL> <message>`.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Logged {
+  fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.is_event()
+      && metadata.target().starts_with(env!("CARGO_CRATE_NAME"))
+  }
+
+  fn event(&self, event: &tracing::Event<'_>) {
+    struct Message(String);
+    impl tracing::field::Visit for Message {
+      fn record_debug(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &dyn std::fmt::Debug,
+      ) {
+        if field.name() == "message" {
+          self.0 = format!("{value:?}");
+        }
+      }
+    }
+    let mut message = Message(String::new());
+    event.record(&mut message);
+    self.0.lock().unwrap().push(format!(
+      "{} {}",
+      event.metadata().level(),
+      message.0
+    ));
+  }
+
+  // No span is enabled.
+  fn new_span(
+    &self,
+    _: &tracing::span::Attributes<'_>,
+  ) -> tracing::span::Id {
+    tracing::span::Id::from_u64(1)
+  }
+  fn record(
+    &self,
+    _: &tracing::span::Id,
+    _: &tracing::span::Record<'_>,
+  ) {
+  }
+  fn record_follows_from(
+    &self,
+    _: &tracing::span::Id,
+    _: &tracing::span::Id,
+  ) {
+  }
+  fn enter(&self, _: &tracing::span::Id) {}
+  fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// What Core logs at startup under `policy` about the keys without a
+/// post-quantum key.
+async fn startup_log(policy: PostQuantumSignatures) -> Vec<String> {
+  let logged = Logged::default();
+  let set = tracing::subscriber::set_default(logged.clone());
+  POLICY.scope(policy, log_keys_without_post_quantum()).await;
+  drop(set);
+  let lines = logged.0.lock().unwrap();
+  lines.clone()
+}
+
+/// C-A-4: at startup, Core logs which signing keys have no
+/// post-quantum key. `required` refuses them, and only their clients
+/// were told: a warning. `enrolled` takes them, and `required` would
+/// not: an info line. `optional` never refuses them: none.
+///
+/// Keys which don't authenticate for another reason are not counted,
+/// and each way out the warning names lets its user in again.
+#[tokio::test]
+#[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+async fn keys_without_post_quantum_are_logged_on_mongodb() {
+  let db =
+    crate::state::init_test_db_client("signing_keys_log").await;
+  let user = async |username: &str, enabled: bool| {
+    db.users
+      .insert_one(User {
+        username: username.to_string(),
+        enabled,
+        config: UserConfig::Service {
+          description: String::new(),
+        },
+        ..Default::default()
+      })
+      .await
+      .unwrap()
+      .inserted_id
+      .as_object_id()
+      .unwrap()
+      .to_hex()
+  };
+  let alice = user("alice", true).await;
+  let disabled = user("disabled", false).await;
+  let deleted = ObjectId::new().to_hex();
+
+  for policy in [Optional, Enrolled, Required] {
+    assert_eq!(startup_log(policy).await, Vec::<String>::new());
+  }
+
+  // As stored by `CreateSigningKey`.
+  let key = |user_id: &str, name: &str| SigningKey {
+    public_key: new_pair().public().to_string(),
+    user_id: user_id.to_string(),
+    name: name.to_string(),
+    enabled: true,
+    ..Default::default()
+  };
+  // Enrolled, or refused whatever they sign with.
+  for not_counted in [
+    SigningKey {
+      post_quantum: Some(FINGERPRINT.to_string()),
+      ..key(&alice, "enrolled")
+    },
+    SigningKey {
+      enabled: false,
+      ..key(&alice, "disabled")
+    },
+    SigningKey {
+      expires: komodo_timestamp() - 1,
+      ..key(&alice, "expired")
+    },
+    SigningKey {
+      expires: -1,
+      ..key(&alice, "long expired")
+    },
+    SigningKey {
+      public_key: EncodedKeyPair::generate(PkiKind::Mutual)
+        .unwrap()
+        .public
+        .into_inner(),
+      ..key(&alice, "x25519")
+    },
+    key(&disabled, "of a disabled user"),
+    key(&deleted, "of a deleted user"),
+  ] {
+    db.signing_keys.insert_one(not_counted).await.unwrap();
+  }
+  for policy in [Optional, Enrolled, Required] {
+    assert_eq!(startup_log(policy).await, Vec::<String>::new());
+  }
+
+  // Two keys which authenticate.
+  let (recreated, enrolled_later) = (new_pair(), new_pair());
+  for (name, pair) in [
+    ("recreated", &recreated),
+    ("enrolled later", &enrolled_later),
+  ] {
+    let stored = SigningKey {
+      public_key: pair.public().to_string(),
+      // Not expired yet.
+      expires: komodo_timestamp() + 60 * 60 * 1000,
+      ..key(&alice, name)
+    };
+    db.signing_keys.insert_one(stored).await.unwrap();
+  }
+  let names = r#"| ["alice: enrolled later", "alice: recreated"]"#;
+  for (policy, starts, says) in [
+    (
+      Enrolled,
+      "INFO 2 signing key(s) have no post-quantum key yet:",
+      "\"required\" would lock them out",
+    ),
+    (
+      Required,
+      "WARN 2 signing key(s) have no post-quantum key, and can not authenticate:",
+      "as a new key pair or with their fingerprint (<public key>.<fingerprint>)",
+    ),
+  ] {
+    let lines = startup_log(policy).await;
+    let [line] = lines.as_slice() else {
+      panic!("{policy}: {lines:?}");
+    };
+    assert!(line.starts_with(starts), "{line}");
+    assert!(line.contains(says), "{line}");
+    assert!(line.ends_with(names), "{line}");
+  }
+  assert_eq!(startup_log(Optional).await, Vec::<String>::new());
+
+  // The ways out: refused under `required` with both keys too, until
+  // the key is created again with its fingerprint (deleted first, as
+  // it is stored once) or as a new pair ..
+  let api = Api::spawn().await;
+  let alice_answer = (StatusCode::OK, alice.clone());
+  for pair in [&recreated, &enrolled_later] {
+    assert_refused(
+      api.request(Required, pair, SignatureScheme::Hybrid).await,
+      POST_QUANTUM_KEY_NOT_REGISTERED,
+    );
+  }
+  let e = create_key(&alice, Required, &registration(&recreated))
+    .await
+    .unwrap_err();
+  assert_eq!(e.status, StatusCode::CONFLICT);
+  delete_signing_key(recreated.public(), None).await.unwrap();
+  create_key(&alice, Required, &registration(&recreated))
+    .await
+    .unwrap();
+  let new_key =
+    create_key(&alice, Required, "").await.unwrap().unwrap();
+  assert_eq!(
+    api
+      .request(Required, &pair_of(&new_key), SignatureScheme::Hybrid)
+      .await,
+    alice_answer
+  );
+  // .. or signed a request with both keys under `enrolled`.
+  assert_eq!(
+    api
+      .request(Enrolled, &enrolled_later, SignatureScheme::Hybrid)
+      .await,
+    alice_answer
+  );
+  for pair in [&recreated, &enrolled_later] {
+    assert_eq!(
+      api.request(Required, pair, SignatureScheme::Hybrid).await,
+      alice_answer
+    );
+  }
+  for policy in [Enrolled, Required] {
+    assert_eq!(startup_log(policy).await, Vec::<String>::new());
+  }
+
+  // The first ten by name. A key without a name is named by its
+  // public key, and a name can't add a line to the log.
+  let unnamed = key(&alice, "");
+  let unnamed_key = unnamed.public_key.clone();
+  db.signing_keys.insert_one(unnamed).await.unwrap();
+  db.signing_keys
+    .insert_one(key(&alice, "0\nWARN forged"))
+    .await
+    .unwrap();
+  for n in 0..10 {
+    db.signing_keys
+      .insert_one(key(&alice, &format!("z{n}")))
+      .await
+      .unwrap();
+  }
+  let lines = startup_log(Required).await;
+  let [line] = lines.as_slice() else {
+    panic!("{lines:?}");
+  };
+  assert!(line.starts_with("WARN 12 signing key(s)"), "{line}");
+  assert!(!line.contains('\n'), "{line}");
+  assert!(line.contains(r#""alice: 0\nWARN forged""#), "{line}");
+  assert!(
+    line.contains(&format!("\"alice: {unnamed_key}\"")),
+    "{line}"
+  );
+  assert!(line.ends_with(r#""alice: z7"] and 2 more"#), "{line}");
+  db.db.drop().await.unwrap();
 }

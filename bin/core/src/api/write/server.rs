@@ -1,4 +1,4 @@
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use formatting::{bold, format_serror};
 use komodo_client::{
   api::write::*,
@@ -8,9 +8,10 @@ use komodo_client::{
     server::{PartialServerConfig, Server, ServerConfig, ServerInfo},
     to_docker_compatible_name,
     update::{Update, UpdateStatus},
+    user::User,
   },
 };
-use mogh_error::AddStatusCode;
+use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_pki::{PkiKind, pq::HybridPublicKey};
 use mogh_resolver::Resolve;
 use periphery_client::api;
@@ -64,12 +65,12 @@ fn normalize_public_key(
   )
 }
 
-/// The public key `UpdateServerPublicKey` saves on a Server for the
-/// one given ([normalize_public_key]). One with a fingerprint the
-/// Core config contradicts is refused (`400`): its
-/// `periphery_public_keys` (`listed`) give the key with other
-/// fingerprints, which a login is held to, so the pair could never
-/// log in ([check_listed_post_quantum]).
+/// The public key a write saves on a Server for the one given
+/// ([normalize_public_key]). One with a fingerprint the Core config
+/// contradicts is refused (`400`): its `periphery_public_keys`
+/// (`listed`) give the key with other fingerprints, which a login is
+/// held to, so the pair could never log in
+/// ([check_listed_post_quantum]).
 fn public_key_to_save(
   public_key: &str,
   listed: Option<&[HybridPublicKey]>,
@@ -222,6 +223,88 @@ impl KeyUpdate {
   }
 }
 
+/// How often `UpdateServerPublicKey` decides again because the
+/// Server's keys changed while it saved one.
+const KEY_UPDATES: usize = 3;
+
+/// Saves the key given to `UpdateServerPublicKey` (normalized) on a
+/// Server: decided ([key_update]) on the keys the Server has now, and
+/// saved only while it still has them. The login of its Periphery can
+/// pin a post-quantum key in between, and a key rotation store its
+/// keys: those are decided on then, rather than written over.
+async fn save_key(
+  store: &impl KeyStore,
+  public_key: &str,
+  remove_post_quantum: bool,
+) -> mogh_error::Result<KeyUpdate> {
+  for _ in 0..KEY_UPDATES {
+    let stored = store.stored().await?;
+    let key_update =
+      key_update(&stored, public_key, remove_post_quantum);
+    if store.save(&stored, &key_update).await? {
+      return Ok(key_update);
+    }
+  }
+  Err(
+    anyhow!(
+      "The Server's keys keep changing (its Periphery logs in, or its keys are rotated), so nothing was saved: try again"
+    )
+    .status_code(StatusCode::CONFLICT),
+  )
+}
+
+/// What [save_key] reads and writes: the Server on the database
+/// ([DatabaseKeys]), or a test's.
+trait KeyStore {
+  /// The keys the Server has now.
+  fn stored(
+    &self,
+  ) -> impl Future<Output = mogh_error::Result<ServerInfo>> + Send;
+  /// Saves the key of `key_update`, which was decided on the keys
+  /// `stored`, if it may be. Whether the Server still had those:
+  /// nothing is saved otherwise.
+  fn save(
+    &self,
+    stored: &ServerInfo,
+    key_update: &KeyUpdate,
+  ) -> impl Future<Output = mogh_error::Result<bool>> + Send;
+}
+
+/// [KeyStore] over Core's database, for the Server `id` and the
+/// `user` who saves its key.
+struct DatabaseKeys<'a> {
+  id: &'a str,
+  user: &'a User,
+}
+
+impl KeyStore for DatabaseKeys<'_> {
+  async fn stored(&self) -> mogh_error::Result<ServerInfo> {
+    ServerKeys
+      .stored(self.id)
+      .await?
+      .context("The Server doesn't exist anymore")
+      .status_code(StatusCode::NOT_FOUND)
+  }
+
+  async fn save(
+    &self,
+    stored: &ServerInfo,
+    key_update: &KeyUpdate,
+  ) -> mogh_error::Result<bool> {
+    // Saving the key the Server has is no change, also when another
+    // Server shares it (pinned before the check existed).
+    if key_update.public_key != stored.public_key {
+      check_key_free(
+        &key_update.public_key,
+        Some(self.id),
+        self.user,
+      )
+      .await?;
+    }
+    Ok(update_server_key(self.id, stored, key_update.key()).await?)
+  }
+}
+
 /// The `info` a Server is created with for the Periphery
 /// `public_key` (normalized): the key, and the post-quantum key
 /// pinned with it.
@@ -232,6 +315,20 @@ fn info_with_key(public_key: &str) -> ServerInfo {
     public_key_post_quantum: key.post_quantum.to_string(),
     ..Default::default()
   }
+}
+
+/// The `info` a Server is created with when it is given its Periphery
+/// `public_key`: what `UpdateServerPublicKey` would save
+/// ([public_key_to_save]). None without one.
+fn new_server_info(
+  public_key: Option<&str>,
+  listed: Option<&[HybridPublicKey]>,
+) -> mogh_error::Result<Option<ServerInfo>> {
+  let Some(public_key) = public_key else {
+    return Ok(None);
+  };
+  let public_key = public_key_to_save(public_key, listed)?;
+  Ok(Some(info_with_key(&public_key)))
 }
 
 impl Resolve<WriteArgs> for CreateServer {
@@ -250,26 +347,12 @@ impl Resolve<WriteArgs> for CreateServer {
     self,
     WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Server> {
-    let public_key = self
-      .public_key
-      .as_deref()
-      .map(normalize_public_key)
-      .transpose()?;
-    if let Some(public_key) = &public_key {
-      check_key_free(
-        PeripheryKey::split(public_key).public_key,
-        None,
-        user,
-      )
-      .await?;
-    }
-    resource::create::<Server>(
-      &self.name,
-      self.config,
-      public_key.as_deref().map(info_with_key),
-      user,
-    )
-    .await
+    let info = new_server_info(
+      self.public_key.as_deref(),
+      periphery_public_keys(),
+    )?;
+    resource::create::<Server>(&self.name, self.config, info, user)
+      .await
   }
 }
 
@@ -305,11 +388,10 @@ impl Resolve<WriteArgs> for CopyServer {
     self,
     WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Server> {
-    let public_key = self
-      .public_key
-      .as_deref()
-      .map(normalize_public_key)
-      .transpose()?;
+    let info = new_server_info(
+      self.public_key.as_deref(),
+      periphery_public_keys(),
+    )?;
     let mut source = get_check_permissions::<Server>(
       &self.id,
       user,
@@ -328,19 +410,11 @@ impl Resolve<WriteArgs> for CopyServer {
         .await?
         .level
         >= PermissionLevel::Write;
-    if let Some(public_key) = &public_key {
-      check_key_free(
-        PeripheryKey::split(public_key).public_key,
-        None,
-        user,
-      )
-      .await?;
-    }
 
     resource::create::<Server>(
       &self.name,
       copied_config(source.config, can_write),
-      public_key.as_deref().map(info_with_key),
+      info,
       user,
     )
     .await
@@ -478,27 +552,15 @@ impl Resolve<WriteArgs> for UpdateServerPublicKey {
       // The check and the write under one lock, as a first login's
       // pin does: a key can't be given to two Servers at once.
       let _pin = key_pin_lock().lock().await;
-      // Against the keys as saved now: a login may have pinned a
-      // post-quantum key since the Server was read.
-      let stored = ServerKeys
-        .stored(&server.id)
-        .await?
-        .context("The Server doesn't exist anymore")
-        .status_code(StatusCode::NOT_FOUND)?;
-      let key_update =
-        key_update(&stored, &public_key, self.remove_post_quantum);
-      // Saving the key the Server has is no change, also when another
-      // Server shares it (pinned before the check existed).
-      if key_update.public_key != stored.public_key {
-        check_key_free(
-          &key_update.public_key,
-          Some(&server.id),
-          &args.user,
-        )
-        .await?;
-      }
-      update_server_key(&server.id, key_update.key()).await?;
-      key_update
+      save_key(
+        &DatabaseKeys {
+          id: &server.id,
+          user: &args.user,
+        },
+        &public_key,
+        self.remove_post_quantum,
+      )
+      .await?
     };
 
     // The Server's connection logged in against the keys from
@@ -559,9 +621,9 @@ impl Resolve<WriteArgs> for RotateServerKeys {
 }
 
 /// The log of a rotation of one Server's keys (RotateServerKeys). A
-/// key file Periphery can't rotate where it is fails the Update with
-/// why: the user asked for this rotation, unlike the daily one of all
-/// Servers, which skips it.
+/// key file Periphery can't rotate where it is, or a Periphery before
+/// v2.4, fails the Update with why: the user asked for this rotation,
+/// unlike the daily one of all Servers, which skips it.
 fn push_rotation_log(
   update: &mut Update,
   rotation: ServerKeyRotation,
@@ -583,6 +645,14 @@ fn push_rotation_log(
         "Rotate Server Keys",
         format!(
           "This Server's key can't be rotated: {reason}. Nothing changed, the public key is unchanged. The daily rotation of all Servers skips it (set 'auto_rotate_keys' off to leave it out)."
+        ),
+      )
+    }
+    ServerKeyRotation::PeripheryBeforeV2_4(known) => {
+      update.push_error_log(
+        "Rotate Server Keys",
+        format!(
+          "This Server's Periphery runs a version before v2.4 ({known}), which can't rotate its keys. Nothing changed, the public key is unchanged. Update Periphery to v2.4 or newer, then rotate again. Until then, the daily rotation of all Servers skips it."
         ),
       )
     }
@@ -858,6 +928,139 @@ mod tests {
     );
   }
 
+  /// K-B-5: a key which changed while one is saved is decided on, as
+  /// if it had come first: the Server's key saved alone keeps the
+  /// post-quantum key a login of its Periphery pins in between.
+  /// Before, that one was written over, and the log said none had
+  /// been pinned. Keys which change each time are a `409`, and
+  /// nothing is saved.
+  #[tokio::test]
+  async fn a_key_pinned_while_one_is_saved_is_decided_on() {
+    use std::sync::Mutex;
+
+    struct Fake {
+      stored: Mutex<ServerInfo>,
+      /// The post-quantum keys logins pin, one before each save.
+      logins: Mutex<Vec<String>>,
+    }
+
+    impl KeyStore for Fake {
+      async fn stored(&self) -> mogh_error::Result<ServerInfo> {
+        Ok(self.stored.lock().unwrap().clone())
+      }
+
+      async fn save(
+        &self,
+        stored: &ServerInfo,
+        key_update: &KeyUpdate,
+      ) -> mogh_error::Result<bool> {
+        let mut now = self.stored.lock().unwrap();
+        if let Some(login) = self.logins.lock().unwrap().pop() {
+          now.public_key_post_quantum = login;
+        }
+        // As the update's filter.
+        if now.public_key_post_quantum
+          != stored.public_key_post_quantum
+        {
+          return Ok(false);
+        }
+        now.public_key = key_update.public_key.clone();
+        now.public_key_post_quantum = key_update.post_quantum.clone();
+        Ok(true)
+      }
+    }
+
+    let server = |logins: &[String]| Fake {
+      stored: Mutex::new(ServerInfo {
+        public_key: String::from("key"),
+        ..Default::default()
+      }),
+      logins: Mutex::new(logins.to_vec()),
+    };
+    let pinned = |server: &Fake| {
+      server
+        .stored
+        .lock()
+        .unwrap()
+        .public_key_post_quantum
+        .clone()
+    };
+
+    let logged_in = server(&[fp(1)]);
+    let saved = save_key(&logged_in, "key", false).await.unwrap();
+    assert_eq!(saved.change, PostQuantumChange::Kept(fp(1)));
+    assert!(saved.not_removed);
+    assert_eq!(pinned(&logged_in), fp(1));
+    // Removed on purpose: also the one pinned in between.
+    let logged_in = server(&[fp(1)]);
+    let saved = save_key(&logged_in, "key", true).await.unwrap();
+    assert_eq!(
+      saved.change,
+      PostQuantumChange::Removed { previous: fp(1) }
+    );
+    assert_eq!(pinned(&logged_in), "");
+
+    let changing = server(&[fp(3), fp(2), fp(1)]);
+    let e = save_key(&changing, "key", true).await.unwrap_err();
+    assert_eq!(e.status, StatusCode::CONFLICT);
+    assert_eq!(pinned(&changing), fp(3));
+  }
+
+  /// K-B-6 on a real MongoDB: of the Servers created at once with one
+  /// Periphery key (clones of a machine which onboard together), one
+  /// is created and the others are refused with a `409`, as when they
+  /// come one after the other. Before, each looked for a Server with
+  /// the key before any of them was stored, and all were created.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn servers_created_at_once_share_no_key_on_mongodb() {
+    use database::mungos::mongodb::bson::doc;
+    use futures_util::future::join_all;
+    use komodo_client::entities::user::system_user;
+
+    crate::encryption::init_test_keys();
+    let db =
+      crate::state::init_test_db_client("server_create_keys").await;
+    let args = WriteArgs {
+      user: system_user().to_owned(),
+      authenticated_at: None,
+    };
+    let pair = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let key = pair.hybrid_public_key(PkiKind::Mutual).unwrap();
+
+    let created = join_all((0..8).map(|clone| {
+      CreateServer {
+        name: format!("clone-{clone}"),
+        // Nothing to connect to.
+        config: PartialServerConfig {
+          enabled: Some(false),
+          ..Default::default()
+        },
+        public_key: Some(key.to_string()),
+      }
+      .resolve(&args)
+    }))
+    .await;
+    let (created, refused): (Vec<_>, Vec<_>) =
+      created.into_iter().partition(Result::is_ok);
+    assert_eq!((created.len(), refused.len()), (1, 7));
+    for refused in refused {
+      let e =
+        crate::helpers::status::marked_status(refused.err().unwrap());
+      assert_eq!(e.status, StatusCode::CONFLICT, "{:#}", e.error);
+    }
+    assert_eq!(
+      db.servers
+        .count_documents(doc! {
+          "info.public_key": pair.public.as_str(),
+        })
+        .await
+        .unwrap(),
+      1
+    );
+    assert_eq!(db.servers.count_documents(doc! {}).await.unwrap(), 1);
+  }
+
   /// `UpdateServerPublicKey` refuses a key with a fingerprint which
   /// the Core config's 'periphery_public_keys' give otherwise, with
   /// `400` and a text which names the config field: the confirm
@@ -912,6 +1115,22 @@ mod tests {
       .err()
       .unwrap();
     assert_eq!(e.status, StatusCode::BAD_REQUEST);
+
+    // The same for a Server created (or copied) with its key, which
+    // was stored with a pair no login is accepted with before.
+    let create =
+      |given: &str| new_server_info(Some(given), Some(&listed));
+    let e = create(&contradicting.to_string()).err().unwrap();
+    assert_eq!(e.status, StatusCode::BAD_REQUEST);
+    let info = create(&listed_key.to_string()).ok().unwrap().unwrap();
+    assert_eq!(info.public_key, listed_pair.public.as_str());
+    assert_eq!(
+      info.public_key_post_quantum,
+      listed_key.post_quantum.as_ref().unwrap().as_str()
+    );
+    assert!(
+      new_server_info(None, Some(&listed)).ok().unwrap().is_none()
+    );
   }
 
   /// K-C-1: rotating one Server whose Periphery key file can't be
@@ -940,5 +1159,28 @@ mod tests {
     push_rotation_log(&mut update, ServerKeyRotation::NotRotatable);
     update.finalize();
     assert!(update.success);
+  }
+
+  /// O-K-18: rotating one Server whose Periphery runs a version
+  /// before v2.4 says so with how Core knows, and what to do: a
+  /// failed Update, as nothing was rotated.
+  #[test]
+  fn a_periphery_before_v2_4_fails_the_explicit_rotation() {
+    let mut update = Update::default();
+    push_rotation_log(
+      &mut update,
+      ServerKeyRotation::PeripheryBeforeV2_4(String::from(
+        "it logged in with the handshake of a version before v2.4",
+      )),
+    );
+    update.finalize();
+    assert!(!update.success);
+    let log = &update.logs[0];
+    for says in [
+      "runs a version before v2.4 (it logged in with the handshake of a version before v2.4)",
+      "Update Periphery to v2.4 or newer",
+    ] {
+      assert!(log.stderr.contains(says), "{}", log.stderr);
+    }
   }
 }

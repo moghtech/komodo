@@ -148,8 +148,11 @@ async fn app() -> anyhow::Result<()> {
     encryption::init()
       .await
       .context("[FATAL] Failed to initialize database encryption")?;
-    // The supporter key in use: the one stored from the UI, else
-    // the config's. Logged, with what the badge shows.
+    // The supporter key in use: the one a super admin stored from the
+    // UI, if any. Komodo's config sets none (supporter.rs gives no
+    // `supporter_config_key`), so there is nothing to fall back to.
+    // Logged, with what the badge shows. The stored branding is
+    // loaded with it.
     mogh_supporter::server::init::<auth::KomodoAuthImpl>()
       .await
       .context("[FATAL] Failed to load the supporter key")?;
@@ -222,19 +225,12 @@ fn main() -> anyhow::Result<()> {
 /// every Periphery accepts (see [helpers::core_key_rotation]).
 fn resolve_interrupted_core_key_rotation() {
   use helpers::core_key_rotation::{
-    InterruptedRotation, resolve_interrupted_rotation,
+    interrupted_rotation_warning, resolve_interrupted_rotation,
   };
-  match resolve_interrupted_rotation(core_keys()) {
-    Ok(InterruptedRotation::None) => {}
-    Ok(InterruptedRotation::Committed) => warn!(
-      "A Core key rotation was interrupted after Core switched to its new key: removed the previous key. The Peripheries which prepared the rotation accept the new key, and drop the previous one at Core's first login"
-    ),
-    Ok(InterruptedRotation::Aborted) => warn!(
-      "A Core key rotation was interrupted before Core switched keys: aborted it, Core keeps its key, which every Periphery accepts. Run RotateCoreKeys again to rotate it"
-    ),
-    Err(e) => warn!(
-      "Failed to resolve an interrupted Core key rotation (RotateCoreKeys finishes it) | {e:#}"
-    ),
+  let keys = core_keys();
+  let found = resolve_interrupted_rotation(keys);
+  if let Some(warning) = interrupted_rotation_warning(keys, found) {
+    warn!("{warning}");
   }
 }
 

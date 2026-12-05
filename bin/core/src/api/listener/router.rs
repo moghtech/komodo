@@ -21,8 +21,8 @@ use serde::Deserialize;
 use tracing::Instrument;
 
 use crate::{
-  config::core_config, resource::KomodoResource,
-  state::all_resources_cache,
+  config::core_config, helpers::refusal::Refusal,
+  resource::KomodoResource, state::all_resources_cache,
 };
 
 use super::{
@@ -383,10 +383,18 @@ where
     warn!(
       resource_id = id,
       source_ip = ip.to_string(),
-      "Incoming webhook failed | ERROR: {:#}",
-      e.error
+      "{}",
+      failed_webhook_message(e)
     );
   })
+}
+
+/// The line Core logs for a webhook which failed, `e` as the limiter
+/// returned it: the error once, with its causes ([Refusal]). Each
+/// failure the limiter counts carries the attempts left, which show
+/// the error already.
+fn failed_webhook_message(e: &mogh_error::Error) -> String {
+  format!("Incoming webhook failed | ERROR: {}", Refusal(&e.error))
 }
 
 #[cfg(test)]
@@ -482,6 +490,18 @@ mod tests {
     key: String,
     ok: bool,
   ) -> Result<(), StatusCode> {
+    limited_attempt(limiter, ip, key, ok)
+      .await
+      .map_err(|e| e.status)
+  }
+
+  /// [attempt], with the error as the limiter returns it.
+  async fn limited_attempt(
+    limiter: &Arc<KeyedRateLimiter<String>>,
+    ip: IpAddr,
+    key: String,
+    ok: bool,
+  ) -> mogh_error::Result<()> {
     async move {
       if ok {
         Ok(())
@@ -496,7 +516,6 @@ mod tests {
       limiter, &ip, key,
     )
     .await
-    .map_err(|e| e.status)
   }
 
   /// One stale webhook from a git host's ip only blocks itself: the
@@ -531,6 +550,43 @@ mod tests {
     );
     // The valid webhook of another resource goes through.
     assert_eq!(attempt("web", true).await, Ok(()));
+  }
+
+  /// O-K-23: a refused webhook is logged with its error once
+  /// ([failed_webhook_message]). On a failure the limiter counts, it
+  /// puts the attempts left on top, which shows the error already: the
+  /// whole chain (`{:#}`) showed "Unauthorized | You have 1 attempts
+  /// remaining: Unauthorized". The `429` which follows shows its own
+  /// text.
+  #[tokio::test]
+  async fn a_refused_webhook_is_logged_with_its_error_once() {
+    let limiter: Arc<KeyedRateLimiter<String>> =
+      KeyedRateLimiter::new(false, 2, Duration::from_secs(60));
+    let git_host = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+    let refused = async || {
+      limited_attempt(
+        &limiter,
+        git_host,
+        String::from("stale"),
+        false,
+      )
+      .await
+      .unwrap_err()
+    };
+    assert_eq!(
+      failed_webhook_message(&refused().await),
+      "Incoming webhook failed | ERROR: Unauthorized | You have 1 attempts remaining"
+    );
+    refused().await;
+    let e = refused().await;
+    assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+    let message = failed_webhook_message(&e);
+    assert!(
+      message.starts_with(
+        "Incoming webhook failed | ERROR: Too many attempts | Try again in "
+      ),
+      "{message}"
+    );
   }
 
   /// The keyed limit is no resource existence oracle (K1-8): once a

@@ -62,7 +62,12 @@ use zeroize::Zeroizing;
 pub use database::encryption::fields::*;
 
 use crate::{
-  config::core_config, helpers::status::bad_request, state::db_client,
+  config::core_config,
+  helpers::{
+    docker_secrets::{DOCKER_SECRETS, resolves_under},
+    status::bad_request,
+  },
+  state::db_client,
 };
 
 /// Swapped as a whole by a rotation. Readers take one snapshot per
@@ -891,7 +896,8 @@ fn updates_allow_replacing_old(
 ///    Disk: `<path>`=K1, `.old`=K0. Values under K1.
 ///    Startup: as usual. Then, under the lock: check `<path>`
 ///    still holds K1, there is no `.next`, and `<path>` can be
-///    replaced (it is not a mount point of its own).
+///    replaced (it is not a mount point of its own) and keeps what
+///    is written there (it is not under /run/secrets/).
 /// 1. Write `.next`=K2. Disk: `<path>`=K1, `.old`=K0, `.next`=K2.
 ///    Values under K1. Startup completes the rotation
 ///    ([KeyFiles::complete_interrupted_rotation]): writes K1 to
@@ -1137,8 +1143,14 @@ impl KeyFiles {
   /// A symlinked key file is refused too: the rename would replace
   /// the link, leaving the file it points to (which other paths or
   /// backups may use) with the previous key.
+  ///
+  /// So is a key file under /run/secrets/, first
+  /// ([KeyFiles::check_outside]): the rotation would go through, and
+  /// the next start of the container could bring back the previous
+  /// key.
   fn check_replaceable(&self) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
+    self.check_outside(Path::new(DOCKER_SECRETS))?;
     let file = std::fs::symlink_metadata(&self.current)
       .with_context(|| {
         format!("Failed to read {:?}", self.current)
@@ -1167,6 +1179,40 @@ impl KeyFiles {
       ));
     }
     Ok(())
+  }
+
+  /// Refuses a rotation of a key file which resolves under `secrets`
+  /// ([DOCKER_SECRETS], or a test's directory in its place), whatever
+  /// its mode and whatever mount it is on (see
+  /// [crate::helpers::docker_secrets::under_docker_secrets]). It may
+  /// be a copy of a secret, which Docker Compose writes again at each
+  /// start of the container: that start would bring back the previous
+  /// key, and the new key would be nowhere, while the rotation sealed
+  /// every value under it. Checked before the sweep: no value is
+  /// sealed again.
+  fn check_outside(&self, secrets: &Path) -> anyhow::Result<()> {
+    if !resolves_under(&self.current, secrets) {
+      return Ok(());
+    }
+    let resolved = std::fs::canonicalize(&self.current)
+      .ok()
+      .filter(|resolved| *resolved != self.current)
+      .map(|resolved| format!(" ({resolved:?})"))
+      .unwrap_or_default();
+    Err(anyhow!(
+      "The key file {:?}{resolved} is under {}/, where Docker puts \
+      secrets, so it isn't rotated: it may be a copy of a secret, which \
+      Docker Compose writes again at each start of the container. That \
+      copy would bring back the previous key, and the values the \
+      rotation encrypted with the new key could no longer be decrypted. \
+      Rotate the key through the config instead: put the new key in the \
+      secret, set 'last_encryption_key' to the current one, and restart \
+      Core. Or keep the key file in a directory which persists, outside \
+      {}/, to rotate it with RotateEncryptionKey.",
+      self.current,
+      secrets.display(),
+      secrets.display(),
+    ))
   }
 
   /// Renames `.next` onto the key file: the commit point of a
@@ -1924,6 +1970,7 @@ mod tests {
   use std::{cell::Cell, os::unix::fs::PermissionsExt as _};
 
   use super::*;
+  use crate::helpers::docker_secrets::tests::no_process_started;
 
   thread_local! {
     /// Makes [copy_identity] fail as not permitted, in this thread.
@@ -2238,17 +2285,26 @@ mod tests {
   struct Scratch {
     dir: PathBuf,
     files: KeyFiles,
+    /// The key files lock is taken again at once in these tests: no
+    /// test starts a process meanwhile, which could hold on to it
+    /// ([no_process_started]).
+    _no_process: std::sync::RwLockReadGuard<'static, ()>,
   }
 
   impl Scratch {
     fn new() -> Scratch {
+      let _no_process = no_process_started();
       let dir = std::env::temp_dir().join(format!(
         "komodo-encryption-test-{}",
         uuid::Uuid::new_v4()
       ));
       std::fs::create_dir_all(&dir).unwrap();
       let files = KeyFiles::new(dir.join("encryption.key"));
-      Scratch { dir, files }
+      Scratch {
+        dir,
+        files,
+        _no_process,
+      }
     }
 
     /// Writes the key file fixture at `path`, over what is there.
@@ -3220,6 +3276,124 @@ mod tests {
     assert_eq!(scratch.id(&target), Some(k1));
     assert!(!files.next.exists());
     assert!(!files.old.exists());
+  }
+
+  /// O-K-16: a key file under /run/secrets/ (here a directory in its
+  /// place) is refused, also through a symlink: it may be a copy of a
+  /// secret, which the next start of the container writes again with
+  /// the previous key, and the values the rotation sealed under the
+  /// new key could no longer be opened. The error says what to do.
+  #[test]
+  fn rotation_is_refused_for_a_key_file_among_the_secrets() {
+    let scratch = Scratch::new();
+    // Resolved: the temporary directory may be behind a symlink.
+    let root = std::fs::canonicalize(&scratch.dir).unwrap();
+    let secrets = root.join("secrets");
+    let beside = root.join("secrets2");
+    for dir in [&secrets, &beside] {
+      std::fs::create_dir(dir).unwrap();
+      scratch.write(&dir.join("encryption.key"), 1);
+    }
+    let in_secrets = KeyFiles::new(secrets.join("encryption.key"));
+    let e = format!(
+      "{:#}",
+      in_secrets.check_outside(&secrets).unwrap_err()
+    );
+    assert!(
+      e.contains(&format!(
+        "{:?} is under {}/, where Docker puts secrets",
+        in_secrets.current,
+        secrets.display()
+      )),
+      "{e}"
+    );
+    assert!(e.contains("'last_encryption_key'"), "{e}");
+    // Through a symlinked directory: the resolved path is named too.
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&secrets, &link).unwrap();
+    let linked = KeyFiles::new(link.join("encryption.key"));
+    let e =
+      format!("{:#}", linked.check_outside(&secrets).unwrap_err());
+    assert!(
+      e.contains(&format!(
+        "{:?} ({:?}) is under",
+        linked.current, in_secrets.current
+      )),
+      "{e}"
+    );
+    // Beside it, and the scratch key file: not refused.
+    KeyFiles::new(beside.join("encryption.key"))
+      .check_outside(&secrets)
+      .unwrap();
+    scratch.files.check_outside(&secrets).unwrap();
+  }
+
+  /// O-K-16: the encryption key file under the real /run/secrets/ is
+  /// refused before the rotation's sweep (the check it runs first),
+  /// and by its file steps, writing nothing: modes 0600 and 0444, as
+  /// root, which writes each. Before, the rotation went through. In
+  /// /run/ and /run/secrets2/, the same key file rotates. Runs
+  /// [encryption_key_under_run_secrets_in_namespace] in a user and
+  /// mount namespace with a tmpfs over /run.
+  #[test]
+  fn rotation_is_refused_for_a_key_file_under_run_secrets() {
+    crate::helpers::docker_secrets::tests::run_in_namespace(
+      "encryption::tests::encryption_key_under_run_secrets_in_namespace",
+    );
+  }
+
+  #[test]
+  #[ignore = "run in a mount namespace by rotation_is_refused_for_a_key_file_under_run_secrets"]
+  fn encryption_key_under_run_secrets_in_namespace() {
+    let Some(_dir) =
+      crate::helpers::docker_secrets::tests::tmpfs_over_run()
+    else {
+      return;
+    };
+    let scratch = Scratch::new();
+    let k1 = kid(&key(1));
+    let files =
+      KeyFiles::new(PathBuf::from("/run/secrets/encryption.key"));
+    for file_mode in [0o600, 0o444] {
+      scratch.write(&files.current, 1);
+      set_mode(&files.current, file_mode);
+      let listing = || {
+        let mut names = std::fs::read_dir(DOCKER_SECRETS)
+          .unwrap()
+          .map(|entry| entry.unwrap().file_name())
+          .collect::<Vec<_>>();
+        names.sort();
+        names
+      };
+      let before = listing();
+      let e = format!("{:#}", files.check_replaceable().unwrap_err());
+      assert!(
+        e.contains(
+          "\"/run/secrets/encryption.key\" is under /run/secrets/"
+        ),
+        "{e}"
+      );
+      assert_eq!(listing(), before);
+      let e =
+        format!("{:#}", files.rotate_from(k1, &key(2)).unwrap_err());
+      assert!(e.contains("is under /run/secrets/"), "{e}");
+      assert_eq!(scratch.id(&files.current), Some(k1));
+      assert_eq!(mode(&files.current), file_mode);
+      assert!(!files.next.exists());
+      assert!(!files.old.exists());
+      std::fs::remove_file(&files.current).unwrap();
+    }
+    for path in
+      ["/run/encryption.key", "/run/secrets2/encryption.key"]
+    {
+      let files = KeyFiles::new(PathBuf::from(path));
+      std::fs::create_dir_all(parent_dir(&files.current)).unwrap();
+      scratch.write(&files.current, 1);
+      files.check_replaceable().unwrap();
+      files.rotate_from(k1, &key(2)).unwrap();
+      assert_eq!(scratch.id(&files.current), Some(kid(&key(2))));
+      assert_eq!(scratch.id(&files.old), Some(k1));
+    }
   }
 
   /// While another process holds the key files lock, a rotation is

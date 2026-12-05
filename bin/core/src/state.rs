@@ -86,9 +86,54 @@ pub async fn init_db_client() {
 
 /// server id => connection
 pub fn periphery_connections() -> &'static PeripheryConnections {
+  #[cfg(test)]
+  if let Some(own) = own_periphery_connections::current() {
+    return own;
+  }
   static CONNECTIONS: OnceLock<PeripheryConnections> =
     OnceLock::new();
   CONNECTIONS.get_or_init(Default::default)
+}
+
+/// Periphery connections of a test's own, in place of the ones the
+/// tests share ([periphery_connections]).
+#[cfg(test)]
+pub mod own_periphery_connections {
+  use std::cell::Cell;
+
+  use crate::connection::PeripheryConnections;
+
+  thread_local! {
+    static OWN: Cell<Option<&'static PeripheryConnections>> =
+      const { Cell::new(None) };
+  }
+
+  /// While held, [super::periphery_connections] gives the test which
+  /// took it Periphery connections of its own.
+  #[must_use]
+  pub struct Own;
+
+  impl Drop for Own {
+    fn drop(&mut self) {
+      OWN.with(|own| own.set(None));
+    }
+  }
+
+  /// Gives the test which calls it Periphery connections of its own,
+  /// on its thread, where a `#[tokio::test]` runs all its tasks. A
+  /// test with paused time needs them: while it waits a moment for
+  /// the lock of the shared ones, which another test holds, its
+  /// runtime is idle, so its time jumps ahead to its next timer.
+  pub fn take() -> Own {
+    let own: &'static PeripheryConnections =
+      Box::leak(Box::default());
+    OWN.with(|cell| cell.set(Some(own)));
+    Own
+  }
+
+  pub(super) fn current() -> Option<&'static PeripheryConnections> {
+    OWN.with(|own| own.get())
+  }
 }
 
 pub fn action_states() -> &'static ActionStates {

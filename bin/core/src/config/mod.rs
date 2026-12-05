@@ -98,8 +98,13 @@ static TOLD_CORE_PUBLIC_KEY: Mutex<Option<(SpkiPublicKey, String)>> =
 /// connection.
 ///
 /// A failure is logged: Core keeps its key, and its logins prove the
-/// X25519 key alone (eg. a key file it can't write, like a read-only
-/// secret mount). So is a key given inline, which is left as it is.
+/// X25519 key alone (eg. a read-only key file, like the mount of a
+/// secret). So is a key given inline, which is left as it is. Both
+/// logs say how the key gets one ([ADD_TO_THE_SAME_KEY]). From
+/// mogh_pki 4.2.1, a key file under `/run/secrets/` fails too, also
+/// one Core can write: it may be a copy of a secret, which the next
+/// start of the container writes again, without the post-quantum
+/// key.
 pub fn add_core_post_quantum_key() {
   let keys = core_keys();
   match keys.add_post_quantum_key() {
@@ -112,7 +117,7 @@ pub fn add_core_post_quantum_key() {
     ),
     Ok(false) => {}
     Err(e) => warn!(
-      "Failed to add a post-quantum key to the private key: logins prove the X25519 key alone until it has one | {e:#}"
+      "No post-quantum key was added to the private key: logins prove the X25519 key alone until it has one. If its file is read-only or a secret: {ADD_TO_THE_SAME_KEY} | {e:#}"
     ),
   }
   // The same X25519 key, told with another fingerprint now.
@@ -125,10 +130,16 @@ pub fn add_core_post_quantum_key() {
     .is_ok_and(|public_key| public_key.is_post_quantum());
   if !post_quantum && keys.path().is_none() {
     info!(
-      "The private key given inline has no post-quantum key, so logins prove the X25519 key alone. Replace it by a new one (`km key gen`), or use a key file, to prove both"
+      "The private key given inline has no post-quantum key, so logins prove the X25519 key alone. To prove both: {ADD_TO_THE_SAME_KEY}"
     );
   }
 }
+
+/// How a Core key which Core can't add a post-quantum key to (one
+/// given inline, a read-only key file, or a secret) gets one. It has
+/// to stay the same key: every Periphery pins its public key, and
+/// Komodo reaches none of them anymore to tell them a new one.
+const ADD_TO_THE_SAME_KEY: &str = "put the same key in a file which persists and Core can write (private_key = \"file:<path>\"). Core adds the post-quantum key there and keeps its public key, and the file then holds the key to use from now on. Don't use a new key instead: every Periphery refuses Core with it";
 
 /// The query Core connects to Periphery with, naming the host of
 /// the config field 'host'. An error when that is no url with a host:
@@ -521,6 +532,56 @@ mod tests {
   impl Drop for TestDir {
     fn drop(&mut self) {
       let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  /// K-B-3: what Core's log says to do about a key it can't add a
+  /// post-quantum key to works, for every form a key can be given
+  /// inline in: the same key in a file Core can write gets one, with
+  /// the public key every Periphery pins, and what the file then
+  /// holds proves both when it is given inline again.
+  #[test]
+  fn an_inline_core_key_gets_a_post_quantum_key_in_a_key_file() {
+    let dir = TestDir::new("add_to_the_same_key");
+    // As a version before v2.4 generated it: the X25519 key alone.
+    let private = mogh_pki::Pkcs8PrivateKey::from_raw_bytes(
+      PkiKind::Mutual,
+      &[7; 32],
+    )
+    .unwrap();
+    for (form, inline) in [
+      ("base64", private.as_str().to_string()),
+      ("pem", private.as_pem()),
+      ("raw", "a".repeat(32)),
+    ] {
+      let load = |spec: &str| {
+        RotatableKeyPair::from_private_key_spec(PkiKind::Mutual, spec)
+          .unwrap()
+      };
+      let hybrid = |keys: &RotatableKeyPair| {
+        keys.load().hybrid_public_key(PkiKind::Mutual).unwrap()
+      };
+      let given_inline = load(&inline);
+      assert!(
+        !given_inline.add_post_quantum_key().unwrap(),
+        "{form}"
+      );
+      assert!(!hybrid(&given_inline).is_post_quantum(), "{form}");
+
+      // As an editor, or `echo`, writes it.
+      let file = dir.write(form, &format!("{inline}\n"));
+      let in_file = load(&format!("file:{}", file.display()));
+      assert!(in_file.add_post_quantum_key().unwrap(), "{form}");
+      assert!(hybrid(&in_file).is_post_quantum(), "{form}");
+      assert_eq!(
+        in_file.load().public,
+        given_inline.load().public,
+        "{form}"
+      );
+
+      let inline_again =
+        load(&std::fs::read_to_string(&file).unwrap());
+      assert_eq!(hybrid(&inline_again), hybrid(&in_file), "{form}");
     }
   }
 
