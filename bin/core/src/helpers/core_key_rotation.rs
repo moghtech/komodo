@@ -25,7 +25,7 @@
 //! prepared Periphery accepts. A rotation a restart interrupted is
 //! resolved at startup ([resolve_interrupted_rotation]).
 
-use anyhow::Context as _;
+use anyhow::{Context as _, anyhow};
 use futures_util::future::join_all;
 use komodo_client::entities::server::{Server, ServerState};
 use mogh_pki::RotatableKeyPair;
@@ -34,7 +34,13 @@ use periphery_client::api::keys::{
   PrepareCorePublicKeyRotation,
 };
 
-use crate::{config::pinned_public_key, helpers::periphery_client};
+use crate::{
+  config::pinned_public_key,
+  helpers::{
+    docker_secrets::{DOCKER_SECRETS, under_docker_secrets},
+    periphery_client,
+  },
+};
 
 /// Which Servers a Core key rotation asks to prepare, from their
 /// states.
@@ -202,14 +208,33 @@ pub enum CoreKeyRotation<'a> {
   },
 }
 
+/// Refuses a rotation of Core's key file when it is under
+/// /run/secrets/ ([under_docker_secrets]), before anything is written
+/// or any Periphery is asked: it may be a copy of a secret, which the
+/// next start of the container writes again, with the previous key.
+/// The Peripheries no longer accept that key after the rotation, and
+/// Core couldn't reach any of them anymore.
+pub fn check_key_file_outside_docker_secrets(
+  keys: &RotatableKeyPair,
+) -> anyhow::Result<()> {
+  match keys.path() {
+    Some(path) if under_docker_secrets(path) => Err(anyhow!(
+      "Core's key file {path:?} is under {DOCKER_SECRETS}/, where Docker puts secrets, so it isn't rotated (nothing changed, no Periphery was asked): it may be a copy of a secret, which Docker Compose writes again at each start of the container, and that copy would bring back the previous key, which the Peripheries no longer accept after the rotation. Rotate the secret itself (put a new private key in it, and give each Periphery its public key in place of the previous one), or move the key file to a directory which persists, outside {DOCKER_SECRETS}/ (private_key = \"file:<path>\"), to rotate it"
+    )),
+    _ => Ok(()),
+  }
+}
+
 /// Rotates Core's key pair `keys` in two phases over the Servers the
 /// `plan` asks, see the [module docs](self). Errors before anything
-/// changed (the rotation couldn't begin).
+/// changed (the rotation couldn't begin), as for a key file under
+/// /run/secrets/ ([check_key_file_outside_docker_secrets]).
 pub async fn rotate_core_keys<'a>(
   keys: &RotatableKeyPair,
   plan: &CoreKeyRotationPlan<'a>,
   steps: &impl CoreKeyRotationSteps,
 ) -> anyhow::Result<CoreKeyRotation<'a>> {
+  check_key_file_outside_docker_secrets(keys)?;
   // A committed rotation whose retired key wasn't removed (its
   // cleanup failed): mogh_pki begins no rotation while it waits.
   if keys.retired()?.is_some() {
@@ -352,15 +377,69 @@ pub fn resolve_interrupted_rotation(
   Ok(InterruptedRotation::None)
 }
 
+/// The warning Core logs at startup for what
+/// [resolve_interrupted_rotation] `found` for its key pair `keys`, if
+/// anything.
+///
+/// For a key file under /run/secrets/, which RotateCoreKeys refuses
+/// ([check_key_file_outside_docker_secrets]), the warnings don't send
+/// the operator to RotateCoreKeys: they say what is true there. A
+/// rotation interrupted there (begun by a version which rotated such
+/// a key file) can't be finished by RotateCoreKeys, and with mogh_pki
+/// 4.2.1 not aborted at startup either: its next key stays beside the
+/// key file, for the operator to remove.
+pub fn interrupted_rotation_warning(
+  keys: &RotatableKeyPair,
+  found: anyhow::Result<InterruptedRotation>,
+) -> Option<String> {
+  let secret = keys.path().filter(|path| under_docker_secrets(path));
+  let warning = match (found, secret) {
+    (Ok(InterruptedRotation::None), _) => return None,
+    (Ok(InterruptedRotation::Committed), _) => String::from(
+      "A Core key rotation was interrupted after Core switched to its new key: removed the previous key. The Peripheries which prepared the rotation accept the new key, and drop the previous one at Core's first login",
+    ),
+    (Ok(InterruptedRotation::Aborted), None) => String::from(
+      "A Core key rotation was interrupted before Core switched keys: aborted it, Core keeps its key, which every Periphery accepts. Run RotateCoreKeys again to rotate it",
+    ),
+    (Ok(InterruptedRotation::Aborted), Some(path)) => format!(
+      "A Core key rotation was interrupted before Core switched keys: aborted it, Core keeps its key, which every Periphery accepts. RotateCoreKeys doesn't rotate it again: Core's key file {path:?} is under {DOCKER_SECRETS}/, where Docker puts secrets. Move the key file to a directory which persists, outside {DOCKER_SECRETS}/ (private_key = \"file:<path>\"), to rotate it"
+    ),
+    (Err(e), None) => format!(
+      "Failed to resolve an interrupted Core key rotation (RotateCoreKeys finishes it) | {e:#}"
+    ),
+    (Err(e), Some(path)) => {
+      let mut next = path.as_os_str().to_owned();
+      next.push(".next");
+      let next = std::path::PathBuf::from(next);
+      let left = if next.exists() {
+        format!(
+          ". Remove the next key the rotation left there ({next:?}): Core uses the key in its key file"
+        )
+      } else {
+        String::new()
+      };
+      format!(
+        "Failed to resolve an interrupted Core key rotation, which RotateCoreKeys doesn't finish: Core's key file {path:?} is under {DOCKER_SECRETS}/, where Docker puts secrets, and RotateCoreKeys doesn't rotate it{left} | {e:#}"
+      )
+    }
+  };
+  Some(warning)
+}
+
 #[cfg(test)]
 mod tests {
-  use std::{path::PathBuf, sync::Mutex};
+  use std::{path::Path, sync::Mutex};
 
   use anyhow::anyhow;
   use mogh_pki::PkiKind;
 
   use super::*;
-  use crate::config::hybrid_public_key;
+  use crate::{
+    config::hybrid_public_key,
+    helpers::docker_secrets::tests::{
+      TestDir, run_in_namespace, tmpfs_over_run,
+    },
+  };
 
   fn server(name: &str) -> Server {
     Server {
@@ -370,14 +449,12 @@ mod tests {
     }
   }
 
-  fn key_dir(name: &str) -> (PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!(
-      "komodo-core-key-rotation-{}-{name}",
-      std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let spec = format!("file:{}", dir.join("core.key").display());
+  /// A directory of its own for a test's key file, and the spec of
+  /// the key file in it. Removed when dropped, also when an assert
+  /// fails: the key file holds a private key.
+  fn key_dir(name: &str) -> (TestDir, String) {
+    let dir = TestDir::new(&format!("key_rotation_{name}"));
+    let spec = format!("file:{}", dir.0.join("core.key").display());
     (dir, spec)
   }
 
@@ -528,7 +605,7 @@ mod tests {
   /// Core's next login).
   #[tokio::test]
   async fn a_rotation_every_server_prepared_is_committed() {
-    let (dir, spec) = key_dir("commit");
+    let (_dir, spec) = key_dir("commit");
     let keys = load(&spec);
     let current = keys.load().public.to_string();
     let servers = [
@@ -564,7 +641,6 @@ mod tests {
     assert_eq!(cleanup_failed.len(), 1);
     assert_eq!(cleanup_failed[0].0.name, "b");
     assert_eq!(peripheries.accepted("b"), [current, next]);
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// D-K12: a reachable Server which can't prepare aborts the
@@ -572,7 +648,7 @@ mod tests {
   /// prepared Peripheries forget the next one.
   #[tokio::test]
   async fn a_server_which_cannot_prepare_aborts_the_rotation() {
-    let (dir, spec) = key_dir("abort");
+    let (_dir, spec) = key_dir("abort");
     let keys = load(&spec);
     let current = keys.load().public.to_string();
     let servers = [
@@ -601,7 +677,6 @@ mod tests {
       std::slice::from_ref(&current)
     );
     assert_eq!(peripheries.accepted("old"), [current]);
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// D-K12: a restart in the middle of a rotation. Before the commit,
@@ -610,7 +685,7 @@ mod tests {
   /// Periphery which prepared accepts the key Core is on.
   #[test]
   fn a_restart_resolves_an_interrupted_rotation() {
-    let (dir, spec) = key_dir("restart");
+    let (_dir, spec) = key_dir("restart");
     let keys = load(&spec);
     let current = keys.load().public.clone();
     assert_eq!(
@@ -652,6 +727,198 @@ mod tests {
       resolve_interrupted_rotation(&restarted).unwrap(),
       InterruptedRotation::None
     );
-    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  /// O-K-15: the startup warnings of a key file outside /run/secrets/
+  /// send the operator to RotateCoreKeys, as before.
+  #[test]
+  fn startup_warnings_send_to_rotate_core_keys_elsewhere() {
+    // Removed when dropped, also when an assert fails: the key file
+    // in it holds a private key.
+    let dir = TestDir::new("warnings");
+    let keys =
+      load(&format!("file:{}", dir.0.join("core.key").display()));
+    assert_eq!(
+      interrupted_rotation_warning(
+        &keys,
+        Ok(InterruptedRotation::None)
+      ),
+      None
+    );
+    let aborted = interrupted_rotation_warning(
+      &keys,
+      Ok(InterruptedRotation::Aborted),
+    )
+    .unwrap();
+    assert!(
+      aborted.ends_with("Run RotateCoreKeys again to rotate it")
+    );
+    let failed =
+      interrupted_rotation_warning(&keys, Err(anyhow!("refused")))
+        .unwrap();
+    assert!(
+      failed.contains("(RotateCoreKeys finishes it) | refused"),
+      "{failed}"
+    );
+  }
+
+  /// O-K-15: Core's key file under /run/secrets/ isn't rotated,
+  /// whatever its mode: it may be a copy of a secret, which Docker
+  /// Compose writes again at each start of the container, and that
+  /// copy would bring back the previous key, which the Peripheries no
+  /// longer accept after the rotation. Refused at once: no Periphery
+  /// is asked, and nothing is written. Before, the rotation went
+  /// through. The startup warnings of a rotation an earlier version
+  /// began there don't send the operator to RotateCoreKeys. Runs
+  /// [core_key_rotation_under_run_secrets_in_namespace], with real
+  /// files at the real path.
+  #[test]
+  fn a_core_key_file_under_run_secrets_is_not_rotated() {
+    run_in_namespace(
+      "helpers::core_key_rotation::tests::core_key_rotation_under_run_secrets_in_namespace",
+    );
+  }
+
+  #[tokio::test]
+  #[ignore = "run in a mount namespace by a_core_key_file_under_run_secrets_is_not_rotated"]
+  async fn core_key_rotation_under_run_secrets_in_namespace() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let Some(dir) = tmpfs_over_run() else {
+      return;
+    };
+    let secrets = Path::new(DOCKER_SECRETS);
+    let source = dir.join("source.key");
+    load(&format!("file:{}", source.display()));
+    // The key file `from` copied to `path` with `mode`, as Docker
+    // Compose copies a secret.
+    let copy = |from: &Path, path: &Path, mode: u32| {
+      std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+      std::fs::copy(from, path).unwrap();
+      std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(mode),
+      )
+      .unwrap();
+    };
+    // What a rotation could change: the files in the directory, and
+    // the key file's bytes, inode, mode and modification time.
+    let state = |path: &Path| {
+      let mut names = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+      names.sort();
+      let metadata = std::fs::metadata(path).unwrap();
+      (
+        names,
+        std::fs::read(path).unwrap(),
+        metadata.ino(),
+        metadata.mode(),
+        (metadata.mtime(), metadata.mtime_nsec()),
+      )
+    };
+    let servers = [(server("a"), ServerState::Ok)];
+    let plan = CoreKeyRotationPlan::new(&servers, false).unwrap();
+
+    let key_file = secrets.join("core.key");
+    let link = dir.join("link.key");
+    std::os::unix::fs::symlink(&key_file, &link).unwrap();
+    for mode in [0o600, 0o444] {
+      copy(&source, &key_file, mode);
+      // By its path, and through a symlink from outside.
+      for spec in [&key_file, &link] {
+        let before = state(&key_file);
+        let keys = load(&format!("file:{}", spec.display()));
+        let current = keys.load().public.to_string();
+        let peripheries = Peripheries::new(&["a"], &current);
+        let e =
+          match rotate_core_keys(&keys, &plan, &peripheries).await {
+            Ok(_) => panic!("Rotated {spec:?}"),
+            Err(e) => format!("{e:#}"),
+          };
+        assert!(
+          e.contains(&format!("{key_file:?} is under /run/secrets/")),
+          "{e}"
+        );
+        assert!(e.contains("no Periphery was asked"), "{e}");
+        // No Periphery was asked to prepare.
+        assert_eq!(
+          peripheries.accepted("a"),
+          std::slice::from_ref(&current)
+        );
+        assert_eq!(state(&key_file), before);
+        assert_eq!(keys.load().public.as_str(), current);
+        assert!(!keys.rotation_pending());
+        // The check RotateCoreKeys makes at once.
+        assert!(
+          check_key_file_outside_docker_secrets(&keys).is_err()
+        );
+      }
+      std::fs::remove_file(&key_file).unwrap();
+    }
+
+    // Beside it: rotated.
+    for path in ["/run/core.key", "/run/secrets2/core.key"] {
+      let path = Path::new(path);
+      copy(&source, path, 0o600);
+      let keys = load(&format!("file:{}", path.display()));
+      check_key_file_outside_docker_secrets(&keys).unwrap();
+      let current = keys.load().public.to_string();
+      let peripheries = Peripheries::new(&["a"], &current);
+      let rotation =
+        rotate_core_keys(&keys, &plan, &peripheries).await.unwrap();
+      let CoreKeyRotation::Committed { next, .. } = rotation else {
+        panic!("not committed: {path:?}");
+      };
+      assert_eq!(peripheries.accepted("a"), [next]);
+    }
+
+    // A rotation an earlier version began there, interrupted before
+    // the switch: its next key beside the key file. Neither warning
+    // sends the operator to RotateCoreKeys, which refuses the key
+    // file: the startup's own (mogh_pki 4.2.0 aborts the rotation,
+    // 4.2.1 refuses to), and the one of a failure (4.2.1's).
+    copy(&source, &key_file, 0o600);
+    let candidate = dir.join("candidate.key");
+    load(&format!("file:{}", candidate.display()));
+    let next = secrets.join("core.key.next");
+    let spec = format!("file:{}", key_file.display());
+    // The key pair at startup, with the next key left there.
+    let interrupted = || {
+      copy(&candidate, &next, 0o600);
+      let keys = load(&spec);
+      assert!(keys.candidate_waiting());
+      keys
+    };
+    let check = |warning: Option<String>| {
+      let warning = warning.unwrap();
+      assert!(
+        warning
+          .contains(&format!("{key_file:?} is under /run/secrets/")),
+        "{warning}"
+      );
+      assert!(!warning.contains("Run RotateCoreKeys"), "{warning}");
+      assert!(
+        !warning.contains("RotateCoreKeys finishes"),
+        "{warning}"
+      );
+      warning
+    };
+    let keys = interrupted();
+    check(interrupted_rotation_warning(
+      &keys,
+      resolve_interrupted_rotation(&keys),
+    ));
+    let keys = interrupted();
+    let failed = check(interrupted_rotation_warning(
+      &keys,
+      Err(anyhow!("refused")),
+    ));
+    assert!(
+      failed.contains(&format!(
+        "Remove the next key the rotation left there ({next:?})"
+      )),
+      "{failed}"
+    );
   }
 }

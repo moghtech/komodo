@@ -1,4 +1,4 @@
-use anyhow::{Context as _, anyhow};
+use anyhow::anyhow;
 use komodo_client::entities::server::{Server, ServerState};
 use mogh_resolver::HasResponse;
 use periphery_client::api::{
@@ -194,12 +194,8 @@ where
 /// Errors if the connection to the Server isn't up,
 /// after giving it a moment to reconnect.
 async fn wait_connected(server_id: &String) -> anyhow::Result<()> {
-  periphery_connections()
-    .get(server_id)
-    .await
-    .context("Server is not connected")?
-    .bail_if_not_connected()
-    .await
+  periphery_connections().connected(server_id).await?;
+  Ok(())
 }
 
 /// The Server name for an error message, or the id

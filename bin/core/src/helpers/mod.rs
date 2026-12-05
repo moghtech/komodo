@@ -35,6 +35,7 @@ pub mod cancel;
 pub mod channel;
 pub mod contents;
 pub mod core_key_rotation;
+pub mod docker_secrets;
 pub mod image_digest;
 #[cfg(test)]
 pub mod index_use;
@@ -44,6 +45,7 @@ pub mod mask;
 pub mod matcher;
 pub mod prune;
 pub mod query;
+pub mod refusal;
 pub mod source_file;
 pub mod status;
 pub mod swarm;
