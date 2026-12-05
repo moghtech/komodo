@@ -62,7 +62,7 @@ and passes it to compose with `--env-file`. The file starts with the line
 
 When the `environment` is empty, Komodo does not write an env file. If a file is at that path, Komodo gives it to compose. Komodo deletes the file only if it starts with the identifier line above. Files that Komodo wrote before v2.4 do not have the line, so such files must be deleted to stop their use, since compose still loads an `.env` file in the project directory automatically.
 
-`additional_env_files` are passed to compose with `--env-file` as well, before the Stack's own env file, which overrides them. Tracked files (the default) are shown by Komodo and compared for `DeployStackIfChanged`. Untracked files (`track = false`) are only passed to compose, eg. a file which a `compose_cmd_wrapper` like `sops exec-file` provides, or a [`.env` file mounted by Cicada](https://mogh.tech/cicada/docs/delivery/mounts#environment-file-mounts).
+`additional_env_files` are passed to compose with `--env-file` as well, before the Stack's own env file, which overrides them. Tracked files (the default) are shown by Komodo and compared for `DeployStackIfChanged`. Untracked files (`track = false`) are only passed to compose, eg. a file which a `compose_cmd_wrapper` like `sops exec-file` provides, or a [`.env` file mounted by Cicada](https://docs.mogh.tech/cicada/docs/delivery/mounts#environment-file-mounts).
 
 :::info
 In Swarm mode, `docker stack deploy` passes the env files a bit differently, see [Swarm Stacks](../swarm.md#stacks).
@@ -81,10 +81,14 @@ which needs Docker Compose v2.34.0 or newer on the host (only when an `env` is g
 ## Cancel a Deploy
 
 While a Stack is deploying, **Cancel Deploy** takes the place of the **Deploy** button (`CancelStackDeploy` in the API, `km x cancel-stack-deploy <stack>`).
-The step the deploy is on is stopped (its process is killed), and the steps after it don't run. Nothing is rolled back, what the deploy did until then stays as it is:
+Komodo sends `SIGTERM` to the step that the deploy is on. If the step continues after 10 seconds, Komodo sends `SIGKILL`. The subsequent steps do not start. Nothing is rolled back, what the deploy did until then stays as it is:
 
 - Cancelled during the pre deploy command, `docker compose build` or `docker compose pull`: the running services are untouched.
-- Cancelled during `docker compose up`: the services compose already recreated run the new version, the others are left as they were (or down, with `destroy_before_deploy`).
+- Cancelled during `docker compose up`: Services can be down after the cancel. Compose replaces the changed services one at a time. It stops and removes the previous container of a service before it starts the new container. A service that compose made or replaced, but did not start, has a new container that did not start. The service that compose replaced at the time of the cancel has a stopped previous container, and a new container with a temporary name (`<id>_<container name>`). The deploy removes that new container, and the next deploy then starts the service with its correct name. A service that compose did not start to replace keeps its previous container. With `destroy_before_deploy`, the services are down before `docker compose up` starts.
+- Cancelled during the post deploy command: The services use the new version, and Komodo records them as deployed. The Update of the deploy ends with **Deploy Cancelled**.
+- In Swarm mode, cancelled while Komodo removes the previous stack (`destroy_before_deploy`, or a changed project name): The stack stays removed.
+
+The step can start a container, for example with `docker run` or `docker compose run` in the pre deploy command. The container gets the signal only if the command sends it to the container. `docker run` and `docker compose run` do this. The container stops only if its main process stops on `SIGTERM`. A main process without a handler for `SIGTERM` ignores the signal, and the container continues to operate after the cancel.
 
 The deploy's Update shows the steps which ran and ends with **Deploy Cancelled**. Deploy again to bring the Stack to the state of its files.
 The cancel's own Update completes once the deploy is over, so the Stack can be deployed again right after it.
@@ -96,7 +100,9 @@ Cancelling needs Periphery v2.4 or newer on the Server. With an older Periphery 
 
 To import a running compose project, create a Stack in Komodo with access to the same compose files and attach the correct Server. Komodo matches projects by compose project name — if the running project name differs from the Stack name, set a custom `project_name` in the config. Run `docker compose ls` on the host to find existing project names.
 
-Until Komodo deploys the Stack itself, it finds the containers by the service names in the compose files, among the containers of that compose project only. A container of another project isn't shown for the Stack, even when one of its services is named like it (`container_name`), and a project which another Stack deployed can't be imported a second time.
+Komodo finds the containers of a Stack only in its compose project (Periphery v2.4 or a subsequent version). Komodo also does this after it deployed the Stack. Before Komodo deploys the Stack, it finds the containers by the service names in the compose files. Komodo does not show a container of a different project for the Stack, also when a service of the Stack has the same name (`container_name`). Komodo gives a service with a `container_name` only the container that has that name.
+
+A second Stack cannot import, deploy, or use a project that Komodo deployed a different Stack to. Komodo rejects the container actions (Start, Stop, Destroy, ...), the log, Deploy, and Run Service of the second Stack. This continues until you change its `project_name` or delete the other Stack. A `project_name` can change to the project of a different Stack after the last deploy of its Stack. Komodo then also rejects a deploy or Run Service for that Stack.
 
 ## Stack State
 
@@ -107,7 +113,7 @@ The Stack state is derived from the containers of each service, excluding any li
 - **Stopped**, **Paused**, etc.: all containers share that state.
 - **Down**: no containers exist for the project.
 
-A service which was added to the compose files since the last deploy, and isn't deployed yet, is listed as `Down` without making the Stack `Unhealthy`. So is a service behind an inactive profile.
+A service which was added to the compose files since the last deploy, and isn't deployed yet, is listed as `Down` without making the Stack `Unhealthy`. So is a service behind an inactive profile. Such a service shows no image update. As a result, auto update does not redeploy the Stack for it.
 
 Changes to the lifecycle state (containers starting, stopping, crashing) trigger a `StackStateChange` alert when `send_alerts` is enabled. When `send_unhealthy_alerts` is enabled, failing healthchecks instead open a `StackUnhealthy` alert once a service has been unhealthy for the core `unhealthy_alert_dwell` (default `1-min`), listing the unhealthy services, and resolve it once all healthchecks pass again. Services in `ignore_services` are excluded. In Swarm mode, a service counts as unhealthy while its tasks don't match their desired state.
 

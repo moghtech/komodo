@@ -439,9 +439,9 @@ signed_request_timestamp_tolerance_ms = 1000
 ## `optional`, `enrolled` (a key which signed with both keys before, or was
 ## registered with its fingerprint, must keep doing so) or `required`.
 ## Docs: https://komo.do/docs/setup/advanced#post-quantum-signatures
-## Env: KOMODO_SIGNING_KEY_POST_QUANTUM_SIGNATURES
+## Env: KOMODO_SIGNED_REQUEST_POST_QUANTUM_SIGNATURES
 ## Default: enrolled
-signing_key_post_quantum_signatures = "enrolled"
+signed_request_post_quantum_signatures = "enrolled"
 
 ## Every login is recorded (user, ip, login method), viewable in Settings / Login.
 ## The number of days to keep login records around, or 0 to disable pruning.

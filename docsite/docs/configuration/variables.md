@@ -48,4 +48,4 @@ flowchart LR
   - The variable **WILL NOT be available globally to all Komodo resources**, it will only be available to the resources on the associated Server resource on which that single Periphery agent is running.
   - This effectively distributes your secret locations, can be good or bad depending on your security requirements. Periphery fills these secrets in itself, so Core never sends them to Periphery.
 
-- **Use a dedicated secret management tool**, such as [**Cicada**](https://mogh.tech/cicada/docs/intro), alongside Komodo. **Your applications will pull the actual secret values from the dedicated secret management tool, they stay out of Komodo entirely**.
+- **Use a dedicated secret management tool**, such as [**Cicada**](https://docs.mogh.tech/cicada/docs/intro), alongside Komodo. **Your applications will pull the actual secret values from the dedicated secret management tool, they stay out of Komodo entirely**.

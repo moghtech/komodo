@@ -48,8 +48,10 @@ openssl genpkey -algorithm ed25519 -out komodo.key  # the private key, give to t
 openssl pkey -in komodo.key -pubout                 # the public key, give to Komodo
 ```
 
+You can give the public key with the fingerprint of its post-quantum key, as `<public key>.<fingerprint>` (refer to [Signing keys](../ecosystem/api.md#signing-keys)). Komodo then enrolls the key for [post-quantum signatures](./advanced.mdx#post-quantum-signatures) from the start. This is necessary when `signed_request_post_quantum_signatures` is `required`.
+
 ```bash title="core.env"
-## the public key, PEM or base64 SPKI
+## the public key, PEM or base64 SPKI, or <public key>.<fingerprint>
 KOMODO_INIT_ADMIN_SIGNING_KEY="MCowBQYDK2VwAyEA..."
 ## default: "init-admin"
 KOMODO_INIT_ADMIN_SIGNING_KEY_NAME=automation

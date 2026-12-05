@@ -7,7 +7,11 @@ The Komodo CLI, `km`, can be used to:
 - Perform Database **backup**, **restore**, and **copy**.
 - **Connect to server / container shell** via Komodo Terminals.
 
-The Komodo Core image comes packaged with the Komodo CLI, which is available for usage inside running container, for example to backup the database: `docker exec -it komodo-core-1 km db backup -y`. It inherits the Core database config in order to easily connect to the database for backups.
+The Komodo Core image comes packaged with the Komodo CLI, which is available for usage inside running container, for example to backup the database: `docker exec -it komodo-core-1 km db backup -y`.
+
+:::info
+To connect to the database, it reads the Core config files in `/config` and the `KOMODO_DATABASE_*` variables of the container. It does not read a `cicada://` config path of Core. If Core gets its database settings from Cicada, start the backup through Core (the **Backup Core Database** Procedure, or `km x backup-core-database`). Core then gives its own database settings to the backup process.
+:::
 
 ## Examples
 
@@ -142,7 +146,9 @@ Whenever you want to check how config will be loaded, you can use the `km config
 
 #### File detection
 
-When run, CLI will scan the **current working directory** in addition to `${HOME}/.config/komodo` for any files matching the wildcard pattern **`*komodo.cli*.*`**, parse them into a general representation, and then merge them together. Files which are detected later are merged later, meaning they will override on conflicting fields. By default, files in `${HOME}/.config/komodo` come first in the merge ordering, meaning they are **lower priority** than those detected in the current working directory. You can also override these default paths by passing `km -c /path/to/1/base.config.yaml -c ./overrides ...`. A `-c` path can also be a `cicada://` source, which loads the configuration file directly from [Cicada](https://mogh.tech/cicada/docs/intro).
+When run, CLI will scan the **current working directory** in addition to `${HOME}/.config/komodo` for any files matching the wildcard pattern **`*komodo.cli*.*`**, parse them into a general representation, and then merge them together. Files which are detected later are merged later, meaning they will override on conflicting fields. By default, files in `${HOME}/.config/komodo` come first in the merge ordering, meaning they are **lower priority** than those detected in the current working directory. You can also override these default paths by passing `km -c /path/to/1/base.config.yaml -c ./overrides ...`. A `-c` path can also be a `cicada://` source, which loads the configuration file directly from [Cicada](https://docs.mogh.tech/cicada/docs/intro).
+
+With a `cicada://` source, `km` connects to Cicada as a device. You set the connection with the `CICADA_*` variables (`CICADA_ADDRESS`, ...). The default path of its device key is `/config/keys/cicada.key`, which most workstations do not have. Set `CICADA_PRIVATE_KEY=file:${HOME}/.config/komodo/cicada.key`, or a different path that `km` can write. Refer to [Application Loader](https://docs.mogh.tech/cicada/docs/delivery/application-loader) for the variables.
 
 If you want `km` to find configuration files in another directory, you can make a `.kminclude` file inside one of the configured directories.
 

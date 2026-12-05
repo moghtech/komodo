@@ -78,10 +78,11 @@ Stopping and starting a container does **not** apply config changes — you must
 
 ### Cancel a Deploy
 
-**Cancel Deploy** (`CancelDeploy` in the API, `km x cancel-deploy <deployment>`) stops the step the deploy is on (its process is killed), and the steps after it don't run. Nothing is rolled back:
+**Cancel Deploy** (`CancelDeploy` in the API, `km x cancel-deploy <deployment>`) stops the step the deploy is on (Komodo sends `SIGTERM`, and `SIGKILL` after 10 seconds if the step continues), and the steps after it don't run. Nothing is rolled back:
 
 - Cancelled during the image pull, the running container is left as it is.
 - Cancelled while the existing container is stopped and removed, that container is left stopped (**Start** brings it back) or removed, and the new one isn't created.
+- In Swarm mode, Komodo removes the previous service before it makes the new service. After a cancel between these two steps, the Deployment has no service until you deploy it again. **Start** is not available in Swarm mode.
 
 The deploy's Update shows the steps which ran and ends with **Deploy Cancelled**. The cancel's own Update completes once the deploy is over.
 Cancelling needs Periphery v2.4 or newer on the Server. With an older Periphery the cancel fails, and the deploy goes on.

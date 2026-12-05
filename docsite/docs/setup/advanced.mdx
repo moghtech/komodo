@@ -100,12 +100,15 @@ The reverse proxy must forward the `Host` header of the request to Komodo Core w
 
 ## Signed requests
 
-[Signing keys](../ecosystem/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key. Komodo stores the associated public key, which is matched against request signatures to identify the client. Two things on Komodo's side influence whether a signed request is accepted:
+[Signing keys](../ecosystem/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key, and with the [post-quantum key](#post-quantum-signatures) derived from it. Komodo stores the associated public key, which is matched against request signatures to identify the client. A few things on Komodo's side influence whether a signed request is accepted:
 
-| Error (`401`)                                                                   | Cause                                                                                                 | Fix                                                                                                        |
-| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `Signed for a host this server is not configured as: '<host>'`                  | The client is configured with a Komodo address whose host is neither `host` nor one of `extra_hosts`. | Add the address to `extra_hosts`, or point the client at an address Komodo has.                            |
-| `Signed at a time too far from the clock of this server` (names the difference) | The client's clock differs from Komodo's by more than `signed_request_timestamp_tolerance_ms`.        | Keep the clocks synchronized with NTP. Raise the tolerance (up to `60000`) for clients whose clocks drift. |
+| Error (`401`)                                                                   | Cause                                                                                                                                                                                | Fix                                                                                                                                                                                             |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Signed for a host this server is not configured as: '<host>'`                  | The client is configured with a Komodo address whose host is neither `host` nor one of `extra_hosts`.                                                                                | Add the address to `extra_hosts`, or point the client at an address Komodo has.                                                                                                                 |
+| `Signed at a time too far from the clock of this server` (names the difference) | The client's clock differs from Komodo's by more than `signed_request_timestamp_tolerance_ms`.                                                                                       | Keep the clocks synchronized with NTP. Raise the tolerance (up to `60000`) for clients whose clocks drift.                                                                                      |
+| `A post-quantum signature is required`                                          | The client signed with only the Ed25519 key. The key is [enrolled for post-quantum signatures](#post-quantum-signatures), or `signed_request_post_quantum_signatures` is `required`. | Sign with the Ed25519 key and the post-quantum key. For the TypeScript client, use a runtime that has ML-DSA-65. For a script, refer to [Signed requests](../ecosystem/api.md#signed-requests). |
+| `This key is registered without its post-quantum key`                           | `signed_request_post_quantum_signatures` is `required`, and the key is not enrolled for post-quantum signatures.                                                                     | Delete the key, and make it again as `<public key>.<fingerprint>`.                                                                                                                              |
+| `Signed with another post-quantum key than the one this key is registered with` | Komodo keeps the fingerprint of a different post-quantum key for this key. The fingerprint was incorrect when you made the key.                                                      | Delete the key, and make it again with the correct fingerprint.                                                                                                                                 |
 
 ### Signed request hosts
 
@@ -127,6 +130,46 @@ Every signed request carries the time it was signed, and Komodo refuses one furt
 ```toml title="core.config.toml"
 signed_request_timestamp_tolerance_ms = 1000 # KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
 ```
+
+### Post-quantum signatures
+
+Komodo has post-quantum protection for signed requests. A client signs each request with two keys: the Ed25519 key of its signing key, and a post-quantum ML-DSA-65 key (FIPS 204). The client calculates the ML-DSA-65 key from the Ed25519 private key.
+
+A sufficiently large quantum computer could make Ed25519 signatures with only the public key. An attacker could then sign requests as the client. There is no known attack of this type on ML-DSA-65.
+
+#### Enrolled keys
+
+A signing key is **enrolled** for post-quantum signatures when Komodo holds the fingerprint of its ML-DSA-65 key. By default, Komodo then accepts the requests of this key only with both signatures. Only an enrolled key has post-quantum protection. A key becomes enrolled in one of these conditions:
+
+- Komodo accepts the first request that the key signs with both keys.
+- You make the key with its fingerprint, as `<public key>.<fingerprint>` (refer to [Signing keys](../ecosystem/api.md#signing-keys)).
+
+`km` and the Rust client sign each request with both keys. The TypeScript client can only do this if the available WebCrypto supports ML-DSA-65. In other runtimes, the TypeScript client signs with just the Ed25519 key.
+
+#### `signed_request_post_quantum_signatures` setting
+
+The `signed_request_post_quantum_signatures` configuration option tells Komodo which requests to accept with only the Ed25519 signature:
+
+| `signed_request_post_quantum_signatures` | Requests with only the Ed25519 signature                                                                                                                                                              |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `optional`                               | Komodo accepts them from all keys. A request with the two signatures enrolls the key.                                                                                                                 |
+| `enrolled` (default)                     | Komodo accepts them from a key until the key is enrolled.                                                                                                                                             |
+| `required`                               | Komodo rejects them. You must make each key with its fingerprint, or Komodo must make the key pair. Komodo rejects all requests of a key that is not enrolled, also requests with the two signatures. |
+
+```toml title="core.config.toml"
+signed_request_post_quantum_signatures = "enrolled" # KOMODO_SIGNED_REQUEST_POST_QUANTUM_SIGNATURES
+```
+
+With `enrolled`, a key that is not enrolled authenticates with only its Ed25519 signature. A user then has the protection of the weakest signing key of that user.
+
+The signing keys table on the profile page shows which keys are enrolled. When all keys in use are enrolled, set `required`. Komodo then accepts only enrolled keys.
+
+- When Komodo makes a key pair, the response contains the private key. The private key is then only as secret as that connection. To keep the private key on the client, make the key pair on the client and give Komodo `<public key>.<fingerprint>` (refer to [Signing keys](../ecosystem/api.md#signing-keys)).
+- More than one client can use the same signing key. When one of them signs with the two keys, all of them must sign with the two keys. Some clients sign with only the Ed25519 key, for example the TypeScript client in a runtime without ML-DSA-65, or a script. Give such a client a different signing key, or set `optional`.
+- Unless the setting is `optional`, Komodo closes an update websocket that started with only the Ed25519 signature when the key becomes enrolled.
+- Before you set `required`, make sure that all signing keys in use are enrolled. With `enrolled`, the first request of a key with the two signatures enrolls the key. With `required`, Komodo rejects with `400` a public key that you give without its fingerprint.
+- `init_admin_signing_key` also accepts `<public key>.<fingerprint>`, and Komodo then makes the key enrolled. With `required`, Komodo rejects a key without the fingerprint at startup. Komodo then does not make the admin user or the key, and writes the cause to the log.
+- If a proxy removes the `X-API-PQ-PUBLIC-KEY` header, Komodo rejects the request with this error: `X-API-SIGNATURE is not a signature (64 bytes, base64): it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY`.
 
 ## Container Healthchecks
 
@@ -190,9 +233,12 @@ Comment out the lines in `core.env` of the settings you move into the config fil
 - **Paths.** Komodo Core will load the config files at `KOMODO_CONFIG_PATHS` (default `/config`). It accepts comma separated files or directories, and merges any configuration files found at the paths, with later paths winning. `/config` holds the default config bundled into the image (`/config/.default.config.toml`), so a mounted `/config/config.toml` overrides it.
 - **Keywords.** In a directory, Core loads the files whose **whole name** matches one of the wildcard patterns in `KOMODO_CONFIG_KEYWORDS`. The default (`*config.*`) matches `config.toml` and `core.config.yaml`, but not `config_old.toml`.
 - **Includes.** A `.kcoreinclude` file in a directory lists more files or directories to load after the directory's own files, one per line.
-- **Cicada.** A path can be a `cicada://` source, eg. `KOMODO_CONFIG_PATHS=cicada://komodo/core.config.toml?env=komodo`. Core loads the file straight from [Cicada](https://mogh.tech/cicada/docs/intro) into memory at startup. Core connects to Cicada as a device, configured with the `CICADA_*` variables (`CICADA_ADDRESS`, ...), and keeps its device key at `/config/keys/cicada.key` (in the `keys` volume). See [Loading Komodo configuration from Cicada](https://mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada).
+- **Cicada.** A path can be a `cicada://` source, eg. `KOMODO_CONFIG_PATHS=cicada://komodo/core.config.toml?env=komodo`. Core loads the file straight from [Cicada](https://docs.mogh.tech/cicada/docs/intro) into memory at startup. Core connects to Cicada as a device, configured with the `CICADA_*` variables (`CICADA_ADDRESS`, ...), and keeps its device key at `/config/keys/cicada.key` (in the `keys` volume). See [Loading Komodo configuration from Cicada](https://docs.mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada). A file from Cicada is different from a local config file:
+  - Cicada replaces the `[[SECRET]]` placeholders in the file. Core does not replace `${VARIABLE}` or `$(command)`, and gives no warning about unknown keys.
+  - A `km` that you start in the Core container (`docker exec ... km ...`) does not read the file. Refer to [Komodo CLI](../ecosystem/cli.mdx) for the database backup.
+  - The database backup does not read `max_backups` or `backups_folder` from the file. Keep them in `/config`, or set `KOMODO_CLI_MAX_BACKUPS` / `KOMODO_CLI_BACKUPS_FOLDER`.
 - **Merging.** Tables (eg. `[secrets]`) are merged key by key, and lists (eg. `trusted_proxies`) are extended, so a later file can add to them but not remove from them. With `KOMODO_MERGE_NESTED_CONFIG=false` / `KOMODO_EXTEND_CONFIG_ARRAYS=false`, the last file setting a table / list replaces it instead.
-- **Interpolation.** Values can use `${VARIABLE}` to be replaced by the environment variable (empty when it isn't set), and `$(command)` to be replaced by the output of a command (eg. `$(hostname)`).
+- **Interpolation.** Values in a local config file can use `${VARIABLE}` to be replaced by the environment variable (empty when it isn't set), and `$(command)` to be replaced by the output of a command (eg. `$(hostname)`).
 - **Errors.** A config file which can't be read or fails to parse will prevent Core or Periphery from starting up, with an error naming the file. Blank files and files with only comments are fine. `KOMODO_CONFIG_DEBUG=true` logs which files are loaded.
 
 Environment variables override the config files. Each field's variable is named on its `Env:` line in the
