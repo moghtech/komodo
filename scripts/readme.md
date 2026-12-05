@@ -50,10 +50,16 @@ These scripts will set up Komodo Periphery on your hosts, managed by systemd.
 The new binary is downloaded next to the installed one, and only replaces it once it is complete and runs (`periphery --version`). A failed download leaves the installed Periphery running.
 Periphery is restarted at the end. When the script runs in a Komodo terminal on the same Server, the terminal closes with the restart.
 
+*Note*. Going back to a version before 2.4 (`--version=v2.3.4`): Periphery 2.4 adds a post-quantum key to its private key file, and a
+version before can't read the file then. The installer stops before it changes anything, and prints the command which writes the file
+again without that key. Such a version also accepts inbound connections from any Core while `core_public_keys` isn't set: the installer
+warns about it, and `--core-public-keys` sets it.
+
 *Note*. The script can usually detect aarch64 system and use the periphery-aarch64 binary.
 
 *Note*. The config file is written readable by its owner only, as it can hold the onboarding key and other secrets.
-Re-running the script also restricts a config file written by an earlier version of the script.
+Re-running the script also restricts a config file written by an earlier version of the script (unless Periphery runs as another
+user than the owner of the file, and couldn't read it anymore).
 Remove `onboarding_key` from the config file once the Server shows up in Komodo.
 
 *Note*. The onboarding key is taken from the `PERIPHERY_ONBOARDING_KEY` environment variable, from a file with
@@ -75,9 +81,9 @@ updates that file where it is, which it can't do for a key written into `core_pu
 Core 2.4 and later shows its key as `<key>.<fingerprint>`, with the fingerprint of its post-quantum key. Given in this form, the
 key goes to the file as before, and `<key>.<fingerprint>` to `<root directory>/keys/core.pq`, where Periphery 2.4 and later keeps the
 post-quantum keys it requires: Core then has to prove both from its first login. Without the fingerprint, Periphery pins the
-post-quantum key Core proves first. A `core.pq` which holds another fingerprint for the key stops the installer too. So does a line
-of `core.pq` which starts with a key but has no fingerprint after it which Periphery can read: Periphery accepts no Core with that key
-until the line is corrected or removed.
+post-quantum key Core proves first. A `core.pq` (or a file of the key) which holds another fingerprint for the key stops the installer
+too. So does a line of `core.pq` which starts with a key but has no fingerprint after it which Periphery can read: Periphery accepts no
+Core with that key until the line is corrected or removed.
 Given on a re-run, the flag also replaces `core_public_keys` of the existing config: a key an earlier installer wrote into it
 is commented out, and the file pin used instead (the installer prints what it changed).
 
@@ -129,6 +135,7 @@ For additional information on configuring the systemd service, see the systemd s
 
 Usually the installer will only create the systemd service files (`periphery.service`) if one doesn't already exist.
 This means the user is free to customize it to fit their needs, such as changing the `User=` running the binary.
+The config and the Core public key files the installer creates then belong to that user.
 
 You can change this behavior by passing `--force-service-file`, which will restore the service file
 to the current default.

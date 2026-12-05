@@ -2,7 +2,10 @@ import argparse
 import base64
 import sys
 import os
+import pwd
+import shlex
 import shutil
+import stat
 import platform
 import json
 import subprocess
@@ -139,6 +142,49 @@ def read_text_file(path):
 	with open(path, encoding="utf-8") as f:
 		return f.read()
 
+def read_owned_file(path):
+	"""The text of a file with its (uid, gid, mode), both of the same open
+	file: what one file holds never goes to the owner of another."""
+	with open(path, encoding="utf-8") as f:
+		info = os.fstat(f.fileno())
+		return f.read(), (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+
+def create_file(path, text, owner):
+	"""Creates a file, never over one which exists. `owner` is its (uid, gid,
+	mode), in place before anything is written to it."""
+	uid, gid, mode = owner
+	fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+	with open(fd, "w", encoding="utf-8", newline="\n") as f:
+		# Only root can give a file to another user.
+		if os.geteuid() == 0:
+			os.fchown(fd, uid, gid)
+		os.fchmod(fd, mode)
+		f.write(text)
+		f.flush()
+		os.fsync(fd)
+
+def replace_file(path, text, owner):
+	"""Renames a new file over the one at `path`, so an interrupted write
+	never leaves half a file."""
+	new_file = f"{path}.new"
+	if os.path.lexists(new_file):
+		os.remove(new_file)
+	create_file(new_file, text, owner)
+	os.replace(new_file, path)
+
+def make_directory(path, owner):
+	"""Creates a directory Periphery writes to, with the missing ones above
+	it. They belong to the user Periphery runs as, as its files do."""
+	missing = []
+	directory = os.path.abspath(path)
+	while not os.path.isdir(directory):
+		missing.append(directory)
+		directory = os.path.dirname(directory)
+	os.makedirs(path, exist_ok=True)
+	if os.geteuid() == 0:
+		for directory in missing:
+			os.chown(directory, owner[0], owner[1], follow_symlinks=False)
+
 def latest_version():
 	try:
 		with urllib.request.urlopen("https://api.github.com/repos/moghtech/komodo/releases/latest") as res:
@@ -149,10 +195,10 @@ def latest_version():
 			"\nPass the version to install with '--version', like '--version=v2.0.0'."
 		)
 
-def pins_first_core(version):
-	"""Whether this Periphery version (2.4.0 and later) pins the key of the
-	first Core which connects, when no Core public keys are configured.
-	Assumes so for a version it can't read."""
+def at_least_v2_4(version):
+	"""Whether this Periphery version is 2.4.0 or later: those have post-quantum
+	keys, and pin the key of the first Core which connects when no Core public
+	keys are configured. Assumes so for a version it can't read."""
 	try:
 		parts = [int(part) for part in version.lstrip("v").split("-")[0].split(".")]
 	except ValueError:
@@ -195,6 +241,27 @@ def root_directory(args, home_dir):
 def systemctl(args, *command):
 	user = ["--user"] if args.user else []
 	subprocess.run(["systemctl", *user, *command], check=True)
+
+def new_file_owner(args):
+	"""
+	The (uid, gid, mode) of the files this installer creates for Periphery:
+	only the user Periphery runs as can read them. That is who runs the
+	installer, or the 'User=' the operator set in the systemd service.
+	"""
+	uid = os.geteuid()
+	if not args.user:
+		show = subprocess.run(
+			["systemctl", "show", "--property=User", "periphery"],
+			stdout=subprocess.PIPE,
+			universal_newlines=True,
+		)
+		user = show.stdout.strip()[len("User="):]
+		try:
+			uid = pwd.getpwnam(user).pw_uid
+		except KeyError:
+			# No 'User=', or one given as a number.
+			uid = int(user) if user.isdigit() else uid
+	return uid, -1, 0o600
 
 def download_binary(args, bin_dir):
 	# ensure bin_dir exists
@@ -322,22 +389,32 @@ def core_key_pem(key):
 	return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n"
 
 def pinned_core_key(contents):
-	"""The key (base64 SPKI DER, canonical) a Core public key file holds, as
-	PEM or base64, or None when it holds none."""
-	body = "".join(
-		line.strip() for line in contents.splitlines()
-		if line.strip() and not line.strip().startswith("-----")
-	)
-	try:
-		return base64.b64encode(base64.b64decode(body, validate=True)).decode("ascii") or None
-	except ValueError:
+	"""
+	The key a Core public key file holds, as Periphery reads it: PEM or base64
+	SPKI DER, which a '.' and the fingerprint of Core's post-quantum key may
+	follow (as the Komodo Settings page shows Core's key). Gives
+	(key, fingerprint), the fingerprint None without one, or None when the
+	file holds no key.
+	"""
+	text, dot, fingerprint = contents.strip().rpartition(".")
+	if not dot:
+		text, fingerprint = fingerprint, None
+	elif not is_post_quantum_fingerprint(fingerprint):
 		return None
+	lines = text.strip().splitlines()
+	# As PEM, the key is the one line between the two which frame it.
+	if len(lines) == 3 and lines[0].startswith("-----BEGIN") and lines[2].startswith("-----END"):
+		lines = lines[1:2]
+	if len(lines) != 1 or not is_core_public_key(lines[0]):
+		return None
+	return lines[0], fingerprint
 
 def core_pin_plan(entries, root_dir, explicit):
 	"""
 	How the Core public keys of '--core-public-keys' (parse_core_public_keys)
-	are pinned: (files, spec). `files` is the list of (path, key) to write,
-	the first key at <root_dir>/keys/core.pub, the n-th at keys/core-<n>.pub.
+	are pinned: (files, spec). `files` is the list of (path, key) to write
+	(the key as given, also with its fingerprint), the first key at
+	<root_dir>/keys/core.pub, the n-th at keys/core-<n>.pub.
 	`spec` is the 'core_public_keys' value of the config, or None to leave it
 	unset: a single key at keys/core.pub is the default pin of Periphery 2.4
 	and later, which a Core key rotation updates where it is. `explicit`
@@ -355,7 +432,7 @@ def core_pin_plan(entries, root_dir, explicit):
 			continue
 		name = "core.pub" if not files else f"core-{len(files) + 1}.pub"
 		path = f"{root_dir}/keys/{name}"
-		files.append((path, value.partition(".")[0]))
+		files.append((path, value))
 		specs.append(f"file:{path}")
 	if not specs:
 		return files, None
@@ -499,45 +576,104 @@ def add_post_quantum_pins(path, contents, pins):
 		updated += "\n"
 	return updated + "".join(f"{pin}\n" for pin in added)
 
-def config_root_directory(config):
-	"""The top-level 'root_directory' of an existing config's text, or None
-	when it sets none (Periphery's default then is the installer's) or one
-	this can't read (a single line string only)."""
+def config_value(config, *names):
+	"""The value of a top-level setting (under one of its `names`) as the text
+	of an existing config has it, or None when the config doesn't set it."""
 	for line in config.split("\n"):
-		stripped = line.strip()
-		if stripped.startswith("["):
+		line = line.strip()
+		if line.startswith("["):
 			return None
-		if not stripped.startswith("root_directory"):
-			continue
-		key, _, value = stripped.partition("=")
-		if key.strip() != "root_directory":
-			continue
-		value = value.split(" #")[0].strip()
-		try:
-			if value.startswith('"') and not value.startswith('"""'):
-				return json.loads(value)
-		except ValueError:
-			return None
-		if value.startswith("'") and not value.startswith("'''") and value.endswith("'") and len(value) > 1:
-			return value[1:-1]
-		return None
+		name, equals, value = line.partition("=")
+		if equals and name.strip() in names:
+			return value.split(" #")[0].strip()
 	return None
 
-def key_file_conflict(path, contents, key):
+def config_string(config, name):
+	"""A top-level string setting of an existing config's text, or None when
+	it sets none or one this can't read (a single line string only)."""
+	value = config_value(config, name) or ""
+	try:
+		if value.startswith('"') and not value.startswith('"""'):
+			return json.loads(value)
+	except ValueError:
+		return None
+	if value.startswith("'") and not value.startswith("'''") and value.endswith("'") and len(value) > 1:
+		return value[1:-1]
+	return None
+
+def accepts_any_core(config):
+	"""Whether a Periphery before 2.4 accepts inbound connections from any Core
+	with this config's text. It has no default Core public key file for them,
+	so the Core an earlier Periphery 2.4 pinned there doesn't count."""
+	def unset(*names):
+		return config_value(config, *names) in (None, '""', "''", "[]")
+
+	inbound = config_value(config, "server_enabled")
+	if inbound is None:
+		inbound = "true" if unset("core_address", "core_addresses") else "false"
+	# With passkeys, it asks for one of them.
+	return inbound == "true" and unset("core_public_key", "core_public_keys") and config_value(config, "passkeys") is None
+
+# The algorithm of a post-quantum key (ML-DSA-65) as a private key file names
+# it: the DER of its object identifier.
+ML_DSA_65_OID = bytes.fromhex("0609608648016503040312")
+
+def holds_post_quantum_key(path):
+	"""Whether the private key file at `path` (PEM or base64 DER) holds a
+	post-quantum key beside the X25519 key. No error of this names what is in
+	the file: one which can't be read holds none."""
+	try:
+		with open(path, "rb") as f:
+			body = b"".join(line for line in f.read().splitlines() if not line.startswith(b"-----"))
+		return ML_DSA_65_OID in base64.b64decode(body)
+	except (OSError, ValueError):
+		return False
+
+def check_private_key_file(config, root_dir, version):
+	"""Stops (ValueError) before a Periphery before 2.4 is installed which
+	can't read the private key file it has with this `config`: Periphery 2.4
+	adds a post-quantum key to the file, and one before doesn't start then."""
+	spec = config_string(config, "private_key") or f"file:{root_dir}/keys/periphery.key"
+	path = spec[len("file:"):].strip()
+	if not spec.startswith("file:") or not holds_post_quantum_key(path):
+		return
+	key_file, plain = shlex.quote(path), shlex.quote(f"{path}.plain")
+	raise ValueError(
+		f"Periphery {version} can't read the private key file {path}: Periphery 2.4 added a post-quantum key to it."
+		" Write the file again without that key (the public key stays the same), then run this installer again:"
+		f"\nopenssl pkey -in {key_file} -out {plain} && cp {plain} {key_file} && rm {plain}"
+		"\nThe other steps of a downgrade: https://komo.do/docs/releases/v2.4.0#downgrading"
+	)
+
+def key_file_conflict(path, contents, given, reads_fingerprint):
 	"""
 	Why the existing file at `path` (holding `contents`) can't be the pin of
-	`key`, or None when it pins that key already. The installer never writes
-	over it: it may be the key Core rotated to since.
+	the `given` key ('<key>', or '<key>.<fingerprint>'), or None when it pins
+	that key already. The installer never writes over it: it may be the key
+	Core rotated to since. `reads_fingerprint` says whether the Periphery to
+	install reads a fingerprint in the file (2.4 and later).
 	"""
 	pinned = pinned_core_key(contents)
-	if pinned == key:
-		return None
 	if pinned is None:
-		return f"{path} exists, and holds no Core public key. Remove it to pin the given key there."
-	return (
-		f"{path} pins another Core public key ({pinned}), eg. one Core rotated to since."
-		" Leave '--core-public-keys' out to keep it, or remove the file to pin the given key."
-	)
+		return f"{path} exists, and holds no Core public key Periphery can read. Remove it to pin the given key there."
+	key, fingerprint = pinned
+	given_key, _, given_fingerprint = given.partition(".")
+	if key != given_key:
+		return (
+			f"{path} pins another Core public key ({key}), eg. one Core rotated to since."
+			" Leave '--core-public-keys' out to keep it, or remove the file to pin the given key."
+		)
+	if fingerprint is not None and not reads_fingerprint:
+		return (
+			f"{path} holds the fingerprint of Core's post-quantum key behind Core's public key,"
+			" which a Periphery before 2.4 can't read. Remove the '.' and the fingerprint there."
+		)
+	if given_fingerprint and fingerprint not in (None, given_fingerprint):
+		return (
+			f"{path} pins another post-quantum key ({fingerprint}) for the Core public key {key}."
+			" Give the key without the fingerprint to keep it, or remove the file to pin the given one."
+		)
+	return None
 
 def set_core_public_keys(config, spec):
 	"""
@@ -609,10 +745,11 @@ def map_config_line(args, home_dir, line):
 		return f'core_public_keys = {toml_string(args.core_public_keys_spec)}'
 	return line
 
-def write_config(args, home_dir, config_dir):
+def write_config(args, home_dir, config_dir, owner):
 	"""
-	Writes a new config file, readable by its owner only: it can hold the
-	onboarding key, and later other secrets. Returns whether it wrote one.
+	Writes a new config file for the `owner` of new files (new_file_owner): it
+	can hold the onboarding key, and later other secrets. Returns whether it
+	wrote one.
 	"""
 	config_file = f'{config_dir}/periphery.config.toml'
 
@@ -620,7 +757,17 @@ def write_config(args, home_dir, config_dir):
 	if os.path.isfile(config_file):
 		print(f'Config at {config_file} already exists, skipping...')
 		# Config files written by earlier versions of this script are world readable.
-		if os.stat(config_file).st_mode & 0o077:
+		info = os.stat(config_file)
+		if owner[0] not in (0, info.st_uid):
+			# Periphery runs as neither root nor the owner of the file: it reads
+			# it through the group, or as every user can, and needs that to start.
+			if info.st_mode & 0o004:
+				print(
+					f"WARN: Every user can read {config_file}, and it can hold secrets. It is left so, as Periphery runs as"
+					" another user than its owner: give it to that user with 'chown', then make it readable by its owner only"
+					" with 'chmod 600'."
+				)
+		elif info.st_mode & 0o077:
 			print(f'making {config_file} readable by its owner only')
 			try:
 				os.chmod(config_file, 0o600)
@@ -630,25 +777,18 @@ def write_config(args, home_dir, config_dir):
 
 	print(f'creating config at {config_file}')
 
-	# ensure config dir exists
-	if not os.path.isdir(config_dir):
-		os.makedirs(config_dir)
+	make_directory(config_dir, owner)
 
 	with urllib.request.urlopen(args.config_url) as res:
 		template = res.read().decode("utf-8").split("\n")
 	lines = [map_config_line(args, home_dir, line) for line in template]
-	config = "\n".join(lines)
-
-	# Created owner only, before anything is written to it.
-	fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-	with open(fd, "w", encoding="utf-8", newline="\n") as f:
-		f.write(config)
+	create_file(config_file, "\n".join(lines), owner)
 
 	return True
 
-def check_core_key_files(files):
+def check_core_key_files(files, reads_fingerprint):
 	"""Stops (ValueError) before anything is installed when a Core public key
-	file to write exists with another key (key_file_conflict)."""
+	file to write exists and doesn't pin the key (key_file_conflict)."""
 	for path, key in files:
 		if not os.path.lexists(path):
 			continue
@@ -656,56 +796,51 @@ def check_core_key_files(files):
 			contents = read_text_file(path)
 		except (OSError, UnicodeDecodeError) as e:
 			raise ValueError(f"{path} exists and can't be read ({e}): remove it to pin the given key there.") from None
-		conflict = key_file_conflict(path, contents, key)
+		conflict = key_file_conflict(path, contents, key, reads_fingerprint)
 		if conflict:
 			raise ValueError(conflict)
 
-def write_core_key_files(files):
-	"""Writes each Core public key file which isn't there yet, as PEM, readable
-	by its owner only (as Periphery writes its key files), never over a file."""
-	for path, key in files:
+def write_core_key_files(files, owner):
+	"""Writes each Core public key file which isn't there yet, as PEM, for the
+	`owner` of new files (new_file_owner), never over a file. It holds the
+	X25519 key alone (core_pin_plan)."""
+	for path, given in files:
+		key = given.partition(".")[0]
 		if os.path.lexists(path):
 			print(f'Core public key file {path} already pins this key, keeping it')
 			continue
-		os.makedirs(os.path.dirname(path), exist_ok=True)
-		fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-		with open(fd, "w", encoding="ascii", newline="\n") as f:
-			f.write(core_key_pem(key))
+		make_directory(os.path.dirname(path), owner)
+		create_file(path, core_key_pem(key), owner)
 		print(f'pinned the Core public key {key} at {path}, a file Periphery updates when Core rotates its key')
 
 def read_post_quantum_pins(path):
-	"""The text of the file of post-quantum pins, None when there is none.
-	ValueError for one which can't be read."""
+	"""The text of the file of post-quantum pins with its owner
+	(read_owned_file), both None when there is none. ValueError for one which
+	can't be read."""
 	if not os.path.lexists(path):
-		return None
+		return None, None
 	try:
-		return read_text_file(path)
+		return read_owned_file(path)
 	except (OSError, UnicodeDecodeError) as e:
 		raise ValueError(
 			f"{path} exists and can't be read ({e}): fix or remove it to pin the given post-quantum key there."
 		) from None
 
-def write_post_quantum_pins(path, pins, checked):
+def write_post_quantum_pins(path, pins, checked, owner):
 	"""Adds the post-quantum `pins` (post_quantum_pins) which the file at
-	`path` doesn't hold yet (add_post_quantum_pins), through a new file
-	renamed over it, readable by its owner only. `checked` says whether the
-	installed Periphery checks them (2.4 and later)."""
+	`path` doesn't hold yet (add_post_quantum_pins). The file keeps its owner
+	and mode, a new one is for the `owner` of new files (new_file_owner).
+	`checked` says whether the installed Periphery checks them (2.4 and
+	later)."""
 	if not pins:
 		return
-	updated = add_post_quantum_pins(path, read_post_quantum_pins(path), pins)
+	contents, existing_owner = read_post_quantum_pins(path)
+	updated = add_post_quantum_pins(path, contents, pins)
 	if updated is None:
 		print(f"{path} already pins the post-quantum key given with the Core public key, keeping it")
 		return
-	os.makedirs(os.path.dirname(path), exist_ok=True)
-	new_file = f"{path}.new"
-	if os.path.lexists(new_file):
-		os.remove(new_file)
-	fd = os.open(new_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-	with open(fd, "w", encoding="utf-8", newline="\n") as f:
-		f.write(updated)
-		f.flush()
-		os.fsync(f.fileno())
-	os.replace(new_file, path)
+	make_directory(os.path.dirname(path), owner)
+	replace_file(path, updated, existing_owner or owner)
 	print(f"pinned the post-quantum key given with the Core public key at {path}: Core has to prove both from its first login")
 	if not checked:
 		print("Note. A Periphery before 2.4 doesn't check the post-quantum key: it is required once Periphery is updated.")
@@ -713,23 +848,13 @@ def write_post_quantum_pins(path, pins, checked):
 def update_core_public_keys(config_file, spec):
 	"""A re-run given '--core-public-keys' with an existing config: sets its
 	'core_public_keys' to `spec` (or unsets it for the default file pin), and
-	says what changed."""
-	config = read_text_file(config_file)
+	says what changed. The config keeps its owner and mode."""
+	config, owner = read_owned_file(config_file)
 	updated, replaced = set_core_public_keys(config, spec)
 	if updated == config:
 		print(f"'core_public_keys' of {config_file} unchanged")
 		return
-	# A new file renamed over the config, so an interrupted write never
-	# leaves half a config. Owner only, as write_config creates it.
-	new_file = f'{config_file}.new'
-	if os.path.lexists(new_file):
-		os.remove(new_file)
-	fd = os.open(new_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-	with open(fd, "w", encoding="utf-8", newline="\n") as f:
-		f.write(updated)
-		f.flush()
-		os.fsync(f.fileno())
-	os.replace(new_file, config_file)
+	replace_file(config_file, updated, owner)
 	if replaced is None:
 		print(f"set 'core_public_keys' in {config_file}: {spec}")
 	elif spec is None:
@@ -813,6 +938,7 @@ def main():
 	# Only asks GitHub for the latest version when none is given.
 	if args.version is None:
 		args.version = latest_version()
+	v2_4 = at_least_v2_4(args.version)
 
 	[home_dir, bin_dir, config_dir, service_dir] = load_paths(args)
 	config_file = f'{config_dir}/periphery.config.toml'
@@ -821,32 +947,34 @@ def main():
 	# root directory of the config it runs with, which a re-run keeps.
 	pin_root = root_directory(args, home_dir)
 	existing_config = None
-	if core_pins and os.path.isfile(config_file):
+	if (core_pins or not v2_4) and os.path.isfile(config_file):
 		try:
 			existing_config = read_text_file(config_file)
 		except (OSError, UnicodeDecodeError) as e:
 			print(f"ERROR: Failed to read {config_file}: {e}")
 			sys.exit(1)
-		pin_root = config_root_directory(existing_config) or pin_root
+		pin_root = config_string(existing_config, "root_directory") or pin_root
 	# Periphery before 2.4 has no default Core public key file: it is named.
 	core_key_files, args.core_public_keys_spec = core_pin_plan(
 		core_pins,
 		pin_root,
-		not pins_first_core(args.version),
+		not v2_4,
 	)
 	# Before anything is installed: the key files, and the edit of an
 	# existing config.
 	core_post_quantum_pins = post_quantum_pins(core_pins)
 	core_post_quantum_file = post_quantum_pins_file(pin_root)
 	try:
-		check_core_key_files(core_key_files)
+		if not v2_4:
+			check_private_key_file(existing_config or "", pin_root, args.version)
+		check_core_key_files(core_key_files, v2_4)
 		if core_post_quantum_pins:
 			add_post_quantum_pins(
 				core_post_quantum_file,
-				read_post_quantum_pins(core_post_quantum_file),
+				read_post_quantum_pins(core_post_quantum_file)[0],
 				core_post_quantum_pins,
 			)
-		if existing_config is not None:
+		if core_pins and existing_config is not None:
 			set_core_public_keys(existing_config, args.core_public_keys_spec)
 	except ValueError as e:
 		print(f"ERROR: {e}")
@@ -865,13 +993,15 @@ def main():
 	print(f'service file dir: {service_dir}')
 
 	download_binary(args, bin_dir)
-	new_config = write_config(args, home_dir, config_dir)
-	write_core_key_files(core_key_files)
+	owner = new_file_owner(args)
+	new_config = write_config(args, home_dir, config_dir, owner)
+	write_core_key_files(core_key_files, owner)
 	try:
 		write_post_quantum_pins(
 			core_post_quantum_file,
 			core_post_quantum_pins,
-			pins_first_core(args.version),
+			v2_4,
+			owner,
 		)
 	except ValueError as e:
 		print(f"ERROR: {e}")
@@ -888,8 +1018,8 @@ def main():
 	if args.user:
 		user = " --user"
 
-	if new_config and args.core_address is None and not args.core_public_keys:
-		if pins_first_core(args.version):
+	if v2_4:
+		if new_config and args.core_address is None and not args.core_public_keys:
 			print(
 				"\nNote. Periphery accepts inbound connections (no '--core-address'), and no '--core-public-keys' were given."
 				"\nIt trusts the first Core which connects, and pins that Core's public key at"
@@ -897,12 +1027,12 @@ def main():
 				"\nLet only Core reach the port until it has connected, or pin Core's public key (Komodo Settings page)"
 				"\nup front: run this installer again with '--core-public-keys=<key>', which writes it there."
 			)
-		else:
-			print(
-				f"\nWARNING. Periphery {args.version} accepts inbound connections (no '--core-address') from any Core,"
-				"\nas no '--core-public-keys' were given. Run this installer again with '--core-public-keys=<key>'"
-				"\n(Core's public key is on the Komodo Settings page) to pin it."
-			)
+	elif accepts_any_core(read_text_file(config_file)):
+		print(
+			f"\nWARNING. Periphery {args.version} accepts inbound connections from any Core, as 'core_public_keys' isn't set"
+			f"\nin {config_file}. Run this installer again with '--core-public-keys=<key>'"
+			"\n(Core's public key is on the Komodo Settings page) to pin it."
+		)
 
 	if new_config and args.onboarding_key:
 		print(
