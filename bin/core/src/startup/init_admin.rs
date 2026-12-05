@@ -1,9 +1,9 @@
 //! The init admin's signing key: `init_admin_signing_key` (a public
 //! key, with the key's name, expiry and source ip whitelist) has Core
 //! create a signing key with the init admin user
-//! ([super::ensure_init_user_and_resources]), so an automation holds
-//! a credential before anyone logs in: `km` (`KOMODO_CLI_SIGNING_KEY`)
-//! or a script signs with the private key it generated itself.
+//! ([super::ensure_init_admin]), so an automation holds a credential
+//! before anyone logs in: `km` (`KOMODO_CLI_SIGNING_KEY`) or a script
+//! signs with the private key it generated itself.
 //!
 //! The key is validated as `CreateSigningKey` validates one, before
 //! the user is created: a key setting Core refuses creates neither,

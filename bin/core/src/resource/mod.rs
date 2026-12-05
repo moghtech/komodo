@@ -274,6 +274,18 @@ pub trait KomodoResource {
     Ok(Default::default())
   }
 
+  /// Run right before a new resource with `info` is stored, and the
+  /// lock it returns is held until it is: for a rule about the stored
+  /// resources which no unique index keeps, so two creates at once
+  /// can't both pass it. Not held for [KomodoResource::post_create].
+  async fn pre_insert(
+    _info: &Self::Info,
+    _user: &User,
+  ) -> anyhow::Result<Option<tokio::sync::MutexGuard<'static, ()>>>
+  {
+    Ok(None)
+  }
+
   async fn post_create(
     created: &Resource<Self::Config, Self::Info>,
     update: &mut Update,
@@ -881,6 +893,8 @@ pub async fn create<T: KomodoResource>(
   secrets::seal_config::<T>(&resource.id, &mut resource.config)?;
   contents::seal_config::<T>(&resource.id, &mut resource.config)?;
 
+  let insert_lock = T::pre_insert(&resource.info, user).await?;
+
   T::coll()
     .insert_one(&resource)
     .await
@@ -896,6 +910,8 @@ pub async fn create<T: KomodoResource>(
     .with_context(|| {
       format!("Failed to add {} to db", T::resource_type())
     })?;
+
+  drop(insert_lock);
 
   let resource_id = resource.id;
   let mut resource = get::<T>(&resource_id).await?;

@@ -37,15 +37,18 @@ impl PeripheryClient {
       "request | type: ConnectTerminal | Terminal: {terminal} | Target: {target:?}",
     );
 
-    let connection =
-      periphery_connections().get(&self.id).await.with_context(
-        || format!("No connection found for server {}", self.id),
-      )?;
-
     let channel = self
       .request(ConnectTerminal { terminal, target })
       .await
       .context("Failed to create terminal connection")?;
+
+    // Looked up once the request went through: a Periphery which
+    // connected again while the request waited for it did so on a new
+    // connection, the one the terminal goes over.
+    let connection =
+      periphery_connections().get(&self.id).await.with_context(
+        || format!("No connection found for server {}", self.id),
+      )?;
 
     let (sender, receiver) = transport::channel::channel();
     connection.terminals.insert(channel, sender).await;
@@ -98,11 +101,6 @@ impl PeripheryClient {
       "sending request | type: ExecuteTerminal | {target:?} | terminal name: {terminal} | command: {command}",
     );
 
-    let connection =
-      periphery_connections().get(&self.id).await.with_context(
-        || format!("No connection found for server {}", self.id),
-      )?;
-
     let channel = self
       .request(ExecuteTerminal {
         terminal,
@@ -111,6 +109,13 @@ impl PeripheryClient {
       })
       .await
       .context("Failed to create execute terminal connection")?;
+
+    // Looked up once the request went through, as for
+    // [Self::connect_terminal].
+    let connection =
+      periphery_connections().get(&self.id).await.with_context(
+        || format!("No connection found for server {}", self.id),
+      )?;
 
     let (terminal_sender, terminal_receiver) =
       transport::channel::channel();

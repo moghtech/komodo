@@ -23,6 +23,7 @@ use komodo_client::{
     ResourceTarget, ResourceTargetVariant,
     alert::{Alert, AlertDataVariant},
     builder::{PartialBuilderConfig, PartialServerBuilderConfig},
+    config::core::CoreConfig,
     deployment::{Deployment, DeploymentInfo},
     komodo_timestamp,
     procedure::{EnabledExecution, ProcedureConfig, ProcedureStage},
@@ -157,8 +158,10 @@ pub async fn on_startup() {
     action_api_key_cleanup(),
     ensure_first_server_and_builder(),
     async {
-      ensure_init_user_and_resources().await;
+      ensure_init_user_and_resources(core_config()).await;
       warn_example_init_admin_password().await;
+      // With the signing key of the init admin.
+      crate::auth::signing_key::log_keys_without_post_quantum().await;
     },
     crate::auth::startup_checks(),
   );
@@ -455,7 +458,7 @@ async fn ensure_first_server_and_builder() {
   }
 }
 
-async fn ensure_init_user_and_resources() {
+async fn ensure_init_user_and_resources(config: &CoreConfig) {
   let db = db_client();
 
   // Assumes if there are any existing users, procedures, or tags,
@@ -468,9 +471,26 @@ async fn ensure_init_user_and_resources() {
     return
   };
 
-  let config = core_config();
+  ensure_init_admin(config).await;
 
-  // Init admin user if set in config.
+  // Also when the init admin wasn't created: the system user creates
+  // these, and once somebody signs up through the UI instead, a user
+  // exists and no later start gets here.
+  if config.disable_init_resources
+    || procedures.is_some()
+    || tags.is_some()
+  {
+    info!("Skipping initial system resource creation");
+    return;
+  }
+
+  create_init_resources().await;
+}
+
+/// Creates the init admin user if set in the config, with its signing
+/// key. One which can't be created is logged, and the next start
+/// tries again, as long as no user exists.
+async fn ensure_init_admin(config: &CoreConfig) {
   if let Some(username) = &config.init_admin_username {
     // Its signing key settings are checked before the user is
     // created: a setting Core refuses creates neither, so a fixed
@@ -504,7 +524,7 @@ async fn ensure_init_user_and_resources() {
       error!("Failed to create init admin user | {:#}", e.error);
       return;
     }
-    match db
+    match db_client()
       .users
       .find_one(doc! { "username": username })
       .await
@@ -537,15 +557,10 @@ async fn ensure_init_user_and_resources() {
       created"
     );
   }
+}
 
-  if config.disable_init_resources
-    || procedures.is_some()
-    || tags.is_some()
-  {
-    info!("Skipping initial system resource creation");
-    return;
-  }
-
+/// Creates the default tag and Procedures.
+async fn create_init_resources() {
   info!("Creating initial system resources...");
 
   let write_args = WriteArgs {
@@ -1032,6 +1047,58 @@ mod tests {
       0
     );
     db.drop().await.unwrap();
+  }
+
+  /// K-B-7 on a real MongoDB: the default Procedures (the scheduled
+  /// database backup) are created also when Core refuses the init
+  /// admin: its signing key's setting, or its sign up (here as local
+  /// auth is off). Before, they were skipped with it, and signing up
+  /// through the UI, as the log offers, left Komodo without them: a
+  /// user exists then, and no later start creates them. A restart
+  /// creates none a second time.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn a_refused_init_admin_skips_no_default_resources_on_mongodb()
+   {
+    crate::encryption::init_test_keys();
+    let db =
+      crate::state::init_test_db_client("refused_init_admin").await;
+    let sign_up_refused = CoreConfig {
+      init_admin_username: Some(String::from("admin")),
+      ..Default::default()
+    };
+    let key_refused = CoreConfig {
+      init_admin_signing_key: Some(String::from("no public key")),
+      ..sign_up_refused.clone()
+    };
+    for config in [key_refused, sign_up_refused] {
+      db.procedures.delete_many(doc! {}).await.unwrap();
+      db.tags.delete_many(doc! {}).await.unwrap();
+      for start in ["first", "restart"] {
+        ensure_init_user_and_resources(&config).await;
+        assert_eq!(
+          db.users.count_documents(doc! {}).await.unwrap(),
+          0
+        );
+        let mut procedures =
+          find_collect(&db.procedures, doc! {}, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|procedure| procedure.name)
+            .collect::<Vec<_>>();
+        procedures.sort();
+        assert_eq!(
+          procedures,
+          [
+            "Backup Core Database",
+            "Global Auto Update",
+            "Rotate Server Keys",
+          ],
+          "{start}"
+        );
+      }
+    }
   }
 
   /// K4-1: the startup cleanup resolves only the open alerts the

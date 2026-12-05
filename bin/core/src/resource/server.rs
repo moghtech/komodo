@@ -181,6 +181,22 @@ impl super::KomodoResource for Server {
     Ok(())
   }
 
+  /// A Periphery key another Server has is refused
+  /// ([check_key_free]). Two Peripheries with one key file which
+  /// onboard at once don't both get a Server.
+  async fn pre_insert(
+    info: &Self::Info,
+    user: &User,
+  ) -> anyhow::Result<Option<tokio::sync::MutexGuard<'static, ()>>>
+  {
+    if info.public_key.is_empty() {
+      return Ok(None);
+    }
+    let pin = key_pin_lock().lock().await;
+    check_key_free(&info.public_key, None, user).await?;
+    Ok(Some(pin))
+  }
+
   async fn post_create(
     created: &Resource<Self::Config, Self::Info>,
     _update: &mut Update,
@@ -435,11 +451,12 @@ pub fn pins_post_quantum(info: &ServerInfo) -> bool {
 
 /// Serializes giving a Server its Periphery public key with the check
 /// that no other Server has that key ([check_key_free]): the pin of a
-/// Server's first login ([crate::connection]) and
-/// UpdateServerPublicKey. Two Servers logging in with one key at once
-/// (eg. two Peripheries sharing a key file, reconnecting together
-/// after Core restarts) must not both pin it. Held for the check and
-/// the write only, never across a round trip to a Periphery.
+/// Server's first login ([crate::connection]), a Server created with
+/// its key, and UpdateServerPublicKey. Two Servers logging in with
+/// one key at once (eg. two Peripheries sharing a key file,
+/// reconnecting together after Core restarts) must not both pin it.
+/// Held for the check and the write only, never across a round trip
+/// to a Periphery.
 pub fn key_pin_lock() -> &'static tokio::sync::Mutex<()> {
   static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
@@ -560,34 +577,49 @@ pub async fn check_key_free(
   .await
 }
 
-/// Sets the Periphery public key of the Server by hand (or from its
-/// onboarding): only this key is accepted from now on, also over the
-/// next key of a key rotation in progress. `public_key` in its
-/// string form ([PeripheryKey]): the post-quantum key pinned with
-/// the Server's key is replaced too, by the one named with the key,
-/// or by none (the next one Periphery proves is pinned then).
+/// Sets the Periphery public key of the Server from its onboarding:
+/// only this key is accepted from now on, also over the next key of a
+/// key rotation in progress. `public_key` in its string form
+/// ([PeripheryKey]): the post-quantum key pinned with the Server's
+/// key is replaced too, by the one named with the key, or by none
+/// (the next one Periphery proves is pinned then).
 pub async fn update_server_public_key(
   server_id: &str,
   public_key: &str,
-) -> anyhow::Result<()> {
-  update_server_key(server_id, PeripheryKey::split(public_key)).await
-}
-
-/// [update_server_public_key] for a key with its post-quantum key
-/// apart, as the Server stores them.
-pub async fn update_server_key(
-  server_id: &str,
-  key: PeripheryKey<'_>,
 ) -> anyhow::Result<()> {
   db_client()
     .servers
     .update_one(
       doc! { "_id": ObjectId::from_str(server_id)? },
-      set_key_update(key),
+      set_public_key_update(public_key),
     )
     .await
     .context("Failed to update Server public key on database")?;
   Ok(())
+}
+
+/// [update_server_public_key] by hand, for a `key` (with its
+/// post-quantum key apart, as the Server stores them) which was
+/// decided on the keys the Server had (`read`). Whether it still had
+/// them: keys which changed meanwhile (a login which pinned its
+/// post-quantum key, a step of a key rotation) are kept, and nothing
+/// is stored.
+pub async fn update_server_key(
+  server_id: &str,
+  read: &ServerInfo,
+  key: PeripheryKey<'_>,
+) -> anyhow::Result<bool> {
+  let res = db_client()
+    .servers
+    .update_one(
+      has_keys_filter(ObjectId::from_str(server_id)?, read),
+      set_key_update(key),
+    )
+    .await
+    .context("Failed to update Server public key on database")?;
+  // Matched, rather than modified: the Server's own key may be saved
+  // again.
+  Ok(res.matched_count > 0)
 }
 
 /// The update giving a Server the Periphery `public_key` (string
@@ -643,6 +675,11 @@ pub enum ServerKeyRotation {
   /// of all Servers skips it, as a key given inline (which such a key
   /// file was before v2.4).
   KeyFileNotRotatable(String),
+  /// Periphery runs a version before v2.4, which can't rotate its
+  /// keys, with how Core knows ([periphery_before_v2_4]): nothing was
+  /// asked of it. Asked, it didn't answer, and the rotation failed
+  /// after 10 s. The daily rotation of all Servers skips it.
+  PeripheryBeforeV2_4(String),
 }
 
 /// Rotates the Periphery key pair of the Server in two phases, without
@@ -676,6 +713,13 @@ pub async fn rotate_server_keys(
   server: &Server,
 ) -> anyhow::Result<ServerKeyRotation> {
   let periphery = periphery_client(server).await?;
+  // A Periphery before v2.4 doesn't answer the first request of the
+  // rotation, which fails after 10 s: in the daily rotation of all
+  // Servers, which goes through them one after another, for each
+  // such Server.
+  if let Some(known) = periphery_before_v2_4(server).await {
+    return Ok(ServerKeyRotation::PeripheryBeforeV2_4(known));
+  }
   rotate_keys(
     &ServerKeyRotationSteps {
       server_id: &server.id,
@@ -684,6 +728,66 @@ pub async fn rotate_server_keys(
     &server.info,
   )
   .await
+}
+
+/// How Core knows that the Periphery of `server` runs a version
+/// before v2.4, which can't rotate its keys: from the login running
+/// on its connection, or else from the version it reported when Core
+/// last polled it. None when Core doesn't know: the rotation is tried,
+/// as before.
+async fn periphery_before_v2_4(server: &Server) -> Option<String> {
+  let login = match periphery_connections().get(&server.id).await {
+    Some(connection) => connection.before_v2_4(),
+    None => None,
+  };
+  let status = server_status_cache().get(&server.id).await;
+  let polled = status
+    .as_ref()
+    .and_then(|status| status.periphery_info.as_ref())
+    .map(|info| info.version.as_str());
+  before_v2_4(login, polled)
+}
+
+/// [periphery_before_v2_4] from whether the running login is that
+/// of a version before v2.4 (`login`, None without one) and the
+/// version last polled (`polled`). The login tells of the Periphery
+/// which runs now, so it wins over a version polled before an update.
+fn before_v2_4(
+  login: Option<bool>,
+  polled: Option<&str>,
+) -> Option<String> {
+  match login {
+    Some(true) => Some(String::from(
+      "it logged in with the handshake of a version before v2.4",
+    )),
+    Some(false) => None,
+    None => {
+      let version = polled?.trim();
+      release_before_v2_4(version)
+        .then(|| format!("it reported version {version}"))
+    }
+  }
+}
+
+/// Whether `version`, as a Periphery reports it (`2.3.4`, also with a
+/// `v` before it or a suffix after a `-` or `+`), is a release before
+/// v2.4. Not for a version which doesn't read like this, nor for
+/// 0.0.0: the version of a Periphery built from source, which tells
+/// nothing.
+fn release_before_v2_4(version: &str) -> bool {
+  let version = version.strip_prefix('v').unwrap_or(version);
+  let release = version.split(['-', '+']).next().unwrap_or_default();
+  let parts = release
+    .split('.')
+    .map(|part| part.parse::<u64>().ok())
+    .collect::<Option<Vec<_>>>();
+  let Some([major, minor, patch]) = parts
+    .as_deref()
+    .and_then(|parts| <[u64; 3]>::try_from(parts).ok())
+  else {
+    return false;
+  };
+  [major, minor, patch] != [0, 0, 0] && (major, minor) < (2, 4)
 }
 
 /// The steps of a Server key rotation, see [rotate_server_keys]:
@@ -724,11 +828,13 @@ pub(crate) trait KeyRotationSteps {
       api::keys::CommitPrivateKeyRotationResponse,
     >,
   > + Send;
-  /// Step 4: Core accepts only `public_key`, the pending one.
+  /// Step 4: Core accepts only `public_key`, the pending one. Whether
+  /// it is the Server's key now: a key set by hand while Periphery
+  /// switched is kept.
   fn promote(
     &self,
     public_key: &str,
-  ) -> impl Future<Output = anyhow::Result<()>> + Send;
+  ) -> impl Future<Output = anyhow::Result<bool>> + Send;
   /// Core no longer accepts `pending`, the next key of a rotation
   /// Periphery dropped (it answered that its key isn't rotated),
   /// while it is the pending one.
@@ -790,9 +896,21 @@ impl KeyRotationSteps for ServerKeyRotationSteps<'_> {
       .await
   }
 
-  async fn promote(&self, public_key: &str) -> anyhow::Result<()> {
-    promote_pending_public_key(self.server_id, public_key).await?;
-    Ok(())
+  async fn promote(&self, public_key: &str) -> anyhow::Result<bool> {
+    if promote_pending_public_key(self.server_id, public_key).await? {
+      return Ok(true);
+    }
+    // Not the pending one anymore: a login with it made it the
+    // Server's key already, or another key was set by hand.
+    let with_key = db_client()
+      .servers
+      .find_one(doc! {
+        "_id": ObjectId::from_str(self.server_id)?,
+        "info.public_key": PeripheryKey::split(public_key).public_key,
+      })
+      .await
+      .context("Failed to query the database for the Server's key")?;
+    Ok(with_key.is_some())
   }
 
   async fn drop_pending(&self, pending: &str) -> anyhow::Result<()> {
@@ -913,9 +1031,14 @@ pub(crate) async fn rotate_keys(
     )?;
     return Ok(ServerKeyRotation::KeyFileNotRotatable(reason));
   }
-  steps.promote(&next).await.context(
+  let promoted = steps.promote(&next).await.context(
     "Periphery switched to its new key, but Core failed to store it as the Server's key: it accepts the previous key too, until Periphery logs in with the new one",
   )?;
+  if !promoted {
+    return Err(anyhow::anyhow!(
+      "Periphery switched to its new key {next}, but another public key was saved on the Server meanwhile, which is kept (or the Server was deleted): Core refuses the Periphery's next login, until its new key is saved on the Server"
+    ));
+  }
   Ok(ServerKeyRotation::Rotated(next))
 }
 
@@ -961,6 +1084,21 @@ fn stored_as(read: &str) -> Bson {
   }
 }
 
+/// The filter which finds the Server `id` only while it has the keys
+/// `read`, each with its post-quantum key: for a write decided on
+/// them.
+fn has_keys_filter(id: ObjectId, read: &ServerInfo) -> Document {
+  doc! {
+    "_id": id,
+    "info.public_key": stored_as(&read.public_key),
+    "info.public_key_post_quantum":
+      stored_as(&read.public_key_post_quantum),
+    "info.pending_public_key": stored_as(&read.pending_public_key),
+    "info.pending_public_key_post_quantum":
+      stored_as(&read.pending_public_key_post_quantum),
+  }
+}
+
 /// The update of step 2 of a key rotation ([rotate_server_keys]) on
 /// the Server `id`: Core accepts `public_key`, the key Periphery logs
 /// in with until it switches, and the next key `pending`. Both in
@@ -982,15 +1120,7 @@ fn store_pending_public_key_update(
     PeripheryKey::split(pending),
   );
   (
-    doc! {
-      "_id": id,
-      "info.public_key": stored_as(&read.public_key),
-      "info.public_key_post_quantum":
-        stored_as(&read.public_key_post_quantum),
-      "info.pending_public_key": stored_as(&read.pending_public_key),
-      "info.pending_public_key_post_quantum":
-        stored_as(&read.pending_public_key_post_quantum),
-    },
+    has_keys_filter(id, read),
     doc! { "$set": {
       "info.public_key": key.public_key,
       "info.public_key_post_quantum": key.post_quantum,
@@ -1100,6 +1230,9 @@ mod tests {
     /// read them (`stored`'s form): set by hand, or pinned by a
     /// login.
     meanwhile: Mutex<Option<(String, String)>>,
+    /// The keys the Server gets while Periphery switches to its next
+    /// key (`stored`'s form).
+    while_switching: Mutex<Option<(String, String)>>,
   }
 
   impl Fake {
@@ -1114,6 +1247,7 @@ mod tests {
         not_rotatable: Mutex::new(None),
         commit_aborts: Mutex::new(None),
         meanwhile: Mutex::new(None),
+        while_switching: Mutex::new(None),
       }
     }
 
@@ -1245,6 +1379,10 @@ mod tests {
           aborted: Some(reason),
         });
       }
+      if let Some(keys) = self.while_switching.lock().unwrap().take()
+      {
+        *self.stored.lock().unwrap() = keys;
+      }
       if next.as_deref() == Some(public_key) {
         *self.current.lock().unwrap() = public_key.to_string();
         *next = None;
@@ -1257,7 +1395,10 @@ mod tests {
       Ok(Default::default())
     }
 
-    async fn promote(&self, public_key: &str) -> anyhow::Result<()> {
+    async fn promote(
+      &self,
+      public_key: &str,
+    ) -> anyhow::Result<bool> {
       if self.fails(Failure::Promote) {
         return Err(anyhow::anyhow!("database error"));
       }
@@ -1265,7 +1406,7 @@ mod tests {
       if stored.1 == public_key {
         *stored = (public_key.to_string(), String::new());
       }
-      Ok(())
+      Ok(stored.0 == public_key)
     }
 
     async fn drop_pending(
@@ -1358,6 +1499,31 @@ mod tests {
     assert!(fake.reachable());
   }
 
+  /// A key set by hand while Periphery switches to its next key is
+  /// kept, and the rotation fails with what to do: Core refuses the
+  /// Periphery's new key. Before, it said the key was rotated. A
+  /// login with the new key, which made it the Server's key already,
+  /// is a rotation which completed.
+  #[tokio::test]
+  async fn a_key_set_while_periphery_switches_is_no_rotation() {
+    let keys = |key: &str| (key.to_string(), String::new());
+    let fake = Fake::new("initial");
+    *fake.while_switching.lock().unwrap() = Some(keys("set-by-hand"));
+    let e = rotate(&fake).await.unwrap_err().to_string();
+    assert!(e.contains("key-1"), "{e}");
+    assert!(e.contains("saved on the Server meanwhile"), "{e}");
+    assert_eq!(fake.periphery_key(), "key-1");
+    assert_eq!(*fake.stored.lock().unwrap(), keys("set-by-hand"));
+
+    let fake = Fake::new("initial");
+    *fake.while_switching.lock().unwrap() = Some(keys("key-1"));
+    assert_eq!(
+      rotate(&fake).await.unwrap(),
+      ServerKeyRotation::Rotated(String::from("key-1"))
+    );
+    assert!(fake.reachable());
+  }
+
   /// An inline Periphery key isn't rotated, and a Periphery logging in
   /// with a key the Server doesn't have isn't rotated either.
   #[tokio::test]
@@ -1392,7 +1558,7 @@ mod tests {
       {
         panic!("nothing to commit")
       }
-      async fn promote(&self, _: &str) -> anyhow::Result<()> {
+      async fn promote(&self, _: &str) -> anyhow::Result<bool> {
         panic!("nothing to promote")
       }
       async fn drop_pending(&self, _: &str) -> anyhow::Result<()> {
@@ -2272,6 +2438,68 @@ mod tests {
     db.drop().await.unwrap();
   }
 
+  /// K-B-5 on a real MongoDB: a key saved by hand is written only on
+  /// the keys it was decided on. The post-quantum key a login pins
+  /// meanwhile stays, and the key is saved once it is decided on the
+  /// keys the Server has now.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn a_key_is_saved_on_the_keys_read_on_mongodb() {
+    use crate::connection::{LoginKeyStore as _, ServerKeys};
+    let db =
+      crate::state::init_test_db_client("server_save_key").await;
+    let id = db
+      .servers
+      .insert_one(Server {
+        name: String::from("web-1"),
+        info: ServerInfo {
+          public_key: String::from("key"),
+          ..Default::default()
+        },
+        ..Default::default()
+      })
+      .await
+      .unwrap()
+      .inserted_id
+      .as_object_id()
+      .unwrap()
+      .to_hex();
+    let stored =
+      async || ServerKeys.stored(&id).await.unwrap().unwrap();
+    let alone = PeripheryKey {
+      public_key: "key",
+      post_quantum: "",
+    };
+    let pinned = fp(1);
+    let read = stored().await;
+
+    // The Server's Periphery logs in, and proves a post-quantum key
+    // for the first time.
+    let logged_in = PeripheryKey {
+      post_quantum: &pinned,
+      ..alone
+    };
+    assert!(
+      ServerKeys
+        .pin_post_quantum(&id, logged_in, false)
+        .await
+        .unwrap()
+    );
+    assert!(!update_server_key(&id, &read, alone).await.unwrap());
+    assert_eq!(
+      keys(&stored().await),
+      ["key", pinned.as_str(), "", ""]
+    );
+
+    let read = stored().await;
+    assert!(update_server_key(&id, &read, logged_in).await.unwrap());
+    // The keys the Server has, saved again: written, though nothing
+    // changes.
+    assert!(update_server_key(&id, &read, logged_in).await.unwrap());
+    assert!(update_server_key(&id, &read, alone).await.unwrap());
+    assert_eq!(keys(&stored().await), ["key", "", "", ""]);
+  }
+
   /// D-K7 on a real MongoDB: a key another Server has (as its key or
   /// its pending one) is refused with a `409`, which names that
   /// Server only when `may_name` says so; the Server's own key, no
@@ -2368,5 +2596,132 @@ mod tests {
     );
     drop(held);
     drop(lock_key_rotation().unwrap());
+  }
+
+  /// O-K-18: the versions a Periphery reports which are releases
+  /// before v2.4. One built from source reports 0.0.0, which tells
+  /// nothing, as a version which doesn't read as one.
+  #[test]
+  fn releases_before_v2_4_are_told_from_the_version() {
+    for (version, before) in [
+      ("2.3.4", true),
+      ("v2.3.4", true),
+      ("2.3.4-dev", true),
+      ("2.3.4+build.7", true),
+      ("2.0.0", true),
+      ("1.19.5", true),
+      ("2.4.0", false),
+      ("2.4.0-rc.1", false),
+      ("2.10.0", false),
+      ("3.0.0", false),
+      ("0.0.0", false),
+      ("", false),
+      ("2.3", false),
+      ("2.3.4.5", false),
+      ("2.x.4", false),
+      ("latest", false),
+    ] {
+      assert_eq!(release_before_v2_4(version), before, "{version}");
+    }
+  }
+
+  /// O-K-18: the keys of a Server whose Periphery runs a version
+  /// before v2.4 aren't rotated, which Core tells at once, without a
+  /// request: that Periphery didn't answer the first one, and the
+  /// rotation failed after 10 s. Core knows it from the login on the
+  /// connection, else from the version Periphery reported when polled.
+  /// A login of v2.4 or newer tells it can rotate, whatever was polled
+  /// before. Not known: the rotation is tried, as before.
+  #[tokio::test(start_paused = true)]
+  async fn a_periphery_before_v2_4_is_not_asked_to_rotate() {
+    use std::{sync::Arc, time::Duration};
+
+    use komodo_client::entities::server::{
+      PeripheryInformation, ServerState,
+    };
+
+    use crate::{
+      connection::PeripheryConnectionArgs, state::CachedServerStatus,
+    };
+
+    // What the login on the connection tells (None: no login), the
+    // version polled, and what the rotation says it knows, if it is
+    // skipped.
+    for (n, (login, polled, skipped)) in [
+      (Some(true), None, Some("handshake of a version before v2.4")),
+      (
+        Some(true),
+        Some("2.4.0"),
+        Some("handshake of a version before v2.4"),
+      ),
+      (None, Some("2.3.4"), Some("reported version 2.3.4")),
+      (Some(false), Some("2.3.4"), None),
+      (None, Some("0.0.0"), None),
+      (None, None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+      let mut server = Server {
+        id: format!("o-k-18-{n}"),
+        ..Default::default()
+      };
+      server.config.enabled = true;
+      server.info.public_key = String::from("key");
+      let (connection, mut receiver) = periphery_connections()
+        .insert(
+          server.id.clone(),
+          PeripheryConnectionArgs::from_server(&server),
+        )
+        .await;
+      connection.set_connected(true);
+      connection.set_before_v2_4(login);
+      if let Some(version) = polled {
+        server_status_cache()
+          .insert(
+            server.id.clone(),
+            Arc::new(CachedServerStatus {
+              id: server.id.clone(),
+              state: ServerState::Ok,
+              periphery_info: Some(PeripheryInformation {
+                version: version.to_string(),
+                ..Default::default()
+              }),
+              ..Default::default()
+            }),
+          )
+          .await;
+      }
+
+      let started = tokio::time::Instant::now();
+      let rotation = rotate_server_keys(&server).await;
+      let took = started.elapsed();
+      let asked = tokio::time::timeout(
+        Duration::from_millis(1),
+        receiver.recv(),
+      )
+      .await
+      .is_ok();
+      match skipped {
+        Some(says) => {
+          let Ok(ServerKeyRotation::PeripheryBeforeV2_4(known)) =
+            &rotation
+          else {
+            panic!("{n}: {rotation:?}");
+          };
+          assert!(known.contains(says), "{n}: {known}");
+          assert_eq!(took, Duration::ZERO, "{n}");
+          assert!(!asked, "{n}");
+        }
+        None => {
+          // Asked to begin the rotation, which no one answers here.
+          assert!(asked, "{n}");
+          assert!(rotation.is_err(), "{n}: {rotation:?}");
+        }
+      }
+
+      periphery_connections().remove(&server.id).await;
+      server_status_cache().remove(&server.id).await;
+    }
   }
 }
