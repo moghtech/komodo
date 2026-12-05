@@ -907,6 +907,7 @@ impl TryInto<async_timing_util::Timelength> for Timelength {
   Deserialize,
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[strum(ascii_case_insensitive)]
 pub enum DayOfWeek {
   #[default]
   #[serde(alias = "monday", alias = "Mon", alias = "mon")]
