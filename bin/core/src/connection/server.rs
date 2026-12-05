@@ -38,14 +38,17 @@ use mogh_rate_limit::{RateLimiter, WithFailureRateLimit as _};
 use mogh_resolver::Resolve;
 use partial_derive2::MaybeNone;
 use periphery_client::{
-  api::PeripheryConnectionQuery, transport::LoginMessage,
+  api::PeripheryConnectionQuery,
+  transport::{EncodedTransportMessage, LoginMessage},
 };
 use tracing::Instrument;
 use transport::{
   auth::{
     HeaderConnectionIdentifiers, LoginFlow, LoginFlowArgs,
     PublicKeyValidator, ServerLoginFlow, is_binding_failure,
+    tried_no_key,
   },
+  channel::BufferedReceiver,
   websocket::{
     Websocket,
     axum::{AxumWebsocket, limit_message_size},
@@ -55,21 +58,24 @@ use transport::{
 
 use crate::{
   api::write::WriteArgs,
-  config::{core_config, core_keys},
+  config::{core_config, core_keys, periphery_public_keys},
   helpers::{
     query::id_or_name_filter,
+    refusal::Refusal,
     update::{add_update, make_update},
   },
   monitor::refresh_server_cache,
   resource::{
     self, KomodoResource, PeripheryKey, key_pin_lock, key_taken,
-    pins_post_quantum, server_with_key, update_server_public_key,
+    pins_post_quantum, server_with_key, update_server_key,
+    update_server_public_key,
   },
   state::{db_client, periphery_connections},
 };
 
 use super::{
-  LoginKeyStore as _, PeripheryConnectionArgs, ServerKeys,
+  LoginKeyStore, PeripheryConnection, PeripheryConnectionArgs,
+  ServerKeys, check_listed_of_periphery,
 };
 
 /// Refused Periphery logins allowed from one client ip (an IPv4
@@ -81,9 +87,22 @@ use super::{
 /// Far above honest traffic, which must never reach it: a Periphery
 /// waiting for its new key to be confirmed is refused at every retry
 /// (every few seconds), and many Peripheries can share one NAT
-/// address.
+/// address. Only tries with a key count: a Periphery before v2.4
+/// without an onboarding key connects about once a second while its
+/// Server is missing, disabled or has an address, and tries none
+/// ([limited_onboarding_login]).
 const MAX_LOGIN_FAILURES: usize = 300;
 const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Tries to connect allowed from one client ip within
+/// [LOGIN_FAILURE_WINDOW], whatever comes of them. Past it, the
+/// client is refused as past [MAX_LOGIN_FAILURES].
+///
+/// It bounds the Server lookups of the tries which are no refused
+/// login: a Server which is connected already, a client which leaves
+/// without trying a key. There is no key to guess with these, so it
+/// is ten times as high.
+const MAX_CONNECTION_TRIES: usize = 10 * MAX_LOGIN_FAILURES;
 
 /// The failed Periphery login limiter, off with Core's
 /// `auth_rate_limit_disabled`.
@@ -93,6 +112,20 @@ fn login_limiter() -> &'static RateLimiter {
     RateLimiter::new(
       core_config().auth_rate_limit_disabled,
       MAX_LOGIN_FAILURES,
+      LOGIN_FAILURE_WINDOW,
+    )
+  })
+}
+
+/// The limiter of the tries to connect, off with Core's
+/// `auth_rate_limit_disabled` too.
+fn connection_limiter() -> &'static RateLimiter {
+  static CONNECTION_LIMITER: OnceLock<Arc<RateLimiter>> =
+    OnceLock::new();
+  CONNECTION_LIMITER.get_or_init(|| {
+    RateLimiter::new(
+      core_config().auth_rate_limit_disabled,
+      MAX_CONNECTION_TRIES,
       LOGIN_FAILURE_WINDOW,
     )
   })
@@ -110,6 +143,27 @@ async fn check_login_budget(
     .await
 }
 
+/// Counts a try to connect, or refuses it with `429` when the client
+/// used up its budget of them. The limiter counts failures, so each
+/// try is one.
+async fn count_connection_try(
+  limiter: &RateLimiter,
+  ip: &IpAddr,
+) -> mogh_error::Result<()> {
+  let counted = async {
+    mogh_error::Result::<()>::Err(
+      anyhow!("Periphery connection try")
+        .status_code(StatusCode::UNAUTHORIZED),
+    )
+  }
+  .with_failure_rate_limit_using_ip(limiter, ip)
+  .await;
+  match counted {
+    Err(e) if e.status == StatusCode::TOO_MANY_REQUESTS => Err(e),
+    _ => Ok(()),
+  }
+}
+
 /// Runs a login (the key checks, up to the client being either let
 /// in or refused), a refusal counting against the client's budget.
 /// Not run while the budget is used up. What follows a login which
@@ -125,6 +179,27 @@ async fn limited_login<T>(
   async { login.await.status_code(StatusCode::UNAUTHORIZED) }
     .with_strict_failure_rate_limit_using_ip(limiter, ip)
     .await
+}
+
+/// [limited_login] for the login Core offers a Periphery to onboard.
+/// One without an onboarding key leaves, and comes back for as long
+/// as its Server stays as it is. It tried no key, so that doesn't
+/// count: it would use up the budget the other Peripheries behind
+/// its address log in on.
+async fn limited_onboarding_login<T>(
+  limiter: &RateLimiter,
+  ip: &IpAddr,
+  login: impl Future<Output = anyhow::Result<T>>,
+) -> mogh_error::Result<T> {
+  async {
+    login.await.map_err(|e| {
+      let no_key = tried_no_key(&e);
+      let e = e.status_code(StatusCode::UNAUTHORIZED);
+      if no_key { e.uncounted() } else { e }
+    })
+  }
+  .with_strict_failure_rate_limit_using_ip(limiter, ip)
+  .await
 }
 
 /// Whether the peer of a request may set the host the Periphery login
@@ -178,12 +253,14 @@ fn log_failed_login(
 ) {
   if is_binding_failure(e) {
     warn!(
-      "Periphery login from {ip} as Server {server_query} failed on the host the handshake binds: {} | {e:#} | If Periphery connects through a reverse proxy, have it pass the Host header through unchanged (eg. nginx 'proxy_set_header Host $host;'), or list the proxy in Core's 'trusted_proxies' (KOMODO_TRUSTED_PROXIES) for its X-Forwarded-Host to be used",
-      identifiers.binding_hint()
+      "Periphery login from {ip} as Server {server_query} failed on the host the handshake binds: {} | {} | If Periphery connects through a reverse proxy, have it pass the Host header through unchanged (eg. nginx 'proxy_set_header Host $host;'), or list the proxy in Core's 'trusted_proxies' (KOMODO_TRUSTED_PROXIES) for its X-Forwarded-Host to be used",
+      identifiers.binding_hint(),
+      Refusal(e)
     );
   } else {
     debug!(
-      "Refused Periphery login from {ip} as Server {server_query} | {e:#}"
+      "Refused Periphery login from {ip} as Server {server_query} | {}",
+      Refusal(e)
     );
   }
 }
@@ -216,9 +293,17 @@ pub async fn handler(
   mut headers: HeaderMap,
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<Response> {
-  check_login_budget(login_limiter(), &ip).await.inspect_err(
-    |e| debug!("Refused Periphery login from {ip} | {:#}", e.error),
-  )?;
+  async {
+    check_login_budget(login_limiter(), &ip).await?;
+    count_connection_try(connection_limiter(), &ip).await
+  }
+  .await
+  .inspect_err(|e| {
+    debug!(
+      "Refused Periphery login from {ip} | {}",
+      Refusal(&e.error)
+    )
+  })?;
 
   let identifiers = HeaderConnectionIdentifiers::extract(
     &mut headers,
@@ -292,122 +377,29 @@ async fn existing_server_handler(
   ip: IpAddr,
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<Response> {
-  let (connection, mut receiver) = periphery_connections()
-    .insert(
-      server.id.clone(),
-      PeripheryConnectionArgs::from_server(&server),
-    )
-    .await;
-
   Ok(ws.on_upgrade(move |socket| async move {
-    let query =
-      format!("server={}", urlencoding::encode(&server_query));
     let mut socket = SessionWebsocket::new(AxumWebsocket(socket));
 
-    if let Err(e) = socket
-      .send_message(LoginMessage::OnboardingFlow(false))
-      .await
-      .context("Failed to send Login OnboardingFlow false message")
-    {
-      connection.set_error(e).await;
-      return;
-    };
-
-    debug!(
-      host = identifiers.host(),
-      query,
-      sec_websocket_accept = identifiers.accept,
-      resource_id = &server.id,
-      "[PERIPHERY AUTH] Zero trust identifiers"
-    );
-
-    let span = info_span!(
-      "PeripheryLogin",
-      server_id = server.id,
-      direction = "PeripheryToCore"
-    );
-    // The key login, then (refused) the privileged onboarding key
-    // login: refused by both, it counts as one refused login.
-    let login = limited_login(login_limiter(), &ip, async {
-      let login = async {
-        connection
-          .handle_login::<_, ServerLoginFlow>(
-            &mut socket,
-            identifiers.build(query.as_bytes()),
-            false,
-          )
-          .await
-      }
-      .instrument(span)
-      .await;
-      let Err(login_error) = login else {
-        return Ok(None);
-      };
-      // The onboarding key login which follows binds the same host.
-      if is_binding_failure(&login_error) {
-        log_failed_login(&ip, &server_query, &identifiers, &login_error);
-      }
-      // The refused login left the socket open and ready (it took
-      // Periphery's answer to the refusal off it), so Periphery can
-      // log in again on it with its onboarding key. From v2.4 on
-      // that login runs inside the session of the refused one.
-      match ServerLoginFlow::login(LoginFlowArgs {
-        socket: &mut socket,
-        identifiers: identifiers.build(query.as_bytes()),
-        private_key: core_keys().load().private.as_str(),
-        public_key_validator: OnboardingKeyValidator {
+    // Both logins of the socket with the same Core key, also when a
+    // key rotation switches it meanwhile. Not kept any longer: the
+    // connection runs for as long as Periphery stays.
+    let login = {
+      let keys = Arc::clone(&core_keys().load());
+      ExistingServerLogin {
+        private_key: keys.private.as_str(),
+        limiter: login_limiter(),
+        keys: &ServerKeys,
+        onboarding: OnboardingKeyValidator {
           privileged_required: true,
         },
-        should_close: true,
-      })
+        fixes: &DatabaseFix,
+      }
+      .run(&mut socket, &server, &server_query, &identifiers, &ip)
       .await
-      {
-        Ok(onboarding_key) => Ok(Some((login_error, onboarding_key))),
-        Err(e) => {
-          debug!("Server {server_query} has invalid public key and failed to onboard | {e:#}");
-          connection.set_error(login_error).await;
-          Err(e)
-        }
-      }
-    })
-    .await;
-
-    let onboarding = match login {
-      // Logged in with the Server's key: a refusal of a fix of it
-      // later on is something new, logged again.
-      Ok(None) => {
-        refused_fixes().forget(&server.id);
-        None
-      }
-      // Logged in with a privileged onboarding key.
-      Ok(Some(onboarding)) => Some(onboarding),
-      Err(e) => {
-        debug!(
-          "Refused Periphery login from {ip} as Server {server_query} | {:#}",
-          e.error
-        );
-        return;
-      }
     };
-
-    if let Some((login_error, onboarding_key)) = onboarding {
-      warn_onboarding_without_session(&socket, &ip, &server_query);
-
-      // Post onboarding login 1: Receive public key
-      let Some(public_key) =
-        recv_server_public_key(&mut socket, &server_query).await
-      else {
-        connection.set_error(login_error).await;
-        return;
-      };
-
-      let fixed =
-        fix_server(&DatabaseFix, server, public_key, &onboarding_key)
-          .await;
-      answer_fix(&mut socket, &server_query, fixed).await;
-
+    let Some((connection, mut receiver)) = login else {
       return;
-    }
+    };
 
     // Waits until after connection is handled then
     // force refreshes the server cache.
@@ -420,6 +412,285 @@ async fn existing_server_handler(
   }))
 }
 
+/// The login of a Periphery as an existing Server which is enabled
+/// and has no address ([existing_server_handler]): the login with
+/// its key, and, when that is refused, the login with a privileged
+/// onboarding key which fixes the Server ([fix_server]). With what it
+/// reads and writes: Core's, or a test's.
+struct ExistingServerLogin<'a, K, O, F> {
+  /// Core's private key.
+  private_key: &'a str,
+  /// Counts the refused logins ([login_limiter]).
+  limiter: &'a RateLimiter,
+  /// The keys of the Server ([ServerKeys]).
+  keys: &'a K,
+  /// Checks the onboarding key ([OnboardingKeyValidator]).
+  onboarding: O,
+  /// Where a fix goes ([DatabaseFix]).
+  fixes: &'a F,
+}
+
+impl<K, O, F> ExistingServerLogin<'_, K, O, F>
+where
+  K: LoginKeyStore + Sync,
+  O: PublicKeyValidator<ValidationResult = OnboardingKey>,
+  F: FixStore,
+{
+  /// Runs the login on `socket`. The connection of the Server, with
+  /// its receiver, when Periphery logged in with the Server's key.
+  ///
+  /// Whoever knows the name of a Server can start a login of it, so
+  /// the login runs on a connection of its own, which no request to
+  /// the Server finds. Only a login which went through takes the
+  /// place of the Server's connection
+  /// ([super::PeripheryConnections::take_over]): one which fails, or
+  /// never ends, leaves that connection and the other logins of the
+  /// Server's Periphery as they are.
+  async fn run<W: Websocket>(
+    self,
+    socket: &mut SessionWebsocket<W>,
+    server: &Server,
+    server_query: &str,
+    identifiers: &HeaderConnectionIdentifiers,
+    ip: &IpAddr,
+  ) -> Option<(
+    Arc<PeripheryConnection>,
+    BufferedReceiver<EncodedTransportMessage>,
+  )> {
+    let ExistingServerLogin {
+      private_key,
+      limiter,
+      keys,
+      onboarding,
+      fixes,
+    } = self;
+    let query =
+      format!("server={}", urlencoding::encode(server_query));
+
+    if let Err(e) = socket
+      .send_message(LoginMessage::OnboardingFlow(false))
+      .await
+      .context("Failed to send Login OnboardingFlow false message")
+    {
+      // Gone before the login: that tells nothing about the Server.
+      debug!(
+        "Periphery login from {ip} as Server {server_query} ended before it started | {e:#}"
+      );
+      return None;
+    };
+
+    debug!(
+      host = identifiers.host(),
+      query,
+      sec_websocket_accept = identifiers.accept,
+      resource_id = &server.id,
+      "[PERIPHERY AUTH] Zero trust identifiers"
+    );
+
+    let (login, _) = PeripheryConnection::new(
+      PeripheryConnectionArgs::from_server(server),
+    );
+    let span = info_span!(
+      "PeripheryLogin",
+      server_id = server.id,
+      direction = "PeripheryToCore"
+    );
+    // The key login, then (refused) the privileged onboarding key
+    // login: refused by both, it counts as one refused login.
+    let logged_in = limited_login(limiter, ip, async {
+      let key_login = login
+        .login_with::<_, ServerLoginFlow>(
+          keys,
+          private_key,
+          socket,
+          identifiers.build(query.as_bytes()),
+          false,
+        )
+        .instrument(span)
+        .await;
+      let Err(login_error) = key_login else {
+        return Ok(None);
+      };
+      // The onboarding key login which follows binds the same host.
+      if is_binding_failure(&login_error) {
+        log_failed_login(ip, server_query, identifiers, &login_error);
+      }
+      // The refused login left the socket open and ready (it took
+      // Periphery's answer to the refusal off it), so Periphery can
+      // log in again on it with its onboarding key. From v2.4 on
+      // that login runs inside the session of the refused one.
+      match ServerLoginFlow::login(LoginFlowArgs {
+        socket: &mut *socket,
+        identifiers: identifiers.build(query.as_bytes()),
+        private_key,
+        public_key_validator: onboarding,
+        should_close: true,
+      })
+      .await
+      {
+        Ok(onboarding_key) => Ok(Some((login_error, onboarding_key))),
+        Err(onboarding_error) => {
+          let refused =
+            refused_login_error(&login_error, &onboarding_error);
+          leave_login_error(login.args.borrow(), login_error).await;
+          Err(refused)
+        }
+      }
+    })
+    .await;
+
+    let onboarding = match logged_in {
+      // Logged in with the Server's key: a refusal of a fix of it
+      // later on is something new, logged again.
+      Ok(None) => {
+        refused_fixes().forget(&server.id);
+        None
+      }
+      // Logged in with a privileged onboarding key.
+      Ok(Some(onboarding)) => Some(onboarding),
+      Err(e) => {
+        debug!(
+          "Refused Periphery login from {ip} as Server {server_query} | {}",
+          Refusal(&e.error)
+        );
+        return None;
+      }
+    };
+
+    if let Some((login_error, onboarding_key)) = onboarding {
+      // Post onboarding login 1: Receive public key
+      let Some(public_key) =
+        recv_server_public_key(socket, server_query).await
+      else {
+        leave_login_error(login.args.borrow(), login_error).await;
+        return None;
+      };
+
+      let fixed = fix_server(
+        fixes,
+        server.clone(),
+        public_key,
+        &onboarding_key,
+      )
+      .await;
+      if !answer_fix(socket, ip, server_query, fixed).await {
+        leave_login_error(login.args.borrow(), login_error).await;
+      }
+
+      return None;
+    }
+
+    let connections = periphery_connections();
+    let (connection, receiver) = connections.take_over(&login).await;
+    // A Server deleted during the login lost its connection before
+    // this one took its place, so nothing would ever end it: the
+    // database decides now. Deleted from here on, the Server finds
+    // this connection, and ends it.
+    match keys.stored(&server.id).await {
+      Ok(Some(_)) => Some((connection, receiver)),
+      Ok(None) => {
+        connections.remove_if_current(&connection).await;
+        debug!(
+          "Dropped the login of Periphery {ip} as Server {server_query}: the Server was deleted meanwhile"
+        );
+        None
+      }
+      Err(e) => {
+        connections.remove_if_current(&connection).await;
+        debug!(
+          "Dropped the login of Periphery {ip} as Server {server_query}: failed to check that the Server still exists | {e:#}"
+        );
+        None
+      }
+    }
+  }
+}
+
+/// Keeps why the key login of a try was refused as the error the
+/// Server shows ([super::PeripheryConnections::set_login_error]),
+/// when the try sent a key: a client which sent none, or left before,
+/// tells nothing about the Server's Periphery.
+async fn leave_login_error(
+  args: PeripheryConnectionArgs<'_>,
+  login_error: anyhow::Error,
+) {
+  if !tried_no_key(&login_error) {
+    periphery_connections()
+      .set_login_error(args, login_error)
+      .await;
+  }
+}
+
+/// Why both logins of a Periphery as an existing Server were refused,
+/// for the log: the error of the key login, then the error of the
+/// onboarding key login when Periphery tried an onboarding key too.
+/// A Periphery without one sends no key to that login, and the error
+/// of it says only that ("Failed to get handshake_m1").
+fn refused_login_error(
+  login: &anyhow::Error,
+  onboarding: &anyhow::Error,
+) -> anyhow::Error {
+  if tried_no_key(onboarding) {
+    anyhow!("{login:#}")
+  } else {
+    anyhow!(
+      "{login:#} | The login with an onboarding key was refused too: {onboarding:#}"
+    )
+  }
+}
+
+/// How long Core waits before it offers a Periphery to onboard.
+///
+/// A Periphery before v2.4 without an onboarding key leaves at the
+/// offer and connects again at once, so this is all that slows it
+/// down. Every version waits 2 seconds for the offer.
+const ONBOARDING_OFFER_DELAY: Duration = Duration::from_secs(1);
+
+/// Offers the Periphery to onboard, after [ONBOARDING_OFFER_DELAY].
+async fn offer_onboarding<W: Websocket>(
+  socket: &mut SessionWebsocket<W>,
+) -> anyhow::Result<()> {
+  tokio::time::sleep(ONBOARDING_OFFER_DELAY).await;
+  socket
+    .send_message(LoginMessage::OnboardingFlow(true))
+    .await
+    .context("Failed to send Login OnboardingFlow true message")
+    .context("Server onboarding error")
+}
+
+/// Offers a Periphery to onboard, whose Server doesn't exist, is
+/// disabled or has an address, and logs it in with its onboarding
+/// key. None when that didn't go through, which is logged.
+async fn onboarding_login<W: Websocket>(
+  socket: &mut SessionWebsocket<W>,
+  identifiers: &HeaderConnectionIdentifiers,
+  ip: &IpAddr,
+  server_query: &str,
+  public_key_validator: OnboardingKeyValidator,
+) -> Option<OnboardingKey> {
+  if let Err(e) = offer_onboarding(socket).await {
+    log_failed_login(ip, server_query, identifiers, &e);
+    return None;
+  }
+  let query = format!("server={}", urlencoding::encode(server_query));
+  limited_onboarding_login(
+    login_limiter(),
+    ip,
+    ServerLoginFlow::login(LoginFlowArgs {
+      socket,
+      identifiers: identifiers.build(query.as_bytes()),
+      private_key: core_keys().load().private.as_str(),
+      public_key_validator,
+      should_close: true,
+    }),
+  )
+  .await
+  .inspect_err(|e| {
+    log_failed_login(ip, server_query, identifiers, &e.error)
+  })
+  .ok()
+}
+
 async fn fix_existing_server_handler(
   server_query: String,
   server: Server,
@@ -428,42 +699,19 @@ async fn fix_existing_server_handler(
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<Response> {
   Ok(ws.on_upgrade(move |socket| async move {
-    let query =
-      format!("server={}", urlencoding::encode(&server_query));
     let mut socket = SessionWebsocket::new(AxumWebsocket(socket));
-
-    if let Err(e) = socket
-      .send_message(LoginMessage::OnboardingFlow(true))
-      .await
-      .context("Failed to send Login OnboardingFlow true message")
-      .context("Server onboarding error")
-    {
-      warn!("{e:#}");
+    let login = onboarding_login(
+      &mut socket,
+      &identifiers,
+      &ip,
+      &server_query,
+      OnboardingKeyValidator {
+        privileged_required: true,
+      },
+    );
+    let Some(onboarding_key) = login.await else {
       return;
     };
-
-    let login = limited_login(
-      login_limiter(),
-      &ip,
-      ServerLoginFlow::login(LoginFlowArgs {
-        socket: &mut socket,
-        identifiers: identifiers.build(query.as_bytes()),
-        private_key: core_keys().load().private.as_str(),
-        public_key_validator: OnboardingKeyValidator {
-          privileged_required: true,
-        },
-        should_close: true,
-      }),
-    )
-    .await;
-    let onboarding_key = match login {
-      Ok(onboarding_key) => onboarding_key,
-      Err(e) => {
-        log_failed_login(&ip, &server_query, &identifiers, &e.error);
-        return;
-      }
-    };
-    warn_onboarding_without_session(&socket, &ip, &server_query);
 
     // Post onboarding login 1: Receive public key
     let Some(public_key) =
@@ -475,7 +723,7 @@ async fn fix_existing_server_handler(
     let fixed =
       fix_server(&DatabaseFix, server, public_key, &onboarding_key)
         .await;
-    if !answer_fix(&mut socket, &server_query, fixed).await {
+    if !answer_fix(&mut socket, &ip, &server_query, fixed).await {
       return;
     }
 
@@ -536,14 +784,18 @@ fn server_public_key(public_key: &str) -> anyhow::Result<String> {
 /// failed onboarding (and tries again). A failed fix must never
 /// reach it as `Success`. Whether the fix succeeded. A refused fix
 /// ([FixFailed::Refused]) was logged by [fix_server] (once, not at
-/// every retry).
+/// every retry). That the Periphery runs a version before v2.4 is
+/// logged once the Server has the key it sent, so not at the retries
+/// of a refused fix either.
 async fn answer_fix<W: Websocket>(
   socket: &mut SessionWebsocket<W>,
+  ip: &IpAddr,
   server_query: &str,
   fixed: Result<(), FixFailed>,
 ) -> bool {
   let e = match fixed {
     Ok(()) => {
+      warn_onboarding_without_session(socket, ip, server_query);
       if let Err(e) = socket.send_message(LoginMessage::Success).await
       {
         warn!(
@@ -574,10 +826,13 @@ enum FixFailed {
   /// Refused, nothing written and no Update recorded: another Server
   /// has the key the Periphery logged in with (a Periphery is the
   /// identity of one Server, `409`, D-K7), the Server is disabled
-  /// with nothing to fix (D-K11), or the onboarding key has no
-  /// post-quantum key while the Server has one pinned. Periphery
-  /// tries the fix again every few seconds, so [fix_server] logs it
-  /// once per Server and reason ([RefusedFixes]), not at each try.
+  /// with nothing to fix (D-K11), the onboarding key has no
+  /// post-quantum key while the Server has one pinned (or gets one
+  /// meanwhile), or the Core config gives the Periphery's key with
+  /// another post-quantum key.
+  /// Periphery tries the fix again every few seconds, so [fix_server]
+  /// logs it once per Server and reason ([RefusedFixes]), not at each
+  /// try.
   Refused(anyhow::Error),
   /// Anything else, recorded on the fix's Update as before.
   Other(anyhow::Error),
@@ -680,7 +935,12 @@ impl ServerFix {
 /// takes to log in with such an onboarding key, which is what the
 /// Server's pin is there not to rely on.
 ///
-/// That, a disabled Server with nothing to fix and a key another
+/// A key the Core config gives with another post-quantum key than the
+/// Periphery has can't log in, whatever is pinned on the Server
+/// ([check_listed_of_periphery]). Told that it was fixed, Periphery
+/// would log in, be refused, and come back for the next fix.
+///
+/// These, a disabled Server with nothing to fix and a key another
 /// Server has are refused before anything is written or recorded
 /// ([FixFailed::Refused]), and logged once per Server and reason
 /// ([refused_fixes]): Periphery tries the fix again every few
@@ -692,6 +952,14 @@ async fn fix_server(
   public_key: String,
   onboarding_key: &OnboardingKey,
 ) -> Result<(), FixFailed> {
+  if let Err(e) = check_listed_of_periphery(
+    store.listed_keys(),
+    PeripheryKey::split(&public_key),
+  ) {
+    log_refused_fix(&server, "periphery_public_keys", &e);
+    return Err(FixFailed::Refused(e));
+  }
+
   let fix = ServerFix::of(&server, &public_key);
   if fix.is_none() {
     if !server.config.enabled {
@@ -723,16 +991,17 @@ async fn fix_server(
       let _pin = key_pin_lock().lock().await;
       let key = PeripheryKey::split(&new_key).public_key;
       // What the Server pins now, not when the Periphery connected:
-      // its own Periphery may have logged in since.
-      let pinned = if onboarding_key.post_quantum.is_empty() {
-        store.stored_keys(&server.id).await.map(|stored| {
-          stored.as_ref().is_some_and(pins_post_quantum)
-        })
+      // its own Periphery may have logged in since. Its login can
+      // pin a post-quantum key at any moment (it doesn't wait for
+      // this lock), so the key is written only while the Server has
+      // the keys read here.
+      let read = if onboarding_key.post_quantum.is_empty() {
+        store.stored_keys(&server.id).await
       } else {
-        Ok(false)
+        Ok(None)
       };
-      let holder = match pinned {
-        Ok(true) => {
+      let (read, holder) = match read {
+        Ok(Some(stored)) if pins_post_quantum(&stored) => {
           log_refused_fix(
             &server,
             "onboarding key without post-quantum key",
@@ -745,9 +1014,9 @@ async fn fix_server(
             onboarding_key_without_post_quantum(&server),
           ));
         }
-        Ok(false) if key == server.info.public_key => Ok(None),
-        Ok(false) => store.key_holder(key, &server.id).await,
-        Err(e) => Err(e),
+        Ok(read) if key == server.info.public_key => (read, Ok(None)),
+        Ok(read) => (read, store.key_holder(key, &server.id).await),
+        Err(e) => (None, Err(e)),
       };
       match holder {
         Ok(Some(_)) => {
@@ -761,7 +1030,22 @@ async fn fix_server(
           // Named for no one: the error goes to the Periphery.
           return Err(FixFailed::Refused(key_taken(key, None)));
         }
-        Ok(None) => store.write_key(&server.id, &new_key).await,
+        Ok(None) => {
+          match store
+            .write_key(&server.id, &new_key, read.as_ref())
+            .await
+          {
+            Ok(false) => {
+              let e = anyhow!(
+                "The keys of Server '{}' changed while Core fixed it (its Periphery logged in, or they were rotated)",
+                server.name
+              );
+              log_refused_fix(&server, "keys changed", &e);
+              return Err(FixFailed::Refused(e));
+            }
+            written => written.map(|_| ()),
+          }
+        }
         Err(e) => Err(e),
       }
     }
@@ -867,9 +1151,11 @@ fn refused_fixes() -> &'static RefusedFixes {
   REFUSED.get_or_init(Default::default)
 }
 
-/// What [fix_server] reads and writes: the database ([DatabaseFix]),
-/// or a test's.
+/// What [fix_server] reads and writes: the database and the Core
+/// config ([DatabaseFix]), or a test's.
 trait FixStore {
+  /// The Core config's `periphery_public_keys`, if set.
+  fn listed_keys(&self) -> Option<&[HybridPublicKey]>;
   /// The keys of the Server `server_id` as stored now. None when no
   /// such Server exists.
   fn stored_keys(
@@ -885,12 +1171,14 @@ trait FixStore {
   ) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
   /// Gives the Server `server_id` the Periphery `public_key` (its
   /// string form, [PeripheryKey]: with the post-quantum key pinned
-  /// with it, or none).
+  /// with it, or none). With `read`, only while the Server has those
+  /// keys: whether it was written.
   fn write_key(
     &self,
     server_id: &str,
     public_key: &str,
-  ) -> impl Future<Output = anyhow::Result<()>> + Send;
+    read: Option<&ServerInfo>,
+  ) -> impl Future<Output = anyhow::Result<bool>> + Send;
   /// Applies the `config` changes of the fix (UpdateServer as System).
   fn update_config(
     &self,
@@ -908,6 +1196,10 @@ trait FixStore {
 struct DatabaseFix;
 
 impl FixStore for DatabaseFix {
+  fn listed_keys(&self) -> Option<&[HybridPublicKey]> {
+    periphery_public_keys()
+  }
+
   async fn stored_keys(
     &self,
     server_id: &str,
@@ -931,8 +1223,18 @@ impl FixStore for DatabaseFix {
     &self,
     server_id: &str,
     public_key: &str,
-  ) -> anyhow::Result<()> {
-    update_server_public_key(server_id, public_key).await
+    read: Option<&ServerInfo>,
+  ) -> anyhow::Result<bool> {
+    match read {
+      Some(read) => {
+        let key = PeripheryKey::split(public_key);
+        update_server_key(server_id, read, key).await
+      }
+      None => {
+        update_server_public_key(server_id, public_key).await?;
+        Ok(true)
+      }
+    }
   }
 
   async fn update_config(
@@ -969,40 +1271,18 @@ async fn onboard_new_server_handler(
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<Response> {
   Ok(ws.on_upgrade(move |socket| async move {
-    let query =
-      format!("server={}", urlencoding::encode(&server_query));
     let mut socket = SessionWebsocket::new(AxumWebsocket(socket));
-
-    if let Err(e) = socket
-      .send_message(LoginMessage::OnboardingFlow(true))
-      .await
-      .context("Failed to send Login OnboardingFlow true message")
-      .context("Server onboarding error")
-    {
-      warn!("{e:#}");
-      return;
-    };
-
-    let login = limited_login(
-      login_limiter(),
+    let login = onboarding_login(
+      &mut socket,
+      &identifiers,
       &ip,
-      ServerLoginFlow::login(LoginFlowArgs {
-        socket: &mut socket,
-        identifiers: identifiers.build(query.as_bytes()),
-        private_key: core_keys().load().private.as_str(),
-        public_key_validator: OnboardingKeyValidator {
-          privileged_required: false,
-        },
-        should_close: true,
-      }),
-    )
-    .await;
-    let onboarding_key = match login {
-      Ok(onboarding_key) => onboarding_key,
-      Err(e) => {
-        log_failed_login(&ip, &server_query, &identifiers, &e.error);
-        return;
-      }
+      &server_query,
+      OnboardingKeyValidator {
+        privileged_required: false,
+      },
+    );
+    let Some(onboarding_key) = login.await else {
+      return;
     };
     warn_onboarding_without_session(&socket, &ip, &server_query);
 
@@ -1267,17 +1547,22 @@ fn check_onboarding_key(
 mod tests {
   use bytes::Bytes;
   use encoding::{CastBytes as _, Decode as _};
+  use mogh_pki::EncodedKeyPair;
   use periphery_client::transport::{
     EncodedTransportMessage, TransportMessage,
   };
+  use tokio::sync::{mpsc, oneshot};
   use tokio_util::sync::CancellationToken;
   use transport::{
+    auth::{ClientLoginFlow, ConnectionIdentifiers},
     timeout::MaybeWithTimeout,
     websocket::{
       WebsocketMessage, WebsocketReceiver, WebsocketSender,
+      session::{test_legacy, test_session},
     },
   };
 
+  use super::super::tests::FakeKeys;
   use super::*;
 
   /// A socket recording what is sent on it (as it is: no login
@@ -1397,6 +1682,161 @@ mod tests {
     limited_login(&limiter, &other, async { anyhow::Ok(()) })
       .await
       .unwrap();
+  }
+
+  /// What the onboarding login of a client ends with which sends
+  /// nothing (time is paused).
+  async fn login_without_a_key() -> anyhow::Result<OnboardingKey> {
+    let keys = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    ServerLoginFlow::login(LoginFlowArgs {
+      socket: &mut SessionWebsocket::new(Recorder::default()),
+      identifiers: ConnectionIdentifiers {
+        host: b"komodo.example.com",
+        query: b"server=web-1",
+        accept: b"accept",
+      },
+      private_key: keys.private.as_str(),
+      public_key_validator: OnboardingKeyValidator {
+        privileged_required: false,
+      },
+      should_close: true,
+    })
+    .await
+  }
+
+  /// K-A-1: a Periphery without an onboarding key, whose Server is
+  /// missing, disabled or has an address, leaves the login it is
+  /// offered, again and again. It tried no key, so it doesn't use up
+  /// the budget of its address, as it did: every other Periphery
+  /// behind it was refused. An onboarding key which is refused counts.
+  #[tokio::test(start_paused = true)]
+  async fn leaving_the_offer_to_onboard_is_no_refused_login() {
+    let limiter = RateLimiter::new(false, 3, LOGIN_FAILURE_WINDOW);
+    let ip: IpAddr = "192.0.2.22".parse().unwrap();
+    for _ in 0..10 {
+      check_login_budget(&limiter, &ip).await.unwrap();
+      let e = limited_onboarding_login(
+        &limiter,
+        &ip,
+        login_without_a_key(),
+      )
+      .await
+      .unwrap_err();
+      assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    }
+    for _ in 0..3 {
+      check_login_budget(&limiter, &ip).await.unwrap();
+      limited_onboarding_login(&limiter, &ip, async {
+        Err::<(), _>(anyhow!("Onboarding key is invalid"))
+      })
+      .await
+      .unwrap_err();
+    }
+    let e = check_login_budget(&limiter, &ip).await.unwrap_err();
+    assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // The login of an existing Server counts also when the client
+    // leaves it: what it leaves is the second part, with an
+    // onboarding key, after its own key was refused.
+    let other: IpAddr = "192.0.2.23".parse().unwrap();
+    for _ in 0..3 {
+      check_login_budget(&limiter, &other).await.unwrap();
+      limited_login(&limiter, &other, login_without_a_key())
+        .await
+        .unwrap_err();
+    }
+    let e = check_login_budget(&limiter, &other).await.unwrap_err();
+    assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+  }
+
+  /// K-A-1: the tries which don't count as refused logins still cost
+  /// a Server lookup each: a client's tries are bounded too, far above
+  /// what a Periphery before v2.4 makes which leaves at every offer.
+  #[tokio::test]
+  async fn the_tries_to_connect_are_bounded() {
+    let limiter = RateLimiter::new(false, 3, LOGIN_FAILURE_WINDOW);
+    let ip: IpAddr = "192.0.2.24".parse().unwrap();
+    for _ in 0..3 {
+      count_connection_try(&limiter, &ip).await.unwrap();
+    }
+    let e = count_connection_try(&limiter, &ip).await.unwrap_err();
+    assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+    let other: IpAddr = "192.0.2.25".parse().unwrap();
+    count_connection_try(&limiter, &other).await.unwrap();
+
+    // Off with the login limiter.
+    let off = RateLimiter::new(true, 3, LOGIN_FAILURE_WINDOW);
+    for _ in 0..10 {
+      count_connection_try(&off, &ip).await.unwrap();
+    }
+
+    let tries = LOGIN_FAILURE_WINDOW.as_secs()
+      / ONBOARDING_OFFER_DELAY.as_secs();
+    assert!(MAX_CONNECTION_TRIES >= 50 * tries as usize);
+  }
+
+  /// O-K-20: a refused login is logged with its error once, with its
+  /// causes ([Refusal]). On a refusal the limiter counts, it puts the
+  /// attempts left on top, which shows the error with its causes
+  /// already: the whole chain (`{:#}`) showed them twice. A `429`,
+  /// and a refusal it doesn't count (a client which tried no key),
+  /// show their whole chain.
+  #[tokio::test(start_paused = true)]
+  async fn a_refusal_is_logged_once_with_its_causes() {
+    let limiter = RateLimiter::new(false, 1, LOGIN_FAILURE_WINDOW);
+    let ip: IpAddr = "192.0.2.28".parse().unwrap();
+    let e = limited_login(&limiter, &ip, async {
+      Err::<(), _>(
+        anyhow!("Periphery public key is invalid")
+          .context("Failed to log in"),
+      )
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+      Refusal(&e.error).to_string(),
+      "Failed to log in: Periphery public key is invalid | You have 0 attempts remaining"
+    );
+
+    let e = check_login_budget(&limiter, &ip).await.unwrap_err();
+    assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+    let shown = Refusal(&e.error).to_string();
+    assert!(shown.starts_with("Too many attempts"), "{shown}");
+    assert_eq!(shown, format!("{:#}", e.error));
+
+    let other: IpAddr = "192.0.2.29".parse().unwrap();
+    let e = limited_onboarding_login(
+      &limiter,
+      &other,
+      login_without_a_key(),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.error.chain().count() > 1, "{:#}", e.error);
+    assert_eq!(
+      Refusal(&e.error).to_string(),
+      format!("{:#}", e.error)
+    );
+  }
+
+  /// K-A-1: the offer to onboard comes after a wait, the only one a
+  /// Periphery before v2.4 without an onboarding key has between its
+  /// tries, and in time for it (it gives up after 2 seconds).
+  #[tokio::test(start_paused = true)]
+  async fn the_offer_to_onboard_slows_a_periphery_down() {
+    let mut socket = SessionWebsocket::new(Recorder::default());
+    let start = tokio::time::Instant::now();
+    offer_onboarding(&mut socket).await.unwrap();
+    let waited = start.elapsed();
+    assert!(
+      waited >= Duration::from_secs(1)
+        && waited < Duration::from_millis(1500),
+      "{waited:?}"
+    );
+    assert!(matches!(
+      login_answer(&socket.socket().sent).unwrap(),
+      LoginMessage::OnboardingFlow(true)
+    ));
   }
 
   /// D-K13: the host a Periphery login binds is taken from
@@ -1564,6 +2004,108 @@ mod tests {
     ));
   }
 
+  /// The address of a Periphery which onboards.
+  const PERIPHERY: IpAddr =
+    IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 26));
+
+  /// Keeps the messages logged at one level on the thread it is set
+  /// for.
+  #[derive(Clone)]
+  struct Logged {
+    level: tracing::Level,
+    messages: Arc<std::sync::Mutex<Vec<String>>>,
+  }
+
+  impl Logged {
+    fn at(level: tracing::Level) -> Logged {
+      Logged {
+        level,
+        messages: Default::default(),
+      }
+    }
+
+    /// The messages since the last call.
+    fn take(&self) -> Vec<String> {
+      std::mem::take(&mut *self.messages.lock().unwrap())
+    }
+  }
+
+  impl tracing::Subscriber for Logged {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+      *metadata.level() == self.level
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+      struct Message(String);
+      impl tracing::field::Visit for Message {
+        fn record_debug(
+          &mut self,
+          field: &tracing::field::Field,
+          value: &dyn std::fmt::Debug,
+        ) {
+          if field.name() == "message" {
+            self.0 = format!("{value:?}");
+          }
+        }
+      }
+      let mut message = Message(String::new());
+      event.record(&mut message);
+      self.messages.lock().unwrap().push(message.0);
+    }
+
+    fn new_span(
+      &self,
+      _: &tracing::span::Attributes<'_>,
+    ) -> tracing::span::Id {
+      tracing::span::Id::from_u64(1)
+    }
+    fn record(
+      &self,
+      _: &tracing::span::Id,
+      _: &tracing::span::Record<'_>,
+    ) {
+    }
+    fn record_follows_from(
+      &self,
+      _: &tracing::span::Id,
+      _: &tracing::span::Id,
+    ) {
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+  }
+
+  /// K-A-3: the warning that a Periphery before v2.4 sent the key of
+  /// the Server without a session comes once the Server has that key.
+  /// It came at every retry of a refused fix, every few seconds, where
+  /// the refusal itself is logged once an hour.
+  #[tokio::test]
+  async fn a_refused_fix_warns_of_no_key_sent_without_a_session() {
+    let warnings = Logged::at(tracing::Level::WARN);
+    let _logged = tracing::subscriber::set_default(warnings.clone());
+    let answer = async |socket: &mut SessionWebsocket<Recorder>,
+                        fixed| {
+      answer_fix(socket, &PERIPHERY, "web-1", fixed).await
+    };
+
+    let mut before_2_4 = test_legacy(Recorder::default());
+    for _ in 0..3 {
+      let refused = Err(FixFailed::Refused(anyhow!("disabled")));
+      assert!(!answer(&mut before_2_4, refused).await);
+      assert_eq!(warnings.take(), [""; 0]);
+    }
+    assert!(answer(&mut before_2_4, Ok(())).await);
+    let [warning] = warnings.take().try_into().unwrap();
+    assert!(
+      warning.contains("192.0.2.26 onboarding as Server web-1 runs a version before v2.4"),
+      "{warning}"
+    );
+
+    let mut in_session = test_session(Recorder::default());
+    assert!(answer(&mut in_session, Ok(())).await);
+    assert_eq!(warnings.take(), [""; 0]);
+  }
+
   /// K4-7: the fix flow answers a failed fix with its error, never
   /// with Success, whichever failure it is.
   #[tokio::test]
@@ -1575,7 +2117,9 @@ mod tests {
       )),
     ] {
       let mut socket = SessionWebsocket::new(Recorder::default());
-      let fixed = answer_fix(&mut socket, "web-1", Err(failed)).await;
+      let fixed =
+        answer_fix(&mut socket, &PERIPHERY, "web-1", Err(failed))
+          .await;
       assert!(!fixed);
       let Err(e) = login_answer(&socket.socket().sent) else {
         panic!("a failed fix was answered with a login message");
@@ -1588,7 +2132,9 @@ mod tests {
     }
 
     let mut socket = SessionWebsocket::new(Recorder::default());
-    assert!(answer_fix(&mut socket, "web-1", Ok(())).await);
+    assert!(
+      answer_fix(&mut socket, &PERIPHERY, "web-1", Ok(())).await
+    );
     assert!(matches!(
       login_answer(&socket.socket().sent).unwrap(),
       LoginMessage::Success
@@ -1599,8 +2145,13 @@ mod tests {
   /// failures to answer, what was called and the Updates recorded.
   #[derive(Default)]
   struct FakeFix {
+    /// The Core config's `periphery_public_keys`.
+    listed: Vec<HybridPublicKey>,
     /// The keys of the Server as stored now.
     stored: std::sync::Mutex<Option<ServerInfo>>,
+    /// The keys it has right after they were read: its Periphery
+    /// logged in.
+    stored_next: std::sync::Mutex<Option<ServerInfo>>,
     fail_stored: std::sync::atomic::AtomicBool,
     /// `(key, holder id)`.
     holders: std::sync::Mutex<Vec<(String, String)>>,
@@ -1633,6 +2184,10 @@ mod tests {
   }
 
   impl FixStore for FakeFix {
+    fn listed_keys(&self) -> Option<&[HybridPublicKey]> {
+      Some(&self.listed)
+    }
+
     async fn stored_keys(
       &self,
       server_id: &str,
@@ -1643,7 +2198,12 @@ mod tests {
           "Failed to query the database for the Server"
         ));
       }
-      Ok(self.stored.lock().unwrap().clone())
+      let mut stored = self.stored.lock().unwrap();
+      let read = stored.clone();
+      if let Some(next) = self.stored_next.lock().unwrap().take() {
+        *stored = Some(next);
+      }
+      Ok(read)
     }
 
     async fn key_holder(
@@ -1672,7 +2232,8 @@ mod tests {
       &self,
       server_id: &str,
       public_key: &str,
-    ) -> anyhow::Result<()> {
+      read: Option<&ServerInfo>,
+    ) -> anyhow::Result<bool> {
       self.call(format!("write_key {server_id} {public_key}"));
       if self
         .fail_key_write
@@ -1682,7 +2243,20 @@ mod tests {
           "Failed to update Server public key on database"
         ));
       }
-      Ok(())
+      let keys = |info: Option<&ServerInfo>| {
+        info.map(|info| {
+          [
+            info.public_key.clone(),
+            info.public_key_post_quantum.clone(),
+            info.pending_public_key.clone(),
+            info.pending_public_key_post_quantum.clone(),
+          ]
+        })
+      };
+      Ok(
+        read.is_none()
+          || keys(read) == keys(self.stored.lock().unwrap().as_ref()),
+      )
     }
 
     async fn update_config(
@@ -1996,6 +2570,87 @@ mod tests {
     ));
   }
 
+  /// K-A-2: the Core config gives the Periphery's key with another
+  /// post-quantum key than it has, or it has none: no login of it is
+  /// accepted, so the fix is refused with what to change, nothing is
+  /// written or recorded, and it is logged once. It was answered
+  /// Success, also when there was nothing to fix, and Periphery
+  /// logged in and asked for the next fix at full speed, without an
+  /// end.
+  #[tokio::test]
+  async fn a_key_the_core_config_contradicts_is_no_fix() {
+    let (given, other) = (fp(1), fp(2));
+    let listed = HybridPublicKey {
+      public_key: SpkiPublicKey::from(String::from("key")),
+      post_quantum: PqFingerprint::parse(&given).ok(),
+    };
+    let store = |server: &Server| FakeFix {
+      listed: vec![listed.clone()],
+      ..FakeFix::storing(&server.info)
+    };
+
+    // The Server has the pair the Periphery names (nothing to fix),
+    // the pair of the config, or another key. Enabled or not.
+    let mut server = server_to_fix("web-pq-9");
+    for (key, post_quantum, enabled) in [
+      ("key", other.as_str(), true),
+      ("key", other.as_str(), false),
+      ("key", given.as_str(), true),
+      ("old-key", "", true),
+    ] {
+      server.config.address = String::new();
+      server.config.enabled = enabled;
+      server.info.public_key = key.to_string();
+      server.info.public_key_post_quantum = post_quantum.to_string();
+      for (sent, reason) in [
+        (
+          format!("key.{other}"),
+          format!(
+            "gives the public key key with another post-quantum key ({given}) than {other}"
+          ),
+        ),
+        (
+          String::from("key"),
+          format!(
+            "gives the public key key with a post-quantum key ({given}), which a login with this key has to prove, and this Periphery has none"
+          ),
+        ),
+      ] {
+        let store = store(&server);
+        let Err(FixFailed::Refused(e)) = fix_server(
+          &store,
+          server.clone(),
+          sent.clone(),
+          &generated_key(),
+        )
+        .await
+        else {
+          panic!("{sent}: the fix was not refused");
+        };
+        let e = e.to_string();
+        assert!(e.contains(&reason), "{e}");
+        assert!(e.contains("KOMODO_PERIPHERY_PUBLIC_KEYS"), "{e}");
+        assert!(store.calls().is_empty(), "{:?}", store.calls());
+        assert!(store.recorded().is_empty());
+      }
+    }
+    assert!(!refused_fixes().should_log(
+      "web-pq-9",
+      "periphery_public_keys",
+      Instant::now()
+    ));
+
+    // The post-quantum key of the config is fixed as before, and so
+    // is a key the config doesn't give, or gives alone.
+    for sent in [format!("key.{given}"), format!("new-key.{other}")] {
+      let store = store(&server);
+      fix_server(&store, server.clone(), sent, &generated_key())
+        .await
+        .unwrap();
+      assert_eq!(store.recorded().len(), 1);
+    }
+  }
+
   /// An onboarding key without a post-quantum key changes no key of
   /// a Server which has a post-quantum key pinned, with its key or
   /// with the next one of its rotation: the fix is refused, nothing
@@ -2071,6 +2726,29 @@ mod tests {
     let store = FakeFix::storing(&pinned.info);
     refused(&store, server("web-pq-6", ""), "new-key").await;
     assert_eq!(store.calls(), ["stored_keys web-pq-6"]);
+    assert!(store.recorded().is_empty());
+
+    // Pinned right after Core read the Server's keys: not written
+    // over, and the next try is refused as above.
+    let unpinned = server("web-pq-10", "");
+    let store = FakeFix::storing(&unpinned.info);
+    *store.stored_next.lock().unwrap() = Some(pinned.info.clone());
+    let Err(FixFailed::Refused(e)) = fix_server(
+      &store,
+      unpinned.clone(),
+      format!("key.{other_fp}"),
+      &without,
+    )
+    .await
+    else {
+      panic!("a key pinned meanwhile was written over");
+    };
+    assert!(
+      e.to_string().contains("changed while Core fixed it"),
+      "{e}"
+    );
+    assert!(store.recorded().is_empty());
+    refused(&store, unpinned, &format!("key.{other_fp}")).await;
     assert!(store.recorded().is_empty());
 
     // The pinned pair itself: no key changes, the address is fixed.
@@ -2272,5 +2950,647 @@ mod tests {
     assert!(
       check_onboarding_key(privileged, &both, true, now).is_ok()
     );
+  }
+
+  // ==============================
+  //  LOGINS AS AN EXISTING SERVER
+  // ==============================
+
+  /// Holds the `at`th message a socket sends: `reached` is told when
+  /// it gets there, and the message goes out once `open` is.
+  struct Gate {
+    at: usize,
+    reached: oneshot::Sender<()>,
+    open: oneshot::Receiver<()>,
+  }
+
+  /// One end of a websocket in memory, see [socket_pair].
+  struct MemorySocket {
+    tx: mpsc::UnboundedSender<Bytes>,
+    rx: mpsc::UnboundedReceiver<Bytes>,
+    sent: usize,
+    gate: Option<Gate>,
+  }
+
+  impl Websocket for MemorySocket {
+    fn split(self) -> (impl WebsocketSender, impl WebsocketReceiver) {
+      (Unused, Unused)
+    }
+
+    async fn send(&mut self, bytes: Bytes) -> anyhow::Result<()> {
+      self.sent += 1;
+      let sent = self.sent;
+      if let Some(gate) = self.gate.take_if(|gate| gate.at == sent) {
+        let _ = gate.reached.send(());
+        let _ = gate.open.await;
+      }
+      self.tx.send(bytes).map_err(|_| anyhow!("Peer is gone"))
+    }
+
+    async fn close(&mut self) -> anyhow::Result<()> {
+      Ok(())
+    }
+
+    fn recv_inner(
+      &mut self,
+    ) -> MaybeWithTimeout<
+      impl Future<Output = anyhow::Result<WebsocketMessage>> + Send,
+    > {
+      MaybeWithTimeout::new(async {
+        Ok(match self.rx.recv().await {
+          Some(bytes) => WebsocketMessage::Message(
+            EncodedTransportMessage::from_vec(bytes.to_vec()),
+          ),
+          None => WebsocketMessage::Closed,
+        })
+      })
+    }
+  }
+
+  /// The Periphery's end and Core's end of a websocket in memory. The
+  /// Periphery's end holds the message of `gate`, if any. An end
+  /// which is dropped closes the socket.
+  fn socket_pair(
+    gate: Option<Gate>,
+  ) -> (
+    SessionWebsocket<MemorySocket>,
+    SessionWebsocket<MemorySocket>,
+  ) {
+    let (to_core, from_periphery) = mpsc::unbounded_channel();
+    let (to_periphery, from_core) = mpsc::unbounded_channel();
+    let end = |tx, rx, gate| {
+      SessionWebsocket::new(MemorySocket {
+        tx,
+        rx,
+        sent: 0,
+        gate,
+      })
+    };
+    (
+      end(to_core, from_core, gate),
+      end(to_periphery, from_periphery, None),
+    )
+  }
+
+  /// What Core reads off the upgrade request of a Periphery which
+  /// connects to it at `komodo.example.com`.
+  fn upgrade_identifiers() -> HeaderConnectionIdentifiers {
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "komodo.example.com".parse().unwrap());
+    headers.insert(
+      "sec-websocket-key",
+      "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+    );
+    HeaderConnectionIdentifiers::extract(&mut headers, false, false)
+      .unwrap()
+  }
+
+  fn generated() -> EncodedKeyPair {
+    EncodedKeyPair::generate(PkiKind::Mutual).unwrap()
+  }
+
+  /// An inbound Server (enabled, without an address) whose Periphery
+  /// has `key`.
+  fn inbound_server(id: &str, key: &EncodedKeyPair) -> Server {
+    let mut server = Server {
+      id: id.to_string(),
+      name: id.to_string(),
+      ..Default::default()
+    };
+    server.config.enabled = true;
+    server.info.public_key = key.public.to_string();
+    server
+  }
+
+  /// The side of Periphery in the logins here: it accepts any key
+  /// of Core.
+  struct AnyCore;
+
+  impl PublicKeyValidator for AnyCore {
+    type ValidationResult = ();
+
+    async fn validate_classical(
+      &self,
+      _: &SpkiPublicKey,
+    ) -> anyhow::Result<()> {
+      Ok(())
+    }
+
+    async fn validate(
+      &self,
+      _: HybridPublicKey,
+    ) -> anyhow::Result<()> {
+      Ok(())
+    }
+  }
+
+  /// Core knows no onboarding key here.
+  struct NoOnboardingKeys;
+
+  impl PublicKeyValidator for NoOnboardingKeys {
+    type ValidationResult = OnboardingKey;
+
+    async fn validate_classical(
+      &self,
+      _: &SpkiPublicKey,
+    ) -> anyhow::Result<()> {
+      Ok(())
+    }
+
+    async fn validate(
+      &self,
+      _: HybridPublicKey,
+    ) -> anyhow::Result<OnboardingKey> {
+      Err(anyhow!("Matching Server onboarding key not found"))
+    }
+  }
+
+  /// What a Periphery which connects to Core as `server` does on its
+  /// end of the socket: it takes Core's answer to the connection (no
+  /// offer to onboard), logs in with `key`, and, refused, with its
+  /// `onboarding` key. Without one it leaves, which closes the
+  /// socket.
+  async fn periphery_logs_in(
+    mut socket: SessionWebsocket<MemorySocket>,
+    server: &str,
+    key: &EncodedKeyPair,
+    onboarding: Option<&EncodedKeyPair>,
+  ) -> anyhow::Result<()> {
+    if socket.recv_login_onboarding_flow().await? {
+      return Err(anyhow!("Core offered to onboard"));
+    }
+    let identifiers = upgrade_identifiers();
+    let query = format!("server={server}");
+    let login =
+      async |socket: &mut SessionWebsocket<MemorySocket>,
+             key: &EncodedKeyPair,
+             should_close| {
+        ClientLoginFlow::login(LoginFlowArgs {
+          socket,
+          identifiers: ConnectionIdentifiers {
+            host: identifiers.host.as_bytes(),
+            query: query.as_bytes(),
+            accept: identifiers.accept.as_bytes(),
+          },
+          private_key: key.private.as_str(),
+          public_key_validator: AnyCore,
+          should_close,
+        })
+        .await
+      };
+    let Err(refused) = login(&mut socket, key, false).await else {
+      return Ok(());
+    };
+    let Some(onboarding) = onboarding else {
+      return Err(refused);
+    };
+    login(&mut socket, onboarding, true)
+      .await
+      .map_err(|e| anyhow!("{refused:#} | {e:#}"))
+  }
+
+  /// The side of Core in the login of a Periphery from `ip` as
+  /// `server`, whose keys are in `keys`.
+  async fn existing_server_login(
+    socket: &mut SessionWebsocket<MemorySocket>,
+    core: &EncodedKeyPair,
+    keys: &FakeKeys,
+    server: &Server,
+    ip: IpAddr,
+  ) -> Option<(
+    Arc<PeripheryConnection>,
+    BufferedReceiver<EncodedTransportMessage>,
+  )> {
+    ExistingServerLogin {
+      private_key: core.private.as_str(),
+      limiter: &RateLimiter::new(
+        false,
+        MAX_LOGIN_FAILURES,
+        LOGIN_FAILURE_WINDOW,
+      ),
+      keys,
+      onboarding: NoOnboardingKeys,
+      fixes: &FakeFix::default(),
+    }
+    .run(socket, server, &server.name, &upgrade_identifiers(), &ip)
+    .await
+  }
+
+  /// The error a Server shows of its connection, with its causes.
+  async fn shown_error(
+    connection: &PeripheryConnection,
+  ) -> Option<String> {
+    connection.error().await.map(|e| {
+      std::iter::once(e.error)
+        .chain(e.trace)
+        .collect::<Vec<_>>()
+        .join(": ")
+    })
+  }
+
+  /// The address of a client which tries to log in as a Server
+  /// without its key.
+  const ANOTHER_CLIENT: IpAddr =
+    IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 27));
+
+  /// O-K-1: whoever knows the name of a Server can start a login of
+  /// it. Such a try, while the Periphery of the Server logs in,
+  /// changes neither that login nor the Server's connection unless it
+  /// goes through. It ended that login: the connection of a try took
+  /// the place of the Server's before any key was checked.
+  #[tokio::test]
+  async fn a_try_without_the_key_leaves_a_login_in_progress() {
+    let (core, periphery, other) =
+      (generated(), generated(), generated());
+    let server = inbound_server("o-k-1-in-progress", &periphery);
+    let keys = FakeKeys::of(server.info.clone());
+    let connections = periphery_connections();
+    // The Server's connection: its Periphery restarts.
+    let (current, _receiver) = connections
+      .insert(
+        server.id.clone(),
+        PeripheryConnectionArgs::from_server(&server),
+      )
+      .await;
+    let is_current = async |connection: &Arc<PeripheryConnection>| {
+      connections
+        .get(&server.id)
+        .await
+        .is_some_and(|current| Arc::ptr_eq(&current, connection))
+    };
+
+    // The Periphery logs in again. Its last handshake message waits
+    // while the other clients try (Core waits 2 seconds for it).
+    let (reached, held) = oneshot::channel();
+    let (open, gate) = oneshot::channel();
+    let (periphery_end, mut core_end) = socket_pair(Some(Gate {
+      at: 3,
+      reached,
+      open: gate,
+    }));
+    let tries = async {
+      held.await.unwrap();
+      // A client which leaves before it sends a key, and one which
+      // logs in with a key of its own. Only that one says something
+      // about the Server: why its key is refused, as a Periphery
+      // with the wrong key would.
+      for (key, shown) in
+        [(None, None), (Some(&other), Some("is invalid"))]
+      {
+        let (client, mut core_end) = socket_pair(None);
+        let client = async {
+          match key {
+            Some(key) => {
+              periphery_logs_in(client, &server.name, key, None)
+                .await
+                .unwrap_err();
+            }
+            None => {
+              let mut client = client;
+              client.recv_login_onboarding_flow().await.unwrap();
+            }
+          }
+        };
+        let (logged_in, ()) = tokio::join!(
+          existing_server_login(
+            &mut core_end,
+            &core,
+            &keys,
+            &server,
+            ANOTHER_CLIENT
+          ),
+          client
+        );
+        assert!(logged_in.is_none());
+        assert!(is_current(&current).await);
+        assert!(!current.cancel.is_cancelled());
+        let error = shown_error(&current).await;
+        match shown {
+          Some(shown) => assert!(
+            error.as_deref().is_some_and(|e| e.contains(shown)),
+            "{error:?}"
+          ),
+          None => assert_eq!(error, None),
+        }
+      }
+      open.send(()).unwrap();
+    };
+    let (logged_in, periphery_login, ()) = tokio::join!(
+      existing_server_login(
+        &mut core_end,
+        &core,
+        &keys,
+        &server,
+        PERIPHERY
+      ),
+      periphery_logs_in(
+        periphery_end,
+        &server.name,
+        &periphery,
+        None
+      ),
+      tries,
+    );
+    periphery_login.unwrap();
+    let (connection, _receiver) =
+      logged_in.expect("the login of the Periphery was ended");
+    assert!(!connection.cancel.is_cancelled());
+    assert!(is_current(&connection).await);
+    // It took the place of the Server's connection.
+    assert!(current.cancel.is_cancelled());
+    assert_eq!(keys.logged_in().len(), 1);
+    assert_eq!(keys.attempted().len(), 1);
+  }
+
+  /// O-K-1: a login which went through takes the place of the
+  /// Server's connection, as before: also of one which still counts
+  /// as connected (its Periphery is gone, which Core notices within
+  /// 10 seconds). It keeps what outlives a connection (the error, the
+  /// open requests), and the key it logged in with tells it is the
+  /// Server's: a request to the Server leaves it in place.
+  #[tokio::test]
+  async fn a_login_which_went_through_takes_over() {
+    let (core, periphery) = (generated(), generated());
+    let server = inbound_server("o-k-1-takes-over", &periphery);
+    let keys = FakeKeys::of(server.info.clone());
+    let connections = periphery_connections();
+    for connected in [false, true] {
+      let (old, _receiver) = connections
+        .insert(
+          server.id.clone(),
+          PeripheryConnectionArgs::from_server(&server),
+        )
+        .await;
+      old.set_connected(connected);
+      let (periphery_end, mut core_end) = socket_pair(None);
+      let (logged_in, periphery_login) = tokio::join!(
+        existing_server_login(
+          &mut core_end,
+          &core,
+          &keys,
+          &server,
+          PERIPHERY
+        ),
+        periphery_logs_in(
+          periphery_end,
+          &server.name,
+          &periphery,
+          None
+        ),
+      );
+      periphery_login.unwrap();
+      let (connection, _receiver) = logged_in.unwrap();
+      assert!(Arc::ptr_eq(
+        &connections.get(&server.id).await.unwrap(),
+        &connection
+      ));
+      assert!(old.cancel.is_cancelled(), "{connected}");
+      assert!(!connection.cancel.is_cancelled());
+      assert!(Arc::ptr_eq(&old.error, &connection.error));
+      assert!(Arc::ptr_eq(&old.responses, &connection.responses));
+      assert_eq!(
+        connection.proved_key().as_ref(),
+        keys.logged_in().last()
+      );
+      let saved = Server {
+        info: keys.info(),
+        ..server.clone()
+      };
+      assert!(
+        connection
+          .serves(PeripheryConnectionArgs::from_server(&saved))
+      );
+    }
+  }
+
+  /// O-K-1: a Server deleted while its Periphery logs in lost its
+  /// connection before the login took its place, and a connection
+  /// of a deleted Server is ended by nothing: the login is dropped.
+  #[tokio::test]
+  async fn a_login_of_a_server_deleted_meanwhile_is_dropped() {
+    let (core, periphery) = (generated(), generated());
+    let server = inbound_server("o-k-1-deleted", &periphery);
+    let keys = FakeKeys::of(server.info.clone());
+    keys
+      .deleted_at_login
+      .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (periphery_end, mut core_end) = socket_pair(None);
+    let (logged_in, periphery_login) = tokio::join!(
+      existing_server_login(
+        &mut core_end,
+        &core,
+        &keys,
+        &server,
+        PERIPHERY
+      ),
+      periphery_logs_in(
+        periphery_end,
+        &server.name,
+        &periphery,
+        None
+      ),
+    );
+    // Periphery was let in, and finds the socket closed.
+    periphery_login.unwrap();
+    assert!(logged_in.is_none());
+    assert!(periphery_connections().get(&server.id).await.is_none());
+  }
+
+  /// O-K-1: why a login was refused stays on the Server as the error
+  /// of its connection, which the Server shows, also when it has no
+  /// connection. Not on a connected one: that error is about the
+  /// connection.
+  #[tokio::test]
+  async fn a_refused_login_leaves_why_on_a_server_not_connected() {
+    let connections = periphery_connections();
+    let server = Server {
+      id: String::from("o-k-1-refused"),
+      ..Default::default()
+    };
+    let args = PeripheryConnectionArgs::from_server(&server);
+    connections.set_login_error(args, anyhow!("refused")).await;
+    let connection = connections.get(&server.id).await.unwrap();
+    assert!(!connection.connected());
+    assert_eq!(
+      shown_error(&connection).await.as_deref(),
+      Some("refused")
+    );
+    connection.set_connected(true);
+    connection.clear_error().await;
+    connections.set_login_error(args, anyhow!("again")).await;
+    assert_eq!(shown_error(&connection).await, None);
+  }
+
+  /// O-K-3: a refused login of a Periphery without an onboarding key
+  /// is logged with why its key was refused. The log said "Failed to
+  /// get handshake_m1": the error of the onboarding key login which
+  /// follows, to which such a Periphery sends no key. The refusal of
+  /// an onboarding key which Periphery tried follows that of its key.
+  #[tokio::test]
+  async fn a_refused_login_is_logged_with_why_its_key_was_refused() {
+    let logged = Logged::at(tracing::Level::DEBUG);
+    let _logged = tracing::subscriber::set_default(logged.clone());
+    let (core, periphery, other, onboarding) =
+      (generated(), generated(), generated(), generated());
+    let server = inbound_server("o-k-3-refused", &periphery);
+    let keys = FakeKeys::of(server.info.clone());
+    let refused_login =
+      async |onboarding: Option<&EncodedKeyPair>| {
+        let (client, mut core_end) = socket_pair(None);
+        let (logged_in, refused) = tokio::join!(
+          existing_server_login(
+            &mut core_end,
+            &core,
+            &keys,
+            &server,
+            ANOTHER_CLIENT
+          ),
+          periphery_logs_in(client, &server.name, &other, onboarding),
+        );
+        assert!(logged_in.is_none());
+        refused.unwrap_err();
+      };
+    // Other tests reach the same log lines on their own threads. One
+    // which reaches a line first while this subscriber is being set
+    // can leave the line off for every subscriber. So the lines are
+    // reached once, and then whether each is on is worked out again,
+    // with this subscriber.
+    refused_login(None).await;
+    tracing::callsite::rebuild_interest_cache();
+    logged.take();
+    for onboarding in [None, Some(&onboarding)] {
+      refused_login(onboarding).await;
+      let messages = logged.take();
+      let refusals = messages
+        .iter()
+        .filter(|message| {
+          message.starts_with(
+            "Refused Periphery login from 192.0.2.27 as Server o-k-3-refused | ",
+          )
+        })
+        .collect::<Vec<_>>();
+      let [refusal] = refusals.as_slice() else {
+        panic!("{messages:#?}");
+      };
+      assert!(
+        refusal.contains(
+          "Ensure public key matches configured Periphery Public Key"
+        ) && refusal.contains("is invalid"),
+        "{refusal}"
+      );
+      assert!(!refusal.contains("handshake_m1"), "{refusal}");
+      // O-K-20: once, followed by the attempts left.
+      assert_eq!(
+        refusal.matches("is invalid").count(),
+        1,
+        "{refusal}"
+      );
+      assert!(
+        refusal.ends_with(" | You have 299 attempts remaining"),
+        "{refusal}"
+      );
+      assert_eq!(
+        refusal.contains("Matching Server onboarding key not found"),
+        onboarding.is_some(),
+        "{refusal}"
+      );
+      assert!(
+        !messages
+          .iter()
+          .any(|message| message.contains("failed to onboard")),
+        "{messages:#?}"
+      );
+    }
+  }
+
+  /// O-K-1c: a try to log in as a Server makes no request to the
+  /// Server wait, while it is under way or once it was refused,
+  /// whatever it sent: whoever knows the name of a Server can start
+  /// one. Requests wait only for the login Core expects, where it
+  /// ended a connection the Server's keys no longer accept
+  /// ([super::PeripheryConnections::remove_stale]).
+  #[tokio::test]
+  async fn a_try_without_the_key_makes_no_request_wait() {
+    let (core, periphery, other) =
+      (generated(), generated(), generated());
+    let server = inbound_server("o-k-1c-untrusted", &periphery);
+    let keys = FakeKeys::of(server.info.clone());
+    // A request to the Server, which goes on or fails at once.
+    let request = async || {
+      let started = Instant::now();
+      let client = crate::periphery::PeripheryClient::new(
+        PeripheryConnectionArgs::from_server(&server),
+      )
+      .await;
+      let waited = started.elapsed();
+      assert!(waited < Duration::from_millis(100), "{waited:?}");
+      assert_eq!(
+        periphery_connections().relogin_deadline(&server.id),
+        None
+      );
+      client
+    };
+    // A client which sends no key, and one which logs in with a key
+    // of its own.
+    for key in [None, Some(&other)] {
+      // The try is held while it waits for the client: for the last
+      // message of its handshake (Core waits 2 seconds for it), or
+      // for a key, which one leaving without sending any never sends.
+      let (reached, held) = oneshot::channel();
+      let (open, gate) = oneshot::channel();
+      let (gate, hold) = match key {
+        Some(_) => (
+          Some(Gate {
+            at: 3,
+            reached,
+            open: gate,
+          }),
+          None,
+        ),
+        None => (None, Some((reached, gate))),
+      };
+      let (client, mut core_end) = socket_pair(gate);
+      let client = async {
+        match key {
+          Some(key) => {
+            periphery_logs_in(client, &server.name, key, None)
+              .await
+              .unwrap_err();
+          }
+          None => {
+            let mut client = client;
+            client.recv_login_onboarding_flow().await.unwrap();
+            let (reached, open) = hold.unwrap();
+            reached.send(()).unwrap();
+            let _ = open.await;
+          }
+        }
+      };
+      let during = async {
+        held.await.unwrap();
+        // The try runs on its own connection: the Server has none.
+        let client = request().await;
+        open.send(()).unwrap();
+        client
+      };
+      let (logged_in, (), during) = tokio::join!(
+        existing_server_login(
+          &mut core_end,
+          &core,
+          &keys,
+          &server,
+          ANOTHER_CLIENT
+        ),
+        client,
+        during,
+      );
+      assert!(logged_in.is_none());
+      assert!(during.is_err());
+      // Refused: a request fails without a connection, or goes out on
+      // the one the refused key login left to show why
+      // ([super::PeripheryConnections::set_login_error]).
+      assert_eq!(request().await.is_ok(), key.is_some());
+    }
+    periphery_connections().remove(&server.id).await;
   }
 }

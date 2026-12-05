@@ -64,6 +64,29 @@ pub mod server;
 /// How long closing the socket of a connection which ended may take.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long requests to a Server wait for its Periphery to log in
+/// again after Core ended its inbound connection, which the Server's
+/// keys no longer accepted ([PeripheryConnections::remove_stale]).
+/// The keys change at every rotation (`RotateAllServerKeys` runs
+/// daily), so the first request to each Server after one, usually the
+/// monitor's, ends its connection: if it fails, the Server shows
+/// NotOk. A login takes the Server's place only once it went through,
+/// so requests wait for that: 1.5 s in all, as long as they waited
+/// when a login took the Server's place as it started (500 ms for the
+/// try to start, then up to 1 s for the login, [NOT_CONNECTED_WAIT]).
+/// A slower login fails them.
+pub const RELOGIN_BUDGET: Duration = Duration::from_millis(1500);
+
+/// How long a request waits for a Server which is not connected
+/// ([PeripheryConnections::connected]): its Periphery may be about to
+/// connect again. 1 s, as long as before (three looks, 500 ms apart).
+const NOT_CONNECTED_WAIT: Duration = Duration::from_secs(1);
+
+/// How often [PeripheryConnections::wait_connected] looks whether the
+/// login it waits for went through: often enough that the request
+/// waiting on it goes out about when the Periphery is back.
+const LOGIN_POLL: Duration = Duration::from_millis(50);
+
 #[derive(Default)]
 pub struct PeripheryConnections {
   connections: CloneCache<String, Arc<PeripheryConnection>>,
@@ -71,6 +94,14 @@ pub struct PeripheryConnections {
   /// sequence, so two concurrent inserts for the same server
   /// cannot leave a connection running uncancelled.
   insert_lock: tokio::sync::Mutex<()>,
+  /// By Server id, until when requests to the Server wait for its
+  /// Periphery to log in again ([Self::relogin_deadline]). Only Core
+  /// sets one, where it ended a connection the Server's keys no
+  /// longer accept ([Self::remove_stale]): a login try never does,
+  /// anyone who knows the Server's name can start one.
+  relogins: std::sync::Mutex<
+    std::collections::HashMap<String, tokio::time::Instant>,
+  >,
 }
 
 impl PeripheryConnections {
@@ -85,6 +116,111 @@ impl PeripheryConnections {
     Arc<PeripheryConnection>,
     BufferedReceiver<EncodedTransportMessage>,
   ) {
+    self.insert_logged_in(server_id, args, None).await
+  }
+
+  /// Makes the connection of `login`, a login of a Periphery which
+  /// connected to Core and went through, the connection of its
+  /// Server, in place of the one the Server has, which is ended
+  /// ([Self::insert]). The connection to run on the socket of the
+  /// login.
+  ///
+  /// The login ran on a connection of its own, outside these
+  /// connections ([PeripheryConnection::new]): whoever knows the name
+  /// of a Server can start a login of it, so until a login went
+  /// through, the Server's connection and every other login of its
+  /// Periphery are left as they are. Two logins which went through at
+  /// about the same time come from two Peripheries with the Server's
+  /// key (a connected Server refuses a login before it starts): the
+  /// one which takes over last stays, and the other reconnects.
+  pub async fn take_over(
+    &self,
+    login: &PeripheryConnection,
+  ) -> (
+    Arc<PeripheryConnection>,
+    BufferedReceiver<EncodedTransportMessage>,
+  ) {
+    let logged_in_key = login
+      .logged_in_key
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
+    self
+      .insert_logged_in(
+        login.args.id.clone(),
+        login.args.borrow(),
+        logged_in_key,
+      )
+      .await
+  }
+
+  /// Ends `connection`, and removes it while it is the connection of
+  /// its Server: one which took its place since stays.
+  pub async fn remove_if_current(
+    &self,
+    connection: &Arc<PeripheryConnection>,
+  ) {
+    let _lock = self.insert_lock.lock().await;
+    let id = &connection.args.id;
+    if self
+      .connections
+      .get(id)
+      .await
+      .is_some_and(|current| Arc::ptr_eq(&current, connection))
+    {
+      self.connections.remove(id).await;
+    }
+    connection.cancel();
+  }
+
+  /// Keeps `e`, why a login of the Server of `args` was refused, as
+  /// the error of the Server's connection: the error the Server shows,
+  /// and requests to it fail with ([Self::connected]). Not while that
+  /// connection is connected, as its error is about the connection.
+  /// A Server without a connection gets one which is not connected,
+  /// to keep it.
+  pub async fn set_login_error(
+    &self,
+    args: PeripheryConnectionArgs<'_>,
+    e: anyhow::Error,
+  ) {
+    let connection = {
+      let _lock = self.insert_lock.lock().await;
+      let id = args.id.to_string();
+      match self.connections.get(&id).await {
+        Some(connection) => connection,
+        None => {
+          let (connection, _receiver) =
+            PeripheryConnection::new(args);
+          self.connections.insert(id, connection.clone()).await;
+          connection
+        }
+      }
+    };
+    // Checked under the lock of the error: a connection which starts
+    // in between marks itself connected before it clears the error
+    // ([PeripheryConnection::handle_socket]), so it never keeps this
+    // one.
+    let mut error = connection.error.write().await;
+    if !connection.connected() {
+      *error = Some(e.into());
+    }
+  }
+
+  /// [Self::insert], of a connection whose Periphery logged in with
+  /// `logged_in_key` (None: no login yet). The key is the new
+  /// connection's before others can find it: a request to the Server
+  /// would take a connection without it for another Periphery's
+  /// ([PeripheryConnection::serves]), and replace it.
+  async fn insert_logged_in(
+    &self,
+    server_id: String,
+    args: PeripheryConnectionArgs<'_>,
+    logged_in_key: Option<HybridPublicKey>,
+  ) -> (
+    Arc<PeripheryConnection>,
+    BufferedReceiver<EncodedTransportMessage>,
+  ) {
     let _lock = self.insert_lock.lock().await;
 
     let (connection, receiver) = if let Some(existing_connection) =
@@ -94,6 +230,10 @@ impl PeripheryConnections {
     } else {
       PeripheryConnection::new(args)
     };
+    *connection
+      .logged_in_key
+      .write()
+      .unwrap_or_else(|e| e.into_inner()) = logged_in_key;
 
     if let Some(displaced) =
       self.connections.insert(server_id, connection.clone()).await
@@ -123,6 +263,131 @@ impl PeripheryConnections {
       .remove(server_id)
       .await
       .inspect(|connection| connection.cancel())
+  }
+
+  /// Ends `stale`, an inbound connection which the keys of its Server
+  /// no longer accept, for its Periphery to log in again: requests
+  /// to the Server wait for that until the deadline returned,
+  /// [RELOGIN_BUDGET] from now ([Self::relogin_deadline]). Only for a
+  /// connection Core ended as the Server's keys changed: a login try
+  /// can't make requests wait.
+  ///
+  /// Removed only while it is the Server's connection: a login which
+  /// took its place since it was read went through after it, and
+  /// stays (removed, its Periphery would log in again, and requests
+  /// would wait for that, for nothing). None then, as no login is
+  /// expected.
+  pub async fn remove_stale(
+    &self,
+    stale: &Arc<PeripheryConnection>,
+  ) -> Option<tokio::time::Instant> {
+    let id = &stale.args.id;
+    let deadline = {
+      let _lock = self.insert_lock.lock().await;
+      let current = self
+        .connections
+        .get(id)
+        .await
+        .is_some_and(|current| Arc::ptr_eq(&current, stale));
+      if current {
+        let now = tokio::time::Instant::now();
+        let deadline = now + RELOGIN_BUDGET;
+        {
+          let mut relogins =
+            self.relogins.lock().unwrap_or_else(|e| e.into_inner());
+          // The deadlines which passed go with this, so the map holds
+          // no more than the Servers whose login is expected.
+          relogins.retain(|_, deadline| *deadline > now);
+          relogins.insert(id.clone(), deadline);
+        }
+        // Removed after the deadline is set: a request which finds
+        // no connection then finds the deadline.
+        self.connections.remove(id).await;
+        Some(deadline)
+      } else {
+        None
+      }
+    };
+    // A connection which lost its place was ended then already.
+    stale.cancel();
+    deadline
+  }
+
+  /// Until when requests to the Server `server_id` wait for its
+  /// Periphery to log in again, after Core ended its connection
+  /// ([Self::remove_stale]). None when no login is expected, or its
+  /// deadline passed: a request then fails at once, as without one.
+  pub fn relogin_deadline(
+    &self,
+    server_id: &String,
+  ) -> Option<tokio::time::Instant> {
+    let relogins =
+      self.relogins.lock().unwrap_or_else(|e| e.into_inner());
+    relogins
+      .get(server_id)
+      .copied()
+      .filter(|deadline| *deadline > tokio::time::Instant::now())
+  }
+
+  /// Waits until `deadline` for the Server `server_id` to have a
+  /// connection which is connected: while its Periphery logs in again
+  /// ([Self::remove_stale]), or connects again ([Self::connected]). A
+  /// login takes the Server's place only once it went through
+  /// ([Self::take_over]), and a refused one can leave a connection
+  /// which is not connected ([Self::set_login_error]), so it is
+  /// connected that counts, looked at every [LOGIN_POLL]. The
+  /// connection, connected, or the error a request to the Server
+  /// fails with when it is not by then: the one its connection keeps
+  /// (eg. why the last login was refused), if any.
+  pub async fn wait_connected(
+    &self,
+    server_id: &String,
+    deadline: tokio::time::Instant,
+  ) -> anyhow::Result<Arc<PeripheryConnection>> {
+    loop {
+      let connection = self.get(server_id).await;
+      if let Some(connection) = &connection
+        && connection.connected()
+      {
+        return Ok(connection.clone());
+      }
+      let now = tokio::time::Instant::now();
+      if now >= deadline {
+        return Err(match connection {
+          Some(connection) => connection.not_connected_error().await,
+          None => anyhow!("Server {server_id} is not connected"),
+        });
+      }
+      tokio::time::sleep(LOGIN_POLL.min(deadline - now)).await;
+    }
+  }
+
+  /// The connection of the Server `server_id`, to send a request on,
+  /// once it is connected: at once, or within [NOT_CONNECTED_WAIT]
+  /// ([Self::wait_connected]). None at all: fails at once.
+  ///
+  /// The Server's connection is looked up again while the request
+  /// waits: a Periphery which connects to Core logs in on a
+  /// connection of its own, which takes the Server's place
+  /// ([Self::take_over]), while the one found first never connects
+  /// again.
+  pub async fn connected(
+    &self,
+    server_id: &String,
+  ) -> anyhow::Result<Arc<PeripheryConnection>> {
+    let connection =
+      self.get(server_id).await.with_context(|| {
+        format!("No connection found for server {server_id}")
+      })?;
+    if connection.connected() {
+      return Ok(connection);
+    }
+    self
+      .wait_connected(
+        server_id,
+        tokio::time::Instant::now() + NOT_CONNECTED_WAIT,
+      )
+      .await
   }
 }
 
@@ -212,6 +477,18 @@ pub(crate) trait LoginKeyStore {
   /// Records the key a refused login proved as the Server's
   /// `attempted_public_key`, for an admin to accept by hand.
   fn attempted(&self, id: &str, public_key: String);
+  /// What a login of the Server `id` which went through with
+  /// `public_key` leaves: its `attempted_public_key` cleared, and,
+  /// when it is the next key of its key rotation (`pending`), that
+  /// key made its key ([crate::resource::promote_pending_public_key]):
+  /// Periphery switched to it, so the previous one is no longer
+  /// accepted.
+  fn logged_in(
+    &self,
+    id: &str,
+    public_key: &HybridPublicKey,
+    pending: bool,
+  );
 }
 
 /// [LoginKeyStore] over Core's database.
@@ -309,18 +586,41 @@ impl LoginKeyStore for ServerKeys {
       Some(public_key),
     );
   }
+
+  fn logged_in(
+    &self,
+    id: &str,
+    public_key: &HybridPublicKey,
+    pending: bool,
+  ) {
+    spawn_update_attempted_public_key(id.to_string(), None);
+    if pending {
+      spawn_promote_pending_public_key(
+        id.to_string(),
+        public_key.to_string(),
+      );
+    }
+  }
 }
 
-impl PublicKeyValidator for PeripheryConnectionArgs<'_> {
+/// A connection validates the key of its own login, against the
+/// Server's keys in `store` (Core's database, [ServerKeys]).
+struct ConnectionLogin<'a, S> {
+  connection: &'a PeripheryConnection,
+  store: &'a S,
+}
+
+impl<S: LoginKeyStore> PublicKeyValidator for ConnectionLogin<'_, S> {
   type ValidationResult = LoggedInKey;
 
   /// Core's first look at the key of the Periphery it connects to,
   /// before it sends its own: nothing is refused here. Core's public
   /// key is no secret, and going on gets the Periphery's proof of
-  /// its post-quantum key. So the verdict ([Self::check]) is on all
-  /// the Periphery proved, and a key it refuses is recorded as the
-  /// Server's `attempted_public_key` with its post-quantum key: an
-  /// admin who accepts it pins both.
+  /// its post-quantum key. So the verdict
+  /// ([PeripheryConnectionArgs::check]) is on all the Periphery
+  /// proved, and a key it refuses is recorded as the Server's
+  /// `attempted_public_key` with its post-quantum key: an admin who
+  /// accepts it pins both.
   async fn validate_classical(
     &self,
     _: &SpkiPublicKey,
@@ -328,17 +628,17 @@ impl PublicKeyValidator for PeripheryConnectionArgs<'_> {
     Ok(())
   }
 
-  /// [Self::check] over Core's database.
+  /// [PeripheryConnection::check_login] over the `store`.
   #[instrument(
     "ValidatePeripheryPublicKey",
     skip_all,
-    fields(id = self.id, public_key = %public_key)
+    fields(id = self.connection.args.id, public_key = %public_key)
   )]
   async fn validate(
     &self,
     public_key: HybridPublicKey,
   ) -> anyhow::Result<Self::ValidationResult> {
-    self.check(&ServerKeys, public_key).await
+    self.connection.check_login(self.store, public_key).await
   }
 }
 
@@ -728,6 +1028,26 @@ pub fn check_listed_post_quantum(
   ))
 }
 
+/// [check_listed_post_quantum] for the key a Periphery names as its
+/// own, which is to be its Server's: without a fingerprint it has no
+/// post-quantum key, so it can't prove one given in the Core config
+/// either. (A key a user gives without one says nothing about it.)
+pub fn check_listed_of_periphery(
+  listed: Option<&[HybridPublicKey]>,
+  key: PeripheryKey<'_>,
+) -> anyhow::Result<()> {
+  check_listed_post_quantum(listed, key)?;
+  let listed = listed_post_quantum_pins(listed, key.public_key);
+  if listed.is_empty() || !key.post_quantum.is_empty() {
+    return Ok(());
+  }
+  Err(anyhow!(
+    "The Core config's 'periphery_public_keys' gives the public key {} with a post-quantum key ({}), which a login with this key has to prove, and this Periphery has none (a Periphery before v2.4, or one whose private key lost it). If it is the right one, remove the fingerprint in 'periphery_public_keys' (KOMODO_PERIPHERY_PUBLIC_KEYS) and restart Core",
+    key.public_key,
+    shown_fingerprints(&listed),
+  ))
+}
+
 /// Fingerprints as an error names them: `a`, or `a or b`.
 fn shown_fingerprints(fingerprints: &[PqFingerprint]) -> String {
   fingerprints
@@ -1110,8 +1430,17 @@ pub struct PeripheryConnection {
   pub terminals: Arc<TerminalChannels>,
   /// The Periphery public key the connection logged in with: the
   /// X25519 key, with the fingerprint of the post-quantum key
-  /// Periphery proved.
+  /// Periphery proved. Set as soon as the login accepted it
+  /// ([Self::check_login]). A Periphery which connects to Core logs
+  /// in on a connection of its own: the one which takes the Server's
+  /// place after the login has the key from the start
+  /// ([PeripheryConnections::take_over]).
   logged_in_key: std::sync::RwLock<Option<HybridPublicKey>>,
+  /// Whether the Periphery runs a version before v2.4, as its login
+  /// tells: it logged in with the handshake of that version
+  /// ([SessionWebsocket::legacy]). None while no login runs on the
+  /// connection ([Self::handle_socket]).
+  before_v2_4: std::sync::RwLock<Option<bool>>,
 }
 
 impl PeripheryConnection {
@@ -1132,6 +1461,7 @@ impl PeripheryConnection {
         responses: Default::default(),
         terminals: Default::default(),
         logged_in_key: Default::default(),
+        before_v2_4: Default::default(),
       }
       .into(),
       receiever,
@@ -1158,19 +1488,43 @@ impl PeripheryConnection {
         responses: self.responses.clone(),
         terminals: self.terminals.clone(),
         logged_in_key: Default::default(),
+        before_v2_4: Default::default(),
       }
       .into(),
       receiever,
     )
   }
 
-  #[instrument(
-    "StandardPeripheryLoginFlow",
-    skip(self, socket, identifiers),
-    fields(expected_public_key = self.args.periphery_public_key)
-  )]
+  /// The login of the connection's Periphery on `socket`, with Core's
+  /// key, against the Server's keys in Core's database.
   pub async fn handle_login<W: Websocket, L: LoginFlow>(
     &self,
+    socket: &mut SessionWebsocket<W>,
+    identifiers: ConnectionIdentifiers<'_>,
+    should_close: bool,
+  ) -> anyhow::Result<()> {
+    self
+      .login_with::<W, L>(
+        &ServerKeys,
+        core_keys().load().private.as_str(),
+        socket,
+        identifiers,
+        should_close,
+      )
+      .await
+  }
+
+  /// [Self::handle_login] with Core's `private_key`, against the
+  /// keys in `store`.
+  #[instrument(
+    "StandardPeripheryLoginFlow",
+    skip(self, store, private_key, socket, identifiers),
+    fields(expected_public_key = self.args.periphery_public_key)
+  )]
+  pub(crate) async fn login_with<W: Websocket, L: LoginFlow>(
+    &self,
+    store: &(impl LoginKeyStore + Sync),
+    private_key: &str,
     socket: &mut SessionWebsocket<W>,
     identifiers: ConnectionIdentifiers<'_>,
     should_close: bool,
@@ -1181,36 +1535,47 @@ impl PeripheryConnection {
     } = L::login(LoginFlowArgs {
       socket,
       identifiers,
-      private_key: core_keys().load().private.as_str(),
-      public_key_validator: self.args.borrow(),
+      private_key,
+      public_key_validator: ConnectionLogin {
+        connection: self,
+        store,
+      },
       should_close,
     })
     .await?;
-    // Clear attempted public key after successful login
-    spawn_update_attempted_public_key(self.args.id.clone(), None);
     // A Server without a key of its own pinned the key it logged in
-    // with, while validating it (see the validator).
-    // Logged in with the next key of a key rotation: Periphery
-    // switched to it, so it is the Server's key from now on, and the
-    // previous one is no longer accepted.
-    if pending {
-      spawn_promote_pending_public_key(
-        self.args.id.clone(),
-        public_key.to_string(),
-      );
-    }
+    // with, while validating it (see the validator). What else the
+    // login leaves on the Server: [LoginKeyStore::logged_in].
+    store.logged_in(&self.args.id, &public_key, pending);
+    Ok(())
+  }
+
+  /// The verdict on the key Periphery proved in the connection's
+  /// login ([PeripheryConnectionArgs::check]). A key it accepts is
+  /// the connection's from here on, and not only once the login
+  /// ended: it can have been pinned on the Server just now, and a
+  /// request to the Server as it is saved since would take this for
+  /// another Periphery's connection ([Self::serves]) and replace it,
+  /// which ends the login.
+  async fn check_login(
+    &self,
+    store: &impl LoginKeyStore,
+    proved: HybridPublicKey,
+  ) -> anyhow::Result<LoggedInKey> {
+    let logged_in = self.args.borrow().check(store, proved).await?;
     *self
       .logged_in_key
       .write()
-      .unwrap_or_else(|e| e.into_inner()) = Some(public_key);
-    Ok(())
+      .unwrap_or_else(|e| e.into_inner()) =
+      Some(logged_in.public_key.clone());
+    Ok(logged_in)
   }
 
   /// The Periphery public key the connection logged in with, as it
   /// is shown and stored ([PeripheryKey]'s string form): the X25519
   /// key Periphery proved it holds in the handshake, followed by the
   /// fingerprint of the post-quantum key it proved with it, when it
-  /// proved one. None before the login.
+  /// proved one. None until a login accepted its key.
   pub fn proved_key(&self) -> Option<String> {
     self
       .logged_in_key
@@ -1310,6 +1675,9 @@ impl PeripheryConnection {
         self.args.id
       );
     }
+    // Before it counts as connected: a key rotation which finds it
+    // connected knows whether its Periphery can rotate.
+    self.set_before_v2_4(Some(legacy));
 
     let cancel = self.cancel.child_token();
 
@@ -1390,6 +1758,21 @@ impl PeripheryConnection {
     tokio::join!(forward_writes, handle_reads);
 
     self.set_connected(false);
+    // The next login, if any, tells it again: the Periphery can be
+    // updated in between.
+    self.set_before_v2_4(None);
+  }
+
+  /// Whether the Periphery runs a version before v2.4, which can't
+  /// rotate its keys, as the login running on the connection tells.
+  /// None while no login runs on it.
+  pub fn before_v2_4(&self) -> Option<bool> {
+    *self.before_v2_4.read().unwrap_or_else(|e| e.into_inner())
+  }
+
+  pub(crate) fn set_before_v2_4(&self, before_v2_4: Option<bool>) {
+    *self.before_v2_4.write().unwrap_or_else(|e| e.into_inner()) =
+      before_v2_4;
   }
 
   /// Answers the channel of a message which failed to send also
@@ -1539,21 +1922,13 @@ impl PeripheryConnection {
     self.connected.load(atomic::Ordering::Relaxed)
   }
 
-  /// Polls connected 3 times (500ms in between) before bailing.
-  pub async fn bail_if_not_connected(&self) -> anyhow::Result<()> {
-    const POLL_TIMES: usize = 3;
-    for i in 0..POLL_TIMES {
-      if self.connected() {
-        return Ok(());
-      }
-      if i < POLL_TIMES - 1 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-      }
-    }
-    if let Some(e) = self.error().await {
-      Err(serror_into_anyhow_error(e))
-    } else {
-      Err(anyhow!("Server is not currently connected"))
+  /// What a request to the connection fails with while it is not
+  /// connected: the error it keeps (eg. why the last login was
+  /// refused), if any.
+  async fn not_connected_error(&self) -> anyhow::Error {
+    match self.error().await {
+      Some(e) => serror_into_anyhow_error(e),
+      None => anyhow!("Server is not currently connected"),
     }
   }
 
@@ -1586,23 +1961,38 @@ impl PeripheryConnection {
 /// saved now. Whether the connection was ended.
 pub async fn replace_stale_connection(server: &Server) -> bool {
   let connections = periphery_connections();
-  let Some(connection) = connections.get(&server.id).await else {
-    return false;
-  };
   let args = PeripheryConnectionArgs::from_server(server);
-  if connection.serves(args) {
-    return false;
+  loop {
+    let Some(connection) = connections.get(&server.id).await else {
+      return false;
+    };
+    if connection.serves(args) {
+      return false;
+    }
+    if !server.config.enabled || args.address.is_some() {
+      // Core connects to the Server again, or it is disabled: no
+      // login of its Periphery is waited for, and the connection the
+      // Server has now goes, whichever it is.
+      let reconnecting = server.config.enabled
+        && args
+          .spawn_client_connection(server.id.clone())
+          .await
+          .is_ok();
+      if !reconnecting {
+        connections.remove(&server.id).await;
+      }
+      return true;
+    }
+    // Its Periphery logs in again, against the keys saved now:
+    // requests to the Server wait for that, as after a request ended
+    // the connection.
+    if connections.remove_stale(&connection).await.is_some() {
+      return true;
+    }
+    // Not the Server's connection anymore: a login which took its
+    // place since it was read stays, and is looked at too (it may have
+    // logged in against the keys from before they were saved).
   }
-  let reconnecting = server.config.enabled
-    && args.address.is_some()
-    && args
-      .spawn_client_connection(server.id.clone())
-      .await
-      .is_ok();
-  if !reconnecting {
-    connections.remove(&server.id).await;
-  }
-  true
 }
 
 /// `args` without the Periphery public keys they accept, to compare
@@ -1772,7 +2162,7 @@ mod tests {
   /// does on the database ([pin_public_key_update],
   /// [pin_post_quantum_update]).
   #[derive(Default)]
-  struct FakeKeys {
+  pub(super) struct FakeKeys {
     /// The Server's keys. None: no such Server.
     info: std::sync::Mutex<Option<ServerInfo>>,
     /// Another Server which has every key.
@@ -1782,23 +2172,31 @@ mod tests {
     change: std::sync::Mutex<Option<ServerInfo>>,
     writes: std::sync::Mutex<Vec<String>>,
     attempted: std::sync::Mutex<Vec<String>>,
+    /// The keys of the logins which went through.
+    logged_in: std::sync::Mutex<Vec<String>>,
+    /// The Server is deleted as soon as a login went through, as by
+    /// somebody else right then.
+    pub(super) deleted_at_login: std::sync::atomic::AtomicBool,
   }
 
   impl FakeKeys {
-    fn of(info: ServerInfo) -> FakeKeys {
+    pub(super) fn of(info: ServerInfo) -> FakeKeys {
       FakeKeys {
         info: std::sync::Mutex::new(Some(info)),
         ..Default::default()
       }
     }
-    fn info(&self) -> ServerInfo {
+    pub(super) fn info(&self) -> ServerInfo {
       self.info.lock().unwrap().clone().expect("no Server")
     }
     fn writes(&self) -> Vec<String> {
       self.writes.lock().unwrap().clone()
     }
-    fn attempted(&self) -> Vec<String> {
+    pub(super) fn attempted(&self) -> Vec<String> {
       self.attempted.lock().unwrap().clone()
+    }
+    pub(super) fn logged_in(&self) -> Vec<String> {
+      self.logged_in.lock().unwrap().clone()
     }
     fn change_before_write(&self, info: ServerInfo) {
       *self.change.lock().unwrap() = Some(info);
@@ -1886,6 +2284,24 @@ mod tests {
 
     fn attempted(&self, _id: &str, public_key: String) {
       self.attempted.lock().unwrap().push(public_key);
+    }
+
+    fn logged_in(
+      &self,
+      _id: &str,
+      public_key: &HybridPublicKey,
+      pending: bool,
+    ) {
+      self.logged_in.lock().unwrap().push(format!(
+        "{public_key}{}",
+        if pending { " pending" } else { "" }
+      ));
+      if self
+        .deleted_at_login
+        .load(std::sync::atomic::Ordering::SeqCst)
+      {
+        *self.info.lock().unwrap() = None;
+      }
     }
   }
 
@@ -2122,6 +2538,36 @@ mod tests {
     // The read half's error is the one kept.
     let error = connection.error().await.unwrap();
     assert!(error.error.contains("Ping"), "{error:?}");
+  }
+
+  /// O-K-18: while a login runs on a connection, it tells whether the
+  /// Periphery runs a version before v2.4 (it logged in with the
+  /// handshake of that version), which can't rotate its keys. Once
+  /// the login ended, nothing is known until the next one.
+  #[tokio::test(start_paused = true)]
+  async fn a_connection_tells_whether_its_periphery_is_before_v2_4() {
+    use transport::websocket::session::{test_legacy, test_session};
+    type Login = fn(VanishedPeer) -> SessionWebsocket<VanishedPeer>;
+    for (login, before_v2_4) in
+      [(test_legacy as Login, true), (test_session as Login, false)]
+    {
+      let (connection, mut receiver) = test_connection();
+      assert_eq!(connection.before_v2_4(), None);
+      let handle = connection.handle_socket(
+        login(VanishedPeer {
+          fail_after: Duration::from_secs(1),
+        }),
+        &mut receiver,
+      );
+      let during = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(connection.connected());
+        assert_eq!(connection.before_v2_4(), Some(before_v2_4));
+      };
+      tokio::join!(handle, during);
+      assert!(!connection.connected());
+      assert_eq!(connection.before_v2_4(), None);
+    }
   }
 
   #[test]
@@ -2783,8 +3229,13 @@ mod tests {
         let keys = FakeKeys::of(stored);
         // The first look: every key goes on to its proof, and
         // nothing is recorded yet.
+        let (connection, _receiver) = PeripheryConnection::new(args);
+        let login = ConnectionLogin {
+          connection: &connection,
+          store: &keys,
+        };
         for key in ["key", "other"] {
-          args.validate_classical(&spki(key)).await.unwrap();
+          login.validate_classical(&spki(key)).await.unwrap();
         }
         assert!(keys.attempted().is_empty());
         // Another key, proved with a post-quantum key (v2.4 on),
@@ -3338,6 +3789,14 @@ mod tests {
     assert!(!connection.cancel.is_cancelled());
 
     // Another post-quantum key, another key, or none saved: ended.
+    // O-K-1c: requests wait for the Periphery to log in again, as
+    // after a request ended the connection.
+    let relogin_expected = |id: &str| {
+      periphery_connections()
+        .relogin_deadline(&id.to_string())
+        .is_some()
+    };
+    assert!(!relogin_expected(id));
     for (n, saved) in [
       server(id, "key", &other),
       server(id, "other", ""),
@@ -3350,10 +3809,11 @@ mod tests {
       assert!(replace_stale_connection(&saved).await, "{n}");
       assert!(!connected(id).await, "{n}");
       assert!(connection.cancel.is_cancelled(), "{n}");
+      assert!(relogin_expected(id), "{n}");
     }
 
     // A disabled Server which Core connects to: ended, and Core
-    // doesn't connect again.
+    // doesn't connect again. No login of a Periphery to wait for.
     let id = "stale-connection-2";
     let outbound = |key: &str| {
       let mut server = server(id, key, "");
@@ -3366,6 +3826,202 @@ mod tests {
     assert!(replace_stale_connection(&outbound("other")).await);
     assert!(!connected(id).await);
     assert!(connection.cancel.is_cancelled());
+    assert!(!relogin_expected(id));
+  }
+
+  /// O-K-19: [PeripheryConnections::remove_stale] removes the stale
+  /// connection it is given (the one a request read) only while it is
+  /// the Server's. A login which took its place since then went
+  /// through after it, and stays, with no login waited for: removed,
+  /// its Periphery would log in again, and requests would wait for
+  /// that. The connection in its place, when stale too, goes as the
+  /// stale one does.
+  #[tokio::test(start_paused = true)]
+  async fn only_the_stale_connection_read_is_removed() {
+    let connections = PeripheryConnections::default();
+    let id = String::from("server-id");
+    // The connection its Periphery logged in on with the key before a
+    // rotation, read by a request.
+    let (stale, _receiver) = connections
+      .insert(id.clone(), server_args(None, Some("previous"), None))
+      .await;
+    // Since then, the login with the key of the rotation took the
+    // Server's place.
+    let (login, _) =
+      PeripheryConnection::new(server_args(None, Some("next"), None));
+    *login.logged_in_key.write().unwrap() = Some(proved("next"));
+    let (current, _receiver) = connections.take_over(&login).await;
+    current.set_connected(true);
+
+    assert_eq!(connections.remove_stale(&stale).await, None);
+    let kept = connections.get(&id).await.expect("the login is gone");
+    assert!(Arc::ptr_eq(&kept, &current));
+    assert!(!current.cancel.is_cancelled());
+    assert_eq!(connections.relogin_deadline(&id), None);
+
+    let deadline = connections.remove_stale(&current).await;
+    assert_eq!(
+      deadline,
+      Some(tokio::time::Instant::now() + RELOGIN_BUDGET)
+    );
+    assert!(connections.get(&id).await.is_none());
+    assert!(current.cancel.is_cancelled());
+    assert_eq!(connections.relogin_deadline(&id), deadline);
+  }
+
+  /// O-K-19: a login which takes the Server's place after a request
+  /// ([crate::periphery::PeripheryClient::new]) or a key saved by
+  /// hand ([replace_stale_connection]) read the stale connection, and
+  /// before they end it, stays: the request goes out at once, on the
+  /// connection of the login, and the key saved by hand leaves it. A
+  /// login with the key from before the save is stale too, and goes
+  /// as the stale connection does: its Periphery is expected to log
+  /// in again.
+  #[tokio::test(start_paused = true)]
+  async fn a_login_between_the_read_and_the_removal_stays() {
+    use crate::{
+      periphery::PeripheryClient, state::own_periphery_connections,
+    };
+
+    // Of its own: the lock held here holds up no other test.
+    let _own = own_periphery_connections::take();
+    let connections = periphery_connections();
+    for (by_request, login_key) in [
+      (true, "next"),
+      (false, "next"),
+      (true, "previous"),
+      (false, "previous"),
+    ] {
+      let id = format!("server-{}", Uuid::new_v4());
+      let server = |key: &str| {
+        let mut server = Server {
+          id: id.clone(),
+          ..Default::default()
+        };
+        server.config.enabled = true;
+        server.info.public_key = key.to_string();
+        server
+      };
+      let rotated = server("next");
+      let (stale, _receiver) = connections
+        .insert(
+          id.clone(),
+          PeripheryConnectionArgs::from_server(&server("previous")),
+        )
+        .await;
+      *stale.logged_in_key.write().unwrap() =
+        Some(proved("previous"));
+      stale.set_connected(true);
+
+      // Held here, the lock of the Server connections stops the
+      // removal right after the read.
+      let held = connections.insert_lock.lock().await;
+      let started = tokio::time::Instant::now();
+      let ending = {
+        let rotated = rotated.clone();
+        tokio::spawn(async move {
+          let outcome = if by_request {
+            PeripheryClient::new(
+              PeripheryConnectionArgs::from_server(&rotated),
+            )
+            .await
+            .is_ok()
+          } else {
+            replace_stale_connection(&rotated).await
+          };
+          (outcome, started.elapsed())
+        })
+      };
+      // Paused, time moves on once nothing else can: the removal
+      // waits for the lock.
+      tokio::time::sleep(Duration::from_millis(1)).await;
+      // The login takes the Server's place, as
+      // [PeripheryConnections::take_over] does.
+      let (login, _receiver) = stale.with_new_args(
+        PeripheryConnectionArgs::from_server(&server(login_key)),
+      );
+      *login.logged_in_key.write().unwrap() = Some(proved(login_key));
+      login.set_connected(true);
+      connections
+        .connections
+        .insert(id.clone(), login.clone())
+        .await;
+      drop(held);
+
+      let (outcome, took) = ending.await.unwrap();
+      let kept = login_key == "next";
+      let case = format!("request: {by_request}, login: {login_key}");
+      assert_eq!(
+        connections
+          .get(&id)
+          .await
+          .is_some_and(|current| Arc::ptr_eq(&current, &login)),
+        kept,
+        "{case}"
+      );
+      assert_eq!(login.cancel.is_cancelled(), !kept, "{case}");
+      if by_request {
+        // Served at once, or failed when no login came by the
+        // deadline.
+        assert_eq!(outcome, kept, "{case}");
+        assert_eq!(took >= RELOGIN_BUDGET, !kept, "{case}: {took:?}");
+      } else {
+        // Whether the connection was ended.
+        assert_eq!(outcome, !kept, "{case}");
+        assert_eq!(
+          connections.relogin_deadline(&id).is_some(),
+          !kept,
+          "{case}"
+        );
+      }
+      connections.remove(&id).await;
+    }
+  }
+
+  /// A login pins the key it validates, and still has to end then.
+  /// A request to the Server as it is saved since leaves its
+  /// connection alone: replacing it would end the login.
+  #[tokio::test]
+  async fn a_login_which_pinned_a_key_is_left_to_end() {
+    let fp = fingerprint(1);
+    // The first login with a post-quantum key (Core and Periphery
+    // updated to v2.4), and the first login of a new Server.
+    for key in ["key", ""] {
+      let keys = FakeKeys::of(ServerInfo {
+        public_key: key.to_string(),
+        ..Default::default()
+      });
+      let args =
+        server_args(Some("wss://periphery"), optional_str(key), None);
+      let (connection, _receiver) = PeripheryConnection::new(args);
+      connection
+        .check_login(&keys, proved(&format!("key.{fp}")))
+        .await
+        .unwrap();
+      assert_eq!(keys.info().public_key, "key");
+      assert_eq!(keys.info().public_key_post_quantum, fp);
+      let saved = PeripheryConnectionArgs {
+        periphery_public_key: Some("key"),
+        periphery_post_quantum: Some(&fp),
+        ..args
+      };
+      assert!(connection.serves(saved), "{key:?}");
+    }
+
+    // A refused key isn't one the connection logged in with.
+    let keys = FakeKeys::of(ServerInfo {
+      public_key: String::from("key"),
+      ..Default::default()
+    });
+    let (connection, _receiver) =
+      PeripheryConnection::new(server_args(None, Some("key"), None));
+    assert!(
+      connection
+        .check_login(&keys, proved("other"))
+        .await
+        .is_err()
+    );
+    assert_eq!(connection.proved_key(), None);
   }
 
   /// A connection which proved the post-quantum key pinned since
