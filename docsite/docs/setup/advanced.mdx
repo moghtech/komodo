@@ -139,12 +139,15 @@ A sufficiently large quantum computer could make Ed25519 signatures with only th
 
 #### Enrolled keys
 
-A signing key is **enrolled** for post-quantum signatures when Komodo holds the fingerprint of its ML-DSA-65 key. By default, Komodo then accepts the requests of this key only with both signatures. Only an enrolled key has post-quantum protection. A key becomes enrolled in one of these conditions:
+A signing key is **enrolled** for post-quantum signatures when Komodo holds the fingerprint of its ML-DSA-65 key. By default, Komodo then accepts the requests of this key only with both signatures. Only an enrolled key has post-quantum protection. A key is enrolled if created with its fingerprint, as `<public key>.<fingerprint>`, or when Komodo accepts the first request that the key signs with both keys:
 
 - Komodo accepts the first request that the key signs with both keys.
 - You make the key with its fingerprint, as `<public key>.<fingerprint>` (refer to [Signing keys](../ecosystem/api.md#signing-keys)).
+- You make the key pair with `km create signing-key`.
 
 `km` and the Rust client sign each request with both keys. The TypeScript client can only do this if the available WebCrypto supports ML-DSA-65. In other runtimes, the TypeScript client signs with just the Ed25519 key.
+
+By default, a client that signs with only the Ed25519 key must use a key that is not enrolled. To make this key with `km create signing-key`, give `--enrolled false`, or give `--public-key` without the fingerprint.
 
 #### `signed_request_post_quantum_signatures` setting
 
@@ -162,7 +165,7 @@ signed_request_post_quantum_signatures = "enrolled" # KOMODO_SIGNED_REQUEST_POST
 
 With `enrolled`, a key that is not enrolled authenticates with only its Ed25519 signature. A user then has the protection of the weakest signing key of that user.
 
-The signing keys table on the profile page shows which keys are enrolled. When all keys in use are enrolled, set `required`. Komodo then accepts only enrolled keys.
+The signing keys table on the profile page shows which keys are enrolled. Each time that Komodo starts, it also prints the names of the keys that are not enrolled in its log. When all keys in use are enrolled, set `required`. Komodo then accepts only enrolled keys.
 
 - When Komodo makes a key pair, the response contains the private key. The private key is then only as secret as that connection. To keep the private key on the client, make the key pair on the client and give Komodo `<public key>.<fingerprint>` (refer to [Signing keys](../ecosystem/api.md#signing-keys)).
 - More than one client can use the same signing key. When one of them signs with the two keys, all of them must sign with the two keys. Some clients sign with only the Ed25519 key, for example the TypeScript client in a runtime without ML-DSA-65, or a script. Give such a client a different signing key, or set `optional`.

@@ -49,7 +49,7 @@ On startup, Komodo logs the fingerprint (id) of the encryption key it is using: 
 
 There are two ways to rotate the key:
 
-- **The admin-only `RotateEncryptionKey` execution**. This works when the key is a file in a directory Komodo Core can write to (`file:/path`). It can be scheduled with a Procedure, just make sure to backup the new key afterwards.
+- **The admin-only `RotateEncryptionKey` execution**. This works when the key is a file in a directory Komodo Core can write to (`file:/path`). It can be scheduled with a Procedure, just make sure to backup the new key afterwards. Note: this execution does not rotate a key file in `/run/secrets/`.
 - **Through the config**: Set the old key as `last_encryption_key` and the new one as `encryption_key`, then restart Komodo.
 
 A key rotation also encrypts the texts of the Updates again with the new key, which can take some time with many updates. When you start Komodo with `last_encryption_key`, Komodo does this in the background. Keep the previous key until the log shows that the Updates are done.

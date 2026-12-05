@@ -239,21 +239,19 @@ This applies to these settings:
 - On Periphery: `core_public_keys`, and `--core-public-keys` of the install script.
 - On Core: `periphery_public_keys`, and the public key of a Server.
 
+A Periphery before v2.4 cannot read a value with a fingerprint. In the `core_public_keys` of such a Periphery, set only `<public key>`.
+
 The `periphery_public_key` of a Builder is different. Core keeps keys only for Servers. For a Builder, Core uses only the value that you set. Without the fingerprint, Core continues to accept a login with only the X25519 key. With the fingerprint, Core accepts only a login with the two keys.
 
 A fingerprint in `periphery_public_keys` applies to each Periphery that connects with that public key. If a Server has a different fingerprint for the same public key, Core uses the fingerprint in `periphery_public_keys`.
 
 If `UpdateServerPublicKey` gets the public key of the Server without a fingerprint, Core keeps the post-quantum key of the Server. Set `remove_post_quantum` to remove it. The **Periphery Public Key** field sets `remove_post_quantum` when you remove the fingerprint and select **Save**.
 
-No configuration is necessary for the keys that Komodo keeps. After the upgrade to v2.4, these steps occur:
+After the upgrade to v2.4, these steps occur:
 
 - At the first start, Core and Periphery add a post-quantum key to their private key file. The public key does not change.
-- At the first login between a Core and a Periphery on v2.4, each side keeps the post-quantum key of the other side. Core keeps it on the Server. Periphery keeps it in `${root_directory}/keys/core.pq`, in the same directory as `core.pub` (`/config/keys/core.pq` in the Periphery container).
+- At the first login between a Core and a Periphery on v2.4, each side keeps the post-quantum key of the other side. Core stores it on the database with the Server configuration, while Periphery keeps it in `${root_directory}/keys/core.pq` (`/etc/komodo/keys/core.pq` by default).
 - After that, the two sides reject a login with only the X25519 key, and a login with a different post-quantum key.
-
-Some private keys do not get a post-quantum key: a key that you give inline, and a key file that Core or Periphery cannot write (for example a read-only mount). A login with such a key uses only the X25519 key. Core and Periphery write this to the log at startup. To use the two keys, replace such a key with a new key from `km key gen` or `periphery key gen`.
-
-Some tools write the private key file again each time they operate, for example Ansible, or a secret sync that replaces the file. Such a tool removes the post-quantum key each time. The next start then adds a different post-quantum key, and the other side rejects it. Give the tool the file as it is after the first start on v2.4. As an alternative, give the tool a new key from `km key gen` or `periphery key gen`.
 
 :::warning
 Read [Downgrading](../releases/v2.4.0.md#downgrading) before you install a previous version. Core and Periphery before v2.4 cannot read a private key file that has a post-quantum key.
@@ -263,15 +261,15 @@ Read [Downgrading](../releases/v2.4.0.md#downgrading) before you install a previ
 
 Komodo rejects a login that has the correct X25519 key but not the post-quantum key that Komodo keeps for it. An attacker who calculated the private key from the public key can send such a login. The same result occurs when a private key does not have its post-quantum key. These are the possible causes:
 
-- A copy from before v2.4 replaced the key file. The next start adds a new post-quantum key, which has a different fingerprint.
+- A copy from before v2.4 replaced the private key. The next start adds a new post-quantum key, which has a different fingerprint. It does not add one to an inline key, or to a file that Core or Periphery cannot write. It also does not add one to a file in `/run/secrets/`.
 - Core or Periphery changed back to a version before v2.4.
 
 To correct this:
 
 - **Core refuses a Periphery**: The Server shows **Invalid Pubkey**, the same as for each other key that Core does not accept. Make sure that the key in the dialog is the key that this Periphery writes to the log at startup. Then confirm the key. Core then replaces the post-quantum key that it keeps with the key that the Periphery used. If the Periphery used no post-quantum key, Core removes it. For this, the dialog sets `remove_post_quantum`. If the error tells you that the fingerprint comes from `periphery_public_keys`, change the fingerprint in the Core config and restart Core.
-- **Periphery refuses Core**: The Server shows the connection error `Core proved the public key ..., which this Periphery trusts, but not the post-quantum key pinned with it`. On the Periphery host, remove the line of that Core key from `keys/core.pq`, and restart Periphery. Periphery then keeps the post-quantum key that Core uses at the next login. If the fingerprint is in `core_public_keys`, change or remove it there.
+- **Periphery refuses Core**: The Server shows the connection error `Core proved the public key ..., which this Periphery trusts, but not the post-quantum key pinned with it`. On the Periphery host, remove the line of that Core key from `keys/core.pq`, and restart Periphery. Periphery then keeps the post-quantum key that Core uses at the next login. If the fingerprint is in `core_public_keys` or in the `core.pub` file, change or remove it there.
 
-If Komodo cannot read a fingerprint, it rejects each login with the key of that fingerprint. This continues until you correct the entry in `periphery_public_keys` or the line in `keys/core.pq`. Periphery does not start if it cannot read the `keys/core.pq` file.
+If Komodo cannot read a fingerprint, it rejects each login with the key of that fingerprint. This continues until you correct the entry in `periphery_public_keys` or the line in `keys/core.pq`. Periphery does not start if it cannot read the `keys/core.pq` file, a value in `core_public_keys`, or the Core public key file.
 
 ### Komodo Core public key
 
@@ -279,7 +277,7 @@ Periphery checks Core's public key on every connection, in either direction, aga
 By default, that is the key in `${root_directory}/keys/core.pub`. The bundled compose files point Periphery at
 `/config/keys/core.pub` instead, in the `keys` volume Core writes its public key to.
 
-While that file doesn't exist, Periphery **trusts the first Core to log in**, and writes its public key there (and its [post-quantum key](#post-quantum-authentication) to `core.pq` beside it). Cores with another key are refused from then on. To trust another Core, put its public key in that file (or set `core_public_keys`), and restart Periphery. A Periphery which accepts inbound connections trusts the first Core only when `core_public_keys` is not set: a file set in `core_public_keys` must already exist and hold Core's public key before Periphery starts.
+While that file doesn't exist, Periphery **trusts the first Core to log in**, and writes its public key there (and its [post-quantum key](#post-quantum-authentication) to `${root_directory}/keys/core.pq`). Cores with another key are refused from then on. If this file is empty or contains no public key, Periphery does not start. Put the public key of Core in the file, or remove the file. To trust another Core, put its public key in that file (or set `core_public_keys`), and restart Periphery. A Periphery which accepts inbound connections trusts the first Core only when `core_public_keys` is not set: a file set in `core_public_keys` must already exist and hold Core's public key before Periphery starts.
 
 `core_public_keys` set but empty (`PERIPHERY_CORE_PUBLIC_KEYS=`, eg. from an undefined compose variable, or
 `core_public_keys = ""`) stops Periphery at startup: remove it to use the default, or set Core's key.
@@ -311,7 +309,7 @@ Unlike the key pairs, it can't be regenerated without losing those secrets. See 
 
 Komodo supports automatic rotation of the Periphery key pairs. When triggered, connected Periphery agents generate a new key pair (with a new post-quantum key) and send the public key to Komodo Core, which stores it alongside the current one. Periphery then reconnects using the new key and removes the old one. The private key never leaves the Periphery host.
 
-Each Server has an `auto_rotate_keys` setting (default: `true`) that controls whether it participates in the bulk `RotateAllServerKeys` operation. You can also rotate keys for individual servers at any time through the API or UI. A Periphery key file which can't be rotated where it is (eg. in a read-only mount) is skipped by `RotateAllServerKeys` with the reason included in the Update logs.
+Each Server has an `auto_rotate_keys` setting (default: `true`) that controls whether it participates in the bulk `RotateAllServerKeys` operation. You can also rotate keys for individual servers at any time through the API or UI. A Periphery key file which can't be rotated where it is (eg. in a read-only mount) is skipped by `RotateAllServerKeys` with the reason included in the Update logs. Periphery does not rotate a key file in `/run/secrets/`. Docker Compose writes the secret to this directory each time that it starts the container. The new copy has the previous key, which Core does not accept after the rotation.
 
 ### Onboarding key options
 
@@ -328,7 +326,10 @@ Onboarding keys are reusable and support several options:
 
 An onboarding key that Komodo v2.4 makes also has a [post-quantum key](#post-quantum-authentication). The Periphery that onboards with it must use both keys. For this, Periphery v2.4 or a subsequent version is necessary. To onboard a previous Periphery version, make the onboarding key from a **Pre-Existing Key** that has 32 characters (for example `openssl rand -hex 16`). Such a key has no post-quantum key. Onboarding keys from before the upgrade continue to operate without changes.
 
-A `privileged` onboarding key without a post-quantum key does not change the public key of a Server for which Core keeps a post-quantum key. To change such a public key, use an onboarding key that Komodo v2.4 makes. As an alternative, set the key in the **Periphery Public Key** field of the Server.
+#### Additional notes
+
+- A `privileged` onboarding key without a post-quantum key can not change the public key of a post-quantum enrolled Server. Use an onboarding key made by Komodo v2.4+.
+- A `privileged` onboarding key also does not change the public key of a Server to a key that `periphery_public_keys` (in the Core config file / environment) already includes with a different fingerprint. To correct this, change fix the fingerprint in the Core config and restart Core.
 
 ## Configuration
 

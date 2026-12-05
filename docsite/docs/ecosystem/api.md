@@ -99,6 +99,12 @@ openssl genpkey -algorithm ed25519 -out komodo.key  # the private key. Keep it o
 openssl pkey -in komodo.key -pubout                 # the public key. Give it to Komodo.
 ```
 
+When Komodo creates the signing key, its private key is given as one line of base64. This must be formatted as **PEM** for OpenSSL to be able to read. To do so, put the line in the file `saved.key`, and use the command:
+
+```bash
+openssl base64 -d -A -in saved.key | openssl pkey -inform DER -out komodo.key
+```
+
 You can give a public key with the fingerprint of its post-quantum key: `<public key>.<fingerprint>` (105 characters). The key is then enrolled for post-quantum signatures from the start, and Komodo accepts its requests only with the two signatures. This is necessary for each key when `signed_request_post_quantum_signatures` is `required`.
 
 Only a client that has the private key can calculate the fingerprint:
@@ -120,11 +126,11 @@ fingerprint=$(printf '%s\n' "$pq_key" | openssl pkey -pubout -outform DER | open
 echo "$(openssl pkey -in "$key" -pubout | sed -n 2p).$fingerprint"
 ```
 
-Each command starts only if the previous command had no error. As a result, an OpenSSL version without ML-DSA-65 shows errors and does not show a value. Komodo rejects the fingerprint `47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=`. This is the SHA-256 of no data, which is the result when a command gives an error.
+Each command starts only if the previous command had no error. As a result, an OpenSSL version without ML-DSA-65 shows errors and does not show a value. Komodo rejects the example fingerprint `47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=`.
 
 ### Signed requests
 
-This example creates a signed request using `curl` and OpenSSL 3. The private key must be available at `key_path`. The example signs with only the Ed25519 key. Komodo accepts this for a key that is not [enrolled for post-quantum signatures](../setup/advanced.mdx#post-quantum-signatures):
+This example creates a signed request using `curl` and OpenSSL 3. The private key must be available as a PEM file at `key_path`. The example signs with only the Ed25519 key. Komodo only accepts this for a key that is not [enrolled for post-quantum signatures](../setup/advanced.mdx#post-quantum-signatures) (see post-quantum example below):
 
 ```bash
 address=https://komodo.example.com
@@ -151,6 +157,8 @@ curl "$address$path" \
   --header "X-API-SIGNATURE: $signature" \
   --data "$body"
 ```
+
+#### Post-quantum example
 
 This example signs the same request including the post quantum key (requires OpenSSL 3.5+). A post quantum enrolled key _must_ sign each request with both keys. When `signed_request_post_quantum_signatures` is `required`, Komodo rejects the request of a key that is not enrolled for post-quantum signatures. The commands calculate the post-quantum key as shown above:
 
