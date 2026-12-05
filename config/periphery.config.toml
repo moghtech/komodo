@@ -154,9 +154,9 @@ exclude_disk_mounts = []
 ## Periphery will generate and write new key to the path.
 ## PERIPHERY_PRIVATE_KEY_FILE=/path/to/file is the same as PERIPHERY_PRIVATE_KEY=file:/path/to/file.
 ## A key rotation (RotateServerKeys) writes beside the file (`.next`, `.old`), so its directory
-## must be writable for a rotation. A key file which can't be rotated where it is (a read-only
-## mounted secret, or a single file mount Periphery can't write) loads, and is not rotated:
-## the daily rotation of all Servers skips it, and rotating that Server alone says why.
+## must be writable for a rotation. A key file which can't be rotated where it is (one under
+## /run/secrets/, a read-only mount, or a single file mount Periphery can't write) loads, and is
+## not rotated: the daily rotation of all Servers skips it, and rotating that Server alone says why.
 ## A key given inline must be PKCS#8, PEM or base64 DER as `periphery key gen` /
 ## `openssl genpkey -algorithm X25519` write it, or exactly 32 raw bytes: a shorter value
 ## would make a guessable key, and stops Periphery. A key file holds PEM or base64 DER, or
