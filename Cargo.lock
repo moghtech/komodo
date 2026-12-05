@@ -1170,9 +1170,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.30.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b3468f823335514cfb10d5e65c85060dfbcf70eaae3b60aaaa7c2dbeef56d19"
+checksum = "534733af9e1dac03a1dad59a02e2bb321a7f2c431f0a314fbb7d5440f03e44df"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -1180,7 +1180,7 @@ dependencies = [
  "futures-util",
  "http",
  "hyper-util",
- "mogh_auth_client 11.1.1",
+ "mogh_auth_client",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -1201,9 +1201,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.30.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d73763ef9b378c28f27706d598de5b3761659c99894c56a8af67225db9d24764"
+checksum = "29ac60373abb232392139decb7f5683c4f6170921a8ca9f56806c77b57ca565c"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -3264,7 +3264,7 @@ dependencies = [
  "futures-util",
  "jiff 1.1.0",
  "komodo_client",
- "mogh_auth_client 12.0.0",
+ "mogh_auth_client",
  "mogh_auth_server",
  "mogh_config",
  "mogh_encryption",
@@ -3300,7 +3300,7 @@ dependencies = [
  "envy",
  "futures-util",
  "indexmap 2.14.2",
- "mogh_auth_client 12.0.0",
+ "mogh_auth_client",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -3359,7 +3359,7 @@ dependencies = [
  "jiff 1.1.0",
  "komodo_client",
  "libc",
- "mogh_auth_client 12.0.0",
+ "mogh_auth_client",
  "mogh_auth_server",
  "mogh_cache",
  "mogh_config",
@@ -3648,27 +3648,6 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "11.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46922d6493990e28a1c228984385c36b89511811009d3b50017f979942bf5573"
-dependencies = [
- "anyhow",
- "mogh_error",
- "mogh_pki",
- "mogh_resolver",
- "rand 0.10.4",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "strum",
- "typeshare-annotation",
- "webauthn-rs-proto",
- "zeroize",
-]
-
-[[package]]
-name = "mogh_auth_client"
 version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "79998c46ded40c1117992724aee0b4f9b00aa2b1557f5acc4007e61059fa7228"
@@ -3701,7 +3680,7 @@ dependencies = [
  "data-encoding",
  "http-body-util",
  "jsonwebtoken",
- "mogh_auth_client 12.0.0",
+ "mogh_auth_client",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -3741,9 +3720,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "5.0.7"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df5edbb368f47075170b79789e4ad9cdf049c690725e2971e9a5819c61e531e0"
+checksum = "789fa3c1a78892b76a344b00a41fe2e22c7e76091b700ae26a1509d44b2a983f"
 dependencies = [
  "cicada_loader",
  "colored",
