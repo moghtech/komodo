@@ -332,11 +332,10 @@ mod tests {
     use komodo_client::entities::all_logs_success;
 
     use crate::test_remote::{
-      TestRemote, any_file_contains, run_git,
+      TestRemote, any_file_contains, run_git, test_dir,
     };
 
-    let dir = std::env::temp_dir()
-      .join(format!("komodo-git-auth-{}", std::process::id()));
+    let dir = test_dir("auth");
     let secret = format!("komodo-auth-secret-{}", std::process::id());
     let remote = TestRemote::start(&dir, &secret).await;
     let repos = dir.join("repos");
@@ -459,8 +458,6 @@ mod tests {
       ],
     );
     assert!(remote.secret_on_argv.load(Ordering::SeqCst));
-
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

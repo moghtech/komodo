@@ -2,12 +2,14 @@
 //! behind a minimal HTTP/1.1 server which answers only requests
 //! carrying the expected `Authorization: Basic` header, and checks on
 //! every request whether a process on the host has the secret on its
-//! argv (`/proc/<pid>/cmdline`) at that moment.
+//! argv (`/proc/<pid>/cmdline`) at that moment. Also what the tests
+//! of this crate share: a folder of their own ([TestDir]), and git
+//! without the user's git config ([isolate_git_config]).
 
 use std::{
   path::{Path, PathBuf},
   sync::{
-    Arc,
+    Arc, Once,
     atomic::{AtomicBool, AtomicUsize, Ordering},
   },
 };
@@ -18,6 +20,85 @@ use tokio::{
   io::{AsyncReadExt, AsyncWriteExt},
   net::{TcpListener, TcpStream},
 };
+
+/// Keeps the user's git config out of the tests: each git they
+/// start, also through the code under test, reads no global config
+/// (`~/.gitconfig`, whose credential helper the tests' remote
+/// started) and no system config (`/etc/gitconfig`). The global
+/// config is a file in a folder which doesn't exist: git reads it as
+/// empty and can't write it, where `ensure_global_git_config_set`
+/// set the user's name and email in `~/.gitconfig` when they were
+/// unset. Commits take their author from the environment instead.
+/// Called by each test before it starts git: the code under test
+/// starts git with the environment of the test process.
+pub fn isolate_git_config() {
+  static ISOLATED: Once = Once::new();
+  ISOLATED.call_once(|| {
+    let global = std::env::temp_dir()
+      .join(format!(
+        "komodo-git-test-no-config-{}",
+        std::process::id()
+      ))
+      .join("gitconfig");
+    // SAFETY: Rust reads and writes the environment under one lock
+    // (`std::env`, and `std::process::Command` when it starts a
+    // process). The tests of this crate read it in no other way (no
+    // name lookups or time zones through libc), so no read can run
+    // at the same time as these writes.
+    unsafe {
+      std::env::set_var("GIT_CONFIG_GLOBAL", global);
+      std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+      for name in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] {
+        std::env::set_var(name, "komodo");
+      }
+      for email in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"] {
+        std::env::set_var(email, "komodo@komo.do");
+      }
+    }
+  });
+}
+
+/// A folder of its own for a test in the system's temporary folder,
+/// removed when it is dropped: when the test ends, and also when it
+/// fails, as the panic drops it. The commit tests never removed
+/// theirs, and the others removed theirs on their last line, which a
+/// failing test never reaches.
+pub struct TestDir(PathBuf);
+
+impl std::ops::Deref for TestDir {
+  type Target = Path;
+
+  fn deref(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl AsRef<Path> for TestDir {
+  fn as_ref(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl Drop for TestDir {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+/// An empty folder of its own for a test ([TestDir]). A number makes
+/// it unique, so tests which run at the same time and name theirs
+/// alike don't remove each other's.
+pub fn test_dir(name: &str) -> TestDir {
+  static NEXT: AtomicUsize = AtomicUsize::new(0);
+  let dir = std::env::temp_dir().join(format!(
+    "komodo-git-test-{}-{}-{name}",
+    std::process::id(),
+    NEXT.fetch_add(1, Ordering::Relaxed)
+  ));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  TestDir(dir)
+}
 
 pub struct TestRemote {
   pub port: u16,
@@ -33,6 +114,7 @@ impl TestRemote {
   /// Serves a bare repo with one commit (`file.toml` on `main`)
   /// under `dir`, for the user `token` with `secret` as password.
   pub async fn start(dir: &Path, secret: &str) -> TestRemote {
+    isolate_git_config();
     let _ = std::fs::remove_dir_all(dir);
     let bare = dir.join("remote/repo.git");
     std::fs::create_dir_all(&bare).unwrap();
@@ -120,6 +202,7 @@ pub fn any_file_contains(dir: &Path, needle: &str) -> bool {
 }
 
 pub fn run_git(dir: &Path, args: &[&str]) -> String {
+  isolate_git_config();
   let output = std::process::Command::new("git")
     .args(args)
     .current_dir(dir)
@@ -354,4 +437,42 @@ fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
   data
     .windows(needle.len())
     .position(|window| window == needle)
+}
+
+/// The tests' git reads none of the user's config, and a write to
+/// the global config (`ensure_global_git_config_set`, where the
+/// user's name or email is unset) goes nowhere. On failure it names
+/// the config files git read, never what is in them.
+#[test]
+fn the_tests_git_reads_and_writes_no_user_config() {
+  isolate_git_config();
+  let dir = test_dir("no-user-config");
+  let git = |args: &[&str]| {
+    std::process::Command::new("git")
+      .args(args)
+      .current_dir(&*dir)
+      .output()
+      .unwrap()
+  };
+  let list = git(&["config", "--list", "--show-origin"]);
+  assert!(list.status.success());
+  let files = String::from_utf8_lossy(&list.stdout)
+    .lines()
+    .filter_map(|line| line.split('\t').next())
+    .filter(|origin| origin.starts_with("file:"))
+    .map(str::to_string)
+    .collect::<std::collections::BTreeSet<_>>();
+  assert!(files.is_empty(), "git read {files:?}");
+
+  // Checked before the write: without the isolation, the write would
+  // go to the user's own global config.
+  let global = PathBuf::from(
+    std::env::var_os("GIT_CONFIG_GLOBAL")
+      .expect("the tests set their own global config"),
+  );
+  assert!(!global.parent().unwrap().exists());
+  let set =
+    git(&["config", "--global", "user.email", "komodo@komo.do"]);
+  assert!(!set.status.success());
+  assert!(!global.parent().unwrap().exists());
 }

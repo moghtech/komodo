@@ -93,16 +93,15 @@ mod tests {
   use komodo_client::entities::DefaultRepoFolder;
 
   use super::*;
+  use crate::test_remote::{isolate_git_config, test_dir};
 
   /// The folder to initialize may not exist yet,
   /// eg the first file written to a fresh resource.
   #[tokio::test]
   async fn init_creates_the_folder() {
-    let folder = std::env::temp_dir().join(format!(
-      "komodo-git-init-test-{}/nested",
-      std::process::id()
-    ));
-    let _ = tokio::fs::remove_dir_all(folder.parent().unwrap()).await;
+    isolate_git_config();
+    let root = test_dir("init");
+    let folder = root.join("nested");
 
     let args = RepoExecutionArgs {
       name: String::from("test"),
@@ -127,9 +126,5 @@ mod tests {
       folder.join(".git").exists(),
       "repo should be initialized"
     );
-
-    tokio::fs::remove_dir_all(folder.parent().unwrap())
-      .await
-      .expect("Failed to clean up test folder");
   }
 }

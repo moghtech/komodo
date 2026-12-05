@@ -133,13 +133,12 @@ pub(crate) async fn exclusive<T>(
 mod tests {
   use komodo_client::entities::all_logs_success;
 
-  use crate::test_remote::{TestRemote, run_git};
+  use crate::test_remote::{TestDir, TestRemote, run_git, test_dir};
 
   use super::*;
 
-  fn dir(name: &str) -> PathBuf {
-    std::env::temp_dir()
-      .join(format!("komodo-git-run-{name}-{}", std::process::id()))
+  fn dir(name: &str) -> TestDir {
+    test_dir(&format!("run-{name}"))
   }
 
   const SECRET: &str = "komodo-run-test-secret";
@@ -174,8 +173,6 @@ mod tests {
         .unwrap(),
       "remote contents\n"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// A clone which fails (here at the commit to check out) leaves the
@@ -235,8 +232,6 @@ mod tests {
       .unwrap();
     assert!(all_logs_success(&res.logs), "{:#?}", res.logs);
     assert!(!marker.exists(), "cloned afresh");
-
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
   /// A write to the clone isn't followed by a reused pull from before
@@ -275,8 +270,6 @@ mod tests {
       .unwrap();
     assert!(all_logs_success(&res.logs), "{:#?}", res.logs);
     assert_eq!(res.commit_hash.unwrap(), written);
-
-    let _ = std::fs::remove_dir_all(&dir);
   }
 
   async fn futures_util_join_all<T>(

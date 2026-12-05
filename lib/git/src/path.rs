@@ -176,6 +176,7 @@ mod tests {
   use std::{fs, os::unix::fs::symlink};
 
   use super::*;
+  use crate::test_remote::{TestDir, test_dir};
 
   /// Sets up under a fresh temp dir:
   ///
@@ -196,13 +197,9 @@ mod tests {
   ///       inside       -> repo/dir
   /// ```
   ///
-  /// Returns (base, root).
-  fn setup(name: &str) -> (PathBuf, PathBuf) {
-    let base = std::env::temp_dir().join(format!(
-      "komodo-contained-{name}-{}",
-      std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&base);
+  /// Returns (base, root): the base is removed when it is dropped.
+  fn setup(name: &str) -> (TestDir, PathBuf) {
+    let base = test_dir(&format!("contained-{name}"));
     let root = base.join("repo");
     fs::create_dir_all(root.join("dir")).unwrap();
     fs::create_dir_all(root.join(".git")).unwrap();
@@ -262,8 +259,6 @@ mod tests {
     ] {
       assert!(contained_path(&root, outside).is_err(), "{outside:?}");
     }
-
-    fs::remove_dir_all(&base).unwrap();
   }
 
   /// A '/proc/self/fd' link to a pipe or socket opens (and a read
@@ -273,7 +268,7 @@ mod tests {
   fn contained_path_rejects_unresolvable_links() {
     use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
 
-    let (base, root) = setup("proc");
+    let (_base, root) = setup("proc");
     let socket = UnixDatagram::unbound().unwrap();
     let link = format!("/proc/self/fd/{}", socket.as_raw_fd());
     symlink(&link, root.join("proc.yaml")).unwrap();
@@ -282,8 +277,6 @@ mod tests {
 
     assert!(contained_path(&root, "proc.yaml").is_err());
     assert!(contained_write_path(&root, "proc.yaml").is_err());
-
-    fs::remove_dir_all(&base).unwrap();
   }
 
   #[test]
@@ -362,8 +355,6 @@ mod tests {
     assert!(
       fs::read_dir(base.join("outside")).unwrap().next().is_none()
     );
-
-    fs::remove_dir_all(&base).unwrap();
   }
 
   #[test]

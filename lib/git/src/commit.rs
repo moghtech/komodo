@@ -456,9 +456,11 @@ async fn ensure_global_git_config_set() {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::test_remote::{TestDir, isolate_git_config, test_dir};
 
   /// Runs a git command in `dir`, and panics if it fails.
   fn run_git(dir: &Path, command: &str) -> String {
+    isolate_git_config();
     let output = std::process::Command::new("git")
       .args(command.split_whitespace())
       .current_dir(dir)
@@ -474,14 +476,11 @@ mod tests {
 
   /// Initializes a bare repo with a single `file.toml` commit on `main`,
   /// a `local` clone (the one under test), and an `other` clone
-  /// to advance the remote with.
-  /// Returns (origin, local, other).
-  fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let root =
-      std::env::temp_dir().join(format!("komodo-git-test-{name}"));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root)
-      .expect("Failed to create test root");
+  /// to advance the remote with, in a folder of their own.
+  /// Returns (folder, origin, local, other): the folder is removed
+  /// when it is dropped.
+  fn setup(name: &str) -> (TestDir, PathBuf, PathBuf, PathBuf) {
+    let root = test_dir(&format!("commit-{name}"));
 
     let origin = root.join("origin.git");
     std::fs::create_dir(&origin)
@@ -505,7 +504,7 @@ mod tests {
 
     let other = clone("other");
 
-    (origin, local, other)
+    (root, origin, local, other)
   }
 
   fn contents(path: &Path) -> String {
@@ -516,7 +515,7 @@ mod tests {
   /// after rebasing the local commit on the remote commits.
   #[tokio::test]
   async fn rejected_push_is_rebased_and_retried() {
-    let (origin, local, other) = setup("rebase-retry");
+    let (_root, origin, local, other) = setup("rebase-retry");
 
     // Advance the remote with an unrelated file.
     std::fs::write(other.join("other.toml"), "other contents\n")
@@ -560,7 +559,7 @@ mod tests {
   /// are reset, so they don't mask the remote contents.
   #[tokio::test]
   async fn conflicting_push_is_reset() {
-    let (origin, local, other) = setup("conflict-reset");
+    let (_root, origin, local, other) = setup("conflict-reset");
 
     let before = run_git(&local, "rev-parse HEAD");
 
@@ -607,7 +606,7 @@ mod tests {
   /// so it doesn't mask the remote contents.
   #[tokio::test]
   async fn failed_push_of_new_file_is_reset() {
-    let (_origin, local, _other) = setup("new-file-reset");
+    let (_root, _origin, local, _other) = setup("new-file-reset");
 
     let before = run_git(&local, "rev-parse HEAD");
 
@@ -641,7 +640,7 @@ mod tests {
   /// to git as the one path, not split into extra arguments.
   #[tokio::test]
   async fn path_is_passed_as_one_argument() {
-    let (origin, local, _other) = setup("quoted-path");
+    let (_root, origin, local, _other) = setup("quoted-path");
 
     let path = "--pathspec-from-file=it's a \"quoted\".toml";
     let res = write_commit_file_or_reset(
@@ -670,7 +669,7 @@ mod tests {
   /// anything is written, and the repo is left untouched.
   #[tokio::test]
   async fn path_outside_repo_is_rejected() {
-    let (_origin, local, _other) = setup("outside-path");
+    let (_root, _origin, local, _other) = setup("outside-path");
 
     let before = run_git(&local, "rev-parse HEAD");
     let outside = local.parent().unwrap().join("outside.toml");
