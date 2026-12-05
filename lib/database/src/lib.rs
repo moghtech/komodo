@@ -1069,4 +1069,51 @@ mod tests {
     assert!(e.contains("the port must be"), "{e}");
     assert!(!e.contains("hunter"), "{e}");
   }
+
+  /// A connection to MongoDB over TLS offers the post-quantum key
+  /// exchange first, like the other TLS connections of Core and km:
+  /// traffic recorded today stays closed to a quantum computer.
+  /// The driver picks its TLS provider by its own crate features,
+  /// whatever the process installs as the default one, so this reads
+  /// the first message it sends.
+  #[tokio::test]
+  async fn a_tls_connection_offers_the_post_quantum_key_exchange() {
+    use std::time::Duration;
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // The driver starts to watch the server when the client exists.
+    let _db = init(&DatabaseConfig {
+      uri: format!("mongodb://{address}/?tls=true"),
+      ..Default::default()
+    })
+    .await
+    .unwrap();
+    let hello = async {
+      let (mut stream, _) = listener.accept().await.unwrap();
+      let mut acceptor = rustls::server::Acceptor::default();
+      let mut buf = [0; 4096];
+      loop {
+        let read = stream.read(&mut buf).await.unwrap();
+        assert_ne!(read, 0, "closed before its first message");
+        let mut received = &buf[..read];
+        while !received.is_empty() {
+          acceptor.read_tls(&mut received).unwrap();
+        }
+        match acceptor.accept() {
+          Ok(Some(hello)) => break hello,
+          Ok(None) => {}
+          Err((e, _)) => panic!("not a TLS connection: {e}"),
+        }
+      }
+    };
+    let hello = timeout(Duration::from_secs(30), hello)
+      .await
+      .expect("the driver didn't connect");
+    assert_eq!(
+      hello.client_hello().named_groups().unwrap().first(),
+      Some(&rustls::NamedGroup::X25519MLKEM768)
+    );
+  }
 }
