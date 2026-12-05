@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, anyhow};
 use encoding::{
   CastBytes as _, Decode as _, Encode, EncodedChannel,
@@ -9,7 +11,7 @@ use periphery_client::transport::{
   TerminalMessage, TransportMessage,
 };
 use serde::Serialize;
-use tokio::sync::{Mutex, MutexGuard, mpsc};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -20,7 +22,9 @@ const RESPONSE_BUFFER_MAX_LEN: usize = 1_024;
 #[derive(Debug)]
 pub struct BufferedChannel<T> {
   pub sender: Sender<T>,
-  pub receiver: Mutex<BufferedReceiver<T>>,
+  /// Shared, so the receiver can be taken apart from the channel
+  /// ([Self::receiver_owned]).
+  pub receiver: Arc<Mutex<BufferedReceiver<T>>>,
 }
 
 impl<T: Send + Clone> Default for BufferedChannel<T> {
@@ -28,7 +32,7 @@ impl<T: Send + Clone> Default for BufferedChannel<T> {
     let (sender, receiver) = buffered_channel();
     BufferedChannel {
       sender,
-      receiver: receiver.into(),
+      receiver: Arc::new(receiver.into()),
     }
   }
 }
@@ -40,6 +44,21 @@ impl<T> BufferedChannel<T> {
     self
       .receiver
       .try_lock()
+      .context("Receiver is already locked")
+  }
+
+  /// The receiver, as [Self::receiver] takes it, held apart from
+  /// the channel: whoever takes it can keep it without a reference
+  /// to the channel, eg. as the outcome of a step which also looks
+  /// the channel up
+  /// ([crate::auth::ServerLoginFlow::login_admitting]).
+  pub fn receiver_owned(
+    &self,
+  ) -> anyhow::Result<OwnedMutexGuard<BufferedReceiver<T>>> {
+    self
+      .receiver
+      .clone()
+      .try_lock_owned()
       .context("Receiver is already locked")
   }
 }

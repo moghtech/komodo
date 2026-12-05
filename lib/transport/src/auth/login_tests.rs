@@ -879,6 +879,66 @@ async fn a_pin_with_a_post_quantum_key_needs_its_proof() {
   }
 }
 
+/// A validator which accepts every key, with its verdict after this
+/// long (Core, whose verdict comes from its database).
+struct AcceptsAfter(Duration);
+
+impl PublicKeyValidator for AcceptsAfter {
+  type ValidationResult = ();
+
+  async fn validate_classical(
+    &self,
+    _: &SpkiPublicKey,
+  ) -> anyhow::Result<()> {
+    Ok(())
+  }
+
+  async fn validate(&self, _: HybridPublicKey) -> anyhow::Result<()> {
+    tokio::time::sleep(self.0).await;
+    Ok(())
+  }
+}
+
+/// A client whose verdict on the server's key comes too late finds
+/// the server's error from before the session in place of an answer.
+/// It can't take that for one, and says what kept it.
+#[tokio::test(start_paused = true)]
+async fn a_client_whose_verdict_comes_too_late_says_so() {
+  let (client_keys, server_keys) = (generate(), generate());
+  let server = Side::new(&server_keys, client_keys.public.as_str());
+  let login = async |verdict_after: Duration| {
+    let (mut client_socket, mut server_socket) = socket_pair();
+    tokio::join!(
+      ClientLoginFlow::login(LoginFlowArgs {
+        identifiers: server.identifiers,
+        private_key: client_keys.private.as_str(),
+        public_key_validator: AcceptsAfter(verdict_after),
+        should_close: true,
+        socket: &mut client_socket,
+      }),
+      server.server(&mut server_socket)
+    )
+  };
+
+  let (client_res, server_res) = login(AUTH_TIMEOUT / 2).await;
+  client_res.unwrap();
+  server_res.unwrap();
+
+  let (client_res, server_res) = login(AUTH_TIMEOUT * 2).await;
+  let e = format!("{:#}", server_res.unwrap_err());
+  assert!(
+    e.starts_with("[Server] Failed to get handshake_m5: "),
+    "{e}"
+  );
+  let e = format!("{:#}", client_res.unwrap_err());
+  assert!(
+    e.contains(
+      "checking the other side's key took longer than it waits"
+    ),
+    "{e}"
+  );
+}
+
 /// A validator as a client has it whose own key is no secret (Core,
 /// for the Periphery it connects to): its first look refuses
 /// nothing, and it keeps the key its verdict refuses, as proved.
@@ -1097,6 +1157,72 @@ async fn binding_failures_are_told_apart_from_key_refusals() {
     assert!(!is_binding_failure(&client_res.unwrap_err()));
     assert!(!is_binding_failure(&server_res.unwrap_err()));
   }
+}
+
+/// K-A-1: the server tells a client which tried no key from one whose
+/// key it refused. A Periphery without an onboarding key leaves the
+/// login Core offers it to onboard, again and again: Core doesn't
+/// count that as a refused login.
+#[tokio::test]
+async fn a_client_which_tried_no_key_is_told_from_a_refused_one() {
+  let (client_keys, server_keys, other) =
+    (generate(), generate(), generate());
+  let server = Side::new(&server_keys, client_keys.public.as_str());
+
+  // It left before it read anything, or once it got the nonce.
+  for reads_nonce in [false, true] {
+    let (mut client_socket, mut server_socket) = socket_pair();
+    let client = async move {
+      if reads_nonce {
+        client_socket.recv_login_nonce().await.unwrap();
+      }
+    };
+    let (e, ()) =
+      tokio::join!(server.server(&mut server_socket), client);
+    let e = e.unwrap_err();
+    assert!(tried_no_key(&e), "{e:#}");
+  }
+
+  // It sent something else than a handshake message.
+  let (mut client_socket, mut server_socket) = socket_pair();
+  client_socket
+    .send_message(LoginMessage::Success)
+    .await
+    .unwrap();
+  let e = server.server(&mut server_socket).await.unwrap_err();
+  assert!(tried_no_key(&e), "{e:#}");
+
+  // A key was tried, which the server refuses: the one of a client
+  // from v2.4 on, or before.
+  for before_2_4 in [false, true] {
+    let client = Side::new(&other, server_keys.public.as_str())
+      .before_2_4(before_2_4);
+    let (_, e) = login(&client, &server).await;
+    let e = e.unwrap_err();
+    assert!(!tried_no_key(&e), "{e:#}");
+  }
+
+  // So was the key of a client which left after its first message.
+  let (mut client_socket, mut server_socket) = socket_pair();
+  let identifiers = server.identifiers;
+  let client = async move {
+    let nonce = client_socket.recv_login_nonce().await.unwrap();
+    let m1 = HybridNoiseHandshake::new_initiator(
+      client_keys.private.as_str(),
+      &identifiers.hash(&nonce),
+    )
+    .unwrap()
+    .next_message()
+    .unwrap();
+    client_socket
+      .send_message(LoginMessage::Handshake(m1))
+      .await
+      .unwrap();
+  };
+  let (e, ()) =
+    tokio::join!(server.server(&mut server_socket), client);
+  let e = e.unwrap_err();
+  assert!(!tried_no_key(&e), "{e:#}");
 }
 
 /// With a side before v2.4 the client is the one which can't read a
@@ -2016,6 +2142,102 @@ async fn no_connection_when_the_outcome_was_not_sent() {
       e.to_string(),
       "No login succeeded on the socket: it carries no connection"
     );
+  }
+}
+
+/// The refusal of a server's last check
+/// ([ServerLoginFlow::login_admitting]).
+#[derive(Debug)]
+struct Busy;
+
+impl std::fmt::Display for Busy {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("Connection for web-1 is already active")
+  }
+}
+
+impl std::error::Error for Busy {}
+
+/// O-K-13: the server's last check on a client whose key it accepted
+/// (`admit`). Its refusal reaches the client as the login error, in
+/// place of the outcome, also a client before v2.4: the socket
+/// carries no connection, and the server has the refusal as it was
+/// given.
+/// What it admits with comes with the validation result. A client
+/// whose key is refused gets that refusal, and the check doesn't
+/// run: nobody without an accepted key learns what it would say.
+#[tokio::test]
+async fn the_last_check_refuses_a_client_with_an_accepted_key_only() {
+  let (client_keys, server_keys, other) =
+    (generate(), generate(), generate());
+  for client_before in [false, true] {
+    for (keys, refuses) in
+      [(&client_keys, true), (&client_keys, false), (&other, true)]
+    {
+      let accepted = keys.public == client_keys.public;
+      let client = Side::new(keys, server_keys.public.as_str())
+        .before_2_4(client_before);
+      let server =
+        Side::new(&server_keys, client_keys.public.as_str());
+      let checked = AtomicUsize::new(0);
+      let (mut client_socket, mut server_socket) = socket_pair();
+      let (client_res, server_res) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+          tokio::join!(
+            client.client(&mut client_socket),
+            ServerLoginFlow::login_admitting(
+              server.args(&mut server_socket),
+              |proved: &String| {
+                checked.fetch_add(1, Ordering::SeqCst);
+                let proved = proved.clone();
+                async move {
+                  if refuses {
+                    Err(anyhow::Error::new(Busy))
+                  } else {
+                    Ok(proved)
+                  }
+                }
+              },
+            )
+          )
+        })
+        .await
+        .expect("a login flow hung");
+      let case = format!("{client_before} {accepted} {refuses}");
+      assert_eq!(
+        checked.load(Ordering::SeqCst),
+        usize::from(accepted),
+        "{case}"
+      );
+      match (accepted, refuses) {
+        (true, false) => {
+          let (proved, admitted) = server_res.unwrap();
+          assert_eq!(proved, admitted, "{case}");
+          client_res.unwrap();
+          server_socket.into_connection().unwrap();
+        }
+        (true, true) => {
+          let e = server_res.unwrap_err();
+          assert!(e.is::<Busy>(), "{case}: {e:#}");
+          let e = format!("{:#}", client_res.unwrap_err());
+          assert!(
+            e.starts_with(
+              "[Client] Failed to receive Login Success message"
+            ) && e
+              .ends_with("Connection for web-1 is already active"),
+            "{case}: {e}"
+          );
+          let e = server_socket.into_connection().map(|_| ());
+          assert_eq!(e.unwrap_err().to_string(), NO_LOGIN, "{case}");
+        }
+        (false, _) => {
+          let e = format!("{:#}", server_res.unwrap_err());
+          assert!(e.ends_with("is invalid"), "{case}: {e}");
+          let e = format!("{:#}", client_res.unwrap_err());
+          assert!(e.ends_with("is invalid"), "{case}: {e}");
+        }
+      }
+    }
   }
 }
 

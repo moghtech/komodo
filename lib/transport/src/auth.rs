@@ -71,6 +71,7 @@ use mogh_pki::{
 use periphery_client::transport::LoginMessage;
 use rand::Rng as _;
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 use tracing::debug;
 
 use crate::websocket::{Websocket, session::SessionWebsocket};
@@ -132,6 +133,39 @@ pub struct ServerLoginFlow;
 
 impl LoginFlow for ServerLoginFlow {
   async fn login<'a, 's, V: PublicKeyValidator, W: Websocket>(
+    args: LoginFlowArgs<'a, 's, V, W>,
+  ) -> anyhow::Result<V::ValidationResult> {
+    let (res, ()) =
+      ServerLoginFlow::login_admitting(args, |_| async {
+        anyhow::Ok(())
+      })
+      .await?;
+    Ok(res)
+  }
+}
+
+impl ServerLoginFlow {
+  /// The login, with a last check on a client whose key was
+  /// accepted (`admit`), before the outcome is sent. An error of
+  /// `admit` refuses the login as a refused key does: the client
+  /// gets it as the login error, the socket is closed (unless
+  /// `should_close` is false), and it is returned as it is. What
+  /// `admit` gives is returned with the validation result, or
+  /// dropped when the outcome can't be sent.
+  ///
+  /// For a refusal which only the holder of an accepted key may
+  /// see: a client which proves no such key gets the refusal of its
+  /// key, and `admit` doesn't run. Eg. Periphery refuses a Core
+  /// which has a connection already this way, so that whoever lacks
+  /// the key of a Core can't tell whether it is connected. Where a
+  /// refusal depends on what a client holds, `admit` takes it (eg.
+  /// that connection) in the same step: two logins of one client at
+  /// the same time can't both get it.
+  ///
+  /// The client waits [AUTH_TIMEOUT] at most for the outcome, from
+  /// its last handshake message on: the verdict on its key and
+  /// `admit` together must take less.
+  pub async fn login_admitting<'a, 's, V, W, T, F>(
     LoginFlowArgs {
       identifiers,
       private_key,
@@ -139,22 +173,34 @@ impl LoginFlow for ServerLoginFlow {
       should_close,
       socket,
     }: LoginFlowArgs<'a, 's, V, W>,
-  ) -> anyhow::Result<V::ValidationResult> {
+    admit: impl FnOnce(&V::ValidationResult) -> F,
+  ) -> anyhow::Result<(V::ValidationResult, T)>
+  where
+    V: PublicKeyValidator,
+    W: Websocket,
+    F: Future<Output = anyhow::Result<T>>,
+  {
     // Whether the client waits for a message of this side: it
     // answers a login error sent then with its own.
     let mut client_waits = false;
 
-    let res = server_login(
+    let res = match server_login(
       socket,
       identifiers,
       private_key,
       &public_key_validator,
       &mut client_waits,
     )
-    .await;
+    .await
+    {
+      Ok((res, handshake)) => {
+        admit(&res).await.map(|admitted| (res, admitted, handshake))
+      }
+      Err(e) => Err(e),
+    };
 
     match res {
-      Ok((res, handshake)) => {
+      Ok((res, admitted, handshake)) => {
         socket.send_message(LoginMessage::Success).await.context(
           "[Server] Failed to send login successful to client",
         )?;
@@ -164,7 +210,7 @@ impl LoginFlow for ServerLoginFlow {
           Handshake::Session => socket.logged_in(),
           Handshake::Legacy => socket.logged_in_legacy(),
         }
-        Ok(res)
+        Ok((res, admitted))
       }
       Err(e) => {
         let sent = socket
@@ -236,7 +282,9 @@ async fn server_login<V: PublicKeyValidator, W: Websocket>(
   socket
     .send_message(LoginMessage::Nonce(nonce))
     .await
-    .context("[Server] Failed to send connection nonce")?;
+    .context(NoKeyTried(
+      "[Server] Failed to send connection nonce",
+    ))?;
 
   // Builds the handshake using the connection-unique prologue hash.
   // The prologue must be the same on both sides of connection.
@@ -249,7 +297,7 @@ async fn server_login<V: PublicKeyValidator, W: Websocket>(
   let handshake_m1 = socket
     .recv_login_handshake_bytes()
     .await
-    .context("[Server] Failed to get handshake_m1")?;
+    .context(NoKeyTried("[Server] Failed to get handshake_m1"))?;
   *client_waits = true;
   if let Err(e) = handshake.read_message(&handshake_m1) {
     // A client before v2.4, which knows no other handshake.
@@ -499,8 +547,13 @@ async fn client_login<V: PublicKeyValidator, W: Websocket>(
   let public_key = handshake
     .remote_hybrid_public_key()
     .context("[Client] Invalid public key")?;
+  let validating = Instant::now();
   let validation_result =
     public_key_validator.validate(public_key).await?;
+  // Longer than the server waits for the next message: it gave up.
+  // Without that message it has no session to send its error in, so
+  // this side only finds that what it got is none of the session's.
+  let too_late = validating.elapsed() >= AUTH_TIMEOUT;
 
   // Send handshake_m5: the proof of this side's ML-DSA-65 key.
   let handshake_m5 = handshake
@@ -520,10 +573,11 @@ async fn client_login<V: PublicKeyValidator, W: Websocket>(
   socket.start_session(session);
 
   // Receive login sucessful
-  socket
-    .recv_login_success()
-    .await
-    .context("[Client] Failed to receive Login Success message")?;
+  socket.recv_login_success().await.context(if too_late {
+    "[Client] Failed to receive Login Success message: checking the other side's key took longer than it waits for the next message"
+  } else {
+    "[Client] Failed to receive Login Success message"
+  })?;
   // The server accepted this side's key, as this side did the
   // server's: the login succeeded, and the socket carries a
   // connection.
@@ -560,6 +614,24 @@ pub fn is_binding_failure(e: &anyhow::Error) -> bool {
     let e = e.to_string();
     e.contains(READ_M1_FAILED) || e.contains(legacy::READ_M2_FAILED)
   })
+}
+
+/// The error of a server whose client sent no handshake message,
+/// by what it failed on, see [tried_no_key].
+#[derive(Debug)]
+struct NoKeyTried(&'static str);
+
+impl std::fmt::Display for NoKeyTried {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.0)
+  }
+}
+
+/// Whether the client of a login this side refused as the server
+/// tried no key: it was gone, or sent something else (or nothing in
+/// time) where its first handshake message was due.
+pub fn tried_no_key(e: &anyhow::Error) -> bool {
+  e.is::<NoKeyTried>()
 }
 
 /// The last bytes of the nonce of a server from v2.4 on, see

@@ -392,6 +392,16 @@ pub fn test_session<W: Websocket>(socket: W) -> SessionWebsocket<W> {
   }
 }
 
+/// A socket a side before v2.4 logged in on, for tests.
+#[cfg(any(test, feature = "test-util"))]
+pub fn test_legacy<W: Websocket>(socket: W) -> SessionWebsocket<W> {
+  SessionWebsocket {
+    socket,
+    state: State::Legacy,
+    stuck: false,
+  }
+}
+
 /// The two sessions of a handshake between two new keys: what one
 /// seals, the other opens.
 #[cfg(any(test, feature = "test-util"))]
