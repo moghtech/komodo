@@ -70,9 +70,10 @@ pub struct SigningKey {
   /// with that key too (unless
   /// `signed_request_post_quantum_signatures` is `optional`), and a
   /// request signed with another post-quantum key is refused. Set
-  /// when the key is registered as `<public key>.<fingerprint>`, or
-  /// by its first request signed with both keys, and never changed
-  /// after: to take it back, delete the key and create it again.
+  /// when Core generates the key pair, when the key is registered as
+  /// `<public key>.<fingerprint>`, or by its first request signed
+  /// with both keys, and never changed after: to take it back, delete
+  /// the key and create it again.
   /// `None` for a key which is not enrolled.
   #[serde(default)]
   pub post_quantum: Option<String>,

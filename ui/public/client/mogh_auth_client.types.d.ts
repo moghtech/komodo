@@ -512,8 +512,11 @@ export interface CreateSigningKey {
      * ML-DSA-65 key which goes with the private key, as the client
      * holding it prints the public key), the key is enrolled from the
      * start: its requests have to carry the post-quantum signature
-     * too. Without the fingerprint it is enrolled by the first
-     * request it signs with both keys which the server accepts.
+     * too. A generated key is enrolled from the start as well.
+     * Without the fingerprint it is enrolled by the first request it
+     * signs with both keys which the server accepts: for a client
+     * which can't make the post-quantum signature, make the pair on
+     * the client and give its public key alone.
      *
      * A generated key's private key (the Ed25519 seed its ML-DSA-65
      * key is derived from) travels in the response, so it is as
@@ -1170,9 +1173,10 @@ export type ManageRequest = {
  *
  * A key is enrolled once the server keeps the fingerprint of its
  * ML-DSA-65 key: from its registration (a public key given as
- * `<public key>.<fingerprint>`), or from the first request it
- * signed with both keys. Whatever this says, a request signed with
- * another ML-DSA-65 key than the one kept for its key is refused.
+ * `<public key>.<fingerprint>`, or a key pair the server
+ * generates), or from the first request it signed with both keys.
+ * Whatever this says, a request signed with another ML-DSA-65 key
+ * than the one kept for its key is refused.
  */
 export declare enum PostQuantumSignatures {
     /**

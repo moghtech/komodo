@@ -23,8 +23,9 @@ pub fn create_signing_key_for_service_user() {}
 
 /// **Admin only**. Create a signing key for a service user: a key
 /// pair whose public key Core stores, and whose private key signs
-/// the requests. Without `public_key`, Core generates the pair and
-/// returns the private key once.
+/// the requests. Without `public_key`, Core generates the pair,
+/// stores it enrolled for post-quantum signatures, and returns the
+/// private key once.
 /// Response: [CreateSigningKeyResponse].
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
@@ -51,10 +52,12 @@ pub struct CreateSigningKeyForServiceUser {
   /// fingerprint of its post-quantum key
   /// (`<public key>.<fingerprint>`), which enrolls the key from the
   /// start (see Core's `signed_request_post_quantum_signatures`).
-  /// Otherwise, a private key will be generated and returned in the
-  /// response. Core's `signed_request_post_quantum_signatures =
-  /// "required"` refuses a public key without its fingerprint (`400`),
-  /// and stores a generated key enrolled.
+  /// Alone, the key is enrolled by its first request signed with both
+  /// keys: the key for a client which signs with the Ed25519 key
+  /// alone. Otherwise, a private key will be generated and returned
+  /// in the response, and the key stored enrolled. Core's
+  /// `signed_request_post_quantum_signatures = "required"` refuses a
+  /// public key without its fingerprint (`400`).
   #[serde(default)]
   pub public_key: String,
 }

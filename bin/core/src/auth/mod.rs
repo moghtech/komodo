@@ -1636,10 +1636,11 @@ impl AuthImpl for KomodoAuthImpl {
   /// name and whitelist, and normalized the public key, an Ed25519
   /// key, or generated the pair). Unique by public key (`409`).
   /// Enrolled with `post_quantum` when the public key was given with
-  /// the fingerprint of its post-quantum key (and for a generated
-  /// pair under `required`). Workload users are refused (403) here as
-  /// well as by the auth server: they only act through the short
-  /// lived tokens of their exchanges ([check_can_make_credentials]).
+  /// the fingerprint of its post-quantum key, and for a pair the auth
+  /// server generated (under every policy). Workload users are
+  /// refused (403) here as well as by the auth server: they only act
+  /// through the short lived tokens of their exchanges
+  /// ([check_can_make_credentials]).
   ///
   /// [check_can_make_credentials]: crate::helpers::user::check_can_make_credentials
   fn create_signing_key(

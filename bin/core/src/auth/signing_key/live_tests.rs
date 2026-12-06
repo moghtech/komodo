@@ -341,11 +341,14 @@ fn assert_refused(
 /// signed with to the key's enrollment, and enrolls a key with its
 /// first request signed with both keys, by the policy:
 ///
-/// - `enrolled` (the default): a key Core generated is taken with
-///   the Ed25519 signature alone until the first request signed
-///   with both enrolls it, then refused with it (the auth server's
-///   message). A key registered as `<public key>.<fingerprint>` is
-///   enrolled from the start. Another post-quantum key is refused.
+/// - `enrolled` (the default): a key pair Core generates is enrolled
+///   from the start, under every policy (Core knows the post-quantum
+///   key of the private key it made). A key registered by its public
+///   key alone is taken with the Ed25519 signature alone until the
+///   first request signed with both enrolls it, then refused with it
+///   (the auth server's message). A key registered as
+///   `<public key>.<fingerprint>` is enrolled from the start. Another
+///   post-quantum key is refused.
 /// - `optional`: the Ed25519 signature alone is taken, also from an
 ///   enrolled key; another post-quantum key is still refused, and
 ///   both signatures still enroll.
@@ -385,36 +388,65 @@ async fn signing_keys_are_enrolled_on_mongodb() {
 
   // == enrolled (the default) ==
 
-  // A key Core generates is not enrolled.
-  let private_key =
-    create_key(&user_id, Enrolled, "").await.unwrap().unwrap();
-  let generated = pair_of(&private_key);
-  assert_eq!(enrolled_with(&generated).await, None);
-  // The Ed25519 key alone is taken, as often as it signs.
-  for _ in 0..2 {
+  // A key pair Core generates is enrolled from the start, also one
+  // made under `optional`: the Ed25519 key alone is refused, and the
+  // first request signed with both keys taken.
+  for policy in [Optional, Enrolled] {
+    let private_key =
+      create_key(&user_id, policy, "").await.unwrap().unwrap();
+    let generated = pair_of(&private_key);
     assert_eq!(
+      enrolled_with(&generated).await,
+      Some(fingerprint(&generated))
+    );
+    assert_refused(
       api
         .request(Enrolled, &generated, SignatureScheme::Ed25519)
+        .await,
+      POST_QUANTUM_SIGNATURE_REQUIRED,
+    );
+    assert_eq!(
+      api
+        .request(Enrolled, &generated, SignatureScheme::Hybrid)
         .await,
       user_id_answer
     );
   }
-  assert_eq!(enrolled_with(&generated).await, None);
+
+  // A key registered by its public key alone is not enrolled.
+  let first_use = new_pair();
+  assert_eq!(
+    create_key(&user_id, Enrolled, first_use.public())
+      .await
+      .unwrap(),
+    None
+  );
+  assert_eq!(enrolled_with(&first_use).await, None);
+  // The Ed25519 key alone is taken, as often as it signs.
+  for _ in 0..2 {
+    assert_eq!(
+      api
+        .request(Enrolled, &first_use, SignatureScheme::Ed25519)
+        .await,
+      user_id_answer
+    );
+  }
+  assert_eq!(enrolled_with(&first_use).await, None);
   // Its first request signed with both keys enrolls it.
   assert_eq!(
     api
-      .request(Enrolled, &generated, SignatureScheme::Hybrid)
+      .request(Enrolled, &first_use, SignatureScheme::Hybrid)
       .await,
     user_id_answer
   );
   assert_eq!(
-    enrolled_with(&generated).await,
-    Some(fingerprint(&generated))
+    enrolled_with(&first_use).await,
+    Some(fingerprint(&first_use))
   );
   // From then on the Ed25519 key alone is refused, and told why.
   assert_refused(
     api
-      .request(Enrolled, &generated, SignatureScheme::Ed25519)
+      .request(Enrolled, &first_use, SignatureScheme::Ed25519)
       .await,
     POST_QUANTUM_SIGNATURE_REQUIRED,
   );
@@ -426,7 +458,7 @@ async fn signing_keys_are_enrolled_on_mongodb() {
         .send(
           policy,
           &signed_with_another_post_quantum_key(
-            &generated, "/read", b"{}",
+            &first_use, "/read", b"{}",
           ),
         )
         .await,
@@ -434,12 +466,12 @@ async fn signing_keys_are_enrolled_on_mongodb() {
     );
   }
   assert_eq!(
-    enrolled_with(&generated).await,
-    Some(fingerprint(&generated))
+    enrolled_with(&first_use).await,
+    Some(fingerprint(&first_use))
   );
   assert_eq!(
     api
-      .request(Enrolled, &generated, SignatureScheme::Hybrid)
+      .request(Enrolled, &first_use, SignatureScheme::Hybrid)
       .await,
     user_id_answer
   );
@@ -448,7 +480,7 @@ async fn signing_keys_are_enrolled_on_mongodb() {
   // (its ML-DSA-65 half is new for every signing, as it is for
   // whoever broke one of the two algorithms), or the first one's.
   let headers = signed(
-    &generated,
+    &first_use,
     SignatureScheme::Hybrid,
     "POST",
     "/read",
@@ -457,7 +489,7 @@ async fn signing_keys_are_enrolled_on_mongodb() {
   assert_eq!(api.send(Enrolled, &headers).await, user_id_answer);
   let host = host();
   let resigned = sign_request_hybrid(
-    &generated,
+    &first_use,
     &SignedRequest {
       host: &host,
       method: "POST",
@@ -479,7 +511,7 @@ async fn signing_keys_are_enrolled_on_mongodb() {
       nonce: header(&headers, "x-api-nonce"),
       body: b"{}",
     },
-    generated.public(),
+    first_use.public(),
     Some(header(&headers, "x-api-pq-public-key")),
     &resigned.signature,
   )
@@ -907,7 +939,7 @@ async fn signing_keys_are_enrolled_on_mongodb() {
       .map(|key| key["post_quantum"].clone())
       .unwrap()
   };
-  assert_eq!(listed_with(&generated), fingerprint(&generated));
+  assert_eq!(listed_with(&first_use), fingerprint(&first_use));
   assert_eq!(listed_with(&not_enrolled), serde_json::Value::Null);
 }
 

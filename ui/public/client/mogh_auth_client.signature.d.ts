@@ -176,7 +176,10 @@ export declare const ML_DSA_RUNTIMES = "eg. Node.js 24.7 or later built with Ope
  * `~/`, a `.key` / `.pem` ending) is refused: it is no key, and taken
  * as raw bytes the path would be the key. A key of another algorithm
  * (an X25519 key), the all zero seed, and an empty value are refused.
- * The errors name the accepted forms, never the value.
+ * The errors name the accepted forms, never the value. A value which
+ * is no string (in plain javascript: a `Buffer`, as a key file read
+ * without an encoding gives) rejects with a `TypeError` saying to pass
+ * the text.
  *
  * Where the runtime's WebCrypto has ML-DSA-65
  * (`postQuantumSignaturesSupported`), the ML-DSA-65 key of the private
@@ -449,6 +452,13 @@ export declare function withoutSignatureHeaders(headers: Record<string, string> 
  * refused as a key: `file:` specs, relative paths, Windows drives, a
  * key file's ending, and an absolute path which doesn't read as random
  * base64 (as a raw key's length of it does, bar one in thousands).
+ *
+ * A value which is no string (in plain javascript: a `Buffer`, as a
+ * key file read without an encoding gives) throws the `TypeError` of
+ * `signingKeys`, saying to pass the text: bytes are no text which
+ * reads like a path or not, and `false` would send them on to where
+ * they fail later with less of a reason. None at all (`undefined`,
+ * `null`) is an empty key, as `signingKeys` takes it: no path.
  */
 export declare function looksLikeAPath(privateKey: string): boolean;
 //# sourceMappingURL=signature.d.ts.map

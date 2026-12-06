@@ -6062,9 +6062,10 @@ export interface SigningKey {
      * with that key too (unless
      * `signed_request_post_quantum_signatures` is `optional`), and a
      * request signed with another post-quantum key is refused. Set
-     * when the key is registered as `<public key>.<fingerprint>`, or
-     * by its first request signed with both keys, and never changed
-     * after: to take it back, delete the key and create it again.
+     * when Core generates the key pair, when the key is registered as
+     * `<public key>.<fingerprint>`, or by its first request signed
+     * with both keys, and never changed after: to take it back, delete
+     * the key and create it again.
      * `None` for a key which is not enrolled.
      */
     post_quantum?: string;
@@ -7733,8 +7734,9 @@ export interface CreateServiceUser {
 /**
  * **Admin only**. Create a signing key for a service user: a key
  * pair whose public key Core stores, and whose private key signs
- * the requests. Without `public_key`, Core generates the pair and
- * returns the private key once.
+ * the requests. Without `public_key`, Core generates the pair,
+ * stores it enrolled for post-quantum signatures, and returns the
+ * private key once.
  * Response: [CreateSigningKeyResponse].
  */
 export interface CreateSigningKeyForServiceUser {
@@ -7759,10 +7761,12 @@ export interface CreateSigningKeyForServiceUser {
      * fingerprint of its post-quantum key
      * (`<public key>.<fingerprint>`), which enrolls the key from the
      * start (see Core's `signed_request_post_quantum_signatures`).
-     * Otherwise, a private key will be generated and returned in the
-     * response. Core's `signed_request_post_quantum_signatures =
-     * "required"` refuses a public key without its fingerprint (`400`),
-     * and stores a generated key enrolled.
+     * Alone, the key is enrolled by its first request signed with both
+     * keys: the key for a client which signs with the Ed25519 key
+     * alone. Otherwise, a private key will be generated and returned
+     * in the response, and the key stored enrolled. Core's
+     * `signed_request_post_quantum_signatures = "required"` refuses a
+     * public key without its fingerprint (`400`).
      */
     public_key?: string;
 }

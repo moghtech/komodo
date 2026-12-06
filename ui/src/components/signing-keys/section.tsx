@@ -54,7 +54,12 @@ const PUBLIC_KEY_COLUMN: CredentialKeyColumn<SigningKeyRow> = {
           {publicKeyExcerpt(row.original.public_key)}
         </Text>
       </Tooltip>
-      <CopyButton content={row.original.public_key} label="public key" />
+      <CopyButton
+        content={row.original.public_key}
+        label="public key"
+        buttonSize="sm"
+        size="0.9rem"
+      />
     </Group>
   ),
 };

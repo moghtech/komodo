@@ -144,10 +144,11 @@ A signing key is **enrolled** for post-quantum signatures when Komodo holds the 
 - Komodo accepts the first request that the key signs with both keys.
 - You make the key with its fingerprint, as `<public key>.<fingerprint>` (refer to [Signing keys](../ecosystem/api.md#signing-keys)).
 - You make the key pair with `km create signing-key`.
+- Komodo makes the key pair. In the UI, this is the default.
 
 `km` and the Rust client sign each request with both keys. The TypeScript client can only do this if the available WebCrypto supports ML-DSA-65. In other runtimes, the TypeScript client signs with just the Ed25519 key.
 
-By default, a client that signs with only the Ed25519 key must use a key that is not enrolled. To make this key with `km create signing-key`, give `--enrolled false`, or give `--public-key` without the fingerprint.
+By default, a client that can sign with only the Ed25519 key must use a key that is not enrolled. To make this key with `km create signing-key`, give `--enrolled false`, or give `--public-key` without the fingerprint. In the UI, turn off **Post-quantum enrolled** when you make the key. Your browser then makes the key pair, and gives Komodo only the public key.
 
 #### `signed_request_post_quantum_signatures` setting
 
