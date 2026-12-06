@@ -9,10 +9,12 @@ import { ICONS } from "@/lib/icons";
 import { Group } from "@mantine/core";
 import { useIsServerAvailable } from "./hooks";
 import ConfigMaintenanceWindows from "@/components/maintenance-windows";
+import { PostQuantumEnrollment } from "@/components/post-quantum-enrollment";
 import {
   PERIPHERY_PUBLIC_KEY_DESCRIPTION,
   pinnedPublicKey,
   removesPostQuantumKey,
+  savedPostQuantumKey,
 } from "@/lib/server-identity";
 
 export default function ServerConfig({
@@ -30,6 +32,8 @@ export default function ServerConfig({
   const [publicKey, setPublicKey] = useState("");
   // With the post-quantum key pinned with it, as it is saved.
   const pinned = pinnedPublicKey(server?.info);
+  // The saved key's enrollment, while the field holds that key.
+  const postQuantum = savedPostQuantumKey(server?.info, publicKey);
 
   // Also when the key is cleared elsewhere: the field would show the
   // old one as if it were typed here, with Save enabled.
@@ -85,9 +89,19 @@ export default function ServerConfig({
                   placeholder="custom-public-key"
                   value={publicKey}
                   onValueChange={(publicKey) => setPublicKey(publicKey)}
+                  inputProps={{
+                    description: postQuantum !== undefined && (
+                      <PostQuantumEnrollment fingerprint={postQuantum} />
+                    ),
+                    // The badge is a div, under the input.
+                    descriptionProps: { component: "div" },
+                    inputWrapperOrder: ["input", "description", "error"],
+                  }}
                   inputRight={
                     !disabled && (
-                      <Group>
+                      // Level with the input, which has the badge
+                      // under it: centered, the buttons sit lower.
+                      <Group style={{ alignSelf: "flex-start" }}>
                         <ConfirmButton
                           icon={<ICONS.Save size="1rem" />}
                           maw="120px"

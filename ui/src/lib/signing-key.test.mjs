@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import { generateSigningKey, signingKeys } from "mogh_auth_client";
 import {
   BROWSER_KEY_PAIR_ERROR,
+  ENROLLED_LABEL,
   newSigningKeyRequest,
+  postQuantumLabel,
   signingKeySnippet,
 } from "./signing-key.ts";
 
@@ -25,6 +27,15 @@ test("the snippet reads the key, or the key file when none is shown", () => {
     signingKeySnippet({ address: "https://komodo.example.com" }),
     `KOMODO_ADDRESS="https://komodo.example.com"\nKOMODO_SIGNING_KEY="file:/path/to/komodo.key"`,
   );
+});
+
+test("a badge without a header says what the key is enrolled for", () => {
+  // The words of the create dialog's switch.
+  assert.equal(postQuantumLabel("fp"), ENROLLED_LABEL);
+  assert.equal(ENROLLED_LABEL, "Post-quantum enrolled");
+  for (const fingerprint of ["", null, undefined]) {
+    assert.equal(postQuantumLabel(fingerprint), "Not post-quantum enrolled");
+  }
 });
 
 /** A `generate` the request must not call. */

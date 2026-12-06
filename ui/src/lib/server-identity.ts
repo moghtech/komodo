@@ -28,6 +28,23 @@ export function pinnedPublicKey(
   return publicKey && postQuantum ? `${publicKey}.${postQuantum}` : publicKey;
 }
 
+/**
+ * What the "Periphery Public Key" field shows under the input (the
+ * enrollment badge, as Cicada shows it under a device's saved key):
+ * the fingerprint of the post-quantum key pinned with the saved key,
+ * "" when none is pinned. Only while the field holds the saved key,
+ * with or without a fingerprint, as the badge tells about the saved
+ * key: `undefined` (nothing shown) for another key, or none saved.
+ */
+export function savedPostQuantumKey(
+  info: { public_key?: string; public_key_post_quantum?: string } | undefined,
+  given: string | undefined,
+) {
+  const publicKey = info?.public_key ?? "";
+  if (!publicKey || splitPublicKey(given)[0] !== publicKey) return undefined;
+  return info?.public_key_post_quantum ?? "";
+}
+
 /** `<public key>` or `<public key>.<fingerprint>`, as the Server list gives a key. */
 function splitPublicKey(key: string | undefined) {
   const [publicKey, postQuantum] = (key ?? "").trim().split(".", 2);

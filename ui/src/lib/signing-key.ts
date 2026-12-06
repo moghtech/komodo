@@ -1,5 +1,6 @@
-// How the create dialog makes a new signing key, and how a client
-// uses it. What the UI otherwise knows about signing keys (telling
+// How the create dialog makes a new signing key, how a client uses
+// it, and the label of a key's post-quantum enrollment. What the UI
+// otherwise knows about signing keys (telling
 // public keys apart, checking a pasted public key) is mogh_ui's
 // `signing-key.ts`.
 //
@@ -28,6 +29,14 @@ export function signingKeySnippet({
 /** The create dialog's switch between a key which is enrolled for
  * post-quantum signatures (the default) and one which is not. */
 export const ENROLLED_LABEL = "Post-quantum enrolled";
+
+/** The text of mogh_ui's `PostQuantumStatus` where no header says what
+ * the key is enrolled for (the Periphery Public Key of a Server). */
+export function postQuantumLabel(
+  fingerprint: string | null | undefined,
+): string {
+  return fingerprint ? ENROLLED_LABEL : "Not post-quantum enrolled";
+}
 
 /** Shown when the browser can't make the key pair of a key which is
  * not enrolled: WebCrypto (`crypto.subtle`) is missing outside a

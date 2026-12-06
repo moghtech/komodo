@@ -8,6 +8,7 @@ import {
   copyServerNote,
   pinnedPublicKey,
   removesPostQuantumKey,
+  savedPostQuantumKey,
 } from "./server-identity.ts";
 
 test("the copy dialog says the address needs Write on the source", () => {
@@ -48,6 +49,55 @@ test("the public key field shows the post-quantum key pinned with the key", () =
   assert.equal(
     pinnedPublicKey({ public_key: "", public_key_post_quantum: "fp" }),
     "",
+  );
+});
+
+test("the badge under the field tells about the saved key only", () => {
+  const enrolled = { public_key: "key", public_key_post_quantum: "fp" };
+  // The saved key, also while its fingerprint is edited or taken out:
+  // the badge tells what is saved until Save.
+  for (const given of ["key.fp", "key", " key.fp\n", "key.other"]) {
+    assert.equal(savedPostQuantumKey(enrolled, given), "fp", given);
+  }
+  // Saved without a post-quantum key: "Not post-quantum enrolled".
+  for (const info of [
+    { public_key: "key" },
+    { public_key: "key", public_key_post_quantum: "" },
+  ]) {
+    assert.equal(savedPostQuantumKey(info, "key"), "");
+    assert.equal(savedPostQuantumKey(info, "key.fp"), "");
+  }
+  // Another key, or none saved: no badge.
+  for (const [info, given] of [
+    [enrolled, "other.fp"],
+    [enrolled, "other"],
+    [enrolled, ""],
+    [enrolled, undefined],
+    [{ public_key: "" }, ""],
+    [{ public_key: "", public_key_post_quantum: "fp" }, ".fp"],
+    [{}, "key"],
+    [undefined, "key"],
+  ]) {
+    assert.equal(
+      savedPostQuantumKey(info, given),
+      undefined,
+      `${JSON.stringify(info)} ${given}`,
+    );
+  }
+});
+
+test("the field shows the badge of the saved key under the input", () => {
+  const config = readFileSync(
+    new URL("../resources/server/config.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    config,
+    /const postQuantum = savedPostQuantumKey\(server\?\.info, publicKey\);/,
+  );
+  assert.match(
+    config,
+    /description: postQuantum !== undefined && \(\s*<PostQuantumEnrollment fingerprint=\{postQuantum\} \/>/,
   );
 });
 
