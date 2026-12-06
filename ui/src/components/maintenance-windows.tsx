@@ -313,7 +313,7 @@ function MaintenanceWindowForm({
 
       {formData.schedule_type === "Weekly" && (
         <Select
-          value={formData.schedule_type as string}
+          value={formData.day_of_week || null}
           onChange={(value) =>
             value &&
             setFormData((data) => ({
