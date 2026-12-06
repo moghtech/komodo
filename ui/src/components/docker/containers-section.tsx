@@ -71,14 +71,12 @@ export default function ContainersSection({
                 {pruneButton && !allRunning && (
                   <Prune serverId={serverId} type="Containers" />
                 )}
-              </Group>
-
-              <Group>
                 {_search && (
                   <SearchInput value={_search[0]} onSearch={_search[1]} />
                 )}
-                {setShow && <ShowHideButton show={show} setShow={setShow} />}
               </Group>
+
+              {setShow && <ShowHideButton show={show} setShow={setShow} />}
             </Group>
           )}
 

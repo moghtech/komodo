@@ -34,12 +34,9 @@ export default function ServerImages({
 
   return (
     <Section titleOther={titleOther}>
-      <Group justify="space-between">
-        <Group>
-          <DockerBatchExecutions type="Image" />
-          {!allInUse && <Prune serverId={id} type="Images" />}
-        </Group>
-
+      <Group>
+        <DockerBatchExecutions type="Image" />
+        {!allInUse && <Prune serverId={id} type="Images" />}
         <SearchInput value={search} onSearch={setSearch} />
       </Group>
 

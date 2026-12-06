@@ -45,12 +45,9 @@ export default function ServerNetworks({
 
   return (
     <Section titleOther={titleOther}>
-      <Group justify="space-between">
-        <Group>
-          <DockerBatchExecutions type="Network" />
-          {!allInUse && <Prune serverId={id} type="Networks" />}
-        </Group>
-
+      <Group>
+        <DockerBatchExecutions type="Network" />
+        {!allInUse && <Prune serverId={id} type="Networks" />}
         <SearchInput value={search} onSearch={setSearch} />
       </Group>
 

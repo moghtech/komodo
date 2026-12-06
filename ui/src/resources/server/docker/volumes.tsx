@@ -34,12 +34,9 @@ export default function ServerVolumes({
 
   return (
     <Section titleOther={titleOther}>
-      <Group justify="space-between">
-        <Group>
-          <DockerBatchExecutions type="Volume" />
-          {!allInUse && <Prune serverId={id} type="Volumes" />}
-        </Group>
-
+      <Group>
+        <DockerBatchExecutions type="Volume" />
+        {!allInUse && <Prune serverId={id} type="Volumes" />}
         <SearchInput value={search} onSearch={setSearch} />
       </Group>
 
