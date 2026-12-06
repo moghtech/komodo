@@ -238,18 +238,19 @@ export function KomodoClient(url: string, options: InitOptions) {
   url = url.replace(/\/+$/, "");
   const keys =
     options.type === "signing-key"
-      ? parsedKeys(options.params.privateKey)
+      ? signingKeys(options.params.privateKey)
       : undefined;
   const state: ClientState = {
     jwt: options.type === "jwt" ? options.params.jwt : undefined,
     key: options.type === "api-key" ? options.params.key : undefined,
     secret: options.type === "api-key" ? options.params.secret : undefined,
     keys,
+    // Signs for the host of the address and the path after it: the
+    // path Core receives, where a reverse proxy strips a prefix. Made
+    // before `host` can throw, as it handles a key which doesn't parse.
+    sign: keys ? requestSigner(keys, { address: url }) : undefined,
     // Throws for an address without a host or with credentials.
     host: keys ? urlHost(url) : undefined,
-    // Signs for the host of the address and the path after it: the
-    // path Core receives, where a reverse proxy strips a prefix.
-    sign: keys ? requestSigner(keys, { address: url }) : undefined,
   };
 
   // The api key too: `auth.manage` works for an api key client, and a
@@ -1092,15 +1093,4 @@ export function KomodoClient(url: string, options: InitOptions) {
      */
     execute_stack_exec,
   };
-}
-
-/**
- * The key pair of `privateKey`, parsed once and awaited by the requests
- * signed with it: a key which doesn't parse rejects them, not the
- * process (the rejection is handled where it is awaited).
- */
-function parsedKeys(privateKey: string): Promise<SigningKeys> {
-  const keys = signingKeys(privateKey);
-  keys.catch(() => {});
-  return keys;
 }

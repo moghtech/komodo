@@ -7,16 +7,10 @@ import {
   DataTable,
   DataTableFeatures,
   fmtDateWithMinutes,
+  PostQuantumStatus,
   SortableHeader,
 } from "mogh_ui";
-import {
-  Badge,
-  Group,
-  Switch,
-  TextInput,
-  Tooltip,
-  useMatches,
-} from "@mantine/core";
+import { Badge, Group, Switch, TextInput, useMatches } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { ColumnDef } from "@tanstack/react-table";
 import { Types } from "komodo_client";
@@ -207,27 +201,16 @@ export default function SettingsOnboardingKeys() {
  */
 function PostQuantumKey({ fingerprint }: { fingerprint?: string }) {
   return (
-    <Tooltip
-      multiline
-      w={300}
-      openDelay={300}
-      // A fingerprint has no space to break at.
-      styles={{ tooltip: { overflowWrap: "anywhere" } }}
-      label={
+    <PostQuantumStatus
+      fingerprint={fingerprint}
+      tooltip={
         fingerprint
           ? `Has a post-quantum key (ML-DSA-65, fingerprint ${fingerprint}). Periphery proves both to onboard, which takes Periphery v2.4 or later.`
           : "Has no post-quantum key: the X25519 key alone onboards. If privileged, it doesn't change the public key of a Server which has a post-quantum key saved."
       }
     >
-      <Badge
-        variant="light"
-        color={fingerprint ? "green" : "gray"}
-        size="sm"
-        miw="max-content"
-      >
-        {fingerprint ? "Yes" : "No"}
-      </Badge>
-    </Tooltip>
+      {fingerprint ? "Yes" : "No"}
+    </PostQuantumStatus>
   );
 }
 

@@ -2708,17 +2708,18 @@ var UPDATE_WS_PATH = "/ws/update";
 var SIGNED_UPDATE_WEBSOCKET_UNSUPPORTED = "subscribe_to_update_websocket signs the websocket upgrade, which needs a WebSocket sending the headers it is given (node's does, a browser's can't): this one refused them";
 function KomodoClient(url, options) {
   url = url.replace(/\/+$/, "");
-  const keys = options.type === "signing-key" ? parsedKeys(options.params.privateKey) : void 0;
+  const keys = options.type === "signing-key" ? signingKeys(options.params.privateKey) : void 0;
   const state = {
     jwt: options.type === "jwt" ? options.params.jwt : void 0,
     key: options.type === "api-key" ? options.params.key : void 0,
     secret: options.type === "api-key" ? options.params.secret : void 0,
     keys,
-    // Throws for an address without a host or with credentials.
-    host: keys ? urlHost(url) : void 0,
     // Signs for the host of the address and the path after it: the
-    // path Core receives, where a reverse proxy strips a prefix.
-    sign: keys ? requestSigner(keys, { address: url }) : void 0
+    // path Core receives, where a reverse proxy strips a prefix. Made
+    // before `host` can throw, as it handles a key which doesn't parse.
+    sign: keys ? requestSigner(keys, { address: url }) : void 0,
+    // Throws for an address without a host or with credentials.
+    host: keys ? urlHost(url) : void 0
   };
   const auth = MoghAuthClient(url + "/auth", state);
   const request = async (path, type, params, method = "POST", signal) => await fetchJsonWithCredential(`${url}${path}${type ? "/" + type : ""}`, {
@@ -3298,12 +3299,6 @@ function KomodoClient(url, options) {
      */
     execute_stack_exec
   };
-}
-function parsedKeys(privateKey) {
-  const keys = signingKeys(privateKey);
-  keys.catch(() => {
-  });
-  return keys;
 }
 export {
   CancelToken,
