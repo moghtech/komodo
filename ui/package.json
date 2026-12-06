@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "license": "GPL-3.0-or-later",
-  "releaseDate": "2026-11-13",
+  "releaseDate": "2026-12-31",
   "type": "module",
   "scripts": {
     "dev": "vite --host",
