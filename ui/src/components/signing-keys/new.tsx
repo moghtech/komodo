@@ -182,7 +182,7 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
 
               <Textarea
                 label="Public key"
-                description={`Optional. Your own Ed25519 public key (openssl genpkey -algorithm ed25519 -out komodo.key && openssl pkey -in komodo.key -pubout), so the private key never leaves your machine. ${PUBLIC_KEY_FINGERPRINT_DESCRIPTION} Empty: a new pair is made, and its private key shown once.`}
+                description={`${PUBLIC_KEY_FINGERPRINT_DESCRIPTION} Empty: a new pair is made, and its private key shown once.`}
                 placeholder="MCowBQYDK2VwAyEA…(.<fingerprint>) or -----BEGIN PUBLIC KEY-----"
                 value={publicKey}
                 onChange={(e) => {
@@ -199,11 +199,7 @@ export default function NewSigningKey({ userId }: NewSigningKeyProps) {
               {newPair && (
                 <Switch
                   label={ENROLLED_LABEL}
-                  description={
-                    enrolled
-                      ? "Komodo makes the pair and keeps the fingerprint of its post-quantum key. By default it then only accepts requests signed with both keys, as km and the Rust client sign."
-                      : "Your browser makes the pair, and Komodo gets the public key alone: for a client which signs with the Ed25519 key alone, eg. the TypeScript client without ML-DSA-65. Its first request signed with both keys enrolls it. Where Komodo only accepts enrolled keys, it refuses this one."
-                  }
+                  description="Only disable for clients which cannot sign with ML-DSA-65."
                   checked={enrolled}
                   onChange={(e) => {
                     setEnrolled(e.currentTarget.checked);
@@ -267,7 +263,7 @@ function CreatedSigningKey({
             keeps the public key.
           </>
         ) : (
-          "Komodo stored your public key. Sign requests with its private key, which stays on your machine."
+          "Komodo stored your public key. Sign requests with its private key."
         )
       }
       values={
@@ -277,14 +273,6 @@ function CreatedSigningKey({
       }
       onDone={close}
     >
-      <Text size="sm" c="dimmed">
-        Clients sign each request with the private key and the post-quantum
-        (ML-DSA-65) key derived from it, which are never sent. A request is
-        signed for the address the client reaches Komodo at, which has to be
-        Core&apos;s <code>host</code> or one of its <code>extra_hosts</code>.
-        For <code>km</code>, set <code>KOMODO_CLI_SIGNING_KEY</code> (or{" "}
-        <code>signing_key</code> in its config) instead of an api key.
-      </Text>
       <Group justify="end">
         <CopyButton content={snippet} label="snippet" />
       </Group>
