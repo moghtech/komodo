@@ -203,11 +203,14 @@ export function KomodoClient(url: string, options: InitOptions) {
   const get_update_websocket = ({
     on_update,
     on_login,
+    on_login_error,
     on_open,
     on_close,
   }: {
     on_update: (update: UpdateListItem) => void;
     on_login?: () => void;
+    /** Core rejected the login. Receives `[status]: error`. */
+    on_login_error?: (error: string) => void;
     on_open?: () => void;
     on_close?: () => void;
   }) => {
@@ -236,6 +239,8 @@ export function KomodoClient(url: string, options: InitOptions) {
 
     ws.addEventListener("message", ({ data }: MessageEvent) => {
       if (data == "LOGGED_IN") return on_login?.();
+      // A rejected login is plain text, updates are JSON objects.
+      if (data.startsWith("[")) return on_login_error?.(data);
       on_update(JSON.parse(data));
     });
 

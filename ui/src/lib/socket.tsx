@@ -1,7 +1,13 @@
 import { atom, useAtom } from "jotai";
 import { ReactNode, useCallback, useEffect, useRef } from "react";
 import { Types } from "komodo_client";
-import { useInvalidate, komodo_client, useRead, useUser } from "@/lib/hooks";
+import {
+  useInvalidate,
+  komodo_client,
+  useRead,
+  useUser,
+  useUserInvalidate,
+} from "@/lib/hooks";
 import { ResourceComponents, UsableResource } from "@/resources";
 import { notifications } from "@mantine/notifications";
 import { Badge, Group, Text } from "@mantine/core";
@@ -57,6 +63,7 @@ export function useWebsocketMessages(
 export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
   const user = useUser().data;
   const invalidate = useInvalidate();
+  const invalidate_user = useUserInvalidate();
   const [ws, setWs] = useAtom(wsAtom);
   const countRef = useRef<number>(ws.count);
   const reconnect = useWebsocketReconnect();
@@ -73,7 +80,11 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
   );
 
   useEffect(() => {
-    if (user && disable_reconnect !== undefined && ws.ws === undefined) {
+    if (
+      user?.enabled &&
+      disable_reconnect !== undefined &&
+      ws.ws === undefined
+    ) {
       // make a copy of the count to not change.
       const count = ws.count;
       let timeout = -1;
@@ -81,6 +92,12 @@ export const WebsocketProvider = ({ children }: { children: ReactNode }) => {
         on_login: () => {
           console.info(count, "| Logged into Update websocket");
           setWs((ws) => ({ ...ws, connected: true }));
+        },
+        on_login_error: (error) => {
+          console.warn(count, "| Update websocket login failed:", error);
+          // The user poll pauses in background tabs, so check the session now.
+          // If it is gone, `user` is reset and no new socket is opened.
+          if (error.startsWith("[401")) invalidate_user();
         },
         on_update: on_update_fn,
         on_close: () => {
