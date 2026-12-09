@@ -197,6 +197,10 @@ pub struct StackListItemInfo {
   pub deployed_hash: Option<String>,
   /// Latest short commit hash, or null. Only for repo based stacks
   pub latest_hash: Option<String>,
+  /// Whether the latest file contents differ from the deployed contents.
+  /// Only true if the stack is deployed and the contents are KNOWN to differ.
+  #[serde(default)]
+  pub pending_changes: bool,
 }
 
 impl StackListItemInfo {
@@ -989,6 +993,9 @@ pub struct StackQuerySpecifics {
   /// Query only for Stack with available image updates.
   #[serde(default)]
   pub update_available: bool,
+  /// Query only for Stacks with pending file changes.
+  #[serde(default)]
+  pub pending_changes: bool,
   /// Query only for Stacks matching these states.
   /// If empty, does not filter by state.
   #[serde(default)]

@@ -5561,6 +5561,11 @@ export interface StackListItemInfo {
     deployed_hash?: string;
     /** Latest short commit hash, or null. Only for repo based stacks */
     latest_hash?: string;
+    /**
+     * Whether the latest file contents differ from the deployed contents.
+     * Only true if the stack is deployed and the contents are KNOWN to differ.
+     */
+    pending_changes?: boolean;
 }
 export type StackListItem = ResourceListItem<StackListItemInfo>;
 export type ListStacksResponse = StackListItem[];
@@ -5834,6 +5839,8 @@ export interface StackQuerySpecifics {
     repos?: string[];
     /** Query only for Stack with available image updates. */
     update_available?: boolean;
+    /** Query only for Stacks with pending file changes. */
+    pending_changes?: boolean;
     /**
      * Query only for Stacks matching these states.
      * If empty, does not filter by state.

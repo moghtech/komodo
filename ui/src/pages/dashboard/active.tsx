@@ -128,6 +128,7 @@ export default function DashboardActiveResources() {
               !stack.info.services.every(
                 (service) => !service.update_available,
               ),
+            stack.info.pending_changes,
           )}
         />
       ),

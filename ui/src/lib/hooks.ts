@@ -658,6 +658,15 @@ export function useFilterByUpdateAvailable(): [boolean, () => void] {
   return [filter, () => set(!filter)];
 }
 
+const filterByPendingChanges = atomWithHash<boolean>(
+  "filter-pending-changes",
+  false,
+);
+export function useFilterByPendingChanges(): [boolean, () => void] {
+  const [filter, set] = useAtom<boolean>(filterByPendingChanges);
+  return [filter, () => set(!filter)];
+}
+
 export function usePermissions({ type, id }: Types.ResourceTarget) {
   const user = useUser().data;
   const perms = useRead(

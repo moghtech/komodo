@@ -5,7 +5,8 @@ use indexmap::IndexSet;
 use komodo_client::{
   api::write::RefreshStackCache,
   entities::{
-    Operation, ResourceTarget, ResourceTargetVariant, SwarmOrServer,
+    FileContents, Operation, ResourceTarget, ResourceTargetVariant,
+    SwarmOrServer,
     permission::{PermissionLevel, SpecificPermission},
     repo::Repo,
     resource::Resource,
@@ -13,7 +14,8 @@ use komodo_client::{
     stack::{
       PartialStackConfig, Stack, StackConfig, StackConfigDiff,
       StackInfo, StackListItem, StackListItemInfo,
-      StackQuerySpecifics, StackServiceWithUpdate, StackState,
+      StackQuerySpecifics, StackRemoteFileContents,
+      StackServiceWithUpdate, StackState,
     },
     swarm::Swarm,
     to_docker_compatible_name,
@@ -203,6 +205,19 @@ impl super::KomodoResource for Stack {
         (false, None)
       };
 
+    // Down stacks keep their last deployed contents, so only check deployed stacks.
+    let pending_changes =
+      !matches!(state, StackState::Down | StackState::Unknown)
+        && match (
+          &stack.info.deployed_contents,
+          &stack.info.remote_contents,
+        ) {
+          (Some(deployed_contents), Some(remote_contents)) => {
+            contents_changed(deployed_contents, remote_contents)
+          }
+          _ => false,
+        };
+
     let all = all_resources_cache().load();
     let server_name = all
       .servers
@@ -249,6 +264,7 @@ impl super::KomodoResource for Stack {
         auto_update_all_services: stack
           .config
           .auto_update_all_services,
+        pending_changes,
       },
     }
   }
@@ -517,4 +533,18 @@ async fn validate_config(
     config.linked_repo = Some(repo.id);
   }
   Ok(())
+}
+
+/// Files are matched by path, so the order does not matter.
+fn contents_changed(
+  deployed_contents: &[FileContents],
+  remote_contents: &[StackRemoteFileContents],
+) -> bool {
+  deployed_contents.len() != remote_contents.len()
+    || remote_contents.iter().any(|remote| {
+      !deployed_contents.iter().any(|deployed| {
+        deployed.path == remote.path
+          && deployed.contents == remote.contents
+      })
+    })
 }

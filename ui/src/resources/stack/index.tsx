@@ -37,6 +37,7 @@ import { notifications } from "@mantine/notifications";
 import ResourceLink from "@/resources/link";
 import HashCompare from "@/components/hash-compare";
 import StackUpdateAvailable from "./update-available";
+import StackPendingChanges from "./pending-changes";
 import ResourceHeader from "../header";
 import BatchExecutions from "@/resources/batch-executions";
 import NewResourceWithDeployTarget from "../new-with-deploy-target";
@@ -135,6 +136,7 @@ export const StackComponents: RequiredResourceComponents<
             info.state,
             info.services &&
               !info.services.every((service) => !service.update_available),
+            info.pending_changes,
           ),
         );
     return <ICONS.Stack size={size} color={color} />;
@@ -151,6 +153,7 @@ export const StackComponents: RequiredResourceComponents<
           stack?.info.state,
           stack?.info.services &&
             !stack?.info.services.every((service) => !service.update_available),
+          stack?.info.pending_changes,
         )}
         icon={ICONS.Stack}
         name={stack?.name}
@@ -173,6 +176,7 @@ export const StackComponents: RequiredResourceComponents<
           info?.state,
           info?.services &&
             !info.services.every((service) => !service.update_available),
+          info?.pending_changes,
         )}
       />
     );
@@ -230,6 +234,7 @@ export const StackComponents: RequiredResourceComponents<
     },
 
     UpdateAvalable: StackUpdateAvailable,
+    PendingChanges: StackPendingChanges,
     Hash: ({ id }) => {
       const fullInfo = useFullStack(id)?.info;
       const info = useStack(id)?.info;
