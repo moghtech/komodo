@@ -16,7 +16,9 @@ use komodo_client::{
     FileContents, NoData, Operation, RepoExecutionArgs,
     ResourceTarget, SwarmOrServer,
     alert::{Alert, AlertData, SeverityLevel},
-    all_logs_success, komodo_timestamp,
+    all_logs_success,
+    deployment::extract_registry_domain,
+    komodo_timestamp,
     permission::PermissionLevel,
     repo::Repo,
     resource::ResourceQuery,
@@ -41,7 +43,7 @@ use crate::{
   config::core_config,
   helpers::{
     query::{get_all_tags, get_swarm_or_server},
-    stack_git_token, swarm_or_server_request,
+    registry_token, stack_git_token, swarm_or_server_request,
     update::{add_update, make_update, poll_update_until_complete},
   },
   permission::get_check_permissions,
@@ -791,7 +793,22 @@ pub async fn check_stack_for_update_inner(
       service.image_digest = None;
       continue;
     }
-    match cache.get(swarm_or_server, image, None, None).await {
+    let result = async {
+      let account = stack_update_registry_account(
+        image,
+        &stack.config.registry_provider,
+        &stack.config.registry_account,
+      );
+      let token = if let Some(account) = &account {
+        registry_token(&stack.config.registry_provider, account)
+          .await?
+      } else {
+        None
+      };
+      cache.get(swarm_or_server, image, account, token).await
+    }
+    .await;
+    match result {
       Ok(digest) => service.image_digest = Some(digest),
       Err(e) => {
         warn!(
@@ -1048,6 +1065,100 @@ pub async fn check_stack_for_update_inner(
     stack: stack_id,
     services,
   })
+}
+
+// Only forward the configured account for images from its registry.
+fn stack_update_registry_account(
+  image: &str,
+  provider: &str,
+  account: &str,
+) -> Option<String> {
+  if provider.is_empty() || account.is_empty() {
+    return None;
+  }
+
+  // The Periphery login uses extract_registry_domain as well. Avoid
+  // forwarding credentials when its domain differs from Docker's
+  // interpretation (e.g. localhost or a hostname with a port).
+  let domain = match image.split_once('/') {
+    Some((first, _))
+      if first.contains('.')
+        || first.contains(':')
+        || first == "localhost" =>
+    {
+      first
+    }
+    _ => "docker.io",
+  };
+  if domain == provider
+    && extract_registry_domain(image).ok().as_deref() == Some(domain)
+  {
+    Some(account.to_owned())
+  } else {
+    None
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::stack_update_registry_account;
+
+  #[test]
+  fn stack_update_registry_account_matches_only_configured_registry()
+  {
+    let provider = "registry.example.com";
+    let account = "user";
+    for (image, expected) in [
+      ("registry.example.com/team/app:latest", Some(account)),
+      ("ghcr.io/team/app:latest", None),
+      ("alpine:latest", None),
+      ("team/app:latest", None),
+      ("registry.example.com.evil.test/team/app", None),
+    ] {
+      assert_eq!(
+        stack_update_registry_account(image, provider, account)
+          .as_deref(),
+        expected,
+        "{image}",
+      );
+    }
+  }
+
+  #[test]
+  fn stack_update_registry_account_handles_docker_hub() {
+    for image in ["alpine:latest", "team/app", "docker.io/team/app"] {
+      assert_eq!(
+        stack_update_registry_account(image, "docker.io", "user")
+          .as_deref(),
+        Some("user"),
+        "{image}",
+      );
+    }
+    for image in ["localhost/app", "registry:5000/team/app"] {
+      assert_eq!(
+        stack_update_registry_account(image, "docker.io", "user"),
+        None,
+        "{image}",
+      );
+    }
+  }
+
+  #[test]
+  fn stack_update_registry_account_requires_configuration() {
+    let image = "registry.example.com/team/app";
+    assert_eq!(
+      stack_update_registry_account(image, "", "user"),
+      None
+    );
+    assert_eq!(
+      stack_update_registry_account(
+        image,
+        "registry.example.com",
+        ""
+      ),
+      None,
+    );
+  }
 }
 
 fn find_latest_image(
