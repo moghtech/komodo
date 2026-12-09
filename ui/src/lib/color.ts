@@ -125,6 +125,7 @@ export function serverStateIntention(
 export function stackStateIntention(
   state: Types.StackState | undefined,
   updateAvailable: boolean | undefined,
+  pendingChanges?: boolean,
 ) {
   switch (state) {
     case undefined:
@@ -132,7 +133,7 @@ export function stackStateIntention(
     case Types.StackState.Deploying:
       return "Warning";
     case Types.StackState.Running:
-      return updateAvailable ? "Warning" : "Good";
+      return updateAvailable || pendingChanges ? "Warning" : "Good";
     case Types.StackState.Restarting:
       return "Critical";
     case Types.StackState.Down:

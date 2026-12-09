@@ -136,6 +136,7 @@ export const StackComponents: RequiredResourceComponents<
             info.state,
             info.services &&
               !info.services.every((service) => !service.update_available),
+            info.pending_changes,
           ),
         );
     return <ICONS.Stack size={size} color={color} />;
@@ -152,6 +153,7 @@ export const StackComponents: RequiredResourceComponents<
           stack?.info.state,
           stack?.info.services &&
             !stack?.info.services.every((service) => !service.update_available),
+          stack?.info.pending_changes,
         )}
         icon={ICONS.Stack}
         name={stack?.name}
@@ -174,6 +176,7 @@ export const StackComponents: RequiredResourceComponents<
           info?.state,
           info?.services &&
             !info.services.every((service) => !service.update_available),
+          info?.pending_changes,
         )}
       />
     );
