@@ -16,8 +16,9 @@ use komodo_client::{
     FileContents, NoData, Operation, RepoExecutionArgs,
     ResourceTarget, SwarmOrServer,
     alert::{Alert, AlertData, SeverityLevel},
-    all_logs_success, komodo_timestamp,
+    all_logs_success,
     deployment::extract_registry_domain,
+    komodo_timestamp,
     permission::PermissionLevel,
     repo::Repo,
     resource::ResourceQuery,
@@ -799,7 +800,8 @@ pub async fn check_stack_for_update_inner(
         &stack.config.registry_account,
       );
       let token = if let Some(account) = &account {
-        registry_token(&stack.config.registry_provider, account).await?
+        registry_token(&stack.config.registry_provider, account)
+          .await?
       } else {
         None
       };
@@ -1102,7 +1104,8 @@ mod tests {
   use super::stack_update_registry_account;
 
   #[test]
-  fn stack_update_registry_account_matches_only_configured_registry() {
+  fn stack_update_registry_account_matches_only_configured_registry()
+  {
     let provider = "registry.example.com";
     let account = "user";
     for (image, expected) in [
@@ -1143,9 +1146,16 @@ mod tests {
   #[test]
   fn stack_update_registry_account_requires_configuration() {
     let image = "registry.example.com/team/app";
-    assert_eq!(stack_update_registry_account(image, "", "user"), None);
     assert_eq!(
-      stack_update_registry_account(image, "registry.example.com", ""),
+      stack_update_registry_account(image, "", "user"),
+      None
+    );
+    assert_eq!(
+      stack_update_registry_account(
+        image,
+        "registry.example.com",
+        ""
+      ),
       None,
     );
   }
