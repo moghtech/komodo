@@ -21,6 +21,7 @@ import Tags from "@/components/tags";
 import ResourceName from "@/resources/name";
 import DeploymentUpdateAvailable from "@/resources/deployment/update-available";
 import StackUpdateAvailable from "@/resources/stack/update-available";
+import StackPendingChanges from "@/resources/stack/pending-changes";
 import DashboardNoResources from "./no-resources";
 import ServerStatsCard from "@/resources/server/stats-card";
 import { FancyCard } from "mogh_ui";
@@ -154,7 +155,12 @@ function RecentCard({
           {resource.template && <TemplateMarker type={type} />}
         </Group>
         {type === "Deployment" && <DeploymentUpdateAvailable id={id} small />}
-        {type === "Stack" && <StackUpdateAvailable id={id} small />}
+        {type === "Stack" && (
+          <Group gap="xs">
+            <StackUpdateAvailable id={id} small />
+            <StackPendingChanges id={id} small />
+          </Group>
+        )}
       </Group>
 
       {type === "Server" && (

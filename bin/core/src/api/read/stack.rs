@@ -64,6 +64,7 @@ impl Resolve<ReadArgs> for ListStacks {
       get_all_tags(None).await?
     };
     let only_update_available = self.query.specific.update_available;
+    let only_pending_changes = self.query.specific.pending_changes;
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
     let sort_by: resource::ListItemSort<StackListItem> =
@@ -128,6 +129,7 @@ impl Resolve<ReadArgs> for ListStacks {
             .services
             .iter()
             .any(|service| service.update_available))
+          && (!only_pending_changes || stack.info.pending_changes)
           && (states.is_empty() || states.contains(&stack.info.state))
       },
     )
