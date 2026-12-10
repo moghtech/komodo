@@ -378,9 +378,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ec2"
-version = "1.288.0"
+version = "1.289.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a38137d643d86a54356b7619f0e78d5c9578ae614c77ee1b871e198d380409bf"
+checksum = "237e2b514b47ee6003fe15291b2742f5024d7700d2d3cc72ce11ffd395c8e4d2"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1155,9 +1155,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "js-sys",
@@ -1169,9 +1169,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.31.1"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36174bb43a602de64a45b181bcd65c8f8939538da27edbf3d98796638bb0d3f5"
+checksum = "0f396799e4d08cca54eba49586486fe5c352ab98529f86c196fb3c68b1134d21"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -1200,9 +1200,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.31.1"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8688f68e1bb55aba270bb8d0f6d21a6c13ebf692ec10508457f9bede362ba8e0"
+checksum = "0e45154bbc3618680bd4700b9ec57027218c7aa73de7d885aee781684c52de7d"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -3712,9 +3712,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "5.1.1"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8aa003a9f085e7d24ae5f33e5f24617e1858109908804616e49b1d4d2362ac1"
+checksum = "0ea2c68702cb2fb4e7238e28ff89b78e054e919628938b63163e5c9c5cbcc368"
 dependencies = [
  "cicada_loader",
  "colored",
@@ -4002,9 +4002,9 @@ checksum = "851fac73f7fe22f6a3ab87f720ce509cae7c9fd08e7dd27866cc232dee07ccf4"
 
 [[package]]
 name = "mongodb"
-version = "3.10.2"
+version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "526a3c2997c705268a415b470c16f97566dbe50ddf7e3bbe546d2f6f6b3782fc"
+checksum = "60938225c35a391e1664afbfcfcf597959a6b0deaf55e9c7a32cd10944b21ec1"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -4047,9 +4047,9 @@ dependencies = [
 
 [[package]]
 name = "mongodb-internal-macros"
-version = "3.10.2"
+version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c017252390a069993944881e7c411c2cc68a614cadb12a92a3da6f56b2f8da8"
+checksum = "e2a953048c019cf1e50d772dc82555b6ca2b5d11e7c76c437563fa3ce3e6a8f8"
 dependencies = [
  "macro_magic",
  "proc-macro2",
@@ -4075,9 +4075,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mungos"
-version = "3.9.1"
+version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5fca107a805d1ec3930106bd8cd84d7d776f96a1da8e608f86bce671a35e1c1"
+checksum = "35dba441d8a3b244812b1976c846653ca5aa4898a1463de66b920e5e8efae801"
 dependencies = [
  "anyhow",
  "envy",
@@ -5238,7 +5238,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
