@@ -22,7 +22,7 @@
     "@mantine/notifications": "^9.9.0",
     "@mantine/spotlight": "^9.9.0",
     "@monaco-editor/react": "^4.7.0",
-    "@tanstack/react-query": "^5.108.5",
+    "@tanstack/react-query": "^5.108.7",
     "@tanstack/react-table": "^9.3.1",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
@@ -31,7 +31,7 @@
     "jotai-family": "^1.1.0",
     "jotai-location": "^0.6.2",
     "komodo_client": "file:../client/core/ts",
-    "lucide-react": "^1.88.0",
+    "lucide-react": "^1.89.0",
     "mogh_auth_client": "^12.1.0",
     "mogh_supporter": "^7.0.0",
     "mogh_ui": "^7.1.1",
@@ -57,9 +57,9 @@
     "postcss": "^8.5.34",
     "postcss-preset-mantine": "^1.18.0",
     "postcss-simple-vars": "^7.0.1",
-    "sass-embedded": "^1.108.2",
+    "sass-embedded": "^1.109.0",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "vite": "^8.4.2"
   },
   "engines": {
     "node": ">=26"

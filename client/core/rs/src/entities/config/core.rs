@@ -406,12 +406,13 @@ pub struct CoreConfig {
   pub reauthentication_window_seconds: u64,
 
   /// How far the `X-API-TIMESTAMP` of a request signed with a
-  /// signing key may be from Core's clock, in milliseconds. It bounds
-  /// how long a captured request could be sent again (Core also
-  /// refuses a signature it has seen before), and how much clock
-  /// difference clients may have. Raise it for clients without
-  /// synchronized clocks, up to a minute.
-  /// Default: 1000 (1 second)
+  /// signing key may be from Core's clock, in milliseconds: the clock
+  /// difference clients may have, plus the time the request headers
+  /// take to arrive. Core accepts each signed request once, and none
+  /// signed before it started, so a captured request isn't accepted
+  /// again within it. Raise it for clients without synchronized
+  /// clocks or on slow networks, up to a minute.
+  /// Default: 10000 (10 seconds)
   #[serde(default = "default_signed_request_timestamp_tolerance_ms")]
   pub signed_request_timestamp_tolerance_ms: u64,
 
@@ -870,7 +871,7 @@ fn default_init_admin_signing_key_expires() -> String {
 }
 
 fn default_signed_request_timestamp_tolerance_ms() -> u64 {
-  1_000
+  10_000
 }
 
 /// How long a credential the config creates lasts
@@ -1535,7 +1536,7 @@ mod tests {
     assert_eq!(sanitized.extra_hosts, ["http://komodo-core:9120"]);
     assert_eq!(
       sanitized.signed_request_timestamp_tolerance_ms,
-      1_000
+      10_000
     );
     assert_eq!(
       sanitized.signed_request_post_quantum_signatures,
@@ -1559,7 +1560,7 @@ mod tests {
     assert!(from_file.extra_hosts.is_empty());
     assert_eq!(
       from_file.signed_request_timestamp_tolerance_ms,
-      1_000
+      10_000
     );
     assert_eq!(
       from_file.signed_request_post_quantum_signatures,

@@ -119,14 +119,20 @@ async fn app() -> anyhow::Result<()> {
     auth::check_jwt_provider()
       .context("[FATAL] Invalid 'jwt_secret'")?;
 
-    // The tolerance is the replay window of a captured signed
-    // request as much as the clock skew allowed: at most a minute.
+    // The tolerance is the clock skew (plus latency) allowed, and
+    // how long the replay store keeps each signature: at most a
+    // minute.
     mogh_auth_server::replay::check_timestamp_tolerance(
       &auth::KomodoAuthImpl,
     )
     .context(
       "[FATAL] Invalid 'signed_request_timestamp_tolerance_ms' config",
     )?;
+    // Before Core serves: a request signed before this process
+    // started, which the previous one may have accepted (the store
+    // starts empty), is refused for its time, so no request is
+    // accepted again after a restart.
+    auth::SEEN_SIGNATURES.start();
     // The hosts requests signed with a signing key are accepted for
     // ('host' and 'extra_hosts'): one no host can be read from only
     // shows once clients sign requests for it (refused, 401).

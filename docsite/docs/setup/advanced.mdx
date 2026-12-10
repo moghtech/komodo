@@ -125,10 +125,12 @@ extra_hosts = ["http://komodo-core:9120", "http://10.0.0.5:9120"]
 
 ### Signed request timestamps
 
-Every signed request carries the time it was signed, and Komodo refuses one further than `signed_request_timestamp_tolerance_ms` (default `1000`) from its own clock. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of clients synchronized with NTP.
+Every signed request carries the time it was signed, and Komodo refuses one further than `signed_request_timestamp_tolerance_ms` (default `10000`, 10 seconds) from its own clock. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of clients synchronized with NTP.
+
+Komodo accepts each signed request one time. After a restart, Komodo refuses the requests signed before it started.
 
 ```toml title="core.config.toml"
-signed_request_timestamp_tolerance_ms = 1000 # KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
+signed_request_timestamp_tolerance_ms = 10000 # KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
 ```
 
 ### Post-quantum signatures

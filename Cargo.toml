@@ -36,7 +36,7 @@ mogh_config = { version = "5.1.1", features = ["cicada"] }
 derive_default_builder = "0.1.8"
 async_timing_util = "1.1.0"
 mogh_auth_client = "12.1.0"
-mogh_auth_server = "12.1.0"
+mogh_auth_server = "12.2.0"
 mogh_secret_file = "2.0.0"
 mogh_validations = "2.0.0"
 mogh_encryption = "3.1.0"
@@ -112,7 +112,7 @@ zeroize = "1.9.2"
 hmac = "0.13.0"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
-rand = "0.10.4"
+rand = "0.10.5"
 hex = "0.4.3"
 
 # SYSTEM
@@ -133,7 +133,7 @@ aws-config = "1.13.4"
 ## CRON
 croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
 english-to-cron = "0.1.7"
-jiff = "1.1.0"
+jiff = "1.1.1"
 
 # MISC
 async-compression = { version = "0.4.54", features = ["tokio", "gzip"] }

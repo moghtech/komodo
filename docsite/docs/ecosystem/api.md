@@ -141,7 +141,7 @@ key_path=komodo.key
 
 public_key=$(openssl pkey -in $key_path -pubout -outform DER | openssl base64 -A)
 body_sha256=$(printf '%s' "$body" | openssl dgst -sha256 -r | cut -d' ' -f1)
-# Sign right before sending: Core only accepts the timestamp for about a second.
+# Sign right before sending: Core accepts the timestamp for 10 seconds by default.
 timestamp=$(date +%s%3N)  # unix milliseconds (GNU date)
 nonce=$(openssl rand -hex 16)
 printf 'MOGH1-ED25519\n%s\nPOST\n%s\n%s\n%s\n%s' \
@@ -183,7 +183,7 @@ openssl genpkey -algorithm ML-DSA-65 -pkeyopt hexseed:"$pq_seed" -out pq.key
 pq_public_key=$(openssl pkey -in pq.key -pubout -outform DER | openssl base64 -A)
 fingerprint=$(openssl pkey -in pq.key -pubout -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
 body_sha256=$(printf '%s' "$body" | openssl dgst -sha256 -r | cut -d' ' -f1)
-# Sign right before sending: Core only accepts the timestamp for about a second.
+# Sign right before sending: Core accepts the timestamp for 10 seconds by default.
 timestamp=$(date +%s%3N)  # unix milliseconds (GNU date)
 nonce=$(openssl rand -hex 16)
 printf 'MOGH2-ED25519-MLDSA65\n%s\n%s\n%s\nPOST\n%s\n%s\n%s\n%s' \

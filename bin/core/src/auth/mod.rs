@@ -725,6 +725,13 @@ async fn prune_orphan_links() {
 
 pub struct KomodoAuthImpl;
 
+/// The signed requests this Core process accepted
+/// ([KomodoAuthImpl]'s `accept_signed_request`), started in `main`
+/// before Core serves: a request signed before, which the previous
+/// Core process may have accepted, is refused for its time (the
+/// client signs anew). Tests never start it.
+pub static SEEN_SIGNATURES: SeenSignatures = SeenSignatures::new();
+
 impl AuthImpl for KomodoAuthImpl {
   fn new() -> Self {
     Self
@@ -1581,7 +1588,7 @@ impl AuthImpl for KomodoAuthImpl {
     true
   }
 
-  /// `signed_request_timestamp_tolerance_ms` (default 1 second, at
+  /// `signed_request_timestamp_tolerance_ms` (default 10 seconds, at
   /// most a minute: [check_timestamp_tolerance] at startup).
   ///
   /// The body of a signed request may take the auth server's default
@@ -1617,9 +1624,10 @@ impl AuthImpl for KomodoAuthImpl {
   /// is a replay, refused (401), and one completed later than the
   /// timestamp tolerance plus the body timeout after its timestamp is
   /// refused for its time ([mogh_auth_server::replay], in the memory
-  /// of this Core process: right after a restart a replay can land
-  /// where the request wasn't seen, TLS stays the primary
-  /// protection). The auth server calls this once for every signed
+  /// of this Core process: [SEEN_SIGNATURES]). So is one signed
+  /// before this Core process started, which the previous one may
+  /// have accepted: a request isn't accepted again after a restart
+  /// either. The auth server calls this once for every signed
   /// request, on the request apis, the auth management api and the
   /// supporter api alike, and the websockets' signed upgrade does
   /// too.
@@ -1627,8 +1635,7 @@ impl AuthImpl for KomodoAuthImpl {
     &self,
     accepted: AcceptedSignature,
   ) -> DynFuture<mogh_error::Result<()>> {
-    static SEEN: SeenSignatures = SeenSignatures::new();
-    let res = SEEN.accept_once(self, &accepted);
+    let res = SEEN_SIGNATURES.accept_once(self, &accepted);
     Box::pin(async move { res })
   }
 

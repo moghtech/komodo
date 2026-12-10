@@ -426,14 +426,15 @@ jwt_ttl = "1-day"
 reauthentication_window_seconds = 900
 
 ## How far the X-API-TIMESTAMP of a request signed with a signing key may be from
-## Core's clock, in milliseconds. It bounds how long a captured request could be sent
-## again (Core also refuses a signature it has seen before), and how much clock
-## difference clients may have. Raise it for clients without synchronized clocks,
-## up to 60000 (a minute).
+## Core's clock, in milliseconds: the clock difference clients may have, plus the time
+## the request headers take to arrive. Core accepts each signed request once, and none
+## signed before it started, so a captured request isn't accepted again within it.
+## Raise it for clients without synchronized clocks or on slow networks, up to 60000
+## (a minute).
 ## Docs: https://komo.do/docs/setup/advanced#signed-requests
 ## Env: KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
-## Default: 1000 (1 second)
-signed_request_timestamp_tolerance_ms = 1000
+## Default: 10000 (10 seconds)
+signed_request_timestamp_tolerance_ms = 10000
 
 ## Which signed requests Core takes without the post-quantum (ML-DSA-65) signature:
 ## `optional`, `enrolled` (a key which signed with both keys before, or was
