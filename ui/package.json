@@ -16,11 +16,11 @@
     "lint:fix": "lint/node_modules/.bin/eslint --fix src"
   },
   "dependencies": {
-    "@mantine/core": "^9.9.0",
-    "@mantine/form": "^9.9.0",
-    "@mantine/hooks": "^9.9.0",
-    "@mantine/notifications": "^9.9.0",
-    "@mantine/spotlight": "^9.9.0",
+    "@mantine/core": "^9.9.1",
+    "@mantine/form": "^9.9.1",
+    "@mantine/hooks": "^9.9.1",
+    "@mantine/notifications": "^9.9.1",
+    "@mantine/spotlight": "^9.9.1",
     "@monaco-editor/react": "^4.7.0",
     "@tanstack/react-query": "^5.108.7",
     "@tanstack/react-table": "^9.3.1",
@@ -34,7 +34,7 @@
     "lucide-react": "^1.89.0",
     "mogh_auth_client": "^12.1.0",
     "mogh_supporter": "^7.0.0",
-    "mogh_ui": "^7.1.1",
+    "mogh_ui": "^7.1.2",
     "monaco-editor": "^0.58.0",
     "monaco-yaml": "^5.5.1",
     "react": "^19.3.1",
@@ -47,7 +47,7 @@
     "shell-quote": "^1.12.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@types/sanitize-html": "^2.16.2",
