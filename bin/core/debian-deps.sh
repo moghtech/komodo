@@ -7,7 +7,8 @@
 set -euo pipefail
 
 apt-get update
-apt-get install -y git curl ca-certificates iproute2
+apt-get install -y git curl ca-certificates iproute2 git-lfs
+git-lfs install
 
 rm -rf /var/lib/apt/lists/*
 
