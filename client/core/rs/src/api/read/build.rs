@@ -19,7 +19,7 @@ use super::KomodoReadRequest;
 #[utoipa::path(
   post,
   path = "/GetBuild",
-  description = "Get a specific build.",
+  description = "Get a specific build. The cached dockerfile contents on `info` need Write (or Inspect: masked), null otherwise.",
   request_body(content = GetBuild),
   responses(
     (status = 200, description = "The build", body = crate::entities::build::BuildSchema),
@@ -28,6 +28,13 @@ use super::KomodoReadRequest;
 pub fn get_build() {}
 
 /// Get a specific build. Response: [Build].
+///
+/// The cached dockerfile contents on `info` (`built_contents`,
+/// `remote_contents`, `remote_error`) are a permission outcome: as
+/// they are for admins and users with Write on the Build, masked for
+/// users with only the Inspect permission (the secrets Komodo knows
+/// replaced by their `<NAME>`, so not to be written back as they
+/// are), and null for everyone else.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -52,7 +59,7 @@ pub type GetBuildResponse = Build;
   description = "List builds matching optional query.",
   request_body(content = ListBuilds),
   responses(
-    (status = 200, description = "The list of builds", body = ListBuildsResponse),
+    (status = 200, description = "The list of builds", body = [crate::entities::build::BuildListItemSchema]),
   ),
 )]
 pub fn list_builds() {}
@@ -67,6 +74,10 @@ pub fn list_builds() {}
 pub struct ListBuilds {
   /// optional structured query to filter builds.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::build::BuildQuerySchema)
+  )]
   pub query: BuildQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -76,7 +87,7 @@ pub struct ListBuilds {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -104,15 +115,18 @@ pub type ListBuildsResponse = Vec<BuildListItem>;
 #[utoipa::path(
   post,
   path = "/ListFullBuilds",
-  description = "List builds matching optional query.",
+  description = "List builds matching optional query. The cached dockerfile contents on `info` need Write (or Inspect: masked), null otherwise.",
   request_body(content = ListFullBuilds),
   responses(
-    (status = 200, description = "The list of builds", body = ListFullBuildsResponse),
+    (status = 200, description = "The list of builds", body = [crate::entities::build::BuildSchema]),
   ),
 )]
 pub fn list_full_builds() {}
 
 /// List builds matching optional query. Response: [ListFullBuildsResponse].
+///
+/// As [GetBuild], each one's cached file contents on `info`
+/// depend on the user's permission on it.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -122,6 +136,10 @@ pub fn list_full_builds() {}
 pub struct ListFullBuilds {
   /// optional structured query to filter builds.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::build::BuildQuerySchema)
+  )]
   pub query: BuildQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -131,7 +149,7 @@ pub struct ListFullBuilds {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -300,7 +318,7 @@ impl GetBuildMonthlyStatsResponse {
   description = "Retrieve versions of the build that were built in the past and available for deployment, sorted by most recent first.",
   request_body(content = ListBuildVersions),
   responses(
-    (status = 200, description = "The list of build versions", body = ListBuildVersionsResponse),
+    (status = 200, description = "The list of build versions", body = [BuildVersionResponseItem]),
   ),
 )]
 pub fn list_build_versions() {}
@@ -348,7 +366,7 @@ pub struct BuildVersionResponseItem {
   description = "Gets a list of existing values used as extra args across other builds.",
   request_body(content = ListCommonBuildExtraArgs),
   responses(
-    (status = 200, description = "The common extra args", body = ListCommonBuildExtraArgsResponse),
+    (status = 200, description = "The common extra args", body = [String]),
   ),
 )]
 pub fn list_common_build_extra_args() {}
@@ -364,6 +382,10 @@ pub fn list_common_build_extra_args() {}
 pub struct ListCommonBuildExtraArgs {
   /// optional structured query to filter builds.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::build::BuildQuerySchema)
+  )]
   pub query: BuildQuery,
 }
 

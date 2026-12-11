@@ -54,7 +54,7 @@ pub type GetServerResponse = Server;
   description = "List servers matching optional query.",
   request_body(content = ListServers),
   responses(
-    (status = 200, description = "The list of servers", body = ListServersResponse),
+    (status = 200, description = "The list of servers", body = [crate::entities::server::ServerListItemSchema]),
   ),
 )]
 pub fn list_servers() {}
@@ -69,6 +69,10 @@ pub fn list_servers() {}
 pub struct ListServers {
   /// optional structured query to filter servers.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::server::ServerQuerySchema)
+  )]
   pub query: ServerQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -78,7 +82,7 @@ pub struct ListServers {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -109,7 +113,7 @@ pub type ListServersResponse = Vec<ServerListItem>;
   description = "List servers matching optional query.",
   request_body(content = ListFullServers),
   responses(
-    (status = 200, description = "The list of servers", body = ListFullServersResponse),
+    (status = 200, description = "The list of servers", body = [crate::entities::server::ServerSchema]),
   ),
 )]
 pub fn list_full_servers() {}
@@ -124,6 +128,10 @@ pub fn list_full_servers() {}
 pub struct ListFullServers {
   /// optional structured query to filter servers.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::server::ServerQuerySchema)
+  )]
   pub query: ServerQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -133,7 +141,7 @@ pub struct ListFullServers {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -317,7 +325,7 @@ pub type GetSystemStatsResponse = SystemStats;
   description = "List the processes running on the target server.",
   request_body(content = ListSystemProcesses),
   responses(
-    (status = 200, description = "The list of processes", body = ListSystemProcessesResponse),
+    (status = 200, description = "The list of processes", body = [SystemProcess]),
   ),
 )]
 pub fn list_system_processes() {}
@@ -427,4 +435,56 @@ pub struct GetServersSummaryResponse {
   pub unhealthy: I64,
   /// The number of disabled servers.
   pub disabled: I64,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/GetServerResourceCounts",
+  description = "Counts the stacks, deployments and repos on each of the given servers.",
+  request_body(content = GetServerResourceCounts),
+  responses(
+    (status = 200, description = "The counts, one per given server", body = [ServerResourceCounts]),
+  ),
+)]
+pub fn get_server_resource_counts() {}
+
+/// Counts the Stacks, Deployments and Repos on each of the given
+/// Servers (their `server_id`), of those the user can read: what
+/// `ListStacks`, `ListDeployments` and `ListRepos` list for the
+/// Server (`server_ids`), without listing them.
+/// Response: [GetServerResourceCountsResponse].
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(KomodoReadRequest)]
+#[response(GetServerResourceCountsResponse)]
+#[error(mogh_error::Error)]
+pub struct GetServerResourceCounts {
+  /// The Server ids to count the resources of.
+  pub server_ids: Vec<String>,
+}
+
+/// One [ServerResourceCounts] per given server id, in the given
+/// order.
+#[typeshare]
+pub type GetServerResourceCountsResponse = Vec<ServerResourceCounts>;
+
+/// The resources on one Server, see [GetServerResourceCounts].
+#[typeshare]
+#[derive(
+  Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ServerResourceCounts {
+  /// The Server id, as given.
+  pub server_id: String,
+  /// The Stacks on the Server.
+  pub stacks: I64,
+  /// The Deployments on the Server.
+  pub deployments: I64,
+  /// The Repos on the Server.
+  pub repos: I64,
 }

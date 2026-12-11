@@ -1,3 +1,6 @@
+#[cfg(feature = "utoipa")]
+pub mod openapi;
+
 mod action;
 mod alert;
 mod alerter;
@@ -12,6 +15,7 @@ mod provider;
 mod repo;
 mod resource;
 mod server;
+mod signing_key;
 mod stack;
 mod swarm;
 mod sync;
@@ -35,6 +39,7 @@ pub use provider::*;
 pub use repo::*;
 pub use resource::*;
 pub use server::*;
+pub use signing_key::*;
 pub use stack::*;
 pub use swarm::*;
 pub use sync::*;
@@ -43,8 +48,5 @@ pub use terminal::*;
 pub use user::*;
 pub use user_group::*;
 pub use variable::*;
-
-#[cfg(feature = "utoipa")]
-pub mod openapi;
 
 pub trait KomodoWriteRequest: mogh_resolver::HasResponse {}

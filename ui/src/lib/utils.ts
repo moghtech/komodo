@@ -1,83 +1,10 @@
 import { UsableResource } from "@/resources";
 import { Types } from "komodo_client";
-import sanitizeHtml from "sanitize-html";
-import ConvertAnsiToHtml from "ansi-to-html";
 import { RowSelectionState } from "@tanstack/react-table";
 import { Crumb } from "mogh_ui";
+import { CSSProperties, ReactNode } from "react";
 
 export const EXECUTION_ACTION_STATE_REQUERY_MS = 500;
-
-export function objectKeys<T extends object>(o: T): (keyof T)[] {
-  return Object.keys(o) as (keyof T)[];
-}
-
-export function envToText(envVars: Types.EnvironmentVar[] | undefined) {
-  return envVars?.reduce(
-    (prev, { variable, value }) =>
-      prev + (prev ? "\n" : "") + `${variable}: ${value}`,
-    "",
-  );
-}
-
-export function textToEnv(env: string): Types.EnvironmentVar[] {
-  return env
-    .split("\n")
-    .filter((line) => keepLine(line))
-    .map((entry) => {
-      const [first, ...rest] = entry.replaceAll('"', "").split("=");
-      return [first, rest.join("=")];
-    })
-    .map(([variable, value]) => ({ variable, value }));
-}
-
-function keepLine(line: string) {
-  if (line.length === 0) return false;
-  let firstIndex = -1;
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] !== " ") {
-      firstIndex = i;
-      break;
-    }
-  }
-  if (firstIndex === -1) return false;
-  if (line[firstIndex] === "#") return false;
-  return true;
-}
-
-export function parseKeyValue(
-  input: string,
-): Array<{ key: string; value: string }> {
-  const trimmed = input.trim();
-  if (trimmed.length === 0) return [];
-  return trimmed
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(
-      (line) =>
-        line.length > 0 && !line.startsWith("#") && !line.startsWith("//"),
-    )
-    .map((line) => {
-      const no_comment = line.split(" #", 1)[0].trim();
-      const no_dash = no_comment.startsWith("-")
-        ? no_comment.slice(1).trim()
-        : no_comment;
-      const no_leading_quote = no_dash.startsWith('"')
-        ? no_dash.slice(1)
-        : no_dash;
-      const no_trailing_quote = no_leading_quote.endsWith('"')
-        ? no_leading_quote.slice(0, -1)
-        : no_leading_quote;
-      const res = no_trailing_quote.split(/[=: ]/, 1);
-      const [key, value] = [res[0]?.trim() ?? "", res[1]?.trim() ?? ""];
-      const value_no_leading_quote = value.startsWith('"')
-        ? value.slice(1)
-        : value;
-      const value_no_trailing_quote = value_no_leading_quote.endsWith('"')
-        ? value_no_leading_quote.slice(0, -1)
-        : value_no_leading_quote;
-      return { key, value: value_no_trailing_quote.trim() };
-    });
-}
 
 export function versionIsNone(version?: Types.Version) {
   if (!version) return true;
@@ -146,42 +73,43 @@ export function usableResourceExecuteKey(resource: UsableResource) {
   return `${resource.toLowerCase()}`;
 }
 
-export function sanitizeOnlySpan(log: string) {
-  return sanitizeHtml(log, {
-    allowedTags: ["span"],
-    allowedAttributes: {
-      span: ["style"],
-    },
-  });
+/** The `Get<Type>` params of a resource, eg. `{ server: id }`. */
+export function usableResourceGetParams(
+  type: UsableResource,
+  id: string,
+): Extract<Types.ReadRequest, { type: `Get${UsableResource}` }>["params"] {
+  switch (type) {
+    case "Server":
+      return { server: id };
+    case "Swarm":
+      return { swarm: id };
+    case "Stack":
+      return { stack: id };
+    case "Deployment":
+      return { deployment: id };
+    case "Build":
+      return { build: id };
+    case "Repo":
+      return { repo: id };
+    case "Procedure":
+      return { procedure: id };
+    case "Action":
+      return { action: id };
+    case "Builder":
+      return { builder: id };
+    case "Alerter":
+      return { alerter: id };
+    case "ResourceSync":
+      return { sync: id };
+  }
 }
-
-const convert_ansi = new ConvertAnsiToHtml();
 
 /**
- * Converts the ansi colors in an Update log to html.
- * sanitizes incoming log first for any eg. script tags.
- * @param log incoming log string
+ * The `ListUpdates` query leaving out the no-op Updates: the runs which
+ * found nothing to do (eg. a Deploy If Changed which detected no changes).
+ * `null` matches the Updates from before `no_op` existed.
  */
-export function updateLogToHtml(log: string) {
-  if (!log) return "No log.";
-  return convert_ansi.toHtml(sanitizeOnlySpan(log));
-}
-
-/**
- * Converts the ansi colors in log to html.
- * sanitizes incoming log first for any eg. script tags.
- * @param log incoming log string
- */
-export function logToHtml(log: string) {
-  if (!log) return "No log.";
-  const sanitized = sanitizeHtml(log, {
-    allowedTags: sanitizeHtml.defaults.allowedTags.filter(
-      (tag) => tag !== "script",
-    ),
-    allowedAttributes: sanitizeHtml.defaults.allowedAttributes,
-  });
-  return convert_ansi.toHtml(sanitized);
-}
+export const NOT_NO_OP_QUERY = { no_op: { $in: [false, null] } };
 
 export function getUpdateQuery(target: Types.ResourceTarget, buildId?: string) {
   if (buildId) {
@@ -208,14 +136,7 @@ export function getUpdateQuery(target: Types.ResourceTarget, buildId?: string) {
   }
 }
 
-/** This does NOT include pending deploys, which are only for Execute direction. */
-export function resourceSyncNoChanges(sync: Types.ResourceSync) {
-  return (
-    (sync.info?.resource_updates?.length ?? 0) === 0 &&
-    (sync.info?.variable_updates?.length ?? 0) === 0 &&
-    (sync.info?.user_group_updates?.length ?? 0) === 0
-  );
-}
+export { resourceSyncNoChanges } from "@/lib/sync";
 
 export function extractRegistryDomain(image_name: string) {
   if (!image_name) return "docker.io";
@@ -225,17 +146,6 @@ export function extractRegistryDomain(image_name: string) {
   } else {
     return "docker.io";
   }
-}
-
-/** Checks file contents empty, not including whitespace / comments */
-export function fileContentsEmpty(contents?: string) {
-  if (!contents) return true;
-  return (
-    contents
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length !== 0 && !line.startsWith("#")).length === 0
-  );
 }
 
 export function resourceTargetFromTerminalTarget(
@@ -250,25 +160,6 @@ export function resourceTargetFromTerminalTarget(
       return { type: "Stack", id: target.params.stack };
     case "Deployment":
       return { type: "Deployment", id: target.params.deployment };
-  }
-}
-
-export function terminalLink({
-  target,
-  name,
-}: {
-  target: Types.TerminalTarget;
-  name: string;
-}) {
-  switch (target.type) {
-    case "Server":
-      return `/servers/${target.params.server}/terminal/${name}`;
-    case "Container":
-      return `/servers/${target.params.server}/container/${target.params.container}/terminal/${name}`;
-    case "Stack":
-      return `/stacks/${target.params.stack}/service/${target.params.service}/terminal/${name}`;
-    case "Deployment":
-      return `/deployments/${target.params.deployment}/terminal/${name}`;
   }
 }
 
@@ -326,4 +217,88 @@ export function parseVersion(version: string): Types.Version {
 export function resourceTypeCrumb(type: UsableResource): Crumb {
   const name = type === "ResourceSync" ? "Resource Sync" : type;
   return { label: `${name}s`, to: `/${usableResourcePath(type)}` };
+}
+
+// Kept in lib/drafts.ts (no `@/` imports), where the node tests reach
+// them.
+export { clearLocalDrafts, userDraftKey } from "@/lib/drafts";
+
+/**
+ * Whether the user can log in with a password, either as a Local user
+ * or through a password linked to a user from a login provider.
+ * The password (hash) itself is always sanitized away by Core.
+ */
+export function userPasswordSet(user: Types.User) {
+  if (user.config.type === "Local" && user.config.data.password) {
+    return true;
+  }
+  const linked = user.linked_logins?.Local;
+  return linked?.type === "Local" && !!linked.data.password;
+}
+
+/**
+ * The users avatar from their primary login provider, falling back
+ * to any other linked provider with one. Matches `User::avatar` in Core.
+ */
+export function userAvatar(user: Types.User | undefined) {
+  if (!user) return undefined;
+  const logins = user.external_logins ?? [];
+  const config = user.config;
+  const primary =
+    config.type === "External"
+      ? logins.find((login) => login.provider_id === config.data.provider_id)
+      : undefined;
+  return (
+    primary?.avatar_url || logins.find((login) => login.avatar_url)?.avatar_url
+  );
+}
+
+/** Running, or Unhealthy (running, but failing its healthcheck). */
+export function deploymentIsUp(state?: Types.DeploymentState) {
+  return (
+    state === Types.DeploymentState.Running ||
+    state === Types.DeploymentState.Unhealthy
+  );
+}
+
+/** Running, or Unhealthy (containers failing healthchecks, mixed, or missing). */
+export function stackIsUp(state?: Types.StackState) {
+  return (
+    state === Types.StackState.Running || state === Types.StackState.Unhealthy
+  );
+}
+
+/**
+ * Styles for MultiSelect / TagsInput which keep the selected pills on a
+ * single horizontally scrolling row (scrollbar hidden) instead of wrapping
+ * and growing the input, with a fixed width search field. Pair with `maw`
+ * on the component to cap the total width.
+ */
+export function multiSelectStyles(
+  inputWidth = 160,
+): Record<"pillsList" | "pill" | "inputField", CSSProperties> {
+  return {
+    pillsList: {
+      flexWrap: "nowrap",
+      overflowX: "auto",
+      scrollbarWidth: "none",
+    },
+    pill: { flexShrink: 0 },
+    inputField: { width: inputWidth },
+  };
+}
+
+/**
+ * Config group `fields` which only render something (eg. the webhook
+ * urls), under names which aren't config fields. `Config` renders a
+ * field function under any name, the `fields` type only has the config
+ * fields: spread these into it.
+ */
+export function renderOnlyFields(fields: { [name: string]: () => ReactNode }) {
+  return fields;
+}
+
+/** Sorts by a string key. */
+export function sortByName<T>(items: T[], name: (item: T) => string) {
+  return [...items].sort((a, b) => name(a).localeCompare(name(b)));
 }

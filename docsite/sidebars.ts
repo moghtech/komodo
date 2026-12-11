@@ -12,9 +12,11 @@ const sidebars: SidebarsConfig = {
       },
       items: [
         "setup/mongo",
+        "setup/documentdb",
         "setup/ferretdb",
-        "setup/advanced",
+        "setup/authentication",
         "setup/connect-servers",
+        "setup/advanced",
         "setup/backup",
       ],
     },
@@ -47,7 +49,9 @@ const sidebars: SidebarsConfig = {
       items: [
         "configuration/providers",
         "configuration/variables",
+        "configuration/encryption",
         "configuration/permissioning",
+        "configuration/alerting",
       ],
     },
     {
@@ -67,7 +71,7 @@ const sidebars: SidebarsConfig = {
     {
       type: "category",
       label: "Releases",
-      items: ["releases/v2.0.0"],
+      items: ["releases/v2.4.0", "releases/v2.0.0"],
     },
   ],
 };

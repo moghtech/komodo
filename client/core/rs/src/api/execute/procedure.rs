@@ -45,7 +45,7 @@ pub struct RunProcedure {
   description = "Runs multiple Procedures in parallel that match pattern.",
   request_body(content = BatchRunProcedure),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_run_procedure() {}

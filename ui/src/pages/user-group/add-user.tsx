@@ -1,3 +1,4 @@
+import { SearchPicker } from "mogh_ui";
 import UserAvatar from "@/components/user-avatar";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import { filterBySplit } from "mogh_ui";
@@ -15,7 +16,8 @@ export default function UserGroupAddUser({
   position = "bottom-start",
   ...comboboxProps
 }: UserGroupAddUserProps) {
-  const { search, setSearch, combobox } = useSearchCombobox();
+  const picker = useSearchCombobox();
+  const { search, combobox } = picker;
 
   const group = useRead("ListUserGroups", {}).data?.find(
     (group) => group._id?.$oid === groupId,
@@ -24,7 +26,9 @@ export default function UserGroupAddUser({
   const users = useRead("ListUsers", {}).data?.filter(
     (user) =>
       // Only show users not already in group
-      !group?.users?.includes(user._id?.$oid!),
+      !group?.users?.some((id) => id === user._id?.$oid) &&
+      // The groups of workload users are defined by their rule
+      user.config.type !== "Workload",
   );
 
   const inv = useInvalidate();
@@ -43,8 +47,8 @@ export default function UserGroupAddUser({
   const filtered = filterBySplit(users, search, (item) => item.username);
 
   return (
-    <Combobox
-      store={combobox}
+    <SearchPicker
+      picker={picker}
       width={300}
       position={position}
       onOptionSubmit={(user) => {
@@ -52,8 +56,9 @@ export default function UserGroupAddUser({
         addUser({ user_group: groupId, user });
       }}
       {...comboboxProps}
-    >
-      <Combobox.Target>
+      empty={filtered.length === 0}
+      searchPlaceholder="search..."
+      target={
         <Button
           onClick={() => combobox.toggleDropdown()}
           leftSection={<ICONS.Add size="1rem" />}
@@ -61,26 +66,17 @@ export default function UserGroupAddUser({
         >
           Add User
         </Button>
-      </Combobox.Target>
-
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" style={{ marginRight: 6 }} />}
-          placeholder="search..."
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((user) => (
-            <Combobox.Option key={user._id?.$oid!} value={user._id?.$oid!}>
-              <UserAvatar userId={user._id?.$oid!} fz="md" />
-            </Combobox.Option>
-          ))}
-          {filtered.length === 0 && (
-            <Combobox.Empty>No results.</Combobox.Empty>
-          )}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+    >
+      {filtered.map((user) => {
+        const userId = user._id?.$oid;
+        if (userId === undefined) return null;
+        return (
+          <Combobox.Option key={userId} value={userId}>
+            <UserAvatar userId={userId} fz="md" />
+          </Combobox.Option>
+        );
+      })}
+    </SearchPicker>
   );
 }

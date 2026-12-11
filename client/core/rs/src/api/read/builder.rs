@@ -48,7 +48,7 @@ pub type GetBuilderResponse = Builder;
   description = "List builders matching structured query.",
   request_body(content = ListBuilders),
   responses(
-    (status = 200, description = "The list of builders", body = ListBuildersResponse),
+    (status = 200, description = "The list of builders", body = [crate::entities::builder::BuilderListItemSchema]),
   ),
 )]
 pub fn list_builders() {}
@@ -62,6 +62,10 @@ pub fn list_builders() {}
 #[error(mogh_error::Error)]
 pub struct ListBuilders {
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::builder::BuilderQuerySchema)
+  )]
   pub query: BuilderQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -71,7 +75,7 @@ pub struct ListBuilders {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -102,7 +106,7 @@ pub type ListBuildersResponse = Vec<BuilderListItem>;
   description = "List builders matching structured query.",
   request_body(content = ListFullBuilders),
   responses(
-    (status = 200, description = "The list of builders", body = ListFullBuildersResponse),
+    (status = 200, description = "The list of builders", body = [crate::entities::builder::BuilderSchema]),
   ),
 )]
 pub fn list_full_builders() {}
@@ -116,6 +120,10 @@ pub fn list_full_builders() {}
 #[error(mogh_error::Error)]
 pub struct ListFullBuilders {
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::builder::BuilderQuerySchema)
+  )]
   pub query: BuilderQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -125,7 +133,7 @@ pub struct ListFullBuilders {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///

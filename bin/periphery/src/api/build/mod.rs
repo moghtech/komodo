@@ -1,6 +1,7 @@
 use std::{
   collections::{HashMap, HashSet},
   path::PathBuf,
+  time::Duration,
 };
 
 use anyhow::{Context, anyhow};
@@ -65,10 +66,11 @@ impl Resolve<crate::api::Args> for GetDockerfileContentsOnHost {
       .components()
       .collect::<PathBuf>();
 
-    let contents =
-      fs::read_to_string(&full_path).await.with_context(|| {
-        format!("Failed to read dockerfile contents at {full_path:?}")
-      })?;
+    // Only a regular file up to 1 MiB is read: Core keeps the
+    // contents on the Build.
+    let contents = git::read_capped_file(&full_path)
+      .await
+      .context("Failed to read dockerfile contents")?;
 
     Ok(GetDockerfileContentsOnHostResponse {
       contents,
@@ -270,6 +272,12 @@ impl Resolve<crate::api::Args> for build::Build {
     build_cancel_cache()
       .insert(build.id.clone(), cancel.clone())
       .await;
+    // A cancelled build is killed at once, rather than given the
+    // grace of a cancelled deploy step: its cancel is found by the
+    // Build's id, which the next build of it (Core runs it as soon as
+    // this one is cancelled) registers again, and this one would
+    // unregister when it ends.
+    let cancel_grace = Duration::ZERO;
 
     // Pre Build
     if !pre_build.is_none() {
@@ -280,7 +288,8 @@ impl Resolve<crate::api::Args> for build::Build {
         &pre_build.command,
         CommandOptions::default()
           .path(pre_build_path.as_path())
-          .cancel(cancel.clone()),
+          .cancel(cancel.clone())
+          .cancel_grace(cancel_grace),
         if pre_build.shell_mode {
           KomodoCommandMode::Shell
         } else {
@@ -338,8 +347,8 @@ impl Resolve<crate::api::Args> for build::Build {
 
       let secret_args = environment_vars_from_str(secret_args)
         .context("Invalid secret_args")?;
-      let command_secret_args =
-        parse_secret_args(&secret_args, &build_path).await?;
+      let (command_secret_args, secrets_dir) =
+        parse_secret_args(&secret_args).await?;
 
       let labels = format_labels(
         &environment_vars_from_str(labels)
@@ -364,10 +373,10 @@ impl Resolve<crate::api::Args> for build::Build {
         "docker{buildx} build{build_args}{command_secret_args}{extra_args}{labels}{image_tags}{maybe_push} -f {dockerfile_path} .",
       );
 
-      anyhow::Ok(command)
+      anyhow::Ok((command, secrets_dir))
     }.await;
 
-    let command = match command {
+    let (command, secrets_dir) = match command {
       Ok(command) => command,
       Err(e) => {
         build_cancel_cache().remove(&build.id).await;
@@ -381,7 +390,8 @@ impl Resolve<crate::api::Args> for build::Build {
       command,
       CommandOptions::default()
         .path(build_path.as_path())
-        .cancel(cancel),
+        .cancel(cancel)
+        .cancel_grace(cancel_grace),
       KomodoCommandMode::Shell,
       &replacers,
     )
@@ -390,6 +400,10 @@ impl Resolve<crate::api::Args> for build::Build {
     {
       logs.push(build_log);
     };
+
+    // Build secrets are only needed during the build. Dropping the
+    // guard removes them, also on the returns above.
+    drop(secrets_dir);
 
     build_cancel_cache().remove(&build.id).await;
 
@@ -473,5 +487,134 @@ impl Resolve<crate::api::Args> for PruneBuildx {
       )
       .await,
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::build::BuildConfig;
+  use uuid::Uuid;
+
+  use super::*;
+
+  /// The tests making build secrets directories run one at a time:
+  /// [a_failed_build_removes_its_secrets] scans the temp dir for the
+  /// ones left, and would count another test's while it exists.
+  static SECRETS_DIRS: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+  fn secrets_dirs() -> Vec<PathBuf> {
+    std::fs::read_dir(std::env::temp_dir())
+      .unwrap()
+      .flatten()
+      .map(|entry| entry.path())
+      .filter(|path| {
+        path.file_name().is_some_and(|name| {
+          name.to_string_lossy().starts_with("komodo-build-secrets-")
+        })
+      })
+      .collect()
+  }
+
+  /// A build which fails after its secret args were written (here
+  /// its labels don't parse) leaves no secret on the builder.
+  #[tokio::test]
+  async fn a_failed_build_removes_its_secrets() {
+    let _secrets_dirs = SECRETS_DIRS.lock().await;
+    let before = secrets_dirs();
+    let request = build::Build {
+      build: Build {
+        id: String::from("k5-18-build"),
+        name: String::from("k5-18-build"),
+        config: BuildConfig {
+          files_on_host: true,
+          secret_args: String::from("NPM_TOKEN=hunter2"),
+          labels: String::from("a label without a value"),
+          ..Default::default()
+        },
+        ..Default::default()
+      },
+      repo: None,
+      registry_tokens: Vec::new(),
+      replacers: Vec::new(),
+      commit_hash: None,
+      additional_tags: Vec::new(),
+    };
+    let args = crate::api::Args {
+      core: String::from("test"),
+      id: Uuid::new_v4(),
+    };
+    let e = request.resolve(&args).await.unwrap_err();
+    assert!(format!("{e:#}").contains("Invalid labels"), "{e:#}");
+    let left = secrets_dirs()
+      .into_iter()
+      .filter(|dir| !before.contains(dir))
+      .collect::<Vec<_>>();
+    assert!(left.is_empty(), "{left:?}");
+  }
+
+  #[tokio::test]
+  async fn secrets_are_removed_with_their_guard() {
+    let _secrets_dirs = SECRETS_DIRS.lock().await;
+    let (args, dir) = parse_secret_args(&[EnvironmentVar {
+      variable: String::from("TOKEN"),
+      value: String::from("hunter2"),
+    }])
+    .await
+    .unwrap();
+    let dir = dir.unwrap();
+    let path = dir.path().to_path_buf();
+    assert!(args.contains("--secret id=TOKEN,src="), "{args}");
+    assert_eq!(
+      std::fs::read_to_string(path.join("TOKEN")).unwrap(),
+      "hunter2"
+    );
+    drop(dir);
+    assert!(!path.exists());
+  }
+
+  /// A Dockerfile over the 1 MiB cap is an error naming the file and
+  /// its size, not contents sent to Core (which keeps them on the
+  /// Build). One at the cap is read.
+  #[tokio::test]
+  async fn dockerfiles_over_the_cap_are_not_read() {
+    let dir = std::env::temp_dir().join(format!(
+      "komodo-capped-dockerfile-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+      dir.join("big.Dockerfile"),
+      vec![b'#'; git::MAX_READ_FILE_BYTES as usize + 1],
+    )
+    .unwrap();
+    std::fs::write(
+      dir.join("Dockerfile"),
+      vec![b'#'; git::MAX_READ_FILE_BYTES as usize],
+    )
+    .unwrap();
+    let args = crate::api::Args {
+      core: String::from("test"),
+      id: Uuid::new_v4(),
+    };
+    let request =
+      |dockerfile_path: &str| GetDockerfileContentsOnHost {
+        name: String::from("komodo-capped-dockerfile"),
+        // Absolute, so it replaces the build directory.
+        build_path: dir.display().to_string(),
+        dockerfile_path: dockerfile_path.to_string(),
+      };
+    let big = request("big.Dockerfile").resolve(&args).await;
+    let at_cap = request("Dockerfile").resolve(&args).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let e = format!("{:#}", big.unwrap_err());
+    assert!(e.contains("big.Dockerfile"), "{e}");
+    assert!(e.contains("is 1048577 bytes"), "{e}");
+    assert_eq!(
+      at_cap.unwrap().contents.len() as u64,
+      git::MAX_READ_FILE_BYTES
+    );
   }
 }

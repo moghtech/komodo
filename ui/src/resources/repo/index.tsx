@@ -32,11 +32,8 @@ export function useFullRepo(id: string) {
 export const RepoComponents: RequiredResourceComponents<
   Types.RepoConfig,
   Types.RepoInfo,
-  Types.RepoListItemInfo,
-  Types.RepoQuerySpecifics
+  Types.RepoListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListRepos", { query, limit, page }).data,
   useListItem: useRepo,
   useFull: useFullRepo,
 
@@ -70,7 +67,13 @@ export const RepoComponents: RequiredResourceComponents<
 
   Description: () => <>Configure git repositories.</>,
 
-  New: () => <NewResource type="Repo" />,
+  New: ({ serverId }) => (
+    <NewResource<Types.RepoConfig>
+      type="Repo"
+      config={() => ({ server_id: serverId })}
+      copyConfig={() => (serverId ? { server_id: serverId } : {})}
+    />
+  ),
 
   BatchExecutions: () => (
     <BatchExecutions
@@ -109,7 +112,7 @@ export const RepoComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useRepo(id)?.info.state;
+    const state = useRepo(id)?.info.state;
     return <StatusBadge text={state} intent={repoStateIntention(state)} />;
   },
   Info: {
@@ -160,6 +163,4 @@ export const RepoComponents: RequiredResourceComponents<
   },
 
   Config: RepoTabs,
-
-  Page: {},
 };

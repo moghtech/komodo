@@ -74,3 +74,13 @@ export function useServerThresholds(id: string) {
   const server = useServer(id);
   return serverThresholds(server);
 }
+
+/**
+ * Whether the container terminals of a Server are disabled. Unknown
+ * (its list item not loaded) counts as disabled: the container tabs
+ * did so and the stack service tabs didn't, so the same container's
+ * Terminals tab differed between the two pages.
+ */
+export function useContainerTerminalsDisabled(serverId: string | undefined) {
+  return useServer(serverId)?.info.container_terminals_disabled ?? true;
+}

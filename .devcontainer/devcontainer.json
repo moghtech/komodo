@@ -10,7 +10,7 @@
 	// Features to add to the dev container. More info: https://containers.dev/features.
 	"features": {
 		"ghcr.io/devcontainers/features/node:1": {
-			"version": "22.12.0" 
+			"version": "26" 
 		},
 		"ghcr.io/devcontainers-community/features/deno:1": {
 
@@ -46,7 +46,7 @@
 	// "remoteUser": "root"
 	
 	 "remoteEnv": {
-		// Avoid out of memory error when running `yarn build`
+		// Avoid out of memory error when running `npm run build`
 		"NODE_OPTIONS": "--max-old-space-size=4096"
 	}
 }

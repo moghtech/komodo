@@ -16,6 +16,7 @@ import { RowSelectionState } from "@tanstack/react-table";
 import UpdateSwarmNode from "./update";
 import { HoverCard } from "@mantine/core";
 import { LabelsGroup } from "mogh_ui";
+import { swarmNodeKey, swarmNodeLabels } from "@/lib/swarm-nodes";
 
 export default function SwarmNodes({
   id,
@@ -36,12 +37,21 @@ export default function SwarmNodes({
     search,
     (node) => node.Name ?? node.Hostname ?? node.ID ?? "Unknown",
   );
+  // By id: a rejoined node keeps its old (Down) entry under the same
+  // hostname, which Docker then refuses as ambiguous.
+  const selected = Object.keys(selectState[0]).filter(
+    (key) => selectState[0][key],
+  );
 
   return (
     <Section
       titleOther={titleOther}
       titleRight={
-        <UpdateSwarmNode swarm={id} nodes={Object.keys(selectState[0])} />
+        <UpdateSwarmNode
+          swarm={id}
+          nodes={selected}
+          labels={swarmNodeLabels(nodes, selected)}
+        />
       }
       actions={<SearchInput value={search} onSearch={setSearch} />}
     >
@@ -49,8 +59,7 @@ export default function SwarmNodes({
         tableKey="swarm-nodes"
         data={filtered}
         selectOptions={{
-          selectKey: (node) =>
-            node.Name ?? node.Hostname ?? node.ID ?? "Unknown",
+          selectKey: swarmNodeKey,
           state: selectState,
         }}
         columns={[

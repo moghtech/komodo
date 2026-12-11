@@ -4,7 +4,7 @@ extern crate tracing;
 use std::{net::SocketAddr, str::FromStr};
 
 use anyhow::Context;
-use axum::{routing::post, Json, Router};
+use axum::{Json, Router, routing::post};
 use komodo_client::entities::alert::{Alert, SeverityLevel};
 use serde::Deserialize;
 
@@ -37,7 +37,14 @@ fn default_port() -> u16 {
 
 async fn app() -> anyhow::Result<()> {
   dotenvy::dotenv().ok();
-  mogh_logger::init(&Default::default())?;
+  // Logs of the targets listed, this binary's own.
+  mogh_logger::init(mogh_logger::LoggingConfig::default().with_app(
+    mogh_logger::LogApp {
+      name: "Alerter",
+      version: Some(env!("CARGO_PKG_VERSION")),
+      targets: &["alerter"],
+    },
+  ))?;
 
   let Env { port } =
     envy::from_env().context("failed to parse env")?;

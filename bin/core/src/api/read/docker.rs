@@ -1,6 +1,6 @@
 use std::cmp;
 
-use anyhow::{Context as _, anyhow};
+use anyhow::Context as _;
 use database::bson::doc;
 use komodo_client::{
   api::read::*,
@@ -17,8 +17,8 @@ use komodo_client::{
       volume::Volume,
     },
     permission::PermissionLevel,
-    server::{Server, ServerQuery, ServerState},
-    stack::{Stack, StackServiceNames},
+    server::{Server, ServerQuery},
+    stack::{Stack, StackServiceNames, StackState},
     update::Log,
   },
 };
@@ -27,11 +27,17 @@ use periphery_client::api as periphery;
 
 use crate::{
   api::read::{ReadArgs, list_limit},
-  helpers::{periphery_client, query::get_all_tags},
-  permission::{get_check_permissions, list_resources_for_user},
+  helpers::{
+    log_search::periphery_log_search_terms,
+    periphery_client,
+    query::{check_server_reachable, get_all_tags},
+    reachable_periphery_client,
+  },
+  monitor::read_hosted_stacks,
+  permission::{get_check_permissions, load_list_permits},
   resource,
-  stack::compose_container_match_regex,
-  state::{db_client, server_status_cache},
+  stack::state::service_container_matches,
+  state::{db_client, server_status_cache, stack_status_cache},
 };
 
 impl Resolve<ReadArgs> for GetContainersSummary {
@@ -64,6 +70,11 @@ impl Resolve<ReadArgs> for GetContainersSummary {
             ContainerStateStatusEnum::Created
             | ContainerStateStatusEnum::Paused
             | ContainerStateStatusEnum::Exited => res.stopped += 1,
+            ContainerStateStatusEnum::Running
+              if container.is_unhealthy() =>
+            {
+              res.unhealthy += 1
+            }
             ContainerStateStatusEnum::Running => res.running += 1,
             ContainerStateStatusEnum::Empty => res.unknown += 1,
             _ => res.unhealthy += 1,
@@ -209,25 +220,20 @@ impl Resolve<ReadArgs> for InspectContainer {
       PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!(
-          "Cannot inspect container: server is {:?}",
-          cache.state
-        )
-        .into(),
-      );
-    }
+    check_server_reachable(&server, "inspect container").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::container::InspectContainer {
         name: self.container,
       })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -250,12 +256,21 @@ impl Resolve<ReadArgs> for GetResourceMatchingContainer {
       && let Ok(Some(deployment)) = db_client()
         .deployments
         .find_one(doc! {
+          "config.server_id": &server.id,
           "$or": [
             { "info.deployed_name": &self.container },
             { "config.custom_name": &self.container },
           ]
         })
         .await
+      // Only reveal deployments the user can read.
+      && get_check_permissions::<Deployment>(
+        &deployment.id,
+        user,
+        PermissionLevel::Read.into(),
+      )
+      .await
+      .is_ok()
     {
       return Ok(GetResourceMatchingContainerResponse {
         resource: ResourceTarget::Deployment(deployment.id).into(),
@@ -263,8 +278,13 @@ impl Resolve<ReadArgs> for GetResourceMatchingContainer {
     }
 
     // Then check deployments matching by name
-    if let Ok(deployment) =
-      resource::get::<Deployment>(&self.container).await
+    if let Ok(deployment) = get_check_permissions::<Deployment>(
+      &self.container,
+      user,
+      PermissionLevel::Read.into(),
+    )
+    .await
+      && deployment.config.server_id == server.id
       && deployment.custom_name() == self.container
     {
       return Ok(GetResourceMatchingContainerResponse {
@@ -272,47 +292,69 @@ impl Resolve<ReadArgs> for GetResourceMatchingContainer {
       });
     }
 
-    // then check stacks
-    let stacks = list_resources_for_user::<Stack>(
-      doc! { "config.server_id": &server.id },
-      None,
-      None,
-      user,
-      PermissionLevel::Read.into(),
-    )
-    .await?;
-
-    // check matching stack
+    // Then check the services of the Stacks on the Server, read
+    // without their contents (a container page polls this).
+    let mut permits =
+      load_list_permits::<Stack>(user, PermissionLevel::Read.into())
+        .await?;
+    let stacks =
+      read_hosted_stacks(doc! { "config.server_id": &server.id })
+        .await?;
+    let mut permitted = Vec::new();
     for stack in stacks {
-      for StackServiceNames {
-        service_name,
-        container_name,
-        ..
-      } in stack
-        .info
-        .deployed_services
-        .unwrap_or(stack.info.latest_services)
-      {
-        let is_match = match compose_container_match_regex(&container_name)
-          .with_context(|| format!("failed to construct container name matching regex for service {service_name}")) 
-        {
-          Ok(regex) => regex,
-          Err(e) => {
-            warn!("{e:#}");
-            continue;
-          }
-        }.is_match(&self.container);
-
-        if is_match {
-          return Ok(GetResourceMatchingContainerResponse {
-            resource: ResourceTarget::Stack(stack.id).into(),
-          });
-        }
+      if permits.permitted::<Stack>(&stack).await? {
+        permitted.push(stack);
       }
     }
 
-    Ok(GetResourceMatchingContainerResponse { resource: None })
+    Ok(GetResourceMatchingContainerResponse {
+      resource: stack_of_container(&permitted, &self.container)
+        .await
+        .map(ResourceTarget::Stack),
+    })
   }
+}
+
+/// The id of the Stack, of `stacks` (those on the Server the user may
+/// read), which the container named `container` is of: the one the
+/// monitor attributed the container to (`monitor::resources`, by its
+/// name and its compose project), as the Stack's Services tab lists
+/// it. Not one whose files merely declare a service named like it.
+/// A Stack whose status isn't known (just after a Core start, or its
+/// Server unreachable) is matched by the services its deploys
+/// recorded, by name ([service_container_matches]), after the others.
+async fn stack_of_container(
+  stacks: &[Stack],
+  container: &str,
+) -> Option<String> {
+  let mut by_record = None;
+  for stack in stacks {
+    let status = stack_status_cache()
+      .get(&stack.id)
+      .await
+      .filter(|status| status.curr.state != StackState::Unknown);
+    if let Some(status) = status {
+      if status.curr.services.iter().any(|service| {
+        service
+          .container
+          .as_ref()
+          .is_some_and(|c| c.name == container)
+      }) {
+        return Some(stack.id.clone());
+      }
+    } else if by_record.is_none()
+      && stack.info.deployed_services.as_deref().is_some_and(
+        |services: &[StackServiceNames]| {
+          services.iter().any(|service| {
+            service_container_matches(service, container)
+          })
+        },
+      )
+    {
+      by_record = Some(stack.id.clone());
+    }
+  }
+  by_record
 }
 
 const MAX_LOG_LENGTH: u64 = 5000;
@@ -334,15 +376,16 @@ impl Resolve<ReadArgs> for GetContainerLog {
       PermissionLevel::Read.logs(),
     )
     .await?;
-    let res = periphery_client(&server)
-      .await?
-      .request(periphery::container::GetContainerLog {
-        name: container,
-        tail: cmp::min(tail, MAX_LOG_LENGTH),
-        timestamps,
-      })
-      .await
-      .context("failed at call to periphery")?;
+    let res =
+      reachable_periphery_client(&server, "get container log")
+        .await?
+        .request(periphery::container::GetContainerLog {
+          name: container,
+          tail: cmp::min(tail, MAX_LOG_LENGTH),
+          timestamps,
+        })
+        .await
+        .context("failed at call to periphery")?;
     Ok(res)
   }
 }
@@ -360,23 +403,25 @@ impl Resolve<ReadArgs> for SearchContainerLog {
       invert,
       timestamps,
     } = self;
+    let terms = periphery_log_search_terms(terms, combinator);
     let server = get_check_permissions::<Server>(
       &server,
       user,
       PermissionLevel::Read.logs(),
     )
     .await?;
-    let res = periphery_client(&server)
-      .await?
-      .request(periphery::container::GetContainerLogSearch {
-        name: container,
-        terms,
-        combinator,
-        invert,
-        timestamps,
-      })
-      .await
-      .context("failed at call to periphery")?;
+    let res =
+      reachable_periphery_client(&server, "search container log")
+        .await?
+        .request(periphery::container::GetContainerLogSearch {
+          name: container,
+          terms,
+          combinator,
+          invert,
+          timestamps,
+        })
+        .await
+        .context("failed at call to periphery")?;
     Ok(res)
   }
 }
@@ -433,28 +478,23 @@ impl Resolve<ReadArgs> for InspectNetwork {
     let server = get_check_permissions::<Server>(
       &self.server,
       user,
-      PermissionLevel::Read.into(),
+      PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!(
-          "Cannot inspect network: server is {:?}",
-          cache.state
-        )
-        .into(),
-      );
-    }
+    check_server_reachable(&server, "inspect network").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::docker::InspectNetwork {
         name: self.network,
       })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -488,23 +528,21 @@ impl Resolve<ReadArgs> for InspectImage {
     let server = get_check_permissions::<Server>(
       &self.server,
       user,
-      PermissionLevel::Read.into(),
+      PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!("Cannot inspect image: server is {:?}", cache.state)
-          .into(),
-      );
-    }
+    check_server_reachable(&server, "inspect image").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::docker::InspectImage { name: self.image })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -516,26 +554,21 @@ impl Resolve<ReadArgs> for ListImageHistory {
     let server = get_check_permissions::<Server>(
       &self.server,
       user,
-      PermissionLevel::Read.into(),
+      PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!(
-          "Cannot get image history: server is {:?}",
-          cache.state
-        )
-        .into(),
-      );
-    }
+    check_server_reachable(&server, "get image history").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::docker::ImageHistory { name: self.image })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
   }
 }
 
@@ -569,22 +602,146 @@ impl Resolve<ReadArgs> for InspectVolume {
     let server = get_check_permissions::<Server>(
       &self.server,
       user,
-      PermissionLevel::Read.into(),
+      PermissionLevel::Read.inspect(),
     )
     .await?;
-    let cache = server_status_cache()
-      .get_or_insert_default(&server.id)
-      .await;
-    if cache.state != ServerState::Ok {
-      return Err(
-        anyhow!("Cannot inspect volume: server is {:?}", cache.state)
-          .into(),
-      );
-    }
+    check_server_reachable(&server, "inspect volume").await?;
     let res = periphery_client(&server)
       .await?
       .request(periphery::docker::InspectVolume { name: self.volume })
       .await?;
-    Ok(res)
+    // Masked without Write on the Server.
+    Ok(
+      resource::contents::inspect_for_user::<Server, _>(
+        res, user, &server.id,
+      )
+      .await?,
+    )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::stack::{StackInfo, StackService};
+
+  use crate::state::{CachedStackStatus, History};
+
+  use super::*;
+
+  /// A Stack whose files declare `proxy` with `container_name:
+  /// traefik`, which a deploy recorded when `deployed_traefik`. Its
+  /// status, written as the monitor would, is `state` (none when
+  /// None), with the container `traefik` taken for `proxy` when
+  /// `attributed`.
+  async fn stack(
+    id: &str,
+    deployed_traefik: bool,
+    state: Option<StackState>,
+    attributed: bool,
+  ) -> Stack {
+    let stack = Stack {
+      id: format!("matching-container-{id}"),
+      info: StackInfo {
+        deployed_services: deployed_traefik.then(|| {
+          vec![StackServiceNames {
+            service_name: String::from("proxy"),
+            container_name: String::from("traefik"),
+            ..Default::default()
+          }]
+        }),
+        // Every one of them declares it.
+        latest_services: vec![StackServiceNames {
+          service_name: String::from("proxy"),
+          container_name: String::from("traefik"),
+          ..Default::default()
+        }],
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    if let Some(state) = state {
+      stack_status_cache()
+        .insert(
+          stack.id.clone(),
+          History {
+            curr: CachedStackStatus {
+              id: stack.id.clone(),
+              state,
+              lifecycle_state: state,
+              services: vec![StackService {
+                stack_id: stack.id.clone(),
+                service: String::from("proxy"),
+                container: attributed.then(|| ContainerListItem {
+                  name: String::from("traefik"),
+                  ..Default::default()
+                }),
+                ..Default::default()
+              }],
+            },
+            prev: None,
+          }
+          .into(),
+        )
+        .await;
+    }
+    stack
+  }
+
+  /// A container is of the Stack the monitor attributed it to, as
+  /// that Stack lists it. Not of one whose files merely declare a
+  /// service named like it (eg. `container_name: traefik`, while
+  /// `traefik` is of another compose project): the monitor doesn't
+  /// list it for that one. Without a known status, by the record.
+  #[tokio::test]
+  async fn container_is_of_the_stack_the_monitor_attributed_it_to() {
+    let running = Some(StackState::Running);
+    let declares = stack("declares", false, running, false).await;
+    let owner = stack("owner", true, running, true).await;
+    let id = |stack: &Stack| Some(stack.id.clone());
+    assert_eq!(
+      stack_of_container(
+        &[declares.clone(), owner.clone()],
+        "traefik"
+      )
+      .await,
+      id(&owner)
+    );
+    // Only declaring it isn't owning it.
+    assert_eq!(
+      stack_of_container(std::slice::from_ref(&declares), "traefik")
+        .await,
+      None
+    );
+    // Neither is recording it, when the monitor didn't take it.
+    let not_taken = stack("not-taken", true, running, false).await;
+    assert_eq!(
+      stack_of_container(&[not_taken], "traefik").await,
+      None
+    );
+    // Without a status, or an Unknown one: by the record.
+    let unknown = Some(StackState::Unknown);
+    for recorded in [
+      stack("no-status", true, None, false).await,
+      stack("unknown", true, unknown, false).await,
+    ] {
+      assert_eq!(
+        stack_of_container(
+          &[declares.clone(), recorded.clone()],
+          "traefik"
+        )
+        .await,
+        id(&recorded)
+      );
+    }
+    // After a Stack the monitor attributed it to.
+    let no_status = stack("no-status-later", true, None, false).await;
+    assert_eq!(
+      stack_of_container(&[no_status, owner.clone()], "traefik")
+        .await,
+      id(&owner)
+    );
+    // A container of a recorded `container_name` is matched exactly.
+    let exact = stack("exact", true, None, false).await;
+    assert_eq!(stack_of_container(&[exact], "traefik2").await, None);
   }
 }

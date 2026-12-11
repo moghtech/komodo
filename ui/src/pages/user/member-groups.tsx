@@ -6,7 +6,14 @@ import { useNavigate } from "react-router-dom";
 import UserAddUserGroup from "./add-group";
 import { notifications } from "@mantine/notifications";
 
-export default function UserMemberGroups({ userId }: { userId: string }) {
+export default function UserMemberGroups({
+  userId,
+  readOnly,
+}: {
+  userId: string;
+  /** For workload users, whose groups are defined by their rule. */
+  readOnly?: boolean;
+}) {
   const allGroups = useRead("ListUserGroups", {}).data;
   const groups = allGroups?.filter((group) => group.users?.includes(userId));
   const nav = useNavigate();
@@ -29,9 +36,11 @@ export default function UserMemberGroups({ userId }: { userId: string }) {
       icon={<ICONS.UserGroup size="1.2rem" />}
       titleFz="h3"
       titleRight={
-        <Box ml="md">
-          <UserAddUserGroup userId={userId} />
-        </Box>
+        !readOnly && (
+          <Box ml="md">
+            <UserAddUserGroup userId={userId} />
+          </Box>
+        )
       }
       withBorder
     >
@@ -54,16 +63,20 @@ export default function UserMemberGroups({ userId }: { userId: string }) {
               <Text className="hover-underline" style={{ textWrap: "nowrap" }}>
                 {group.name}
               </Text>
-              <ConfirmIcon
-                variant="filled"
-                color="red"
-                onClick={() =>
-                  remove({ user_group: group._id?.$oid!, user: userId })
-                }
-                loading={removePending}
-              >
-                <ICONS.Remove size="1rem" />
-              </ConfirmIcon>
+              {!readOnly && (
+                <ConfirmIcon
+                  variant="filled"
+                  color="red"
+                  label="Remove from group"
+                  onClick={() => {
+                    const groupId = group._id?.$oid;
+                    if (groupId) remove({ user_group: groupId, user: userId });
+                  }}
+                  loading={removePending}
+                >
+                  <ICONS.Remove size="1rem" />
+                </ConfirmIcon>
+              )}
             </Group>
           ))}
         </Group>

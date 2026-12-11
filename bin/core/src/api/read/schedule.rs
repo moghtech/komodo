@@ -16,7 +16,9 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::query::{get_all_tags, get_last_run_at},
-  resource::list_full_for_user,
+  resource::{
+    ACTION_LAST_RUNS, PROCEDURE_LAST_RUNS, list_full_for_user,
+  },
   schedule::get_schedule_item_info,
 };
 
@@ -72,7 +74,9 @@ impl Resolve<ReadArgs> for ListSchedules {
           action.id.clone(),
         ));
       let last_run_at =
-        get_last_run_at::<Action>(&action.id).await.unwrap_or(None);
+        get_last_run_at(&ACTION_LAST_RUNS, &action.id)
+          .await
+          .unwrap_or(None);
       Schedule {
         target: ResourceTarget::Action(action.id),
         name: action.name,
@@ -91,9 +95,10 @@ impl Resolve<ReadArgs> for ListSchedules {
         get_schedule_item_info(&ResourceTarget::Procedure(
           procedure.id.clone(),
         ));
-      let last_run_at = get_last_run_at::<Procedure>(&procedure.id)
-        .await
-        .unwrap_or(None);
+      let last_run_at =
+        get_last_run_at(&PROCEDURE_LAST_RUNS, &procedure.id)
+          .await
+          .unwrap_or(None);
       Schedule {
         target: ResourceTarget::Procedure(procedure.id),
         name: procedure.name,

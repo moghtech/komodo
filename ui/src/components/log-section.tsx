@@ -29,13 +29,19 @@ export interface LogSectionProps extends Omit<SectionProps, "children"> {
   target: LogTarget;
   extraController?: ReactNode;
   disabled?: boolean;
+  /** What a disabled section says. Default "Logs are not available". */
+  disabledText?: ReactNode;
 }
 
-export default function LogSection({ disabled, ...props }: LogSectionProps) {
+export default function LogSection({
+  disabled,
+  disabledText = "Logs are not available",
+  ...props
+}: LogSectionProps) {
   if (disabled) {
     return (
       <Section {...props}>
-        <Text>Logs are not available</Text>
+        <Text>{disabledText}</Text>
       </Section>
     );
   }
@@ -71,7 +77,7 @@ export function LogSectionInner({
       ...targetParams(target),
       timestamps,
       tail: Number(tail),
-    } as any,
+    },
     { enabled: !terms.length, refetchInterval: poll ? 10_000 : undefined },
   );
 
@@ -87,7 +93,7 @@ export function LogSectionInner({
       combinator: Types.SearchCombinator.And,
       invert,
       timestamps,
-    } as any,
+    },
     { enabled: !!terms.length, refetchInterval: poll ? 10_000 : undefined },
   );
 

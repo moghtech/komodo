@@ -1,8 +1,6 @@
 # Sync Resources
 
-Komodo is able to create, update, delete, and deploy resources declared in TOML files by diffing them against the existing resources,
-and apply updates based on the diffs. Similar to Stacks, the files can be configured in UI, in a local file, or in files pushed to a remote git repo.
-The Komodo Core backend will poll the files for any updates, and alert about pending changes when diffs are detected.
+Komodo is able to create, update, delete, and deploy resources declared in TOML files by diffing them against the existing resources, and apply updates based on the diffs. Similar to Stacks, the files can be configured in UI, in a local file, or in files pushed to a remote git repo. Komodo will poll the files for any updates, and alert about pending changes when diffs are detected.
 
 You can spread out your resource declarations across any number of files
 and use any nesting of folders to organize resources inside a root folder.
@@ -13,10 +11,36 @@ The UI will display the computed sync actions and only execute them upon manual 
 Or the sync execution git webhook may be configured on the git repo to
 automatically execute syncs upon pushes to the configured branch.
 
+```mermaid
+flowchart TB
+  Files["TOML files"] -->|Komodo polls and diffs| Pending["Pending changes\nwith alert"]
+  Pending -->|"confirm in UI or run on webhook"| Run["Run Sync"]
+  Run --> W["Create and update"]
+  Run --> X["Delete\n(if enabled)"]
+  Run --> Y["Deploy"]
+```
+
 ## Commit to Syncs
 
 If the Sync is pointing to just a single file, you can enable "Managed Mode" to allow Core to write the updates you made in UI _back to the file_.
 This works no matter where the files are located, and will create a commit to your git repository for repo based files.
+
+## Delete mode
+
+With `delete` (always on in managed mode), running the Sync also deletes the resources removed from the files. The deletes run after every create and update, in reverse dependency order, before any deploys.
+
+## Secrets in sync files
+
+Komodo [encrypts](../configuration/encryption.md) the secret variables it stores on the database, but sync files are plain TOML. **Commit to Syncs writes these values in plaintext**, and so does `Export to Toml` for admins and users with Write access on the resource. For everyone else, the UI and API show the secrets
+as `##############` in the sync's file contents, pending changes and errors.
+
+## TOML schema
+
+Komodo Core supplies a JSON schema of the resource files at `https://<HOST>/schema/resources.json`. Use the schema with a TOML linter to find errors in the files. For example, [Taplo](https://taplo.tamasfe.dev) reads the schema from this line at the top of a file:
+
+```toml
+#:schema https://<HOST>/schema/resources.json
+```
 
 ## Example Declarations
 
@@ -83,15 +107,14 @@ builder = "builder-01"
 repo = "mbecker20/test_logger"
 branch = "master"
 git_account = "mbecker20"
-image_registry.type = "Standard"
-image_registry.params.domain = "github.com" # or your custom domain
-image_registry.params.account = "your_username"
-image_registry.params.organization = "your_organization" # optional
+image_registry = [
+  { domain = "ghcr.io", account = "your_username", organization = "your_organization" }, # organization is optional
+]
 # Set docker labels
 labels = """
 org.opencontainers.image.source = https://github.com/mbecker20/test_logger
 org.opencontainers.image.description = Logs randomly at INFO, WARN, ERROR levels to test logging setups
-org.opencontainers.image.licenses = GPL-3.0
+org.opencontainers.image.licenses = GPL-3.0-or-later
 """
 ```
 

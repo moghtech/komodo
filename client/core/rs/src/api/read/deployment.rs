@@ -56,7 +56,7 @@ pub type GetDeploymentResponse = Deployment;
   description = "List deployments matching optional query.",
   request_body(content = ListDeployments),
   responses(
-    (status = 200, description = "The list of deployments", body = ListDeploymentsResponse),
+    (status = 200, description = "The list of deployments", body = [crate::entities::deployment::DeploymentListItemSchema]),
   ),
 )]
 pub fn list_deployments() {}
@@ -72,6 +72,10 @@ pub fn list_deployments() {}
 pub struct ListDeployments {
   /// optional structured query to filter deployments.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::deployment::DeploymentQuerySchema)
+  )]
   pub query: DeploymentQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -81,7 +85,7 @@ pub struct ListDeployments {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -112,7 +116,7 @@ pub type ListDeploymentsResponse = Vec<DeploymentListItem>;
   description = "List deployments matching optional query.",
   request_body(content = ListFullDeployments),
   responses(
-    (status = 200, description = "The list of deployments", body = ListFullDeploymentsResponse),
+    (status = 200, description = "The list of deployments", body = [crate::entities::deployment::DeploymentSchema]),
   ),
 )]
 pub fn list_full_deployments() {}
@@ -128,6 +132,10 @@ pub fn list_full_deployments() {}
 pub struct ListFullDeployments {
   /// optional structured query to filter deployments.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::deployment::DeploymentQuerySchema)
+  )]
   pub query: DeploymentQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -137,7 +145,7 @@ pub struct ListFullDeployments {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -196,7 +204,7 @@ pub struct GetDeploymentContainerResponse {
 #[utoipa::path(
   post,
   path = "/InspectDeploymentContainer",
-  description = "Inspect the docker container associated with the Deployment.",
+  description = "Inspect the docker container associated with the Deployment. Needs the Inspect permission; without Write on the Deployment, the secrets Komodo knows are masked (`<NAME>`) in every text of the answer.",
   request_body(content = InspectDeploymentContainer),
   responses(
     (status = 200, description = "The container", body = InspectDeploymentContainerResponse),
@@ -206,6 +214,16 @@ pub fn inspect_deployment_container() {}
 
 /// Inspect the docker container associated with the Deployment.
 /// Response: [Container].
+///
+/// Needs the Inspect permission on the Deployment. The answer holds the
+/// environment as deployed, with the secrets interpolated: for users
+/// without Write on the Deployment (admins aside), every secret Komodo
+/// knows is masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, entrypoint, labels, healthcheck,
+/// mounts), as in the Deployment's config. A keyword of the answer (eg. a
+/// container state) stays as it is, also when a secret has the same
+/// value: it is no secret. The Server's and the Swarm's own inspect
+/// requests mask the same way, by Write on the Server / Swarm.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -227,7 +245,7 @@ pub type InspectDeploymentContainerResponse = Container;
 #[utoipa::path(
   post,
   path = "/InspectDeploymentSwarmService",
-  description = "Inspect the swarm service associated with the Deployment.",
+  description = "Inspect the swarm service associated with the Deployment. Needs the Inspect permission; without Write on the Deployment, the secrets Komodo knows are masked (`<NAME>`) in every text of the answer.",
   request_body(content = InspectDeploymentSwarmService),
   responses(
     (status = 200, description = "The swarm service", body = InspectDeploymentSwarmServiceResponse),
@@ -237,6 +255,16 @@ pub fn inspect_deployment_swarm_service() {}
 
 /// Inspect the swarm service associated with the Deployment.
 /// Response: [SwarmService].
+///
+/// Needs the Inspect permission on the Deployment. The answer holds the
+/// environment as deployed, with the secrets interpolated: for users
+/// without Write on the Deployment (admins aside), every secret Komodo
+/// knows is masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, entrypoint, labels, healthcheck,
+/// mounts), as in the Deployment's config. A keyword of the answer (eg. a
+/// container state) stays as it is, also when a secret has the same
+/// value: it is no secret. The Server's and the Swarm's own inspect
+/// requests mask the same way, by Write on the Server / Swarm.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -460,7 +488,7 @@ pub struct GetDeploymentsSummaryResponse {
   description = "Gets a list of existing values used as extra args across other deployments.",
   request_body(content = ListCommonDeploymentExtraArgs),
   responses(
-    (status = 200, description = "The common extra args", body = ListCommonDeploymentExtraArgsResponse),
+    (status = 200, description = "The common extra args", body = [String]),
   ),
 )]
 pub fn list_common_deployment_extra_args() {}
@@ -476,6 +504,10 @@ pub fn list_common_deployment_extra_args() {}
 pub struct ListCommonDeploymentExtraArgs {
   /// optional structured query to filter deployments.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::deployment::DeploymentQuerySchema)
+  )]
   pub query: DeploymentQuery,
 }
 

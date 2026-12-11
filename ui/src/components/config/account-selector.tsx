@@ -1,4 +1,5 @@
 import { useRead } from "@/lib/hooks";
+import { providerAccountOptions, providersRead } from "@/lib/providers";
 import { ConfigItem } from "mogh_ui";
 import { Select, SelectProps } from "@mantine/core";
 
@@ -7,7 +8,8 @@ export interface AccountSelectorProps extends Omit<SelectProps, "onSelect"> {
   type: "Server" | "Builder" | "None";
   id?: string;
   accountType: "git" | "docker";
-  provider: string;
+  /** Unset (eg. no registry chosen yet) matches no accounts. */
+  provider: string | undefined;
   selected: string | undefined;
   onSelect: (id: string) => void;
   placeholder?: string;
@@ -22,39 +24,14 @@ export default function AccountSelector({
   provider,
   selected,
   onSelect,
-  placeholder,
   showLabel,
   ...selectProps
 }: AccountSelectorProps) {
-  const [dbRequest, configRequest]:
-    | ["ListGitProviderAccounts", "ListGitProvidersFromConfig"]
-    | ["ListImageRegistryAccounts", "ListImageRegistriesFromConfig"] =
-    accountType === "git"
-      ? ["ListGitProviderAccounts", "ListGitProvidersFromConfig"]
-      : ["ListImageRegistryAccounts", "ListImageRegistriesFromConfig"];
-  const dbAccounts = useRead(dbRequest, {}).data?.filter(
-    (account) => account.domain === provider,
-  );
-  const configParams =
+  const params =
     type === "None" ? {} : { target: id ? { type, id } : undefined };
-  const configProviders = useRead(configRequest, configParams).data?.filter(
-    (_provider) => _provider.domain === provider,
-  );
-
-  const _accounts = new Set<string>();
-  for (const account of dbAccounts ?? []) {
-    if (account.username) {
-      _accounts.add(account.username);
-    }
-  }
-  for (const provider of configProviders ?? []) {
-    for (const account of provider.accounts ?? []) {
-      _accounts.add(account.username);
-    }
-  }
-  const accounts = [..._accounts];
-  accounts.sort();
-  accounts.unshift("None");
+  // Holds the stored accounts by username too ([providersRead]).
+  const providers = useRead(providersRead(accountType), params).data;
+  const accounts = providerAccountOptions(providers, provider);
 
   return (
     <Select
@@ -64,8 +41,11 @@ export default function AccountSelector({
       disabled={disabled}
       data={accounts}
       w="fit-content"
-      placeholder="Select account"
       {...selectProps}
+      // Overrides any passed placeholder: the select always has a value
+      // ("None" when empty), so this only shows when the selected
+      // account isn't one of the options.
+      placeholder="Select account"
     />
   );
 }

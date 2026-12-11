@@ -284,7 +284,7 @@ pub struct CheckStackForUpdateResponse {
   description = "Checks for new images.",
   request_body(content = BatchCheckStackForUpdate),
   responses(
-    (status = 200, description = "Stack / service level results", body = BatchCheckStackForUpdateResponse),
+    (status = 200, description = "Stack / service level results", body = [CheckStackForUpdateResponse]),
   ),
 )]
 pub fn batch_check_stack_for_update() {}

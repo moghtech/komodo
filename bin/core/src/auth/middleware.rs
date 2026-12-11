@@ -1,83 +1,105 @@
-use anyhow::{Context, anyhow};
-use database::mungos::mongodb::bson::doc;
-use komodo_client::entities::{komodo_timestamp, user::User};
-use mogh_auth_server::RequestAuthentication;
+use std::net::IpAddr;
 
-use crate::{
-  auth::JWT_PROVIDER, helpers::query::get_user, state::db_client,
+use anyhow::anyhow;
+use komodo_client::entities::user::{User, action_user};
+use mogh_auth_server::RequestAuthentication;
+use mogh_error::{AddStatusCodeError, StatusCode};
+
+use crate::auth::{
+  ApiListener, Credential, get_credential_user, resolve_credential,
+  session,
 };
 
-pub async fn extract_user_from_auth(
+/// The refusal (`403`) of a disabled user's credential. It is valid,
+/// so not counted against the auth rate limit (uncounted): a disabled
+/// user's job running every few seconds from an office NAT would lock
+/// the office's ip out, and it would read like a bad credential.
+pub fn user_not_enabled() -> mogh_error::Error {
+  anyhow!("User is not enabled")
+    .status_code(StatusCode::FORBIDDEN)
+    .uncounted()
+}
+
+/// Authenticate request credentials to a Komodo [User], see
+/// [resolve_credential].
+///
+/// - Jwt: validated (signature, expiry, iss / aud), and its subject
+///   must be the id of a user on the database.
+/// - Api key: on the public listener, one on the database: expiry
+///   checked, secret bcrypt verified, the api key cidr whitelist
+///   enforced against `ip`, and its owner must be the id of a user on
+///   the database. On the Action `listener`, a running Action's
+///   ([action_key][crate::auth::action_key]): the one credential
+///   accepted there, and never on the public listener.
+/// - Public key (a request signed with a signing key, its signature
+///   verified by the auth server): a signing key on the database,
+///   expiry checked and the key's cidr whitelist enforced against
+///   `ip`, and its owner must be the id of a user on the database.
+///
+/// Then loads the user (a workload user must still be granted
+/// access by its trusted issuer rule, see [get_credential_user]),
+/// refuses a login session the user's sessions ended
+/// ([session::check]), and optionally requires the user to be enabled
+/// ([user_not_enabled]).
+///
+/// Komodo users have no cidr whitelist of their own (only api keys
+/// and signing keys do), so nothing limits a user's logins or
+/// requests by ip.
+pub async fn authenticate_user(
   auth: RequestAuthentication,
+  ip: IpAddr,
+  listener: ApiListener,
   require_user_enabled: bool,
-) -> anyhow::Result<User> {
-  let user_id = match auth {
-    RequestAuthentication::UserId(user_id) => user_id,
-    RequestAuthentication::KeyAndSecret { key, secret } => {
-      auth_api_key_get_user_id(&key, &secret).await?
-    }
-    RequestAuthentication::PublicKey(_) => todo!(),
-  };
-  if require_user_enabled {
-    check_enabled(&user_id).await
-  } else {
-    get_user(&user_id).await
-  }
-}
-
-pub async fn auth_jwt_check_enabled(
-  jwt: &str,
-) -> anyhow::Result<User> {
-  let user_id = JWT_PROVIDER.decode_sub(jwt)?;
-  check_enabled(&user_id).await
-}
-
-pub async fn auth_api_key_check_enabled(
-  key: &str,
-  secret: &str,
-) -> anyhow::Result<User> {
-  let user_id = auth_api_key_get_user_id(key, secret).await?;
-  check_enabled(&user_id).await
-}
-
-/// Api Key Clock skew tolerance in milliseconds (5 minutes for Api Keys)
-const API_KEY_CLOCK_SKEW_TOLERANCE_MS: i64 = 5 * 60 * 1000;
-
-pub async fn auth_api_key_get_user_id(
-  key: &str,
-  secret: &str,
-) -> anyhow::Result<String> {
-  let key = db_client()
-    .api_keys
-    .find_one(doc! { "key": key })
+) -> mogh_error::Result<User> {
+  authenticate_session(auth, ip, listener, require_user_enabled)
     .await
-    .context("Failed to query db")?
-    .context("Invalid user credentials")?;
-  // Apply clock skew tolerance.
-  // Token is invalid if expiration is less than (now - tolerance)
-  if key.expires != 0
-    && key.expires
-      < komodo_timestamp()
-        .saturating_sub(API_KEY_CLOCK_SKEW_TOLERANCE_MS)
-  {
-    return Err(anyhow!("Invalid user credentials"));
-  }
-  if bcrypt::verify(secret, &key.secret)
-    .map_err(|_| anyhow!("Invalid user credentials"))?
-  {
-    // secret matches
-    Ok(key.user_id)
-  } else {
-    // secret mismatch
-    Err(anyhow!("Invalid user credentials"))
-  }
+    .map(|(user, _)| user)
 }
 
-async fn check_enabled(user_id: &str) -> anyhow::Result<User> {
-  let user = get_user(user_id).await?;
-  if user.enabled {
-    Ok(user)
-  } else {
-    Err(anyhow!("Invalid user credentials"))
+/// [authenticate_user], also giving the credential, for connections
+/// which outlive the request and check it again
+/// ([check_credential][crate::auth::check_credential]).
+///
+/// The signed request of a disabled user enrolls no signing key
+/// (`SignedBy::enroll_nothing`), also where the route answers it
+/// (`/user`): otherwise whoever holds the Ed25519 key of a disabled
+/// user's signing key enrolls it with a post-quantum key of their
+/// own, ahead of the day the user is enabled again.
+pub async fn authenticate_session(
+  auth: RequestAuthentication,
+  ip: IpAddr,
+  listener: ApiListener,
+  require_user_enabled: bool,
+) -> mogh_error::Result<(User, Credential)> {
+  // The signer of a signed request: its clones are one request, so
+  // what is marked here, the request's acceptance reads.
+  let signed_by = match &auth {
+    RequestAuthentication::PublicKey(signed_by) => {
+      Some(signed_by.clone())
+    }
+    _ => None,
+  };
+  let credential = resolve_credential(auth, ip, listener).await?;
+  let user = match &credential {
+    Credential::Session { id, session } => {
+      let user = get_credential_user(id).await?;
+      session::check(&user, Some(session))?;
+      user
+    }
+    Credential::ApiKey { id, .. }
+    | Credential::SigningKey { id, .. } => {
+      get_credential_user(id).await?
+    }
+    // Only resolved on the Action listener.
+    Credential::Action { .. } => action_user().to_owned(),
+  };
+  if !user.enabled
+    && let Some(signed_by) = &signed_by
+  {
+    signed_by.enroll_nothing();
   }
+  if require_user_enabled && !user.enabled {
+    return Err(user_not_enabled());
+  }
+  Ok((user, credential))
 }

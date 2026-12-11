@@ -13,7 +13,8 @@ export default function SwarmTask() {
     id: string;
     task: string;
   };
-  const _task = decodeURIComponent(__task);
+  // React Router decodes params: decoding again threw on a "%".
+  const _task = __task;
   const swarm = useSwarm(swarmId);
   const {
     data: tasks,

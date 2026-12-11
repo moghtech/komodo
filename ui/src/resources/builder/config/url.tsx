@@ -1,20 +1,26 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import {
+  useRead,
+  useWrite,
+  useLocalDraft,
+  useConfigCanWrite,
+} from "@/lib/hooks";
 import { Config } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 
 export default function UrlBuilderConfig({ id }: { id: string }) {
-  const { canWrite } = usePermissions({ type: "Builder", id });
+  const canWrite = useConfigCanWrite({ type: "Builder", id });
   const config = useRead("GetBuilder", { builder: id }).data?.config;
 
-  const [update, setUpdate] = useLocalStorage<Partial<Types.UrlBuilderConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.UrlBuilderConfig>>({
     key: `url-builder-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateBuilder");
 
   if (!config) return null;
 
+  // `canWrite` includes `ui_write_disabled` (also for admins).
   const disabled = !canWrite;
   const params = config.params as Types.UrlBuilderConfig;
   const address = update.address ?? params.address;
@@ -48,7 +54,7 @@ export default function UrlBuilderConfig({ id }: { id: string }) {
               periphery_public_key: {
                 label: "Periphery Public Key",
                 description:
-                  "If provided, the associated private key must be set as Periphery 'private_key'. For Periphery -> Core connection, either this or using 'periphery_public_key' in Core config is required for Periphery to be able to connect.",
+                  "If provided, the associated private key must be set as Periphery 'private_key'. For Periphery -> Core connection, either this or using 'periphery_public_keys' in Core config is required for Periphery to be able to connect.",
                 placeholder: "custom-public-key",
               },
               insecure_tls: {

@@ -18,10 +18,7 @@ export default function ServerSystemInfo({
     { server: id },
     { enabled: isServerAvailable },
   ).data;
-  const diskTotal = stats?.disks.reduce(
-    (acc, curr) => (acc += curr.total_gb),
-    0,
-  );
+  const diskTotal = stats?.disks.reduce((acc, curr) => acc + curr.total_gb, 0);
   return (
     <Section title="System Info" icon={<ICONS.Info size="1.3rem" />}>
       <DataTable

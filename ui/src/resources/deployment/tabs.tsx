@@ -1,34 +1,31 @@
+import TabsView, { ViewTab } from "@/components/tabs-view";
 import { usePermissions, useRead } from "@/lib/hooks";
-import { useLocalStorage } from "@mantine/hooks";
-import { useServer } from "../server";
+import { useContainerTerminalsDisabled } from "../server/hooks";
 import { useDeployment } from ".";
 import { Types } from "komodo_client";
 import { ReactNode, useMemo } from "react";
-import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
-import { Tabs } from "@mantine/core";
 import { deploymentStateIntention } from "@/lib/color";
+import { deploymentIsUp } from "@/lib/utils";
 import DeploymentConfig from "./config";
 import LogSection from "@/components/log-section";
 import TerminalSection from "@/components/terminal/section";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { Section } from "mogh_ui";
 import DeploymentTasksSection from "./tasks";
+import { useSwarmTasksTab } from "@/components/swarm/service-tasks-section";
 
 type DeploymentTabsView = "Config" | "Tasks" | "Log" | "Inspect" | "Terminals";
 
 export default function DeploymentTabs({ id }: { id: string }) {
-  const [_view, setView] = useLocalStorage<DeploymentTabsView>({
-    key: `deployment-${id}-tab-v2`,
-    defaultValue: "Config",
-  });
   const info = useDeployment(id)?.info;
   const { specificLogs, specificInspect, specificTerminal } = usePermissions({
     type: "Deployment",
     id,
   });
-  const containerTerminalsDisabled =
-    useServer(info?.server_id)?.info.container_terminals_disabled ?? false;
+  const containerTerminalsDisabled = useContainerTerminalsDisabled(
+    info?.server_id,
+  );
   const state = info?.state;
 
   const downOrUnknown =
@@ -36,61 +33,21 @@ export default function DeploymentTabs({ id }: { id: string }) {
     state === Types.DeploymentState.Unknown ||
     state === Types.DeploymentState.NotDeployed;
 
+  // The tasks are Swarm reads: Read on the Deployment isn't enough.
+  const tasksTab = useSwarmTasksTab({
+    swarmId: info?.swarm_id,
+    onSwarm: !!info?.swarm_id,
+    down: downOrUnknown,
+  });
+
   const logsDisabled = !specificLogs || downOrUnknown;
   const inspectDisabled = !specificInspect || downOrUnknown;
 
   const terminalDisabled =
     !specificTerminal ||
     containerTerminalsDisabled ||
-    state !== Types.DeploymentState.Running ||
+    !deploymentIsUp(state) ||
     !!info?.swarm_id;
-
-  const view =
-    (logsDisabled && _view === "Log") ||
-    ((downOrUnknown || !info?.swarm_id) && _view === "Tasks") ||
-    (inspectDisabled && _view === "Inspect") ||
-    (terminalDisabled && _view === "Terminals")
-      ? "Config"
-      : _view;
-
-  const tabs = useMemo<TabNoContent[]>(
-    () => [
-      {
-        value: "Config",
-        icon: ICONS.Config,
-      },
-      {
-        value: "Tasks",
-        icon: ICONS.SwarmTask,
-        disabled: downOrUnknown,
-        hidden: !info?.swarm_id,
-      },
-      {
-        value: "Log",
-        icon: ICONS.Log,
-        disabled: logsDisabled,
-      },
-      {
-        value: "Inspect",
-        icon: ICONS.Inspect,
-        disabled: inspectDisabled,
-      },
-      {
-        value: "Terminals",
-        icon: ICONS.Terminal,
-        disabled: terminalDisabled,
-      },
-    ],
-    [logsDisabled, inspectDisabled, terminalDisabled, info?.swarm_id],
-  );
-
-  const Selector = (
-    <MobileFriendlyTabsSelector
-      tabs={tabs}
-      value={view}
-      onValueChange={setView as any}
-    />
-  );
 
   const target: Types.TerminalTarget = useMemo(
     () => ({
@@ -102,37 +59,56 @@ export default function DeploymentTabs({ id }: { id: string }) {
     [id],
   );
 
-  let View = Selector;
-  switch (view) {
-    case "Config":
-      View = <DeploymentConfig id={id} titleOther={Selector} />;
-      break;
-    case "Tasks":
-      View = <DeploymentTasksSection deploymentId={id} titleOther={Selector} />;
-      break;
-    case "Log":
-      View = (
+  const tabs: ViewTab<DeploymentTabsView>[] = [
+    {
+      value: "Config",
+      icon: ICONS.Config,
+      render: (selector) => <DeploymentConfig id={id} titleOther={selector} />,
+    },
+    {
+      value: "Tasks",
+      icon: ICONS.SwarmTask,
+      ...tasksTab,
+      render: (selector) => (
+        <DeploymentTasksSection deploymentId={id} titleOther={selector} />
+      ),
+    },
+    {
+      value: "Log",
+      icon: ICONS.Log,
+      disabled: logsDisabled,
+      render: (selector) => (
         <LogSection
           target={{ type: "Deployment", deploymentId: id }}
-          titleOther={Selector}
+          titleOther={selector}
         />
-      );
-      break;
-    case "Inspect":
-      View = <InspectDeploymentContainer id={id} titleOther={Selector} />;
-      break;
-    case "Terminals":
-      View = <TerminalSection target={target} titleOther={Selector} />;
-      break;
-  }
+      ),
+    },
+    {
+      value: "Inspect",
+      icon: ICONS.Inspect,
+      disabled: inspectDisabled,
+      render: (selector) => (
+        <InspectDeploymentContainer id={id} titleOther={selector} />
+      ),
+    },
+    {
+      value: "Terminals",
+      icon: ICONS.Terminal,
+      disabled: terminalDisabled,
+      render: (selector) => (
+        <TerminalSection target={target} titleOther={selector} />
+      ),
+    },
+  ];
 
   return (
-    <Tabs
+    <TabsView
+      kind="deployment"
+      tabs={tabs}
+      fallback="Config"
       color={deploymentStateIntention(state, info?.update_available)}
-      value={view}
-    >
-      {View}
-    </Tabs>
+    />
   );
 }
 

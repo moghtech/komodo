@@ -26,12 +26,7 @@ export function useUserTargetPermissions(userTarget: Types.UserTarget) {
       );
     }
     return permissions;
-  }, [
-    userTarget,
-    allPermissions,
-    // Diff against resource arrays individually
-    ...Object.values(allResources),
-  ]);
+  }, [userTarget, allPermissions, allResources]);
 
   return {
     permissions,

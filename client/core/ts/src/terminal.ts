@@ -1,3 +1,7 @@
+import {
+  fetchResponseWithCredential,
+  type RequestError,
+} from "mogh_auth_client";
 import { ClientState, Types } from "./lib.js";
 import {
   ConnectTerminalQuery,
@@ -19,6 +23,26 @@ export type ExecuteCallbacks = {
   onFinish?: (code: string) => void | Promise<void>;
 };
 
+// ============== REQUEST ERRORS ==============
+// The client rejects with mogh_auth_client's `RequestError`: its
+// `status` is the http status, `1` when Core wasn't reached (network /
+// CORS failure, no answer in time, or a redirect, which a request with
+// a credential doesn't follow), and `0` when the client gave up
+// on its own (eg. polling an Update past the given deadline). `server`
+// is set when the error body is Core's own (not a proxy's page, nor an
+// auth gateway's `401` / `403` in front of Core).
+
+/** What the client rejects with when it gives up on its own (`status: 0`). */
+export function clientError(error: string, trace: string[] = []): RequestError {
+  return { status: 0, result: { error, trace } };
+}
+
+/**
+ * The line `execute_terminal_stream` ends with when the command
+ * finished, followed by its exit code: `__KOMODO_EXIT_CODE:0`.
+ */
+export const KOMODO_EXIT_CODE = "__KOMODO_EXIT_CODE:";
+
 export const terminal_methods = (url: string, state: ClientState) => {
   const connect_terminal = ({
     query: { target, terminal, init },
@@ -29,18 +53,23 @@ export const terminal_methods = (url: string, state: ClientState) => {
   }: {
     query: ConnectTerminalQuery;
   } & TerminalCallbacks) => {
+    if (state.sign) {
+      throw new Error(
+        "connect_terminal logs in with a jwt or an api key: a signing-key client runs commands with execute_terminal, over http",
+      );
+    }
     let url_query = connect_terminal_target_query(target);
     if (terminal) {
-      url_query += `&terminal=${terminal}`;
+      url_query += `&terminal=${encodeURIComponent(terminal)}`;
     }
     if (init?.command) {
-      url_query += `&init[command]=${init.command}`;
+      url_query += `&init[command]=${encodeURIComponent(init.command)}`;
     }
     if (init?.recreate) {
-      url_query += `&init[recreate]=${init.recreate}`;
+      url_query += `&init[recreate]=${encodeURIComponent(init.recreate)}`;
     }
     if (init?.mode) {
-      url_query += `&init[mode]=${init.mode}`;
+      url_query += `&init[mode]=${encodeURIComponent(init.mode)}`;
     }
     const ws = new WebSocket(
       url.replace("http", "ws") + "/ws/terminal?" + url_query,
@@ -101,79 +130,48 @@ export const terminal_methods = (url: string, state: ClientState) => {
   const execute_terminal_stream = (request: ExecuteTerminalBody) =>
     execute_stream("/terminal/execute", request);
 
-  const execute_stream = (path: string, request: any) =>
-    new Promise<AsyncIterable<string>>(async (res, rej) => {
-      try {
-        let response = await fetch(url + path, {
-          method: "POST",
-          body: JSON.stringify(request),
-          headers: {
-            ...(state.jwt
-              ? {
-                  authorization: state.jwt,
-                }
-              : state.key && state.secret
-                ? {
-                    "x-api-key": state.key,
-                    "x-api-secret": state.secret,
-                  }
-                : {}),
-            "content-type": "application/json",
+  const execute_stream = async (
+    path: string,
+    request: any,
+  ): Promise<AsyncIterable<string>> => {
+    // Sent and rejected like the other requests (the client's
+    // `request`): signed with a signing key, otherwise with the
+    // credential headers and `credentials: "include"`; it follows no
+    // redirect, whatever the credential.
+    const response = await fetchResponseWithCredential(
+      url + path,
+      {
+        method: "POST",
+        body: JSON.stringify(request),
+        headers: { "content-type": "application/json" },
+      },
+      state,
+    );
+    if (!response.body) {
+      throw {
+        status: response.status,
+        result: { error: "No response body", trace: [] },
+      } satisfies RequestError;
+    }
+    return response.body
+      .pipeThrough(new TextDecoderStream("utf-8"))
+      .pipeThrough(
+        new TransformStream<string, string>({
+          start(_controller) {
+            this.tail = "";
           },
-        });
-        if (response.status === 200) {
-          if (response.body) {
-            const stream = response.body
-              .pipeThrough(new TextDecoderStream("utf-8"))
-              .pipeThrough(
-                new TransformStream<string, string>({
-                  start(_controller) {
-                    this.tail = "";
-                  },
-                  transform(chunk, controller) {
-                    const data = this.tail + chunk; // prepend any carry‑over
-                    const parts = data.split(/\r?\n/); // split on CRLF or LF
-                    this.tail = parts.pop()!; // last item may be incomplete
-                    for (const line of parts) controller.enqueue(line);
-                  },
-                  flush(controller) {
-                    if (this.tail) controller.enqueue(this.tail); // final unterminated line
-                  },
-                } as Transformer<string, string> & { tail: string }),
-              );
-            res(stream);
-          } else {
-            rej({
-              status: response.status,
-              result: { error: "No response body", trace: [] },
-            });
-          }
-        } else {
-          try {
-            const result = await response.json();
-            rej({ status: response.status, result });
-          } catch (error) {
-            rej({
-              status: response.status,
-              result: {
-                error: "Failed to get response body",
-                trace: [JSON.stringify(error)],
-              },
-              error,
-            });
-          }
-        }
-      } catch (error) {
-        rej({
-          status: 1,
-          result: {
-            error: "Request failed with error",
-            trace: [JSON.stringify(error)],
+          transform(chunk, controller) {
+            const data = this.tail + chunk; // prepend any carry‑over
+            const parts = data.split(/\r?\n/); // split on CRLF or LF
+            this.tail = parts.pop()!; // last item may be incomplete
+            for (const line of parts) controller.enqueue(line);
           },
-          error,
-        });
-      }
-    });
+          flush(controller) {
+            if (this.tail) controller.enqueue(this.tail); // final unterminated line
+          },
+        } as Transformer<string, string> & { tail: string }),
+      );
+  };
 
   const execute_server_terminal = (
     {
@@ -402,22 +400,28 @@ export const terminal_methods = (url: string, state: ClientState) => {
   };
 };
 
+// Values are user provided (names may contain '&', '#', '+' etc.)
+// and must be encoded to survive the query string.
+const enc = encodeURIComponent;
 const connect_terminal_target_query = (target: TerminalTarget) => {
   const base = `target[type]=${target.type}&`;
   switch (target.type) {
     case "Server":
-      return base + `target[params][server]=${target.params.server}`;
+      return base + `target[params][server]=${enc(target.params.server ?? "")}`;
     case "Container":
       return (
         base +
-        `target[params][server]=${target.params.server}&target[params][container]=${target.params.container}`
+        `target[params][server]=${enc(target.params.server ?? "")}&target[params][container]=${enc(target.params.container ?? "")}`
       );
     case "Stack":
       return (
         base +
-        `target[params][stack]=${target.params.stack}&target[params][service]=${target.params.service}`
+        `target[params][stack]=${enc(target.params.stack ?? "")}&target[params][service]=${enc(target.params.service ?? "")}`
       );
     case "Deployment":
-      return base + `target[params][deployment]=${target.params.deployment}`;
+      return (
+        base +
+        `target[params][deployment]=${enc(target.params.deployment ?? "")}`
+      );
   }
 };

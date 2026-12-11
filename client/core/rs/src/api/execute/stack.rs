@@ -1,5 +1,4 @@
 use crate::entities::update::Update;
-use anyhow::Context;
 use clap::ArgAction::SetTrue;
 use clap::Parser;
 use mogh_resolver::Resolve;
@@ -42,7 +41,20 @@ pub struct DeployStack {
   pub services: Vec<String>,
   /// Override the default termination max time.
   /// Only used if the stack needs to be taken down first.
+  #[arg(long, short = 's')]
   pub stop_time: Option<i32>,
+  /// Override the Stack's `auto_pull` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long, short = 'p', num_args = 0..=1, default_missing_value = "true")]
+  pub auto_pull: Option<bool>,
+  /// Override the Stack's `force_recreate` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long, short = 'f', num_args = 0..=1, default_missing_value = "true")]
+  pub force_recreate: Option<bool>,
+  /// Override the Stack's `destroy_before_deploy` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long, short = 'd', num_args = 0..=1, default_missing_value = "true")]
+  pub destroy_before_deploy: Option<bool>,
 }
 
 //
@@ -54,7 +66,7 @@ pub struct DeployStack {
   description = "Deploys multiple Stacks in parallel that match pattern.",
   request_body(content = BatchDeployStack),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_deploy_stack() {}
@@ -86,6 +98,18 @@ pub struct BatchDeployStack {
   /// If empty, skips tag filtering.
   #[serde(default)]
   pub tags: Vec<String>,
+  /// Override the Stack's `auto_pull` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "auto-pull", num_args = 0..=1, default_missing_value = "true")]
+  pub auto_pull: Option<bool>,
+  /// Override the Stack's `force_recreate` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "force-recreate", num_args = 0..=1, default_missing_value = "true")]
+  pub force_recreate: Option<bool>,
+  /// Override the Stack's `destroy_before_deploy` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "destroy-before-deploy", num_args = 0..=1, default_missing_value = "true")]
+  pub destroy_before_deploy: Option<bool>,
 }
 
 //
@@ -120,6 +144,18 @@ pub struct DeployStackIfChanged {
   /// Override the default termination max time.
   /// Only used if the stack needs to be taken down first.
   pub stop_time: Option<i32>,
+  /// Override the Stack's `auto_pull` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "auto-pull", num_args = 0..=1, default_missing_value = "true")]
+  pub auto_pull: Option<bool>,
+  /// Override the Stack's `force_recreate` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "force-recreate", num_args = 0..=1, default_missing_value = "true")]
+  pub force_recreate: Option<bool>,
+  /// Override the Stack's `destroy_before_deploy` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "destroy-before-deploy", num_args = 0..=1, default_missing_value = "true")]
+  pub destroy_before_deploy: Option<bool>,
 }
 
 //
@@ -131,7 +167,7 @@ pub struct DeployStackIfChanged {
   description = "Deploys multiple Stacks if changed in parallel that match pattern.",
   request_body(content = BatchDeployStackIfChanged),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_deploy_stack_if_changed() {}
@@ -163,6 +199,80 @@ pub struct BatchDeployStackIfChanged {
   /// If empty, skips tag filtering.
   #[serde(default)]
   pub tags: Vec<String>,
+  /// Override the Stack's `auto_pull` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "auto-pull", num_args = 0..=1, default_missing_value = "true")]
+  pub auto_pull: Option<bool>,
+  /// Override the Stack's `force_recreate` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "force-recreate", num_args = 0..=1, default_missing_value = "true")]
+  pub force_recreate: Option<bool>,
+  /// Override the Stack's `destroy_before_deploy` for this run only.
+  /// If null, the Stack config is used.
+  #[arg(long = "destroy-before-deploy", num_args = 0..=1, default_missing_value = "true")]
+  pub destroy_before_deploy: Option<bool>,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/CancelStackDeploy",
+  description = "Cancels the deploy of the target stack.",
+  request_body(content = CancelStackDeploy),
+  responses(
+    (status = 200, description = "The update", body = Update),
+  ),
+)]
+pub fn cancel_stack_deploy() {}
+
+/// Cancels the deploy of the target stack
+/// ([DeployStack] / [DeployStackIfChanged]).
+/// Only does anything if the stack is `deploying` when called.
+/// Response: [Update]
+///
+/// The step the deploy is on is stopped: its processes get `SIGTERM`,
+/// and `SIGKILL` after 10 seconds if they still run. The steps after
+/// it don't run. Nothing is rolled back:
+/// - Cancelled during the pre deploy command, `docker compose build`
+///   or `pull`, the running services are left as they are.
+/// - Cancelled during `docker compose up`, services can be left
+///   down. Compose replaces the changed services one by one (stops
+///   and removes each old container) before it starts them: one it
+///   created or replaced but did not start yet is left with a new
+///   container which does not run, the one it was replacing with its
+///   old container stopped, and one it did not get to keeps its old
+///   container. Compose leaves the new container of the one it was
+///   replacing under a temporary name (`<id>_<container name>`),
+///   which the deploy removes, so that the next deploy brings the
+///   service up under its own name. With `destroy_before_deploy`,
+///   the services are down already when `docker compose up` starts.
+/// - Cancelled during the post deploy command, the services run the
+///   new version and are recorded as deployed. The deploy still ends
+///   as cancelled.
+/// - In Swarm mode, cancelled while the old stack is removed (with
+///   `destroy_before_deploy`, or when the project name changed), the
+///   stack is left removed.
+///
+/// The deploy's Update shows the steps which ran.
+///
+/// The Update of the cancel completes once the deploy is over (the
+/// stack can be deployed again), successful when it stopped the
+/// deploy. Needs Periphery v2.4.0 or newer on the Server: with an
+/// older one the cancel fails, and the deploy goes on.
+#[typeshare]
+#[derive(
+  Serialize, Deserialize, Debug, Clone, PartialEq, Resolve, Parser,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[empty_traits(KomodoExecuteRequest)]
+#[response(Update)]
+#[error(mogh_error::Error)]
+pub struct CancelStackDeploy {
+  /// Id or name
+  pub stack: String,
 }
 
 //
@@ -180,6 +290,9 @@ pub struct BatchDeployStackIfChanged {
 pub fn pull_stack() {}
 
 /// Pulls images for the target stack. `docker compose pull`. Response: [Update]
+///
+/// Passes `--ignore-buildable`, so services with a `build` section
+/// are skipped rather than failing the pull.
 #[typeshare]
 #[derive(
   Debug, Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,
@@ -207,7 +320,7 @@ pub struct PullStack {
   description = "Pulls multiple Stacks in parallel that match pattern.",
   request_body(content = BatchPullStack),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_pull_stack() {}
@@ -443,8 +556,10 @@ pub struct DestroyStack {
   pub services: Vec<String>,
   /// Pass `--remove-orphans`
   #[serde(default)]
+  #[arg(long, short = 'r')]
   pub remove_orphans: bool,
   /// Override the default termination max time.
+  #[arg(long, short = 's')]
   pub stop_time: Option<i32>,
 }
 
@@ -454,7 +569,7 @@ pub struct DestroyStack {
 #[utoipa::path(
   post,
   path = "/RunStackService",
-  description = "Runs a one-time command against a service using docker compose run.",
+  description = "Runs a one-time command against a service using docker compose run. Requires Execute on the Stack and Terminal permission.",
   request_body(content = RunStackService),
   responses(
     (status = 200, description = "The update", body = Update),
@@ -462,10 +577,12 @@ pub struct DestroyStack {
 )]
 pub fn run_stack_service() {}
 
-/// Runs a one-time command against a service using `docker compose run`. Response: [Update]
+/// Runs a one-time command against a service using `docker compose run`.
+/// Requires Execute on the Stack and Terminal permission.
+/// Response: [Update]
 #[typeshare]
 #[derive(
-  Debug, Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,
+  Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -493,7 +610,16 @@ pub struct RunStackService {
   #[arg(long = "service-ports", action = SetTrue)]
   pub service_ports: Option<bool>,
   /// Extra environment variables for the run
-  #[arg(long = "env", short = 'e', value_parser = env_parser)]
+  #[arg(
+    long = "env",
+    short = 'e',
+    value_name = "SOURCE|KEY=VALUE&...",
+    value_parser = RunEnvParser,
+    help = "Extra environment variables for the run: `-` reads KEY=VALUE lines \
+      (env file syntax) from stdin (typed hidden, or piped in), `file:/path/to/env` \
+      from a file. Inline as `KEY=VALUE&KEY2=VALUE2` only for values which are no \
+      secrets: the process list and the shell history show them"
+  )]
   pub env: Option<HashMap<String, String>>,
   /// Working directory inside the container
   #[arg(long = "workdir")]
@@ -509,8 +635,110 @@ pub struct RunStackService {
   pub pull: Option<bool>,
 }
 
-fn env_parser(args: &str) -> anyhow::Result<HashMap<String, String>> {
-  serde_qs::from_str(args).context("Failed to parse env")
+/// The key under which the `--env` argument (km) keeps a source, `-`
+/// or `file:/path/to/env`, in `env`, until the caller replaced it
+/// with the entries it read there ([RunStackService::env_source]):
+/// the secret values are read like every other secret of km, never
+/// taken from its command line. No variable has an empty name, so a
+/// request sent with the source still in it is refused by Periphery
+/// rather than run with it.
+pub const RUN_ENV_SOURCE_KEY: &str = "";
+
+impl RunStackService {
+  /// Where `--env` said to read the run env from (`-` or
+  /// `file:/path/to/env`, see [RUN_ENV_SOURCE_KEY]). The caller reads
+  /// the KEY=VALUE lines there and sets `env` to them before sending
+  /// the request. None for an env given inline, or none.
+  pub fn env_source(&self) -> Option<&str> {
+    let env = self.env.as_ref()?;
+    if env.len() != 1 {
+      return None;
+    }
+    env.get(RUN_ENV_SOURCE_KEY).map(String::as_str)
+  }
+}
+
+/// The `--env` value parser: `-` and `file:/path/to/env` are kept as
+/// the source to read the env from ([RunStackService::env_source]),
+/// anything else is the inline form, `KEY=VALUE&KEY2=VALUE2`. An
+/// inline value which doesn't parse is an error which doesn't repeat
+/// it (clap's own would quote the value, which may hold a secret).
+#[derive(Clone)]
+struct RunEnvParser;
+
+impl clap::builder::TypedValueParser for RunEnvParser {
+  type Value = HashMap<String, String>;
+
+  fn parse_ref(
+    &self,
+    cmd: &clap::Command,
+    _: Option<&clap::Arg>,
+    value: &std::ffi::OsStr,
+  ) -> Result<Self::Value, clap::Error> {
+    let invalid = |problem: &str| {
+      clap::Error::raw(
+        clap::error::ErrorKind::InvalidValue,
+        format!(
+          "Invalid value for '--env' (left out here, it may hold a secret): {problem}\n"
+        ),
+      )
+      .with_cmd(cmd)
+    };
+    let value = value.to_str().ok_or_else(|| invalid("not UTF-8"))?;
+    if value == "-" || value.starts_with("file:") {
+      return Ok(HashMap::from([(
+        RUN_ENV_SOURCE_KEY.to_string(),
+        value.to_string(),
+      )]));
+    }
+    serde_qs::from_str(value).map_err(|_| {
+      invalid(
+        "expected `-` or `file:/path/to/env` to read KEY=VALUE lines, \
+        or KEY=VALUE pairs joined by '&'",
+      )
+    })
+  }
+}
+
+/// Shows the `env` keys only: the values may be secrets, and the
+/// request is recorded in tracing spans and logs (eg. as a stage of
+/// a Procedure).
+impl std::fmt::Debug for RunStackService {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let RunStackService {
+      stack,
+      service,
+      command,
+      no_tty,
+      no_deps,
+      detach,
+      service_ports,
+      env,
+      workdir,
+      user,
+      entrypoint,
+      pull,
+    } = self;
+    let env_keys = env.as_ref().map(|env| {
+      let mut keys = env.keys().collect::<Vec<_>>();
+      keys.sort();
+      keys
+    });
+    f.debug_struct("RunStackService")
+      .field("stack", stack)
+      .field("service", service)
+      .field("command", command)
+      .field("no_tty", no_tty)
+      .field("no_deps", no_deps)
+      .field("detach", detach)
+      .field("service_ports", service_ports)
+      .field("env (keys)", &env_keys)
+      .field("workdir", workdir)
+      .field("user", user)
+      .field("entrypoint", entrypoint)
+      .field("pull", pull)
+      .finish()
+  }
 }
 
 //
@@ -522,7 +750,7 @@ fn env_parser(args: &str) -> anyhow::Result<HashMap<String, String>> {
   description = "Destroys multiple Stacks in parallel that match pattern.",
   request_body(content = BatchDestroyStack),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_destroy_stack() {}
@@ -554,4 +782,87 @@ pub struct BatchDestroyStack {
   /// If empty, skips tag filtering.
   #[serde(default)]
   pub tags: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn run_stack_service_debug_leaves_out_env_values() {
+    let request: RunStackService =
+      serde_json::from_value(serde_json::json!({
+        "stack": "app",
+        "service": "migrate",
+        "env": { "DB_PASSWORD": "s3cret" }
+      }))
+      .unwrap();
+    // Also as a Procedure stage.
+    for debug in [
+      format!("{request:?}"),
+      format!(
+        "{:?}",
+        super::super::Execution::RunStackService(request)
+      ),
+    ] {
+      assert!(debug.contains("DB_PASSWORD"), "{debug}");
+      assert!(!debug.contains("s3cret"), "{debug}");
+    }
+  }
+
+  fn parse_env(
+    env: &str,
+  ) -> Result<Option<HashMap<String, String>>, clap::Error> {
+    #[derive(Parser)]
+    struct Cli {
+      #[command(flatten)]
+      run: RunStackService,
+    }
+    Cli::try_parse_from(["run", "app", "migrate", "--env", env])
+      .map(|cli| cli.run.env)
+  }
+
+  /// `--env` takes a source to read the env from (secret values),
+  /// or the values inline (no secrets).
+  #[test]
+  fn run_env_comes_from_a_source_or_inline() {
+    for source in ["-", "file:/run/secrets/env"] {
+      let env = parse_env(source).unwrap();
+      let run = RunStackService {
+        stack: String::from("app"),
+        service: String::from("migrate"),
+        command: None,
+        no_tty: None,
+        no_deps: None,
+        detach: None,
+        service_ports: None,
+        env,
+        workdir: None,
+        user: None,
+        entrypoint: None,
+        pull: None,
+      };
+      assert_eq!(run.env_source(), Some(source));
+    }
+    let inline = parse_env("LOG_LEVEL=debug&MODE=test").unwrap();
+    assert_eq!(
+      inline,
+      Some(HashMap::from([
+        (String::from("LOG_LEVEL"), String::from("debug")),
+        (String::from("MODE"), String::from("test")),
+      ]))
+    );
+  }
+
+  /// An inline value which doesn't parse isn't repeated in the
+  /// error (clap's own errors quote the value).
+  #[test]
+  fn invalid_run_env_is_not_echoed() {
+    let e = parse_env("DB_PASSWORD=hunter2&DB_PASSWORD[x]=1")
+      .unwrap_err()
+      .to_string();
+    assert!(e.contains("--env"), "{e}");
+    assert!(e.contains("file:"), "{e}");
+    assert!(!e.contains("hunter2"), "{e}");
+  }
 }

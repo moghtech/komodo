@@ -1,9 +1,18 @@
 import { fmtVersion } from "@/lib/formatting";
 import { useRead } from "@/lib/hooks";
-import { useWebsocketMessages } from "@/lib/socket";
-import { updateLogToHtml, versionIsNone } from "@/lib/utils";
+import { versionIsNone } from "@/lib/utils";
+import UpdateLog from "@/components/update-log";
 import { ResourceComponents, UsableResource } from "@/resources";
-import { ActionIcon, Code, Drawer, Group, Stack, Text } from "@mantine/core";
+import {
+  ActionIcon,
+  Button,
+  Code,
+  Drawer,
+  Group,
+  Stack,
+  Text,
+} from "@mantine/core";
+import ErrorBoundary from "@/components/error-boundary";
 import UserAvatar from "@/components/user-avatar";
 import { ICONS } from "@/lib/icons";
 import { Clock, Link2, SquarePen } from "lucide-react";
@@ -42,10 +51,11 @@ export default function UpdateDetails({
   // https://github.com/remix-run/react-router/discussions/9788#discussioncomment-4604278
   const navTo = (useLocation().key === "default" ? "/" : -1) as To;
   const nav = useNavigate();
+  const onClose = __updateId ? () => nav(navTo) : close;
   return (
     <Drawer
       opened={!!updateId}
-      onClose={__updateId ? () => nav(navTo) : close}
+      onClose={onClose}
       styles={{
         content: {
           flex: "none",
@@ -56,18 +66,44 @@ export default function UpdateDetails({
       }}
       withCloseButton={false}
     >
-      {updateId && <UpdateDetailsContent id={updateId} />}
+      {/* The drawer is mounted outside the page's boundary: an
+          update failing to render must not unmount the app. */}
+      {updateId && (
+        <ErrorBoundary
+          label="this update"
+          resetKey={updateId}
+          actions={
+            <Button variant="outline" onClick={onClose}>
+              Close
+            </Button>
+          }
+        >
+          <UpdateDetailsContent
+            id={updateId}
+            close={onClose}
+            // On the standalone page the link navigates on its own,
+            // in drawer mode the drawer must be dismissed as well.
+            onNavigate={__updateId ? undefined : close}
+          />
+        </ErrorBoundary>
+      )}
     </Drawer>
   );
 }
 
-export function UpdateDetailsContent({ id }: { id: string }) {
-  const { close } = useUpdateDetails();
-  const { data: update, refetch } = useRead("GetUpdate", { id });
-  // Listen for updates on the update id and refetch
-  useWebsocketMessages("update-details", (update) => {
-    if (update.id === id) refetch();
-  });
+export function UpdateDetailsContent({
+  id,
+  close: __close,
+  onNavigate,
+}: {
+  id: string;
+  close?: () => void;
+  onNavigate?: () => void;
+}) {
+  const { close: _close } = useUpdateDetails();
+  const close = __close ?? _close;
+  // Each message about this Update invalidates it (lib/socket.tsx).
+  const { data: update } = useRead("GetUpdate", { id });
 
   const enableFancyToml = useRead("GetCoreInfo", {}).data?.enable_fancy_toml;
 
@@ -87,6 +123,12 @@ export function UpdateDetailsContent({ id }: { id: string }) {
         <Text fz="h2">
           {fmtUpperCamelcase(update.operation)}{" "}
           {!versionIsNone(update.version) && fmtVersion(update.version)}
+          {update.no_op && (
+            <Text span c="dimmed" fz="h4">
+              {" "}
+              no-op
+            </Text>
+          )}
         </Text>
         <ActionIcon size="lg" variant="filled" color="red" onClick={close}>
           <ICONS.Clear size="1.3rem" />
@@ -103,7 +145,7 @@ export function UpdateDetailsContent({ id }: { id: string }) {
             <ResourceLink
               type={update.target.type as UsableResource}
               id={update.target.id}
-              onClick={close}
+              onClick={onNavigate}
               fz="md"
             />
           ) : (
@@ -196,29 +238,13 @@ export function UpdateDetailsContent({ id }: { id: string }) {
             {log.stdout && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stdout</Text>
-                <Code
-                  component="pre"
-                  fz="sm"
-                  mah={500}
-                  dangerouslySetInnerHTML={{
-                    __html: updateLogToHtml(log.stdout),
-                  }}
-                  style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-                />
+                <UpdateLog log={log.stdout} />
               </Stack>
             )}
             {log.stderr && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stderr</Text>
-                <Code
-                  component="pre"
-                  fz="sm"
-                  mah={500}
-                  dangerouslySetInnerHTML={{
-                    __html: updateLogToHtml(log.stderr),
-                  }}
-                  style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-                />
+                <UpdateLog log={log.stderr} />
               </Stack>
             )}
           </Section>

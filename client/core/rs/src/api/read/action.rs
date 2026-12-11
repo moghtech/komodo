@@ -51,7 +51,7 @@ pub type GetActionResponse = Action;
   description = "List actions matching optional query.",
   request_body(content = ListActions),
   responses(
-    (status = 200, description = "The list of actions", body = ListActionsResponse),
+    (status = 200, description = "The list of actions", body = [crate::entities::action::ActionListItemSchema]),
   ),
 )]
 pub fn list_actions() {}
@@ -66,6 +66,10 @@ pub fn list_actions() {}
 pub struct ListActions {
   /// optional structured query to filter actions.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::action::ActionQuerySchema)
+  )]
   pub query: ActionQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -75,7 +79,7 @@ pub struct ListActions {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -106,7 +110,7 @@ pub type ListActionsResponse = Vec<ActionListItem>;
   description = "List actions matching optional query.",
   request_body(content = ListFullActions),
   responses(
-    (status = 200, description = "The list of actions", body = ListFullActionsResponse),
+    (status = 200, description = "The list of actions", body = [crate::entities::action::ActionSchema]),
   ),
 )]
 pub fn list_full_actions() {}
@@ -121,6 +125,10 @@ pub fn list_full_actions() {}
 pub struct ListFullActions {
   /// optional structured query to filter actions.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::action::ActionQuerySchema)
+  )]
   pub query: ActionQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -130,7 +138,7 @@ pub struct ListFullActions {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///

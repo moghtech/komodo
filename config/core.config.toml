@@ -12,9 +12,35 @@
 ## This file is bundled into the official image, `ghcr.io/moghtech/komodo-core`,
 ## as the default config at `/config/.default.config.toml`.
 ## Komodo Core can start with no external config file mounted.
+## A config file mounted to `/config/config.toml` is merged over it.
+## (Fields with an older name, like `[mongo]` for `[database]`, are left commented
+## out here, so a mounted file can use either name. A field given by both of its
+## names in the merged config fails to parse.)
 
-## Most fields can also be configured using environment variables.
-## Environment variables will override values set in this file.
+## Most fields can also be configured using environment variables, named on the field's
+## `Env:` line. Environment variables will override values set in this file.
+## Every variable can also be given as a file holding its value (eg. a docker secret):
+## KOMODO_TITLE_FILE=/run/secrets/title for KOMODO_TITLE. The file wins over the variable.
+## Except the key files: KOMODO_PRIVATE_KEY_FILE, KOMODO_ENCRYPTION_KEY_FILE and
+## KOMODO_LAST_ENCRYPTION_KEY_FILE name the key file itself (`file:<path>`), which Core
+## reads, creates when missing, and rotates. A key file under /run/secrets/ isn't rotated.
+## A blank variable (empty, or only spaces or commas) counts as not set: the value of
+## the config file stays. Only the security header variables (KOMODO_X_FRAME_OPTIONS, ...)
+## can be set empty, which leaves the header out.
+## Lists are comma separated, eg. KOMODO_OIDC_ALLOWED_GROUPS="users, admins".
+## Spaces around the entries are trimmed, and empty entries dropped.
+## A value which doesn't parse stops Core, with an error naming the variable (never the value).
+
+## Values in config files can read environment variables with `${VARIABLE}`.
+
+## Core reads the config files at KOMODO_CONFIG_PATHS (default: /config),
+## files or directories. In a directory, it loads the files whose whole name matches
+## one of KOMODO_CONFIG_KEYWORDS (default: `*config.*`), in name order,
+## later ones overriding earlier ones. A config file which can't be read,
+## or doesn't parse, stops Core from starting.
+## A path can also be a `cicada://` source, to load the file from Cicada:
+## https://docs.mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada
+## Docs: https://komo.do/docs/setup/advanced#config-files
 
 ## Can also use JSON or YAML if preferred. You can convert here:
 ##   - YAML: https://it-tools.tech/toml-to-yaml
@@ -27,9 +53,21 @@ title = "Komodo"
 
 ## This should be the url used to access Komodo in browser, potentially behind DNS.
 ## Eg https://komodo.example.com or http://12.34.56.78:9120. This should match the address configured in your Oauth app.
+## The scheme must match too: with an https host, the login session cookie is 'Secure',
+## which browsers drop over plain http, so logins with 2FA, passkeys or external
+## providers fail when users open Komodo at an http url.
 ## Env: KOMODO_HOST
-## Required, no default.
+## Default: https://komodo.example.com, a placeholder: set your own.
+## Core logs a warning at startup while it is the placeholder.
 host = "https://komodo.example.com"
+
+## Any other addresses Core is reached at, eg. the address inside
+## the docker network. A request signed with a signing key is only
+## accepted if the host it was signed for matches the `host` or one
+## of the `extra_hosts`.
+## Env: KOMODO_EXTRA_HOSTS
+## Default: []
+extra_hosts = []
 
 ## The port the core system will run on.
 ## Env: KOMODO_PORT
@@ -42,14 +80,79 @@ port = 9120
 ## Default: [::]
 bind_ip = "[::]"
 
+## Which connecting peers are trusted to set the real client ip through
+## the `X-Forwarded-For` / `X-Real-IP` headers, ie the reverse proxies in front of Core.
+## The client ip is used for auth rate limiting and api key CIDR whitelists.
+## A trusted proxy's `X-Forwarded-Host` / `X-Forwarded-Proto` also name the host which
+## Periphery logins (Periphery -> Core) bind their handshake to; from any other peer
+## Core binds the `Host` header. A proxy which isn't trusted must pass `Host` through.
+## Every trusted proxy must append to (or overwrite) X-Forwarded-For, not only set
+## X-Real-IP (only read without X-Forwarded-For): otherwise clients can choose their ip.
+##  - List of CIDR ranges / ips, where the keyword "private" expands to the private ranges.
+##    Also accepts "all" or "none", covered below.
+##  - Empty (default): trust loopback and private ranges (RFC 1918 / ULA),
+##    which covers a reverse proxy on the same host, container, or private network.
+##    It also trusts other peers on those ranges, like the docker userland proxy
+##    (published ports), rootless networking or VPN peers: use ["none"] without a
+##    proxy, or list the proxy ips, if those can reach Core directly.
+##  - ["all"]: trust the headers from any peer. Only safe when Core is unreachable except through the proxy.
+##  - ["none"]: never trust the headers, always use the socket peer ip.
+## Example: trusted_proxies = ["private", "203.0.113.10"]
+## Env: KOMODO_TRUSTED_PROXIES (comma separated)
+## Default: empty
+trusted_proxies = []
+
 ## Default private key to use with Noise handshake to authenticate with Periphery agents.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Core will generate and write new key to the path.
+## KOMODO_PRIVATE_KEY_FILE=/path/to/file is the same as KOMODO_PRIVATE_KEY=file:/path/to/file.
+## RotateCoreKeys writes beside the file (`.next`, `.old`), so its directory must be
+## writable for a rotation (a read-only mounted secret loads, but can't be rotated).
+## A key given inline must be PKCS#8, PEM or base64 DER as `km key gen` /
+## `openssl genpkey -algorithm X25519` write it, or exactly 32 raw bytes: a shorter value
+## would make a guessable key, and stops Core. A key file holds PEM or base64 DER, or
+## exactly 32 raw bytes (one trailing line break allowed). A KOMODO_PRIVATE_KEY_FILE
+## holding a shorter raw value (before v2.4 it was trimmed and zero padded) stops Core.
+## At startup, Core adds a post-quantum key to a key file which has none (the public key stays).
+## Docs: https://komo.do/docs/setup/connect-servers#post-quantum-authentication
 ## Env: KOMODO_PRIVATE_KEY or KOMODO_PRIVATE_KEY_FILE
 ## Default: file:/config/keys/core.key
 private_key = "file:/config/keys/core.key"
 
-## Default accepted public key to allow Periphery to connect.
+## The key used to encrypt the secrets Komodo stores on the database:
+## secret Variables, git provider / image registry account tokens,
+## 2FA credentials, login provider client secrets, webhook secrets,
+## alerter endpoints, the file contents cached on Stacks, Builds and
+## Resource Syncs, and the environments, secret args and file
+## contents written in the UI.
+## A 32 byte key, base64 encoded. Generate one with
+## `km encryption-key generate` or `openssl rand -base64 32`.
+## If using `file:/path/to/file` and the file doesn't exist yet,
+## Core will generate and write a new key to the path.
+## This is refused if the database already holds values encrypted with another key.
+##
+## With `file:/path/to/file`, admins can rotate the key while Core runs
+## with the `RotateEncryptionKey` execution. The previous key is kept
+## at `/path/to/file.old`. The file's directory must be writable.
+##
+## WARNING. The encrypted values can't be recovered without this key.
+## Back it up separately from the database backups.
+## Docs: https://komo.do/docs/configuration/encryption
+##
+## Env: KOMODO_ENCRYPTION_KEY or KOMODO_ENCRYPTION_KEY_FILE
+## Default: file:/config/keys/encryption.key
+encryption_key = "file:/config/keys/encryption.key"
+
+## Only used to rotate the encryption key through the config
+## (for any key, eg. one given directly). Set the previous key here,
+## and the new key as `encryption_key`. On startup, all values still
+## encrypted with this key are re-encrypted with `encryption_key`,
+## after which this can be removed.
+## Env: KOMODO_LAST_ENCRYPTION_KEY or KOMODO_LAST_ENCRYPTION_KEY_FILE
+## Default: None
+# last_encryption_key = "file:/config/keys/encryption.old.key"
+
+## Default accepted public keys to allow Periphery to connect.
 ## If not provided, Periphery -> Core connected Servers must
 ## configure accepted public keys individually.
 ##
@@ -57,14 +160,11 @@ private_key = "file:/config/keys/core.key"
 ##
 ## Note: If used, the public key can still be overridden on individual Servers / Builders
 ##
-## Env: KOMODO_PERIPHERY_PUBLIC_KEY
+## A key followed by `.<fingerprint>` (as Periphery logs it from v2.4) also requires its post-quantum key.
+## Docs: https://komo.do/docs/setup/connect-servers#post-quantum-authentication
+## Env: KOMODO_PERIPHERY_PUBLIC_KEYS (comma separated; the older KOMODO_PERIPHERY_PUBLIC_KEY works too)
 ## Default: None
-# periphery_public_key = "file:/config/keys/periphery.pub"
-
-## Deprecated. Legacy v1 compatibility.
-## Users should upgrade to private / public key authentication.
-## Env: KOMODO_PASSKEY
-# passkey = "default-passkey"
+# periphery_public_keys = ["file:/config/keys/periphery.pub"]
 
 ## Give the first server a custom name.
 ## If this is set but 'first_server_address' is not,
@@ -103,6 +203,12 @@ disable_confirm_dialog = false
 ## Default: false
 disable_websocket_reconnect = false
 
+## Enables the fancier TOML syntax highlighting in the UI,
+## eg. for exported TOML and Resource Sync contents.
+## Env: KOMODO_ENABLE_FANCY_TOML
+## Default: false
+enable_fancy_toml = false
+
 
 ## Disable init system resource creation on fresh Komodo launch.
 ## These include the 'Backup Core Database' and 'Global Auto Update' procedures.
@@ -128,11 +234,39 @@ repo_directory = "/repo-cache"
 ## Default: /action-cache
 action_directory = "/action-cache"
 
+## The address of Komodo Core's Action listener.
+## Core refuses to start with an address which isn't loopback.
+## Env: KOMODO_ACTION_LISTEN_ADDRESS
+## Default: 127.0.0.1:0
+action_listen_address = "127.0.0.1:0"
+
+## The directory of the built UI which Core serves (inside the container).
+## There shouldn't be a need to change this.
+## Env: KOMODO_UI_PATH
+## Default: /app/ui
+ui_path = "/app/ui"
+
+## The UI's `index.html` is served with `Cache-Control: no-cache`, so browsers
+## revalidate it, with its content hash (computed on startup) as ETag.
+## Enable this to serve it without the ETag, eg. when the files at `ui_path`
+## change without a Core restart.
+## Env: KOMODO_UI_INDEX_FORCE_NO_CACHE
+## Default: false
+ui_index_force_no_cache = false
+
 ## Interface to use as default route in multi-NIC environments.
 ## Env: KOMODO_INTERNET_INTERFACE
 ## Example: "eth1"
 ## Optional, no default.
 internet_interface = ""
+
+## The time zone (TZ identifier) of schedules and maintenance windows
+## which don't set their own, eg. "America/New_York".
+## https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
+## Env: KOMODO_TIMEZONE, else TZ. Either one overrides this field
+## (the bundled core.env sets TZ).
+## Default: empty, the local time zone of Core's host / container.
+# timezone = "America/New_York"
 
 ################
 # AUTH / LOGIN #
@@ -142,29 +276,62 @@ internet_interface = ""
 ## The password will be hashed and stored in the db for login comparison.
 ##
 ## NOTE:
-## Komodo has no API to recover account logins, but if this happens you can doctor the database using Mongo Compass.
-## Create a new Komodo user (Sign Up button), login to the database with Compass, note down your old users username and _id.
-## Then delete the old user, and update the new user to have the same username and _id. 
-## Make sure to set `enabled: true` and maybe `admin: true` on the new user as well, while using Compass.
+## To recover a login, run `km` with the database config (eg. `docker exec -it komodo-core-1 km ...` in the Core container):
+## `km set user <username> password` sets a new password (asked for, hidden), `km set user <username> clear2fa`
+## removes the user's 2FA methods, and `km set user <username> super-admin` makes them a super admin.
 ##
 ## Env: KOMODO_LOCAL_AUTH
 ## Default: false
 local_auth = false
 
-## Configure a minimum password length.
+## Configure a minimum password length, for new passwords
+## (existing ones still log in). Also applies to `init_admin_password`.
 ## Env: KOMODO_MIN_PASSWORD_LENGTH
-## Default: 1
-min_password_length = 1
+## Default: 8
+min_password_length = 8
 
 ## Initialize the first admin user when starting up Komodo for the first time.
+## Needs `local_auth = true`. Without it, the user isn't created (Core logs an error),
+## and neither are the default Procedures (see `disable_init_resources`).
 ## Env: KOMODO_INIT_ADMIN_USERNAME or KOMODO_INIT_ADMIN_USERNAME_FILE
 ## Default: None
 # init_admin_username = "admin"
 
-## Set password for first admin user
+## Set password for first admin user.
+## Change it, here before the first start, or on the profile page after logging in:
+## Core logs a warning at startup while the init admin still logs in with `changeme`.
 ## Env: KOMODO_INIT_ADMIN_PASSWORD or KOMODO_INIT_ADMIN_PASSWORD_FILE
 ## Default: changeme
 init_admin_password = "changeme"
+
+## Also create a signing key for the first admin user: its public key, an Ed25519
+## key as PEM or base64 SPKI (`openssl genpkey -algorithm ed25519 -out komodo.key`,
+## then `openssl pkey -in komodo.key -pubout`). The automation holding the private key
+## (eg. `km` with KOMODO_CLI_SIGNING_KEY) then has a credential before anyone logs in.
+## As `<public key>.<fingerprint>` it is created enrolled for post-quantum signatures.
+## The key is created with the user: a key setting Core refuses creates neither,
+## with the reason in the log. Needs `init_admin_username`.
+## Docs: https://komo.do/docs/ecosystem/api#signing-keys
+## Env: KOMODO_INIT_ADMIN_SIGNING_KEY or KOMODO_INIT_ADMIN_SIGNING_KEY_FILE
+## Default: None
+# init_admin_signing_key = "MCowBQYDK2VwAyEA..."
+
+## The name of the init admin's signing key.
+## Env: KOMODO_INIT_ADMIN_SIGNING_KEY_NAME
+## Default: init-admin
+init_admin_signing_key_name = "init-admin"
+
+## When the init admin's signing key expires, counted from its creation:
+## `0` never, or a count with a unit (`s`, `m`, `h`, `d`, `w`, `y`), eg. `90d`.
+## Env: KOMODO_INIT_ADMIN_SIGNING_KEY_EXPIRES
+## Default: 0
+init_admin_signing_key_expires = "0"
+
+## The source ips requests signed with the init admin's signing key are accepted from:
+## CIDR ranges (`10.0.0.0/8`) or bare ips. Empty allows every ip.
+## Env: KOMODO_INIT_ADMIN_SIGNING_KEY_CIDR_WHITELIST
+## Default: []
+init_admin_signing_key_cidr_whitelist = []
 
 ## Normally new users will be registered, but not enabled until an Admin enables them.
 ## With `disable_user_registration = true`, only the first user to log in will registered as a user.
@@ -182,6 +349,8 @@ disable_user_registration = false
 ## Disable OIDC user registration only.
 ## When set to true, new users cannot register via OIDC,
 ## but local and other provider signups may still be allowed.
+## This is applicable to the OIDC provider in this file. A provider stored on the
+## database (Settings / Login) uses the registration setting of that provider.
 ## If not set, falls back to `disable_user_registration`.
 ## Env: KOMODO_DISABLE_OIDC_USER_REGISTRATION
 # disable_oidc_user_registration = true
@@ -194,6 +363,8 @@ disable_user_registration = false
 enable_new_users = false
 
 ## Allows all users to have Read level access to all resources.
+## The Updates and Alerts of 'System' (eg. maintenance, variable
+## and user admin changes) stay admin only.
 ## Env: KOMODO_TRANSPARENT_MODE
 ## Default: false
 transparent_mode = false
@@ -206,6 +377,9 @@ disable_non_admin_create = false
 
 ## Normally users can update their username / password using the API.
 ## This will disable this ability for specific users or all users.
+## A locked user can't create API keys / signing keys of their own either (admins
+## still create them for Service Users), nor end the account's sessions (an admin
+## can): on a shared account (eg. a demo), it would log everyone using it out.
 ## Example:
 ##  - `lock_login_credentials_for = []` will allow all users to update username / password.
 ##  - `lock_login_credentials_for = ["demo"]` will block the demo user from doing so.
@@ -217,6 +391,9 @@ lock_login_credentials_for = []
 ## Optionally provide a specific jwt secret.
 ## Passing nothing or an empty string will cause one to be generated on every startup.
 ## This means users will have to log in again if Komodo restarts.
+## Use a random secret of at least 32 bytes, eg. `openssl rand -hex 32`:
+## anyone who knows it can issue tokens for any user. Core refuses to start
+## with a shorter one.
 ## Env: KOMODO_JWT_SECRET or KOMODO_JWT_SECRET_FILE
 ## Default: empty string, meaning a random secret will be generated at startup.
 jwt_secret = ""
@@ -225,12 +402,60 @@ jwt_secret = ""
 ## All jwts are invalidated on application restart unless `jwt_secret` is set.
 ## Env: KOMODO_JWT_TTL
 ## Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html
-## Default: 1-day. 
+## Default: 1-day.
 jwt_ttl = "1-day"
+
+## Requests which change how a user can log in (password, username, 2FA,
+## linked logins, api keys) or how anyone can (login providers, trusted issuers)
+## need a login at most this many seconds old. Older sessions have to log in again,
+## so a leaked session token is not enough to take over an account.
+## 0 disables the check. API keys, having no login, can never make
+## changes to their own user's logins, whatever this is set to.
+## Admin writes minting lasting credentials (CreateServiceUser,
+## CreateApiKeyForServiceUser, CreateLocalUser, CreateOnboardingKey) need the
+## same recent login when made with a login token, and so do UpdateApiKey /
+## UpdateSigningKey enabling a key again or widening its cidr_whitelist,
+## UpdateUserAdmin making a user an admin, and UpdateUserBasePermissions
+## enabling a disabled user. API keys and Actions make them as before.
+## A token from token exchange (`/auth/token`, `ExchangeExternalForJwt`) counts
+## from when the provider authenticated the user (its `auth_time`, else its `iat`),
+## not from the exchange. Providers with single sign-on can issue fresh tokens for
+## an old login: have them authenticate again (eg. OIDC `prompt=login` / `max_age=0`).
+## Env: KOMODO_REAUTHENTICATION_WINDOW_SECONDS
+## Default: 900 (15 minutes)
+reauthentication_window_seconds = 900
+
+## How far the X-API-TIMESTAMP of a request signed with a signing key may be from
+## Core's clock, in milliseconds: the clock difference clients may have, plus the time
+## the request headers take to arrive. Core accepts each signed request once, and none
+## signed before it started, so a captured request isn't accepted again within it.
+## Raise it for clients without synchronized clocks or on slow networks, up to 60000
+## (a minute).
+## Docs: https://komo.do/docs/setup/advanced#signed-requests
+## Env: KOMODO_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
+## Default: 10000 (10 seconds)
+signed_request_timestamp_tolerance_ms = 10000
+
+## Which signed requests Core takes without the post-quantum (ML-DSA-65) signature:
+## `optional`, `enrolled` (a key which signed with both keys before, or was
+## registered with its fingerprint, must keep doing so) or `required`.
+## Docs: https://komo.do/docs/setup/advanced#post-quantum-signatures
+## Env: KOMODO_SIGNED_REQUEST_POST_QUANTUM_SIGNATURES
+## Default: enrolled
+signed_request_post_quantum_signatures = "enrolled"
+
+## Every login is recorded (user, ip, login method), viewable in Settings / Login.
+## The number of days to keep login records around, or 0 to disable pruning.
+## Env: KOMODO_KEEP_LOGIN_RECORDS_FOR_DAYS
+## Default: 90
+keep_login_records_for_days = 90
 
 #############
 # OIDC Auth #
 #############
+
+## The redirect uri to register at the provider is `<HOST>/auth/oidc/callback`.
+## Super admins can add more OIDC / Github / Google login providers in Settings / Login.
 
 ## Enable logins with configured OIDC provider.
 ## Env: KOMODO_OIDC_ENABLED
@@ -243,10 +468,13 @@ oidc_enabled = false
 ## is provider and configuration specific.
 ##
 ## Note. this address must be reachable from Komodo Core container.
+## Example: `https://oidc.provider.internal/application/o/komodo`
+## Core refuses to start when it (or `oidc_redirect_host`) carries
+## credentials (`https://user:password@host`).
 ##
 ## Env: KOMODO_OIDC_PROVIDER
 ## Optional, no default.
-oidc_provider = "https://oidc.provider.internal/application/o/komodo"
+oidc_provider = ""
 
 ## Configure OIDC user redirect host.
 ##
@@ -293,47 +521,148 @@ oidc_additional_audiences = []
 ## Default: false
 oidc_auto_redirect = false
 
+## Additional scopes to request from the provider, on top of `openid`, `profile` and `email`.
+## The `groups` scope is requested automatically when the groups claim is `groups`
+## and the provider advertises the scope. Add it here for providers which need it
+## but don't advertise it, along with any other scope the groups claim needs, eg `roles`.
+## Env: KOMODO_OIDC_ADDITIONAL_SCOPES
+## Default: empty
+oidc_additional_scopes = []
+
+## The claim holding the groups the user belongs to, eg `groups`.
+## Nested claims are reached with a dotted path, eg `realm_access.roles`.
+##
+## When set, the reported groups are mapped onto the Komodo UserGroups with the
+## exact same name on every OIDC login. Users are added to the existing groups (they are
+## never created), and removed from groups a previous login added which the provider
+## no longer reports. Memberships added inside Komodo are never removed.
+##
+## Empty disables group mapping, unless `oidc_allowed_groups` or `oidc_admin_groups`
+## are set, in which case the claim defaults to `groups`.
+## Env: KOMODO_OIDC_GROUPS_CLAIM
+## Default: empty
+oidc_groups_claim = ""
+
+## Only allow OIDC login, signup and linking for users in at least one of these groups
+## (or in `oidc_admin_groups`). Users the provider sends no groups for are rejected.
+## Env: KOMODO_OIDC_ALLOWED_GROUPS (comma separated)
+## Default: empty (all users allowed)
+oidc_allowed_groups = []
+
+## Users in at least one of these groups are made admin on OIDC login / signup
+## (new admins are created enabled). Admin status granted this way is removed again
+## on an OIDC login where the provider sends the users groups and they are in none of
+## them, unless another of the users login providers also granted it. Admin status
+## granted inside Komodo is never removed, and super admins are never demoted.
+## If the provider sends no groups (some leave out the claim for users without any),
+## the admin status is left as it is. `oidc_allowed_groups` rejects those logins.
+## Env: KOMODO_OIDC_ADMIN_GROUPS (comma separated)
+## Default: empty (admin is only managed inside Komodo)
+oidc_admin_groups = []
+
+## Let ID tokens issued by the OIDC provider be exchanged for a Komodo token
+## at `POST <HOST>/auth/token` (RFC 8693 Token Exchange), without the browser,
+## eg. for scripts / CLIs acting as a user. The user must have logged in with
+## the provider before, and must not require 2FA for external logins.
+##
+## WARNING. Whoever holds a valid token of a user can log in as them.
+## Only enable this where it is needed.
+##
+## Env: KOMODO_OIDC_TOKEN_EXCHANGE_ENABLED
+## Default: false
+oidc_token_exchange_enabled = false
+
+## Audiences (`aud`) accepted on exchanged tokens in addition to `oidc_client_id`:
+## the client ids of the other apps (eg. a CLI) registered at the same provider.
+## Env: KOMODO_OIDC_TOKEN_EXCHANGE_AUDIENCES (comma separated)
+## Default: empty
+oidc_token_exchange_audiences = []
+
+## Only accept tokens issued at most this many seconds ago.
+## 0 accepts tokens until they expire, which can be hours.
+## Env: KOMODO_OIDC_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS
+## Default: 0
+oidc_token_exchange_max_token_age_secs = 0
+
 #########
 # OAUTH #
 #########
+
+## The redirect uris to register at the provider are
+## `<HOST>/auth/google/callback` and `<HOST>/auth/github/callback`.
+##
+## Older configs use `id` / `secret` for `client_id` / `client_secret`, which still works,
+## and the table spelling (`[google_oauth]` with `enabled = true`, or `google_oauth.enabled`)
+## loads the same as the flat keys below.
+## Use one name per field: `client_id` and `id` together fail to parse.
+## The client id and secret are left commented out here for that reason.
 
 ## Google
 
 ## Env: KOMODO_GOOGLE_OAUTH_ENABLED
 ## Default: false
-google_oauth.enabled = false
+google_oauth_enabled = false
 
-## Env: KOMODO_GOOGLE_OAUTH_ID or KOMODO_GOOGLE_OAUTH_ID_FILE
+## Env: KOMODO_GOOGLE_OAUTH_CLIENT_ID or KOMODO_GOOGLE_OAUTH_CLIENT_ID_FILE
+## (or the older KOMODO_GOOGLE_OAUTH_ID / KOMODO_GOOGLE_OAUTH_ID_FILE)
 ## Required if google_oauth is enabled.
-google_oauth.id = ""
+# google_oauth_client_id = ""
 
-## Env: KOMODO_GOOGLE_OAUTH_SECRET or KOMODO_GOOGLE_OAUTH_SECRET_FILE
+## Env: KOMODO_GOOGLE_OAUTH_CLIENT_SECRET or KOMODO_GOOGLE_OAUTH_CLIENT_SECRET_FILE
+## (or the older KOMODO_GOOGLE_OAUTH_SECRET / KOMODO_GOOGLE_OAUTH_SECRET_FILE)
 ## Required if google_oauth is enabled.
-google_oauth.secret = ""
+# google_oauth_client_secret = ""
+
+## Token exchange for Google ID tokens, see `oidc_token_exchange` above.
+## (Github issues no signed tokens to exchange.)
+## Env: KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_ENABLED
+## Default: false
+google_oauth_token_exchange_enabled = false
+
+## Env: KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_AUDIENCES (comma separated)
+## Default: empty
+google_oauth_token_exchange_audiences = []
+
+## Env: KOMODO_GOOGLE_OAUTH_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS
+## Default: 0
+google_oauth_token_exchange_max_token_age_secs = 0
 
 ## Github
 
 ## Env: KOMODO_GITHUB_OAUTH_ENABLED
 ## Default: false
-github_oauth.enabled = false
+github_oauth_enabled = false
 
-## Env: KOMODO_GITHUB_OAUTH_ID or KOMODO_GITHUB_OAUTH_ID_FILE
+## Env: KOMODO_GITHUB_OAUTH_CLIENT_ID or KOMODO_GITHUB_OAUTH_CLIENT_ID_FILE
+## (or the older KOMODO_GITHUB_OAUTH_ID / KOMODO_GITHUB_OAUTH_ID_FILE)
 ## Required if github_oauth is enabled.
-github_oauth.id = ""
+# github_oauth_client_id = ""
 
-## Env: KOMODO_GITHUB_OAUTH_SECRET or KOMODO_GITHUB_OAUTH_SECRET_FILE
+## Env: KOMODO_GITHUB_OAUTH_CLIENT_SECRET or KOMODO_GITHUB_OAUTH_CLIENT_SECRET_FILE
+## (or the older KOMODO_GITHUB_OAUTH_SECRET / KOMODO_GITHUB_OAUTH_SECRET_FILE)
 ## Required if github_oauth is enabled.
-github_oauth.secret = ""
+# github_oauth_client_secret = ""
 
 ######################
 # AUTH RATE LIMITING #
 ######################
 
 ## By default, all authenticated requests have a global failure rate limiter
-## by client IP address (X-FORWARDED-FOR, X-REAL-IP headers).
+## by client IP address: the socket peer, or the X-Forwarded-For / X-Real-IP
+## value when the peer is one of `trusted_proxies` (see that option above).
+## IPv6 clients are counted per /64.
 ## If clients try too many calls which fail to authenticate,
 ## they will be temporarily blocked from making further attempts,
-## mitigating brute force attacks. 
+## mitigating brute force attacks.
+## Passwords, 2FA codes, passkeys and webhook secrets are limited strictly:
+## a burst of concurrent attempts can't go past the limit either.
+## Failed webhooks count apart, per client IP and resource: a stale or
+## misconfigured webhook from a git host blocks only its own resource's
+## webhooks, not the host's others (nor the logins behind the same IP).
+## Failed token exchanges (`/auth/token`) count too. Hosted CI runners
+## share ips, so keep the limit generous if workloads come from them.
+## Separately, after 10 wrong TOTP / recovery codes within 15 minutes,
+## the account's 2FA login is refused (429) for the rest of that time.
 
 ## Disable the auth rate limiting.
 ## Env: KOMODO_AUTH_RATE_LIMIT_DISABLED
@@ -350,13 +679,35 @@ auth_rate_limit_max_attempts = 5
 ## Default: 15
 auth_rate_limit_window_seconds = 15
 
+## How many external logins (OIDC / GitHub / Google, and linking them)
+## one client IP (IPv6: one /64) can start at once. The allowance refills
+## evenly over 'auth_login_start_window_seconds' (by default one more
+## every 2 seconds). The /64s of an IPv6 /48 also share 16 times this.
+## Starting a login needs no credentials but holds a login session
+## (see 'max_sessions'), so this keeps a flood of login starts from
+## pushing out the logins of other users.
+## A refused start is sent back to the login page with the error.
+## Logged in users beginning a link or a passkey / TOTP enrollment
+## (which also hold a login session) are limited per user instead:
+## 10 at once, refilling over the same window.
+## 0 disables both limits, as does 'auth_rate_limit_disabled'.
+## Env: KOMODO_AUTH_LOGIN_START_LIMIT
+## Default: 30
+auth_login_start_limit = 30
+
+## The window 'auth_login_start_limit' refills over, in seconds.
+## Env: KOMODO_AUTH_LOGIN_START_WINDOW_SECONDS
+## Default: 60
+auth_login_start_window_seconds = 60
+
 ############################
 # CORS / SESSION / HEADERS #
 ############################
 
 ## Specifically set list of CORS allowed origins.
-## If empty, allows all origins (`*`).
-## Production setups should configure this explicitly.
+## If empty, no other origin is allowed (the UI Core serves itself
+## needs none). ["*"] allows any origin, never combine it with
+## cors_allow_credentials.
 ## Env: KOMODO_CORS_ALLOWED_ORIGINS
 ## Default: empty
 cors_allowed_origins = []
@@ -369,9 +720,32 @@ cors_allow_credentials = false
 
 ## Enabling this sets 'SameSite=None', which allows externally
 ## hosted UIs to use the login flows.
+## Browsers only accept this cookie with 'Secure', so it needs an https `host`
+## (or localhost). Another port of the same host (eg. the UI dev server) is the
+## same site, and doesn't need it. The session cookie is host-only either way.
 ## Env: KOMODO_SESSION_ALLOW_CROSS_SITE
 ## Default: false
 session_allow_cross_site = false
+
+## The most login sessions Core holds in memory. The login steps which take
+## more than one request (2FA, passkeys, OIDC / GitHub / Google) keep their
+## state in a session for a few minutes. When full, the sessions closest to
+## expiry are dropped, and their logins have to start over.
+## Keep it well above the number of logins in progress at once. At least 1.
+## Env: KOMODO_MAX_SESSIONS
+## Default: 10000
+max_sessions = 10000
+
+## How long a client has to send the headers of a request, in seconds,
+## from connecting (after the TLS handshake) or, on a kept alive HTTP/1
+## connection, from the previous response. Clients which don't are
+## disconnected (slowloris), and idle keep-alive connections are closed
+## after this long. Websockets, once connected, are not affected.
+## Set it above your reverse proxy's upstream keep-alive timeout
+## (eg. Caddy 120, Traefik 90) to avoid rare 502s, or 0 to wait without a limit.
+## Env: KOMODO_HTTP_HEADER_READ_TIMEOUT_SECONDS
+## Default: 30
+http_header_read_timeout_seconds = 30
 
 ## `X-Content-Type-Options` header value.
 ## Set as empty string to omit the header.
@@ -386,11 +760,13 @@ x_content_type_options = "nosniff"
 ## Default: "DENY"
 x_frame_options = "DENY"
 
-## `X-Xss-Protection` header value.
-## Set as empty string to omit the header.
+## `X-Xss-Protection` header value. "0" turns off the XSS auditor of the old
+## browsers which have one (current browsers have none): "1; mode=block", the
+## default before v2.4, let other sites probe pages by what got blocked. Use
+## content_security_policy against XSS. Set as empty string to omit the header.
 ## Env: KOMODO_X_XSS_PROTECTION
-## Default: "1; mode=block"
-x_xss_protection = "1; mode=block"
+## Default: "0"
+x_xss_protection = "0"
 
 ## Apply Referrer Policy directives.
 ## If empty string, no header is applied.
@@ -402,9 +778,6 @@ referrer_policy = "strict-origin-when-cross-origin"
 ## If empty string, no header is applied.
 ## Env: KOMODO_CONTENT_SECURITY_POLICY
 ## Default: ""
-##
-## Example:
-## `default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'`
 content_security_policy = ""
 
 ##################
@@ -417,6 +790,14 @@ content_security_policy = ""
 ## Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html
 ## Default: 15-sec
 monitoring_interval = "15-sec"
+
+## How long a container must be continuously unhealthy (failing its Docker healthcheck)
+## before a ContainerUnhealthy / StackUnhealthy alert is opened.
+## Dampens alerts from healthchecks which flap between healthy and unhealthy.
+## Env: KOMODO_UNHEALTHY_ALERT_DWELL
+## Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html
+## Default: 1-min
+unhealthy_alert_dwell = "1-min"
 
 ## Interval at which to poll Resources for any updates / automated actions.
 ## Env: KOMODO_RESOURCE_POLL_INTERVAL
@@ -439,6 +820,8 @@ ssl_enabled = false
 ssl_key_file = "/config/ssl/key.pem"
 
 ## Path to the ssl cert.
+## A renewed key / cert written to these paths is served within a minute, no
+## restart needed (open connections keep the one they started with).
 ## Env: KOMODO_SSL_CERT_FILE
 ## Default: /config/ssl/cert.pem
 ssl_cert_file = "/config/ssl/cert.pem"
@@ -447,23 +830,33 @@ ssl_cert_file = "/config/ssl/cert.pem"
 # DATABASE #
 ############
 
-## Configure the database connection in one of the following ways:
+## Configure the database connection in one of the following ways.
+## The bundled compose files set it with the KOMODO_DATABASE_* variables.
+##
+## Older configs name this section `[mongo]` (and the variables KOMODO_MONGO_*),
+## which still works. Don't combine `[mongo]` with `database.*` keys: the merged
+## config would give the field twice, which fails to parse. The keys are left
+## commented out here for that reason. (With both a KOMODO_MONGO_* and its
+## KOMODO_DATABASE_* variable set, the KOMODO_MONGO_* one is ignored with a warning.)
 
 ## Pass a full Mongo URI to the database.
 ## Example: mongodb://username:password@localhost:27017
 ## Env: KOMODO_DATABASE_URI or KOMODO_DATABASE_URI_FILE
 ## Optional, can usually use `address`, `username`, `password` instead.
-database.uri = ""
+# database.uri = ""
 
 ## ==== * OR * ==== ##
 
-# Construct the address as mongodb://{username}:{password}@{address}
+## Construct the address as mongodb://{username}:{password}@{address}.
+## The credentials are only used with both `username` and `password` set:
+## with one of them missing, Core connects without authentication.
 ## Env: KOMODO_DATABASE_ADDRESS
-database.address = "localhost:27017"
+## Default: localhost:27017
+# database.address = "localhost:27017"
 ## Env: KOMODO_DATABASE_USERNAME or KOMODO_DATABASE_USERNAME_FILE
-database.username = ""
+# database.username = ""
 ## Env: KOMODO_DATABASE_PASSWORD or KOMODO_DATABASE_PASSWORD_FILE
-database.password = ""
+# database.password = ""
 
 ## ==== other ====
 
@@ -471,13 +864,13 @@ database.password = ""
 ## The only reason to change this is if multiple Komodo Cores share the same db.
 ## Env: KOMODO_DATABASE_DB_NAME
 ## Default: komodo.
-database.db_name = "komodo"
+# database.db_name = "komodo"
 
 ## This is the assigned app_name of the mongo client.
 ## The only reason to change this is if multiple Komodo Cores share the same db.
 ## Env: KOMODO_DATABASE_APP_NAME
 ## Default: komodo_core.
-database.app_name = "komodo_core"
+# database.app_name = "komodo_core"
 
 ############
 # WEBHOOKS #
@@ -485,10 +878,15 @@ database.app_name = "komodo_core"
 
 ## This token must be given to git provider during repo webhook config.
 ## The secret configured on the git provider side must match the secret configured here.
-## If not provided, 
+## Use a random secret, eg. `openssl rand -hex 32`.
+## If not provided, incoming webhooks are rejected unless the resource
+## configures its own custom webhook secret.
+## The example values of earlier example configs, `a_random_secret` and
+## `a_random_webhook_secret`, are public: Core treats them as not provided,
+## and logs an error at startup.
 ## Env: KOMODO_WEBHOOK_SECRET or KOMODO_WEBHOOK_SECRET_FILE
 ## Optional, no default.
-webhook_secret = "a_random_webhook_secret"
+# webhook_secret = ""
 
 ## An alternate base url that is used to recieve git webhook requests.
 ## If empty or not specified, will use 'host' address as base.
@@ -504,18 +902,36 @@ webhook_base_url = ""
 
 ## Specify the logging verbosity
 ## Env: KOMODO_LOGGING_LEVEL
-## Options: off, error, warn, info, debug, trace
+## Options: error, warn, info, debug, trace
 ## Default: info
 logging.level = "info"
 
 ## Specify the logging format.
+## `none` turns off logging to stdout / stderr.
 ## Env: KOMODO_LOGGING_STDIO
 ## Options: standard, json, none
 ## Default: standard
 logging.stdio = "standard"
 
+## Include the location of each log (the module which logged it).
+## Env: KOMODO_LOGGING_LOCATION
+## Default: false
+logging.location = false
+
+## Color the logs with ANSI codes.
+## Env: KOMODO_LOGGING_ANSI
+## Default: true
+logging.ansi = true
+
+## Start each log with a timestamp.
+## Env: KOMODO_LOGGING_TIMESTAMPS
+## Default: true
+logging.timestamps = true
+
 ## Optionally specify a opentelemetry otlp endpoint to send traces to.
-## Example: http://localhost:4317
+## This is OTLP over HTTP (protobuf), gRPC (port 4317) is not supported.
+## A url without a path gets the standard `/v1/traces` appended.
+## Example: http://localhost:4318/v1/traces
 ## Env: KOMODO_LOGGING_OTLP_ENDPOINT
 logging.otlp_endpoint = ""
 
@@ -543,6 +959,13 @@ logging.pretty = false
 ## Default: false
 pretty_startup_config = false
 
+## 🚨 Logs the startup config without redacting the secrets in it (jwt secret,
+## database password, client secrets, ...), to check what Core received.
+## Only turn it on briefly: the secrets end up wherever the logs go.
+## Env: KOMODO_UNSAFE_UNSANITIZED_STARTUP_CONFIG
+## Default: false
+unsafe_unsanitized_startup_config = false
+
 ###########
 # PRUNING #
 ###########
@@ -558,6 +981,14 @@ keep_stats_for_days = 14
 ## Env: KOMODO_KEEP_ALERTS_FOR_DAYS
 ## Default: 14
 keep_alerts_for_days = 14
+
+## The number of days to keep Updates (and their logs) around, or 0 to disable pruning.
+## Finished Updates older than this number of days are deleted on a daily cycle
+## and when Core starts, except the latest ones which resource states and last run
+## times are derived from (eg. a Build's last run, which failed).
+## Env: KOMODO_KEEP_UPDATES_FOR_DAYS
+## Default: 0
+keep_updates_for_days = 0
 
 ###################
 # CLOUD PROVIDERS #
@@ -629,8 +1060,10 @@ aws.secret_access_key = ""
 ###########
 
 ## Provide Core based secrets.
-## These will be available to interpolate into your Deployment / Stack environments,
-## and will be hidden in the UI and logs.
+## These will be available to interpolate into your Deployment / Stack environments.
+## The API doesn't return their values, and logs mask them, but they show wherever
+## they are filled in: eg. users with Write on a Stack see them in its deployed files.
+## Docs: https://komo.do/docs/configuration/variables
 ## These are available to use on any Periphery (Server),
 ## but you can also limit access more by placing them in a single Periphery's config file instead.
 ## These cannot be configured in the Komodo Core environment, they must be passed in the file.

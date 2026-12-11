@@ -1,13 +1,11 @@
+import { NextScheduledRun, runnableSummaryData } from "@/components/runnable";
 import { actionStateIntention } from "@/lib/color";
 import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
 import { hexColorByIntention, StatusBadge } from "mogh_ui";
-import { Badge, Group, Popover, Text } from "@mantine/core";
-import { Clock } from "lucide-react";
-import { useDisclosure } from "@mantine/hooks";
-import { updateLogToHtml } from "@/lib/utils";
+import ScheduleErrorBadge from "@/components/schedule-error-badge";
 import NewResource from "@/resources/new";
 import ActionConfig from "./config";
 import ActionTable from "./table";
@@ -29,42 +27,18 @@ export function useFullAction(id: string) {
 
 export const ActionComponents: RequiredResourceComponents<
   Types.ActionConfig,
-  {},
-  Types.ActionListItemInfo,
-  Types.ActionQuerySpecifics
+  Types.NoData,
+  Types.ActionListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListActions", { query, limit, page }).data,
   useListItem: useAction,
   useFull: useFullAction,
 
   useResourceLinks: () => undefined,
 
-  useDashboardSummaryData: () => {
-    const summary = useRead(
-      "GetActionsSummary",
-      {},
-      { refetchInterval: 10_000 },
-    ).data;
-    return [
-      { title: "Ok", intention: "Good", value: summary?.ok ?? 0 },
-      {
-        title: "Running",
-        intention: "Warning",
-        value: summary?.running ?? 0,
-      },
-      {
-        title: "Failed",
-        intention: "Critical",
-        value: summary?.failed ?? 0,
-      },
-      {
-        title: "Unknown",
-        intention: "Unknown",
-        value: summary?.unknown ?? 0,
-      },
-    ];
-  },
+  useDashboardSummaryData: () =>
+    runnableSummaryData(
+      useRead("GetActionsSummary", {}, { refetchInterval: 10_000 }).data,
+    ),
 
   Description: () => <>Custom scripts using the Komodo client.</>,
 
@@ -86,8 +60,7 @@ export const ActionComponents: RequiredResourceComponents<
 
   ResourcePageHeader: ({ id }) => {
     const action = useAction(id) as
-      | Types.ResourceListItem<Types.ActionListItemInfo>
-      | undefined;
+      Types.ResourceListItem<Types.ActionListItemInfo> | undefined;
     return (
       <ResourceHeader
         type="Action"
@@ -102,52 +75,16 @@ export const ActionComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useAction(id)?.info.state;
+    const state = useAction(id)?.info.state;
     return <StatusBadge text={state} intent={actionStateIntention(state)} />;
   },
   Info: {
-    Schedule: ({ id }) => {
-      const nextScheduledRun = useAction(id)?.info.next_scheduled_run;
-      return (
-        <Group gap="xs">
-          <Clock size="1rem" />
-          Next Run:
-          <Text fw="bold">
-            {nextScheduledRun
-              ? new Date(nextScheduledRun).toLocaleString()
-              : "Not Scheduled"}
-          </Text>
-        </Group>
-      );
-    },
-    ScheduleErrors: ({ id }) => {
-      const [opened, { close, open }] = useDisclosure(false);
-      const error = useAction(id)?.info.schedule_error;
-
-      if (!error) {
-        return null;
-      }
-
-      return (
-        <Popover position="bottom-start" opened={opened}>
-          <Popover.Target>
-            <Badge color="red" onMouseEnter={open} onMouseLeave={close}>
-              Schedule Error
-            </Badge>
-          </Popover.Target>
-
-          <Popover.Dropdown style={{ pointerEvents: "none" }}>
-            <Text
-              component="pre"
-              dangerouslySetInnerHTML={{
-                __html: updateLogToHtml(error),
-              }}
-              fz="xs"
-            />
-          </Popover.Dropdown>
-        </Popover>
-      );
-    },
+    Schedule: ({ id }) => (
+      <NextScheduledRun nextRun={useAction(id)?.info.next_scheduled_run} />
+    ),
+    ScheduleErrors: ({ id }) => (
+      <ScheduleErrorBadge error={useAction(id)?.info.schedule_error} />
+    ),
   },
 
   Executions: {
@@ -155,6 +92,4 @@ export const ActionComponents: RequiredResourceComponents<
   },
 
   Config: ActionConfig,
-
-  Page: {},
 };

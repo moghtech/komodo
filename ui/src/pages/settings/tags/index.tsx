@@ -18,7 +18,7 @@ export default function SettingsTags() {
 
   return (
     <Stack>
-      <Group justify="space-between">
+      <Group>
         <NewTag />
         <SearchInput value={search} onSearch={setSearch} />
       </Group>
@@ -36,13 +36,20 @@ export default function SettingsTags() {
           },
           {
             header: "Color",
-            cell: ({ row }) => (
-              <TagColorSelector
-                tagId={row.original._id?.$oid!}
-                color={row.original.color!}
-                disabled={!user.admin && row.original.owner !== user._id?.$oid}
-              />
-            ),
+            cell: ({ row }) => {
+              const tagId = row.original._id?.$oid;
+              return (
+                tagId && (
+                  <TagColorSelector
+                    tagId={tagId}
+                    color={row.original.color!}
+                    disabled={
+                      !user.admin && row.original.owner !== user._id?.$oid
+                    }
+                  />
+                )
+              );
+            },
           },
           // {
           //   header: "Owner",

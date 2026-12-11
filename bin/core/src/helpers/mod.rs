@@ -7,38 +7,52 @@ use indexmap::IndexSet;
 use komodo_client::entities::SwarmOrServer;
 use komodo_client::entities::{
   ResourceTarget,
-  build::Build,
   permission::{
     Permission, PermissionLevel, SpecificPermission, UserTarget,
   },
+  provider::{GitProviderAccount, ImageRegistryAccount},
   repo::Repo,
-  server::Server,
-  stack::Stack,
+  server::{Server, ServerState},
   user::User,
 };
 use mogh_resolver::HasResponse;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::helpers::swarm::swarm_request;
+use crate::helpers::swarm::{SwarmRequest, swarm_request};
 use crate::{
-  config::core_config, connection::PeripheryConnectionArgs,
-  periphery::PeripheryClient, state::db_client,
+  config::core_config,
+  connection::PeripheryConnectionArgs,
+  encryption::{self, GIT_ACCOUNT_TOKEN, REGISTRY_ACCOUNT_TOKEN},
+  periphery::PeripheryClient,
+  state::db_client,
 };
 
 pub mod action_state;
 pub mod all_resources;
 pub mod builder;
+pub mod cancel;
 pub mod channel;
+pub mod contents;
+pub mod core_key_rotation;
+pub mod docker_secrets;
 pub mod image_digest;
+#[cfg(test)]
+pub mod index_use;
+pub mod log_search;
 pub mod maintenance;
+pub mod mask;
 pub mod matcher;
-pub mod procedure;
 pub mod prune;
 pub mod query;
+pub mod refusal;
+pub mod source_file;
+pub mod status;
 pub mod swarm;
 pub mod terminal;
+pub mod timezone;
 pub mod update;
+pub mod user;
 pub mod validations;
 
 pub fn empty_or_only_spaces(word: &str) -> bool {
@@ -51,6 +65,29 @@ pub fn empty_or_only_spaces(word: &str) -> bool {
     }
   }
   true
+}
+
+/// Decrypts the token of a git provider account read from the database.
+pub fn open_git_account(
+  account: &mut GitProviderAccount,
+) -> anyhow::Result<()> {
+  account.token =
+    encryption::open(&account.token, GIT_ACCOUNT_TOKEN, &account.id)?
+      .to_string();
+  Ok(())
+}
+
+/// Decrypts the token of an image registry account read from the database.
+pub fn open_registry_account(
+  account: &mut ImageRegistryAccount,
+) -> anyhow::Result<()> {
+  account.token = encryption::open(
+    &account.token,
+    REGISTRY_ACCOUNT_TOKEN,
+    &account.id,
+  )?
+  .to_string();
+  Ok(())
 }
 
 /// First checks db for token, then checks core config.
@@ -69,8 +106,9 @@ pub async fn git_token(
     .find_one(doc! { "domain": provider_domain, "username": account_username })
     .await
     .context("failed to query db for git provider accounts")?;
-  if let Some(provider) = db_provider {
+  if let Some(mut provider) = db_provider {
     on_https_found(provider.https);
+    open_git_account(&mut provider)?;
     return Ok(Some(provider.token));
   }
   Ok(
@@ -89,68 +127,53 @@ pub async fn git_token(
   )
 }
 
-pub async fn stack_git_token(
-  stack: &mut Stack,
+/// [git_token] for a Stack, Build or Repo source: the linked Repo's
+/// provider and account when there is one (`repo`), else the
+/// resource's own (`provider`, `account`; a Repo's own executions
+/// pass `repo: None`). Sets the `git_https` of the source used
+/// (`https`, or the Repo's) to the provider's setting.
+pub async fn git_token_for(
+  provider: &str,
+  account: &str,
+  https: &mut bool,
   repo: Option<&mut Repo>,
 ) -> anyhow::Result<Option<String>> {
-  if let Some(repo) = repo {
-    return git_token(
-      &repo.config.git_provider,
-      &repo.config.git_account,
-      |https| repo.config.git_https = https,
-    )
+  let (provider, account, https) =
+    git_token_source(provider, account, https, repo);
+  git_token(&provider, account, |found| *https = found)
     .await
     .with_context(|| {
       format!(
-        "Failed to get git token. Stopping run. | {} | {}",
-        repo.config.git_provider, repo.config.git_account
+        "Failed to get git token. Stopping run. | {provider} | {account}"
       )
-    });
-  }
-  git_token(
-    &stack.config.git_provider,
-    &stack.config.git_account,
-    |https| stack.config.git_https = https,
-  )
-  .await
-  .with_context(|| {
-    format!(
-      "Failed to get git token. Stopping run. | {} | {}",
-      stack.config.git_provider, stack.config.git_account
-    )
-  })
+    })
 }
 
-pub async fn build_git_token(
-  build: &mut Build,
-  repo: Option<&mut Repo>,
-) -> anyhow::Result<Option<String>> {
-  if let Some(repo) = repo {
-    return git_token(
-      &repo.config.git_provider,
-      &repo.config.git_account,
-      |https| repo.config.git_https = https,
-    )
-    .await
-    .with_context(|| {
-      format!(
-        "Failed to get git token. Stopping run. | {} | {}",
-        repo.config.git_provider, repo.config.git_account
-      )
-    });
-  }
-  git_token(
-    &build.config.git_provider,
-    &build.config.git_account,
-    |https| build.config.git_https = https,
+/// What [git_token_for] looks the token up by: the provider, account
+/// and `git_https` of the linked Repo when there is one, else the
+/// given ones. The provider is the one the source is cloned from
+/// (RepoExecutionArgs), like for the remote refresh and the file
+/// writes: with an empty one it is github.com, and the clone needs
+/// that account's token.
+fn git_token_source<'a>(
+  provider: &'a str,
+  account: &'a str,
+  https: &'a mut bool,
+  repo: Option<&'a mut Repo>,
+) -> (String, &'a str, &'a mut bool) {
+  let (provider, account, https) = match repo {
+    Some(repo) => (
+      repo.config.git_provider.as_str(),
+      repo.config.git_account.as_str(),
+      &mut repo.config.git_https,
+    ),
+    None => (provider, account, https),
+  };
+  (
+    komodo_client::entities::git_clone_provider(provider),
+    account,
+    https,
   )
-  .await
-  .with_context(|| {
-    format!(
-      "Failed to get git token. Stopping run. | {} | {}",
-      build.config.git_provider, build.config.git_account
-    )
-  })
 }
 
 /// First checks db for token, then checks core config.
@@ -164,7 +187,8 @@ pub async fn registry_token(
     .find_one(doc! { "domain": provider_domain, "username": account_username })
     .await
     .context("failed to query db for docker registry accounts")?;
-  if let Some(provider) = provider {
+  if let Some(mut provider) = provider {
+    open_registry_account(&mut provider)?;
     return Ok(Some(provider.token));
   }
   Ok(
@@ -188,13 +212,30 @@ pub async fn periphery_client(
   server: &Server,
 ) -> anyhow::Result<PeripheryClient> {
   if !server.config.enabled {
-    return Err(anyhow!("server not enabled"));
+    return Err(query::server_unavailable(
+      "reach Periphery",
+      &server.name,
+      ServerState::Disabled,
+    ));
   }
-  PeripheryClient::new(
-    PeripheryConnectionArgs::from_server(server),
-    server.config.insecure_tls,
-  )
-  .await
+  PeripheryClient::new(PeripheryConnectionArgs::from_server(server))
+    .await
+}
+
+/// [periphery_client] for a request a user makes of a Server:
+/// refused with the `409` of [query::server_unavailable] (`what` names
+/// the request, eg. "get container log") unless the Server is Ok in
+/// the status cache, as the Server list shows it, before any
+/// connection is tried (D-K15). A NotOk Server's connection error was
+/// a `500`, which a client can't tell from a failure of Core. Core's
+/// own polling (the monitor, which turns a Server Ok again) uses
+/// [periphery_client], which refuses only a disabled Server.
+pub async fn reachable_periphery_client(
+  server: &Server,
+  what: &str,
+) -> anyhow::Result<PeripheryClient> {
+  query::check_server_reachable(server, what).await?;
+  periphery_client(server).await
 }
 
 #[instrument(
@@ -276,7 +317,7 @@ pub async fn swarm_or_server_request<T>(
   request: T,
 ) -> anyhow::Result<T::Response>
 where
-  T: std::fmt::Debug + Clone + Serialize + HasResponse,
+  T: std::fmt::Debug + Clone + Serialize + HasResponse + SwarmRequest,
   T::Response: DeserializeOwned,
 {
   match swarm_or_server {
@@ -288,6 +329,64 @@ where
     }
     SwarmOrServer::None => {
       Err(anyhow!("Resource has neither swarm nor server attached."))
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::RepoExecutionArgs;
+
+  use super::*;
+
+  /// The git token is looked up by the provider the source is cloned
+  /// from: an emptied provider is cloned from github.com, so its
+  /// account's token is that provider's. A Repo's own executions
+  /// (CloneRepo / PullRepo / BuildRepo) look it up by the Repo's
+  /// fields, a Stack / Build by its linked Repo's when it has one.
+  #[test]
+  fn git_tokens_are_looked_up_by_the_clone_provider() {
+    for (stored, expected) in
+      [("", "github.com"), ("git.example.com", "git.example.com")]
+    {
+      // A Repo's own clone / pull / build: `repo: None`.
+      let mut repo = Repo::default();
+      repo.config.git_provider = stored.to_string();
+      repo.config.git_account = String::from("ci");
+      repo.config.git_https = true;
+      let cloned_from = RepoExecutionArgs::from(&repo).provider;
+      let (provider, account, https) = git_token_source(
+        &repo.config.git_provider,
+        &repo.config.git_account,
+        &mut repo.config.git_https,
+        None,
+      );
+      assert_eq!(provider, expected);
+      assert_eq!(provider, cloned_from);
+      assert_eq!(account, "ci");
+      // The provider's https setting lands on the Repo cloned.
+      *https = false;
+      assert!(!repo.config.git_https);
+
+      // A Stack / Build with a linked Repo: the Repo's source.
+      let mut own_https = true;
+      let mut linked = Repo::default();
+      linked.config.git_provider = stored.to_string();
+      linked.config.git_account = String::from("bot");
+      linked.config.git_https = true;
+      let cloned_from = RepoExecutionArgs::from(&linked).provider;
+      let (provider, account, https) = git_token_source(
+        "other.example.com",
+        "ci",
+        &mut own_https,
+        Some(&mut linked),
+      );
+      assert_eq!(provider, expected);
+      assert_eq!(provider, cloned_from);
+      assert_eq!(account, "bot");
+      *https = false;
+      assert!(!linked.config.git_https);
+      assert!(own_https);
     }
   }
 }

@@ -13,7 +13,7 @@ services:
       KOMODO_DATABASE_ADDRESS: ferretdb
       KOMODO_ENABLE_NEW_USERS: true
       KOMODO_LOCAL_AUTH: true
-      KOMODO_JWT_SECRET: a_random_secret
+      KOMODO_JWT_SECRET: a_random_jwt_secret_for_development_only
     volumes:
       - repo-cache:/repo-cache
 

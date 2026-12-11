@@ -7,18 +7,32 @@ use komodo_client::{
     user::{NewUserParams, User, UserConfig},
   },
 };
-use mogh_auth_client::api::manage::CreateApiKey;
-use mogh_auth_server::api::manage::api_key::create_api_key;
-use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
+use mogh_auth_client::api::manage::{CreateApiKey, CreateSigningKey};
+use mogh_auth_server::api::manage::api_key::{
+  create_api_key, create_signing_key,
+};
+use mogh_error::AddStatusCodeError as _;
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
 use crate::{
-  auth::KomodoAuthImpl, helpers::validations::validate_username,
+  auth::{
+    KomodoAuthImpl,
+    api_key::delete_api_key,
+    signing_key::{delete_signing_key, stored_public_key},
+  },
+  helpers::{
+    status::{
+      NotFoundContext as _, is_duplicate_key, request_object_id,
+    },
+    user::{
+      check_can_make_credentials, check_new_username, username_taken,
+    },
+  },
   state::db_client,
 };
 
-use super::WriteArgs;
+use super::{WriteArgs, credential::service_user_key};
 
 impl Resolve<WriteArgs> for CreateServiceUser {
   #[instrument(
@@ -32,7 +46,7 @@ impl Resolve<WriteArgs> for CreateServiceUser {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateServiceUserResponse> {
     if !user.admin {
       return Err(
@@ -40,9 +54,9 @@ impl Resolve<WriteArgs> for CreateServiceUser {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
+    check_can_make_credentials(user)?;
 
-    validate_username(&self.username)
-      .status_code(StatusCode::BAD_REQUEST)?;
+    check_new_username(&self.username).await?;
 
     let config = UserConfig::Service {
       description: self.description,
@@ -61,7 +75,15 @@ impl Resolve<WriteArgs> for CreateServiceUser {
       .users
       .insert_one(&user)
       .await
-      .context("failed to create service user on db")?
+      .map_err(|e| {
+        if is_duplicate_key(&e) {
+          username_taken()
+        } else {
+          anyhow::Error::from(e)
+            .context("failed to create service user on db")
+            .into()
+        }
+      })?
       .inserted_id
       .as_object_id()
       .context("inserted id is not object id")?
@@ -83,7 +105,7 @@ impl Resolve<WriteArgs> for UpdateServiceUserDescription {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<UpdateServiceUserDescriptionResponse> {
     if !user.admin {
       return Err(
@@ -99,7 +121,7 @@ impl Resolve<WriteArgs> for UpdateServiceUserDescription {
       .find_one(doc! { "username": &self.username })
       .await
       .context("Failed to query db for user")?
-      .context("No user with given username")?;
+      .not_found_context("No user with given username")?;
 
     let UserConfig::Service { .. } = &service_user.config else {
       return Err(
@@ -136,11 +158,12 @@ impl Resolve<WriteArgs> for CreateApiKeyForServiceUser {
       service_user = self.user_id,
       name = self.name,
       expires = self.expires,
+      cidr_whitelist = ?self.cidr_whitelist,
     )
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<CreateApiKeyForServiceUserResponse> {
     if !user.admin {
       return Err(
@@ -148,12 +171,14 @@ impl Resolve<WriteArgs> for CreateApiKeyForServiceUser {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
+    check_can_make_credentials(user)?;
 
+    request_object_id(&self.user_id)?;
     let service_user =
       find_one_by_id(&db_client().users, &self.user_id)
         .await
         .context("Failed to query db for user")?
-        .context("No user found with id")?;
+        .not_found_context("No user found with id")?;
 
     let UserConfig::Service { .. } = &service_user.config else {
       return Err(
@@ -168,6 +193,7 @@ impl Resolve<WriteArgs> for CreateApiKeyForServiceUser {
       CreateApiKey {
         name: self.name,
         expires: self.expires as u64,
+        cidr_whitelist: self.cidr_whitelist,
       },
     )
     .await
@@ -185,7 +211,7 @@ impl Resolve<WriteArgs> for DeleteApiKeyForServiceUser {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<DeleteApiKeyForServiceUserResponse> {
     if !user.admin {
       return Err(
@@ -194,20 +220,50 @@ impl Resolve<WriteArgs> for DeleteApiKeyForServiceUser {
       );
     }
 
-    let db = db_client();
-
-    let api_key = db
+    let api_key = db_client()
       .api_keys
       .find_one(doc! { "key": &self.key })
       .await
-      .context("failed to query db for api key")?
-      .context("did not find matching api key")?;
+      .context("Failed to query db for api key")?;
+    let api_key =
+      service_user_key(api_key, |key| &key.user_id, "api key")
+        .await?;
+    delete_api_key(&api_key.key, Some(user)).await?;
+    Ok(DeleteApiKeyForServiceUserResponse {})
+  }
+}
 
+impl Resolve<WriteArgs> for CreateSigningKeyForServiceUser {
+  #[instrument(
+    "CreateSigningKeyForServiceUser",
+    skip_all,
+    fields(
+      operator = user.id,
+      service_user = self.user_id,
+      name = self.name,
+      expires = self.expires,
+      cidr_whitelist = ?self.cidr_whitelist,
+      public_key = self.public_key,
+    )
+  )]
+  async fn resolve(
+    self,
+    WriteArgs { user, .. }: &WriteArgs,
+  ) -> mogh_error::Result<CreateSigningKeyForServiceUserResponse> {
+    if !user.admin {
+      return Err(
+        anyhow!("Only Admins can manage Service Users")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    }
+    check_can_make_credentials(user)?;
+
+    request_object_id(&self.user_id)?;
     let service_user =
-      find_one_by_id(&db_client().users, &api_key.user_id)
+      find_one_by_id(&db_client().users, &self.user_id)
         .await
-        .context("failed to query db for user")?
-        .context("no user found with id")?;
+        .context("Failed to query db for user")?
+        .not_found_context("No user found with id")?;
 
     let UserConfig::Service { .. } = &service_user.config else {
       return Err(
@@ -216,10 +272,58 @@ impl Resolve<WriteArgs> for DeleteApiKeyForServiceUser {
       );
     };
 
-    db.api_keys
-      .delete_one(doc! { "key": self.key })
+    // The auth server validates the name and whitelist, normalizes
+    // or generates the key pair, and stores the key through
+    // KomodoAuthImpl::create_signing_key.
+    create_signing_key(
+      &KomodoAuthImpl,
+      service_user.id,
+      CreateSigningKey {
+        name: self.name,
+        expires: self.expires as u64,
+        cidr_whitelist: self.cidr_whitelist,
+        public_key: self.public_key,
+      },
+    )
+    .await
+  }
+}
+
+impl Resolve<WriteArgs> for DeleteSigningKeyForServiceUser {
+  #[instrument(
+    "DeleteSigningKeyForServiceUser",
+    skip_all,
+    fields(
+      operator = user.id,
+      public_key = self.public_key,
+    )
+  )]
+  async fn resolve(
+    self,
+    WriteArgs { user, .. }: &WriteArgs,
+  ) -> mogh_error::Result<DeleteSigningKeyForServiceUserResponse> {
+    if !user.admin {
+      return Err(
+        anyhow!("Only Admins can manage Service Users")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    }
+
+    // As listed, or with the fingerprint of its post-quantum key.
+    let signing_key = db_client()
+      .signing_keys
+      .find_one(
+        doc! { "public_key": stored_public_key(&self.public_key) },
+      )
       .await
-      .context("failed to delete api key on db")?;
-    Ok(DeleteApiKeyForServiceUserResponse {})
+      .context("Failed to query db for signing key")?;
+    let signing_key = service_user_key(
+      signing_key,
+      |key| &key.user_id,
+      "signing key",
+    )
+    .await?;
+    delete_signing_key(&signing_key.public_key, Some(user)).await?;
+    Ok(DeleteSigningKeyForServiceUserResponse {})
   }
 }

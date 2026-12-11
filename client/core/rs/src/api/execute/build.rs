@@ -57,7 +57,7 @@ pub struct RunBuild {
   description = "Runs multiple builds in parallel that match pattern.",
   request_body(content = BatchRunBuild),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_run_build() {}

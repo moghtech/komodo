@@ -1,5 +1,6 @@
 use anyhow::{Context, anyhow};
 use axum::http::HeaderMap;
+use mogh_auth_server::validations::constant_time_eq;
 use serde::Deserialize;
 
 use crate::config::core_config;
@@ -26,7 +27,12 @@ impl VerifySecret for Gitlab {
     } else {
       custom_secret
     };
-    if token == secret {
+    if secret.is_empty() {
+      return Err(anyhow!(
+        "Webhook secret is not configured. Set 'webhook_secret' in the Core config, or a custom webhook secret on the resource."
+      ));
+    }
+    if constant_time_eq(token, secret) {
       Ok(())
     } else {
       Err(anyhow!("Webhook secret does not match expected."))
@@ -37,15 +43,15 @@ impl VerifySecret for Gitlab {
 #[derive(Deserialize)]
 struct GitlabWebhookBody {
   #[serde(rename = "ref")]
-  branch: String,
+  git_ref: String,
 }
 
 impl ExtractBranch for Gitlab {
-  fn extract_branch(body: &str) -> anyhow::Result<String> {
-    let branch = serde_json::from_str::<GitlabWebhookBody>(body)
-      .context("Failed to parse gitlab request body")?
-      .branch
-      .replace("refs/heads/", "");
-    Ok(branch)
+  fn extract_ref(body: &str) -> anyhow::Result<String> {
+    Ok(
+      serde_json::from_str::<GitlabWebhookBody>(body)
+        .context("Failed to parse gitlab request body")?
+        .git_ref,
+    )
   }
 }

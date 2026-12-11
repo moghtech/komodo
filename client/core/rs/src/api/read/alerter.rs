@@ -48,7 +48,7 @@ pub type GetAlerterResponse = Alerter;
   description = "List alerters matching optional query.",
   request_body(content = ListAlerters),
   responses(
-    (status = 200, description = "The list of alerters", body = ListAlertersResponse),
+    (status = 200, description = "The list of alerters", body = [crate::entities::alerter::AlerterListItemSchema]),
   ),
 )]
 pub fn list_alerters() {}
@@ -63,6 +63,10 @@ pub fn list_alerters() {}
 pub struct ListAlerters {
   /// Structured query to filter alerters.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::alerter::AlerterQuerySchema)
+  )]
   pub query: AlerterQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -72,7 +76,7 @@ pub struct ListAlerters {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -103,7 +107,7 @@ pub type ListAlertersResponse = Vec<AlerterListItem>;
   description = "List full alerters matching optional query.",
   request_body(content = ListFullAlerters),
   responses(
-    (status = 200, description = "The list of alerters", body = ListFullAlertersResponse),
+    (status = 200, description = "The list of alerters", body = [crate::entities::alerter::AlerterSchema]),
   ),
 )]
 pub fn list_full_alerters() {}
@@ -118,6 +122,10 @@ pub fn list_full_alerters() {}
 pub struct ListFullAlerters {
   /// Structured query to filter alerters.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::alerter::AlerterQuerySchema)
+  )]
   pub query: AlerterQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -127,7 +135,7 @@ pub struct ListFullAlerters {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///

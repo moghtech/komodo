@@ -1,16 +1,73 @@
+//! The Swarm executions. Each is one request to a manager Server
+//! of the Swarm, run by [swarm_op].
+
+use std::fmt::Debug;
+
 use formatting::format_serror;
 use komodo_client::{
   api::execute::*,
-  entities::{permission::PermissionLevel, swarm::Swarm},
+  entities::{
+    permission::PermissionLevel, swarm::Swarm, update::Update,
+    user::User,
+  },
 };
-use mogh_resolver::Resolve;
+use mogh_resolver::{HasResponse, Resolve};
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-  api::execute::ExecuteArgs,
-  helpers::{swarm::swarm_request, update::update_update},
+  api::execute::{ExecuteArgs, IntoLogs},
+  helpers::{
+    swarm::{SwarmRequest, swarm_request},
+    update::update_update,
+  },
   monitor::refresh_swarm_cache,
   permission::get_check_permissions,
 };
+
+/// One Swarm execution: checks Execute on the Swarm, stores the
+/// Update, sends `request` to a manager Server ([swarm_request]) and
+/// records the outcome: the logs it returns, or the error (`failure`
+/// as its context) as a `stage` log. Then refreshes the Swarm's cache
+/// (a failed request may still have changed part of it) and
+/// finalizes the Update.
+async fn swarm_op<R>(
+  swarm: &str,
+  user: &User,
+  update: &Update,
+  stage: &str,
+  failure: &str,
+  request: R,
+) -> mogh_error::Result<Update>
+where
+  R: Debug + Clone + Serialize + HasResponse + SwarmRequest,
+  R::Response: IntoLogs + DeserializeOwned,
+{
+  let swarm = get_check_permissions::<Swarm>(
+    swarm,
+    user,
+    PermissionLevel::Execute.into(),
+  )
+  .await?;
+
+  let mut update = update.clone();
+
+  update_update(update.clone()).await?;
+
+  match swarm_request(&swarm.config.server_ids, request).await {
+    Ok(res) => update.logs.extend(res.into_logs()),
+    Err(e) => update.push_error_log(
+      stage,
+      format_serror(&e.context(failure.to_string()).into()),
+    ),
+  }
+
+  refresh_swarm_cache(&swarm, true).await;
+
+  update.finalize();
+  update_update(update.clone()).await?;
+
+  Ok(update)
+}
 
 impl Resolve<ExecuteArgs> for RemoveSwarmNodes {
   #[instrument(
@@ -33,42 +90,18 @@ impl Resolve<ExecuteArgs> for RemoveSwarmNodes {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Remove Swarm Nodes",
+      "Failed to remove swarm nodes",
       periphery_client::api::swarm::RemoveSwarmNodes {
         nodes: self.nodes,
         force: self.force,
       },
     )
     .await
-    {
-      Ok(log) => {
-        update.logs.push(log);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Remove Swarm Nodes",
-        format_serror(
-          &e.context("Failed to remove swarm nodes").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }
 
@@ -96,19 +129,12 @@ impl Resolve<ExecuteArgs> for UpdateSwarmNode {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Update Swarm Node",
+      "Failed to update swarm node",
       periphery_client::api::swarm::UpdateSwarmNode {
         node: self.node,
         availability: self.availability,
@@ -118,23 +144,6 @@ impl Resolve<ExecuteArgs> for UpdateSwarmNode {
       },
     )
     .await
-    {
-      Ok(log) => {
-        update.logs.push(log);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Update Swarm Node",
-        format_serror(
-          &e.context("Failed to update swarm node").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }
 
@@ -159,42 +168,18 @@ impl Resolve<ExecuteArgs> for RemoveSwarmStacks {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Remove Swarm Stacks",
+      "Failed to remove swarm stacks",
       periphery_client::api::swarm::RemoveSwarmStacks {
         stacks: self.stacks,
         detach: self.detach,
       },
     )
     .await
-    {
-      Ok(log) => {
-        update.logs.push(log);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Remove Swarm Stacks",
-        format_serror(
-          &e.context("Failed to remove swarm stacks").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }
 
@@ -218,41 +203,17 @@ impl Resolve<ExecuteArgs> for RemoveSwarmServices {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Remove Swarm Services",
+      "Failed to remove swarm services",
       periphery_client::api::swarm::RemoveSwarmServices {
         services: self.services,
       },
     )
     .await
-    {
-      Ok(log) => {
-        update.logs.push(log);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Remove Swarm Services",
-        format_serror(
-          &e.context("Failed to remove swarm services").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }
 
@@ -276,19 +237,12 @@ impl Resolve<ExecuteArgs> for CreateSwarmConfig {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Create Swarm Config",
+      "Failed to create swarm config",
       periphery_client::api::swarm::CreateSwarmConfig {
         name: self.name,
         data: self.data,
@@ -297,23 +251,6 @@ impl Resolve<ExecuteArgs> for CreateSwarmConfig {
       },
     )
     .await
-    {
-      Ok(log) => {
-        update.logs.push(log);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Create Swarm Config",
-        format_serror(
-          &e.context("Failed to create swarm config").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }
 
@@ -337,42 +274,18 @@ impl Resolve<ExecuteArgs> for RotateSwarmConfig {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Rotate Swarm Config",
+      "Failed to rotate swarm config",
       periphery_client::api::swarm::RotateSwarmConfig {
         config: self.config,
         data: self.data,
       },
     )
     .await
-    {
-      Ok(logs) => {
-        update.logs.extend(logs);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Rotate Swarm Config",
-        format_serror(
-          &e.context("Failed to rotate swarm config").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }
 
@@ -396,41 +309,17 @@ impl Resolve<ExecuteArgs> for RemoveSwarmConfigs {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Remove Swarm Configs",
+      "Failed to remove swarm configs",
       periphery_client::api::swarm::RemoveSwarmConfigs {
         configs: self.configs,
       },
     )
     .await
-    {
-      Ok(log) => {
-        update.logs.push(log);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Remove Swarm Configs",
-        format_serror(
-          &e.context("Failed to remove swarm configs").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }
 
@@ -454,19 +343,12 @@ impl Resolve<ExecuteArgs> for CreateSwarmSecret {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Create Swarm Secret",
+      "Failed to create swarm secret",
       periphery_client::api::swarm::CreateSwarmSecret {
         name: self.name,
         data: self.data,
@@ -476,23 +358,6 @@ impl Resolve<ExecuteArgs> for CreateSwarmSecret {
       },
     )
     .await
-    {
-      Ok(log) => {
-        update.logs.push(log);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Create Swarm Secret",
-        format_serror(
-          &e.context("Failed to create swarm secret").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }
 
@@ -516,42 +381,18 @@ impl Resolve<ExecuteArgs> for RotateSwarmSecret {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Rotate Swarm Secret",
+      "Failed to rotate swarm secret",
       periphery_client::api::swarm::RotateSwarmSecret {
         secret: self.secret,
         data: self.data,
       },
     )
     .await
-    {
-      Ok(logs) => {
-        update.logs.extend(logs);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Rotate Swarm Secret",
-        format_serror(
-          &e.context("Failed to rotate swarm secret").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }
 
@@ -575,40 +416,16 @@ impl Resolve<ExecuteArgs> for RemoveSwarmSecrets {
       task_id,
     }: &ExecuteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let swarm = get_check_permissions::<Swarm>(
+    swarm_op(
       &self.swarm,
       user,
-      PermissionLevel::Execute.into(),
-    )
-    .await?;
-
-    update_update(update.clone()).await?;
-
-    let mut update = update.clone();
-
-    match swarm_request(
-      &swarm.config.server_ids,
+      update,
+      "Remove Swarm Secrets",
+      "Failed to remove swarm secrets",
       periphery_client::api::swarm::RemoveSwarmSecrets {
         secrets: self.secrets,
       },
     )
     .await
-    {
-      Ok(log) => {
-        update.logs.push(log);
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      Err(e) => update.push_error_log(
-        "Remove Swarm Secrets",
-        format_serror(
-          &e.context("Failed to remove swarm secrets").into(),
-        ),
-      ),
-    };
-
-    update.finalize();
-    update_update(update.clone()).await?;
-
-    Ok(update)
   }
 }

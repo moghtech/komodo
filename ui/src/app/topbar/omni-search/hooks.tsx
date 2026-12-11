@@ -6,11 +6,8 @@ import {
   useUser,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  terminalLink,
-  termMatchesTypeKeyword,
-  usableResourcePath,
-} from "@/lib/utils";
+import { termMatchesTypeKeyword, usableResourcePath } from "@/lib/utils";
+import { containerLink, stackServiceLink, terminalLink } from "@/lib/links";
 import { RESOURCE_TARGETS, ResourceComponents } from "@/resources";
 import {
   createSpotlight,
@@ -29,7 +26,7 @@ import { keepPreviousData } from "@tanstack/react-query";
 const ITEM_LIMIT = 7;
 
 // Use a dedicated store to allow selection control below.
-const [spotlightStore, spotlight] = createSpotlight();
+export const [spotlightStore, spotlight] = createSpotlight();
 
 export function useOmniSearch(opened: boolean) {
   const navigate = useNavigate();
@@ -110,7 +107,7 @@ export function useOmniSearch(opened: boolean) {
 
   const user = useUser().data;
   const resources = useAllResources(debouncedTerms, 10, 15_000, opened);
-  const [_, setSettingsView] = useSettingsView();
+  const [, setSettingsView] = useSettingsView();
 
   const _actions = useMemo(() => {
     return [
@@ -184,6 +181,15 @@ export function useOmniSearch(opened: boolean) {
               nav("/settings");
             },
           },
+          user?.admin && {
+            id: "Onboard",
+            label: "Onboard",
+            leftSection: <ICONS.OnboardingKey size="1.3rem" />,
+            onClick: () => {
+              setSettingsView("Onboard");
+              nav("/settings");
+            },
+          },
         ].filter((item) => {
           if (!item) return;
           const label = item.label.toLowerCase();
@@ -248,14 +254,17 @@ export function useOmniSearch(opened: boolean) {
           services?.map((service) => {
             const intention = service?.swarm_service?.State
               ? swarmStateIntention(service?.swarm_service?.State)
-              : containerStateIntention(service?.container?.state);
+              : containerStateIntention(
+                  service?.container?.state,
+                  service?.container?.health,
+                );
             const color = hexColorByIntention(intention);
             return {
               id: service.stack_id + " " + service.service,
               label: service.service,
               description: "Stack: " + service.stack_name,
               onClick: () =>
-                nav(`/stacks/${service.stack_id}/service/${service.service}`),
+                nav(stackServiceLink(service.stack_id, service.service)),
               leftSection: <ICONS.Service size="1.3rem" color={color} />,
             };
           }) ?? [],
@@ -269,9 +278,7 @@ export function useOmniSearch(opened: boolean) {
             label: container.name,
             description: "Server: " + container.server_name,
             onClick: () =>
-              nav(
-                `/servers/${container.server_id}/container/${container.name}`,
-              ),
+              nav(containerLink(container.server_id ?? "", container.name)),
             leftSection: (
               <DOCKER_LINK_ICONS.Container
                 serverId={container.server_id!}
@@ -352,8 +359,6 @@ export function useOmniSearch(opened: boolean) {
     search,
     setSearch,
     actions,
-    spotlight,
-    spotlightStore,
   };
 }
 

@@ -1,67 +1,68 @@
 use std::{
-  collections::HashSet,
+  collections::{HashMap, HashSet},
+  net::IpAddr,
   path::{Path, PathBuf},
   sync::OnceLock,
+  time::Duration,
 };
 
-use anyhow::Context as _;
+use anyhow::{Context as _, anyhow};
 use command::{CommandOptions, run_komodo_standard_command};
-use database::{
-  bson::doc,
-  mungos::{by_id::update_one_by_id, mongodb::bson::to_document},
-};
+use database::bson::doc;
 use interpolate::Interpolator;
 use komodo_client::{
   api::execute::{
-    BatchExecutionResponse, BatchRunAction, CancelAction, RunAction,
+    BatchExecutionResponse, BatchRunAction, CancelAction, Execution,
+    RunAction,
   },
   entities::{
-    FileFormat, JsonObject, Operation,
+    FileFormat, JsonObject, Operation, ResourceTarget,
+    ResourceTargetVariant,
     action::Action,
     alert::{Alert, AlertData, SeverityLevel},
-    config::core::CoreConfig,
     komodo_timestamp,
     permission::PermissionLevel,
     random_string,
     update::{Update, UpdateStatus},
-    user::action_user,
   },
-  parsers::parse_key_value_list,
-};
-use mogh_auth_client::api::manage::{
-  CreateApiKey, CreateApiKeyResponse,
-};
-use mogh_auth_server::api::manage::api_key::{
-  create_api_key, delete_api_key,
+  parsers::{QUOTE_PATTERN, parse_key_value_list},
 };
 use mogh_config::merge_objects;
 use mogh_resolver::Resolve;
+use serde::Deserialize;
 use tokio::fs;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
   alert::send_alerts,
-  api::execute::ExecuteRequest,
-  auth::KomodoAuthImpl,
+  api::{action_listener, execute::ExecuteRequest},
+  auth::action_key::ActionCredential,
   config::core_config,
+  helpers::mask::SecretMasker,
   helpers::{
-    query::{VariablesAndSecrets, get_variables_and_secrets},
+    query::latest_run,
+    status::{NotFoundContext as _, request_object_id},
     update::update_update,
   },
   permission::get_check_permissions,
-  resource::refresh_action_state_cache,
+  resource::{contents::ensure_opened, set_action_state},
   state::{action_cancel_cache, action_states, db_client},
+  variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
 
 use super::ExecuteArgs;
 
 impl super::BatchExecute for BatchRunAction {
   type Resource = Action;
-  fn single_request(action: String) -> ExecuteRequest {
-    ExecuteRequest::RunAction(RunAction {
+  type Single = RunAction;
+  const REQUEST: fn(RunAction) -> ExecuteRequest =
+    ExecuteRequest::RunAction;
+  const EXECUTION: fn(RunAction) -> Execution = Execution::RunAction;
+  fn single(&self, action: String) -> RunAction {
+    RunAction {
       action,
       args: Default::default(),
-    })
+    }
   }
 }
 
@@ -81,12 +82,8 @@ impl Resolve<ExecuteArgs> for BatchRunAction {
     ExecuteArgs { user, task_id, .. }: &ExecuteArgs,
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
-      super::batch_execute::<BatchRunAction>(
-        &self.pattern,
-        self.tags,
-        user,
-      )
-      .await?,
+      super::batch_execute(&self, &self.pattern, &self.tags, user)
+        .await?,
     )
   }
 }
@@ -117,6 +114,10 @@ impl Resolve<ExecuteArgs> for RunAction {
     )
     .await?;
 
+    // A script which failed to decrypt is refused rather than run as
+    // its ciphertext.
+    ensure_opened::<Action>(&mut action.config)?;
+
     // get the action state for the action (or insert default).
     let action_state = action_states()
       .action
@@ -135,53 +136,48 @@ impl Resolve<ExecuteArgs> for RunAction {
 
     update_update(update.clone()).await?;
 
-    let default_args = parse_action_arguments(
+    let mut default_args = parse_action_arguments(
       &action.config.arguments,
       action.config.arguments_format,
     )
     .context("Failed to parse default Action arguments")?;
 
-    let args = merge_objects(
-      default_args,
-      self.args.unwrap_or_default(),
-      true,
-      true,
-    )
-    .context("Failed to merge request args with default args")?;
+    // Authenticates the script as the Action user, only held in
+    // memory until dropped after the run (see [ActionCredential]).
+    let credential = ActionCredential::issue();
+    let (key, secret) = (credential.key(), credential.secret());
 
-    let args = serde_json::to_string(&args)
-      .context("Failed to serialize action run arguments")?;
-
-    let CreateApiKeyResponse { key, secret } = create_api_key(
-      &KomodoAuthImpl,
-      action_user().id.clone(),
-      CreateApiKey {
-        name: update.id.clone(),
-        expires: 0,
-      },
-    )
-    .await?;
-
-    // Do next steps in seperate error handling block,
-    // and delete the API key before unwrapping the error.
-    // If Komodo shuts down during these steps, there will
-    // be a dangling api key in the DB with user_id: "000000000000000000000002".
-    // These need to be
     let res = async {
+      // The script reaches Core on the Action listener, the only one
+      // which accepts its credential.
+      let api = action_listener::listening()?;
       let contents = &mut action.config.file_contents;
 
-      // Wrap the file contents in the execution context.
-      *contents = full_contents(contents, &args, &key, &secret);
-
-      let replacers = interpolate(
+      // Interpolate the args values and the user script separately,
+      // before the args are serialized. Interpolating the serialized
+      // JSON as text would let a value containing quotes, backslashes
+      // or newlines break the generated script.
+      //
+      // Only the Action's own arguments are interpolated, which its
+      // Write holders configure along with the script (see [run_args]).
+      let Interpolated { replacers, secrets } = interpolate(
+        &mut default_args,
         contents,
         &mut update,
-        key.clone(),
-        secret.clone(),
+        &api.url,
+        key.to_string(),
+        secret.to_string(),
       )
-      .await?
-      .into_iter()
-      .collect::<Vec<_>>();
+      .await?;
+      let replacers = replacers.into_iter().collect::<Vec<_>>();
+
+      let args = run_args(default_args, self.args)?;
+      let args = serde_json::to_string(&args)
+        .context("Failed to serialize action run arguments")?;
+
+      // Wrap the file contents in the execution context.
+      *contents =
+        full_contents(contents, &args, &api.url, key, secret);
 
       let file = format!("{}.ts", random_string(10));
       let path = core_config().action_directory.join(&file);
@@ -192,19 +188,7 @@ impl Resolve<ExecuteArgs> for RunAction {
           format!("Failed to write action file to {path:?}")
         })?;
 
-      let CoreConfig { ssl_enabled, .. } = core_config();
-
-      let https_cert_flag = if *ssl_enabled {
-        " --unsafely-ignore-certificate-errors=localhost"
-      } else {
-        ""
-      };
-
-      let reload = if action.config.reload_deno_deps {
-        " --reload"
-      } else {
-        ""
-      };
+      let env = deno_env(api.address.ip());
 
       let cancel = CancellationToken::new();
 
@@ -215,18 +199,26 @@ impl Resolve<ExecuteArgs> for RunAction {
       let mut res = run_komodo_standard_command(
         // Keep this stage name as is, the UI will find the latest update log by matching the stage name
         "Execute Action",
-        format!(
-          "deno run --allow-all{https_cert_flag}{reload} {}",
-          path.display()
-        ),
-        CommandOptions::default().cancel(cancel),
+        deno_run_command(&path, action.config.reload_deno_deps),
+        // A cancelled Action is still killed at once: the grace to
+        // stop on SIGTERM ([CommandOptions::cancel_grace]) is for the
+        // steps of a deploy, which may have to clean up after them.
+        CommandOptions::default()
+          .cancel(cancel)
+          .cancel_grace(Duration::ZERO)
+          .env(&env),
       )
       .await;
 
-      res.stdout = svi::replace_in_string(&res.stdout, &replacers)
-        .replace(&key, "<ACTION_API_KEY>");
-      res.stderr = svi::replace_in_string(&res.stderr, &replacers)
-        .replace(&secret, "<ACTION_API_SECRET>");
+      // The script runs as the admin Action user: whatever it reads
+      // through the client (eg. GetVariable of a secret) comes back in
+      // plaintext, and what it prints is stored on the Update, which
+      // every user with Read on the Action can see. So every secret
+      // Core knows is masked, as in the Stack logs, along with the
+      // run's own api key and secret.
+      let masker = SecretMasker::new(&secrets);
+      res.stdout = mask_run_output(&res.stdout, &replacers, &masker);
+      res.stderr = mask_run_output(&res.stderr, &replacers, &masker);
 
       cleanup_run(file + ".js", &path).await;
 
@@ -237,14 +229,8 @@ impl Resolve<ExecuteArgs> for RunAction {
     }
     .await;
 
-    if let Err(e) =
-      delete_api_key(&KomodoAuthImpl, &action_user().id, key).await
-    {
-      warn!(
-        "Failed to delete API key after action execution | {:#}",
-        e.error
-      );
-    };
+    // The run is over: its credential no longer authenticates.
+    drop(credential);
 
     action_cancel_cache().remove(&update.id).await;
 
@@ -254,20 +240,8 @@ impl Resolve<ExecuteArgs> for RunAction {
 
     res?;
 
-    // Need to manually update the update before cache refresh,
-    // and before broadcast with update_update.
-    // The Err case of to_document should be unreachable,
-    // but will fail to update cache in that case.
-    if let Ok(update_doc) = to_document(&update) {
-      let _ = update_one_by_id(
-        &db_client().updates,
-        &update.id,
-        database::mungos::update::Update::Set(update_doc),
-        None,
-      )
-      .await;
-      refresh_action_state_cache().await;
-    }
+    // Before the final broadcast, which clients requery the state on.
+    set_action_state(&action.id, &update).await;
 
     update_update(update.clone()).await?;
 
@@ -294,43 +268,182 @@ impl Resolve<ExecuteArgs> for RunAction {
   }
 }
 
-#[instrument("Interpolate", skip(contents, update, secret))]
+/// The `ARGS` of a run: the Action's arguments, already interpolated,
+/// with the request args merged over them as they were sent.
+///
+/// The request args come from whoever can run the Action (Execute
+/// on it), and for a webhook from the git provider's payload, where
+/// anyone with a pushed commit message or file path controls them.
+/// They are never interpolated: a `[[SECRET]]` in them would reach
+/// the script as the secret's value, which the script may pass on
+/// to places the logs' masking doesn't cover.
+fn run_args(
+  interpolated_default_args: JsonObject,
+  request_args: Option<JsonObject>,
+) -> anyhow::Result<JsonObject> {
+  merge_objects(
+    interpolated_default_args,
+    request_args.unwrap_or_default(),
+    true,
+    true,
+  )
+  .context("Failed to merge request args with default args")
+}
+
+/// The output of an Action run as stored: the interpolated secrets
+/// sanitized like a command's, then every secret Core knows (with
+/// the run's api key / secret) masked.
+fn mask_run_output(
+  output: &str,
+  replacers: &[(String, String)],
+  masker: &SecretMasker,
+) -> String {
+  masker.mask(&command::replace_secrets(output, replacers))
+}
+
+/// What interpolating an Action run gives to mask its output with.
+struct Interpolated {
+  /// The interpolated secret values with their names, to sanitize
+  /// the output like a command's.
+  replacers: HashSet<(String, String)>,
+  /// Every secret Core knows, with the run's api key / secret.
+  secrets: HashMap<String, String>,
+}
+
+/// Interpolates the Action's own arguments (not the request args,
+/// see [run_args]) and its script.
+#[instrument("Interpolate", skip_all)]
 async fn interpolate(
+  default_args: &mut JsonObject,
   contents: &mut String,
   update: &mut Update,
+  api_url: &str,
   key: String,
   secret: String,
-) -> mogh_error::Result<HashSet<(String, String)>> {
+) -> mogh_error::Result<Interpolated> {
   let VariablesAndSecrets {
-    variables,
+    mut variables,
     mut secrets,
   } = get_variables_and_secrets().await?;
 
-  secrets.insert(String::from("ACTION_API_KEY"), key);
-  secrets.insert(String::from("ACTION_API_SECRET"), secret);
+  add_run_values(&mut variables, &mut secrets, api_url, key, secret);
 
   let mut interpolator =
     Interpolator::new(Some(&variables), &secrets);
+
+  interpolate_json_object(&mut interpolator, default_args)?;
 
   interpolator
     .interpolate_string(contents)?
     .push_logs(&mut update.logs);
 
-  Ok(interpolator.secret_replacers)
+  let replacers = interpolator.secret_replacers;
+  Ok(Interpolated { replacers, secrets })
 }
 
+/// The values of the run Core adds to the interpolation, for code
+/// calling the Komodo api itself rather than through the `komodo`
+/// client: `[[ACTION_API_URL]]`, the Action listener (the only one
+/// which accepts the run's credential), and the credential as the
+/// secrets `[[ACTION_API_KEY]]` / `[[ACTION_API_SECRET]]`, masked in
+/// the run's output.
+fn add_run_values(
+  variables: &mut HashMap<String, String>,
+  secrets: &mut HashMap<String, String>,
+  api_url: &str,
+  key: String,
+  secret: String,
+) {
+  variables
+    .insert(String::from("ACTION_API_URL"), api_url.to_string());
+  secrets.insert(String::from("ACTION_API_KEY"), key);
+  secrets.insert(String::from("ACTION_API_SECRET"), secret);
+}
+
+/// The command running an Action's script. Its client reaches Core
+/// over plain http on the Action listener, so no certificate check
+/// is relaxed for it (it used to reach Core's https port on
+/// `localhost`, ignoring certificate errors).
+fn deno_run_command(path: &Path, reload_deps: bool) -> String {
+  let reload = if reload_deps { " --reload" } else { "" };
+  format!("deno run --allow-all{reload} {}", path.display())
+}
+
+/// The environment added for the script's `deno` process: the Action
+/// listener's ip in `NO_PROXY` / `no_proxy`. A proxy set for Core's
+/// own outbound requests (`HTTP_PROXY`) would otherwise get the
+/// script's requests to Core, the run's credential with them.
+fn deno_env(api_ip: IpAddr) -> Vec<(String, String)> {
+  let current = ["NO_PROXY", "no_proxy"]
+    .map(|name| std::env::var(name).unwrap_or_default());
+  let no_proxy = no_proxy_with(&current, &api_ip.to_string());
+  vec![
+    (String::from("NO_PROXY"), no_proxy.clone()),
+    (String::from("no_proxy"), no_proxy),
+  ]
+}
+
+/// A `NO_PROXY` list holding the entries of `current` (both
+/// spellings of the variable) and `host`, each once.
+fn no_proxy_with(current: &[String], host: &str) -> String {
+  let mut entries = Vec::<&str>::new();
+  for entry in current
+    .iter()
+    .flat_map(|list| list.split(','))
+    .map(str::trim)
+    .chain([host])
+  {
+    if !entry.is_empty() && !entries.contains(&entry) {
+      entries.push(entry);
+    }
+  }
+  entries.join(",")
+}
+
+/// Interpolates variables / secrets into every string
+/// nested anywhere in the object, leaving the structure intact.
+fn interpolate_json_object(
+  interpolator: &mut Interpolator,
+  object: &mut JsonObject,
+) -> anyhow::Result<()> {
+  for value in object.values_mut() {
+    interpolate_json_value(interpolator, value)?;
+  }
+  Ok(())
+}
+
+fn interpolate_json_value(
+  interpolator: &mut Interpolator,
+  value: &mut serde_json::Value,
+) -> anyhow::Result<()> {
+  match value {
+    serde_json::Value::String(string) => {
+      interpolator.interpolate_string(string)?;
+    }
+    serde_json::Value::Array(array) => {
+      for value in array {
+        interpolate_json_value(interpolator, value)?;
+      }
+    }
+    serde_json::Value::Object(object) => {
+      interpolate_json_object(interpolator, object)?;
+    }
+    _ => {}
+  }
+  Ok(())
+}
+
+/// The script of a run: the Action's own, wrapped in its context. The
+/// client is imported from, and reaches Core at, `base_url`: the
+/// Action listener.
 fn full_contents(
   contents: &str,
   // Pre-serialized to JSON string.
   args: &str,
+  base_url: &str,
   key: &str,
   secret: &str,
 ) -> String {
-  let CoreConfig {
-    port, ssl_enabled, ..
-  } = core_config();
-  let protocol = if *ssl_enabled { "https" } else { "http" };
-  let base_url = format!("{protocol}://localhost:{port}");
   format!(
     "import {{ KomodoClient, Types }} from '{base_url}/client/lib.js';
 import * as __YAML__ from 'jsr:@std/yaml';
@@ -468,7 +581,14 @@ fn parse_action_arguments(
       let args = parse_key_value_list(args)
         .context("Failed to parse args as key value list")?
         .into_iter()
-        .map(|(k, v)| (k, serde_json::Value::String(v)))
+        .map(|(k, v)| {
+          (
+            k,
+            serde_json::Value::String(
+              strip_wrapping_quotes(&v).to_string(),
+            ),
+          )
+        })
         .collect();
       Ok(args)
     }
@@ -479,6 +599,67 @@ fn parse_action_arguments(
     FileFormat::Json => serde_json::from_str(args)
       .context("Failed to parse Json to action args"),
   }
+}
+
+/// [parse_key_value_list] keeps the quotes wrapping a value,
+/// as env files are written back out verbatim. Action args become
+/// JSON strings, so `KEY = "value"` should give `value`,
+/// not a string with literal quotes in it.
+fn strip_wrapping_quotes(value: &str) -> &str {
+  let mut chars = value.chars();
+  match (chars.next(), chars.next_back()) {
+    (Some(first), Some(last))
+      if first == last && QUOTE_PATTERN.contains(&first) =>
+    {
+      &value[1..value.len() - 1]
+    }
+    _ => value,
+  }
+}
+
+/// Checks the Update a CancelAction names exists before any Update
+/// is created: an `update_id` which is no ObjectId is `400`, one
+/// matching no Update `404`. The rest is left to the execution,
+/// which checks this again (it may run without `/execute`, eg. in
+/// a Procedure).
+pub async fn validate_cancel_action(
+  request: &ExecuteRequest,
+) -> anyhow::Result<()> {
+  if let ExecuteRequest::CancelAction(req) = request
+    && let Some(update_id) = &req.update_id
+    && !update_id.is_empty()
+  {
+    run_target(update_id)
+      .await?
+      .not_found_context("No update found with given id")?;
+  }
+  Ok(())
+}
+
+/// What CancelAction reads of the run it names: the target it ran on.
+/// Not its logs (the script output).
+#[derive(Deserialize)]
+struct RunTarget {
+  #[serde(
+    rename = "_id",
+    with = "database::bson::serde_helpers::hex_string_as_object_id"
+  )]
+  id: String,
+  target: ResourceTarget,
+}
+
+/// The run (Update) with the id, which must be an ObjectId (`400`).
+async fn run_target(
+  update_id: &str,
+) -> anyhow::Result<Option<RunTarget>> {
+  let id = request_object_id(update_id)?;
+  db_client()
+    .updates
+    .clone_with_type::<RunTarget>()
+    .find_one(doc! { "_id": id })
+    .projection(doc! { "_id": 1, "target": 1 })
+    .await
+    .context("Failed to query to db")
 }
 
 impl Resolve<ExecuteArgs> for CancelAction {
@@ -510,19 +691,29 @@ impl Resolve<ExecuteArgs> for CancelAction {
     let update_id = if let Some(update_id) = self.update_id
       && !update_id.is_empty()
     {
-      update_id
-    } else {
-      db_client()
-        .updates
-        .find_one(doc! {
-          "target.type": "Action",
-          "target.id": &action.id,
-          "operation": Operation::RunAction.as_ref(),
-          "status": UpdateStatus::InProgress.as_ref(),
-        })
+      // Ensure the update belongs to the permission-checked Action
+      // before cancelling it.
+      let run = run_target(&update_id)
         .await?
-        .context("No active run to cancel found")?
-        .id
+        .context("No update found with given id")?;
+      if run.target != ResourceTarget::Action(action.id.clone()) {
+        return Err(
+          anyhow!("Update does not belong to the given Action")
+            .into(),
+        );
+      }
+      // The cancel cache is keyed by the stored (lowercase hex) id.
+      run.id
+    } else {
+      latest_run(
+        ResourceTargetVariant::Action,
+        &action.id,
+        Operation::RunAction,
+        doc! { "status": UpdateStatus::InProgress.as_ref() },
+      )
+      .await?
+      .context("No active run to cancel found")?
+      .id
     };
 
     action_cancel_cache()
@@ -540,5 +731,237 @@ impl Resolve<ExecuteArgs> for CancelAction {
     update_update(update.clone()).await?;
 
     Ok(update)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::HashMap;
+
+  use super::*;
+
+  /// A secret the script read through the client (not interpolated)
+  /// is masked in its output, along with the run's credential.
+  #[test]
+  fn run_output_masks_every_secret() {
+    let secrets = HashMap::from([
+      (String::from("DB_PASSWORD"), String::from("hunter2-db")),
+      (String::from("TOKEN"), String::from("tok-123456")),
+      (String::from("ACTION_API_KEY"), String::from("K-abcdef")),
+      (String::from("ACTION_API_SECRET"), String::from("S-abcdef")),
+    ]);
+    // Only TOKEN was interpolated into the script.
+    let replacers =
+      [(String::from("tok-123456"), String::from("TOKEN"))];
+    let masker = SecretMasker::new(&secrets);
+    let output =
+      "token tok-123456 | db hunter2-db | K-abcdef S-abcdef";
+    assert_eq!(
+      mask_run_output(output, &replacers, &masker),
+      "token <TOKEN> | db <DB_PASSWORD> | <ACTION_API_KEY> <ACTION_API_SECRET>"
+    );
+  }
+
+  /// The script imports its client from, and calls Core at, the
+  /// Action listener, which deno reaches over plain http: no
+  /// certificate check is relaxed (it was for `localhost`, to reach
+  /// Core's https port).
+  #[test]
+  fn the_script_reaches_core_on_the_action_listener() {
+    let url = "http://127.0.0.1:41234";
+    let script =
+      full_contents("console.log(1);", "{}", url, "K_k_K", "S_s_S");
+    assert!(
+      script.contains(&format!("from '{url}/client/lib.js';")),
+      "{script}"
+    );
+    assert!(
+      script.contains(&format!("KomodoClient('{url}', {{")),
+      "{script}"
+    );
+    assert!(!script.contains("localhost"), "{script}");
+    let path = Path::new("/action-cache/abc.ts");
+    assert_eq!(
+      deno_run_command(path, false),
+      "deno run --allow-all /action-cache/abc.ts"
+    );
+    assert_eq!(
+      deno_run_command(path, true),
+      "deno run --allow-all --reload /action-cache/abc.ts"
+    );
+  }
+
+  /// Code calling the api itself gets the Action listener as
+  /// `[[ACTION_API_URL]]`, a plain value, and the run's credential as
+  /// secrets, masked in the output.
+  #[test]
+  fn run_values_are_interpolated() {
+    let (mut variables, mut secrets) =
+      (HashMap::new(), HashMap::new());
+    add_run_values(
+      &mut variables,
+      &mut secrets,
+      "http://127.0.0.1:41234",
+      String::from("K_k_K"),
+      String::from("S_s_S"),
+    );
+    let mut interpolator =
+      Interpolator::new(Some(&variables), &secrets);
+    let mut script = String::from(
+      "fetch('[[ACTION_API_URL]]/read', \
+      {headers: {'x-api-key': '[[ACTION_API_KEY]]', \
+      'x-api-secret': '[[ACTION_API_SECRET]]'}})",
+    );
+    interpolator.interpolate_string(&mut script).unwrap();
+    assert_eq!(
+      script,
+      "fetch('http://127.0.0.1:41234/read', \
+      {headers: {'x-api-key': 'K_k_K', 'x-api-secret': 'S_s_S'}})"
+    );
+    let masked = interpolator
+      .secret_replacers
+      .iter()
+      .map(|(_, name)| name.as_str())
+      .collect::<HashSet<_>>();
+    assert_eq!(
+      masked,
+      HashSet::from(["ACTION_API_KEY", "ACTION_API_SECRET"])
+    );
+  }
+
+  /// The script's requests to the Action listener never go through a
+  /// proxy set for Core's own requests: its ip joins `NO_PROXY`,
+  /// keeping the entries already there (both spellings), once.
+  #[test]
+  fn the_action_listener_is_never_proxied() {
+    let none = [String::new(), String::new()];
+    assert_eq!(no_proxy_with(&none, "127.0.0.1"), "127.0.0.1");
+    let set = [
+      String::from("localhost, .corp.example"),
+      String::from("localhost,10.0.0.0/8"),
+    ];
+    assert_eq!(
+      no_proxy_with(&set, "127.0.0.1"),
+      "localhost,.corp.example,10.0.0.0/8,127.0.0.1"
+    );
+    let listed = [String::from("127.0.0.1"), String::new()];
+    assert_eq!(no_proxy_with(&listed, "127.0.0.1"), "127.0.0.1");
+    let env = deno_env("::1".parse().unwrap());
+    let names = env.iter().map(|(name, _)| name.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["NO_PROXY", "no_proxy"]);
+    for (_, value) in &env {
+      assert!(value.split(',').any(|host| host == "::1"), "{value}");
+    }
+  }
+
+  #[test]
+  fn strips_only_matching_wrapping_quotes() {
+    assert_eq!(strip_wrapping_quotes("\"value\""), "value");
+    assert_eq!(strip_wrapping_quotes("'value'"), "value");
+    assert_eq!(strip_wrapping_quotes("value"), "value");
+    assert_eq!(strip_wrapping_quotes("\"\""), "");
+    // Inner quotes are kept
+    assert_eq!(strip_wrapping_quotes("\"say \"hi\"\""), "say \"hi\"");
+    // Mismatched / lone quotes are left alone
+    assert_eq!(strip_wrapping_quotes("\"value'"), "\"value'");
+    assert_eq!(strip_wrapping_quotes("\""), "\"");
+    assert_eq!(strip_wrapping_quotes(""), "");
+  }
+
+  #[test]
+  fn key_value_args_drop_wrapping_quotes() {
+    let args = parse_action_arguments(
+      "VERSION = \"[[KOMODO_VERSION]]\"\nNAME = 'single'\nPLAIN = plain",
+      FileFormat::KeyValue,
+    )
+    .unwrap();
+    assert_eq!(args["VERSION"], "[[KOMODO_VERSION]]");
+    assert_eq!(args["NAME"], "single");
+    assert_eq!(args["PLAIN"], "plain");
+  }
+
+  #[test]
+  fn interpolated_args_stay_valid_json() {
+    // Values with characters that would break the generated
+    // script if interpolated into the serialized JSON as text.
+    let variables = HashMap::from([(
+      String::from("KOMODO_VERSION"),
+      String::from("\"2.4.0-dev-13\"\\\n"),
+    )]);
+    let secrets = HashMap::from([(
+      String::from("TOKEN"),
+      String::from("s3cret"),
+    )]);
+    let mut interpolator =
+      Interpolator::new(Some(&variables), &secrets);
+
+    let mut args = parse_action_arguments(
+      r#"{
+        "VERSION": "[[KOMODO_VERSION]]",
+        "count": 2,
+        "nested": { "list": ["[[KOMODO_VERSION]]", "[[TOKEN]]"] }
+      }"#,
+      FileFormat::Json,
+    )
+    .unwrap();
+
+    interpolate_json_object(&mut interpolator, &mut args).unwrap();
+
+    let serialized = serde_json::to_string(&args).unwrap();
+    assert!(serialized.contains("\\\"2.4.0-dev-13\\\""));
+
+    let parsed: JsonObject =
+      serde_json::from_str(&serialized).unwrap();
+    assert_eq!(parsed["VERSION"], "\"2.4.0-dev-13\"\\\n");
+    assert_eq!(parsed["count"], 2);
+    assert_eq!(
+      parsed["nested"]["list"],
+      serde_json::json!(["\"2.4.0-dev-13\"\\\n", "s3cret"])
+    );
+    assert!(
+      interpolator
+        .secret_replacers
+        .contains(&(String::from("s3cret"), String::from("TOKEN")))
+    );
+  }
+
+  #[test]
+  fn request_args_are_not_interpolated() {
+    let variables = HashMap::new();
+    let secrets = HashMap::from([(
+      String::from("TOKEN"),
+      String::from("s3cret"),
+    )]);
+    let mut interpolator =
+      Interpolator::new(Some(&variables), &secrets);
+
+    let mut default_args = parse_action_arguments(
+      r#"{ "configured": "[[TOKEN]]", "overridden": "[[TOKEN]]" }"#,
+      FileFormat::Json,
+    )
+    .unwrap();
+    interpolate_json_object(&mut interpolator, &mut default_args)
+      .unwrap();
+
+    // Eg. a webhook payload with a commit message naming a secret.
+    let request_args = serde_json::json!({
+      "overridden": "[[TOKEN]]",
+      "WEBHOOK_BODY": {
+        "head_commit": { "message": "fix: [[TOKEN]]" }
+      }
+    });
+    let serde_json::Value::Object(request_args) = request_args else {
+      unreachable!()
+    };
+
+    let args = run_args(default_args, Some(request_args)).unwrap();
+    // The Action's own argument is interpolated.
+    assert_eq!(args["configured"], "s3cret");
+    // The request args reach the script exactly as sent.
+    assert_eq!(args["overridden"], "[[TOKEN]]");
+    assert_eq!(
+      args["WEBHOOK_BODY"]["head_commit"]["message"],
+      "fix: [[TOKEN]]"
+    );
   }
 }

@@ -5,6 +5,7 @@ export type ReadResponses = {
     ListSecrets: Types.ListSecretsResponse;
     ListGitProvidersFromConfig: Types.ListGitProvidersFromConfigResponse;
     ListImageRegistriesFromConfig: Types.ListImageRegistriesFromConfigResponse;
+    ListActiveResources: Types.ListActiveResourcesResponse;
     GetSwarmsSummary: Types.GetSwarmsSummaryResponse;
     GetSwarm: Types.GetSwarmResponse;
     GetSwarmActionState: Types.GetSwarmActionStateResponse;
@@ -27,6 +28,7 @@ export type ReadResponses = {
     SearchSwarmServiceLog: Types.SearchSwarmServiceLogResponse;
     ListSwarmNetworks: Types.ListSwarmNetworksResponse;
     GetServersSummary: Types.GetServersSummaryResponse;
+    GetServerResourceCounts: Types.GetServerResourceCountsResponse;
     GetServer: Types.GetServerResponse;
     GetServerState: Types.GetServerStateResponse;
     GetPeripheryInformation: Types.GetPeripheryInformationResponse;
@@ -60,6 +62,7 @@ export type ReadResponses = {
     SearchStackLog: Types.SearchStackLogResponse;
     InspectStackContainer: Types.InspectStackContainerResponse;
     InspectStackSwarmService: Types.InspectStackSwarmServiceResponse;
+    InspectStackSwarmInfo: Types.InspectStackSwarmInfoResponse;
     ListStacks: Types.ListStacksResponse;
     ListFullStacks: Types.ListFullStacksResponse;
     ListStackServices: Types.ListStackServicesResponse;
@@ -125,6 +128,9 @@ export type ReadResponses = {
     ListUsers: Types.ListUsersResponse;
     ListApiKeys: Types.ListApiKeysResponse;
     ListApiKeysForServiceUser: Types.ListApiKeysForServiceUserResponse;
+    ListSigningKeys: Types.ListSigningKeysResponse;
+    ListSigningKeysForServiceUser: Types.ListSigningKeysForServiceUserResponse;
+    ListLoginRecords: Types.ListLoginRecordsResponse;
     ListPermissions: Types.ListPermissionsResponse;
     ListUserTargetPermissions: Types.ListUserTargetPermissionsResponse;
     GetUserGroup: Types.GetUserGroupResponse;
@@ -224,11 +230,16 @@ export type WriteResponses = {
     PushRecentlyViewed: Types.PushRecentlyViewedResponse;
     SetLastSeenUpdate: Types.SetLastSeenUpdateResponse;
     CreateLocalUser: Types.CreateLocalUserResponse;
+    EndUserSessions: Types.EndUserSessionsResponse;
     DeleteUser: Types.DeleteUserResponse;
     CreateServiceUser: Types.CreateServiceUserResponse;
     UpdateServiceUserDescription: Types.UpdateServiceUserDescriptionResponse;
     CreateApiKeyForServiceUser: Types.CreateApiKeyForServiceUserResponse;
     DeleteApiKeyForServiceUser: Types.DeleteApiKeyForServiceUserResponse;
+    CreateSigningKeyForServiceUser: Types.CreateSigningKeyForServiceUserResponse;
+    DeleteSigningKeyForServiceUser: Types.DeleteSigningKeyForServiceUserResponse;
+    UpdateApiKey: Types.UpdateApiKeyResponse;
+    UpdateSigningKey: Types.UpdateSigningKeyResponse;
     CreateUserGroup: Types.UserGroup;
     RenameUserGroup: Types.UserGroup;
     DeleteUserGroup: Types.UserGroup;
@@ -262,6 +273,7 @@ export type ExecuteResponses = {
     BatchDeployStack: Types.BatchExecutionResponse;
     DeployStackIfChanged: Types.Update;
     BatchDeployStackIfChanged: Types.BatchExecutionResponse;
+    CancelStackDeploy: Types.Update;
     PullStack: Types.Update;
     BatchPullStack: Types.BatchExecutionResponse;
     StartStack: Types.Update;
@@ -274,6 +286,7 @@ export type ExecuteResponses = {
     RunStackService: Types.Update;
     Deploy: Types.Update;
     BatchDeploy: Types.BatchExecutionResponse;
+    CancelDeploy: Types.Update;
     PullDeployment: Types.Update;
     StartDeployment: Types.Update;
     RestartDeployment: Types.Update;
@@ -337,4 +350,5 @@ export type ExecuteResponses = {
     GlobalAutoUpdate: Types.Update;
     RotateAllServerKeys: Types.Update;
     RotateCoreKeys: Types.Update;
+    RotateEncryptionKey: Types.Update;
 };

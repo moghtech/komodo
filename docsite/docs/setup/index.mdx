@@ -2,20 +2,75 @@
 
 To run Komodo, you will need Docker. See [the docker install docs](https://docs.docker.com/engine/install/).
 
-### Deploy with Docker Compose
+## Deploy with Docker Compose
 
 - [**Using MongoDB**](./mongo.mdx)
+- [**Using DocumentDB** (Postgres)](./documentdb.mdx)
 - [**Using FerretDB** (Postgres)](./ferretdb.mdx)
 
 :::info
+Komodo requires **MongoDB 4.4 or newer**.
 Some systems [do not support running the latest MongoDB versions](https://github.com/moghtech/komodo/issues/59).
-Users with these systems should use FerretDB instead.
+Users with these systems should use DocumentDB or FerretDB instead.
 :::
 
 :::info
 **FerretDB v1** users:
 There is an [**upgrade guide for FerretDB v2** available here](https://github.com/moghtech/komodo/blob/main/bin/cli/docs/copy-database.md#ferretdb-v2-update-guide).
 :::
+
+## First login
+
+The supplied `core.env` already creates the first user, see [Init admin](#init-admin). Log in with the configured `KOMODO_INIT_ADMIN_USERNAME` and `KOMODO_INIT_ADMIN_PASSWORD`.
+
+Without an init admin, access the UI through your Komodo URL and sign up. **The first user to sign up automatically becomes an enabled super admin.** Users that sign up after this point are registered but disabled until an admin enables them on their user page, or `KOMODO_ENABLE_NEW_USERS=true` is set. See [Registration](./authentication.mdx#registration).
+
+### Init admin
+
+Komodo can create the first user from the config. The supplied `core.env` does this:
+
+```bash title="core.env"
+KOMODO_LOCAL_AUTH=true # required for username / password login
+KOMODO_INIT_ADMIN_USERNAME=admin
+KOMODO_INIT_ADMIN_PASSWORD=changeme # or KOMODO_INIT_ADMIN_PASSWORD_FILE
+```
+
+:::info
+The init admin user is only created on a startup with no users in the database. Once any user exists after this startup, the setting does nothing, so you can drop it from your configuration. You can also change the password after the first login, and it won't be changed back even if the variables are left in the environment.
+:::
+
+### Init admin signing key
+
+The init admin can also be configured with a [signing public key](../ecosystem/api.md#signing-keys) usable from the first start. A bootstrap automation, such as a script using one of the [API clients](../ecosystem/api.md), can authenticate using the associated private key.
+
+```bash
+openssl genpkey -algorithm ed25519 -out komodo.key  # the private key, give to the automation
+openssl pkey -in komodo.key -pubout                 # the public key, give to Komodo
+```
+
+You can give the public key with the fingerprint of its post-quantum key, as `<public key>.<fingerprint>` (refer to [Signing keys](../ecosystem/api.md#signing-keys)). Komodo then enrolls the key for [post-quantum signatures](./advanced.mdx#post-quantum-signatures) from the start. This is necessary when `signed_request_post_quantum_signatures` is `required`.
+
+```bash title="core.env"
+## the public key, PEM or base64 SPKI, or <public key>.<fingerprint>
+KOMODO_INIT_ADMIN_SIGNING_KEY="MCowBQYDK2VwAyEA..."
+## default: "init-admin"
+KOMODO_INIT_ADMIN_SIGNING_KEY_NAME=automation
+## default: 0 (never expires)
+KOMODO_INIT_ADMIN_SIGNING_KEY_EXPIRES=90d
+## default: empty, allows every ip
+KOMODO_INIT_ADMIN_SIGNING_KEY_CIDR_WHITELIST=10.0.0.0/8
+```
+
+:::info
+The init admin signing key is a regular [signing key](../ecosystem/api.md#signing-keys) after the init user creation process on first start. Afterwards the admin can disable or delete it, and it won't be recreated on later restarts even when left on the environment.
+:::
+
+## Next steps
+
+1. **Connect your servers.** Install the Periphery agent on each host Komodo should manage and add it as a Server, as described in [Connect Servers](./connect-servers.mdx). The example compose already runs one Periphery next to Core, for the Core host.
+2. **Deploy containers.** Create a [Stack](../deploy/compose.md) (compose file) or a [Deployment](../deploy/containers.md) (single container) on one of your Servers. [Resources](../resources.md) gives an overview of everything Komodo can manage.
+3. **Set up login providers and permissioning.** Add an [external login provider](./authentication.mdx#external-login) so your team can sign in, and grant users access to resources with [permissions](../configuration/permissioning.md).
+4. **Back up.** Komodo [encrypts](../configuration/encryption.md) the secrets it stores. Back up both the database and the [encryption key](../configuration/encryption.md#the-encryption-key) to seperate stores for greater security, as described in [Backup and Restore](./backup.md).
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';

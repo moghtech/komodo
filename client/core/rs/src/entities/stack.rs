@@ -32,16 +32,16 @@ use crate::{
 };
 
 use super::{
-  FileContents, SystemCommand,
+  FileContents, SystemCommand, default_branch, default_git_https,
+  default_git_provider, default_webhook_enabled,
   docker::container::ContainerListItem,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Stack)]
-pub struct StackSchema(
-  #[schema(inline)] pub Resource<StackConfig, StackInfo>,
+super::resource::alias_schema!(
+  StackSchema, "Stack", Stack,
+  deps: [StackConfig, StackInfo]
 );
 
 #[typeshare]
@@ -145,6 +145,12 @@ fn default_stack_file_paths() -> &'static [String] {
 #[typeshare]
 pub type StackListItem = ResourceListItem<StackListItemInfo>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  StackListItemSchema, "StackListItem", StackListItem,
+  deps: [StackListItemInfo]
+);
+
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -180,9 +186,10 @@ pub struct StackListItemInfo {
   pub state: StackState,
   /// A string given by docker conveying the status of the stack.
   pub status: Option<String>,
-  /// The services that are part of the stack.
-  /// If deployed, will be `deployed_services`.
-  /// Otherwise, its `latest_services`
+  /// The services that are part of the stack: every service its
+  /// latest files declare (`latest_services`), and the
+  /// `deployed_services` they don't declare. With none of its
+  /// deployed services on the host, only the `latest_services`.
   pub services: Vec<StackServiceWithUpdate>,
   /// Whether stack has auto_update_all_services enabled.
   pub auto_update_all_services: bool,
@@ -244,7 +251,8 @@ pub enum StackState {
   Running,
   /// All containers are paused
   Paused,
-  /// All contianers are stopped
+  /// All containers are stopped. In Swarm mode: the stack's
+  /// services exist, but run no tasks (scaled to 0, or finished jobs).
   Stopped,
   /// All containers are created
   Created,
@@ -254,13 +262,22 @@ pub enum StackState {
   Dead,
   /// All containers are removing
   Removing,
-  /// The containers are in a mix of states
+  /// The containers are in a mix of states, a service is missing its container,
+  /// or a running container's healthcheck reports `unhealthy`.
   Unhealthy,
   /// The stack is not deployed
   Down,
   /// Server not reachable for status
   #[default]
   Unknown,
+}
+
+impl StackState {
+  /// The stack is up: `Running`, or `Unhealthy`
+  /// (containers running but failing healthchecks, in mixed states, or missing).
+  pub fn is_up(&self) -> bool {
+    matches!(self, StackState::Running | StackState::Unhealthy)
+  }
 }
 
 #[typeshare]
@@ -284,12 +301,23 @@ pub struct StackInfo {
   pub deployed_message: Option<String>,
   /// The deployed compose / additional file contents.
   /// This is updated whenever Komodo successfully deploys the stack.
+  /// Returned as is with Write on the Stack, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetStack][crate::api::read::GetStack]).
   pub deployed_contents: Option<Vec<FileContents>>,
-  /// The deployed service names.
-  /// This is updated whenever it is empty, or deployed contents is updated.
+  /// The deployed services: their names, container names and images
+  /// as Komodo last deployed them.
+  /// This is updated whenever Komodo successfully deploys the stack
+  /// (a deploy of only some services updates those services and the
+  /// ones they depend on), and when a destroy of some services takes
+  /// down ones which were removed from its files (dropped; an empty
+  /// list once none is left). Null until a deploy succeeds.
   pub deployed_services: Option<Vec<StackServiceNames>>,
   /// The output of `docker compose config`.
   /// This is updated whenever Komodo successfully deploys the stack.
+  /// Returned as is with Write on the Stack, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetStack][crate::api::read::GetStack]).
   pub deployed_config: Option<String>,
   /// The latest service names.
   /// This is updated whenever the stack cache refreshes, using the latest file contents (either db defined or remote).
@@ -299,8 +327,14 @@ pub struct StackInfo {
   /// The remote compose / additional file contents, whether on host or in repo.
   /// This is updated whenever Komodo refreshes the stack cache.
   /// It will be empty if the file is defined directly in the stack config.
+  /// Returned as is with Write on the Stack, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetStack][crate::api::read::GetStack]).
   pub remote_contents: Option<Vec<StackRemoteFileContents>>,
   /// If there was an error in getting the remote contents, it will be here.
+  /// Returned as is with Write on the Stack, masked with only the
+  /// Inspect permission, null without either (see
+  /// [GetStack][crate::api::read::GetStack]).
   pub remote_errors: Option<Vec<FileContents>>,
 
   /// Latest commit hash, or null
@@ -369,8 +403,15 @@ pub struct StackConfig {
   pub project_name: String,
 
   /// Whether to automatically `compose pull` before redeploying stack.
-  /// Ensured latest images are deployed.
-  /// Will fail if the compose file specifies a locally build image.
+  /// Ensures the latest images are deployed.
+  ///
+  /// The pull passes `--ignore-buildable`, so services with a `build`
+  /// section are skipped rather than failing the pull. Note this also
+  /// means a service declaring both `image` and `build` is not pulled.
+  ///
+  /// Note. Auto Update ignores this and always pulls. Without a pull
+  /// `compose up` finds nothing to do, and the same image update
+  /// would be rediscovered on every poll.
   ///
   /// Note. Not used in Swarm mode.
   #[serde(default = "default_auto_pull")]
@@ -395,6 +436,8 @@ pub struct StackConfig {
   /// newer images are found. Will implicitly
   /// enable `poll_for_updates`, you don't need to
   /// enable both.
+  ///
+  /// The redeploy always pulls, regardless of `auto_pull`.
   #[serde(default)]
   #[builder(default)]
   pub auto_update: bool,
@@ -418,7 +461,29 @@ pub struct StackConfig {
   #[builder(default)]
   pub auto_update_skip_services: Vec<String>,
 
+  /// Whether to pass `--force-recreate` to `docker compose up`.
+  /// Recreates the containers even if the compose config and images
+  /// are unchanged, eg. to pick up changes to a bind mounted config file.
+  ///
+  /// Unlike `destroy_before_deploy`, the project network and any
+  /// anonymous volumes are preserved, and services are recreated
+  /// one at a time rather than the whole Stack being taken down first.
+  ///
+  /// In Swarm mode, every service of the Stack is restarted after
+  /// `docker stack deploy` with `docker service update --force`
+  /// (rolling, following each service's update config).
+  #[serde(default)]
+  #[builder(default)]
+  pub force_recreate: bool,
+
   /// Whether to run `docker compose down` before `compose up`.
+  ///
+  /// Note. A partial (per service) deploy removes just the given
+  /// services (`compose rm -sf`) rather than taking down the whole
+  /// project, so the project network and any services which
+  /// `depends_on` them keep running.
+  ///
+  /// Note. In Swarm mode this runs `docker stack rm` instead.
   #[serde(default)]
   #[builder(default)]
   pub destroy_before_deploy: bool,
@@ -529,14 +594,20 @@ pub struct StackConfig {
   /// Relative to the run directory root.
   /// Default: .env
   ///
-  /// Note. Not used in Swarm mode.
+  /// In Swarm mode, where `docker stack deploy` has no `--env-file`,
+  /// the env files are read the way `docker compose --env-file` reads
+  /// them, and passed as the environment of `docker stack deploy`.
   #[serde(default = "default_env_file_path")]
   #[builder(default = "default_env_file_path()")]
   #[partial_default(default_env_file_path())]
   pub env_file_path: String,
 
   /// Add additional env files to attach with `--env-file`.
-  /// Relative to the run directory root.
+  /// Relative to the run directory root. They come before the
+  /// `env_file_path` file, which overrides them.
+  ///
+  /// In Swarm mode, they are read the way `docker compose --env-file`
+  /// reads them, and passed as the environment of `docker stack deploy`.
   ///
   /// Note. It is already included as an `additional_file`.
   /// Don't add it again there.
@@ -562,6 +633,13 @@ pub struct StackConfig {
   #[builder(default = "default_send_alerts()")]
   #[partial_default(default_send_alerts())]
   pub send_alerts: bool,
+
+  /// Whether to send StackUnhealthy alerts for this stack,
+  /// opened when a service's container is running but failing its healthcheck.
+  #[serde(default = "default_send_alerts")]
+  #[builder(default = "default_send_alerts()")]
+  #[partial_default(default_send_alerts())]
+  pub send_unhealthy_alerts: bool,
 
   /// Used with `registry_account` to login to a registry before docker compose up.
   #[serde(default)]
@@ -638,7 +716,8 @@ pub struct StackConfig {
   pub compose_cmd_wrapper_include: Vec<String>,
 
   /// Ignore certain services declared in the compose file when checking
-  /// the stack status. For example, an init service might be exited, but the
+  /// the stack status (container state and healthcheck results).
+  /// For example, an init service might be exited, but the
   /// stack should be healthy. This init service should be in `ignore_services`
   #[serde(default, deserialize_with = "string_list_deserializer")]
   #[partial_attr(serde(
@@ -652,6 +731,9 @@ pub struct StackConfig {
   /// If this is empty, it will fall back to checking git config for
   /// repo based compose file.
   /// Supports variable / secret interpolation.
+  ///
+  /// Returned as is to users with Write on the Stack, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "file_contents_deserializer")]
   #[partial_attr(serde(
     default,
@@ -666,7 +748,11 @@ pub struct StackConfig {
   ///
   /// If it is empty, no file will be written.
   ///
-  /// Note. Not used in Swarm mode.
+  /// In Swarm mode they are used for interpolation the same way,
+  /// see `env_file_path`.
+  ///
+  /// Returned as is to users with Write on the Stack, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,
@@ -692,22 +778,6 @@ fn default_env_file_path() -> String {
 }
 
 fn default_auto_pull() -> bool {
-  true
-}
-
-fn default_git_provider() -> String {
-  String::from("github.com")
-}
-
-fn default_git_https() -> bool {
-  true
-}
-
-fn default_branch() -> String {
-  String::from("main")
-}
-
-fn default_webhook_enabled() -> bool {
   true
 }
 
@@ -745,6 +815,7 @@ impl Default for StackConfig {
       additional_env_files: Default::default(),
       config_files: Default::default(),
       run_build: Default::default(),
+      force_recreate: Default::default(),
       destroy_before_deploy: Default::default(),
       build_extra_args: Default::default(),
       compose_cmd_wrapper: Default::default(),
@@ -763,6 +834,7 @@ impl Default for StackConfig {
       webhook_secret: Default::default(),
       webhook_force_deploy: Default::default(),
       send_alerts: default_send_alerts(),
+      send_unhealthy_alerts: default_send_alerts(),
       links: Default::default(),
     }
   }
@@ -816,8 +888,8 @@ pub struct StackServiceNames {
   /// This stores only 1. and 2., ie stacko-mongo.
   /// Containers will be matched via regex like `^container_name-?[0-9]*$``
   ///
-  /// Note. Setting container_name is not supported by Swarm,
-  /// so will always be 1. and 2. in Swarm mode.
+  /// Note. Setting container_name is not supported by Swarm. In Swarm
+  /// mode this is the Swarm service name, `{stack}_{service}`.
   pub container_name: String,
   /// The services image.
   #[serde(default)]
@@ -849,6 +921,15 @@ pub struct StackService {
   pub state: StackServiceState,
   /// The service image digests
   pub image_digests: Option<Vec<ImageDigest>>,
+  /// Whether the latest files declare the service, but no deploy of
+  /// the Stack brought it up (eg. it was just added to the files, or
+  /// is of an inactive profile). Such a service is listed without
+  /// counting for the state of the Stack, shows no image update, and
+  /// auto update doesn't deploy it: Komodo's deploys don't touch it.
+  /// False for the services of a Stack Komodo never deployed (eg. an
+  /// imported one), which are all taken as deployed.
+  #[serde(default)]
+  pub not_deployed: bool,
 }
 
 /// Combined state options for
@@ -871,7 +952,8 @@ pub struct StackService {
 pub enum StackServiceState {
   /// (Swarm) All tasks OK
   Healthy,
-  /// (Swarm) Some tasks don't match desired state
+  /// (Swarm) Some tasks don't match desired state.
+  /// (Container) Container is running, but its healthcheck reports `unhealthy`.
   Unhealthy,
   /// (Swarm) All tasks down.
   Down,
@@ -929,6 +1011,17 @@ impl From<ContainerStateStatusEnum> for StackServiceState {
   }
 }
 
+/// The effective state of a container, considering healthcheck results.
+impl From<&ContainerListItem> for StackServiceState {
+  fn from(container: &ContainerListItem) -> Self {
+    if container.is_unhealthy() {
+      StackServiceState::Unhealthy
+    } else {
+      container.state.into()
+    }
+  }
+}
+
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -941,10 +1034,21 @@ pub struct StackActionState {
   pub unpausing: bool,
   pub stopping: bool,
   pub destroying: bool,
+  /// The RunStackService runs in progress. They don't make the Stack
+  /// busy: a run may last as long as its command, and Stop / Destroy
+  /// must still be able to end it.
+  #[serde(default)]
+  pub running_services: u32,
 }
 
 #[typeshare]
 pub type StackQuery = ResourceQuery<StackQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  StackQuerySchema, "StackQuery", StackQuery,
+  deps: [StackQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(
@@ -1082,6 +1186,11 @@ pub struct StackRemoteFileContents {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum StackFileRequires {
   /// Diff requires service redeploy.
+  ///
+  /// A config file lives outside the compose config, so its contents
+  /// do not change `docker compose config` and a plain `compose up`
+  /// would find nothing to do. The redeploy therefore passes
+  /// `--force-recreate` to actually replace the running containers.
   #[serde(alias = "redeploy")]
   Redeploy,
   /// Diff requires service restart

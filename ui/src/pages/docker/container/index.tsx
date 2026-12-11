@@ -1,6 +1,7 @@
 import { ContainerPort } from "@/components/docker/container-ports";
 import DockerResourceLink from "@/components/docker/link";
 import { containerStateIntention } from "@/lib/color";
+import { fmtContainerState } from "@/lib/formatting";
 import {
   useContainerPortsMap,
   usePermissions,
@@ -77,7 +78,8 @@ function ContainerInner({
   const portsMap = useContainerPortsMap(listContainer?.ports ?? []);
 
   const state = listContainer?.state ?? Types.ContainerStateStatusEnum.Empty;
-  const intention = containerStateIntention(state);
+  const health = listContainer?.health;
+  const intention = containerStateIntention(state, health);
 
   return (
     <ResourceSubPage
@@ -87,7 +89,7 @@ function ContainerInner({
       name={listContainer?.name}
       icon={ICONS.Container}
       intent={intention}
-      state={state}
+      state={fmtContainerState(state, health)}
       status={listContainer?.status}
       info={
         <>
@@ -147,6 +149,7 @@ function ContainerInner({
         server={serverId}
         container={containerName}
         state={state}
+        intent={intention}
         inspect={inspect}
       />
 

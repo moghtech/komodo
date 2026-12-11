@@ -10,6 +10,20 @@ Many resources need access to git repos / docker registries. There is an in-buil
 All resources which depend on git repos / docker registries are able to use these credentials to access private repos.
 :::
 
+```mermaid
+flowchart RL
+  Swarm --> Server
+  Builder --> Server
+  Stack --> Server
+  Deployment --> Server
+  Build -.->|image| Deployment
+  Build --> Builder
+  Deployment --> Swarm
+  Stack --> Swarm
+  Repo --> Stack
+  Repo --> Build
+```
+
 ## [Server](setup/connect-servers)
 
 - Configure the connection to periphery agents.
@@ -38,6 +52,8 @@ All resources which depend on git repos / docker registries are able to use thes
 
 - Put scripts in git repos, and run them on a Server, or using a Builder.
 - Can build binaries, perform automation, really whatever you can think of.
+- Can be linked by Stacks, Builds and Resource Syncs as their source. **Write on a Repo which a Resource Sync links is equivalent
+  to Write on that Sync** (and so to Admin), see [Permissioning](configuration/permissioning.md).
 
 ## [Build](build)
 
@@ -67,7 +83,9 @@ All resources which depend on git repos / docker registries are able to use thes
 - Can deploy **Deployments** and **Stacks** if changes are suggested.
 - Specify deploy ordering with `after` array. (like docker compose `depends_on` but can span across servers.).
 
-## Alerter
+## [Alerter](configuration/alerting)
 
 - Route alerts to various endpoints.
 - Can configure rules on each Alerter, such as resource whitelist, blacklist, or alert type filter.
+- Servers, Swarms and Alerters can have [maintenance windows](configuration/alerting#maintenance-windows), during which alerts are held.
+- A notification which fails with a rate limit (`429`) or a server error (`5xx`) is tried up to 3 times, 2 then 4 seconds apart.

@@ -27,14 +27,18 @@ executions = [
 
 ### Config fields
 
-| Field | Description | Default |
-|---|---|---|
-| `config.stage[].name` | Display name for the stage. | — |
-| `config.stage[].enabled` | Whether the stage is active. | `true` |
-| `config.stage[].executions` | List of executions to run in parallel within the stage. | `[]` |
-| `schedule` | Schedule expression. See [Schedules](schedules). | `""` |
-| `schedule_format` | `English` or `Cron`. | `English` |
-| `schedule_enabled` | Whether the schedule is active. | `true` |
+| Field                       | Description                                             | Default   |
+| --------------------------- | ------------------------------------------------------- | --------- |
+| `config.stage[].name`       | Display name for the stage.                             | —         |
+| `config.stage[].enabled`    | Whether the stage is active.                            | `true`    |
+| `config.stage[].executions` | List of executions to run in parallel within the stage. | `[]`      |
+| `schedule`                  | Schedule expression. See [Schedules](schedules).        | `""`      |
+| `schedule_format`           | `English` or `Cron`.                                    | `English` |
+| `schedule_enabled`          | Whether the schedule is active.                         | `true`    |
+
+### Refused stages
+
+Each stage runs as the built in Procedure user, which is an admin, so the permissions are only checked when the Procedure is saved. At the time of saving, the user must have permissions on all executions of the Procedure, eg. the user must have `Execute` + `Terminal` on a Stack to add a `RunStackService` execution.
 
 ### Batch Executions
 
@@ -78,6 +82,16 @@ for (const app of APPS) {
 
 The Typescript client is also [published on NPM](https://www.npmjs.com/package/komodo_client).
 
+### Arguments
+
+The script gets its arguments as `ARGS`: the Action's configured `arguments`, with the arguments of the run request
+merged over them. A run triggered by a [webhook](webhooks.md) passes `WEBHOOK_BRANCH` (the branch pushed to; with `__ANY__`, the
+whole ref of a push which isn't to a branch, eg. `refs/tags/v1`) and `WEBHOOK_BODY` (the webhook payload).
+
+[Variables and secrets](../configuration/variables.md) (`[[VARIABLE]]`) are interpolated into the Action's configured `arguments`
+and its script only. The arguments of a run request, and those a webhook passes, reach the script exactly as sent:
+a `[[SECRET]]` in them, eg. in a commit message, stays as written.
+
 ### Action examples
 
 #### Restart all deployments matching tags
@@ -98,14 +112,17 @@ for (const deployment of deployments) {
 #### Run a command on a server terminal
 
 ```ts
-await komodo.execute_server_terminal({
-  server: "server-prod",
-  command: "df -h",
-  init: { command: "bash" },
-}, {
-  onLine: (line) => console.log(line),
-  onFinish: (code) => console.log("Exit code:", code),
-});
+await komodo.execute_server_terminal(
+  {
+    server: "server-prod",
+    command: "df -h",
+    init: { command: "bash" },
+  },
+  {
+    onLine: (line) => console.log(line),
+    onFinish: (code) => console.log("Exit code:", code),
+  },
+);
 ```
 
 #### Scale a deployment based on time of day

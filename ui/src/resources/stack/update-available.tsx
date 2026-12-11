@@ -20,14 +20,34 @@ import {
 import { ICONS } from "@/lib/icons";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
 import { hexColorByIntention } from "mogh_ui";
+import { updateRedeployServices } from "@/lib/stack-actions";
 
-export default function StackUpdateAvailable({
-  id,
-  small,
-}: {
-  id: string;
-  small?: boolean;
-}) {
+/** The Stack's list item info when it is up (an update can apply). */
+function useUpStackInfo(id: string) {
+  const stack = useStack(id);
+  const state = stack?.info.state ?? Types.StackState.Unknown;
+  return [Types.StackState.Down, Types.StackState.Unknown].includes(state)
+    ? undefined
+    : stack;
+}
+
+/**
+ * The small "update available" badge of the Stacks table rows and the
+ * dashboard cards: list item data only. (It was the header component
+ * with `small`, which read the user's permission on the Stack first: a
+ * GetPermission per row for a non admin, again on each window focus.)
+ */
+export function StackUpdateAvailableBadge({ id }: { id: string }) {
+  const info = useUpStackInfo(id)?.info;
+  if (!info?.services.some((s) => s.update_available)) return null;
+  return <UpdateAvailableHoverCard services={info.services} small />;
+}
+
+/**
+ * The header's "update available": the redeploy and "Check" for a user
+ * who may execute the Stack, else the badge.
+ */
+export default function StackUpdateAvailable({ id }: { id: string }) {
   const { canExecute } = usePermissions({ type: "Stack", id });
   const { mutateAsync: deploy, isPending } = useExecute("DeployStack");
   const inv = useInvalidate();
@@ -44,64 +64,26 @@ export default function StackUpdateAvailable({
   const deploying = useRead(
     "GetStackActionState",
     { stack: id },
-    { refetchInterval: 5_000, enabled: !small && canExecute },
+    { refetchInterval: 5_000, enabled: canExecute },
   ).data?.deploying;
   const pending = isPending || deploying;
 
-  const stack = useStack(id);
+  const stack = useUpStackInfo(id);
   const info = stack?.info;
-  const state = info?.state ?? Types.StackState.Unknown;
 
-  if (
-    !info ||
-    [Types.StackState.Down, Types.StackState.Unknown].includes(state)
-  ) {
+  if (!stack || !info) {
     return null;
   }
 
-  const servicesWithUpdate =
-    info?.services.filter((s) => s.update_available) ?? [];
+  const servicesWithUpdate = info.services.filter((s) => s.update_available);
 
   const updateAvailable = servicesWithUpdate.length > 0;
 
   // No quick deploy action / check for update button
-  if (small || !canExecute) {
-    if (!updateAvailable) {
-      return null;
-    }
-    return (
-      <Box>
-        <HoverCard>
-          <HoverCard.Target>
-            {small ? (
-              <ActionIcon
-                variant="outline"
-                bd={"1px solid " + hexColorByIntention("Neutral")}
-                size="md"
-              >
-                <ICONS.UpdateAvailable size="1rem" />
-              </ActionIcon>
-            ) : (
-              <Button
-                variant="outline"
-                bd={"1px solid " + hexColorByIntention("Neutral")}
-                leftSection={<ICONS.UpdateAvailable size="1rem" />}
-              >
-                Update
-                {(info?.services.filter((s) => s.update_available).length ??
-                  0) > 1
-                  ? "s"
-                  : ""}{" "}
-                Available
-              </Button>
-            )}
-          </HoverCard.Target>
-          <HoverCard.Dropdown>
-            <Services services={info?.services} />
-          </HoverCard.Dropdown>
-        </HoverCard>
-      </Box>
-    );
+  if (!canExecute) {
+    return updateAvailable ? (
+      <UpdateAvailableHoverCard services={info.services} />
+    ) : null;
   }
 
   return (
@@ -121,22 +103,22 @@ export default function StackUpdateAvailable({
               bd: "1px solid var(--mantine-color-blue-7)",
             }}
             onConfirm={() =>
-              deploy({
-                stack: id,
-                services: info?.auto_update_all_services
-                  ? []
-                  : servicesWithUpdate.map((s) => s.service),
-              })
+              deploy({ stack: id, services: updateRedeployServices(info) })
             }
             loading={pending}
             topAdditonal={
-              !info?.auto_update_all_services && (
+              (!info.auto_update_all_services || !!info.swarm_id) && (
                 <Stack className="bordered-light" p="md" bdrs="md" gap="sm">
                   <Text size="lg">
                     Service
                     {servicesWithUpdate.length === 1 ? "" : "s"} with update:
                   </Text>
-                  <Services services={info?.services} />
+                  <Services services={info.services} />
+                  {!!info.swarm_id && (
+                    <Text c="dimmed">
+                      In Swarm mode the whole Stack is redeployed.
+                    </Text>
+                  )}
                 </Stack>
               )
             }
@@ -158,6 +140,45 @@ export default function StackUpdateAvailable({
         </Button>
       </Box>
     </>
+  );
+}
+
+function UpdateAvailableHoverCard({
+  services,
+  small,
+}: {
+  services: Types.StackServiceWithUpdate[];
+  small?: boolean;
+}) {
+  const updates = services.filter((s) => s.update_available).length;
+  return (
+    <Box>
+      <HoverCard>
+        <HoverCard.Target>
+          {small ? (
+            <ActionIcon
+              variant="outline"
+              bd={"1px solid " + hexColorByIntention("Neutral")}
+              size="md"
+              aria-label="Update available"
+            >
+              <ICONS.UpdateAvailable size="1rem" />
+            </ActionIcon>
+          ) : (
+            <Button
+              variant="outline"
+              bd={"1px solid " + hexColorByIntention("Neutral")}
+              leftSection={<ICONS.UpdateAvailable size="1rem" />}
+            >
+              Update{updates > 1 ? "s" : ""} Available
+            </Button>
+          )}
+        </HoverCard.Target>
+        <HoverCard.Dropdown>
+          <Services services={services} />
+        </HoverCard.Dropdown>
+      </HoverCard>
+    </Box>
   );
 }
 

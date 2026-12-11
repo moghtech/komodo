@@ -1,5 +1,5 @@
 use anyhow::{Context, anyhow};
-use axum::extract::ws::CloseFrame;
+use axum::extract::ws::{CloseFrame, WebSocketUpgrade};
 use bytes::Bytes;
 use encoding::CastBytes as _;
 use futures_util::{
@@ -9,11 +9,19 @@ use futures_util::{
 use periphery_client::transport::EncodedTransportMessage;
 use tokio_util::sync::CancellationToken;
 
-use crate::timeout::MaybeWithTimeout;
+use crate::{MAX_FRAME_SIZE, timeout::MaybeWithTimeout};
 
 use super::{
   Websocket, WebsocketMessage, WebsocketReceiver, WebsocketSender,
 };
+
+/// Receives messages up to [MAX_FRAME_SIZE] (the largest message,
+/// as the session sends it) on an incoming Core / Periphery
+/// connection, the limit the client side applies too.
+pub fn limit_message_size(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+  ws.max_message_size(MAX_FRAME_SIZE)
+    .max_frame_size(MAX_FRAME_SIZE)
+}
 
 pub struct AxumWebsocket(pub axum::extract::ws::WebSocket);
 

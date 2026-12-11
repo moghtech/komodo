@@ -2,12 +2,21 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # main, and the release branches (eg. 2.4.0)
+    branches: [main, "[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
-    branches: [main]
+    branches: [main, "[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # The toolchain the release images build with: keep in sync
+  # with the rust:<version> images in bin/**/*.Dockerfile.
+  RUST_TOOLCHAIN: 1.99.1
+  # The node:<version> images in ui/Dockerfile and bin/core/*.Dockerfile.
+  NODE_VERSION: 26
 
 jobs:
   build:
@@ -15,12 +24,14 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master, 2026-10-01
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       # - name: Cache cargo registry
       #   uses: actions/cache@v4
@@ -34,23 +45,70 @@ jobs:
       #       ${{ runner.os }}-cargo-
 
       - name: Build
-        run: cargo build --verbose
+        run: cargo build --locked --verbose
 
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
+
+      # The client's `blocking` feature (its own request and poll
+      # paths, published on crates.io) is enabled by no workspace
+      # member, so the build above never compiles it.
+      - name: Check blocking client
+        run: cargo check --locked --verbose -p komodo_client --features blocking
 
   fmt:
     name: Format
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master, 2026-10-01
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+  ui:
+    name: Build UI
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Like the image builds: the TS client first, which the UI links to.
+      # `npm test` builds it (tsc), then runs its own node tests: how it
+      # signs requests and websocket upgrades and handles refusals.
+      - name: Build & test TS client
+        working-directory: client/core/ts
+        run: npm ci && npm test
+
+      - name: Build UI
+        working-directory: ui
+        run: npm ci && npm run build
+
+      # Run UI node tests.
+      - name: Test UI
+        working-directory: ui
+        run: npm test
+
+      # The guards ui/eslint.config.js keeps, which no test covers:
+      # no plain react-query `useMutation` (the app's hooks forget a
+      # settled request's params and answer, which carry secrets), and
+      # every editor through Komodo's Monaco setup. ESLint is installed
+      # in ui/lint, a package of its own.
+      - name: Lint UI
+        working-directory: ui
+        run: npm run lint:install && npm run lint

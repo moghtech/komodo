@@ -1,50 +1,59 @@
 use anyhow::Context;
+use database::encryption::FieldId;
 use database::mungos::mongodb::Collection;
 use formatting::format_serror;
 use indexmap::IndexSet;
-use komodo_client::{
-  api::write::RefreshStackCache,
-  entities::{
-    Operation, ResourceTarget, ResourceTargetVariant, SwarmOrServer,
-    permission::{PermissionLevel, SpecificPermission},
-    repo::Repo,
-    resource::Resource,
-    server::Server,
-    stack::{
-      PartialStackConfig, Stack, StackConfig, StackConfigDiff,
-      StackInfo, StackListItem, StackListItemInfo,
-      StackQuerySpecifics, StackServiceWithUpdate, StackState,
-    },
-    swarm::Swarm,
-    to_docker_compatible_name,
-    update::Update,
-    user::{User, stack_user},
+use komodo_client::entities::{
+  Operation, ResourceTarget, ResourceTargetVariant, SwarmOrServer,
+  permission::{PermissionLevel, SpecificPermission},
+  repo::Repo,
+  resource::Resource,
+  stack::{
+    PartialStackConfig, Stack, StackConfig, StackConfigDiff,
+    StackInfo, StackListItem, StackListItemInfo, StackQuerySpecifics,
+    StackServiceWithUpdate, StackState,
   },
+  to_docker_compatible_name,
+  update::Update,
+  user::User,
 };
-use mogh_resolver::Resolve;
 use periphery_client::api::{
   compose::ComposeExecution, swarm::RemoveSwarmStacks,
 };
 
 use crate::{
-  api::write::WriteArgs,
   config::core_config,
+  encryption::{
+    STACK_DEPLOYED_CONFIG, STACK_DEPLOYED_CONTENTS,
+    STACK_ENVIRONMENT, STACK_FILE_CONTENTS, STACK_REMOTE_CONTENTS,
+    STACK_REMOTE_ERRORS, STACK_WEBHOOK_SECRET,
+  },
   helpers::{
     periphery_client,
     query::{
       get_cached_stack_state, get_stack_state, get_swarm_or_server,
     },
-    repo_link,
     swarm::swarm_request,
   },
-  monitor::{refresh_server_cache, refresh_swarm_cache},
+  stack::services::service_update_available,
   state::{
     action_states, all_resources_cache, db_client,
     server_status_cache, stack_status_cache,
   },
 };
 
-use super::get_check_permissions;
+use super::git_source::{
+  GitSource, ListedGitSource, listed_git_source,
+};
+
+use super::{
+  get_check_permissions,
+  host::{
+    after_host_update, host_creator_permissions, host_target,
+    on_disabled_server, poll_host, refresh_host_cache,
+    state_for_teardown, validate_host_attach,
+  },
+};
 
 impl super::KomodoResource for Stack {
   type Config = StackConfig;
@@ -62,30 +71,93 @@ impl super::KomodoResource for Stack {
     ResourceTarget::Stack(id.into())
   }
 
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(STACK_WEBHOOK_SECRET, &mut config.webhook_secret)]
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .webhook_secret
+      .iter_mut()
+      .map(|secret| (STACK_WEBHOOK_SECRET, secret))
+      .collect()
+  }
+
+  fn config_contents(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![
+      (STACK_ENVIRONMENT, &mut config.environment),
+      (STACK_FILE_CONTENTS, &mut config.file_contents),
+    ]
+  }
+
+  fn partial_config_contents(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .environment
+      .iter_mut()
+      .map(|value| (STACK_ENVIRONMENT, value))
+      .chain(
+        config
+          .file_contents
+          .iter_mut()
+          .map(|value| (STACK_FILE_CONTENTS, value)),
+      )
+      .collect()
+  }
+
+  fn info_contents(
+    info: &mut Self::Info,
+  ) -> Vec<(FieldId, &mut String)> {
+    let mut contents = Vec::new();
+    contents.extend(
+      info
+        .deployed_contents
+        .iter_mut()
+        .flatten()
+        .map(|file| (STACK_DEPLOYED_CONTENTS, &mut file.contents)),
+    );
+    contents.extend(
+      info
+        .deployed_config
+        .iter_mut()
+        .map(|config| (STACK_DEPLOYED_CONFIG, config)),
+    );
+    contents.extend(
+      info
+        .remote_contents
+        .iter_mut()
+        .flatten()
+        .map(|file| (STACK_REMOTE_CONTENTS, &mut file.contents)),
+    );
+    contents.extend(
+      info
+        .remote_errors
+        .iter_mut()
+        .flatten()
+        .map(|file| (STACK_REMOTE_ERRORS, &mut file.contents)),
+    );
+    contents
+  }
+
   fn validated_name(name: &str) -> String {
     to_docker_compatible_name(name)
   }
 
   fn creator_specific_permissions() -> IndexSet<SpecificPermission> {
-    [
-      SpecificPermission::Inspect,
-      SpecificPermission::Logs,
-      SpecificPermission::Terminal,
-    ]
-    .into_iter()
-    .collect()
+    host_creator_permissions()
   }
 
   fn inherit_specific_permissions_from(
-    _self: &Resource<Self::Config, Self::Info>,
+    stack: &Resource<Self::Config, Self::Info>,
   ) -> Option<ResourceTarget> {
-    if !_self.config.swarm_id.is_empty() {
-      Some(ResourceTarget::Swarm(_self.config.swarm_id.clone()))
-    } else if !_self.config.server_id.is_empty() {
-      Some(ResourceTarget::Server(_self.config.server_id.clone()))
-    } else {
-      None
-    }
+    host_target(&stack.config.swarm_id, &stack.config.server_id)
   }
 
   fn coll() -> &'static Collection<Resource<Self::Config, Self::Info>>
@@ -93,11 +165,20 @@ impl super::KomodoResource for Stack {
     &db_client().stacks
   }
 
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.stacks
+  }
+
   async fn to_list_item(
     stack: Resource<Self::Config, Self::Info>,
   ) -> Self::ListItem {
     let status = stack_status_cache().get(&stack.id).await;
-    let state = get_cached_stack_state(&stack.id).await;
+    let state = get_cached_stack_state(&stack).await;
     let project_name = stack.project_name(false);
     let services = status
       .as_ref()
@@ -121,19 +202,10 @@ impl super::KomodoResource for Stack {
             } else {
               None
             };
-            let update_available = current_service
-              .image_digests
-              .as_ref()
-              .and_then(|current_digests| {
-                latest_service.as_ref().and_then(|latest_service| {
-                  latest_service
-                    .image_digest
-                    .as_ref()?
-                    .update_available(current_digests)
-                    .into()
-                })
-              })
-              .unwrap_or_default();
+            let update_available = service_update_available(
+              current_service,
+              &stack.info.latest_services,
+            );
             StackServiceWithUpdate {
               service: current_service.service.clone(),
               image: current_service.image.clone(),
@@ -145,34 +217,21 @@ impl super::KomodoResource for Stack {
       })
       .unwrap_or_default();
 
-    let default_git = || {
-      (
-        stack.config.git_provider,
-        stack.config.repo,
-        stack.config.branch,
-        stack.config.git_https,
-        String::new(),
-      )
-    };
-    let (git_provider, repo, branch, git_https, linked_repo_name) =
-      if stack.config.linked_repo.is_empty() {
-        default_git()
-      } else {
-        all_resources_cache()
-          .load()
-          .repos
-          .get(&stack.config.linked_repo)
-          .map(|r| {
-            (
-              r.config.git_provider.clone(),
-              r.config.repo.clone(),
-              r.config.branch.clone(),
-              r.config.git_https,
-              r.name.clone(),
-            )
-          })
-          .unwrap_or_else(default_git)
-      };
+    let ListedGitSource {
+      git_provider,
+      repo,
+      branch,
+      repo_link,
+      linked_repo_name,
+    } = listed_git_source(
+      &stack.config.linked_repo,
+      GitSource {
+        git_provider: stack.config.git_provider,
+        repo: stack.config.repo,
+        branch: stack.config.branch,
+        git_https: stack.config.git_https,
+      },
+    );
 
     // This is only true if it is KNOWN to be true. so other cases are false.
     let (project_missing, status) =
@@ -235,12 +294,7 @@ impl super::KomodoResource for Stack {
         linked_repo_name,
         missing_files: stack.info.missing_files,
         files_on_host: stack.config.files_on_host,
-        repo_link: repo_link(
-          &git_provider,
-          &repo,
-          &branch,
-          git_https,
-        ),
+        repo_link,
         git_provider,
         repo,
         branch,
@@ -283,46 +337,13 @@ impl super::KomodoResource for Stack {
     created: &Resource<Self::Config, Self::Info>,
     update: &mut Update,
   ) -> anyhow::Result<()> {
-    if let Err(e) = (RefreshStackCache {
-      stack: created.name.clone(),
-    })
-    .resolve(&WriteArgs {
-      user: stack_user().to_owned(),
-    })
-    .await
-    {
-      update.push_error_log(
-        "Refresh stack cache",
-        format_serror(&e.error.context("The stack cache has failed to refresh. This may be due to a misconfiguration of the Stack").into())
-      );
-    };
-    if created.config.swarm_id.is_empty()
-      && created.config.server_id.is_empty()
-    {
-      return Ok(());
-    }
-    let Ok(swarm_or_server) = get_swarm_or_server(
+    refresh_contents(created, update).await;
+    refresh_host_cache(
       &created.config.swarm_id,
       &created.config.server_id,
+      &ResourceTarget::Stack(created.id.clone()),
     )
-    .await
-    .inspect_err(|e| {
-      warn!(
-        "Failed to get Swarm or Server for Stack {} | {e:#}",
-        created.name
-      )
-    }) else {
-      return Ok(());
-    };
-    match swarm_or_server {
-      SwarmOrServer::Swarm(swarm) => {
-        refresh_swarm_cache(&swarm, true).await;
-      }
-      SwarmOrServer::Server(server) => {
-        refresh_server_cache(&server, true).await;
-      }
-      SwarmOrServer::None => {}
-    }
+    .await;
     Ok(())
   }
 
@@ -344,7 +365,14 @@ impl super::KomodoResource for Stack {
     updated: &Resource<Self::Config, Self::Info>,
     update: &mut Update,
   ) -> anyhow::Result<()> {
-    Self::post_create(updated, update).await
+    refresh_contents(updated, update).await;
+    after_host_update(
+      &updated.config.swarm_id,
+      &updated.config.server_id,
+      ResourceTarget::Stack(updated.id.clone()),
+    )
+    .await;
+    Ok(())
   }
 
   // RENAME
@@ -363,12 +391,38 @@ impl super::KomodoResource for Stack {
     stack: &Resource<Self::Config, Self::Info>,
     update: &mut Update,
   ) -> anyhow::Result<()> {
+    let StackConfig {
+      swarm_id,
+      server_id,
+      ..
+    } = &stack.config;
     // If it is Up, it should be taken down
-    let state = get_stack_state(stack)
-      .await
-      .context("failed to get stack state")?;
-    if matches!(state, StackState::Down | StackState::Unknown) {
-      return Ok(());
+    let state = state_for_teardown(
+      StackState::Unknown,
+      || async { anyhow::Ok(get_stack_state(stack).await) },
+      poll_host(swarm_id, server_id),
+    )
+    .await?;
+    match state {
+      StackState::Down => return Ok(()),
+      StackState::Unknown => {
+        if on_disabled_server(swarm_id, server_id).await {
+          update.push_simple_log(
+            "Destroy Stack",
+            "Skipping stack destroy, Server is disabled.",
+          );
+        } else {
+          update.push_error_log(
+            "Destroy Stack",
+            String::from(
+              "Could not tell whether the Stack is deployed, as its Swarm / Server can't be reached, or its Docker doesn't list the containers. \
+              Its containers / services were not removed: remove them on the host if they still run.",
+            ),
+          );
+        }
+        return Ok(());
+      }
+      _ => {}
     }
     // stack needs to be destroyed
     let swarm_or_server = match get_swarm_or_server(
@@ -405,8 +459,8 @@ impl super::KomodoResource for Stack {
         .await
         {
           Ok(log) => update.logs.push(log),
-          Err(e) => update.push_simple_log(
-            "Failed to destroy stack",
+          Err(e) => update.push_error_log(
+            "Destroy Stack",
             format_serror(
               &e.context(
                 "Failed to destroy Stack on Swarm before delete",
@@ -428,8 +482,7 @@ impl super::KomodoResource for Stack {
         let periphery = match periphery_client(&server).await {
           Ok(periphery) => periphery,
           Err(e) => {
-            // This case won't ever happen, as periphery_client only fallible if the server is disabled.
-            // Leaving it for completeness sake
+            // Eg. an inbound Server which isn't connected.
             update.push_error_log(
               "Destroy Stack",
               format_serror(
@@ -448,8 +501,8 @@ impl super::KomodoResource for Stack {
           .await
         {
           Ok(log) => update.logs.push(log),
-          Err(e) => update.push_simple_log(
-            "Failed to destroy stack",
+          Err(e) => update.push_error_log(
+            "Destroy Stack",
             format_serror(
               &e.context(
                 "failed to destroy stack on periphery server before delete",
@@ -468,9 +521,24 @@ impl super::KomodoResource for Stack {
     resource: &Resource<Self::Config, Self::Info>,
     _update: &mut Update,
   ) -> anyhow::Result<()> {
-    stack_status_cache().remove(&resource.id).await;
+    // No monitoring loop reaches it any more.
+    super::clear_detached_status(ResourceTarget::Stack(
+      resource.id.clone(),
+    ))
+    .await;
     Ok(())
   }
+}
+
+/// Refreshes the Stack's cached contents (files, services), after a
+/// create or an update.
+async fn refresh_contents(stack: &Stack, update: &mut Update) {
+  if let Err(e) = super::refresh_stack_cache(stack.clone()).await {
+    update.push_error_log(
+      "Refresh stack cache",
+      format_serror(&e.context("The stack cache has failed to refresh. This may be due to a misconfiguration of the Stack").into())
+    );
+  };
 }
 
 #[instrument("ValidateStackConfig", skip_all)]
@@ -478,31 +546,13 @@ async fn validate_config(
   config: &mut PartialStackConfig,
   user: &User,
 ) -> anyhow::Result<()> {
-  if let Some(swarm_id) = &config.swarm_id
-    && !swarm_id.is_empty()
-  {
-    let swarm = get_check_permissions::<Swarm>(
-      swarm_id,
-      user,
-      PermissionLevel::Read.attach(),
-    )
-    .await
-    .context("Cannot attach Stack to this Swarm")?;
-    config.swarm_id = Some(swarm.id);
-  }
-  if let Some(server_id) = &config.server_id
-    && !server_id.is_empty()
-  {
-    let server = get_check_permissions::<Server>(
-      server_id,
-      user,
-      PermissionLevel::Read.attach(),
-    )
-    .await
-    .context("Cannot attach Stack to this Server")?;
-    // in case it comes in as name
-    config.server_id = Some(server.id);
-  }
+  validate_host_attach(
+    &mut config.swarm_id,
+    &mut config.server_id,
+    user,
+    ResourceTargetVariant::Stack,
+  )
+  .await?;
   if let Some(linked_repo) = &config.linked_repo
     && !linked_repo.is_empty()
   {

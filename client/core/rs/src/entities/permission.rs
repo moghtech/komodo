@@ -18,8 +18,8 @@ use super::{MongoId, ResourceTarget};
   feature = "mongo",
   derive(mongo_indexed::derive::MongoIndexed)
 )]
-// To query for all permissions on user target
-#[cfg_attr(feature = "mongo", doc_index({ "user_target.type": 1, "user_target.id": 1 }))]
+// The permissions of a user target are queried
+// by the prefix of the unique index below.
 // To query for all permissions on a resource target
 #[cfg_attr(feature = "mongo", doc_index({ "resource_target.type": 1, "resource_target.id": 1 }))]
 // Only one permission allowed per user / resource target
@@ -172,9 +172,14 @@ pub enum SpecificPermission {
   ///   - Allowed to attach Deployments to the Build
   Attach,
   /// On **Server**
-  ///   - Access the `container inspect` apis
+  ///   - Access the `docker inspect` apis: containers, images (and their history),
+  ///     networks and volumes
   /// On **Stack / Deployment**
   ///   - Access `container inspect` apis for associated containers
+  /// On **Stack / Build / Resource Sync**
+  ///   - See the file contents cached on the info: a Stack's remote / deployed
+  ///     files and resolved compose config, a Build's dockerfile, a Sync's files
+  ///     (users with Write see them too)
   Inspect,
   /// On **Server**
   ///   - Read all container logs on the server

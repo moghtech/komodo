@@ -11,7 +11,6 @@ import { PageGuard } from "mogh_ui";
 import { Section } from "mogh_ui";
 import { ShowHideButton } from "mogh_ui";
 import { Box, Center, Group, Text } from "@mantine/core";
-import { Types } from "komodo_client";
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
@@ -43,20 +42,32 @@ function ImageInner({
   useSetTitle(`${server?.name} | Image | ${imageName}`);
   const nav = useNavigate();
 
-  const { specific } = usePermissions({
+  // Image inspect and history need the Inspect permission on the Server.
+  // Without it, the page shows what the image list carries.
+  const { specificInspect } = usePermissions({
     type: "Server",
     id: serverId,
   });
 
-  const {
-    data: image,
-    isPending,
-    isError,
-  } = useRead("InspectImage", {
-    server: serverId,
-    image: imageName,
-  });
+  const inspect = useRead(
+    "InspectImage",
+    { server: serverId, image: imageName },
+    { enabled: specificInspect },
+  );
+  const list = useRead(
+    "ListImages",
+    { server: serverId },
+    { enabled: !specificInspect },
+  );
+  const image = specificInspect ? inspect.data : undefined;
+  const listItem = specificInspect
+    ? undefined
+    : list.data?.find((image) => image.name === imageName);
+  const isPending = specificInspect ? inspect.isPending : list.isPending;
+  const isError = specificInspect ? inspect.isError : list.isError;
+  const found = specificInspect ? !!image : !!listItem;
 
+  const imageId = image?.Id ?? listItem?.id;
   const containers = useRead(
     "ListContainers",
     {
@@ -64,13 +75,14 @@ function ImageInner({
     },
     { refetchInterval: 10_000 },
   ).data?.filter((container) =>
-    !image?.Id ? false : container.image_id === image?.Id,
+    !imageId ? false : container.image_id === imageId,
   );
 
-  const history = useRead("ListImageHistory", {
-    server: serverId,
-    image: imageName,
-  }).data;
+  const history = useRead(
+    "ListImageHistory",
+    { server: serverId, image: imageName },
+    { enabled: specificInspect },
+  ).data;
 
   const { mutate: deleteImage, isPending: deletePending } = useExecute(
     "DeleteImage",
@@ -82,18 +94,24 @@ function ImageInner({
   const unused = containers && containers.length === 0 ? true : false;
   const intention = unused ? "Critical" : "Good";
 
+  const details = {
+    Architecture: image?.Architecture,
+    Os: image?.Os,
+    Size: image?.Size ?? listItem?.size,
+  };
+
   return (
     <PageGuard
       isPending={isPending}
       error={
         isError
           ? "Failed to inspect image."
-          : !image
+          : !found
             ? "No image found with name: " + imageName
             : undefined
       }
     >
-      {image && (
+      {found && (
         <ResourceSubPage
           entityTypeName="Image"
           parentType="Server"
@@ -103,11 +121,11 @@ function ImageInner({
           intent={intention}
           state={unused ? "Unused" : "In Use"}
           info={
-            image.Id && (
+            imageId && (
               <Group gap="xs">
                 <Text>Id:</Text>
-                <Text title={image.Id} maw={150} className="text-ellipsis">
-                  {image.Id}
+                <Text title={imageId} maw={150} className="text-ellipsis">
+                  {imageId}
                 </Text>
               </Group>
             )
@@ -136,16 +154,20 @@ function ImageInner({
           <Section title="Details" icon={<ICONS.Info size="1.3rem" />}>
             <DataTable
               tableKey="image-info"
-              data={[image]}
+              data={[details]}
               columns={[
-                {
-                  accessorKey: "Architecture",
-                  header: "Architecture",
-                },
-                {
-                  accessorKey: "Os",
-                  header: "Os",
-                },
+                ...(specificInspect
+                  ? [
+                      {
+                        accessorKey: "Architecture",
+                        header: "Architecture",
+                      },
+                      {
+                        accessorKey: "Os",
+                        header: "Os",
+                      },
+                    ]
+                  : []),
                 {
                   accessorKey: "Size",
                   header: "Size",
@@ -191,9 +213,7 @@ function ImageInner({
             </Section>
           )}
 
-          {specific.includes(Types.SpecificPermission.Inspect) && (
-            <InspectSection json={image} showToggle />
-          )}
+          {image && <InspectSection json={image} showToggle />}
 
           <DockerLabelsSection labels={image?.Config?.Labels} />
         </ResourceSubPage>

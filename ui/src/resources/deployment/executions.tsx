@@ -1,8 +1,15 @@
 import { useEffect, useState } from "react";
 import { Group, Select, Stack, Text } from "@mantine/core";
-import { useExecute, useInvalidate, useListItem, useRead } from "@/lib/hooks";
+import {
+  useExecute,
+  useInvalidateActionStateAfter,
+  useIsCancelling,
+  useListItem,
+  useRead,
+} from "@/lib/hooks";
 import { Types } from "komodo_client";
-import { EXECUTION_ACTION_STATE_REQUERY_MS, parseKeyValue } from "@/lib/utils";
+import { deploymentIsUp } from "@/lib/utils";
+import { parseKeyValue } from "@/lib/parse";
 import { useDeployment } from ".";
 import { ICONS } from "@/lib/icons";
 import { ConfirmButton } from "mogh_ui";
@@ -11,17 +18,6 @@ import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
 interface DeploymentId {
   id: string;
 }
-
-const useInvalidateActionState = () => {
-  const invalidate = useInvalidate();
-  return {
-    onSuccess: () =>
-      setTimeout(
-        () => invalidate(["GetDeploymentActionState"]),
-        EXECUTION_ACTION_STATE_REQUERY_MS,
-      ),
-  };
-};
 
 export function DeployDeployment({ id }: DeploymentId) {
   const deployment = useRead("GetDeployment", { deployment: id }).data;
@@ -34,7 +30,11 @@ export function DeployDeployment({ id }: DeploymentId) {
 
   const { mutateAsync: deploy, isPending } = useExecute(
     "Deploy",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
+  const { mutate: cancel, isPending: cancelPending } = useExecute(
+    "CancelDeploy",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
   );
 
   const deployment_item = useListItem("Deployment", id);
@@ -44,14 +44,34 @@ export function DeployDeployment({ id }: DeploymentId) {
     { deployment: id },
     { refetchInterval: 5_000 },
   ).data?.deploying;
-
-  const pending = isPending || deploying;
+  const cancelling = useIsCancelling(
+    { type: "Deployment", id },
+    Types.Operation.Deploy,
+    Types.Operation.CancelDeploy,
+  );
 
   if (!deployment) return null;
 
+  if (deploying) {
+    return (
+      <ConfirmButton
+        variant="filled"
+        color="red"
+        icon={<ICONS.Cancel size="1rem" />}
+        onClick={() => cancel({ deployment: id })}
+        loading={cancelPending || cancelling}
+      >
+        Cancel Deploy
+      </ConfirmButton>
+    );
+  }
+
+  // Unknown counts as deployed: Core can't see the container (eg. the
+  // Server's docker fails to list them), which says nothing about it
+  // running, and a deploy recreates it. It gets the typed name confirm
+  // of a Redeploy, not the two click Deploy.
   const deployed =
-    deployment_item?.info.state !== Types.DeploymentState.NotDeployed &&
-    deployment_item?.info.state !== Types.DeploymentState.Unknown;
+    deployment_item?.info.state !== Types.DeploymentState.NotDeployed;
 
   const term_signal_labels =
     deployed &&
@@ -66,8 +86,8 @@ export function DeployDeployment({ id }: DeploymentId) {
         confirmText={deployment.name}
         icon={<ICONS.Deploy size="1rem" />}
         onConfirm={() => deploy({ deployment: id, stop_signal: signal })}
-        disabled={pending}
-        loading={pending}
+        disabled={isPending}
+        loading={isPending}
         additional={
           term_signal_labels && term_signal_labels.length > 1 ? (
             <TermSignalSelector
@@ -86,8 +106,8 @@ export function DeployDeployment({ id }: DeploymentId) {
       <ConfirmButton
         icon={<ICONS.Deploy size="1rem" />}
         onClick={() => deploy({ deployment: id })}
-        disabled={pending}
-        loading={pending}
+        disabled={isPending}
+        loading={isPending}
       >
         Deploy
       </ConfirmButton>
@@ -106,7 +126,7 @@ export function DestroyDeployment({ id }: DeploymentId) {
 
   const { mutateAsync: destroy, isPending } = useExecute(
     "DestroyDeployment",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
   );
 
   const state = useListItem("Deployment", id)?.info.state;
@@ -156,7 +176,7 @@ export function PullDeployment({ id }: DeploymentId) {
   const deployment = useDeployment(id);
   const { mutate: pull, isPending: pullPending } = useExecute(
     "PullDeployment",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
   );
   const action_state = useRead(
     "GetDeploymentActionState",
@@ -185,7 +205,7 @@ export function RestartDeployment({ id }: DeploymentId) {
   const state = deployment?.info.state;
   const { mutateAsync: restart, isPending: restartPending } = useExecute(
     "RestartDeployment",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
   );
   const action_state = useRead(
     "GetDeploymentActionState",
@@ -197,7 +217,7 @@ export function RestartDeployment({ id }: DeploymentId) {
 
   if (!deployment || deployment.info.swarm_id) return null;
 
-  if (state !== Types.DeploymentState.Running) {
+  if (!deploymentIsUp(state)) {
     return null;
   }
 
@@ -219,7 +239,7 @@ export function StartStopDeployment({ id }: DeploymentId) {
   const state = deployment?.info.state;
   const { mutate: start, isPending: startPending } = useExecute(
     "StartDeployment",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
   );
   const action_state = useRead(
     "GetDeploymentActionState",
@@ -259,7 +279,7 @@ function StopDeployment({ id }: DeploymentId) {
 
   const { mutateAsync: stop, isPending } = useExecute(
     "StopDeployment",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
   );
   const stopping = useRead(
     "GetDeploymentActionState",
@@ -335,11 +355,11 @@ export function PauseUnpauseDeployment({ id }: DeploymentId) {
   const state = deployment?.info.state;
   const { mutate: unpause, isPending: unpausePending } = useExecute(
     "UnpauseDeployment",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
   );
   const { mutateAsync: pause, isPending: pausePending } = useExecute(
     "PauseDeployment",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
   );
   const action_state = useRead(
     "GetDeploymentActionState",
@@ -363,7 +383,7 @@ export function PauseUnpauseDeployment({ id }: DeploymentId) {
       </ConfirmButton>
     );
   }
-  if (state === Types.DeploymentState.Running) {
+  if (deploymentIsUp(state)) {
     return (
       <ConfirmModalWithDisable
         confirmText={deployment.name}

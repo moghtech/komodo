@@ -45,7 +45,7 @@ pub type GetTagResponse = Tag;
   description = "List data for tags matching optional mongo query.",
   request_body(content = ListTags),
   responses(
-    (status = 200, description = "The list of tags", body = ListTagsResponse),
+    (status = 200, description = "The list of tags", body = [Tag]),
   ),
 )]
 pub fn list_tags() {}
@@ -59,6 +59,10 @@ pub fn list_tags() {}
 #[response(ListTagsResponse)]
 #[error(mogh_error::Error)]
 pub struct ListTags {
+  /// An optional mongo query to filter the tags.
+  /// For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
+  /// `$regex`, `$elemMatch`): operators evaluating expressions
+  /// (`$expr`, `$where`, `$function`...) are refused with `400`.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<serde_json::Value>))]
   pub query: Option<MongoDocument>,
 }

@@ -21,7 +21,11 @@ pub enum UpdateCommand {
   Variable {
     /// The name of the variable.
     name: String,
-    /// The value to set variable to.
+    /// The value to set the variable to. Leave it out (or pass `-`)
+    /// to type it (hidden) or pipe it in, as the value of a secret
+    /// variable must be: km doesn't take it from the command line,
+    /// where the process list and shell history show it.
+    #[arg(default_value = "-")]
     value: String,
     /// Whether the value should be set to secret.
     /// If unset, will leave the variable secret setting as-is.
@@ -53,6 +57,10 @@ pub struct UpdateResource {
   /// Note. Should be enclosed in single or double quotes.
   /// Values containing complex characters (like URLs)
   /// will need to be url-encoded in order to be parsed correctly.
+  ///
+  /// `-` reads it from stdin, for an update which holds a secret
+  /// (eg. `webhook_secret`): the process list and shell history
+  /// show the command line.
   pub update: String,
   /// Always continue on user confirmation prompts.
   #[arg(long, short = 'y', default_value_t = false)]
@@ -64,17 +72,18 @@ pub enum UpdateUserCommand {
   /// Update the users password. Fails if user is not "Local" user (ie OIDC). (alias: `pw`)
   #[clap(alias = "pw")]
   Password {
-    /// The new password to use.
+    /// Where to read the new password from: `-` (the default) to
+    /// type it (hidden, twice) or pipe it in, or
+    /// `file:/path/to/password`. Never the password itself, which the
+    /// process list and shell history would show.
+    #[arg(default_value = "-", value_name = "SOURCE")]
     password: String,
-    /// Whether to print unsanitized config,
-    /// including sensitive credentials.
-    #[arg(long, action)]
-    unsanitized: bool,
     /// Always continue on user confirmation prompts.
     #[arg(long, short = 'y', default_value_t = false)]
     yes: bool,
   },
-  /// Un/assign super admin to user. (aliases: `supa`, `sa`)
+  /// Un/assign super admin to user. Assigning also makes the
+  /// user admin, unassigning leaves admin as is. (aliases: `supa`, `sa`)
   #[clap(alias = "supa", alias = "sa")]
   SuperAdmin {
     #[clap(default_value_t = super::CliEnabled::Yes)]
