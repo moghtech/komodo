@@ -300,6 +300,8 @@ pub fn repo_link(
   branch: &str,
   https: bool,
 ) -> String {
+  let provider =
+    komodo_client::entities::strip_git_provider_scheme(provider);
   let mut res = format!(
     "http{}://{provider}/{repo}",
     if https { "s" } else { "" }
@@ -388,5 +390,31 @@ mod tests {
       assert!(!linked.config.git_https);
       assert!(own_https);
     }
+  }
+
+  #[test]
+  fn repo_link_avoids_duplicate_scheme_prefix() {
+    assert_eq!(
+      repo_link(
+        "https://git.example.com",
+        "owner/repo",
+        "main",
+        true
+      ),
+      "https://git.example.com/owner/repo"
+    );
+    assert_eq!(
+      repo_link("https://github.com/", "owner/repo", "dev", true),
+      "https://github.com/owner/repo/tree/dev"
+    );
+    assert_eq!(
+      repo_link(
+        "http://git.example.com",
+        "owner/repo",
+        "main",
+        false
+      ),
+      "http://git.example.com/owner/repo"
+    );
   }
 }
