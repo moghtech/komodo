@@ -153,6 +153,27 @@ pub fn git_clone_provider(provider: &str) -> String {
   optional_string(provider).unwrap_or_else(default_git_provider)
 }
 
+/// Strips an optional `http://` or `https://` scheme prefix
+/// (case-insensitive) and trailing slashes from a git provider domain
+/// so callers prepending a protocol do not produce duplicate schemes.
+pub fn strip_git_provider_scheme(provider: &str) -> &str {
+  let provider = provider.trim();
+  let provider = if provider
+    .get(..8)
+    .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+  {
+    &provider[8..]
+  } else if provider
+    .get(..7)
+    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+  {
+    &provider[7..]
+  } else {
+    provider
+  };
+  provider.trim_end_matches('/')
+}
+
 pub(crate) fn default_git_https() -> bool {
   true
 }
@@ -724,14 +745,12 @@ impl RepoExecutionArgs {
       None => String::new(),
     };
     let protocol = if self.https { "https" } else { "http" };
+    let provider = strip_git_provider_scheme(&self.provider);
     let repo = self
       .repo
       .as_ref()
       .context("resource has no repo attached")?;
-    Ok(format!(
-      "{protocol}://{access_token_at}{}/{repo}",
-      self.provider
-    ))
+    Ok(format!("{protocol}://{access_token_at}{provider}/{repo}"))
   }
 
   pub fn unique_path(
@@ -2013,6 +2032,59 @@ mod tests {
         git_clone_provider(provider)
       );
     }
+  }
+
+  /// A provider configured with a scheme prefix (eg. `https://git.example.com`)
+  /// must not produce a duplicate protocol prefix in the clone url.
+  #[test]
+  fn remote_url_avoids_duplicate_scheme_prefix() {
+    use super::*;
+    let make = |provider: &str, https: bool| RepoExecutionArgs {
+      name: String::from("app"),
+      provider: provider.to_string(),
+      https,
+      account: None,
+      repo: Some(String::from("owner/repo")),
+      branch: String::from("main"),
+      commit: None,
+      destination: None,
+      default_folder: DefaultRepoFolder::Builds,
+    };
+
+    assert_eq!(
+      make("https://git.example.com", true)
+        .remote_url(None)
+        .unwrap(),
+      "https://git.example.com/owner/repo"
+    );
+    assert_eq!(
+      make("https://git.example.com", true)
+        .remote_url(Some("user:secret"))
+        .unwrap(),
+      "https://user:secret@git.example.com/owner/repo"
+    );
+    assert_eq!(
+      make("http://git.example.com", false)
+        .remote_url(None)
+        .unwrap(),
+      "http://git.example.com/owner/repo"
+    );
+    assert_eq!(
+      make("https://git.example.com/", false)
+        .remote_url(None)
+        .unwrap(),
+      "http://git.example.com/owner/repo"
+    );
+    assert_eq!(
+      make("HTTPS://git.example.com:8443/", true)
+        .remote_url(None)
+        .unwrap(),
+      "https://git.example.com:8443/owner/repo"
+    );
+    assert_eq!(
+      make("git.example.com", true).remote_url(None).unwrap(),
+      "https://git.example.com/owner/repo"
+    );
   }
 
   /// Every target has a link, System included (it panicked).
