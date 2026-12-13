@@ -1,13 +1,7 @@
-import { useLocalStorage } from "@mantine/hooks";
+import TabsView, { ViewTab } from "@/components/tabs-view";
 import { useRepo } from ".";
-import { useMemo } from "react";
-import {
-  MobileFriendlyTabsSelector,
-  TabNoContent,
-} from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import { repoStateIntention } from "@/lib/color";
-import { Tabs } from "@mantine/core";
 import RepoConfig from "./config";
 import { useRead } from "@/lib/hooks";
 import RepoLinkedResourcesSection from "./resources";
@@ -15,72 +9,51 @@ import RepoLinkedResourcesSection from "./resources";
 type RepoTabsView = "Config" | "Resources";
 
 export default function RepoTabs({ id }: { id: string }) {
-  const [view, setView] = useLocalStorage<RepoTabsView>({
-    key: "repo-tabs-v1",
-    defaultValue: "Config",
-  });
   const info = useRepo(id)?.info;
-  const stacks =
-    useRead("ListStacks", {}).data?.filter(
-      (stack) => stack.info.linked_repo === id,
-    ) ?? [];
-  const noStacks = stacks.length === 0;
-  const builds =
-    useRead("ListBuilds", {}).data?.filter(
-      (build) => build.info.linked_repo === id,
-    ) ?? [];
-  const noBuilds = builds.length === 0;
-  const syncs =
-    useRead("ListResourceSyncs", {}).data?.filter(
-      (sync) => sync.info.linked_repo === id,
-    ) ?? [];
-  const noSyncs = syncs.length === 0;
+  const stacks = useRead("ListStacks", {
+    query: { specific: { linked_repos: [id] } },
+    limit: 1,
+  }).data;
+  const builds = useRead("ListBuilds", {
+    query: { specific: { linked_repos: [id] } },
+    limit: 1,
+  }).data;
+  const syncs = useRead("ListResourceSyncs", {
+    query: { specific: { linked_repos: [id] } },
+    limit: 1,
+  }).data;
+  // Known once each list is loaded: until then the tab stays usable,
+  // so a remembered Resources view isn't swapped for Config meanwhile.
+  const noResources =
+    !!stacks &&
+    !!builds &&
+    !!syncs &&
+    !stacks.length &&
+    !builds.length &&
+    !syncs.length;
 
-  const noResources = noStacks && noBuilds && noSyncs;
-
-  const tabs = useMemo<TabNoContent[]>(
-    () => [
-      {
-        value: "Config",
-        icon: ICONS.Config,
-      },
-      {
-        value: "Resources",
-        icon: ICONS.Resources,
-        disabled: noResources,
-      },
-    ],
-    [noResources],
-  );
-
-  const Selector = (
-    <MobileFriendlyTabsSelector
-      tabs={tabs}
-      value={view}
-      onValueChange={setView as any}
-    />
-  );
-
-  let View = Selector;
-  switch (view) {
-    case "Config":
-      View = <RepoConfig id={id} titleOther={Selector} />;
-      break;
-    case "Resources":
-      View = (
-        <RepoLinkedResourcesSection
-          stacks={stacks}
-          builds={builds}
-          syncs={syncs}
-          titleOther={Selector}
-        />
-      );
-      break;
-  }
+  const tabs: ViewTab<RepoTabsView>[] = [
+    {
+      value: "Config",
+      icon: ICONS.Config,
+      render: (selector) => <RepoConfig id={id} titleOther={selector} />,
+    },
+    {
+      value: "Resources",
+      icon: ICONS.Resources,
+      disabled: noResources,
+      render: (selector) => (
+        <RepoLinkedResourcesSection repoId={id} titleOther={selector} />
+      ),
+    },
+  ];
 
   return (
-    <Tabs color={repoStateIntention(info?.state)} value={view}>
-      {View}
-    </Tabs>
+    <TabsView
+      kind="repo"
+      tabs={tabs}
+      fallback="Config"
+      color={repoStateIntention(info?.state)}
+    />
   );
 }

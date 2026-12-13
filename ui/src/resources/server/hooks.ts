@@ -58,21 +58,29 @@ export function useServerStats(id: string) {
   ).data;
 }
 
-export function useServerThresholds(id: string) {
-  const isServerAvailable = useIsServerAvailable(id);
-  const config = useRead(
-    "GetServer",
-    { server: id },
-    {
-      enabled: isServerAvailable,
-    },
-  ).data?.config as any;
+export function serverThresholds(server: Types.ServerListItem | undefined) {
+  const thresholds = server?.info.alerting_thresholds;
   return {
-    cpuWarning: config?.cpu_warning ?? 75,
-    cpuCritical: config?.cpu_critical ?? 90,
-    memWarning: config?.mem_warning ?? 75,
-    memCritical: config?.mem_critical ?? 90,
-    diskWarning: config?.disk_warning ?? 75,
-    diskCritical: config?.disk_critical ?? 90,
+    cpuWarning: thresholds?.cpu_warning ?? 75,
+    cpuCritical: thresholds?.cpu_critical ?? 90,
+    memWarning: thresholds?.mem_warning ?? 75,
+    memCritical: thresholds?.mem_critical ?? 90,
+    diskWarning: thresholds?.disk_warning ?? 75,
+    diskCritical: thresholds?.disk_critical ?? 90,
   };
+}
+
+export function useServerThresholds(id: string) {
+  const server = useServer(id);
+  return serverThresholds(server);
+}
+
+/**
+ * Whether the container terminals of a Server are disabled. Unknown
+ * (its list item not loaded) counts as disabled: the container tabs
+ * did so and the stack service tabs didn't, so the same container's
+ * Terminals tab differed between the two pages.
+ */
+export function useContainerTerminalsDisabled(serverId: string | undefined) {
+  return useServer(serverId)?.info.container_terminals_disabled ?? true;
 }

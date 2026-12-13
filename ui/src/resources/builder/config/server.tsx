@@ -1,24 +1,28 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
-import ResourceLink from "@/resources/link";
-import ResourceSelector from "@/resources/selector";
+import ServerIdsField from "@/components/config/server-ids";
+import {
+  useRead,
+  useWrite,
+  useLocalDraft,
+  useConfigCanWrite,
+} from "@/lib/hooks";
 import { Config } from "mogh_ui";
-import { ConfigItem } from "mogh_ui";
-import { Group } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 
 export default function ServerBuilderConfig({ id }: { id: string }) {
-  const { canWrite } = usePermissions({ type: "Builder", id });
+  const canWrite = useConfigCanWrite({ type: "Builder", id });
   const config = useRead("GetBuilder", { builder: id }).data?.config;
-  const [update, setUpdate] = useLocalStorage<
-    Partial<Types.ServerBuilderConfig>
-  >({
-    key: `server-builder-${id}-update-v1`,
-    defaultValue: {},
-  });
+  const [update, setUpdate] = useLocalDraft<Partial<Types.ServerBuilderConfig>>(
+    {
+      key: `server-builder-${id}-update-v1`,
+      defaultValue: {},
+      readOnly: !canWrite,
+    },
+  );
   const { mutateAsync } = useWrite("UpdateBuilder");
+
   if (!config) return null;
 
+  // `canWrite` includes `ui_write_disabled` (also for admins).
   const disabled = !canWrite;
 
   return (
@@ -36,36 +40,15 @@ export default function ServerBuilderConfig({ id }: { id: string }) {
             label: "Server",
             labelHidden: true,
             fields: {
-              server_id: (serverId, set) => {
-                return (
-                  <ConfigItem
-                    label={
-                      serverId ? (
-                        <Group fz="h3" fw="bold">
-                          Server:
-                          <ResourceLink
-                            type="Server"
-                            id={serverId}
-                            fz="h3"
-                            iconSize="1.2rem"
-                          />
-                        </Group>
-                      ) : (
-                        "Select Server"
-                      )
-                    }
-                    description="Select the Server to build on."
-                  >
-                    <ResourceSelector
-                      type="Server"
-                      selected={serverId}
-                      onSelect={(server_id) => set({ server_id })}
-                      disabled={disabled}
-                      clearable
-                    />
-                  </ConfigItem>
-                );
-              },
+              server_ids: (serverIds, set) => (
+                <ServerIdsField
+                  label="Select Servers"
+                  description="If multiple servers are configured, builds will be distributed among them."
+                  serverIds={serverIds}
+                  set={(server_ids) => set({ server_ids })}
+                  disabled={disabled}
+                />
+              ),
             },
           },
         ],

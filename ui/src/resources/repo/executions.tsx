@@ -1,4 +1,9 @@
-import { useExecute, usePermissions, useRead } from "@/lib/hooks";
+import {
+  useExecute,
+  useInvalidateActionStateAfter,
+  usePermissions,
+  useRead,
+} from "@/lib/hooks";
 import { useRepo } from ".";
 import { useBuilder } from "../builder";
 import { Types } from "komodo_client";
@@ -6,11 +11,14 @@ import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 
 export function CloneRepo({ id }: { id: string }) {
-  const { mutate, isPending } = useExecute("CloneRepo");
+  const { mutate, isPending } = useExecute(
+    "CloneRepo",
+    useInvalidateActionStateAfter("GetRepoActionState"),
+  );
   const cloning = useRead(
     "GetRepoActionState",
     { repo: id },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data?.cloning;
   const info = useRepo(id)?.info;
   if (!info?.server_id) return null;
@@ -30,11 +38,14 @@ export function CloneRepo({ id }: { id: string }) {
 }
 
 export function PullRepo({ id }: { id: string }) {
-  const { mutate, isPending } = useExecute("PullRepo");
+  const { mutate, isPending } = useExecute(
+    "PullRepo",
+    useInvalidateActionStateAfter("GetRepoActionState"),
+  );
   const pulling = useRead(
     "GetRepoActionState",
     { repo: id },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data?.pulling;
   const info = useRepo(id)?.info;
   if (!info?.server_id) return null;
@@ -59,7 +70,7 @@ export function BuildRepo({ id }: { id: string }) {
   const building = useRead(
     "GetRepoActionState",
     { repo: id },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data?.building;
   const updates = useRead("ListUpdates", {
     query: {
@@ -67,16 +78,26 @@ export function BuildRepo({ id }: { id: string }) {
       "target.id": id,
     },
   }).data;
-  const { mutate: run_mutate, isPending: runPending } = useExecute("BuildRepo");
-  const { mutate: cancel_mutate, isPending: cancelPending } =
-    useExecute("CancelRepoBuild");
+  const { mutate: run_mutate, isPending: runPending } = useExecute(
+    "BuildRepo",
+    useInvalidateActionStateAfter("GetRepoActionState"),
+  );
+  const { mutate: cancel_mutate, isPending: cancelPending } = useExecute(
+    "CancelRepoBuild",
+    useInvalidateActionStateAfter("GetRepoActionState"),
+  );
 
   const repo = useRepo(id);
+  // BuildRepo needs Execute on the Repo only, and Builders are often
+  // admin managed: whether one is attached is the Repo's `builder_id`,
+  // not a Builder the user can read (the button was missing then).
   const builder = useBuilder(repo?.info.builder_id);
+  // A Server Builder's build can't be cancelled; an unreadable Builder
+  // (`undefined`) counts as cancellable, and Core decides.
   const canCancel = builder?.info.builder_type !== "Server";
 
   // Don't show if builder not attached
-  if (!builder) return null;
+  if (!repo?.info.builder_id) return null;
 
   // make sure hidden without perms.
   // not usually necessary, but this button also used in deployment actions.

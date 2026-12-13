@@ -6,8 +6,7 @@ import { containerStateIntention } from "@/lib/color";
 import { Box, Group, Text } from "@mantine/core";
 import { Link } from "react-router-dom";
 import { hexColorByIntention } from "mogh_ui";
-
-export type DockerResourceType = "Container" | "Network" | "Image" | "Volume";
+import { DockerResourceType } from ".";
 
 export interface DockerResourceLinkProps {
   type: DockerResourceType;
@@ -61,20 +60,22 @@ export const DOCKER_LINK_ICONS: {
   }>;
 } = {
   Container: ({ serverId, name, size = "1rem" }) => {
-    const state =
-      useRead("ListDockerContainers", { server: serverId }).data?.find(
-        (container) => container.name === name,
-      )?.state ?? Types.ContainerStateStatusEnum.Empty;
+    const container = useRead("ListContainers", {
+      server: serverId,
+    }).data?.find((container) => container.name === name);
+    const state = container?.state ?? Types.ContainerStateStatusEnum.Empty;
     return (
       <ICONS.Container
         size={size}
-        color={hexColorByIntention(containerStateIntention(state))}
+        color={hexColorByIntention(
+          containerStateIntention(state, container?.health),
+        )}
       />
     );
   },
   Network: ({ serverId, name, size = "1rem" }) => {
     const containers =
-      useRead("ListDockerContainers", { server: serverId }).data ?? [];
+      useRead("ListContainers", { server: serverId }).data ?? [];
     const noContainers = !name
       ? false
       : containers.every((container) => !container.networks?.includes(name));
@@ -89,7 +90,7 @@ export const DOCKER_LINK_ICONS: {
   },
   Image: ({ serverId, name, size = "1rem" }) => {
     const containers =
-      useRead("ListDockerContainers", { server: serverId }).data ?? [];
+      useRead("ListContainers", { server: serverId }).data ?? [];
     const noContainers = !name
       ? false
       : containers.every((container) => container.image_id !== name);
@@ -98,7 +99,7 @@ export const DOCKER_LINK_ICONS: {
   },
   Volume: ({ serverId, name, size = "1rem" }) => {
     const containers =
-      useRead("ListDockerContainers", { server: serverId }).data ?? [];
+      useRead("ListContainers", { server: serverId }).data ?? [];
     const noContainers = !name
       ? false
       : containers.every((container) => !container.volumes?.includes(name));

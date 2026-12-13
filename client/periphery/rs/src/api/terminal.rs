@@ -6,7 +6,11 @@ use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Execute Sentinels
+/// Execute Sentinels. The shell prints each with the execution's
+/// channel id appended (`__KOMODO_START_OF_OUTPUT__<channel>`), so an
+/// execution only forwards its own output, never the output of another
+/// execution on the same terminal. Periphery ends the stream of an
+/// execution with [END_OF_OUTPUT] as is.
 pub const START_OF_OUTPUT: &str = "__KOMODO_START_OF_OUTPUT__";
 pub const END_OF_OUTPUT: &str = "__KOMODO_END_OF_OUTPUT__";
 

@@ -45,6 +45,15 @@ impl super::KomodoResource for Builder {
     &db_client().builders
   }
 
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.builders
+  }
+
   async fn to_list_item(
     builder: Resource<Self::Config, Self::Info>,
   ) -> Self::ListItem {
@@ -54,7 +63,7 @@ impl super::KomodoResource for Builder {
       }
       BuilderConfig::Server(config) => (
         BuilderConfigVariant::Server.to_string(),
-        Some(config.server_id),
+        Some(config.server_ids.join(", ")),
       ),
       BuilderConfig::Aws(config) => (
         BuilderConfigVariant::Aws.to_string(),
@@ -184,10 +193,11 @@ async fn validate_config(
   config: &mut PartialBuilderConfig,
   user: &User,
 ) -> anyhow::Result<()> {
-  match config {
-    PartialBuilderConfig::Server(PartialServerBuilderConfig {
-      server_id: Some(server_id),
-    }) if !server_id.is_empty() => {
+  if let PartialBuilderConfig::Server(PartialServerBuilderConfig {
+    server_ids: Some(server_ids),
+  }) = config
+  {
+    for server_id in server_ids {
       let server = super::get_check_permissions::<Server>(
         server_id,
         user,
@@ -196,7 +206,6 @@ async fn validate_config(
       .await?;
       *server_id = server.id;
     }
-    _ => {}
   }
   Ok(())
 }

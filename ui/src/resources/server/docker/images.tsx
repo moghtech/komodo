@@ -1,6 +1,8 @@
 import { ReactNode } from "react";
 import { useServerDockerSearch } from ".";
-import { useRead } from "@/lib/hooks";
+import { useDockerSelectionState, useRead } from "@/lib/hooks";
+import { dockerSelectKey } from "@/lib/docker-selection";
+import DockerBatchExecutions from "@/components/docker/batch-executions";
 import { filterBySplit } from "mogh_ui";
 import { fmtSizeBytes, Section } from "mogh_ui";
 import { Badge, Group } from "@mantine/core";
@@ -18,27 +20,34 @@ export default function ServerImages({
 }) {
   const [search, setSearch] = useServerDockerSearch();
   const images =
-    useRead("ListDockerImages", { server: id }, { refetchInterval: 10_000 })
-      .data ?? [];
+    useRead("ListImages", { server: id }, { refetchInterval: 10_000 }).data ??
+    [];
+  // This Server's rows only (lib/docker-selection.ts).
+  const selectionState = useDockerSelectionState(
+    "Image",
+    images.map(({ name }) => dockerSelectKey(id, name)),
+  );
 
   const allInUse = images.every((image) => image.in_use);
 
   const filtered = filterBySplit(images, search, (image) => image.name);
 
   return (
-    <Section
-      titleOther={titleOther}
-      actions={
-        <Group>
-          {!allInUse && <Prune serverId={id} type="Images" />}
-          <SearchInput value={search} onSearch={setSearch} />
-        </Group>
-      }
-    >
+    <Section titleOther={titleOther}>
+      <Group>
+        <DockerBatchExecutions type="Image" />
+        {!allInUse && <Prune serverId={id} type="Images" />}
+        <SearchInput value={search} onSearch={setSearch} />
+      </Group>
+
       <DataTable
         mih="60vh"
         tableKey="server-images"
         data={filtered}
+        selectOptions={{
+          selectKey: ({ name }) => dockerSelectKey(id, name),
+          state: selectionState,
+        }}
         columns={[
           {
             accessorKey: "name",
@@ -56,7 +65,6 @@ export default function ServerImages({
                 }
               />
             ),
-            size: 200,
           },
           {
             accessorKey: "id",

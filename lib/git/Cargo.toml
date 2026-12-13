@@ -2,7 +2,6 @@
 name = "git"
 version.workspace = true
 edition.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -12,6 +11,9 @@ komodo_client.workspace = true
 formatting.workspace = true
 command.workspace = true
 mogh_cache.workspace = true
+mogh_secret_file = { workspace = true, features = ["write", "tokio"] }
 #
+data-encoding.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
+urlencoding.workspace = true

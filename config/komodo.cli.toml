@@ -21,7 +21,7 @@ default_profile = "Default"
 # Default: 14
 max_backups = 7
 
-# Options: Horizontal, Veritical, Outside, Inside, All
+# Options: Horizontal, Vertical, Outside, Inside, All
 # Default: Horizontal
 table_borders = "Horizontal"
 
@@ -33,11 +33,22 @@ aliases = ["d"] # Use `km -p d ...`
 host = "https://komodo.example.com"
 # Env: KOMODO_CLI_KEY
 key = "K-..."
-# Env: KOMODO_CLI_SECRET
+# Env: KOMODO_CLI_SECRET or KOMODO_CLI_SECRET_FILE
+# `km x ... --secret` takes `-` (stdin) or `file:/path`, never the secret itself.
 secret = "S-..."
+# Or, instead of an api key, a signing key: the private key `km create signing-key`
+# (or the profile page) returned, or `file:/path/to/komodo.key`. Every request is
+# signed with it and the post-quantum key derived from it, the key is never sent.
+# Used over `key` / `secret` when set.
+# Env: KOMODO_CLI_SIGNING_KEY or KOMODO_CLI_SIGNING_KEY_FILE
+# `km x ... --signing-key` takes `-` (stdin) or `file:/path`, never the key itself.
+# signing_key = "file:/path/to/komodo.key"
 #
 # Env: KOMODO_CLI_BACKUPS_FOLDER
 backups_folder = "/backups"
+# The newest `max_backups` complete backups are kept, and the newest
+# `max_backups` failed ones. Backups made before v2.4 go once `max_backups`
+# complete backups are newer. 0 disables pruning.
 # Env: KOMODO_CLI_MAX_BACKUPS
 max_backups = 14
 #
@@ -47,7 +58,7 @@ max_backups = 14
 database.uri = ""
 ## ==== * OR * ==== ##
 # Construct the address as mongodb://{username}:{password}@{address}
-## Env: KOMODO_DATABASE_URI or KOMODO_DATABASE_URI_FILE
+## Env: KOMODO_DATABASE_ADDRESS
 database.address = "localhost:27017"
 ## Env: KOMODO_DATABASE_USERNAME or KOMODO_DATABASE_USERNAME_FILE
 database.username = ""
@@ -59,15 +70,15 @@ database.db_name = "komodo"
 #
 # DATABASE USED TO RESTORE / COPY TO
 # 
-## Env: KOMODO_CLI_DATABASE_TARGET_URI
+## Env: KOMODO_CLI_DATABASE_TARGET_URI or KOMODO_CLI_DATABASE_TARGET_URI_FILE
 database_target.uri = ""
 ## ==== * OR * ==== ##
 # Construct the address as mongodb://{username}:{password}@{address}
-## Env: KOMODO_CLI_DATABASE_TARGET_URI
+## Env: KOMODO_CLI_DATABASE_TARGET_ADDRESS
 database_target.address = "localhost:27017"
 ## Env: KOMODO_CLI_DATABASE_TARGET_USERNAME
 database_target.username = ""
-## Env: KOMODO_CLI_DATABASE_TARGET_PASSWORD
+## Env: KOMODO_CLI_DATABASE_TARGET_PASSWORD or KOMODO_CLI_DATABASE_TARGET_PASSWORD_FILE
 database_target.password = ""
 ## Env: KOMODO_CLI_DATABASE_TARGET_DB_NAME
 ## Default: komodo.

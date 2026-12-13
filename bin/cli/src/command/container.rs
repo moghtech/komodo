@@ -1,30 +1,28 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::Context;
 use colored::Colorize;
 use comfy_table::{Attribute, Cell, Color};
-use futures_util::{
-  FutureExt, TryStreamExt, stream::FuturesUnordered,
-};
+use futures_util::{TryStreamExt, stream::FuturesUnordered};
 use komodo_client::{
-  api::read::{
-    InspectDockerContainer, ListAllDockerContainers, ListServers,
-  },
+  api::read::{self, ListAllContainers},
   entities::{
     config::cli::args::container::{
       Container, ContainerCommand, InspectContainer,
     },
     docker::{
       self,
-      container::{ContainerListItem, ContainerStateStatusEnum},
+      container::{
+        ContainerListItem, ContainerSortBy, ContainerStateStatusEnum,
+      },
     },
   },
 };
 
 use crate::{
   command::{
-    PrintTable, clamp_sha, matches_wildcards, parse_wildcards,
-    print_items,
+    Page, PrintTable, clamp_sha, exact_names, matches_wildcards,
+    parse_wildcards, print_items,
   },
   config::cli_config,
 };
@@ -49,34 +47,30 @@ async fn list_containers(
     networks,
     servers,
     format,
+    page,
     command: _,
   }: &Container,
 ) -> anyhow::Result<()> {
   let client = super::komodo_client().await?;
-  let (server_map, containers) = tokio::try_join!(
-    client
-      .read(ListServers::default())
-      .map(|res| res.map(|res| res
-        .into_iter()
-        .map(|s| (s.id.clone(), s))
-        .collect::<HashMap<_, _>>())),
-    client.read(ListAllDockerContainers {
-      servers: Default::default(),
-      containers: Default::default(),
-    }),
-  )?;
-
-  // (Option<Server Name>, Container)
-  let containers = containers.into_iter().map(|c| {
-    let server = if let Some(server_id) = c.server_id.as_ref()
-      && let Some(server) = server_map.get(server_id)
-    {
-      server
-    } else {
-      return (None, c);
-    };
-    (Some(server.name.as_str()), c)
-  });
+  // Every matching container: the filters Core has are given to it,
+  // the others are applied here, and the page after them.
+  // Containers carry `server_name` inline, no Server lookup needed.
+  let containers = client
+    .read(ListAllContainers {
+      servers: exact_names(servers),
+      tags: Default::default(),
+      terms: Default::default(),
+      state: if *all || *down {
+        Vec::new()
+      } else {
+        vec![ContainerStateStatusEnum::Running]
+      },
+      limit: Some(0),
+      page: 0,
+      sort_by: ContainerSortBy::Server,
+      sort_desc: false,
+    })
+    .await?;
 
   let names = parse_wildcards(names);
   let servers = parse_wildcards(servers);
@@ -85,7 +79,7 @@ async fn list_containers(
 
   let mut containers = containers
     .into_iter()
-    .filter(|(server_name, c)| {
+    .filter(|c| {
       let state_check = if *all {
         true
       } else if *down {
@@ -108,7 +102,7 @@ async fn list_containers(
         && matches_wildcards(&names, &[c.name.as_str()])
         && matches_wildcards(
           &servers,
-          &server_name
+          &c.server_name
             .as_deref()
             .map(|i| vec![i])
             .unwrap_or_default(),
@@ -119,70 +113,58 @@ async fn list_containers(
         )
     })
     .collect::<Vec<_>>();
-  containers.sort_by(|(a_s, a), (b_s, b)| {
+  containers.sort_by(|a, b| {
     a.state
       .cmp(&b.state)
       .then(a.name.cmp(&b.name))
-      .then(a_s.cmp(b_s))
+      .then(a.server_name.cmp(&b.server_name))
       .then(a.network_mode.cmp(&b.network_mode))
       .then(a.image.cmp(&b.image))
   });
   if *reverse {
     containers.reverse();
   }
-  print_items(containers, *format, *links)?;
+  let page = Page::of(containers, *page, CONTAINER_PAGE_SIZE);
+  let hint = page.hint("Containers");
+  if !page.items.is_empty() {
+    print_items(page.items, *format, *links)?;
+  }
+  if let Some(hint) = hint {
+    eprintln!("{hint}");
+  }
   Ok(())
 }
+
+/// Containers are listed this many per page.
+const CONTAINER_PAGE_SIZE: usize = 100;
 
 pub async fn inspect_container(
   inspect: &InspectContainer,
 ) -> anyhow::Result<()> {
   let client = super::komodo_client().await?;
-  let (server_map, mut containers) = tokio::try_join!(
-    client
-      .read(ListServers::default())
-      .map(|res| res.map(|res| res
-        .into_iter()
-        .map(|s| (s.id.clone(), s))
-        .collect::<HashMap<_, _>>())),
-    client.read(ListAllDockerContainers {
-      servers: Default::default(),
-      containers: Default::default()
-    }),
-  )?;
-
-  containers.iter_mut().for_each(|c| {
-    let Some(server_id) = c.server_id.as_ref() else {
-      return;
-    };
-    let Some(server) = server_map.get(server_id) else {
-      c.server_id = Some(String::from("Unknown"));
-      return;
-    };
-    c.server_id = Some(server.name.clone());
-  });
-
-  let names = [inspect.container.to_string()];
-  let names = parse_wildcards(&names);
-  let servers = parse_wildcards(&inspect.servers);
+  // Containers carry `server_name` inline, no Server lookup needed.
+  let containers = client
+    .read(ListAllContainers {
+      servers: inspect.servers.clone(),
+      tags: Default::default(),
+      terms: vec![inspect.container.clone()],
+      state: Default::default(),
+      limit: Some(0),
+      page: 0,
+      sort_by: ContainerSortBy::Server,
+      sort_desc: false,
+    })
+    .await?;
 
   let mut containers = containers
     .into_iter()
-    .filter(|c| {
-      matches_wildcards(&names, &[c.name.as_str()])
-        && matches_wildcards(
-          &servers,
-          &c.server_id
-            .as_deref()
-            .map(|i| vec![i])
-            .unwrap_or_default(),
-        )
-    })
     .map(|c| async move {
       client
-        .read(InspectDockerContainer {
+        .read(read::InspectContainer {
           container: c.name,
-          server: c.server_id.context("No server...")?,
+          server: c
+            .server_name
+            .context("Container doesn't have server_name")?,
         })
         .await
     })
@@ -238,7 +220,7 @@ fn serialize_container(
 }
 
 // (Option<Server Name>, Container)
-impl PrintTable for (Option<&'_ str>, ContainerListItem) {
+impl PrintTable for ContainerListItem {
   fn header(links: bool) -> &'static [&'static str] {
     if links {
       &[
@@ -255,23 +237,24 @@ impl PrintTable for (Option<&'_ str>, ContainerListItem) {
     }
   }
   fn row(self, links: bool) -> Vec<Cell> {
-    let color = match self.1.state {
+    let unhealthy = self.is_unhealthy();
+    let color = match self.state {
+      ContainerStateStatusEnum::Running if unhealthy => Color::Red,
       ContainerStateStatusEnum::Running => Color::Green,
       ContainerStateStatusEnum::Paused => Color::DarkYellow,
       ContainerStateStatusEnum::Empty => Color::Grey,
       _ => Color::Red,
     };
     let mut networks = HashSet::new();
-    if let Some(network) = self.1.network_mode {
+    if let Some(network) = self.network_mode {
       networks.insert(network);
     }
-    for network in self.1.networks {
+    for network in self.networks {
       networks.insert(network);
     }
     let mut networks = networks.into_iter().collect::<Vec<_>>();
     networks.sort();
     let mut ports = self
-      .1
       .ports
       .into_iter()
       .flat_map(|p| p.public_port.map(|p| p.to_string()))
@@ -285,13 +268,17 @@ impl PrintTable for (Option<&'_ str>, ContainerListItem) {
       Cell::new(format!(":{}", ports.join(", :")))
     };
 
-    let image = self.1.image.as_deref().unwrap_or("Unknown");
+    let image = self.image.as_deref().unwrap_or("Unknown");
     let mut res = vec![
-      Cell::new(self.1.name.clone()).add_attribute(Attribute::Bold),
-      Cell::new(self.1.state.to_string())
-        .fg(color)
-        .add_attribute(Attribute::Bold),
-      Cell::new(self.0.unwrap_or("Unknown")),
+      Cell::new(self.name.clone()).add_attribute(Attribute::Bold),
+      Cell::new(if unhealthy {
+        format!("{} (unhealthy)", self.state)
+      } else {
+        self.state.to_string()
+      })
+      .fg(color)
+      .add_attribute(Attribute::Bold),
+      Cell::new(self.server_name.as_deref().unwrap_or("Unknown")),
       ports,
       Cell::new(networks.join(", ")),
       Cell::new(clamp_sha(image)),
@@ -299,11 +286,11 @@ impl PrintTable for (Option<&'_ str>, ContainerListItem) {
     if !links {
       return res;
     }
-    let link = if let Some(server_id) = self.1.server_id {
+    let link = if let Some(server_id) = self.server_id {
       format!(
         "{}/servers/{server_id}/container/{}",
         cli_config().host,
-        self.1.name
+        self.name
       )
     } else {
       String::new()

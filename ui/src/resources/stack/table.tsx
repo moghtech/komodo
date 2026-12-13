@@ -1,93 +1,77 @@
-import { useResourceName, useSelectedResources } from "@/lib/hooks";
-import { DataTable, SortableHeader } from "mogh_ui";
+import ResourceDataTable from "@/resources/data-table";
+import { SortableHeader } from "mogh_ui";
 import { Group, BoxProps } from "@mantine/core";
 import { Types } from "komodo_client";
 import ResourceLink from "@/resources/link";
 import { StackComponents } from ".";
 import TableTags from "@/components/tags/table";
 import FileSource from "@/components/file-source";
-import StackUpdateAvailable from "./update-available";
+import { StackUpdateAvailableBadge } from "./update-available";
+
+const SORT_KEYS = ["Name", "Source", "Host", "State"];
 
 export default function StackTable({
   resources,
+  onServerSort,
   ...boxProps
 }: {
   resources: Types.StackListItem[];
+  /** When provided, sorting is handled server side,
+   * and sort updates are passed to this callback. */
+  onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const swarmName = useResourceName("Swarm");
-  const serverName = useResourceName("Server");
-
-  const [_, setSelectedResources] = useSelectedResources("Stack");
-
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
+      type="Stack"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="stack-table"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        onSelect: setSelectedResources,
-      }}
+      resources={resources}
       columns={[
         {
           header: ({ column }) => (
             <SortableHeader column={column} title="Name" />
           ),
+          id: "Name",
           accessorKey: "name",
           cell: ({ row }) => {
             return (
               <Group wrap="nowrap">
                 <ResourceLink type="Stack" id={row.original.id} />
-                <StackUpdateAvailable id={row.original.id} small />
+                <StackUpdateAvailableBadge id={row.original.id} />
               </Group>
             );
           },
-          size: 200,
         },
         {
           header: ({ column }) => (
             <SortableHeader column={column} title="Source" />
           ),
+          id: "Source",
           accessorKey: "info.repo",
           cell: ({ row }) => <FileSource info={row.original.info} />,
-          size: 200,
         },
         {
           header: ({ column }) => (
             <SortableHeader column={column} title="Host" />
           ),
+          id: "Host",
           accessorKey: "info.server_id",
-          sortingFn: (a, b) => {
-            const name_a = a.original.info.swarm_id
-              ? swarmName(a.original.info.swarm_id)
-              : serverName(a.original.info.server_id);
-            const name_b = b.original.info.swarm_id
-              ? swarmName(b.original.info.swarm_id)
-              : serverName(b.original.info.server_id);
-
-            if (!name_a && !name_b) return 0;
-            if (!name_a) return 1;
-            if (!name_b) return -1;
-
-            if (name_a > name_b) return 1;
-            else if (name_a < name_b) return -1;
-            else return 0;
-          },
           cell: ({ row }) =>
             row.original.info.swarm_id ? (
               <ResourceLink type="Swarm" id={row.original.info.swarm_id} />
             ) : (
               <ResourceLink type="Server" id={row.original.info.server_id} />
             ),
-          size: 200,
         },
         {
+          id: "State",
           accessorKey: "info.state",
           header: ({ column }) => (
             <SortableHeader column={column} title="State" />
           ),
           cell: ({ row }) => <StackComponents.State id={row.original.id} />,
-          size: 120,
         },
         {
           header: "Tags",

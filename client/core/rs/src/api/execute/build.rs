@@ -57,7 +57,7 @@ pub struct RunBuild {
   description = "Runs multiple builds in parallel that match pattern.",
   request_body(content = BatchRunBuild),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_run_build() {}
@@ -84,6 +84,11 @@ pub struct BatchRunBuild {
   /// extra-build-1, extra-build-2
   /// ```
   pub pattern: String,
+
+  /// Filter matches by tag.
+  /// If empty, skips tag filtering.
+  #[serde(default)]
+  pub tags: Vec<String>,
 }
 
 //

@@ -22,6 +22,9 @@ pub struct ContainerListItem {
   /// The Server which hosts the container.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub server_id: Option<String>,
+  /// The name of the Server which hosts the container.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub server_name: Option<String>,
   /// The first name in Names, not including the initial '/'
   pub name: String,
   /// The ID of this container
@@ -47,6 +50,11 @@ pub struct ContainerListItem {
   /// Additional human-readable status of this container (e.g. `Exit 0`)
   #[serde(skip_serializing_if = "Option::is_none")]
   pub status: Option<String>,
+  /// The healthcheck status of this container.
+  /// `none` if no healthcheck is configured,
+  /// `Empty` if reported by an older Periphery.
+  #[serde(default)]
+  pub health: HealthStatusEnum,
   /// The network mode
   #[serde(skip_serializing_if = "Option::is_none")]
   pub network_mode: Option<String>,
@@ -62,11 +70,26 @@ pub struct ContainerListItem {
   /// The container stats, if they can be retreived.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stats: Option<ContainerStats>,
+  /// The compose project the container is of (its
+  /// `com.docker.compose.project` label), empty for a container
+  /// which compose didn't create. `null` when reported by an older
+  /// Periphery, which doesn't tell.
+  #[serde(default)]
+  pub compose_project: Option<String>,
   /// The labels attached to container.
   /// It's too big to send with container list,
   /// can get it using InspectContainer
   #[serde(default, skip_serializing)]
   pub labels: HashMap<String, String>,
+}
+
+impl ContainerListItem {
+  /// The container is running, but its Docker healthcheck reports `unhealthy`.
+  /// `starting`, `healthy`, `none` and `Empty` (older Periphery) all count as healthy.
+  pub fn is_unhealthy(&self) -> bool {
+    self.state == ContainerStateStatusEnum::Running
+      && self.health == HealthStatusEnum::Unhealthy
+  }
 }
 
 #[typeshare]
@@ -273,6 +296,29 @@ pub struct ContainerState {
 
 #[typeshare]
 #[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum ContainerSortBy {
+  /// Sort by container name. Default.
+  #[default]
+  Name,
+  /// Sort by host Server name.
+  Server,
+  /// Sort by container state.
+  State,
+  /// Sort by image.
+  Image,
+  /// Sort by first network.
+  Networks,
+  /// Sort by first port.
+  Ports,
+  /// Sort by first volume.
+  Volumes,
+}
+
+#[typeshare]
+#[derive(
   Debug,
   Clone,
   Copy,
@@ -291,11 +337,11 @@ pub struct ContainerState {
 pub enum ContainerStateStatusEnum {
   Running,
   Created,
-  Paused,
   Restarting,
-  Exited,
   Stopping,
   Removing,
+  Paused,
+  Exited,
   Dead,
   #[default]
   #[serde(rename = "")]
@@ -1010,4 +1056,44 @@ pub struct ContainerStats {
   pub block_io: String,
   #[serde(alias = "PIDs")]
   pub pids: String,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Older Peripheries don't send `health`. It must default to `Empty`,
+  /// which is treated as healthy.
+  #[test]
+  fn container_list_item_without_health_is_not_unhealthy() {
+    let container: ContainerListItem =
+      serde_json::from_str(r#"{"name":"web","state":"running"}"#)
+        .unwrap();
+    assert_eq!(container.health, HealthStatusEnum::Empty);
+    assert!(!container.is_unhealthy());
+  }
+
+  #[test]
+  fn is_unhealthy_requires_running_and_unhealthy() {
+    let container: ContainerListItem = serde_json::from_str(
+      r#"{"name":"web","state":"running","health":"unhealthy"}"#,
+    )
+    .unwrap();
+    assert!(container.is_unhealthy());
+
+    let container: ContainerListItem = serde_json::from_str(
+      r#"{"name":"web","state":"exited","health":"unhealthy"}"#,
+    )
+    .unwrap();
+    assert!(!container.is_unhealthy());
+
+    for health in ["", "none", "starting", "healthy"] {
+      let container: ContainerListItem =
+        serde_json::from_str(&format!(
+          r#"{{"name":"web","state":"running","health":"{health}"}}"#
+        ))
+        .unwrap();
+      assert!(!container.is_unhealthy(), "health: {health:?}");
+    }
+  }
 }

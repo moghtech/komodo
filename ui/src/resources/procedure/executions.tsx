@@ -1,26 +1,47 @@
-import { useExecute, useRead } from "@/lib/hooks";
+import {
+  useExecute,
+  useInvalidateActionStateAfter,
+  useIsCancelling,
+  useRead,
+} from "@/lib/hooks";
 import { useProcedure } from ".";
-import { ICONS } from "@/lib/icons";
-import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
+import { RunWithCancel } from "@/components/runnable";
+import { Types } from "komodo_client";
 
 export function RunProcedure({ id }: { id: string }) {
   const running = useRead(
     "GetProcedureActionState",
     { procedure: id },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data?.running;
-  const { mutateAsync: run, isPending } = useExecute("RunProcedure");
+  const { mutateAsync: run, isPending: runPending } = useExecute(
+    "RunProcedure",
+    useInvalidateActionStateAfter("GetProcedureActionState"),
+  );
+  const { mutateAsync: cancel, isPending: cancelPending } = useExecute(
+    "CancelProcedure",
+    useInvalidateActionStateAfter("GetProcedureActionState"),
+  );
   const procedure = useProcedure(id);
-  if (!procedure) return null;
+  const cancelling = useIsCancelling(
+    { type: "Procedure", id },
+    Types.Operation.RunProcedure,
+    Types.Operation.CancelProcedure,
+  );
+
+  if (!procedure) {
+    return null;
+  }
+
   return (
-    <ConfirmModalWithDisable
-      confirmText={procedure.name}
-      icon={<ICONS.Run size="1rem" />}
-      onConfirm={() => run({ procedure: id })}
-      disabled={running || isPending}
-      loading={running || isPending}
-    >
-      {running ? "Running" : "Run Procedure"}
-    </ConfirmModalWithDisable>
+    <RunWithCancel
+      name={procedure.name}
+      label="Run Procedure"
+      running={!!running}
+      onRun={() => run({ procedure: id })}
+      onCancel={() => cancel({ procedure: id })}
+      runPending={runPending}
+      cancelPending={cancelPending || cancelling}
+    />
   );
 }

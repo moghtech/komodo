@@ -4,15 +4,32 @@ import { ActionIcon, Box, Center, Menu } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import AlertList from "@/components/alerts/list";
 import { Types } from "komodo_client";
+import { timelengthMs } from "@/lib/timelength";
 
 const QUERY: Types.ListAlerts["query"] = { resolved: false };
 
+/**
+ * How often the open alerts are fetched. Core opens and closes them
+ * in its monitoring loop, every `monitoring_interval` (15 s by
+ * default): polling more often fetches the same answer. An
+ * execution's alerts come sooner, its completion message refetches
+ * them (lib/socket.tsx). Kept within 3 s (the old rate) and 1 min,
+ * for the alerts of Core's other loops.
+ */
+function alertsPollMs(monitoringInterval: string | undefined) {
+  const interval = timelengthMs(monitoringInterval) ?? 15_000;
+  return Math.min(Math.max(interval, 3_000), 60_000);
+}
+
 export default function TopbarAlerts() {
   const [opened, { open, close }] = useDisclosure();
+  const monitoringInterval = useRead("GetCoreInfo", {}).data
+    ?.monitoring_interval;
+  // The one open alerts query: the dropdown's list shares it.
   const alerts = useRead(
     "ListAlerts",
     { query: QUERY },
-    { refetchInterval: 3_000 },
+    { refetchInterval: alertsPollMs(monitoringInterval) },
   ).data;
 
   if (!alerts?.alerts.length) {

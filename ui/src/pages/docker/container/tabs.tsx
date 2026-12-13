@@ -1,9 +1,7 @@
-import { containerStateIntention } from "@/lib/color";
 import { usePermissions } from "@/lib/hooks";
-import { useServer } from "@/resources/server";
-import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
-import { Tabs } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
+import { useContainerTerminalsDisabled } from "@/resources/server/hooks";
+import { ColorIntention } from "mogh_ui";
+import TabsView, { ViewTab } from "@/components/tabs-view";
 import { Types } from "komodo_client";
 import { useMemo } from "react";
 import { ICONS } from "@/lib/icons";
@@ -17,6 +15,7 @@ export interface ContainerTabsProps {
   server: string;
   container: string;
   state: Types.ContainerStateStatusEnum;
+  intent: ColorIntention;
   inspect: Types.Container | undefined;
 }
 
@@ -24,18 +23,14 @@ export default function ContainerTabs({
   server,
   container,
   state,
+  intent,
   inspect,
 }: ContainerTabsProps) {
-  const [_view, setView] = useLocalStorage<ContainerTabsView>({
-    key: `server-${server}-${container}-tabs-v2`,
-    defaultValue: "Log",
-  });
   const { specificLogs, specificInspect, specificTerminal } = usePermissions({
     type: "Server",
     id: server,
   });
-  const containerTerminalsDisabled =
-    useServer(server)?.info.container_terminals_disabled ?? true;
+  const containerTerminalsDisabled = useContainerTerminalsDisabled(server);
   const logDisabled =
     !specificLogs || state === Types.ContainerStateStatusEnum.Empty;
   const inspectDisabled =
@@ -44,50 +39,6 @@ export default function ContainerTabs({
     !specificTerminal ||
     containerTerminalsDisabled ||
     state !== Types.ContainerStateStatusEnum.Running;
-  const view =
-    (inspectDisabled && _view === "Inspect") ||
-    (terminalDisabled && _view === "Terminals")
-      ? "Log"
-      : _view;
-
-  const tabs = useMemo<TabNoContent[]>(
-    () => [
-      {
-        value: "Log",
-        hidden: !specificLogs,
-        disabled: logDisabled,
-        icon: ICONS.Log,
-      },
-      {
-        value: "Inspect",
-        hidden: !specificInspect,
-        disabled: inspectDisabled,
-        icon: ICONS.Inspect,
-      },
-      {
-        value: "Terminals",
-        hidden: !specificTerminal,
-        disabled: terminalDisabled,
-        icon: ICONS.Terminal,
-      },
-    ],
-    [
-      specificLogs,
-      logDisabled,
-      specificInspect,
-      inspectDisabled,
-      specificTerminal,
-      terminalDisabled,
-    ],
-  );
-
-  const Selector = (
-    <MobileFriendlyTabsSelector
-      tabs={tabs}
-      value={view}
-      onValueChange={setView as any}
-    />
-  );
 
   const target: Types.TerminalTarget = useMemo(
     () => ({
@@ -100,28 +51,41 @@ export default function ContainerTabs({
     [server, container],
   );
 
-  let View = Selector;
-  switch (view) {
-    case "Log":
-      View = (
+  const tabs: ViewTab<ContainerTabsView>[] = [
+    {
+      value: "Log",
+      hidden: !specificLogs,
+      disabled: logDisabled,
+      icon: ICONS.Log,
+      render: (selector) => (
         <LogSection
           target={{ type: "Container", serverId: server, container }}
-          titleOther={Selector}
+          titleOther={selector}
           disabled={logDisabled}
         />
-      );
-      break;
-    case "Inspect":
-      View = <InspectSection json={inspect} titleOther={Selector} />;
-      break;
-    case "Terminals":
-      View = <TerminalSection target={target} titleOther={Selector} />;
-      break;
-  }
+      ),
+    },
+    {
+      value: "Inspect",
+      hidden: !specificInspect,
+      disabled: inspectDisabled,
+      icon: ICONS.Inspect,
+      render: (selector) => (
+        <InspectSection json={inspect} titleOther={selector} />
+      ),
+    },
+    {
+      value: "Terminals",
+      hidden: !specificTerminal,
+      disabled: terminalDisabled,
+      icon: ICONS.Terminal,
+      render: (selector) => (
+        <TerminalSection target={target} titleOther={selector} />
+      ),
+    },
+  ];
 
   return (
-    <Tabs color={containerStateIntention(state)} value={view}>
-      {View}
-    </Tabs>
+    <TabsView kind="container" tabs={tabs} fallback="Log" color={intent} />
   );
 }

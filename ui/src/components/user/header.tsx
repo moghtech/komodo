@@ -1,16 +1,20 @@
 import { ICONS } from "@/lib/icons";
-import { DividedChildren } from "mogh_ui";
+import { DividedChildren, useTrustedIssuers } from "mogh_ui";
 import { EntityHeader } from "mogh_ui";
 import { Box, Group, Stack, Text } from "@mantine/core";
 import { Types } from "komodo_client";
+import { Link } from "react-router-dom";
 import UserAvatar from "@/components/user-avatar";
 import UpdatesSection from "@/components/updates/section";
+import { useUser } from "@/lib/hooks";
+import UserTypeBadge from "./user-type-badge";
 
 export interface UserHeaderProps {
   user: Types.User | undefined;
 }
 
 export default function UserHeader({ user }: UserHeaderProps) {
+  const userId = user?._id?.$oid;
   const enabledIntent = user?.enabled ? "Good" : "Critical";
   const Header = (
     <Stack justify="space-between">
@@ -22,9 +26,7 @@ export default function UserHeader({ user }: UserHeaderProps) {
           state={user?.enabled ? "Enabled" : "Disabled"}
         />
         <DividedChildren px="md">
-          <Box>
-            <UserAvatar userId={user?._id?.$oid!} onlyAvatar />
-          </Box>
+          <Box>{userId && <UserAvatar userId={userId} onlyAvatar />}</Box>
           <Text>
             Level:{" "}
             <b>
@@ -35,9 +37,13 @@ export default function UserHeader({ user }: UserHeaderProps) {
                   : "User"}
             </b>
           </Text>
-          <Text>
-            Type: <b>{user?.config.type}</b>
-          </Text>
+          <Group gap="xs" wrap="nowrap">
+            <Text>Type:</Text>
+            <UserTypeBadge config={user?.config} />
+          </Group>
+          {user?.config.type === "Workload" && (
+            <WorkloadInfo workload={user.config.data} />
+          )}
         </DividedChildren>
       </Stack>
     </Stack>
@@ -64,6 +70,55 @@ export default function UserHeader({ user }: UserHeaderProps) {
           query={user?._id?.$oid && { operator: user._id.$oid }}
         />
       </Group>
+    </>
+  );
+}
+
+/**
+ * The trusted issuer rule a workload user belongs to.
+ * The issuers are only listed to super admins, others see the ids.
+ */
+function WorkloadInfo({
+  workload,
+}: {
+  workload: Extract<Types.UserConfig, { type: "Workload" }>["data"];
+}) {
+  const superAdmin = !!useUser().data?.super_admin;
+  const issuer = useTrustedIssuers({ enabled: superAdmin }).data?.find(
+    (item) => item.issuer.id === workload.issuer_id,
+  )?.issuer;
+  const rule = issuer?.rules?.find((rule) => rule.id === workload.rule_id);
+  return (
+    <>
+      <Text>
+        Issuer:{" "}
+        {superAdmin ? (
+          <Link
+            to={`/settings/trusted-issuers/${workload.issuer_id}`}
+            className="hover-underline"
+          >
+            <b>{issuer?.name ?? workload.issuer_id}</b>
+          </Link>
+        ) : (
+          <b>{workload.issuer_id}</b>
+        )}
+      </Text>
+      <Text>
+        Rule: <b>{rule?.name ?? workload.rule_id}</b>
+      </Text>
+      {workload.subject && (
+        <Text
+          maw={400}
+          title={workload.subject}
+          style={{
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            textWrap: "nowrap",
+          }}
+        >
+          Subject: <b>{workload.subject}</b>
+        </Text>
+      )}
     </>
   );
 }

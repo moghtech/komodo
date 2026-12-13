@@ -20,6 +20,7 @@ use crate::timeout::MaybeWithTimeout;
 
 pub mod axum;
 pub mod login;
+pub mod session;
 pub mod tungstenite;
 
 /// Flattened websocket message possibilites
@@ -36,7 +37,10 @@ pub enum WebsocketMessage {
   Closed,
 }
 
-/// Standard traits for websocket
+/// Standard traits for websocket: the raw socket, which takes and
+/// gives bytes. Core and Periphery send and receive their messages
+/// through the [session::SessionWebsocket] around it, which is what
+/// puts them in the session of the login.
 pub trait Websocket: Send {
   /// Abstraction over websocket splitting
   fn split(self) -> (impl WebsocketSender, impl WebsocketReceiver);
@@ -60,50 +64,8 @@ pub trait Websocket: Send {
   >;
 }
 
-pub trait WebsocketExt: Websocket {
-  fn send_message(
-    &mut self,
-    message: impl Encode<EncodedTransportMessage>,
-  ) -> impl Future<Output = anyhow::Result<()>> + Send {
-    self.send(message.encode().into_bytes())
-  }
-
-  /// Looping receiver for websocket messages which only returns on TransportMessage.
-  /// Also ensures either Messages or Pings are received at least every 10s.
-  fn recv_message(
-    &mut self,
-  ) -> MaybeWithTimeout<
-    impl Future<Output = anyhow::Result<TransportMessage>> + Send,
-  > {
-    MaybeWithTimeout::new(async {
-      loop {
-        match tokio::time::timeout(
-          Duration::from_secs(10),
-          self.recv_inner(),
-        )
-        .await
-        .context("Timed out waiting for Ping")??
-        {
-          WebsocketMessage::Message(message) => {
-            return message.decode();
-          }
-          WebsocketMessage::Ping => continue,
-          WebsocketMessage::Close => {
-            return Err(anyhow!("Connection closed"));
-          }
-          WebsocketMessage::Closed => {
-            return Err(anyhow!("Connection already closed"));
-          }
-        }
-      }
-    })
-  }
-}
-
-impl<W: Websocket> WebsocketExt for W {}
-
-/// Traits for split websocket receiver
-pub trait WebsocketSender {
+/// Traits for split websocket sender
+pub trait WebsocketSender: Send {
   /// Streamlined pinging
   fn ping(
     &mut self,
@@ -121,7 +83,7 @@ pub trait WebsocketSender {
   ) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
-pub trait WebsocketSenderExt: WebsocketSender + Send {
+pub trait WebsocketSenderExt: WebsocketSender {
   fn send_message(
     &mut self,
     message: impl Encode<EncodedTransportMessage>,
@@ -170,7 +132,7 @@ pub trait WebsocketSenderExt: WebsocketSender + Send {
   }
 }
 
-impl<S: WebsocketSender + Send> WebsocketSenderExt for S {}
+impl<S: WebsocketSender> WebsocketSenderExt for S {}
 
 /// Traits for split websocket receiver
 pub trait WebsocketReceiver: Send {

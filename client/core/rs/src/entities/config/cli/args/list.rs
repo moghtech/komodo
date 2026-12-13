@@ -1,75 +1,17 @@
 use crate::entities::resource::TemplatesQueryBehavior;
 
+// The filters given before a resource type (eg. `km ls -d`) apply to
+// every type of `km ls`, those after it (eg. `km ls stacks -d`) to
+// that type: one or the other. (Not a doc comment, which would
+// replace the help of the `list` command.)
 #[derive(Debug, Clone, clap::Parser)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct List {
   /// List specific resources
   #[command(subcommand)]
   pub command: Option<ListCommand>,
-  /// List all resources, including down ones.
-  #[arg(long, short = 'a', default_value_t = false)]
-  pub all: bool,
-  /// Reverse the ordering of results,
-  /// so non-running containers are listed first if --all is passed.
-  #[arg(long, short = 'r', default_value_t = false)]
-  pub reverse: bool,
-  /// List only non-running / non-ok resources.
-  #[arg(long, short = 'd', default_value_t = false)]
-  pub down: bool,
-  /// List only "in progress" / "pending" resources, like Actions / Procedures that are running (alias: `pending`)
-  #[arg(
-    long,
-    short = 'p',
-    alias = "pending",
-    default_value_t = false
-  )]
-  pub in_progress: bool,
-  /// Include links. Makes the table very large.
-  #[arg(long, short = 'l', default_value_t = false)]
-  pub links: bool,
-  /// Whether to include resources marked as templates in results. Default: 'exclude'.
-  #[arg(
-    long,
-    short = 'm',
-    default_value_t = TemplatesQueryBehavior::Exclude,
-  )]
-  pub templates: TemplatesQueryBehavior,
-  /// Filter by a particular name. Supports wildcard.
-  /// Can be specified multiple times. (alias `n`)
-  #[arg(name = "name", long, short = 'n')]
-  pub names: Vec<String>,
-  /// Filter by a particular tag.
-  /// Can be specified multiple times. (alias `t`)
-  #[arg(name = "tag", long, short = 't')]
-  pub tags: Vec<String>,
-  /// Filter by a particular server. Supports wildcard.
-  /// Can be specified multiple times. (alias `s`)
-  #[arg(name = "server", long, short = 's')]
-  pub servers: Vec<String>,
-  /// Filter by a particular builder. Supports wildcard.
-  /// Can be specified multiple times. (alias `b`)
-  #[arg(name = "builder", long, short = 'b')]
-  pub builders: Vec<String>,
-  /// Specify the format of the output.
-  #[arg(long, short = 'f', default_value_t = super::CliFormat::Table)]
-  pub format: super::CliFormat,
-}
-
-impl From<List> for ResourceFilters {
-  fn from(value: List) -> Self {
-    Self {
-      all: value.all,
-      reverse: value.reverse,
-      down: value.down,
-      in_progress: value.in_progress,
-      links: value.links,
-      templates: value.templates,
-      names: value.names,
-      tags: value.tags,
-      servers: value.servers,
-      builders: value.builders,
-      format: value.format,
-    }
-  }
+  #[command(flatten)]
+  pub filters: ResourceFilters,
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -77,6 +19,9 @@ pub enum ListCommand {
   /// List Servers (aliases: `server`, `sv`)
   #[clap(alias = "server", alias = "sv")]
   Servers(ResourceFilters),
+  /// List Swarms (aliases: `swarm`, `sw`)
+  #[clap(alias = "swarm", alias = "sw")]
+  Swarms(ResourceFilters),
   /// List Stacks (aliases: `stack`, `st`)
   #[clap(alias = "stack", alias = "st")]
   Stacks(ResourceFilters),
@@ -112,7 +57,9 @@ pub enum ListCommand {
   Alerters(ResourceFilters),
 }
 
-#[derive(Debug, Clone, clap::Parser)]
+// The filters of `km ls`. Every resource matching them is listed,
+// a page at a time (`--page`).
+#[derive(Debug, Clone, clap::Args)]
 pub struct ResourceFilters {
   /// List all resources, including down ones.
   #[arg(long, short = 'a', default_value_t = false)]
@@ -127,7 +74,7 @@ pub struct ResourceFilters {
   /// List only "in progress" / "pending" resources, like Actions / Procedures that are running (alias: `pending`)
   #[arg(
     long,
-    short = 'p',
+    short = 'i',
     alias = "pending",
     default_value_t = false
   )]
@@ -154,6 +101,10 @@ pub struct ResourceFilters {
   /// Can be specified multiple times. (alias `s`)
   #[arg(name = "server", long, short = 's')]
   pub servers: Vec<String>,
+  /// Filter by a particular swarm. Supports wildcard.
+  /// Can be specified multiple times. (alias `w`)
+  #[arg(name = "swarm", long, short = 'w')]
+  pub swarms: Vec<String>,
   /// Filter by a particular builder. Supports wildcard.
   /// Can be specified multiple times. (alias `b`)
   #[arg(name = "builder", long, short = 'b')]
@@ -161,4 +112,7 @@ pub struct ResourceFilters {
   /// Specify the format of the output.
   #[arg(long, short = 'f', default_value_t = super::CliFormat::Table)]
   pub format: super::CliFormat,
+  /// The page of the matching resources to list, starting at 1.
+  #[arg(long, short = 'p', default_value_t = 1)]
+  pub page: u64,
 }

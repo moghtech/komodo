@@ -1,55 +1,65 @@
 # Komodo CLI
 
 The Komodo CLI, `km`, can be used to:
-  - Quickly **run executions** and update **resources** and **variables**.
-  - **Reset user passwords** and elevate users to **Super Admin**.
-  - Perform Database **backup**, **restore**, and **copy**.
-  - **Connect to server / container shell** via Komodo Terminals.
 
-The Komodo Core image comes packaged with the Komodo CLI,
-and is available for usage inside running container with `docker exec -it komodo-core km ...`.
-This way, it inherits the Core database config in order to easily perform backups with `km db backup -y`.
+- Quickly **run executions** and update **resources** and **variables**.
+- **Reset user passwords** and elevate users to **Super Admin**.
+- Perform Database **backup**, **restore**, and **copy**.
+- **Connect to server / container shell** via Komodo Terminals.
 
-### Examples
+The Komodo Core image comes packaged with the Komodo CLI, which is available for usage inside running container, for example to backup the database: `docker exec -it komodo-core-1 km db backup -y`.
 
-  - `km --help`
-  - `km deploy stack my-stack`
-  - `km run action my-action -y`
-  - `km database backup`
-  - `km db restore`
-  - `km set var MY_VAR my_value -y`
-  - `km update build my-build "version=1.19.0&branch=release"`
-  - `km x commit my-sync`
-  - `km set user mbecks super-admin true`
-  - `km set user mbecks password "temp-password"`
-  - `km ssh my-server`
-  - `km connect my-server bash -n my-session`
-  - `km exec my-container bash`
-  - `km attach my-container -s my-server`
+:::info
+To connect to the database, it reads the Core config files in `/config` and the `KOMODO_DATABASE_*` variables of the container. It does not read a `cicada://` config path of Core. If Core gets its database settings from Cicada, start the backup through Core (the **Backup Core Database** Procedure, or `km x backup-core-database`). Core then gives its own database settings to the backup process.
+:::
 
-### Terminals
+## Examples
 
-All terminal commands share the same disconnect shortcut: press **Alt+Q** to end the session.
+- `km --help`
+- `km ls stacks -d`
+- `km deploy stack my-stack`
+- `km run action my-action -y`
+- `km database backup`
+- `km db restore`
+- `km set var MY_VAR my_value -y`
+- `km set var MY_SECRET --secret true` asks for the value (hidden), `... --secret true -y < value.txt` reads it from stdin
+- `km update build my-build "version=1.19.0&branch=release"`
+- `km x commit my-sync`
+- `km set user mbecks super-admin true`
+- `km set user mbecks password` asks for the new password (hidden)
+- `km create signing-key terraform --for mbecks`
+- `km ssh my-server`
+- `km connect my-server bash -n my-session`
+- `km exec my-container bash`
+- `km attach my-container -s my-server`
+- `km encryption-key generate --out encryption.key` ([Encryption](../configuration/encryption.md))
+- `km encryption-key id file:/config/keys/encryption.key`, or `km encryption-key id` to type / pipe in the key
+- `km key gen` generates a Core / Periphery private key and shows its public key
+- `km key compute file:/config/keys/core.key` shows the public key of a private key file
+
+## Terminals
+
+All terminal commands share the same disconnect shortcut: press **Alt+Q** to leave the session.
 The session itself stays running and will keep the history if you connect again, or connect from a
 different device.
 
-#### SSH / Connect
+### SSH / Connect
 
-The `km ssh` command (alias for `km connect`) opens an interactive shell on a server managed by Komodo Periphery. Analogous to `ssh`.
+The `km ssh` command (alias for `km connect`) opens or reconnects to an interactive shell on a server managed by Komodo Periphery.
 
 ```
 km ssh <server> [command] [options]
 km connect <server> [command] [options]
 ```
 
-| Argument | Description |
-|---|---|
-| `server` | Server name (required) |
-| `command` | Shell command to start, e.g. `bash` (optional, defaults to Periphery default) |
-| `-n`, `--name` | Terminal session name (default: `ssh`) |
-| `-r`, `--recreate` | Force a fresh terminal, replacing any existing session with the same name |
+| Argument           | Description                                                                   |
+| ------------------ | ----------------------------------------------------------------------------- |
+| `server`           | Server name (required)                                                        |
+| `command`          | Shell command to start, e.g. `bash` (optional, defaults to Periphery default) |
+| `-n`, `--name`     | Terminal session name (default: `ssh`)                                        |
+| `-r`, `--recreate` | Force a fresh terminal, replacing any existing session with the same name     |
 
-#### Exec
+### Exec
 
 The `km exec` command opens an interactive shell inside a running container. Analogous to `docker exec`.
 
@@ -57,14 +67,14 @@ The `km exec` command opens an interactive shell inside a running container. Ana
 km exec <container> <shell> [options]
 ```
 
-| Argument | Description |
-|---|---|
-| `container` | Container name (required) |
-| `shell` | Shell to use, e.g. `bash` or `sh` (required) |
-| `-s`, `--server` | Server name — required if multiple servers have a container with the same name |
-| `-r`, `--recreate` | Force a fresh terminal, replacing any existing session |
+| Argument           | Description                                                                    |
+| ------------------ | ------------------------------------------------------------------------------ |
+| `container`        | Container name (required)                                                      |
+| `shell`            | Shell to use, e.g. `bash` or `sh` (required)                                   |
+| `-s`, `--server`   | Server name — required if multiple servers have a container with the same name |
+| `-r`, `--recreate` | Force a fresh terminal, replacing any existing session                         |
 
-#### Attach
+### Attach
 
 The `km attach` command attaches to a running container's main process stdio. Analogous to `docker attach`.
 
@@ -72,13 +82,20 @@ The `km attach` command attaches to a running container's main process stdio. An
 km attach <container> [options]
 ```
 
-| Argument | Description |
-|---|---|
-| `container` | Container name (required) |
-| `-s`, `--server` | Server name — required if multiple servers have a container with the same name |
-| `-r`, `--recreate` | Force a fresh terminal, replacing any existing session |
+| Argument           | Description                                                                    |
+| ------------------ | ------------------------------------------------------------------------------ |
+| `container`        | Container name (required)                                                      |
+| `-s`, `--server`   | Server name — required if multiple servers have a container with the same name |
+| `-r`, `--recreate` | Force a fresh terminal, replacing any existing session                         |
 
-### Install
+## Passing Secrets
+
+`km` does not accept a secret coming directly from the value of a command line argument. This covers user passwords, the values of secret Variables, swarm secret data, the target database password / uri of `km database copy`, onboarding private keys, and encryption keys. Instead the data can be passed either through config, stdin, or from a file:
+
+- `km set user admin password -y < password.txt`: from stdin.
+- `km set user admin password file:/path/to/file -y`: from a file.
+
+## Install
 
 There are binaries available for **Linux** (x86_64 / aarch64), **MacOS** (apple silicon), as
 well as a distroless image: **`ghcr.io/moghtech/komodo-cli`**.
@@ -88,11 +105,13 @@ well as a distroless image: **`ghcr.io/moghtech/komodo-cli`**.
 You can install the binary using the following command:
 
 System-wide, as root, to `/usr/local/bin/km`:
+
 ```bash
 curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/install-cli.py | python3
 ```
 
 Or as non-root, to `${HOME}/.local/bin/km`:
+
 ```bash
 curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/install-cli.py | python3 - --user
 ```
@@ -100,6 +119,7 @@ curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/install
 #### MacOS (Homebrew)
 
 Add the `moghtech/komodo` tap, then install `km`:
+
 ```bash
 brew tap moghtech/komodo && \
   brew install km
@@ -108,30 +128,29 @@ brew tap moghtech/komodo && \
 #### Container
 
 You can alias a docker run command:
+
 ```bash
 alias km='docker run --rm -v $HOME/.config/komodo:/config ghcr.io/moghtech/komodo-cli:2 km'
 km config
 ```
 
+The image is distroless (Debian 13), with its CA certificates to verify an https Core. For a Core with a certificate
+from a private CA, mount the root certificate into `/usr/local/share/ca-certificates`, as for
+[Core and Periphery](../setup/advanced.mdx#custom-certificate-authorities).
+
 ### Configure
 
-The CLI uses a configuration file to pass the Komodo host / api keys, database address and credentials,
-and configure some other behaviors. Additionally, all configuration fields can be individually overridden
-using **CLI arguments** or **environment variables**, with CLI arguments having top priority.
+The CLI uses a configuration file to pass the Komodo host / api keys or signing key, database address and credentials, and configure some other behaviors. Additionally, all configuration fields can be individually overridden using **CLI arguments** or **environment variables**, with CLI arguments having top priority.
 
-Whenever you want to check how config will be loaded, you can use the `km config` command
-to print it out.
+Whenever you want to check how config will be loaded, you can use the `km config` command to print it out.
 
 #### File detection
 
-When run, CLI will scan the **current working directory** in addition to `${HOME}/.config/komodo` for any files matching the wildcard pattern **`*komodo.cli*.*`**,
-parse them into a general representation, and then merge them together. Files which are detected later are merged later,
-meaning they will override on conflicting fields. By default, files in `${HOME}/.config/komodo` come first
-in the merge ordering, meaning they are **lower priority** than those detected in the current working directory.
-You can also override these default paths by passing `km -c /path/to/1/base.config.yaml -c ./overrides ...`.
+When run, CLI will scan the **current working directory** in addition to `${HOME}/.config/komodo` for any files matching the wildcard pattern **`*komodo.cli*.*`**, parse them into a general representation, and then merge them together. Files which are detected later are merged later, meaning they will override on conflicting fields. By default, files in `${HOME}/.config/komodo` come first in the merge ordering, meaning they are **lower priority** than those detected in the current working directory. You can also override these default paths by passing `km -c /path/to/1/base.config.yaml -c ./overrides ...`. A `-c` path can also be a `cicada://` source, which loads the configuration file directly from [Cicada](https://docs.mogh.tech/cicada/docs/intro).
 
-If you want `km` to find configuration files in another directory,
-you can make a `.kminclude` file inside one of the configured directories.
+With a `cicada://` source, `km` connects to Cicada as a device. You set the connection with the `CICADA_*` variables (`CICADA_ADDRESS`, ...). The default path of its device key is `/config/keys/cicada.key`, which most workstations do not have. Set `CICADA_PRIVATE_KEY=file:${HOME}/.config/komodo/cicada.key`, or a different path that `km` can write. Refer to [Application Loader](https://docs.mogh.tech/cicada/docs/delivery/application-loader) for the variables.
+
+If you want `km` to find configuration files in another directory, you can make a `.kminclude` file inside one of the configured directories.
 
 ```
 # Supports comments
@@ -143,6 +162,8 @@ you can make a `.kminclude` file inside one of the configured directories.
 
 Note that wildcards in these paths are **not supported**.
 
+Included paths are loaded **after** the directory's own config files, so they override them. Includes apply in the order listed (later includes override earlier ones), recursively, and a file reached more than once takes its last position. End of line comments in the include file require whitespace before the `#`.
+
 #### Profiles
 
 In the files, you can configure multiple profiles, each with a name / aliases. Then you
@@ -151,17 +172,19 @@ multiple Cores you want to connect to, or different database backup / restore op
 
 In order to avoid passing `-p <profile>` every time, you can set a
 `default_profile` at the top level of the configuration file. Additionally,
-any fields you would like to be the "default" across all profiles can be 
+any fields you would like to be the "default" across all profiles can be
 set at the top level of the file.
 
 #### Example File
 
 The configuration can also be passed as **YAML** or **JSON**.
 You can use it-tools to convert this TOML file to your preferred format:
-  - YAML: https://it-tools.tech/toml-to-yaml
-  - JSON: https://it-tools.tech/toml-to-json
+
+- YAML: https://it-tools.tech/toml-to-yaml
+- JSON: https://it-tools.tech/toml-to-json
 
 Quick download to `./komodo/komodo.cli.toml`:
+
 ```bash
 wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/config/komodo.cli.toml
 ```

@@ -5,26 +5,17 @@ import { Types } from "komodo_client";
 import { useLocalStorage } from "@mantine/hooks";
 import { Section } from "mogh_ui";
 import { Center, Stack, Tabs, Text } from "@mantine/core";
-import {
-  MobileFriendlyTabsSelector,
-  TabNoContent,
-} from "mogh_ui";
+import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
 import { swarmStateIntention } from "@/lib/color";
 import { ICONS } from "@/lib/icons";
 import SwarmNodes from "./nodes";
 import SwarmStacks from "./stacks";
-import SwarmConfigs from "./configs";
-import SwarmSecrets from "./secrets";
+import { SwarmConfigs, SwarmSecrets } from "./secrets-or-configs";
 import SwarmServices from "./services";
 import SwarmTasks from "./tasks";
 
 type SwarmDockerView =
-  | "Nodes"
-  | "Stacks"
-  | "Services"
-  | "Tasks"
-  | "Configs"
-  | "Secrets";
+  "Nodes" | "Stacks" | "Services" | "Tasks" | "Configs" | "Secrets";
 
 const searchAtom = atom("");
 export function useSwarmDockerSearch() {
@@ -44,19 +35,7 @@ export default function SwarmDockerResources({
     defaultValue: "Nodes",
   });
 
-  if (state === Types.SwarmState.Unknown) {
-    return (
-      <Section titleOther={titleOther}>
-        <Center h="20vh">
-          <Stack align="center" justify="center" gap="0">
-            <Text fz="h2">Swarm unreachable</Text>
-            <Text c="dimmed">Docker resources are not available</Text>
-          </Stack>
-        </Center>
-      </Section>
-    );
-  }
-
+  // Hooks must run on every render, before any early return.
   const tabsNoContent = useMemo<TabNoContent[]>(
     () => [
       {
@@ -87,11 +66,24 @@ export default function SwarmDockerResources({
     [],
   );
 
+  if (state === Types.SwarmState.Unknown) {
+    return (
+      <Section titleOther={titleOther}>
+        <Center h="20vh">
+          <Stack align="center" justify="center" gap="0">
+            <Text fz="h2">Swarm unreachable</Text>
+            <Text c="dimmed">Docker resources are not available</Text>
+          </Stack>
+        </Center>
+      </Section>
+    );
+  }
+
   const Selector = (
     <MobileFriendlyTabsSelector
       tabs={tabsNoContent}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as SwarmDockerView)}
     />
   );
 

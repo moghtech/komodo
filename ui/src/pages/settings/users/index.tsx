@@ -8,7 +8,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { useState } from "react";
-import { Section, useLoginOptions } from "mogh_ui";
+import { SearchInput, Section, useLoginOptions } from "mogh_ui";
 import { notifications } from "@mantine/notifications";
 import { filterBySplit } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
@@ -37,17 +37,12 @@ export default function SettingsUsers() {
     <Stack gap="xl">
       <SettingsUserGroups search={search} setSearch={setSearch} />
 
-      <Section
-        title="Users"
-       
-        icon={<ICONS.User size="1.3rem" />}
-        titleRight={
-          <Group ml="md">
-            {localLoginEnabled && <NewLocalUser />}
-            <NewServiceUser />
-          </Group>
-        }
-      >
+      <Section title="Users" icon={<ICONS.User size="1.3rem" />}>
+        <Group>
+          {localLoginEnabled && <NewLocalUser />}
+          <NewServiceUser />
+          <SearchInput value={search} onSearch={setSearch} />
+        </Group>
         <UserTable
           users={filtered}
           onUserDelete={

@@ -18,49 +18,18 @@ import { Circle } from "lucide-react";
 import { ReactNode } from "react";
 
 export default function DashboardActiveResources() {
-  const stacks =
-    useRead("ListStacks", {}).data?.filter((stack) =>
-      [
-        Types.StackState.Deploying,
-        Types.StackState.Restarting,
-        Types.StackState.Removing,
-      ].includes(stack.info.state),
-    ) ?? [];
-  const deployments =
-    useRead("ListDeployments", {}).data?.filter((deployment) =>
-      [
-        Types.DeploymentState.Deploying,
-        Types.DeploymentState.Restarting,
-        Types.DeploymentState.Removing,
-      ].includes(deployment.info.state),
-    ) ?? [];
-  const builds =
-    useRead("ListBuilds", {}).data?.filter(
-      (build) => build.info.state === Types.BuildState.Building,
-    ) ?? [];
-  const repos =
-    useRead("ListRepos", {}).data?.filter((repo) =>
-      [
-        Types.RepoState.Building,
-        Types.RepoState.Cloning,
-        Types.RepoState.Pulling,
-      ].includes(repo.info.state),
-    ) ?? [];
-  const procedures =
-    useRead("ListProcedures", {}).data?.filter(
-      (procedure) => procedure.info.state === Types.ProcedureState.Running,
-    ) ?? [];
-  const actions =
-    useRead("ListActions", {}).data?.filter(
-      (action) => action.info.state === Types.ActionState.Running,
-    ) ?? [];
-  const globalAutoUpdates =
-    useRead("ListUpdates", {
-      query: {
-        operation: Types.Operation.GlobalAutoUpdate,
-        status: Types.UpdateStatus.InProgress,
-      },
-    }).data?.updates ?? [];
+  const active = useRead(
+    "ListActiveResources",
+    {},
+    { refetchInterval: 10_000 },
+  ).data;
+  const stacks = active?.stacks ?? [];
+  const deployments = active?.deployments ?? [];
+  const builds = active?.builds ?? [];
+  const repos = active?.repos ?? [];
+  const procedures = active?.procedures ?? [];
+  const actions = active?.actions ?? [];
+  const globalAutoUpdates = active?.global_auto_updates ?? [];
 
   const resources: {
     type: Types.ResourceTarget["type"];

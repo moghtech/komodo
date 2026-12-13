@@ -53,7 +53,7 @@ pub struct CloneRepo {
   description = "Clones multiple Repos in parallel that match pattern.",
   request_body(content = BatchCloneRepo),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_clone_repo() {}
@@ -80,6 +80,11 @@ pub struct BatchCloneRepo {
   /// extra-repo-1, extra-repo-2
   /// ```
   pub pattern: String,
+
+  /// Filter matches by tag.
+  /// If empty, skips tag filtering.
+  #[serde(default)]
+  pub tags: Vec<String>,
 }
 
 //
@@ -125,7 +130,7 @@ pub struct PullRepo {
   description = "Pulls multiple Repos in parallel that match pattern.",
   request_body(content = BatchPullRepo),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_pull_repo() {}
@@ -152,6 +157,11 @@ pub struct BatchPullRepo {
   /// extra-repo-1, extra-repo-2
   /// ```
   pub pattern: String,
+
+  /// Filter matches by tag.
+  /// If empty, skips tag filtering.
+  #[serde(default)]
+  pub tags: Vec<String>,
 }
 
 //
@@ -201,7 +211,7 @@ pub struct BuildRepo {
   description = "Builds multiple Repos in parallel that match pattern.",
   request_body(content = BatchBuildRepo),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_build_repo() {}
@@ -228,6 +238,11 @@ pub struct BatchBuildRepo {
   /// extra-repo-1, extra-repo-2
   /// ```
   pub pattern: String,
+
+  /// Filter matches by tag.
+  /// If empty, skips tag filtering.
+  #[serde(default)]
+  pub tags: Vec<String>,
 }
 
 //

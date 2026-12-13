@@ -8,13 +8,7 @@ use strum::{AsRefStr, Display, EnumDiscriminants, EnumString};
 use typeshare::typeshare;
 
 use crate::{
-  deserializers::{
-    conversions_deserializer, env_vars_deserializer,
-    labels_deserializer, option_conversions_deserializer,
-    option_env_vars_deserializer, option_labels_deserializer,
-    option_string_list_deserializer, option_term_labels_deserializer,
-    string_list_deserializer, term_labels_deserializer,
-  },
+  deserializers::*,
   entities::{
     EnvironmentVar, ImageDigest, environment_vars_from_str,
     optional_str,
@@ -24,24 +18,61 @@ use crate::{
 
 use super::{
   TerminationSignal, Version,
-  docker::container::ContainerStateStatusEnum,
+  docker::container::{ContainerListItem, ContainerStateStatusEnum},
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Deployment)]
-pub struct DeploymentSchema(
-  #[schema(inline)]
-  pub  Resource<DeploymentConfig, crate::entities::NoData>,
+super::resource::alias_schema!(
+  DeploymentSchema, "Deployment", Deployment,
+  deps: [DeploymentConfig, DeploymentInfo]
 );
 
 #[typeshare]
 pub type Deployment = Resource<DeploymentConfig, DeploymentInfo>;
 
+impl Deployment {
+  /// Configured custom container / service name,
+  /// falling back to deployment name.
+  /// This is the name the next deploy will use.
+  pub fn custom_name(&self) -> &str {
+    optional_str(self.config.custom_name.trim())
+      .unwrap_or(self.name.trim())
+  }
+
+  /// The name of the currently deployed container / service,
+  /// falling back to [Deployment::custom_name].
+  /// May be different than custom_name if the name configuration
+  /// changed since the last deploy. Use this to match the Deployment
+  /// against the existing container / service.
+  pub fn deployed_name(&self) -> &str {
+    let trimmed = self.info.deployed_name.trim();
+    if !trimmed.is_empty() {
+      trimmed
+    } else {
+      self.custom_name()
+    }
+  }
+}
+
 #[typeshare]
 pub type DeploymentListItem =
   ResourceListItem<DeploymentListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  DeploymentListItemSchema, "DeploymentListItem", DeploymentListItem,
+  deps: [DeploymentListItemInfo]
+);
+
+impl DeploymentListItem {
+  /// Configured custom container / service name,
+  /// falling back to deployment name.
+  pub fn custom_name(&self) -> &str {
+    optional_str(self.info.custom_name.trim())
+      .unwrap_or(self.name.trim())
+  }
+}
 
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -51,14 +82,24 @@ pub struct DeploymentListItemInfo {
   pub state: DeploymentState,
   /// The status of the docker container (eg. up 12 hours, exited 5 minutes ago.)
   pub status: Option<String>,
+  /// The container / service name, if different than
+  /// the deployment name. Uses the currently deployed name
+  /// if deployed, else the configured custom name.
+  pub custom_name: String,
   /// The image attached to the deployment.
   pub image: String,
   /// Whether there is a newer image available at the same tag.
   pub update_available: bool,
   /// The swarm that deployment is deployed on, when in Swarm mode.
   pub swarm_id: String,
+  /// The name of the swarm that deployment is deployed on, when in Swarm mode.
+  #[serde(default)]
+  pub swarm_name: String,
   /// The server that deployment is deployed on, when in Server mode.
   pub server_id: String,
+  /// The name of the server that deployment is deployed on, when in Server mode.
+  #[serde(default)]
+  pub server_name: String,
   /// An attached Komodo Build, if it exists.
   pub build_id: Option<String>,
 }
@@ -71,6 +112,11 @@ pub struct DeploymentInfo {
   /// This includes both the image name / tag, and the specific digest hash.
   #[serde(default)]
   pub latest_image_digest: ImageDigest,
+  /// The container / service name used at the time of the last deploy.
+  /// Kept to match the Deployment to its container / service
+  /// even if the name configuration changes before the next deploy.
+  #[serde(default)]
+  pub deployed_name: String,
 }
 
 #[typeshare(serialized_as = "Partial<DeploymentConfig>")]
@@ -112,6 +158,12 @@ pub struct DeploymentConfig {
   )]
   #[builder(default)]
   pub server_id: String,
+
+  /// Specify a custom container / service name,
+  /// if different from Deployment name.
+  #[serde(default)]
+  #[builder(default)]
+  pub custom_name: String,
 
   /// The image which the deployment deploys.
   /// Can either be a user inputted image, or a Komodo Build.
@@ -157,6 +209,13 @@ pub struct DeploymentConfig {
   #[builder(default = "default_send_alerts()")]
   #[partial_default(default_send_alerts())]
   pub send_alerts: bool,
+
+  /// Whether to send ContainerUnhealthy alerts for this deployment,
+  /// opened when the container is running but failing its healthcheck.
+  #[serde(default = "default_send_alerts")]
+  #[builder(default = "default_send_alerts()")]
+  #[partial_default(default_send_alerts())]
+  pub send_unhealthy_alerts: bool,
 
   /// Configure quick links that are displayed in the resource header
   #[serde(default)]
@@ -249,6 +308,9 @@ pub struct DeploymentConfig {
   pub volumes: String,
 
   /// The environment variables passed to the container / service.
+  ///
+  /// Returned as is to users with Write on the Deployment, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,
@@ -299,6 +361,7 @@ impl Default for DeploymentConfig {
     Self {
       swarm_id: Default::default(),
       server_id: Default::default(),
+      custom_name: Default::default(),
       image: Default::default(),
       image_registry_account: Default::default(),
       skip_secret_interp: Default::default(),
@@ -306,6 +369,7 @@ impl Default for DeploymentConfig {
       poll_for_updates: Default::default(),
       auto_update: Default::default(),
       send_alerts: default_send_alerts(),
+      send_unhealthy_alerts: default_send_alerts(),
       links: Default::default(),
       network: default_network(),
       restart: Default::default(),
@@ -470,17 +534,32 @@ pub enum DeploymentState {
   Removing,
   /// Server mode only. Container is paused
   Paused,
-  /// Server mode only. Container is exited
+  /// Server mode: Container is exited.
+  /// Swarm mode: The service exists, but runs no tasks
+  /// (scaled to 0 replicas, or a job which finished).
   Exited,
   /// Server mode only. Container is dead
   Dead,
-  /// Swarm mode only. Some tasks don't match their desired state.
+  /// Swarm mode: Some tasks don't match their desired state.
+  /// Server mode: Container is running, but its healthcheck reports `unhealthy`.
   Unhealthy,
-  /// The deployment is not deployed (no matching Container / Service)
+  /// The deployment is not deployed:
+  /// no matching Container / Service.
   NotDeployed,
   /// Server / Swarm not reachable for status
   #[default]
   Unknown,
+}
+
+impl DeploymentState {
+  /// The container / service is up: `Running`, or `Unhealthy`
+  /// (running, but failing its healthcheck / some Swarm tasks not matching desired state).
+  pub fn is_up(&self) -> bool {
+    matches!(
+      self,
+      DeploymentState::Running | DeploymentState::Unhealthy
+    )
+  }
 }
 
 impl From<ContainerStateStatusEnum> for DeploymentState {
@@ -497,6 +576,17 @@ impl From<ContainerStateStatusEnum> for DeploymentState {
       ContainerStateStatusEnum::Removing => DeploymentState::Removing,
       ContainerStateStatusEnum::Exited => DeploymentState::Exited,
       ContainerStateStatusEnum::Dead => DeploymentState::Dead,
+    }
+  }
+}
+
+/// The effective state of a container, considering healthcheck results.
+impl From<&ContainerListItem> for DeploymentState {
+  fn from(container: &ContainerListItem) -> Self {
+    if container.is_unhealthy() {
+      DeploymentState::Unhealthy
+    } else {
+      container.state.into()
     }
   }
 }
@@ -588,6 +678,29 @@ pub struct DeploymentActionState {
 #[typeshare]
 pub type DeploymentQuery = ResourceQuery<DeploymentQuerySpecifics>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  DeploymentQuerySchema, "DeploymentQuery", DeploymentQuery,
+  deps: [DeploymentQuerySpecifics]
+);
+
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum DeploymentSortBy {
+  /// Sort by name. Default.
+  #[default]
+  Name,
+  /// Sort by image.
+  Image,
+  /// Sort by host Server / Swarm name.
+  Host,
+  /// Sort by state.
+  State,
+}
+
 #[typeshare]
 #[derive(
   Debug, Clone, Default, Serialize, Deserialize, DefaultBuilder,
@@ -600,6 +713,12 @@ pub struct DeploymentQuerySpecifics {
   #[serde(default)]
   pub server_ids: Vec<String>,
 
+  /// Query only for Deployments on these Swarms.
+  /// If empty, does not filter by Swarm.
+  /// Only accepts Swarm id (not name).
+  #[serde(default)]
+  pub swarm_ids: Vec<String>,
+
   /// Query only for Deployments with these Builds attached.
   /// If empty, does not filter by Build.
   /// Only accepts Build id (not name).
@@ -609,6 +728,11 @@ pub struct DeploymentQuerySpecifics {
   /// Query only for Deployments with available image updates.
   #[serde(default)]
   pub update_available: bool,
+
+  /// Query only for Deployments matching these states.
+  /// If empty, does not filter by state.
+  #[serde(default)]
+  pub states: Vec<DeploymentState>,
 }
 
 impl super::resource::AddFilters for DeploymentQuerySpecifics {
@@ -616,6 +740,10 @@ impl super::resource::AddFilters for DeploymentQuerySpecifics {
     if !self.server_ids.is_empty() {
       filters
         .insert("config.server_id", doc! { "$in": &self.server_ids });
+    }
+    if !self.swarm_ids.is_empty() {
+      filters
+        .insert("config.swarm_id", doc! { "$in": &self.swarm_ids });
     }
     if !self.build_ids.is_empty() {
       filters.insert("config.image.type", "Build");

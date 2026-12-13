@@ -1,4 +1,9 @@
-import { useExecute, usePermissions, useRead } from "@/lib/hooks";
+import {
+  useExecute,
+  useInvalidateActionStateAfter,
+  usePermissions,
+  useRead,
+} from "@/lib/hooks";
 import { useServer } from ".";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
@@ -12,11 +17,14 @@ export const Prune = ({
   type: "Containers" | "Networks" | "Images" | "Volumes" | "Buildx" | "System";
 }) => {
   const server = useServer(serverId);
-  const { mutateAsync: prune, isPending } = useExecute(`Prune${type}`);
+  const { mutateAsync: prune, isPending } = useExecute(
+    `Prune${type}`,
+    useInvalidateActionStateAfter("GetServerActionState"),
+  );
   const action_state = useRead(
     "GetServerActionState",
     { server: serverId },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data;
   const { canExecute } = usePermissions({ type: "Server", id: serverId });
 

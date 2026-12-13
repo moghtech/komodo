@@ -21,14 +21,23 @@ pub struct OnboardingKey {
   #[cfg_attr(feature = "mongo", unique_index)]
   pub public_key: String,
 
+  /// The fingerprint of the post-quantum (ML-DSA-65) key of the
+  /// private key, when it has one: a key Komodo generated from v2.4
+  /// on, or a chosen PKCS#8 key which carries one (`km key gen`).
+  /// A login with the onboarding key has to prove it too, which
+  /// takes Periphery v2.4 or newer. Empty for a key without one:
+  /// the X25519 key alone is accepted.
+  #[serde(default)]
+  pub post_quantum: String,
+
   /// Disable the onboarding key when not in use.
-  #[cfg_attr(feature = "mongo", index)]
+  // Checked on the key found by `public_key`, not queried.
   #[serde(default)]
   pub enabled: bool,
 
   /// Expiry of key, or 0 if never expires
+  // Checked on the key found by `public_key`, not queried.
   #[serde(default)]
-  #[cfg_attr(feature = "mongo", index)]
   pub expires: I64,
 
   /// Name associated with the api key for management
@@ -43,7 +52,8 @@ pub struct OnboardingKey {
   #[serde(default)]
   pub created_at: I64,
 
-  /// Default tags to give to Servers created with this key.
+  /// Default tags to give to Servers created with this key, by name
+  /// (renaming a tag renames it here, deleting one removes it).
   #[serde(default)]
   pub tags: Vec<String>,
 

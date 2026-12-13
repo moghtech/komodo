@@ -21,8 +21,8 @@ use super::{
   derive(mongo_indexed::derive::MongoIndexed)
 )]
 #[cfg_attr(feature = "mongo", doc_index({ "config.type": 1 }))]
-#[cfg_attr(feature = "mongo", sparse_doc_index({ "config.data.google_id": 1 }))]
-#[cfg_attr(feature = "mongo", sparse_doc_index({ "config.data.github_id": 1 }))]
+#[cfg_attr(feature = "mongo", doc_index({ "external_logins.provider_id": 1, "external_logins.external_id": 1 }))]
+#[cfg_attr(feature = "mongo", sparse_doc_index({ "config.data.issuer_id": 1, "config.data.rule_id": 1 }))]
 pub struct User {
   /// The Mongo ID of the User.
   /// This field is de/serialized from/to JSON as
@@ -40,7 +40,8 @@ pub struct User {
   pub username: String,
 
   /// Whether user is enabled / able to access the api.
-  #[cfg_attr(feature = "mongo", index)]
+  /// A Workload user is enabled while its trusted issuer
+  /// rule and the issuer are.
   #[serde(default)]
   pub enabled: bool,
 
@@ -64,9 +65,16 @@ pub struct User {
   pub config: UserConfig,
 
   /// Additional linked login methods.
-  /// May not contain 'Service' type config.
+  /// Only holds a 'Local' login (a password set on
+  /// a user who signed up through a login provider).
   #[serde(default)]
   pub linked_logins: LinkedLoginsMap,
+
+  /// The users logins through external login providers,
+  /// at most one per provider. This is the source of truth
+  /// for external logins, including the primary one.
+  #[serde(default)]
+  pub external_logins: Vec<UserExternalLogin>,
 
   /// TOTP 2fa credentials
   #[serde(default)]
@@ -79,6 +87,11 @@ pub struct User {
   /// Allow external / third party logins to skip 2fa.
   #[serde(default = "default_external_skip_2fa")]
   pub external_skip_2fa: bool,
+
+  /// Ends the user's login sessions issued before a time:
+  /// on a password or 2FA change, and on request (log out everywhere).
+  #[serde(default)]
+  pub sessions: UserSessions,
 
   /// When the user last opened updates dropdown.
   #[serde(default)]
@@ -136,9 +149,11 @@ impl User {
       recents: Default::default(),
       all: Default::default(),
       linked_logins: Default::default(),
+      external_logins: Default::default(),
       totp: Default::default(),
       passkey: Default::default(),
       external_skip_2fa: Default::default(),
+      sessions: Default::default(),
     }
   }
 }
@@ -179,17 +194,27 @@ pub enum UserConfig {
   /// User that logs in with username / password
   Local { password: String },
 
-  /// User that logs in via Google Oauth
-  Google { google_id: String, avatar: String },
-
-  /// User that logs in via Github Oauth
-  Github { github_id: String, avatar: String },
-
-  /// User that logs in via Oidc provider
-  Oidc { provider: String, user_id: String },
+  /// User that signed up through an external login provider.
+  /// The logins themselves are [User::external_logins],
+  /// this marks which provider the user came from.
+  /// Empty `provider_id` if that login is no longer linked.
+  External { provider_id: String },
 
   /// Non-human managed user, can have it's own permissions / api keys
   Service { description: String },
+
+  /// The user of a workload identity rule, which only acts
+  /// through short lived tokens gained by token exchange.
+  /// The rule fully defines its admin status and groups.
+  Workload {
+    /// The id of the trusted issuer.
+    issuer_id: String,
+    /// The id of the matched rule of the issuer.
+    rule_id: String,
+    /// The subject of the last exchanged token.
+    #[serde(default)]
+    subject: String,
+  },
 }
 
 impl Default for UserConfig {
@@ -224,9 +249,9 @@ impl LinkedLoginsMap {
   }
 
   pub fn update(&mut self, login: UserConfig) -> anyhow::Result<()> {
-    if let UserConfig::Service { .. } = &login {
+    if !matches!(login, UserConfig::Local { .. }) {
       return Err(anyhow!(
-        "Cannot insert Service type configuration as additional login method."
+        "Only a Local login can be linked as additional login method."
       ));
     }
     self.0.insert((&login).into(), login);
@@ -238,16 +263,57 @@ impl LinkedLoginsMap {
   }
 }
 
+/// A users login through an external login provider.
+#[typeshare]
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UserExternalLogin {
+  /// The id of the login provider.
+  /// The providers configured in the Core config use
+  /// the reserved ids `oidc`, `github`, and `google`.
+  pub provider_id: String,
+  /// The id of the user at the provider
+  /// (OIDC subject, Github user id, Google subject).
+  /// Only unique per provider.
+  pub external_id: String,
+  /// The users avatar at the provider.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub avatar_url: Option<String>,
+  /// The ids of the UserGroups this login added the user to,
+  /// through the providers group mapping. These are removed
+  /// again when the provider stops reporting the group.
+  #[serde(default)]
+  pub user_groups: Vec<String>,
+  /// Whether this login owns the users admin status: its provider
+  /// made the user admin through its admin groups, or reports the
+  /// user as admin while another login owns it. Admin status granted
+  /// inside Komodo is never owned by a login. Owned admin status is
+  /// taken away when the provider reports the user as not admin, the
+  /// login is unlinked, or its provider is deleted, unless another
+  /// login owns it too.
+  #[serde(default)]
+  pub admin: bool,
+  /// Unix timestamp in milliseconds when the login was linked.
+  #[serde(default)]
+  pub linked_at: I64,
+}
+
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserTotpConfig {
-  /// TOTP shared secret, encrypted
+  /// TOTP shared secret, encrypted at rest.
   pub secret: String,
   /// Unix timestamp in milliseconds when secret confirmed
   pub confirmed_at: I64,
-  /// Hashed recovery codes.
+  /// Hashed recovery codes, encrypted at rest.
   pub recovery_codes: Vec<String>,
+  /// The last accepted TOTP time step, to reject reuse
+  /// of an already accepted code within its window.
+  #[serde(default)]
+  pub last_step: I64,
 }
 
 impl UserTotpConfig {
@@ -266,6 +332,7 @@ impl UserTotpConfig {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserPasskeyConfig {
   /// Passkey config for 2fa. The exact schema is not public.
+  /// Stored as an encrypted JSON string.
   pub passkey: Option<JsonValue>,
   /// Unix timestamp in milliseconds when key created
   pub created_at: I64,
@@ -274,6 +341,30 @@ pub struct UserPasskeyConfig {
 impl UserPasskeyConfig {
   pub fn sanitize(&mut self) {
     self.passkey = None;
+  }
+}
+
+/// Ends a user's login sessions (the login tokens of the UI and
+/// `km`) issued before [UserSessions::valid_after]. Api keys are
+/// separate credentials, these don't end them.
+#[typeshare]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UserSessions {
+  /// Login sessions issued before this time (unix seconds) are ended,
+  /// except the [UserSessions::kept] one.
+  #[serde(default)]
+  pub valid_after: I64,
+  /// The SHA-256 (hex) of the login token of the one session issued
+  /// before `valid_after` which isn't ended: the one which changed
+  /// the password or 2FA. Empty when every session was ended.
+  #[serde(default)]
+  pub kept: String,
+}
+
+impl UserSessions {
+  pub fn sanitize(&mut self) {
+    self.kept.clear();
   }
 }
 
@@ -288,6 +379,55 @@ impl User {
       .for_each(UserConfig::sanitize);
     self.totp.sanitize();
     self.passkey.sanitize();
+    self.sessions.sanitize();
+  }
+
+  /// The users password hash, if local login is enabled for them.
+  pub fn hashed_password(&self) -> Option<&str> {
+    let password = match &self.config {
+      UserConfig::Local { password } => password,
+      _ => match self.linked_logins.get(UserConfigVariant::Local) {
+        Some(UserConfig::Local { password }) => password,
+        _ => return None,
+      },
+    };
+    (!password.is_empty()).then_some(password.as_str())
+  }
+
+  /// The users login through the given provider.
+  pub fn external_login(
+    &self,
+    provider_id: &str,
+  ) -> Option<&UserExternalLogin> {
+    self
+      .external_logins
+      .iter()
+      .find(|login| login.provider_id == provider_id)
+  }
+
+  /// Whether this is the user of a workload identity rule.
+  pub fn is_workload(&self) -> bool {
+    matches!(self.config, UserConfig::Workload { .. })
+  }
+
+  /// The users avatar from their primary login provider,
+  /// falling back to any other linked provider with one.
+  pub fn avatar(&self) -> Option<&str> {
+    let primary = match &self.config {
+      UserConfig::External { provider_id } => {
+        self.external_login(provider_id)
+      }
+      _ => None,
+    };
+    primary
+      .and_then(|login| login.avatar_url.as_deref())
+      .or_else(|| {
+        self
+          .external_logins
+          .iter()
+          .find_map(|login| login.avatar_url.as_deref())
+      })
+      .filter(|avatar| !avatar.is_empty())
   }
 
   /// Returns whether user is an inbuilt service user

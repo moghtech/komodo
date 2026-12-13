@@ -1,6 +1,8 @@
 import { ReactNode } from "react";
 import { useServerDockerSearch } from ".";
-import { useRead } from "@/lib/hooks";
+import { useDockerSelectionState, useRead } from "@/lib/hooks";
+import { dockerSelectKey } from "@/lib/docker-selection";
+import DockerBatchExecutions from "@/components/docker/batch-executions";
 import { filterBySplit } from "mogh_ui";
 import { Section } from "mogh_ui";
 import { Prune } from "../executions";
@@ -18,27 +20,34 @@ export default function ServerVolumes({
 }) {
   const [search, setSearch] = useServerDockerSearch();
   const volumes =
-    useRead("ListDockerVolumes", { server: id }, { refetchInterval: 10_000 })
-      .data ?? [];
+    useRead("ListVolumes", { server: id }, { refetchInterval: 10_000 }).data ??
+    [];
+  // This Server's rows only (lib/docker-selection.ts).
+  const selectionState = useDockerSelectionState(
+    "Volume",
+    volumes.map(({ name }) => dockerSelectKey(id, name)),
+  );
 
   const allInUse = volumes.every((volume) => volume.in_use);
 
   const filtered = filterBySplit(volumes, search, (volume) => volume.name);
 
   return (
-    <Section
-      titleOther={titleOther}
-      actions={
-        <Group>
-          {!allInUse && <Prune serverId={id} type="Volumes" />}
-          <SearchInput value={search} onSearch={setSearch} />
-        </Group>
-      }
-    >
+    <Section titleOther={titleOther}>
+      <Group>
+        <DockerBatchExecutions type="Volume" />
+        {!allInUse && <Prune serverId={id} type="Volumes" />}
+        <SearchInput value={search} onSearch={setSearch} />
+      </Group>
+
       <DataTable
         mih="60vh"
         tableKey="server-volumes"
         data={filtered}
+        selectOptions={{
+          selectKey: ({ name }) => dockerSelectKey(id, name),
+          state: selectionState,
+        }}
         columns={[
           {
             accessorKey: "name",
@@ -55,7 +64,6 @@ export default function ServerVolumes({
                 }
               />
             ),
-            size: 200,
           },
           {
             accessorKey: "driver",

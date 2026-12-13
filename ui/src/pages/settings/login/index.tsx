@@ -1,0 +1,41 @@
+import { useSetTitle, useUser } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
+import { Stack, Text } from "@mantine/core";
+import { LoginProvidersTable, Section, TrustedIssuersTable } from "mogh_ui";
+import LoginRecordsTable from "@/components/login-records/table";
+
+/**
+ * How users and workloads log in: the external login providers and
+ * the trusted issuers (managed over the auth api, super admin only),
+ * and the record of the logins themselves.
+ * Providers and issuers from the Core config are listed read only.
+ */
+export default function SettingsLogin() {
+  useSetTitle("Login");
+  const superAdmin = !!useUser().data?.super_admin;
+  return (
+    <Stack gap="xl">
+      {superAdmin ? (
+        <>
+          <LoginProvidersTable
+            link={(id) => `/settings/login-providers/${id}`}
+            titleFz="h2"
+          />
+          <TrustedIssuersTable
+            link={(id) => `/settings/trusted-issuers/${id}`}
+            titleFz="h2"
+          />
+        </>
+      ) : (
+        <Section title="Login Providers" icon={<ICONS.Key size="1.3rem" />}>
+          <Text c="dimmed">
+            Only super admins can manage login providers and trusted issuers:
+            they decide who can log in, and who becomes an admin.
+          </Text>
+        </Section>
+      )}
+      <LoginRecordsTable />
+    </Stack>
+  );
+}
+

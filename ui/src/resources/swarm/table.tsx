@@ -1,44 +1,47 @@
-import { useSelectedResources } from "@/lib/hooks";
+import ResourceDataTable from "@/resources/data-table";
 import ResourceLink from "@/resources/link";
-import { DataTable, SortableHeader } from "mogh_ui";
+import { SortableHeader } from "mogh_ui";
 import { Types } from "komodo_client";
 import { SwarmComponents } from ".";
 import TableTags from "@/components/tags/table";
 import { BoxProps } from "@mantine/core";
 
+const SORT_KEYS = ["Name", "State"];
+
 export default function SwarmTable({
   resources,
+  onServerSort,
   ...boxProps
 }: {
   resources: Types.SwarmListItem[];
+  /** When provided, sorting is handled server side,
+   * and sort updates are passed to this callback. */
+  onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const [_, setSelectedResources] = useSelectedResources("Swarm");
-
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
+      type="Swarm"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="swarm-table"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        onSelect: setSelectedResources,
-      }}
+      resources={resources}
       columns={[
         {
           header: ({ column }) => (
             <SortableHeader column={column} title="Name" />
           ),
+          id: "Name",
           accessorKey: "name",
           cell: ({ row }) => <ResourceLink type="Swarm" id={row.original.id} />,
-          size: 200,
         },
         {
           header: ({ column }) => (
             <SortableHeader column={column} title="State" />
           ),
+          id: "State",
           accessorKey: "info.state",
           cell: ({ row }) => <SwarmComponents.State id={row.original.id} />,
-          size: 120,
         },
         {
           header: "Tags",

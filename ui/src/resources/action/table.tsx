@@ -1,29 +1,34 @@
+import ResourceDataTable from "@/resources/data-table";
 import { Types } from "komodo_client";
-import { DataTable, SortableHeader } from "mogh_ui";
-import { useSelectedResources } from "@/lib/hooks";
+import { SortableHeader } from "mogh_ui";
 import { ActionComponents } from ".";
 import TableTags from "@/components/tags/table";
 import { BoxProps } from "@mantine/core";
 import ResourceLink from "@/resources/link";
 
+const SORT_KEYS = ["Name", "State", "NextRun"];
+
 export default function ActionTable({
   resources,
+  onServerSort,
   ...boxProps
 }: {
   resources: Types.ActionListItem[];
+  /** When provided, sorting is handled server side,
+   * and sort updates are passed to this callback. */
+  onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const [_, setSelectedResources] = useSelectedResources("Action");
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
+      type="Action"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="actions-table"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        onSelect: setSelectedResources,
-      }}
+      resources={resources}
       columns={[
         {
+          id: "Name",
           accessorKey: "name",
           header: ({ column }) => (
             <SortableHeader column={column} title="Name" />
@@ -33,6 +38,7 @@ export default function ActionTable({
           ),
         },
         {
+          id: "State",
           accessorKey: "info.state",
           header: ({ column }) => (
             <SortableHeader column={column} title="State" />
@@ -40,22 +46,11 @@ export default function ActionTable({
           cell: ({ row }) => <ActionComponents.State id={row.original.id} />,
         },
         {
+          id: "NextRun",
           accessorKey: "info.next_scheduled_run",
           header: ({ column }) => (
             <SortableHeader column={column} title="Next Run" />
           ),
-          sortingFn: (a, b) => {
-            const sa = a.original.info.next_scheduled_run;
-            const sb = b.original.info.next_scheduled_run;
-
-            if (!sa && !sb) return 0;
-            if (!sa) return 1;
-            if (!sb) return -1;
-
-            if (sa > sb) return 1;
-            else if (sa < sb) return -1;
-            else return 0;
-          },
           cell: ({ row }) =>
             row.original.info.next_scheduled_run
               ? new Date(row.original.info.next_scheduled_run).toLocaleString()

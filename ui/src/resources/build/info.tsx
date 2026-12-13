@@ -1,19 +1,21 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
-import { useLocalStorage } from "@mantine/hooks";
+import {
+  useRead,
+  useWrite,
+  useLocalDraft,
+  useConfigCanWrite,
+} from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
 import { ReactNode, useState } from "react";
 import { useFullBuild } from ".";
 import { fmtDuration, Section } from "mogh_ui";
-import { Button, Code, Group, Stack, Text } from "@mantine/core";
-import { ConfirmButton } from "mogh_ui";
-import { Clock, FilePlus } from "lucide-react";
+import { Code, Group, Stack, Text } from "@mantine/core";
+import { Clock } from "lucide-react";
 import { DEFAULT_BUILD_DOCKERFILE_CONTENTS } from "./config";
-import { updateLogToHtml } from "@/lib/utils";
+import UpdateLog from "@/components/update-log";
 import { CopyButton } from "mogh_ui";
-import { ICONS } from "@/lib/icons";
-import { ConfirmUpdate } from "mogh_ui";
-import { ShowHideButton } from "mogh_ui";
-import { MonacoEditor } from "mogh_ui";
+import { RemoteFileCard, RemoteFileErrorCard } from "../remote-file";
+import { MonacoEditor } from "@/components/monaco-editor";
+import { builtDockerfileView } from "@/lib/build-info";
 
 export default function BuildInfo({
   id,
@@ -22,12 +24,12 @@ export default function BuildInfo({
   id: string;
   titleOther: ReactNode;
 }) {
-  const [edits, setEdits] = useLocalStorage<{ contents: string | undefined }>({
+  const [edits, setEdits] = useLocalDraft<{ contents: string | undefined }>({
     key: `build-${id}-edits`,
     defaultValue: { contents: undefined },
   });
   const [show, setShow] = useState(true);
-  const { canWrite } = usePermissions({ type: "Build", id });
+  const canWrite = useConfigCanWrite({ type: "Build", id });
   const { mutateAsync, isPending } = useWrite("WriteBuildFileContents", {
     onSuccess: (res) => {
       notifications.show({
@@ -48,7 +50,7 @@ export default function BuildInfo({
   const lastBuild = useRead(
     "GetUpdate",
     {
-      id: _lastBuild?.id!,
+      id: _lastBuild?.id ?? "",
     },
     { enabled: !!_lastBuild },
   ).data;
@@ -61,126 +63,71 @@ export default function BuildInfo({
   const remotePath = build?.info?.remote_path;
   const remoteContents = build?.info?.remote_contents;
   const remoteError = build?.info?.remote_error;
+  const builtContents = build?.info?.built_contents;
+  const builtView = builtDockerfileView(builtContents, remoteContents);
 
   return (
     <Section gap="xl" titleOther={titleOther}>
       {/* Errors */}
       {remoteError && remoteError.length > 0 && (
-        <Stack className="bordered-light" bdrs="md" p="xl">
-          {/* HEADER */}
-          <Group justify="between">
-            <Group ff="monospace">
-              <Text c="dimmed">Path:</Text>
-              {remotePath}
-            </Group>
-
-            {canEdit && (
-              <ConfirmButton
-                loading={isPending}
-                icon={<FilePlus size="1rem" />}
-                onClick={() => {
-                  if (build) {
-                    mutateAsync({
-                      build: build.name,
-                      contents: DEFAULT_BUILD_DOCKERFILE_CONTENTS,
-                    });
-                  }
-                }}
-              >
-                Initialize File
-              </ConfirmButton>
-            )}
-          </Group>
-
-          {/* CONTENTS */}
-          <Code
-            component="pre"
-            fz="sm"
-            mah={500}
-            dangerouslySetInnerHTML={{
-              __html: updateLogToHtml(remoteError),
-            }}
-            style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-          />
-        </Stack>
+        <RemoteFileErrorCard
+          path={remotePath}
+          error={remoteError}
+          canEdit={canEdit}
+          pending={isPending}
+          initialize={() => {
+            if (build) {
+              mutateAsync({
+                build: build.name,
+                contents: DEFAULT_BUILD_DOCKERFILE_CONTENTS,
+              });
+            }
+          }}
+        />
       )}
 
       {/* Update latest contents */}
-      {remoteContents && remoteContents.length > 0 && (
-        <Stack className="bordered-light" bdrs="md" p="xl">
-          {/* HEADER */}
-          <Group
-            justify="space-between"
-            style={{ cursor: "pointer" }}
-            onClick={() => setShow((show) => !show)}
-            tabIndex={0}
-            role="button"
-            aria-pressed={show}
-            onKeyDown={(e) => {
-              if (
-                (e.key === "Enter" || e.key === " ") &&
-                e.target === e.currentTarget
-              ) {
-                if (e.key === " ") e.preventDefault();
-                setShow((show) => !show);
-              }
-            }}
-          >
-            {/* PATH */}
-            {remotePath && (
+      {build && remoteContents && remoteContents.length > 0 && (
+        <RemoteFileCard
+          label={
+            remotePath && (
               <Group ff="monospace">
                 <Text c="dimmed">File:</Text>
                 {remotePath}
                 <CopyButton label="file path" content={remotePath} />
               </Group>
-            )}
+            )
+          }
+          contents={remoteContents}
+          draft={edits.contents}
+          setDraft={(contents) => setEdits({ contents })}
+          canEdit={canEdit}
+          show={show}
+          toggleShow={() => setShow((show) => !show)}
+          language="dockerfile"
+          write={(contents) => mutateAsync({ build: build.name, contents })}
+          pending={isPending}
+        />
+      )}
 
-            {/* SAVE */}
-            <Group>
-              {canEdit && (
-                <>
-                  <Button
-                    variant="outline"
-                    leftSection={<ICONS.History size="1rem" />}
-                    disabled={!edits.contents}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setEdits({ contents: undefined });
-                    }}
-                  >
-                    Reset
-                  </Button>
-                  <ConfirmUpdate
-                    original={{ contents: remoteContents }}
-                    update={{ contents: edits.contents }}
-                    onConfirm={async () => {
-                      if (build) {
-                        return await mutateAsync({
-                          build: build.name,
-                          contents: edits.contents!,
-                        }).then(() => setEdits({ contents: undefined }));
-                      }
-                    }}
-                    disabled={!edits.contents}
-                    language="dockerfile"
-                    loading={isPending}
-                  />
-                </>
-              )}
-              <ShowHideButton
-                show={show}
-                setShow={() => setShow((show) => !show)}
-              />
-            </Group>
-          </Group>
+      {/* The dockerfile of the last successful build */}
+      {builtView !== "none" && (
+        <Stack className="bordered-light" bdrs="md" p="xl">
+          {/* HEADER */}
+          <Stack ff="monospace" gap="0">
+            <Text fz="md">Built dockerfile:</Text>
+            <Text fz="sm" c="dimmed">
+              {builtView === "same"
+                ? "The last successful build used the file above."
+                : "The dockerfile of the last successful build."}
+            </Text>
+          </Stack>
 
-          {/* CONTENTS */}
-          {show && (
+          {builtView === "shown" && (
             <MonacoEditor
-              value={edits.contents ?? remoteContents}
+              value={builtContents}
               language="dockerfile"
-              readOnly={!canEdit}
-              onValueChange={(contents) => setEdits({ contents })}
+              readOnly
             />
           )}
         </Stack>
@@ -227,29 +174,13 @@ export default function BuildInfo({
             {log.stdout && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stdout</Text>
-                <Code
-                  component="pre"
-                  fz="sm"
-                  mah={500}
-                  dangerouslySetInnerHTML={{
-                    __html: updateLogToHtml(log.stdout),
-                  }}
-                  style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-                />
+                <UpdateLog log={log.stdout} />
               </Stack>
             )}
             {log.stderr && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stderr</Text>
-                <Code
-                  component="pre"
-                  fz="sm"
-                  mah={500}
-                  dangerouslySetInnerHTML={{
-                    __html: updateLogToHtml(log.stderr),
-                  }}
-                  style={{ overflowY: "auto", whiteSpace: "pre-wrap" }}
-                />
+                <UpdateLog log={log.stderr} />
               </Stack>
             )}
           </Section>

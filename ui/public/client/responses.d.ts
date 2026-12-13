@@ -4,7 +4,8 @@ export type ReadResponses = {
     GetCoreInfo: Types.GetCoreInfoResponse;
     ListSecrets: Types.ListSecretsResponse;
     ListGitProvidersFromConfig: Types.ListGitProvidersFromConfigResponse;
-    ListDockerRegistriesFromConfig: Types.ListDockerRegistriesFromConfigResponse;
+    ListImageRegistriesFromConfig: Types.ListImageRegistriesFromConfigResponse;
+    ListActiveResources: Types.ListActiveResourcesResponse;
     GetSwarmsSummary: Types.GetSwarmsSummaryResponse;
     GetSwarm: Types.GetSwarmResponse;
     GetSwarmActionState: Types.GetSwarmActionStateResponse;
@@ -27,6 +28,7 @@ export type ReadResponses = {
     SearchSwarmServiceLog: Types.SearchSwarmServiceLogResponse;
     ListSwarmNetworks: Types.ListSwarmNetworksResponse;
     GetServersSummary: Types.GetServersSummaryResponse;
+    GetServerResourceCounts: Types.GetServerResourceCountsResponse;
     GetServer: Types.GetServerResponse;
     GetServerState: Types.GetServerStateResponse;
     GetPeripheryInformation: Types.GetPeripheryInformationResponse;
@@ -34,21 +36,21 @@ export type ReadResponses = {
     ListServers: Types.ListServersResponse;
     ListFullServers: Types.ListFullServersResponse;
     ListTerminals: Types.ListTerminalsResponse;
-    GetDockerContainersSummary: Types.GetDockerContainersSummaryResponse;
-    ListAllDockerContainers: Types.ListAllDockerContainersResponse;
-    ListDockerContainers: Types.ListDockerContainersResponse;
-    InspectDockerContainer: Types.InspectDockerContainerResponse;
+    GetContainersSummary: Types.GetContainersSummaryResponse;
+    ListAllContainers: Types.ListAllContainersResponse;
+    ListContainers: Types.ListContainersResponse;
+    InspectContainer: Types.InspectContainerResponse;
     GetResourceMatchingContainer: Types.GetResourceMatchingContainerResponse;
     GetContainerLog: Types.GetContainerLogResponse;
     SearchContainerLog: Types.SearchContainerLogResponse;
     ListComposeProjects: Types.ListComposeProjectsResponse;
-    ListDockerNetworks: Types.ListDockerNetworksResponse;
-    InspectDockerNetwork: Types.InspectDockerNetworkResponse;
-    ListDockerImages: Types.ListDockerImagesResponse;
-    InspectDockerImage: Types.InspectDockerImageResponse;
-    ListDockerImageHistory: Types.ListDockerImageHistoryResponse;
-    ListDockerVolumes: Types.ListDockerVolumesResponse;
-    InspectDockerVolume: Types.InspectDockerVolumeResponse;
+    ListNetworks: Types.ListNetworksResponse;
+    InspectNetwork: Types.InspectNetworkResponse;
+    ListImages: Types.ListImagesResponse;
+    InspectImage: Types.InspectImageResponse;
+    ListImageHistory: Types.ListImageHistoryResponse;
+    ListVolumes: Types.ListVolumesResponse;
+    InspectVolume: Types.InspectVolumeResponse;
     GetSystemInformation: Types.GetSystemInformationResponse;
     GetSystemStats: Types.GetSystemStatsResponse;
     GetHistoricalServerStats: Types.GetHistoricalServerStatsResponse;
@@ -60,9 +62,11 @@ export type ReadResponses = {
     SearchStackLog: Types.SearchStackLogResponse;
     InspectStackContainer: Types.InspectStackContainerResponse;
     InspectStackSwarmService: Types.InspectStackSwarmServiceResponse;
+    InspectStackSwarmInfo: Types.InspectStackSwarmInfoResponse;
     ListStacks: Types.ListStacksResponse;
     ListFullStacks: Types.ListFullStacksResponse;
     ListStackServices: Types.ListStackServicesResponse;
+    ListAllStackServices: Types.ListAllStackServicesResponse;
     ListCommonStackExtraArgs: Types.ListCommonStackExtraArgsResponse;
     ListCommonStackBuildExtraArgs: Types.ListCommonStackBuildExtraArgsResponse;
     GetDeploymentsSummary: Types.GetDeploymentsSummaryResponse;
@@ -124,6 +128,9 @@ export type ReadResponses = {
     ListUsers: Types.ListUsersResponse;
     ListApiKeys: Types.ListApiKeysResponse;
     ListApiKeysForServiceUser: Types.ListApiKeysForServiceUserResponse;
+    ListSigningKeys: Types.ListSigningKeysResponse;
+    ListSigningKeysForServiceUser: Types.ListSigningKeysForServiceUserResponse;
+    ListLoginRecords: Types.ListLoginRecordsResponse;
     ListPermissions: Types.ListPermissionsResponse;
     ListUserTargetPermissions: Types.ListUserTargetPermissionsResponse;
     GetUserGroup: Types.GetUserGroupResponse;
@@ -136,8 +143,8 @@ export type ReadResponses = {
     ListVariables: Types.ListVariablesResponse;
     GetGitProviderAccount: Types.GetGitProviderAccountResponse;
     ListGitProviderAccounts: Types.ListGitProviderAccountsResponse;
-    GetDockerRegistryAccount: Types.GetDockerRegistryAccountResponse;
-    ListDockerRegistryAccounts: Types.ListDockerRegistryAccountsResponse;
+    GetImageRegistryAccount: Types.GetImageRegistryAccountResponse;
+    ListImageRegistryAccounts: Types.ListImageRegistryAccountsResponse;
     ListOnboardingKeys: Types.ListOnboardingKeysResponse;
 };
 export type WriteResponses = {
@@ -223,11 +230,16 @@ export type WriteResponses = {
     PushRecentlyViewed: Types.PushRecentlyViewedResponse;
     SetLastSeenUpdate: Types.SetLastSeenUpdateResponse;
     CreateLocalUser: Types.CreateLocalUserResponse;
+    EndUserSessions: Types.EndUserSessionsResponse;
     DeleteUser: Types.DeleteUserResponse;
     CreateServiceUser: Types.CreateServiceUserResponse;
     UpdateServiceUserDescription: Types.UpdateServiceUserDescriptionResponse;
     CreateApiKeyForServiceUser: Types.CreateApiKeyForServiceUserResponse;
     DeleteApiKeyForServiceUser: Types.DeleteApiKeyForServiceUserResponse;
+    CreateSigningKeyForServiceUser: Types.CreateSigningKeyForServiceUserResponse;
+    DeleteSigningKeyForServiceUser: Types.DeleteSigningKeyForServiceUserResponse;
+    UpdateApiKey: Types.UpdateApiKeyResponse;
+    UpdateSigningKey: Types.UpdateSigningKeyResponse;
     CreateUserGroup: Types.UserGroup;
     RenameUserGroup: Types.UserGroup;
     DeleteUserGroup: Types.UserGroup;
@@ -251,9 +263,9 @@ export type WriteResponses = {
     CreateGitProviderAccount: Types.CreateGitProviderAccountResponse;
     UpdateGitProviderAccount: Types.UpdateGitProviderAccountResponse;
     DeleteGitProviderAccount: Types.DeleteGitProviderAccountResponse;
-    CreateDockerRegistryAccount: Types.CreateDockerRegistryAccountResponse;
-    UpdateDockerRegistryAccount: Types.UpdateDockerRegistryAccountResponse;
-    DeleteDockerRegistryAccount: Types.DeleteDockerRegistryAccountResponse;
+    CreateImageRegistryAccount: Types.CreateImageRegistryAccountResponse;
+    UpdateImageRegistryAccount: Types.UpdateImageRegistryAccountResponse;
+    DeleteImageRegistryAccount: Types.DeleteImageRegistryAccountResponse;
     CloseAlert: Types.NoData;
 };
 export type ExecuteResponses = {
@@ -261,6 +273,7 @@ export type ExecuteResponses = {
     BatchDeployStack: Types.BatchExecutionResponse;
     DeployStackIfChanged: Types.Update;
     BatchDeployStackIfChanged: Types.BatchExecutionResponse;
+    CancelStackDeploy: Types.Update;
     PullStack: Types.Update;
     BatchPullStack: Types.BatchExecutionResponse;
     StartStack: Types.Update;
@@ -273,6 +286,7 @@ export type ExecuteResponses = {
     RunStackService: Types.Update;
     Deploy: Types.Update;
     BatchDeploy: Types.BatchExecutionResponse;
+    CancelDeploy: Types.Update;
     PullDeployment: Types.Update;
     StartDeployment: Types.Update;
     RestartDeployment: Types.Update;
@@ -293,8 +307,10 @@ export type ExecuteResponses = {
     CancelRepoBuild: Types.Update;
     RunProcedure: Types.Update;
     BatchRunProcedure: Types.BatchExecutionResponse;
+    CancelProcedure: Types.Update;
     RunAction: Types.Update;
     BatchRunAction: Types.BatchExecutionResponse;
+    CancelAction: Types.Update;
     RunSync: Types.Update;
     TestAlerter: Types.Update;
     SendAlert: Types.Update;
@@ -334,4 +350,5 @@ export type ExecuteResponses = {
     GlobalAutoUpdate: Types.Update;
     RotateAllServerKeys: Types.Update;
     RotateCoreKeys: Types.Update;
+    RotateEncryptionKey: Types.Update;
 };

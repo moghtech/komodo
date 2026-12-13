@@ -2,8 +2,9 @@ use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::entities::alerter::{
-  Alerter, AlerterListItem, AlerterQuery,
+use crate::entities::{
+  U64,
+  alerter::{Alerter, AlerterListItem, AlerterQuery, AlerterSortBy},
 };
 
 use super::KomodoReadRequest;
@@ -47,7 +48,7 @@ pub type GetAlerterResponse = Alerter;
   description = "List alerters matching optional query.",
   request_body(content = ListAlerters),
   responses(
-    (status = 200, description = "The list of alerters", body = ListAlertersResponse),
+    (status = 200, description = "The list of alerters", body = [crate::entities::alerter::AlerterListItemSchema]),
   ),
 )]
 pub fn list_alerters() {}
@@ -62,7 +63,36 @@ pub fn list_alerters() {}
 pub struct ListAlerters {
   /// Structured query to filter alerters.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::alerter::AlerterQuerySchema)
+  )]
   pub query: AlerterQuery,
+
+  /// Retrieve more results by incrementing the page.
+  /// `page: 0` is default.
+  #[serde(default)]
+  pub page: U64,
+
+  /// Set the limit for number of resources per-page.
+  /// If not provided, uses the Core config
+  /// `default_pagination_limit` (default: 50).
+  ///
+  /// Passing `limit: 0` returns all results (unlimited).
+  ///
+  /// Note: the page logic relies on this being consistent
+  /// across queries for more pages.
+  pub limit: Option<U64>,
+
+  /// Sort the results by this field.
+  /// Defaults to Name. Non-Name sorts are applied in memory
+  /// after querying all matching resources.
+  #[serde(default)]
+  pub sort_by: AlerterSortBy,
+
+  /// Reverse the sort direction.
+  #[serde(default)]
+  pub sort_desc: bool,
 }
 
 #[typeshare]
@@ -77,7 +107,7 @@ pub type ListAlertersResponse = Vec<AlerterListItem>;
   description = "List full alerters matching optional query.",
   request_body(content = ListFullAlerters),
   responses(
-    (status = 200, description = "The list of alerters", body = ListFullAlertersResponse),
+    (status = 200, description = "The list of alerters", body = [crate::entities::alerter::AlerterSchema]),
   ),
 )]
 pub fn list_full_alerters() {}
@@ -92,7 +122,26 @@ pub fn list_full_alerters() {}
 pub struct ListFullAlerters {
   /// Structured query to filter alerters.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::alerter::AlerterQuerySchema)
+  )]
   pub query: AlerterQuery,
+
+  /// Retrieve more results by incrementing the page.
+  /// `page: 0` is default.
+  #[serde(default)]
+  pub page: U64,
+
+  /// Set the limit for number of resources per-page.
+  /// If not provided, uses the Core config
+  /// `default_pagination_limit` (default: 50).
+  ///
+  /// Passing `limit: 0` returns all results (unlimited).
+  ///
+  /// Note: the page logic relies on this being consistent
+  /// across queries for more pages.
+  pub limit: Option<U64>,
 }
 
 #[typeshare]

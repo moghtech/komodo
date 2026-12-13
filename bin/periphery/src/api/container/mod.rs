@@ -1,17 +1,19 @@
+use std::time::Duration;
+
 use anyhow::Context;
 use command::{
-  run_komodo_shell_command, run_komodo_standard_command,
+  CommandOptions, run_komodo_shell_command,
+  run_komodo_standard_command,
 };
 use futures_util::future::join_all;
 use komodo_client::entities::{
-  docker::{
-    container::{Container, ContainerListItem, ContainerStats},
-    stats::FullContainerStats,
-  },
+  docker::container::{Container, ContainerListItem, ContainerStats},
   update::Log,
 };
 use mogh_resolver::Resolve;
 use periphery_client::api::container::*;
+use shell_escape::unix::escape;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
   docker::{stats::get_container_stats, stop_container_command},
@@ -58,11 +60,16 @@ impl Resolve<crate::api::Args> for GetContainerLog {
     } else {
       Default::default()
     };
+    // `--` so a name beginning with `-` is not parsed as a flag.
     let command =
-      format!("docker logs {name} --tail {tail}{timestamps}");
+      format!("docker logs --tail {tail}{timestamps} -- {name}");
     Ok(
-      run_komodo_standard_command("Get container log", None, command)
-        .await,
+      run_komodo_standard_command(
+        "Get container log",
+        command,
+        CommandOptions::default().timeout(Duration::from_secs(10)),
+      )
+      .await,
     )
   }
 }
@@ -74,31 +81,37 @@ impl Resolve<crate::api::Args> for GetContainerLogSearch {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<Log> {
-    let GetContainerLogSearch {
-      name,
-      terms,
-      combinator,
-      invert,
-      timestamps,
-    } = self;
-    let grep = format_log_grep(&terms, combinator, invert);
-    let timestamps = if timestamps {
-      " --timestamps"
-    } else {
-      Default::default()
-    };
-    let command = format!(
-      "docker logs {name} --tail 5000{timestamps} 2>&1 | {grep}"
-    );
     Ok(
       run_komodo_shell_command(
         "Get container log grep",
-        None,
-        command,
+        container_log_search_command(self),
+        CommandOptions::default().timeout(Duration::from_secs(10)),
       )
       .await,
     )
   }
+}
+
+fn container_log_search_command(
+  GetContainerLogSearch {
+    name,
+    terms,
+    combinator,
+    invert,
+    timestamps,
+  }: GetContainerLogSearch,
+) -> String {
+  let grep = format_log_grep(&terms, combinator, invert);
+  let timestamps = if timestamps {
+    " --timestamps"
+  } else {
+    Default::default()
+  };
+  let name = escape(name.into());
+  // `--` so a name beginning with `-` is not parsed as a flag.
+  format!(
+    "docker logs --tail 5000{timestamps} -- {name} 2>&1 | {grep}"
+  )
 }
 
 //
@@ -116,31 +129,6 @@ impl Resolve<crate::api::Args> for GetContainerStats {
 }
 
 //
-
-impl Resolve<crate::api::Args> for GetFullContainerStats {
-  async fn resolve(
-    self,
-    _: &crate::api::Args,
-  ) -> anyhow::Result<FullContainerStats> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    client.full_container_stats(&self.name).await
-  }
-}
-
-//
-
-impl Resolve<crate::api::Args> for GetContainerStatsList {
-  async fn resolve(
-    self,
-    _: &crate::api::Args,
-  ) -> anyhow::Result<Vec<ContainerStats>> {
-    get_container_stats(None).await
-  }
-}
 
 // =========
 //  ACTIONS
@@ -163,8 +151,8 @@ impl Resolve<crate::api::Args> for StartContainer {
     Ok(
       run_komodo_standard_command(
         "Docker Start",
-        None,
-        format!("docker start {}", self.name),
+        format!("docker start -- {}", self.name),
+        CommandOptions::default(),
       )
       .await,
     )
@@ -190,8 +178,8 @@ impl Resolve<crate::api::Args> for RestartContainer {
     Ok(
       run_komodo_standard_command(
         "Docker Restart",
-        None,
-        format!("docker restart {}", self.name),
+        format!("docker restart -- {}", self.name),
+        CommandOptions::default(),
       )
       .await,
     )
@@ -217,8 +205,8 @@ impl Resolve<crate::api::Args> for PauseContainer {
     Ok(
       run_komodo_standard_command(
         "Docker Pause",
-        None,
-        format!("docker pause {}", self.name),
+        format!("docker pause -- {}", self.name),
+        CommandOptions::default(),
       )
       .await,
     )
@@ -242,8 +230,8 @@ impl Resolve<crate::api::Args> for UnpauseContainer {
     Ok(
       run_komodo_standard_command(
         "Docker Unpause",
-        None,
-        format!("docker unpause {}", self.name),
+        format!("docker unpause -- {}", self.name),
+        CommandOptions::default(),
       )
       .await,
     )
@@ -268,13 +256,20 @@ impl Resolve<crate::api::Args> for StopContainer {
   ) -> anyhow::Result<Log> {
     let StopContainer { name, signal, time } = self;
     let command = stop_container_command(&name, signal, time);
-    let log =
-      run_komodo_standard_command("Docker Stop", None, command).await;
+    let log = run_komodo_standard_command(
+      "Docker Stop",
+      command,
+      CommandOptions::default(),
+    )
+    .await;
     if log.stderr.contains("unknown flag: --signal") {
       let command = stop_container_command(&name, None, time);
-      let mut log =
-        run_komodo_standard_command("Docker Stop", None, command)
-          .await;
+      let mut log = run_komodo_standard_command(
+        "Docker Stop",
+        command,
+        CommandOptions::default(),
+      )
+      .await;
       log.stderr = format!(
         "old docker version: unable to use --signal flag{}",
         if !log.stderr.is_empty() {
@@ -306,38 +301,48 @@ impl Resolve<crate::api::Args> for RemoveContainer {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Log> {
-    let RemoveContainer { name, signal, time } = self;
-    let stop_command = stop_container_command(&name, signal, time);
+    Ok(remove_container(self, None).await)
+  }
+}
+
+/// Stops and removes the container. With the `cancel` token of a
+/// deploy replacing it ([crate::deploy::RunningDeploy::cancel]), a
+/// cancel stops it, or keeps it from starting.
+async fn remove_container(
+  RemoveContainer { name, signal, time }: RemoveContainer,
+  cancel: Option<CancellationToken>,
+) -> Log {
+  let name = escape(name.into());
+  let stop_command = stop_container_command(&name, signal, time);
+  let command =
+    format!("{stop_command} && docker container rm -- {name}");
+  let log = run_komodo_shell_command(
+    "Docker Stop and Remove",
+    command,
+    CommandOptions::default().cancel(cancel.clone()),
+  )
+  .await;
+  if log.stderr.contains("unknown flag: --signal") {
+    let stop_command = stop_container_command(&name, None, time);
     let command =
-      format!("{stop_command} && docker container rm {name}");
-    let log = run_komodo_shell_command(
+      format!("{stop_command} && docker container rm -- {name}");
+    let mut log = run_komodo_shell_command(
       "Docker Stop and Remove",
-      None,
       command,
+      CommandOptions::default().cancel(cancel),
     )
     .await;
-    if log.stderr.contains("unknown flag: --signal") {
-      let stop_command = stop_container_command(&name, None, time);
-      let command =
-        format!("{stop_command} && docker container rm {name}");
-      let mut log = run_komodo_shell_command(
-        "Docker Stop and Remove",
-        None,
-        command,
-      )
-      .await;
-      log.stderr = format!(
-        "Old docker version: unable to use --signal flag{}",
-        if !log.stderr.is_empty() {
-          format!("\n\n{}", log.stderr)
-        } else {
-          String::new()
-        }
-      );
-      Ok(log)
-    } else {
-      Ok(log)
-    }
+    log.stderr = format!(
+      "Old docker version: unable to use --signal flag{}",
+      if !log.stderr.is_empty() {
+        format!("\n\n{}", log.stderr)
+      } else {
+        String::new()
+      }
+    );
+    log
+  } else {
+    log
   }
 }
 
@@ -362,10 +367,14 @@ impl Resolve<crate::api::Args> for RenameContainer {
       curr_name,
       new_name,
     } = self;
-    let command = format!("docker rename {curr_name} {new_name}");
+    let command = format!("docker rename -- {curr_name} {new_name}");
     Ok(
-      run_komodo_standard_command("Docker Rename", None, command)
-        .await,
+      run_komodo_standard_command(
+        "Docker Rename",
+        command,
+        CommandOptions::default(),
+      )
+      .await,
     )
   }
 }
@@ -387,13 +396,52 @@ impl Resolve<crate::api::Args> for PruneContainers {
   ) -> anyhow::Result<Log> {
     let command = String::from("docker container prune -f");
     Ok(
-      run_komodo_standard_command("Prune Containers", None, command)
-        .await,
+      run_komodo_standard_command(
+        "Prune Containers",
+        command,
+        CommandOptions::default(),
+      )
+      .await,
     )
   }
 }
 
 //
+
+/// Shared implementation for the `*AllContainers` handlers.
+/// Runs `docker {verb} -- {name}` for every container on the host
+/// not labeled with `komodo.skip`.
+async fn all_containers_command(
+  verb: &str,
+) -> anyhow::Result<Vec<Log>> {
+  let client = docker_client().load();
+  let client = client
+    .iter()
+    .next()
+    .context("Could not connect to docker client")?;
+  let containers = client
+    .list_containers()
+    .await
+    .context("failed to list all containers on host")?;
+  let futures = containers.iter().filter_map(
+    |ContainerListItem { name, labels, .. }| {
+      if let Some(skip) = labels.get("komodo.skip")
+        && skip != "false"
+      {
+        return None;
+      }
+      Some(async move {
+        run_komodo_standard_command(
+          &format!("Docker {verb} {name}"),
+          format!("docker {verb} -- {name}"),
+          CommandOptions::default(),
+        )
+        .await
+      })
+    },
+  );
+  Ok(join_all(futures).await)
+}
 
 impl Resolve<crate::api::Args> for StartAllContainers {
   #[instrument(
@@ -408,30 +456,7 @@ impl Resolve<crate::api::Args> for StartAllContainers {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Vec<Log>> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    let containers = client
-      .list_containers()
-      .await
-      .context("failed to list all containers on host")?;
-    let futures = containers.iter().filter_map(
-      |ContainerListItem { name, labels, .. }| {
-        if let Some(skip) = labels.get("komodo.skip")
-          && skip != "false"
-        {
-          return None;
-        }
-        let command = format!("docker start {name}");
-        Some(async move {
-          run_komodo_standard_command(&command.clone(), None, command)
-            .await
-        })
-      },
-    );
-    Ok(join_all(futures).await)
+    all_containers_command("start").await
   }
 }
 
@@ -450,30 +475,7 @@ impl Resolve<crate::api::Args> for RestartAllContainers {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Vec<Log>> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    let containers = client
-      .list_containers()
-      .await
-      .context("failed to list all containers on host")?;
-    let futures = containers.iter().filter_map(
-      |ContainerListItem { name, labels, .. }| {
-        if let Some(skip) = labels.get("komodo.skip")
-          && skip != "false"
-        {
-          return None;
-        }
-        let command = format!("docker restart {name}");
-        Some(async move {
-          run_komodo_standard_command(&command.clone(), None, command)
-            .await
-        })
-      },
-    );
-    Ok(join_all(futures).await)
+    all_containers_command("restart").await
   }
 }
 
@@ -492,30 +494,7 @@ impl Resolve<crate::api::Args> for PauseAllContainers {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Vec<Log>> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    let containers = client
-      .list_containers()
-      .await
-      .context("failed to list all containers on host")?;
-    let futures = containers.iter().filter_map(
-      |ContainerListItem { name, labels, .. }| {
-        if let Some(skip) = labels.get("komodo.skip")
-          && skip != "false"
-        {
-          return None;
-        }
-        let command = format!("docker pause {name}");
-        Some(async move {
-          run_komodo_standard_command(&command.clone(), None, command)
-            .await
-        })
-      },
-    );
-    Ok(join_all(futures).await)
+    all_containers_command("pause").await
   }
 }
 
@@ -534,30 +513,7 @@ impl Resolve<crate::api::Args> for UnpauseAllContainers {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Vec<Log>> {
-    let client = docker_client().load();
-    let client = client
-      .iter()
-      .next()
-      .context("Could not connect to docker client")?;
-    let containers = client
-      .list_containers()
-      .await
-      .context("failed to list all containers on host")?;
-    let futures = containers.iter().filter_map(
-      |ContainerListItem { name, labels, .. }| {
-        if let Some(skip) = labels.get("komodo.skip")
-          && skip != "false"
-        {
-          return None;
-        }
-        let command = format!("docker unpause {name}");
-        Some(async move {
-          run_komodo_standard_command(&command.clone(), None, command)
-            .await
-        })
-      },
-    );
-    Ok(join_all(futures).await)
+    all_containers_command("unpause").await
   }
 }
 
@@ -595,13 +551,48 @@ impl Resolve<crate::api::Args> for StopAllContainers {
         Some(async move {
           run_komodo_standard_command(
             &format!("Docker stop {name}"),
-            None,
             stop_container_command(name, None, None),
+            CommandOptions::default(),
           )
           .await
         })
       },
     );
     Ok(join_all(futures).await)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::SearchCombinator;
+
+  use super::*;
+
+  /// The container name of a log search comes behind `--`, as in
+  /// GetContainerLog, so `docker logs` never takes it as a flag.
+  #[test]
+  fn container_log_search_ends_the_docker_flags() {
+    let command =
+      container_log_search_command(GetContainerLogSearch {
+        name: String::from("--details"),
+        terms: vec![String::from("-rIetoken")],
+        combinator: SearchCombinator::Or,
+        invert: false,
+        timestamps: true,
+      });
+    let (docker, grep) = command.split_once(" 2>&1 | ").unwrap();
+    assert_eq!(
+      shlex::split(docker).unwrap(),
+      [
+        "docker",
+        "logs",
+        "--tail",
+        "5000",
+        "--timestamps",
+        "--",
+        "--details"
+      ]
+    );
+    assert_eq!(grep, "grep -E -e -rIetoken");
   }
 }

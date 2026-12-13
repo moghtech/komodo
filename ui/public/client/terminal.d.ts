@@ -1,3 +1,4 @@
+import { type RequestError } from "./mogh_auth_client.lib.js";
 import { ClientState, Types } from "./lib.js";
 import { ConnectTerminalQuery, ExecuteTerminalBody, InitTerminal } from "./types.js";
 export type TerminalCallbacks = {
@@ -10,6 +11,13 @@ export type ExecuteCallbacks = {
     onLine?: (line: string) => void | Promise<void>;
     onFinish?: (code: string) => void | Promise<void>;
 };
+/** What the client rejects with when it gives up on its own (`status: 0`). */
+export declare function clientError(error: string, trace?: string[]): RequestError;
+/**
+ * The line `execute_terminal_stream` ends with when the command
+ * finished, followed by its exit code: `__KOMODO_EXIT_CODE:0`.
+ */
+export declare const KOMODO_EXIT_CODE = "__KOMODO_EXIT_CODE:";
 export declare const terminal_methods: (url: string, state: ClientState) => {
     connect_terminal: ({ query: { target, terminal, init }, on_message, on_login, on_open, on_close, }: {
         query: ConnectTerminalQuery;

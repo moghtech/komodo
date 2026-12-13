@@ -5,7 +5,7 @@ use komodo_client::entities::docker::{
   container::ContainerListItem, network::*,
 };
 
-use super::DockerClient;
+use super::{DockerClient, url_path_name};
 
 impl DockerClient {
   pub async fn list_networks(
@@ -70,7 +70,7 @@ impl DockerClient {
     let network = self
       .docker
       .inspect_network(
-        network_name,
+        url_path_name("network", network_name)?,
         InspectNetworkOptions {
           verbose: true,
           ..Default::default()

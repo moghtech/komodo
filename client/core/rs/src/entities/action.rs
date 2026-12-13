@@ -14,12 +14,18 @@ use crate::{
 };
 
 use super::{
-  ScheduleFormat,
+  ScheduleFormat, default_webhook_enabled,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
 #[typeshare]
 pub type ActionListItem = ResourceListItem<ActionListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ActionListItemSchema, "ActionListItem", ActionListItem,
+  deps: [ActionListItemInfo]
+);
 
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -53,22 +59,21 @@ pub struct ActionListItemInfo {
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum ActionState {
-  /// Unknown case
-  #[default]
-  Unknown,
+  /// Currently running
+  Running,
   /// Last clone / pull successful (or never cloned)
   Ok,
   /// Last clone / pull failed
   Failed,
-  /// Currently running
-  Running,
+  /// Unknown case
+  #[default]
+  Unknown,
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Action)]
-pub struct ActionSchema(
-  #[schema(inline)] pub Resource<ActionConfig, NoData>,
+super::resource::alias_schema!(
+  ActionSchema, "Action", Action,
+  deps: [ActionConfig, NoData]
 );
 
 #[typeshare]
@@ -164,6 +169,9 @@ pub struct ActionConfig {
 
   /// Typescript file contents using pre-initialized `komodo` client.
   /// Supports variable / secret interpolation.
+  ///
+  /// Returned as is to users with Write on the Action, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "file_contents_deserializer")]
   #[partial_attr(serde(
     default,
@@ -202,10 +210,6 @@ fn default_failure_alert() -> bool {
 
 fn default_run_at_startup() -> bool {
   false
-}
-
-fn default_webhook_enabled() -> bool {
-  true
 }
 
 impl ActionConfig {
@@ -256,13 +260,57 @@ pub struct ActionActionState {
 #[typeshare]
 pub type ActionQuery = ResourceQuery<ActionQuerySpecifics>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ActionQuerySchema, "ActionQuery", ActionQuery,
+  deps: [ActionQuerySpecifics]
+);
+
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum ActionSortBy {
+  /// Sort by name. Default.
+  #[default]
+  Name,
+  /// Sort by state.
+  State,
+  /// Sort by next scheduled run.
+  NextRun,
+}
+
 #[typeshare]
 #[derive(
   Serialize, Deserialize, Debug, Clone, Default, DefaultBuilder,
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct ActionQuerySpecifics {}
+pub struct ActionQuerySpecifics {
+  /// Query only for Actions matching these states.
+  /// If empty, does not filter by state.
+  #[serde(default)]
+  pub states: Vec<ActionState>,
+  /// Query only for Actions with (or without)
+  /// a schedule configured.
+  #[serde(default)]
+  pub scheduled: Option<bool>,
+}
 
 impl super::resource::AddFilters for ActionQuerySpecifics {
-  fn add_filters(&self, _filters: &mut Document) {}
+  fn add_filters(&self, filters: &mut Document) {
+    if let Some(scheduled) = self.scheduled {
+      if scheduled {
+        filters.insert(
+          "config.schedule",
+          bson::doc! { "$nin": ["", null] },
+        );
+      } else {
+        filters.insert(
+          "config.schedule",
+          bson::doc! { "$in": ["", null] },
+        );
+      }
+    }
+  }
 }

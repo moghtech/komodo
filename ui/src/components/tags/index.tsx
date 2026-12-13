@@ -17,7 +17,7 @@ export default function Tags({
   useName,
   ...badgeProps
 }: TagsProps) {
-  const allTags = useRead("ListTags", {}).data;
+  const { data: allTags, isPending } = useRead("ListTags", {});
   const getTag = useCallback(
     (tag: string) =>
       useName
@@ -33,6 +33,7 @@ export default function Tags({
           <Tag
             key={tagId}
             tag={tag}
+            loading={isPending}
             icon={icon}
             onClick={() =>
               onBadgeClick &&

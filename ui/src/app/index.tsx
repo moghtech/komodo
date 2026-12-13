@@ -1,17 +1,19 @@
 import { AppShell, Box } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { Suspense } from "react";
-import { Outlet } from "react-router-dom";
+import { Outlet, useLocation } from "react-router-dom";
 import Topbar from "@/app/topbar";
 import Sidebar from "@/app/sidebar";
 import { LoadingScreen } from "mogh_ui";
 import UpdateDetails from "@/components/updates/details";
 import AlertDetails from "@/components/alerts/details";
+import ErrorBoundary from "@/components/error-boundary";
 
 export const TOPBAR_HEIGHT = 62;
 
 const App = () => {
   const [opened, { toggle, close }] = useDisclosure();
+  const { pathname } = useLocation();
   return (
     <AppShell
       padding={{ base: "lg", sm: "xl" }}
@@ -37,7 +39,11 @@ const App = () => {
       <AppShell.Main>
         <Suspense fallback={<LoadingScreen />}>
           <Box px={{ xl: "xl" }}>
-            <Outlet />
+            {/* A page failing to render keeps the rest of the app
+                usable, and navigating away shows the next page. */}
+            <ErrorBoundary label="this page" resetKey={pathname}>
+              <Outlet />
+            </ErrorBoundary>
           </Box>
           <UpdateDetails />
           <AlertDetails />

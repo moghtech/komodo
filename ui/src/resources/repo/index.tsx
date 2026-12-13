@@ -1,5 +1,5 @@
 import { repoStateIntention } from "@/lib/color";
-import { useRead } from "@/lib/hooks";
+import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "@/resources";
 import { Types } from "komodo_client";
@@ -8,7 +8,7 @@ import RepoTable from "./table";
 import NewResource from "@/resources/new";
 import ResourceHeader from "@/resources/header";
 import RepoTabs from "./tabs";
-import BatchExecutions from "@/components/batch-executions";
+import BatchExecutions from "@/resources/batch-executions";
 import { BuildRepo, CloneRepo, PullRepo } from "./executions";
 import { useServer } from "../server";
 import { useBuilder } from "../builder";
@@ -17,10 +17,12 @@ import ResourceLink from "../link";
 import RepoLink from "@/components/repo-link";
 import { hexColorByIntention } from "mogh_ui";
 
-export function useRepo(id: string | undefined, useName?: boolean) {
-  return useRead("ListRepos", {}).data?.find((r) =>
-    useName ? r.name === id : r.id === id,
-  );
+export function useRepo(
+  id: string | undefined,
+  useName?: boolean,
+  refetchInterval?: number | false,
+) {
+  return useListItem("Repo", id, useName, refetchInterval);
 }
 
 export function useFullRepo(id: string) {
@@ -32,7 +34,6 @@ export const RepoComponents: RequiredResourceComponents<
   Types.RepoInfo,
   Types.RepoListItemInfo
 > = {
-  useList: () => useRead("ListRepos", {}).data,
   useListItem: useRepo,
   useFull: useFullRepo,
 
@@ -66,7 +67,13 @@ export const RepoComponents: RequiredResourceComponents<
 
   Description: () => <>Configure git repositories.</>,
 
-  New: () => <NewResource type="Repo" />,
+  New: ({ serverId }) => (
+    <NewResource<Types.RepoConfig>
+      type="Repo"
+      config={() => ({ server_id: serverId })}
+      copyConfig={() => (serverId ? { server_id: serverId } : {})}
+    />
+  ),
 
   BatchExecutions: () => (
     <BatchExecutions
@@ -82,8 +89,7 @@ export const RepoComponents: RequiredResourceComponents<
   Table: RepoTable,
 
   Icon: ({ id, size = "1rem", noColor }) => {
-    const state = useRead("ListRepos", {}).data?.find((r) => r.id === id)?.info
-      .state;
+    const state = useRepo(id)?.info.state;
     const color = noColor
       ? undefined
       : state && hexColorByIntention(repoStateIntention(state));
@@ -106,7 +112,7 @@ export const RepoComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useRepo(id)?.info.state;
+    const state = useRepo(id)?.info.state;
     return <StatusBadge text={state} intent={repoStateIntention(state)} />;
   },
   Info: {
@@ -157,6 +163,4 @@ export const RepoComponents: RequiredResourceComponents<
   },
 
   Config: RepoTabs,
-
-  Page: {},
 };

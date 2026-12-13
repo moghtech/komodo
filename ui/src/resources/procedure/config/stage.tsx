@@ -12,7 +12,11 @@ import { Types } from "komodo_client";
 import { defaultEnabledExecution } from ".";
 import { ICONS } from "@/lib/icons";
 import ProcedureExecutionSelector from "./execution-selector";
-import { PROCEDURE_EXECUTIONS, ProcedureMinExecutionType } from "./executions";
+import {
+  ExecutionEditor,
+  PROCEDURE_EXECUTIONS,
+  ProcedureMinExecutionType,
+} from "./executions";
 import { EnableSwitch } from "mogh_ui";
 import { ArrowDown, ArrowUp, Ellipsis, Plus, Trash } from "lucide-react";
 
@@ -44,15 +48,19 @@ export default function ProcedureStage({
           value={stage.name}
           onChange={(e) => setStage({ ...stage, name: e.target.value })}
           w={250}
+          aria-label="Stage name"
+          disabled={disabled}
         />
         <Group>
           <EnableSwitch
             checked={stage.enabled}
             onCheckedChange={(enabled) => setStage({ ...stage, enabled })}
+            disabled={disabled}
+            aria-label="Stage enabled"
           />
-          <Menu>
+          <Menu disabled={disabled}>
             <Menu.Target>
-              <ActionIcon aria-label="Open menu">
+              <ActionIcon aria-label="Stage menu" disabled={disabled}>
                 <Ellipsis size="1rem" />
               </ActionIcon>
             </Menu.Target>
@@ -131,7 +139,6 @@ export default function ProcedureStage({
         columns={[
           {
             header: "Execution",
-            size: 250,
             cell: ({ row: { original, index } }) => (
               <ProcedureExecutionSelector
                 disabled={disabled}
@@ -148,7 +155,7 @@ export default function ProcedureStage({
                               params:
                                 PROCEDURE_EXECUTIONS[
                                   type as ProcedureMinExecutionType
-                                ].params,
+                                ]?.params ?? {},
                             },
                           } as Types.EnabledExecution)
                         : item,
@@ -160,7 +167,6 @@ export default function ProcedureStage({
           },
           {
             header: "Target",
-            size: 250,
             cell: ({
               row: {
                 original: {
@@ -169,14 +175,12 @@ export default function ProcedureStage({
                 index,
               },
             }) => {
-              const Component =
-                PROCEDURE_EXECUTIONS[type as ProcedureMinExecutionType]
-                  .Component;
               return (
-                <Component
+                <ExecutionEditor
+                  type={type}
                   disabled={disabled}
-                  params={params as any}
-                  setParams={(params: any) =>
+                  params={params}
+                  setParams={(params) =>
                     setStage({
                       ...stage,
                       executions: stage.executions!.map((item, i) =>
@@ -195,10 +199,10 @@ export default function ProcedureStage({
           },
           {
             header: "Add / Remove",
-            size: 150,
             cell: ({ row: { index } }) => (
               <Group>
                 <ActionIcon
+                  aria-label="Add an execution below"
                   variant="secondary"
                   onClick={() =>
                     setStage({
@@ -215,6 +219,7 @@ export default function ProcedureStage({
                   <ICONS.Add size="1rem" />
                 </ActionIcon>
                 <ActionIcon
+                  aria-label="Remove this execution"
                   onClick={() =>
                     setStage({
                       ...stage,
@@ -232,7 +237,6 @@ export default function ProcedureStage({
           },
           {
             header: "Enabled",
-            size: 100,
             cell: ({
               row: {
                 original: { enabled },

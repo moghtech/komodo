@@ -1,5 +1,6 @@
+import { fmtDeploymentImage } from "@/lib/docker-image";
 import { deploymentStateIntention } from "@/lib/color";
-import { useRead } from "@/lib/hooks";
+import { useListItem, usePermissions, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
@@ -24,14 +25,16 @@ import SwarmResourceLink from "@/components/swarm/link";
 import ContainerPorts from "@/components/docker/container-ports";
 import DeploymentUpdateAvailable from "./update-available";
 import ResourceHeader from "../header";
-import BatchExecutions from "@/components/batch-executions";
+import BatchExecutions from "@/resources/batch-executions";
 import NewResourceWithDeployTarget from "../new-with-deploy-target";
 import { hexColorByIntention } from "mogh_ui";
 
-export function useDeployment(id: string | undefined, useName?: boolean) {
-  return useRead("ListDeployments", {}).data?.find((r) =>
-    useName ? r.name === id : r.id === id,
-  );
+export function useDeployment(
+  id: string | undefined,
+  useName?: boolean,
+  refetchInterval?: number | false,
+) {
+  return useListItem("Deployment", id, useName, refetchInterval);
 }
 
 export function useFullDeployment(id: string) {
@@ -42,12 +45,20 @@ export function useFullDeployment(id: string) {
   ).data;
 }
 
+/** The container / service name for the deployment,
+ * ie the configured custom name if set, otherwise the deployment name. */
+export function deploymentContainerName(
+  deployment: Types.DeploymentListItem | undefined,
+) {
+  if (!deployment) return undefined;
+  return deployment.info.custom_name || deployment.name;
+}
+
 export const DeploymentComponents: RequiredResourceComponents<
   Types.DeploymentConfig,
   Types.DeploymentInfo,
   Types.DeploymentListItemInfo
 > = {
-  useList: () => useRead("ListDeployments", {}).data,
   useListItem: useDeployment,
   useFull: useFullDeployment,
 
@@ -102,6 +113,7 @@ export const DeploymentComponents: RequiredResourceComponents<
         ["CheckDeploymentForUpdate", ICONS.UpdateAvailable],
         ["PullDeployment", ICONS.Pull],
         ["Deploy", ICONS.Deploy],
+        ["CancelDeploy", ICONS.Cancel],
         ["RestartDeployment", ICONS.Restart],
         ["StopDeployment", ICONS.Stop],
         ["DestroyDeployment", ICONS.Destroy],
@@ -112,9 +124,7 @@ export const DeploymentComponents: RequiredResourceComponents<
   Table: DeploymentTable,
 
   Icon: ({ id, size = "1rem", noColor }) => {
-    const info = useRead("ListDeployments", {}).data?.find(
-      (r) => r.id === id,
-    )?.info;
+    const info = useDeployment(id)?.info;
     const color = noColor
       ? undefined
       : info &&
@@ -144,7 +154,7 @@ export const DeploymentComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let info = useDeployment(id)?.info;
+    const info = useDeployment(id)?.info;
     return (
       <StatusBadge
         text={info?.state}
@@ -177,25 +187,19 @@ export const DeploymentComponents: RequiredResourceComponents<
         <Group gap="xs">
           <ICONS.Image size="1rem" />
           <Text>
-            {info?.image.startsWith("sha256:")
-              ? (
-                  config?.image as Extract<
-                    Types.DeploymentImage,
-                    { type: "Image" }
-                  >
-                )?.params.image
-              : info?.image.split("@")[0] || "N/A"}
+            {fmtDeploymentImage(
+              info?.image,
+              config?.image?.type === "Image"
+                ? config.image.params.image
+                : undefined,
+            ) ?? "N/A"}
           </Text>
         </Group>
       );
     },
     DockerResource: ({ id }) => {
       const deployment = useDeployment(id);
-      const service = useRead(
-        "ListSwarmServices",
-        { swarm: deployment?.info.swarm_id! },
-        { enabled: !!deployment?.info.swarm_id },
-      ).data?.find((service) => service.Name === deployment?.name);
+      const containerName = deploymentContainerName(deployment);
       if (
         !deployment ||
         [
@@ -207,38 +211,16 @@ export const DeploymentComponents: RequiredResourceComponents<
       }
       if (deployment.info.swarm_id) {
         return (
-          <>
-            <SwarmResourceLink
-              type="Service"
-              swarmId={deployment.info.swarm_id}
-              resourceId={deployment.name}
-              name={deployment.name}
-            />
-            {service?.Configs.map((config) => (
-              <SwarmResourceLink
-                key={config}
-                type="Config"
-                swarmId={deployment.info.swarm_id}
-                resourceId={config}
-                name={config}
-              />
-            ))}
-            {service?.Secrets.map((secret) => (
-              <SwarmResourceLink
-                key={secret}
-                type="Secret"
-                swarmId={deployment.info.swarm_id}
-                resourceId={secret}
-                name={secret}
-              />
-            ))}
-          </>
+          <DeploymentSwarmResources
+            swarmId={deployment.info.swarm_id}
+            serviceName={containerName!}
+          />
         );
       } else {
         return (
           <DockerResourceLink
             type="Container"
-            name={deployment.name}
+            name={containerName!}
             serverId={deployment.info.server_id}
           />
         );
@@ -246,18 +228,12 @@ export const DeploymentComponents: RequiredResourceComponents<
     },
     Ports: ({ id }) => {
       const deployment = useDeployment(id);
-      const container = useRead(
-        "ListDockerContainers",
-        {
-          server: deployment?.info.server_id!,
-        },
-        { refetchInterval: 10_000, enabled: !!deployment?.info.server_id },
-      ).data?.find((container) => container.name === deployment?.name);
-      if (!container) return null;
+      const serverId = deployment?.info.server_id;
+      if (!serverId) return null;
       return (
-        <ContainerPorts
-          ports={container?.ports ?? []}
-          serverId={deployment?.info.server_id}
+        <DeploymentPorts
+          serverId={serverId}
+          containerName={deploymentContainerName(deployment)}
         />
       );
     },
@@ -279,6 +255,78 @@ export const DeploymentComponents: RequiredResourceComponents<
   },
 
   Config: DeploymentTabs,
-
-  Page: {},
 };
+
+/**
+ * The Swarm service of a Deployment, and its configs / secrets from the
+ * Swarm's service list, which needs Read on the Swarm: without it Core
+ * refuses the list (each time it was fetched), so it isn't asked for.
+ */
+function DeploymentSwarmResources({
+  swarmId,
+  serviceName,
+}: {
+  swarmId: string;
+  serviceName: string;
+}) {
+  const canReadSwarm =
+    usePermissions({ type: "Swarm", id: swarmId }).level !==
+    Types.PermissionLevel.None;
+  const service = useRead(
+    "ListSwarmServices",
+    { swarm: swarmId },
+    { enabled: canReadSwarm },
+  ).data?.find((service) => service.Name === serviceName);
+  return (
+    <>
+      <SwarmResourceLink
+        type="Service"
+        swarmId={swarmId}
+        resourceId={serviceName}
+        name={serviceName}
+      />
+      {service?.Configs.map((config) => (
+        <SwarmResourceLink
+          key={config}
+          type="Config"
+          swarmId={swarmId}
+          resourceId={config}
+          name={config}
+        />
+      ))}
+      {service?.Secrets.map((secret) => (
+        <SwarmResourceLink
+          key={secret}
+          type="Secret"
+          swarmId={swarmId}
+          resourceId={secret}
+          name={secret}
+        />
+      ))}
+    </>
+  );
+}
+
+/**
+ * The ports of a Deployment's container, from its Server's container
+ * list (polled), which needs Read on the Server: without it Core
+ * refused the list every 10 seconds, so it isn't asked for.
+ */
+function DeploymentPorts({
+  serverId,
+  containerName,
+}: {
+  serverId: string;
+  containerName: string | undefined;
+}) {
+  const canReadServer =
+    usePermissions({ type: "Server", id: serverId }).level !==
+    Types.PermissionLevel.None;
+  const container = useRead(
+    "ListContainers",
+    { server: serverId },
+    { refetchInterval: 10_000, enabled: canReadServer },
+  ).data?.find((container) => container.name === containerName);
+  if (!container) return null;
+  return <ContainerPorts ports={container.ports ?? []} serverId={serverId} />;
+}

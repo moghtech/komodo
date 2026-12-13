@@ -1,35 +1,37 @@
-import { useRead, useResourceName, useSelectedResources } from "@/lib/hooks";
+import ResourceDataTable from "@/resources/data-table";
+import { fmtDeploymentImage } from "@/lib/docker-image";
 import { Types } from "komodo_client";
 import { ICONS } from "@/lib/icons";
 import { Group, BoxProps } from "@mantine/core";
 import TableTags from "@/components/tags/table";
-import { DataTable, SortableHeader } from "mogh_ui";
+import { SortableHeader } from "mogh_ui";
 import { DeploymentComponents } from ".";
 import ResourceLink from "@/resources/link";
-import DeploymentUpdateAvailable from "./update-available";
+import { DeploymentUpdateAvailableBadge } from "./update-available";
+
+const SORT_KEYS = ["Name", "Image", "Host", "State"];
 
 export default function DeploymentTable({
   resources,
+  onServerSort,
   ...boxProps
 }: {
   resources: Types.DeploymentListItem[];
+  /** When provided, sorting is handled server side,
+   * and sort updates are passed to this callback. */
+  onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const swarmName = useResourceName("Swarm");
-  const serverName = useResourceName("Server");
-
-  const [_, setSelectedResources] = useSelectedResources("Deployment");
-
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
+      type="Deployment"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="deployments"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        onSelect: setSelectedResources,
-      }}
+      resources={resources}
       columns={[
         {
+          id: "Name",
           accessorKey: "name",
           header: ({ column }) => (
             <SortableHeader column={column} title="Name" />
@@ -37,12 +39,12 @@ export default function DeploymentTable({
           cell: ({ row }) => (
             <Group wrap="nowrap">
               <ResourceLink type="Deployment" id={row.original.id} />
-              <DeploymentUpdateAvailable id={row.original.id} small />
+              <DeploymentUpdateAvailableBadge id={row.original.id} />
             </Group>
           ),
-          size: 200,
         },
         {
+          id: "Image",
           accessorKey: "info.image",
           header: ({ column }) => (
             <SortableHeader column={column} title="Image" />
@@ -54,38 +56,22 @@ export default function DeploymentTable({
               },
             },
           }) => <Image buildId={build_id} image={image} />,
-          size: 200,
         },
         {
           header: ({ column }) => (
             <SortableHeader column={column} title="Host" />
           ),
+          id: "Host",
           accessorKey: "info.server_id",
-          sortingFn: (a, b) => {
-            const name_a = a.original.info.swarm_id
-              ? swarmName(a.original.info.swarm_id)
-              : serverName(a.original.info.server_id);
-            const name_b = b.original.info.swarm_id
-              ? swarmName(b.original.info.swarm_id)
-              : serverName(b.original.info.server_id);
-
-            if (!name_a && !name_b) return 0;
-            if (!name_a) return 1;
-            if (!name_b) return -1;
-
-            if (name_a > name_b) return 1;
-            else if (name_a < name_b) return -1;
-            else return 0;
-          },
           cell: ({ row }) =>
             row.original.info.swarm_id ? (
               <ResourceLink type="Swarm" id={row.original.info.swarm_id} />
             ) : (
               <ResourceLink type="Server" id={row.original.info.server_id} />
             ),
-          size: 200,
         },
         {
+          id: "State",
           accessorKey: "info.state",
           header: ({ column }) => (
             <SortableHeader column={column} title="State" />
@@ -93,7 +79,6 @@ export default function DeploymentTable({
           cell: ({ row }) => (
             <DeploymentComponents.State id={row.original.id} />
           ),
-          size: 120,
         },
         {
           header: "Tags",
@@ -111,21 +96,17 @@ const Image = ({
   buildId: string | undefined;
   image: string;
 }) => {
-  const builds = useRead("ListBuilds", {}).data;
   if (buildId) {
-    const build = builds?.find((build) => build.id === buildId);
-    if (build) {
-      return <ResourceLink type="Build" id={buildId} />;
-    } else {
-      return undefined;
-    }
+    return <ResourceLink type="Build" id={buildId} />;
   } else {
-    const [img] = image.split(":");
-    return (
-      <Group wrap="nowrap">
-        <ICONS.Image size="1rem" />
-        {img}
-      </Group>
-    );
+    const img = fmtDeploymentImage(image, undefined, false);
+    if (img) {
+      return (
+        <Group wrap="nowrap">
+          <ICONS.Image size="1rem" />
+          {img}
+        </Group>
+      );
+    }
   }
 };

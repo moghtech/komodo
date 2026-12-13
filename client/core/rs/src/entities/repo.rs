@@ -16,12 +16,20 @@ use crate::{
 };
 
 use super::{
-  EnvironmentVar, SystemCommand, environment_vars_from_str,
+  EnvironmentVar, SystemCommand, default_branch, default_git_https,
+  default_git_provider, default_webhook_enabled,
+  environment_vars_from_str,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
 #[typeshare]
 pub type RepoListItem = ResourceListItem<RepoListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  RepoListItemSchema, "RepoListItem", RepoListItem,
+  deps: [RepoListItemInfo]
+);
 
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -29,8 +37,14 @@ pub type RepoListItem = ResourceListItem<RepoListItemInfo>;
 pub struct RepoListItemInfo {
   /// The server that repo sits on.
   pub server_id: String,
+  /// The name of the server that repo sits on.
+  #[serde(default)]
+  pub server_name: String,
   /// The builder that builds the repo.
   pub builder_id: String,
+  /// The name of the builder that builds the repo.
+  #[serde(default)]
+  pub builder_name: String,
   /// Repo last cloned / pulled timestamp in ms.
   pub last_pulled_at: I64,
   /// Repo last built timestamp in ms.
@@ -57,30 +71,39 @@ pub struct RepoListItemInfo {
 
 #[typeshare]
 #[derive(
-  Debug, Clone, Copy, Default, Serialize, Deserialize, Display,
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  PartialOrd,
+  Ord,
+  Serialize,
+  Deserialize,
+  Display,
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum RepoState {
-  /// Unknown case
-  #[default]
-  Unknown,
-  /// Last clone / pull successful (or never cloned)
-  Ok,
-  /// Last clone / pull failed
-  Failed,
   /// Currently cloning
   Cloning,
   /// Currently pulling
   Pulling,
   /// Currently building
   Building,
+  /// Last clone / pull successful (or never cloned)
+  Ok,
+  /// Last clone / pull failed
+  Failed,
+  /// Unknown case
+  #[default]
+  Unknown,
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Repo)]
-pub struct RepoSchema(
-  #[schema(inline)] pub Resource<RepoConfig, RepoInfo>,
+super::resource::alias_schema!(
+  RepoSchema, "Repo", Repo,
+  deps: [RepoConfig, RepoInfo]
 );
 
 #[typeshare]
@@ -226,6 +249,9 @@ pub struct RepoConfig {
   /// which is given relative to the run directory.
   ///
   /// If it is empty, no file will be written.
+  ///
+  /// Returned as is to users with Write on the Repo, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,
@@ -259,24 +285,8 @@ impl RepoConfig {
   }
 }
 
-fn default_git_provider() -> String {
-  String::from("github.com")
-}
-
-fn default_git_https() -> bool {
-  true
-}
-
-fn default_branch() -> String {
-  String::from("main")
-}
-
 fn default_env_file_path() -> String {
   String::from(".env")
-}
-
-fn default_webhook_enabled() -> bool {
-  true
 }
 
 impl Default for RepoConfig {
@@ -331,6 +341,29 @@ pub struct RepoActionState {
 #[typeshare]
 pub type RepoQuery = ResourceQuery<RepoQuerySpecifics>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  RepoQuerySchema, "RepoQuery", RepoQuery,
+  deps: [RepoQuerySpecifics]
+);
+
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum RepoSortBy {
+  /// Sort by name. Default.
+  #[default]
+  Name,
+  /// Sort by the git repo.
+  Repo,
+  /// Sort by branch.
+  Branch,
+  /// Sort by state.
+  State,
+}
+
 #[typeshare]
 #[derive(
   Serialize, Deserialize, Debug, Clone, Default, DefaultBuilder,
@@ -338,13 +371,29 @@ pub type RepoQuery = ResourceQuery<RepoQuerySpecifics>;
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RepoQuerySpecifics {
   /// Filter repos by their repo.
+  #[serde(default)]
   pub repos: Vec<String>,
+
+  /// Query only for Repos on these Servers.
+  /// If empty, does not filter by Server.
+  /// Only accepts Server id (not name).
+  #[serde(default)]
+  pub server_ids: Vec<String>,
+
+  /// Query only for Repos matching these states.
+  /// If empty, does not filter by state.
+  #[serde(default)]
+  pub states: Vec<RepoState>,
 }
 
 impl super::resource::AddFilters for RepoQuerySpecifics {
   fn add_filters(&self, filters: &mut Document) {
     if !self.repos.is_empty() {
       filters.insert("config.repo", doc! { "$in": &self.repos });
+    }
+    if !self.server_ids.is_empty() {
+      filters
+        .insert("config.server_id", doc! { "$in": &self.server_ids });
     }
   }
 }

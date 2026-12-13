@@ -13,6 +13,7 @@ import { ResourceSyncComponents } from "./sync";
 import { BuilderComponents } from "./builder";
 import { AlerterComponents } from "./alerter";
 import { BoxProps, TableProps } from "@mantine/core";
+import { RESOURCE_TARGETS } from "@/lib/targets";
 
 export type UsableResourceTarget = Exclude<
   Types.ResourceTarget,
@@ -20,19 +21,9 @@ export type UsableResourceTarget = Exclude<
 >;
 export type UsableResource = Exclude<Types.ResourceTarget["type"], "System">;
 
-export const RESOURCE_TARGETS = [
-  "Server",
-  "Swarm",
-  "Stack",
-  "Deployment",
-  "Build",
-  "Repo",
-  "Procedure",
-  "Action",
-  "Builder",
-  "Alerter",
-  "ResourceSync",
-] as const;
+// Kept in lib/targets.ts (no `@/` imports), where the node tests check
+// the list against the generated types.
+export { RESOURCE_TARGETS, isResourceType } from "@/lib/targets";
 
 export const SETTINGS_RESOURCES: UsableResource[] = ["Builder", "Alerter"];
 
@@ -58,12 +49,23 @@ export const ResourceComponents: {
 
 type IdComponent = React.FC<{ id: string }>;
 
+/**
+ * A type depending on the resource type (its config, info, list item
+ * info, query specifics or sort field), where the resource type is only
+ * known at runtime: the `ResourceComponents` map, `List${type}s` requests.
+ * TypeScript can't pair these with a resource type known at runtime.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- the per resource type types can't be paired with a resource type only known at runtime
+export type ResourceTypeDependent = any;
+
+/** The `List<Type>s` query of any resource type. */
+export type AnyResourceQuery = Types.ResourceQuery<ResourceTypeDependent>;
+
 export interface RequiredResourceComponents<
-  Config = any,
-  Info = any,
-  ListItemInfo = any,
+  Config = ResourceTypeDependent,
+  Info = ResourceTypeDependent,
+  ListItemInfo = ResourceTypeDependent,
 > {
-  useList: () => Types.ResourceListItem<ListItemInfo>[] | undefined;
   useListItem: (
     id: string | undefined,
     useName?: boolean,
@@ -79,21 +81,22 @@ export interface RequiredResourceComponents<
   /** Header for individual resource pages */
   ResourcePageHeader: IdComponent;
 
-  /** Alternate summary card for use in dashboard */
-  DashboardSummary?: React.FC;
-
   /** New resource button / dialog */
   New: React.FC<{
     swarmId?: string;
     serverId?: string;
     builderId?: string;
     buildId?: string;
+    repoId?: string;
   }>;
 
   /** A table component to view resource list */
   Table: React.FC<
     {
       resources: Types.ResourceListItem<ListItemInfo>[];
+      /** When provided, sorting is handled server side,
+       * and sort updates are passed to this callback. */
+      onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
       tableProps?: TableProps;
     } & BoxProps
   >;
@@ -121,7 +124,4 @@ export interface RequiredResourceComponents<
 
   /** Execution buttons */
   Executions: { [action: string]: IdComponent };
-
-  /** Resource specific sections */
-  Page: { [section: string]: IdComponent };
 }

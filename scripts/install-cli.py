@@ -3,6 +3,7 @@ import sys
 import os
 import platform
 import json
+import subprocess
 import urllib.request
 
 def parse_args():
@@ -14,14 +15,13 @@ def parse_args():
 
 	p.add_argument(
 		"--version", "-v",
-		default=json.load(urllib.request.urlopen("https://api.github.com/repos/moghtech/komodo/releases/latest"))["tag_name"],
-		help="Install a specific version, like 'v2.0.0'"
+		help="Install a specific version, like 'v2.0.0'. If not given, installs the latest release."
 	)
 
 	p.add_argument(
 		"--user", "-u",
 		action="store_true",
-		help="Install systemd '--user' service"
+		help="Install km to ~/.local/bin for the current user, instead of /usr/local/bin"
 	)
 
 	p.add_argument(
@@ -31,6 +31,16 @@ def parse_args():
 	)
 
 	return p.parse_args()
+
+def latest_version():
+	try:
+		with urllib.request.urlopen("https://api.github.com/repos/moghtech/komodo/releases/latest") as res:
+			return json.load(res)["tag_name"]
+	except Exception as e:
+		raise RuntimeError(
+			f"Failed to get the latest Komodo version from the GitHub API ({e})."
+			"\nPass the version to install with '--version', like '--version=v2.0.0'."
+		)
 
 def load_bin_dir(args):
 	home_dir = os.environ['HOME']
@@ -44,11 +54,6 @@ def download_binary(args, bin_dir):
 	if not os.path.isdir(bin_dir):
 		os.makedirs(bin_dir)
 
-	# delete binary if it already exists
-	bin_path = f'{bin_dir}/km'
-	if os.path.isfile(bin_path):
-		os.remove(bin_path)
-
 	km_bin = "km-x86_64"
 	arch = platform.machine().lower()
 	if arch == "aarch64" or arch == "arm64":
@@ -57,18 +62,44 @@ def download_binary(args, bin_dir):
 	else:
 		print("using x86_64 binary")
 
-	# download the binary to bin path
-	if os.system(f'curl -f -sSL {args.binary_url}/{args.version}/{km_bin} -o {bin_path}') != 0:
-		raise RuntimeError(
-			f"Failed to download binary from "
-			f"{args.binary_url}/{args.version}/{km_bin}"
-			f"\n\nDid you provide a valid tag for '--version'? Check here for valid version tags:"
-			f"\nhttps://github.com/moghtech/komodo/tags"
-		)
+	url = f'{args.binary_url}/{args.version}/{km_bin}'
+	bin_path = f'{bin_dir}/km'
+	# Download next to the installed binary, and only replace it
+	# once the new one is complete and runs.
+	download_path = f'{bin_path}.download'
 
-	# add executable permissions
-	os.popen(f'chmod +x {bin_path}')
-	
+	try:
+		if subprocess.run(["curl", "-fsSL", url, "-o", download_path]).returncode != 0:
+			raise RuntimeError(
+				f"Failed to download binary from {url}"
+				f"\n\nDid you provide a valid tag for '--version'? Check here for valid version tags:"
+				f"\nhttps://github.com/moghtech/komodo/tags"
+			)
+
+		# add executable permissions
+		os.chmod(download_path, 0o755)
+
+		try:
+			res = subprocess.run(
+				[download_path, "--version"],
+				stdout=subprocess.PIPE,
+				stderr=subprocess.PIPE,
+				universal_newlines=True,
+				timeout=60,
+			)
+		except (OSError, subprocess.TimeoutExpired) as e:
+			raise RuntimeError(f"The binary downloaded from {url} doesn't run on this host: {e}")
+		if res.returncode != 0:
+			raise RuntimeError(
+				f"The binary downloaded from {url} doesn't run on this host: {res.stderr.strip()}"
+			)
+		print(f'downloaded {res.stdout.strip()}')
+
+		os.replace(download_path, bin_path)
+	finally:
+		if os.path.exists(download_path):
+			os.remove(download_path)
+
 def main():
 	args = parse_args()
 
@@ -76,8 +107,12 @@ def main():
 	print(" KOMODO CLI INSTALLER ")
 	print("======================")
 
+	# Only asks GitHub for the latest version when none is given.
+	if args.version is None:
+		args.version = latest_version()
+
 	bin_dir = load_bin_dir(args)
- 
+
 	print(f'version: {args.version}')
 	print(f'user install: {args.user}')
 	print(f'bin dir: {bin_dir}')

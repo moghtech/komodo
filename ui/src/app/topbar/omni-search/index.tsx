@@ -1,51 +1,84 @@
-import { ActionIcon, Badge, Button, Group } from "@mantine/core";
-import { Spotlight, spotlight } from "@mantine/spotlight";
-import { useOmniSearch } from "./hooks";
+import { ActionIcon, Badge, Button, Group, Switch } from "@mantine/core";
+import { Spotlight } from "@mantine/spotlight";
+import { spotlight, spotlightStore, useOmniSearch } from "./hooks";
 import { ICONS } from "@/lib/icons";
 import { useShiftKeyListener } from "mogh_ui";
 import classes from "./index.module.scss";
+import { useLocalStorage } from "@mantine/hooks";
+import { useState } from "react";
 
-export default function OmniSearch({}: {}) {
-  const { search, setSearch, actions } = useOmniSearch();
+/** The search icon which opens the omni search (small screens). */
+export function OmniSearchIcon() {
+  return (
+    <ActionIcon
+      variant="subtle"
+      onClick={() => spotlight.open()}
+      size="xl"
+      aria-label="Search"
+    >
+      <ICONS.Search size="1.3rem" />
+    </ActionIcon>
+  );
+}
+
+/** The search button which opens the omni search (large screens). */
+export function OmniSearchButton() {
+  return (
+    <Button
+      justify="space-between"
+      rightSection={
+        <Badge color="accent.9" tt="lowercase" style={{ cursor: "pointer" }}>
+          shift + s
+        </Badge>
+      }
+      onClick={() => spotlight.open()}
+      w={{ lg: 230, xl: 300, xl4: 400 }}
+    >
+      <Group>
+        <ICONS.Search size="1rem" />
+        Search
+      </Group>
+    </Button>
+  );
+}
+
+/**
+ * The omni search itself: mounted once, the buttons above open it.
+ * Its Spotlight is a modal bound to the one store, so a second mount
+ * was a second modal under the first, with its own queries and its
+ * own first-result selection moving the visible one's.
+ */
+export default function OmniSearch() {
+  const [opened, setOpened] = useState(false);
+  const { search, setSearch, actions } = useOmniSearch(opened);
   useShiftKeyListener("S", () => spotlight.open());
+  const [clearOnClose, setClearOnClose] = useLocalStorage({
+    key: "omnisearch.clearOnClose",
+    defaultValue: true,
+  });
   return (
     <>
-      <ActionIcon
-        variant="subtle"
-        onClick={() => spotlight.open()}
-        hiddenFrom="lg"
-        size="xl"
-      >
-        <ICONS.Search size="1.3rem" />
-      </ActionIcon>
-
-      <Button
-        justify="space-between"
-        rightSection={
-          <Badge color="accent.9" tt="lowercase" style={{ cursor: "pointer" }}>
-            shift + s
-          </Badge>
-        }
-        onClick={() => spotlight.open()}
-        w={{ lg: 230, xl: 300, xl4: 400 }}
-        visibleFrom="lg"
-      >
-        <Group>
-          <ICONS.Search size="1rem" />
-          Search
-        </Group>
-      </Button>
-
       <Spotlight.Root
+        store={spotlightStore}
         query={search}
         onQueryChange={setSearch}
-        clearQueryOnClose={false}
-        radius="sm"
+        clearQueryOnClose={clearOnClose}
+        onSpotlightOpen={() => setOpened(true)}
+        onSpotlightClose={() => setOpened(false)}
+        styles={{ content: { borderRadius: "var(--mantine-radius-sm)" } }}
       >
         <Spotlight.Search
           leftSection={<ICONS.Search size="1.3rem" />}
           placeholder="search..."
         />
+        <Group justify="flex-end" p="0.5rem 1rem">
+          <Switch
+            label="Clear on close"
+            labelPosition="left"
+            checked={clearOnClose}
+            onChange={(e) => setClearOnClose(e.currentTarget.checked)}
+          />
+        </Group>
         <Spotlight.ActionsList>
           {actions.map((group) => (
             <Spotlight.ActionsGroup key={group.group} label={group.group}>

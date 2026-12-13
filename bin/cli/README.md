@@ -1,6 +1,12 @@
 # Komodo CLI
 
-Komodo CLI is a tool to execute actions on your Komodo instance from shell scripts.
+`km` is the command line tool of [Komodo](https://komo.do). It can:
+  - **Run executions** and update **resources** and **variables**.
+  - **Reset user passwords** and elevate users to **Super Admin**.
+  - Perform database **backup**, **restore**, and **copy**.
+  - **Connect to server / container shells** through Komodo Terminals.
+
+The full documentation is at [komo.do/docs/ecosystem/cli](https://komo.do/docs/ecosystem/cli).
 
 ## Install
 
@@ -8,111 +14,43 @@ Komodo CLI is a tool to execute actions on your Komodo instance from shell scrip
 cargo install komodo_cli
 ```
 
-Note: On Ubuntu, also requires `apt install build-essential pkg-config libssl-dev`.
+Binaries for Linux (x86_64 / aarch64) and MacOS, a Homebrew tap (`brew tap moghtech/komodo && brew install km`)
+and the `ghcr.io/moghtech/komodo-cli` image are also available, see the docs.
 
-## Usage
+The Komodo Core image comes with `km`: `docker exec -it komodo-core km ...` uses Core's database config,
+eg. to take a backup with `km db backup -y`.
 
-### Credentials
+## Configure
 
-Configure a file `~/.config/komodo/creds.toml` file with contents:
+`km` reads `komodo.cli.toml` files (also YAML / JSON) from `~/.config/komodo` and the current directory,
+with profiles for several Komodo instances (`km -p <profile> ...`). Every field can be overridden with
+`KOMODO_CLI_*` environment variables, and some with arguments. `km config` prints the configuration in use.
+An example: [config/komodo.cli.toml](https://github.com/moghtech/komodo/blob/main/config/komodo.cli.toml).
+
 ```toml
-url = "https://your.komodo.address"
-key = "YOUR-API-KEY"
-secret = "YOUR-API-SECRET"
+host = "https://komodo.example.com"
+key = "K_..._K"
+secret = "S_..._S"
 ```
 
-Note. You can specify a different creds file by using `--creds ./other/path.toml`.
-You can also bypass using any file and pass the information using `--url`, `--key`, `--secret`:
+## Secrets
+
+`km` never takes a secret (api secret, password, secret Variable value, swarm secret data, private or
+encryption key) as the value of an argument, where the process list and shell history show it. The argument
+says where to read it from instead: `-` (typed without echo on a terminal, or piped in) or `file:/path/to/file`.
+The api secret also comes from `KOMODO_CLI_SECRET_FILE`, `KOMODO_CLI_SECRET` or the config file.
+
+## Examples
 
 ```sh
-komodo --url "https://your.komodo.address" --key "YOUR-API-KEY" --secret "YOUR-API-SECRET" ...
+km --help
+km ls
+km deploy stack my-stack
+km run action my-action -y
+km set var MY_VAR my_value -y
+km set var MY_SECRET --secret true      # asks for the value
+km set user admin password              # asks for the password
+km update build my-build "version=1.19.0&branch=release"
+km database backup
+km ssh my-server                        # Alt+Q leaves, the session keeps running
 ```
-
-### Run Executions
-
-```sh
-# Triggers an example build
-komodo execute run-build test_build
-```
-
-#### Manual
-`komodo --help`
-```md
-Command line tool to execute Komodo actions
-
-Usage: komodo [OPTIONS] <COMMAND>
-
-Commands:
-  execute  Runs an execution
-  help     Print this message or the help of the given subcommand(s)
-
-Options:
-      --creds <CREDS>    The path to a creds file [default: /Users/max/.config/komodo/creds.toml]
-      --url <URL>        Pass url in args instead of creds file
-      --key <KEY>        Pass api key in args instead of creds file
-      --secret <SECRET>  Pass api secret in args instead of creds file
-  -y, --yes              Always continue on user confirmation prompts
-  -h, --help             Print help (see more with '--help')
-  -V, --version          Print version
-```
-
-`komodo execute --help`
-```md
-Runs an execution
-
-Usage: komodo execute <COMMAND>
-
-Commands:
-  none                    The "null" execution. Does nothing
-  run-procedure           Runs the target procedure. Response: [Update]
-  run-build               Runs the target build. Response: [Update]
-  cancel-build            Cancels the target build. Only does anything if the build is `building` when called. Response: [Update]
-  deploy                  Deploys the container for the target deployment. Response: [Update]
-  start-deployment        Starts the container for the target deployment. Response: [Update]
-  restart-deployment      Restarts the container for the target deployment. Response: [Update]
-  pause-deployment        Pauses the container for the target deployment. Response: [Update]
-  unpause-deployment      Unpauses the container for the target deployment. Response: [Update]
-  stop-deployment         Stops the container for the target deployment. Response: [Update]
-  destroy-deployment      Stops and destroys the container for the target deployment. Reponse: [Update]
-  clone-repo              Clones the target repo. Response: [Update]
-  pull-repo               Pulls the target repo. Response: [Update]
-  build-repo              Builds the target repo, using the attached builder. Response: [Update]
-  cancel-repo-build       Cancels the target repo build. Only does anything if the repo build is `building` when called. Response: [Update]
-  start-container         Starts the container on the target server. Response: [Update]
-  restart-container       Restarts the container on the target server. Response: [Update]
-  pause-container         Pauses the container on the target server. Response: [Update]
-  unpause-container       Unpauses the container on the target server. Response: [Update]
-  stop-container          Stops the container on the target server. Response: [Update]
-  destroy-container       Stops and destroys the container on the target server. Reponse: [Update]
-  start-all-containers    Starts all containers on the target server. Response: [Update]
-  restart-all-containers  Restarts all containers on the target server. Response: [Update]
-  pause-all-containers    Pauses all containers on the target server. Response: [Update]
-  unpause-all-containers  Unpauses all containers on the target server. Response: [Update]
-  stop-all-containers     Stops all containers on the target server. Response: [Update]
-  prune-containers        Prunes the docker containers on the target server. Response: [Update]
-  delete-network          Delete a docker network. Response: [Update]
-  prune-networks          Prunes the docker networks on the target server. Response: [Update]
-  delete-image            Delete a docker image. Response: [Update]
-  prune-images            Prunes the docker images on the target server. Response: [Update]
-  delete-volume           Delete a docker volume. Response: [Update]
-  prune-volumes           Prunes the docker volumes on the target server. Response: [Update]
-  prune-system            Prunes the docker system on the target server, including volumes. Response: [Update]
-  run-sync                Runs the target resource sync. Response: [Update]
-  deploy-stack            Deploys the target stack. `docker compose up`. Response: [Update]
-  start-stack             Starts the target stack. `docker compose start`. Response: [Update]
-  restart-stack           Restarts the target stack. `docker compose restart`. Response: [Update]
-  pause-stack             Pauses the target stack. `docker compose pause`. Response: [Update]
-  unpause-stack           Unpauses the target stack. `docker compose unpause`. Response: [Update]
-  stop-stack              Starts the target stack. `docker compose stop`. Response: [Update]
-  destroy-stack           Destoys the target stack. `docker compose down`. Response: [Update]
-  sleep                   
-  help                    Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help  Print help
-```
-
-### --yes
-
-You can use `--yes` to avoid any human prompt to continue, for use in automated environments.
-

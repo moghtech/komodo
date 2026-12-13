@@ -25,7 +25,7 @@ export default function ImageRegistryConfig({
   imageName,
 }: ImageRegistryConfig) {
   // This is the only way to get organizations for now
-  const config_provider = useRead("ListDockerRegistriesFromConfig", {
+  const config_provider = useRead("ListImageRegistriesFromConfig", {
     target: builderId ? { type: "Builder", id: builderId } : undefined,
   }).data?.find((provider) => {
     return provider.domain === registry?.domain;
@@ -65,7 +65,7 @@ export default function ImageRegistryConfig({
           id={builderId}
           type="Builder"
           accountType="docker"
-          provider={registry?.domain!}
+          provider={registry?.domain}
           selected={registry?.account}
           onSelect={(account) =>
             setRegistry({
@@ -78,7 +78,7 @@ export default function ImageRegistryConfig({
         />
         <OrganizationSelector
           organizations={organizations}
-          selected={registry?.organization!}
+          selected={registry?.organization}
           onSelect={(organization) =>
             setRegistry({
               ...registry,

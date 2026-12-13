@@ -1,8 +1,15 @@
 import { useEffect, useState } from "react";
 import { Group, Select, Stack, Text } from "@mantine/core";
-import { useExecute, useRead } from "@/lib/hooks";
+import {
+  useExecute,
+  useInvalidateActionStateAfter,
+  useIsCancelling,
+  useListItem,
+  useRead,
+} from "@/lib/hooks";
 import { Types } from "komodo_client";
-import { parseKeyValue } from "@/lib/utils";
+import { deploymentIsUp } from "@/lib/utils";
+import { parseKeyValue } from "@/lib/parse";
 import { useDeployment } from ".";
 import { ICONS } from "@/lib/icons";
 import { ConfirmButton } from "mogh_ui";
@@ -21,24 +28,50 @@ export function DeployDeployment({ id }: DeploymentId) {
     [deployment?.config?.termination_signal],
   );
 
-  const { mutateAsync: deploy, isPending } = useExecute("Deploy");
+  const { mutateAsync: deploy, isPending } = useExecute(
+    "Deploy",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
+  const { mutate: cancel, isPending: cancelPending } = useExecute(
+    "CancelDeploy",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
 
-  const deployments = useRead("ListDeployments", {}).data;
-  const deployment_item = deployments?.find((d) => d.id === id);
+  const deployment_item = useListItem("Deployment", id);
 
   const deploying = useRead(
     "GetDeploymentActionState",
     { deployment: id },
     { refetchInterval: 5_000 },
   ).data?.deploying;
-
-  const pending = isPending || deploying;
+  const cancelling = useIsCancelling(
+    { type: "Deployment", id },
+    Types.Operation.Deploy,
+    Types.Operation.CancelDeploy,
+  );
 
   if (!deployment) return null;
 
+  if (deploying) {
+    return (
+      <ConfirmButton
+        variant="filled"
+        color="red"
+        icon={<ICONS.Cancel size="1rem" />}
+        onClick={() => cancel({ deployment: id })}
+        loading={cancelPending || cancelling}
+      >
+        Cancel Deploy
+      </ConfirmButton>
+    );
+  }
+
+  // Unknown counts as deployed: Core can't see the container (eg. the
+  // Server's docker fails to list them), which says nothing about it
+  // running, and a deploy recreates it. It gets the typed name confirm
+  // of a Redeploy, not the two click Deploy.
   const deployed =
-    deployment_item?.info.state !== Types.DeploymentState.NotDeployed &&
-    deployment_item?.info.state !== Types.DeploymentState.Unknown;
+    deployment_item?.info.state !== Types.DeploymentState.NotDeployed;
 
   const term_signal_labels =
     deployed &&
@@ -53,8 +86,8 @@ export function DeployDeployment({ id }: DeploymentId) {
         confirmText={deployment.name}
         icon={<ICONS.Deploy size="1rem" />}
         onConfirm={() => deploy({ deployment: id, stop_signal: signal })}
-        disabled={pending}
-        loading={pending}
+        disabled={isPending}
+        loading={isPending}
         additional={
           term_signal_labels && term_signal_labels.length > 1 ? (
             <TermSignalSelector
@@ -73,8 +106,8 @@ export function DeployDeployment({ id }: DeploymentId) {
       <ConfirmButton
         icon={<ICONS.Deploy size="1rem" />}
         onClick={() => deploy({ deployment: id })}
-        disabled={pending}
-        loading={pending}
+        disabled={isPending}
+        loading={isPending}
       >
         Deploy
       </ConfirmButton>
@@ -91,17 +124,19 @@ export function DestroyDeployment({ id }: DeploymentId) {
     [deployment?.config?.termination_signal],
   );
 
-  const { mutateAsync: destroy, isPending } = useExecute("DestroyDeployment");
+  const { mutateAsync: destroy, isPending } = useExecute(
+    "DestroyDeployment",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
 
-  const deployments = useRead("ListDeployments", {}).data;
-  const state = deployments?.find((d) => d.id === id)?.info.state;
+  const state = useListItem("Deployment", id)?.info.state;
 
   const destroying = useRead(
     "GetDeploymentActionState",
     {
       deployment: id,
     },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data?.destroying;
 
   const pending = isPending || destroying;
@@ -139,13 +174,16 @@ export function DestroyDeployment({ id }: DeploymentId) {
 
 export function PullDeployment({ id }: DeploymentId) {
   const deployment = useDeployment(id);
-  const { mutate: pull, isPending: pullPending } = useExecute("PullDeployment");
+  const { mutate: pull, isPending: pullPending } = useExecute(
+    "PullDeployment",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
   const action_state = useRead(
     "GetDeploymentActionState",
     {
       deployment: id,
     },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data;
 
   if (!deployment || deployment.info.swarm_id) return null;
@@ -165,19 +203,21 @@ export function PullDeployment({ id }: DeploymentId) {
 export function RestartDeployment({ id }: DeploymentId) {
   const deployment = useDeployment(id);
   const state = deployment?.info.state;
-  const { mutateAsync: restart, isPending: restartPending } =
-    useExecute("RestartDeployment");
+  const { mutateAsync: restart, isPending: restartPending } = useExecute(
+    "RestartDeployment",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
   const action_state = useRead(
     "GetDeploymentActionState",
     {
       deployment: id,
     },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data;
 
   if (!deployment || deployment.info.swarm_id) return null;
 
-  if (state !== Types.DeploymentState.Running) {
+  if (!deploymentIsUp(state)) {
     return null;
   }
 
@@ -197,14 +237,16 @@ export function RestartDeployment({ id }: DeploymentId) {
 export function StartStopDeployment({ id }: DeploymentId) {
   const deployment = useDeployment(id);
   const state = deployment?.info.state;
-  const { mutate: start, isPending: startPending } =
-    useExecute("StartDeployment");
+  const { mutate: start, isPending: startPending } = useExecute(
+    "StartDeployment",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
   const action_state = useRead(
     "GetDeploymentActionState",
     {
       deployment: id,
     },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data;
 
   if (!deployment || deployment.info.swarm_id) return null;
@@ -235,13 +277,16 @@ function StopDeployment({ id }: DeploymentId) {
     [deployment?.config?.termination_signal],
   );
 
-  const { mutateAsync: stop, isPending } = useExecute("StopDeployment");
+  const { mutateAsync: stop, isPending } = useExecute(
+    "StopDeployment",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
   const stopping = useRead(
     "GetDeploymentActionState",
     {
       deployment: id,
     },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data?.stopping;
 
   const pending = isPending || stopping;
@@ -308,16 +353,20 @@ function TermSignalSelector({
 export function PauseUnpauseDeployment({ id }: DeploymentId) {
   const deployment = useDeployment(id);
   const state = deployment?.info.state;
-  const { mutate: unpause, isPending: unpausePending } =
-    useExecute("UnpauseDeployment");
-  const { mutateAsync: pause, isPending: pausePending } =
-    useExecute("PauseDeployment");
+  const { mutate: unpause, isPending: unpausePending } = useExecute(
+    "UnpauseDeployment",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
+  const { mutateAsync: pause, isPending: pausePending } = useExecute(
+    "PauseDeployment",
+    useInvalidateActionStateAfter("GetDeploymentActionState"),
+  );
   const action_state = useRead(
     "GetDeploymentActionState",
     {
       deployment: id,
     },
-    { refetchInterval: 5000 },
+    { refetchInterval: 5_000 },
   ).data;
 
   if (!deployment || deployment.info.swarm_id) return null;
@@ -334,7 +383,7 @@ export function PauseUnpauseDeployment({ id }: DeploymentId) {
       </ConfirmButton>
     );
   }
-  if (state === Types.DeploymentState.Running) {
+  if (deploymentIsUp(state)) {
     return (
       <ConfirmModalWithDisable
         confirmText={deployment.name}

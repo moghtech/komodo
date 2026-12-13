@@ -3,7 +3,7 @@ import {
   swarmNodeStateIntention,
   swarmTaskStateIntention,
 } from "@/lib/color";
-import { usePermissions, useRead } from "@/lib/hooks";
+import { useListItem, usePermissions, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
@@ -15,15 +15,17 @@ import { useDisclosure } from "@mantine/hooks";
 import { Box, Button, Modal, Text } from "@mantine/core";
 import JoinSwarmCommands from "./join-commands";
 import ResourceHeader from "../header";
-import BatchExecutions from "@/components/batch-executions";
+import BatchExecutions from "@/resources/batch-executions";
 import SwarmHeaderInfo from "./header-info";
 import { HoverError } from "mogh_ui";
 import { hexColorByIntention } from "mogh_ui";
 
-export function useSwarm(id: string | undefined, useName?: boolean) {
-  return useRead("ListSwarms", {}).data?.find((r) =>
-    useName ? r.name === id : r.id === id,
-  );
+export function useSwarm(
+  id: string | undefined,
+  useName?: boolean,
+  refetchInterval?: number | false,
+) {
+  return useListItem("Swarm", id, useName, refetchInterval);
 }
 
 export function useFullSwarm(id: string) {
@@ -35,7 +37,6 @@ export const SwarmComponents: RequiredResourceComponents<
   Types.SwarmInfo,
   Types.SwarmListItemInfo
 > = {
-  useList: () => useRead("ListSwarms", {}).data,
   useListItem: useSwarm,
   useFull: useFullSwarm,
 
@@ -71,8 +72,7 @@ export const SwarmComponents: RequiredResourceComponents<
   Table: SwarmTable,
 
   Icon: ({ id, size = "1rem", noColor }) => {
-    const state = useRead("ListSwarms", {}).data?.find((r) => r.id === id)?.info
-      .state;
+    const state = useSwarm(id)?.info.state;
     const color = noColor
       ? undefined
       : state && hexColorByIntention(swarmStateIntention(state));
@@ -95,13 +95,18 @@ export const SwarmComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useSwarm(id)?.info.state;
+    const state = useSwarm(id)?.info.state;
     return <StatusBadge text={state} intent={swarmStateIntention(state)} />;
   },
   Info: {
     Join: ({ id }) => {
       const [opened, { open, close }] = useDisclosure();
-      const { specificInspect } = usePermissions({ type: "Swarm", id });
+      const { level, specificInspect } = usePermissions({ type: "Swarm", id });
+      // The join tokens let any machine which reaches a manager join the
+      // swarm, as a manager in control of all of it: Core only gives
+      // them with Write on the Swarm (in `InspectSwarm`, which needs
+      // Inspect as well).
+      if (level !== Types.PermissionLevel.Write) return null;
       return (
         <Box>
           <Modal
@@ -117,6 +122,11 @@ export const SwarmComponents: RequiredResourceComponents<
             onClick={open}
             leftSection={<ICONS.JoinSwarm size="1rem" />}
             disabled={!specificInspect}
+            title={
+              specificInspect
+                ? undefined
+                : "Needs the Inspect permission on the Swarm"
+            }
           >
             Join
           </Button>
@@ -178,7 +188,7 @@ export const SwarmComponents: RequiredResourceComponents<
         <SwarmHeaderInfo<Types.SwarmConfigListItem>
           swarmId={id}
           type="Config"
-          resourceId={(config) => config.ID}
+          resourceId={(config) => config.Name}
           resourceName={(config) => config.Name}
           resourceState={(config) => (config.InUse ? "In Use" : "Unused")}
           resourceStateIntent={(config) => (config.InUse ? "Good" : "Critical")}
@@ -190,7 +200,7 @@ export const SwarmComponents: RequiredResourceComponents<
         <SwarmHeaderInfo<Types.SwarmSecretListItem>
           swarmId={id}
           type="Secret"
-          resourceId={(secret) => secret.ID}
+          resourceId={(secret) => secret.Name}
           resourceName={(secret) => secret.Name}
           resourceState={(secret) => (secret.InUse ? "In Use" : "Unused")}
           resourceStateIntent={(secret) => (secret.InUse ? "Good" : "Critical")}
@@ -211,6 +221,4 @@ export const SwarmComponents: RequiredResourceComponents<
   Executions: {},
 
   Config: SwarmTabs,
-
-  Page: {},
 };

@@ -35,7 +35,7 @@ pub struct GitProviderAccount {
   ///
   /// For git, this cannot include the protocol eg 'http://',
   /// which is controlled with 'https' field.
-  #[cfg_attr(feature = "mongo", index)]
+  // Queried by the prefix of the unique `{domain, username}` index.
   #[serde(default = "default_git_domain")]
   #[partial_default(default_git_domain())]
   pub domain: String,
@@ -47,8 +47,8 @@ pub struct GitProviderAccount {
   #[cfg_attr(feature = "mongo", index)]
   #[serde(default)]
   pub username: String,
-  /// The token in plain text on the db.
-  /// If the database / host can be accessed this is insecure.
+  /// The account's access token. Encrypted on the database with
+  /// Core's encryption key (see `encryption_key` in the Core config).
   #[serde(default)]
   pub token: String,
 }
@@ -72,8 +72,8 @@ impl utoipa::PartialSchema for PartialGitProviderAccount {
 #[cfg(feature = "utoipa")]
 impl utoipa::ToSchema for PartialGitProviderAccount {}
 
-#[typeshare(serialized_as = "Partial<DockerRegistryAccount>")]
-pub type _PartialDockerRegistryAccount = PartialDockerRegistryAccount;
+#[typeshare(serialized_as = "Partial<ImageRegistryAccount>")]
+pub type _PartialImageRegistryAccount = PartialImageRegistryAccount;
 
 /// Configuration to access private image repositories on various registries.
 #[typeshare]
@@ -87,10 +87,10 @@ pub type _PartialDockerRegistryAccount = PartialDockerRegistryAccount;
   derive(mongo_indexed::derive::MongoIndexed)
 )]
 #[cfg_attr(feature = "mongo", unique_doc_index({ "domain": 1, "username": 1 }))]
-pub struct DockerRegistryAccount {
+pub struct ImageRegistryAccount {
   /// The Mongo ID of the docker registry account.
   /// This field is de/serialized from/to JSON as
-  /// `{ "_id": { "$oid": "..." }, ...(rest of DockerRegistryAccount) }`
+  /// `{ "_id": { "$oid": "..." }, ...(rest of ImageRegistryAccount) }`
   #[serde(
     default,
     rename = "_id",
@@ -103,7 +103,7 @@ pub struct DockerRegistryAccount {
   /// For docker registry, this can include 'http://...',
   /// however this is not recommended and won't work unless "insecure registries" are enabled
   /// on your hosts. See <https://docs.docker.com/reference/cli/dockerd/#insecure-registries>.
-  #[cfg_attr(feature = "mongo", index)]
+  // Queried by the prefix of the unique `{domain, username}` index.
   #[serde(default = "default_registry_domain")]
   #[partial_default(default_registry_domain())]
   pub domain: String,
@@ -111,8 +111,8 @@ pub struct DockerRegistryAccount {
   #[cfg_attr(feature = "mongo", index)]
   #[serde(default)]
   pub username: String,
-  /// The token in plain text on the db.
-  /// If the database / host can be accessed this is insecure.
+  /// The account's access token. Encrypted on the database with
+  /// Core's encryption key (see `encryption_key` in the Core config).
   #[serde(default)]
   pub token: String,
 }
@@ -122,7 +122,7 @@ fn default_registry_domain() -> String {
 }
 
 #[cfg(feature = "utoipa")]
-impl utoipa::PartialSchema for PartialDockerRegistryAccount {
+impl utoipa::PartialSchema for PartialImageRegistryAccount {
   fn schema()
   -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
     utoipa::schema!(#[inline] std::collections::HashMap<String, serde_json::Value>).into()
@@ -130,4 +130,4 @@ impl utoipa::PartialSchema for PartialDockerRegistryAccount {
 }
 
 #[cfg(feature = "utoipa")]
-impl utoipa::ToSchema for PartialDockerRegistryAccount {}
+impl utoipa::ToSchema for PartialImageRegistryAccount {}

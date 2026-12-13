@@ -1,3 +1,4 @@
+import { serverVersionMismatch } from "@/lib/server-version";
 import { useRead } from "@/lib/hooks";
 import { useServer } from ".";
 import { Group, HoverCard, Text } from "@mantine/core";
@@ -9,13 +10,13 @@ export default function ServerVersion({ id }: { id: string }) {
   const coreVersion = useRead("GetVersion", {}).data?.version;
   const server = useServer(id);
   const serverVersion = server?.info.version;
-  const mismatch =
-    !!coreVersion && !!serverVersion && coreVersion !== serverVersion;
+  const mismatch = serverVersionMismatch(coreVersion, serverVersion);
 
   return (
     <HoverCard width={300} position="bottom-start">
       <HoverCard.Target>
-        <Group gap="xs" wrap="nowrap">
+        {/* Focusable: the card also opens on keyboard focus. */}
+        <Group gap="xs" wrap="nowrap" tabIndex={0}>
           {!serverVersion ? (
             <ICONS.Alert size="1rem" color={hexColorByIntention("Unknown")} />
           ) : mismatch ? (
@@ -23,7 +24,9 @@ export default function ServerVersion({ id }: { id: string }) {
           ) : (
             <ICONS.Check size="1rem" color={hexColorByIntention("Good")} />
           )}
-          <Text>{serverVersion ?? "Unknown"}</Text>
+          <Text style={{ textWrap: "nowrap" }}>
+            {serverVersion ?? "Unknown"}
+          </Text>
         </Group>
       </HoverCard.Target>
       <HoverCard.Dropdown>

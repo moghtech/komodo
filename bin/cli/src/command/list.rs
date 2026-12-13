@@ -7,7 +7,8 @@ use komodo_client::{
   api::read::{
     ListActions, ListAlerters, ListBuilders, ListBuilds,
     ListDeployments, ListProcedures, ListRepos, ListResourceSyncs,
-    ListSchedules, ListServers, ListStacks, ListTags, ListTerminals,
+    ListSchedules, ListServers, ListStacks, ListSwarms, ListTags,
+    ListTerminals,
   },
   entities::{
     ResourceTargetVariant,
@@ -31,6 +32,7 @@ use komodo_client::{
     schedule::Schedule,
     server::{ServerListItem, ServerListItemInfo, ServerState},
     stack::{StackListItem, StackListItemInfo, StackState},
+    swarm::{SwarmListItem, SwarmListItemInfo, SwarmState},
     sync::{
       ResourceSyncListItem, ResourceSyncListItemInfo,
       ResourceSyncState,
@@ -42,17 +44,20 @@ use serde::Serialize;
 
 use crate::{
   command::{
-    PrintTable, format_timetamp, matches_wildcards, parse_wildcards,
-    print_items,
+    Page, PrintTable, exact_names, format_timetamp,
+    matches_wildcards, parse_wildcards, print_items,
   },
   config::cli_config,
 };
 
 pub async fn handle(list: &args::list::List) -> anyhow::Result<()> {
   match &list.command {
-    None => list_all(list).await,
+    None => list_all(&list.filters).await,
     Some(ListCommand::Servers(filters)) => {
       list_resources::<ServerListItem>(filters, false).await
+    }
+    Some(ListCommand::Swarms(filters)) => {
+      list_resources::<SwarmListItem>(filters, false).await
     }
     Some(ListCommand::Stacks(filters)) => {
       list_resources::<StackListItem>(filters, false).await
@@ -75,97 +80,76 @@ pub async fn handle(list: &args::list::List) -> anyhow::Result<()> {
     Some(ListCommand::Syncs(filters)) => {
       list_resources::<ResourceSyncListItem>(filters, false).await
     }
-    Some(ListCommand::Terminals(filters)) => {
-      list_terminals(filters).await
-    }
-    Some(ListCommand::Schedules(filters)) => {
-      list_schedules(filters).await
-    }
     Some(ListCommand::Builders(filters)) => {
       list_resources::<BuilderListItem>(filters, false).await
     }
     Some(ListCommand::Alerters(filters)) => {
       list_resources::<AlerterListItem>(filters, false).await
     }
+    Some(ListCommand::Terminals(filters)) => {
+      list_terminals(filters).await
+    }
+    Some(ListCommand::Schedules(filters)) => {
+      list_schedules(filters).await
+    }
   }
 }
 
-/// Includes all resources besides builds and alerters.
-async fn list_all(list: &args::list::List) -> anyhow::Result<()> {
-  let filters: ResourceFilters = list.clone().into();
+/// Resources are listed this many per page.
+const PAGE_SIZE: usize = 50;
+
+/// The query for every resource matching `filters`. Core filters by
+/// tag and template, and by name when no name filter is a wildcard:
+/// the rest is filtered here.
+fn resource_query<T: Default>(
+  filters: &ResourceFilters,
+) -> ResourceQuery<T> {
+  ResourceQuery::builder()
+    .tags(filters.tags.clone())
+    .templates(filters.templates)
+    .names(exact_names(&filters.names))
+    .build()
+}
+
+/// Every resource type, but Builders and Alerters.
+async fn list_all(filters: &ResourceFilters) -> anyhow::Result<()> {
   let client = super::komodo_client().await?;
   let (
     tags,
-    mut servers,
-    mut stacks,
-    mut deployments,
-    mut builds,
-    mut repos,
-    mut procedures,
-    mut actions,
-    mut syncs,
+    servers,
+    swarms,
+    stacks,
+    deployments,
+    builds,
+    repos,
+    procedures,
+    actions,
+    syncs,
   ) = try_join!(
     client.read(ListTags::default()).map(|res| res.map(|res| res
       .into_iter()
       .map(|t| (t.id, t.name))
       .collect::<HashMap<_, _>>())),
-    ServerListItem::list(client, &filters, true),
-    StackListItem::list(client, &filters, true),
-    DeploymentListItem::list(client, &filters, true),
-    BuildListItem::list(client, &filters, true),
-    RepoListItem::list(client, &filters, true),
-    ProcedureListItem::list(client, &filters, true),
-    ActionListItem::list(client, &filters, true),
-    ResourceSyncListItem::list(client, &filters, true),
+    ServerListItem::list(client, filters, true),
+    SwarmListItem::list(client, filters, true),
+    StackListItem::list(client, filters, true),
+    DeploymentListItem::list(client, filters, true),
+    BuildListItem::list(client, filters, true),
+    RepoListItem::list(client, filters, true),
+    ProcedureListItem::list(client, filters, true),
+    ActionListItem::list(client, filters, true),
+    ResourceSyncListItem::list(client, filters, true),
   )?;
 
-  if !servers.is_empty() {
-    fix_tags(&mut servers, &tags);
-    print_items(servers, filters.format, list.links)?;
-    println!();
-  }
-
-  if !stacks.is_empty() {
-    fix_tags(&mut stacks, &tags);
-    print_items(stacks, filters.format, list.links)?;
-    println!();
-  }
-
-  if !deployments.is_empty() {
-    fix_tags(&mut deployments, &tags);
-    print_items(deployments, filters.format, list.links)?;
-    println!();
-  }
-
-  if !builds.is_empty() {
-    fix_tags(&mut builds, &tags);
-    print_items(builds, filters.format, list.links)?;
-    println!();
-  }
-
-  if !repos.is_empty() {
-    fix_tags(&mut repos, &tags);
-    print_items(repos, filters.format, list.links)?;
-    println!();
-  }
-
-  if !procedures.is_empty() {
-    fix_tags(&mut procedures, &tags);
-    print_items(procedures, filters.format, list.links)?;
-    println!();
-  }
-
-  if !actions.is_empty() {
-    fix_tags(&mut actions, &tags);
-    print_items(actions, filters.format, list.links)?;
-    println!();
-  }
-
-  if !syncs.is_empty() {
-    fix_tags(&mut syncs, &tags);
-    print_items(syncs, filters.format, list.links)?;
-    println!();
-  }
+  print_resources(servers, &tags, filters, "Servers", true)?;
+  print_resources(swarms, &tags, filters, "Swarms", true)?;
+  print_resources(stacks, &tags, filters, "Stacks", true)?;
+  print_resources(deployments, &tags, filters, "Deployments", true)?;
+  print_resources(builds, &tags, filters, "Builds", true)?;
+  print_resources(repos, &tags, filters, "Repos", true)?;
+  print_resources(procedures, &tags, filters, "Procedures", true)?;
+  print_resources(actions, &tags, filters, "Actions", true)?;
+  print_resources(syncs, &tags, filters, "Syncs", true)?;
 
   Ok(())
 }
@@ -179,16 +163,43 @@ where
   ResourceListItem<T::Info>: PrintTable + Serialize,
 {
   let client = crate::command::komodo_client().await?;
-  let (mut resources, tags) = tokio::try_join!(
+  let (resources, tags) = tokio::try_join!(
     T::list(client, filters, minimal),
     client.read(ListTags::default()).map(|res| res.map(|res| res
       .into_iter()
       .map(|t| (t.id, t.name))
       .collect::<HashMap<_, _>>()))
   )?;
-  fix_tags(&mut resources, &tags);
-  if !resources.is_empty() {
-    print_items(resources, filters.format, filters.links)?;
+  print_resources(resources, &tags, filters, T::PLURAL, false)
+}
+
+/// Prints the page of the resources `filters` asks for, and says on
+/// stderr when there are more. `blank_line`: one after the table, to
+/// separate the tables of `km ls`.
+fn print_resources<Info>(
+  mut resources: Vec<ResourceListItem<Info>>,
+  tags: &HashMap<String, String>,
+  filters: &ResourceFilters,
+  what: &str,
+  blank_line: bool,
+) -> anyhow::Result<()>
+where
+  ResourceListItem<Info>: PrintTable + Serialize,
+{
+  if resources.is_empty() {
+    return Ok(());
+  }
+  fix_tags(&mut resources, tags);
+  let page = Page::of(resources, filters.page, PAGE_SIZE);
+  let hint = page.hint(what);
+  if !page.items.is_empty() {
+    print_items(page.items, filters.format, filters.links)?;
+  }
+  if let Some(hint) = hint {
+    eprintln!("{hint}");
+  }
+  if blank_line {
+    println!();
   }
   Ok(())
 }
@@ -205,6 +216,8 @@ async fn list_terminals(
     .read(ListTerminals {
       target: None,
       use_names: true,
+      limit: Some(0),
+      ..Default::default()
     })
     .await?;
   if !terminals.is_empty() {
@@ -222,6 +235,8 @@ async fn list_schedules(
       .read(ListSchedules {
         tags: filters.tags.clone(),
         tag_behavior: Default::default(),
+        limit: Some(0),
+        ..Default::default()
       })
       .map(|res| res.map(|res| res
         .into_iter()
@@ -276,6 +291,9 @@ where
   ResourceListItem<Self::Info>: PrintTable,
 {
   type Info;
+  /// The resource type, as named in the paging hint.
+  const PLURAL: &str;
+  /// Every resource matching `filters`, sorted.
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
@@ -288,6 +306,7 @@ where
 
 impl ListResources for ServerListItem {
   type Info = ServerListItemInfo;
+  const PLURAL: &str = "Servers";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
@@ -295,11 +314,13 @@ impl ListResources for ServerListItem {
   ) -> anyhow::Result<Vec<Self>> {
     let servers = client
       .read(ListServers {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
       .await?;
     let names = parse_wildcards(&filters.names);
@@ -329,39 +350,72 @@ impl ListResources for ServerListItem {
   }
 }
 
-impl ListResources for StackListItem {
-  type Info = StackListItemInfo;
+impl ListResources for SwarmListItem {
+  type Info = SwarmListItemInfo;
+  const PLURAL: &str = "Swarms";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
     _minimal: bool,
   ) -> anyhow::Result<Vec<Self>> {
-    let (servers, mut stacks) = tokio::try_join!(
-      client
-        .read(ListServers {
-          query: ResourceQuery::builder().build(),
-        })
-        .map(|res| res.map(|res| res
-          .into_iter()
-          .map(|s| (s.id.clone(), s))
-          .collect::<HashMap<_, _>>())),
-      client.read(ListStacks {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+    let servers = client
+      .read(ListSwarms {
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
-    )?;
-    stacks.iter_mut().for_each(|stack| {
-      if stack.info.server_id.is_empty() {
-        return;
-      }
-      let Some(server) = servers.get(&stack.info.server_id) else {
-        return;
-      };
-      stack.info.server_id.clone_from(&server.name);
+      .await?;
+    let names = parse_wildcards(&filters.names);
+    let server_wildcards = parse_wildcards(&filters.servers);
+    let mut servers = servers
+      .into_iter()
+      .filter(|server| {
+        let state_check = if filters.all {
+          true
+        } else if filters.down {
+          !matches!(server.info.state, SwarmState::Healthy)
+        } else if filters.in_progress {
+          false
+        } else {
+          matches!(server.info.state, SwarmState::Healthy)
+        };
+        let name_items = &[server.name.as_str()];
+        state_check
+          && matches_wildcards(&names, name_items)
+          && matches_wildcards(&server_wildcards, name_items)
+      })
+      .collect::<Vec<_>>();
+    servers.sort_by(|a, b| {
+      a.info.state.cmp(&b.info.state).then(a.name.cmp(&b.name))
     });
+    Ok(servers)
+  }
+}
+
+impl ListResources for StackListItem {
+  type Info = StackListItemInfo;
+  const PLURAL: &str = "Stacks";
+  async fn list(
+    client: &KomodoClient,
+    filters: &ResourceFilters,
+    _minimal: bool,
+  ) -> anyhow::Result<Vec<Self>> {
+    // Stacks carry `server_name` inline, no Server lookup needed.
+    let stacks = client
+      .read(ListStacks {
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
+      })
+      .await?;
     let names = parse_wildcards(&filters.names);
     let servers = parse_wildcards(&filters.servers);
     let mut stacks = stacks
@@ -370,23 +424,19 @@ impl ListResources for StackListItem {
         let state_check = if filters.all {
           true
         } else if filters.down {
-          !matches!(
-            stack.info.state,
-            StackState::Running | StackState::Deploying
-          )
+          !(stack.info.state.is_up()
+            || matches!(stack.info.state, StackState::Deploying))
         } else if filters.in_progress {
           matches!(stack.info.state, StackState::Deploying)
         } else {
-          matches!(
-            stack.info.state,
-            StackState::Running | StackState::Deploying
-          )
+          stack.info.state.is_up()
+            || matches!(stack.info.state, StackState::Deploying)
         };
         state_check
           && matches_wildcards(&names, &[stack.name.as_str()])
           && matches_wildcards(
             &servers,
-            &[stack.info.server_id.as_str()],
+            &[stack.info.server_name.as_str()],
           )
       })
       .collect::<Vec<_>>();
@@ -395,7 +445,7 @@ impl ListResources for StackListItem {
         .state
         .cmp(&b.info.state)
         .then(a.name.cmp(&b.name))
-        .then(a.info.server_id.cmp(&b.info.server_id))
+        .then(a.info.server_name.cmp(&b.info.server_name))
     });
     Ok(stacks)
   }
@@ -403,38 +453,24 @@ impl ListResources for StackListItem {
 
 impl ListResources for DeploymentListItem {
   type Info = DeploymentListItemInfo;
+  const PLURAL: &str = "Deployments";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
     _minimal: bool,
   ) -> anyhow::Result<Vec<Self>> {
-    let (servers, mut deployments) = tokio::try_join!(
-      client
-        .read(ListServers {
-          query: ResourceQuery::builder().build(),
-        })
-        .map(|res| res.map(|res| res
-          .into_iter()
-          .map(|s| (s.id.clone(), s))
-          .collect::<HashMap<_, _>>())),
-      client.read(ListDeployments {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+    // Deployments carry `server_name` inline, no Server lookup needed.
+    let deployments = client
+      .read(ListDeployments {
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
-    )?;
-    deployments.iter_mut().for_each(|deployment| {
-      if deployment.info.server_id.is_empty() {
-        return;
-      }
-      let Some(server) = servers.get(&deployment.info.server_id)
-      else {
-        return;
-      };
-      deployment.info.server_id.clone_from(&server.name);
-    });
+      .await?;
     let names = parse_wildcards(&filters.names);
     let servers = parse_wildcards(&filters.servers);
     let mut deployments = deployments
@@ -443,23 +479,25 @@ impl ListResources for DeploymentListItem {
         let state_check = if filters.all {
           true
         } else if filters.down {
-          !matches!(
-            deployment.info.state,
-            DeploymentState::Running | DeploymentState::Deploying
-          )
+          !(deployment.info.state.is_up()
+            || matches!(
+              deployment.info.state,
+              DeploymentState::Deploying
+            ))
         } else if filters.in_progress {
           matches!(deployment.info.state, DeploymentState::Deploying)
         } else {
-          matches!(
-            deployment.info.state,
-            DeploymentState::Running | DeploymentState::Deploying
-          )
+          deployment.info.state.is_up()
+            || matches!(
+              deployment.info.state,
+              DeploymentState::Deploying
+            )
         };
         state_check
           && matches_wildcards(&names, &[deployment.name.as_str()])
           && matches_wildcards(
             &servers,
-            &[deployment.info.server_id.as_str()],
+            &[deployment.info.server_name.as_str()],
           )
       })
       .collect::<Vec<_>>();
@@ -468,7 +506,7 @@ impl ListResources for DeploymentListItem {
         .state
         .cmp(&b.info.state)
         .then(a.name.cmp(&b.name))
-        .then(a.info.server_id.cmp(&b.info.server_id))
+        .then(a.info.server_name.cmp(&b.info.server_name))
     });
     Ok(deployments)
   }
@@ -476,37 +514,24 @@ impl ListResources for DeploymentListItem {
 
 impl ListResources for BuildListItem {
   type Info = BuildListItemInfo;
+  const PLURAL: &str = "Builds";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
     minimal: bool,
   ) -> anyhow::Result<Vec<Self>> {
-    let (builders, mut builds) = tokio::try_join!(
-      client
-        .read(ListBuilders {
-          query: ResourceQuery::builder().build(),
-        })
-        .map(|res| res.map(|res| res
-          .into_iter()
-          .map(|s| (s.id.clone(), s))
-          .collect::<HashMap<_, _>>())),
-      client.read(ListBuilds {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+    // Builds carry `builder_name` inline, no Builder lookup needed.
+    let builds = client
+      .read(ListBuilds {
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
-    )?;
-    builds.iter_mut().for_each(|build| {
-      if build.info.builder_id.is_empty() {
-        return;
-      }
-      let Some(builder) = builders.get(&build.info.builder_id) else {
-        return;
-      };
-      build.info.builder_id.clone_from(&builder.name);
-    });
+      .await?;
     let names = parse_wildcards(&filters.names);
     let builders = parse_wildcards(&filters.builders);
     let mut builds = builds
@@ -528,15 +553,12 @@ impl ListResources for BuildListItem {
           && matches_wildcards(&names, &[build.name.as_str()])
           && matches_wildcards(
             &builders,
-            &[build.info.builder_id.as_str()],
+            &[build.info.builder_name.as_str()],
           )
       })
       .collect::<Vec<_>>();
     builds.sort_by(|a, b| {
-      a.name
-        .cmp(&b.name)
-        .then(a.info.builder_id.cmp(&b.info.builder_id))
-        .then(a.info.state.cmp(&b.info.state))
+      a.info.state.cmp(&b.info.state).then(a.name.cmp(&b.name))
     });
     Ok(builds)
   }
@@ -544,6 +566,7 @@ impl ListResources for BuildListItem {
 
 impl ListResources for RepoListItem {
   type Info = RepoListItemInfo;
+  const PLURAL: &str = "Repos";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
@@ -552,11 +575,13 @@ impl ListResources for RepoListItem {
     let names = parse_wildcards(&filters.names);
     let mut repos = client
       .read(ListRepos {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
       .await?
       .into_iter()
@@ -583,8 +608,8 @@ impl ListResources for RepoListItem {
     repos.sort_by(|a, b| {
       a.name
         .cmp(&b.name)
-        .then(a.info.server_id.cmp(&b.info.server_id))
-        .then(a.info.builder_id.cmp(&b.info.builder_id))
+        .then(a.info.server_name.cmp(&b.info.server_name))
+        .then(a.info.builder_name.cmp(&b.info.builder_name))
     });
     Ok(repos)
   }
@@ -592,6 +617,7 @@ impl ListResources for RepoListItem {
 
 impl ListResources for ProcedureListItem {
   type Info = ProcedureListItemInfo;
+  const PLURAL: &str = "Procedures";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
@@ -600,11 +626,13 @@ impl ListResources for ProcedureListItem {
     let names = parse_wildcards(&filters.names);
     let mut procedures = client
       .read(ListProcedures {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
       .await?
       .into_iter()
@@ -632,7 +660,7 @@ impl ListResources for ProcedureListItem {
         (Some(a), Some(b)) => return a.cmp(&b),
         (None, None) => {}
       }
-      a.name.cmp(&b.name).then(a.info.state.cmp(&b.info.state))
+      a.info.state.cmp(&b.info.state).then(a.name.cmp(&b.name))
     });
     Ok(procedures)
   }
@@ -640,6 +668,7 @@ impl ListResources for ProcedureListItem {
 
 impl ListResources for ActionListItem {
   type Info = ActionListItemInfo;
+  const PLURAL: &str = "Actions";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
@@ -648,11 +677,13 @@ impl ListResources for ActionListItem {
     let names = parse_wildcards(&filters.names);
     let mut actions = client
       .read(ListActions {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
       .await?
       .into_iter()
@@ -680,7 +711,7 @@ impl ListResources for ActionListItem {
         (Some(a), Some(b)) => return a.cmp(&b),
         (None, None) => {}
       }
-      a.name.cmp(&b.name).then(a.info.state.cmp(&b.info.state))
+      a.info.state.cmp(&b.info.state).then(a.name.cmp(&b.name))
     });
     Ok(actions)
   }
@@ -688,6 +719,7 @@ impl ListResources for ActionListItem {
 
 impl ListResources for ResourceSyncListItem {
   type Info = ResourceSyncListItemInfo;
+  const PLURAL: &str = "Syncs";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
@@ -696,11 +728,13 @@ impl ListResources for ResourceSyncListItem {
     let names = parse_wildcards(&filters.names);
     let mut syncs = client
       .read(ListResourceSyncs {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
       .await?
       .into_iter()
@@ -725,7 +759,7 @@ impl ListResources for ResourceSyncListItem {
       })
       .collect::<Vec<_>>();
     syncs.sort_by(|a, b| {
-      a.name.cmp(&b.name).then(a.info.state.cmp(&b.info.state))
+      a.info.state.cmp(&b.info.state).then(a.name.cmp(&b.name))
     });
     Ok(syncs)
   }
@@ -733,6 +767,7 @@ impl ListResources for ResourceSyncListItem {
 
 impl ListResources for BuilderListItem {
   type Info = BuilderListItemInfo;
+  const PLURAL: &str = "Builders";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
@@ -741,11 +776,13 @@ impl ListResources for BuilderListItem {
     let names = parse_wildcards(&filters.names);
     let mut builders = client
       .read(ListBuilders {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
       .await?
       .into_iter()
@@ -765,6 +802,7 @@ impl ListResources for BuilderListItem {
 
 impl ListResources for AlerterListItem {
   type Info = AlerterListItemInfo;
+  const PLURAL: &str = "Alerters";
   async fn list(
     client: &KomodoClient,
     filters: &ResourceFilters,
@@ -773,11 +811,13 @@ impl ListResources for AlerterListItem {
     let names = parse_wildcards(&filters.names);
     let mut syncs = client
       .read(ListAlerters {
-        query: ResourceQuery::builder()
-          .tags(filters.tags.clone())
-          // .tag_behavior(TagQueryBehavior::Any)
-          .templates(filters.templates)
-          .build(),
+        query: resource_query(filters),
+        // Every match: the filters below are applied here,
+        // and the page of the matches after them.
+        limit: Some(0),
+        page: 0,
+        sort_by: Default::default(),
+        sort_desc: false,
       })
       .await?
       .into_iter()
@@ -832,6 +872,39 @@ impl PrintTable for ResourceListItem<ServerListItemInfo> {
   }
 }
 
+impl PrintTable for ResourceListItem<SwarmListItemInfo> {
+  fn header(links: bool) -> &'static [&'static str] {
+    if links {
+      &["Swarm", "State", "Tags", "Link"]
+    } else {
+      &["Swarm", "State", "Tags"]
+    }
+  }
+  fn row(self, links: bool) -> Vec<Cell> {
+    let color = match self.info.state {
+      SwarmState::Healthy => Color::Green,
+      SwarmState::Unhealthy => Color::Red,
+      SwarmState::Down => Color::Blue,
+      SwarmState::Unknown => Color::Magenta,
+    };
+    let mut res = vec![
+      Cell::new(self.name).add_attribute(Attribute::Bold),
+      Cell::new(self.info.state.to_string())
+        .fg(color)
+        .add_attribute(Attribute::Bold),
+      Cell::new(self.tags.join(", ")),
+    ];
+    if links {
+      res.push(Cell::new(resource_link(
+        &cli_config().host,
+        ResourceTargetVariant::Swarm,
+        &self.id,
+      )))
+    }
+    res
+  }
+}
+
 impl PrintTable for ResourceListItem<StackListItemInfo> {
   fn header(links: bool) -> &'static [&'static str] {
     if links {
@@ -861,7 +934,7 @@ impl PrintTable for ResourceListItem<StackListItemInfo> {
       Cell::new(self.info.state.to_string())
         .fg(color)
         .add_attribute(Attribute::Bold),
-      Cell::new(self.info.server_id),
+      Cell::new(self.info.server_name),
       // Cell::new(source),
       Cell::new(self.tags.join(", ")),
     ];
@@ -898,7 +971,7 @@ impl PrintTable for ResourceListItem<DeploymentListItemInfo> {
       Cell::new(self.info.state.to_string())
         .fg(color)
         .add_attribute(Attribute::Bold),
-      Cell::new(self.info.server_id),
+      Cell::new(self.info.server_name),
       Cell::new(self.tags.join(", ")),
     ];
     if links {
@@ -932,7 +1005,7 @@ impl PrintTable for ResourceListItem<BuildListItemInfo> {
       Cell::new(self.info.state.to_string())
         .fg(color)
         .add_attribute(Attribute::Bold),
-      Cell::new(self.info.builder_id),
+      Cell::new(self.info.builder_name),
       Cell::new(self.tags.join(", ")),
     ];
     if links {
@@ -949,9 +1022,9 @@ impl PrintTable for ResourceListItem<BuildListItemInfo> {
 impl PrintTable for ResourceListItem<RepoListItemInfo> {
   fn header(links: bool) -> &'static [&'static str] {
     if links {
-      &["Repo", "State", "Link", "Tags", "Link"]
+      &["Repo", "State", "Repo Link", "Tags", "Link"]
     } else {
-      &["Repo", "State", "Link", "Tags"]
+      &["Repo", "State", "Repo Link", "Tags"]
     }
   }
   fn row(self, links: bool) -> Vec<comfy_table::Cell> {
@@ -1170,7 +1243,7 @@ impl PrintTable for Terminal {
       Cell::new(if self.stored_size_kb < 1.0 {
         format!("{:.1} KiB", self.stored_size_kb)
       } else {
-        format!("{:.} KiB", self.stored_size_kb)
+        format!("{:.0} KiB", self.stored_size_kb)
       }),
       Cell::new(
         format_timetamp(self.created_at)

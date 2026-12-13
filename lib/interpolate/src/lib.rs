@@ -33,14 +33,25 @@ impl<'a> Interpolator<'a> {
     if stack.config.skip_secret_interp {
       return Ok(self);
     }
+    let config = &mut stack.config;
     self
-      .interpolate_string(&mut stack.config.file_contents)?
-      .interpolate_string(&mut stack.config.environment)?
-      .interpolate_string(&mut stack.config.pre_deploy.command)?
-      .interpolate_string(&mut stack.config.post_deploy.command)?
-      .interpolate_string(&mut stack.config.compose_cmd_wrapper)?
-      .interpolate_extra_args(&mut stack.config.extra_args)?
-      .interpolate_extra_args(&mut stack.config.build_extra_args)
+      .interpolate_fields(
+        "Stack",
+        [
+          ("file_contents", &mut config.file_contents),
+          ("environment", &mut config.environment),
+          ("pre_deploy.command", &mut config.pre_deploy.command),
+          ("post_deploy.command", &mut config.post_deploy.command),
+          ("compose_cmd_wrapper", &mut config.compose_cmd_wrapper),
+        ],
+      )?
+      .interpolate_args(
+        "Stack",
+        [
+          ("extra_args", &mut config.extra_args),
+          ("build_extra_args", &mut config.build_extra_args),
+        ],
+      )
   }
 
   pub fn interpolate_repo(
@@ -50,10 +61,15 @@ impl<'a> Interpolator<'a> {
     if repo.config.skip_secret_interp {
       return Ok(self);
     }
-    self
-      .interpolate_string(&mut repo.config.environment)?
-      .interpolate_string(&mut repo.config.on_clone.command)?
-      .interpolate_string(&mut repo.config.on_pull.command)
+    let config = &mut repo.config;
+    self.interpolate_fields(
+      "Repo",
+      [
+        ("environment", &mut config.environment),
+        ("on_clone.command", &mut config.on_clone.command),
+        ("on_pull.command", &mut config.on_pull.command),
+      ],
+    )
   }
 
   pub fn interpolate_build(
@@ -63,13 +79,22 @@ impl<'a> Interpolator<'a> {
     if build.config.skip_secret_interp {
       return Ok(self);
     }
+    let config = &mut build.config;
     self
-      .interpolate_string(&mut build.config.build_args)?
-      .interpolate_string(&mut build.config.secret_args)?
-      .interpolate_string(&mut build.config.labels)?
-      .interpolate_string(&mut build.config.pre_build.command)?
-      .interpolate_string(&mut build.config.dockerfile)?
-      .interpolate_extra_args(&mut build.config.extra_args)
+      .interpolate_fields(
+        "Build",
+        [
+          ("build_args", &mut config.build_args),
+          ("secret_args", &mut config.secret_args),
+          ("labels", &mut config.labels),
+          ("pre_build.command", &mut config.pre_build.command),
+          ("dockerfile", &mut config.dockerfile),
+        ],
+      )?
+      .interpolate_args(
+        "Build",
+        [("extra_args", &mut config.extra_args)],
+      )
   }
 
   pub fn interpolate_deployment(
@@ -79,15 +104,65 @@ impl<'a> Interpolator<'a> {
     if deployment.config.skip_secret_interp {
       return Ok(self);
     }
+    let config = &mut deployment.config;
     self
-      .interpolate_string(&mut deployment.config.environment)?
-      .interpolate_string(&mut deployment.config.ports)?
-      .interpolate_string(&mut deployment.config.volumes)?
-      .interpolate_string(&mut deployment.config.labels)?
-      .interpolate_string(&mut deployment.config.command)?
-      .interpolate_extra_args(&mut deployment.config.extra_args)
+      .interpolate_fields(
+        "Deployment",
+        [
+          ("environment", &mut config.environment),
+          ("ports", &mut config.ports),
+          ("volumes", &mut config.volumes),
+          ("labels", &mut config.labels),
+          ("command", &mut config.command),
+        ],
+      )?
+      .interpolate_args(
+        "Deployment",
+        [("extra_args", &mut config.extra_args)],
+      )
   }
 
+  /// [Self::interpolate_string] into each of the `resource`'s
+  /// fields, in order, naming the field in the error.
+  fn interpolate_fields<const N: usize>(
+    &mut self,
+    resource: &str,
+    fields: [(&str, &mut String); N],
+  ) -> anyhow::Result<&mut Self> {
+    for (field, target) in fields {
+      self.interpolate_string(target).with_context(|| {
+        format!("failed to interpolate into {resource} '{field}'")
+      })?;
+    }
+    Ok(self)
+  }
+
+  /// [Self::interpolate_string] into each arg of the `resource`'s
+  /// args fields, naming the field and the arg in the error.
+  fn interpolate_args<const N: usize>(
+    &mut self,
+    resource: &str,
+    fields: [(&str, &mut [String]); N],
+  ) -> anyhow::Result<&mut Self> {
+    for (field, args) in fields {
+      for (index, arg) in args.iter_mut().enumerate() {
+        self.interpolate_string(arg).with_context(|| {
+          format!(
+            "failed to interpolate into {resource} '{field}' (arg {})",
+            index + 1
+          )
+        })?;
+      }
+    }
+    Ok(self)
+  }
+
+  /// Interpolates the variables, then the secrets, into `target`.
+  ///
+  /// The error never includes the text of `target`: on a second pass
+  /// (Periphery interpolating its own secrets into a config Core
+  /// already interpolated) it holds secret values in plaintext, and
+  /// errors end up in the Update logs. Callers name the field instead.
   pub fn interpolate_string(
     &mut self,
     target: &mut String,
@@ -104,12 +179,14 @@ impl<'a> Interpolator<'a> {
         svi::Interpolator::DoubleBrackets,
         false,
       )
-      .with_context(|| {
-        format!(
-          "failed to interpolate variables into target '{target}'",
-        )
-      })?;
-      self.variable_replacers.extend(more_replacers);
+      .context("failed to interpolate variables")?;
+      // Filter out empty values, they cannot be
+      // meaningfully replaced in logs and would garble them.
+      self.variable_replacers.extend(
+        more_replacers
+          .into_iter()
+          .filter(|(value, _)| !value.is_empty()),
+      );
       res
     } else {
       target.to_string()
@@ -122,10 +199,12 @@ impl<'a> Interpolator<'a> {
       svi::Interpolator::DoubleBrackets,
       false,
     )
-    .with_context(|| {
-      format!("failed to interpolate secrets into target '{target}'",)
-    })?;
-    self.secret_replacers.extend(more_replacers);
+    .context("failed to interpolate secrets")?;
+    self.secret_replacers.extend(
+      more_replacers
+        .into_iter()
+        .filter(|(value, _)| !value.is_empty()),
+    );
 
     // Set with result
     *target = res;
@@ -135,12 +214,12 @@ impl<'a> Interpolator<'a> {
 
   pub fn interpolate_extra_args(
     &mut self,
-    extra_args: &mut Vec<String>,
+    extra_args: &mut [String],
   ) -> anyhow::Result<&mut Self> {
-    for arg in extra_args {
-      self
-        .interpolate_string(arg)
-        .context("failed interpolation into extra arg")?;
+    for (index, arg) in extra_args.iter_mut().enumerate() {
+      self.interpolate_string(arg).with_context(|| {
+        format!("failed to interpolate into extra arg {}", index + 1)
+      })?;
     }
     Ok(self)
   }
@@ -150,9 +229,12 @@ impl<'a> Interpolator<'a> {
     env_vars: &mut Vec<EnvironmentVar>,
   ) -> anyhow::Result<&mut Self> {
     for var in env_vars {
-      self
-        .interpolate_string(&mut var.value)
-        .context("failed interpolation into variable value")?;
+      self.interpolate_string(&mut var.value).with_context(|| {
+        format!(
+          "failed to interpolate into the value of variable '{}'",
+          var.variable
+        )
+      })?;
     }
     Ok(self)
   }
@@ -160,23 +242,151 @@ impl<'a> Interpolator<'a> {
   pub fn push_logs(&self, logs: &mut Vec<Log>) {
     // Show which variables / values were interpolated
     if !self.variable_replacers.is_empty() {
-      logs.push(Log::simple("Interpolate Variables", self.variable_replacers
-        .iter()
-        .map(|(value, variable)| format!("<span class=\"text-muted-foreground\">{variable} =></span> {value}"))
-        .collect::<Vec<_>>()
-        .join("\n")));
+      logs.push(Log::simple(
+        "Interpolate Variables",
+        self
+          .variable_replacers
+          .iter()
+          .map(|(value, variable)| {
+            format!(
+              "{} {value}",
+              formatting::muted(format!("{variable} =>"))
+            )
+          })
+          .collect::<Vec<_>>()
+          .join("\n"),
+      ));
     }
 
     // Only show names of interpolated secrets
     if !self.secret_replacers.is_empty() {
-      logs.push(
-        Log::simple("Interpolate Secrets",
-        self.secret_replacers
+      logs.push(Log::simple(
+        "Interpolate Secrets",
+        self
+          .secret_replacers
           .iter()
-          .map(|(_, variable)| format!("<span class=\"text-muted-foreground\">replaced:</span> {variable}"))
+          .map(|(_, variable)| {
+            format!("{} {variable}", formatting::muted("replaced:"))
+          })
           .collect::<Vec<_>>()
-          .join("\n"),)
-      );
+          .join("\n"),
+      ));
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+      .iter()
+      .map(|(name, value)| (name.to_string(), value.to_string()))
+      .collect()
+  }
+
+  /// Periphery interpolates its own secrets into the config Core
+  /// already interpolated. A Core secret value with `[[` in it then
+  /// fails to parse, and the error must not quote the config, which
+  /// holds every Core secret in plaintext.
+  #[test]
+  fn errors_name_the_field_not_its_contents() {
+    let core_secrets =
+      map(&[("DB_PASS", "Tq8[[vR2!"), ("API_KEY", "sk_live_123")]);
+    let mut stack = Stack::default();
+    stack.config.environment =
+      String::from("DB_PASS=[[DB_PASS]]\nAPI_KEY=[[API_KEY]]");
+    Interpolator::new(Some(&HashMap::new()), &core_secrets)
+      .interpolate_stack(&mut stack)
+      .unwrap();
+    assert_eq!(
+      stack.config.environment,
+      "DB_PASS=Tq8[[vR2!\nAPI_KEY=sk_live_123"
+    );
+
+    let periphery_secrets = HashMap::new();
+    let e = Interpolator::new(None, &periphery_secrets)
+      .interpolate_stack(&mut stack)
+      .err()
+      .unwrap();
+    let message = format!("{e:#} {e:?}");
+    assert!(
+      message
+        .contains("failed to interpolate into Stack 'environment'"),
+      "{message}"
+    );
+    assert!(message.contains("no closing tags"), "{message}");
+    assert!(!message.contains("Tq8"), "{message}");
+    assert!(!message.contains("sk_live_123"), "{message}");
+  }
+
+  #[test]
+  fn errors_name_the_arg_and_the_variable() {
+    let secrets = map(&[("TOKEN", "t0k3n")]);
+    let mut build = Build::default();
+    build.config.extra_args = vec![
+      String::from("--secret=[[TOKEN]]"),
+      String::from("--label=[[TOKEN]] [[open"),
+    ];
+    let e = Interpolator::new(None, &secrets)
+      .interpolate_build(&mut build)
+      .err()
+      .unwrap();
+    let message = format!("{e:#}");
+    assert!(
+      message.contains(
+        "failed to interpolate into Build 'extra_args' (arg 2)"
+      ),
+      "{message}"
+    );
+    assert!(!message.contains("--label"), "{message}");
+
+    let mut env_vars = vec![EnvironmentVar {
+      variable: String::from("PASSWORD"),
+      value: String::from("x[[y"),
+    }];
+    let e = Interpolator::new(None, &secrets)
+      .interpolate_env_vars(&mut env_vars)
+      .err()
+      .unwrap();
+    let message = format!("{e:#}");
+    assert!(
+      message.contains("value of variable 'PASSWORD'"),
+      "{message}"
+    );
+    assert!(!message.contains("x[[y"), "{message}");
+
+    let mut target = String::from("a=x[[y");
+    let e = Interpolator::new(Some(&HashMap::new()), &secrets)
+      .interpolate_string(&mut target)
+      .err()
+      .unwrap();
+    let message = format!("{e:#}");
+    assert!(
+      message.starts_with("failed to interpolate variables"),
+      "{message}"
+    );
+    assert!(!message.contains("a=x"), "{message}");
+  }
+
+  #[test]
+  fn interpolates_variables_then_secrets() {
+    let variables = map(&[("HOST", "db.lan")]);
+    let secrets = map(&[("PASSWORD", "hunter2"), ("EMPTY", "")]);
+    let mut target =
+      String::from("postgres://u:[[PASSWORD]]@[[HOST]]/[[EMPTY]]");
+    let mut interpolator =
+      Interpolator::new(Some(&variables), &secrets);
+    interpolator.interpolate_string(&mut target).unwrap();
+    assert_eq!(target, "postgres://u:hunter2@db.lan/");
+    // Empty values can't be replaced back in logs.
+    assert_eq!(
+      interpolator.secret_replacers,
+      HashSet::from([(
+        String::from("hunter2"),
+        String::from("PASSWORD")
+      )])
+    );
   }
 }

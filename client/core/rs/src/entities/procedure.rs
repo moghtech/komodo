@@ -9,12 +9,18 @@ use typeshare::typeshare;
 use crate::api::execute::Execution;
 
 use super::{
-  I64, ScheduleFormat,
+  I64, ScheduleFormat, default_webhook_enabled,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
 #[typeshare]
 pub type ProcedureListItem = ResourceListItem<ProcedureListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ProcedureListItemSchema, "ProcedureListItem", ProcedureListItem,
+  deps: [ProcedureListItemInfo]
+);
 
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -62,11 +68,9 @@ pub enum ProcedureState {
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Procedure)]
-pub struct ProcedureSchema(
-  #[schema(inline)]
-  pub  Resource<ProcedureConfig, crate::entities::NoData>,
+super::resource::alias_schema!(
+  ProcedureSchema, "Procedure", Procedure,
+  deps: [ProcedureConfig, ()]
 );
 
 /// Procedures run a series of stages sequentially, where
@@ -180,10 +184,6 @@ fn default_failure_alert() -> bool {
   true
 }
 
-fn default_webhook_enabled() -> bool {
-  true
-}
-
 impl Default for ProcedureConfig {
   fn default() -> Self {
     Self {
@@ -256,13 +256,57 @@ pub struct ProcedureActionState {
 #[typeshare]
 pub type ProcedureQuery = ResourceQuery<ProcedureQuerySpecifics>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ProcedureQuerySchema, "ProcedureQuery", ProcedureQuery,
+  deps: [ProcedureQuerySpecifics]
+);
+
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum ProcedureSortBy {
+  /// Sort by name. Default.
+  #[default]
+  Name,
+  /// Sort by state.
+  State,
+  /// Sort by next scheduled run.
+  NextRun,
+}
+
 #[typeshare]
 #[derive(
   Serialize, Deserialize, Debug, Clone, Default, DefaultBuilder,
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct ProcedureQuerySpecifics {}
+pub struct ProcedureQuerySpecifics {
+  /// Query only for Procedures matching these states.
+  /// If empty, does not filter by state.
+  #[serde(default)]
+  pub states: Vec<ProcedureState>,
+  /// Query only for Procedures with (or without)
+  /// a schedule configured.
+  #[serde(default)]
+  pub scheduled: Option<bool>,
+}
 
 impl super::resource::AddFilters for ProcedureQuerySpecifics {
-  fn add_filters(&self, _: &mut Document) {}
+  fn add_filters(&self, filters: &mut Document) {
+    if let Some(scheduled) = self.scheduled {
+      if scheduled {
+        filters.insert(
+          "config.schedule",
+          bson::doc! { "$nin": ["", null] },
+        );
+      } else {
+        filters.insert(
+          "config.schedule",
+          bson::doc! { "$in": ["", null] },
+        );
+      }
+    }
+  }
 }

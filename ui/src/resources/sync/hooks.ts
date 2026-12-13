@@ -1,16 +1,20 @@
-import { atomWithStorage } from "@/lib/hooks";
 import { resourceSyncNoChanges } from "@/lib/utils";
-import { useAtom } from "jotai";
+import { useLocalStorage } from "@mantine/hooks";
+import { tabsViewKey } from "@/lib/tabs";
 import { Types } from "komodo_client";
 
-type ResourceSyncTabsView = "Config" | "Info" | "Execute" | "Commit";
-const syncTabsViewAtom = atomWithStorage<ResourceSyncTabsView>(
-  "sync-tabs-v5",
-  "Config",
-);
+export type ResourceSyncTabsView = "Config" | "Info" | "Execute" | "Commit";
 
-export function useResourceSyncTabsView(sync: Types.ResourceSync | undefined) {
-  const [_view, setView] = useAtom<ResourceSyncTabsView>(syncTabsViewAtom);
+export function useResourceSyncTabsView(
+  sync: Types.ResourceSync | undefined,
+  /** The Info view is disabled (no Write or Inspect on the Sync). */
+  infoDisabled = false,
+) {
+  // One remembered view for every Sync page (it was one key per Sync).
+  const [_view, setView] = useLocalStorage<ResourceSyncTabsView>({
+    key: tabsViewKey("resource-sync"),
+    defaultValue: "Config",
+  });
 
   const hideInfo = sync?.config?.files_on_host
     ? false
@@ -27,13 +31,14 @@ export function useResourceSyncTabsView(sync: Types.ResourceSync | undefined) {
     sync?.info?.pending_deploy_error;
 
   const view =
-    _view === "Info" && hideInfo
+    _view === "Info" && (hideInfo || infoDisabled)
       ? "Config"
       : (_view === "Execute" && !showExecute) ||
           (_view === "Commit" && !showCommit)
-        ? sync?.config?.files_on_host ||
-          sync?.config?.repo ||
-          sync?.config?.linked_repo
+        ? (sync?.config?.files_on_host ||
+            sync?.config?.repo ||
+            sync?.config?.linked_repo) &&
+          !infoDisabled
           ? "Info"
           : "Config"
         : _view === "Commit" && !sync?.config?.managed

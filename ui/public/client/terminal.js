@@ -1,225 +1,1878 @@
-import { Types } from "./lib.js";
-export const terminal_methods = (url, state) => {
-    const connect_terminal = ({ query: { target, terminal, init }, on_message, on_login, on_open, on_close, }) => {
-        let url_query = connect_terminal_target_query(target);
-        if (terminal) {
-            url_query += `&terminal=${terminal}`;
-        }
-        if (init?.command) {
-            url_query += `&init[command]=${init.command}`;
-        }
-        if (init?.recreate) {
-            url_query += `&init[recreate]=${init.recreate}`;
-        }
-        if (init?.mode) {
-            url_query += `&init[mode]=${init.mode}`;
-        }
-        const ws = new WebSocket(url.replace("http", "ws") + "/ws/terminal?" + url_query);
-        // Handle login on websocket open
-        ws.onopen = () => {
-            const login_msg = state.jwt
-                ? {
-                    type: "Jwt",
-                    params: {
-                        jwt: state.jwt,
-                    },
-                }
-                : {
-                    type: "ApiKeys",
-                    params: {
-                        key: state.key,
-                        secret: state.secret,
-                    },
-                };
-            ws.send(JSON.stringify(login_msg));
-            on_open?.();
-        };
-        ws.onmessage = (e) => {
-            if (e.data == "LOGGED_IN") {
-                ws.binaryType = "arraybuffer";
-                ws.onmessage = (e) => on_message?.(e);
-                on_login?.();
-                return;
-            }
-            else {
-                on_message?.(e);
-            }
-        };
-        ws.onclose = () => on_close?.();
-        return ws;
-    };
-    const execute_terminal = async (request, callbacks) => {
-        const stream = await execute_terminal_stream(request);
-        for await (const line of stream) {
-            if (line.startsWith("__KOMODO_EXIT_CODE")) {
-                await callbacks?.onFinish?.(line.split(":")[1]);
-                return;
-            }
-            else {
-                await callbacks?.onLine?.(line);
-            }
-        }
-        // This is hit if no __KOMODO_EXIT_CODE is sent, ie early exit
-        await callbacks?.onFinish?.("Early exit without code");
-    };
-    const execute_terminal_stream = (request) => execute_stream("/terminal/execute", request);
-    const execute_stream = (path, request) => new Promise(async (res, rej) => {
-        try {
-            let response = await fetch(url + path, {
-                method: "POST",
-                body: JSON.stringify(request),
-                headers: {
-                    ...(state.jwt
-                        ? {
-                            authorization: state.jwt,
-                        }
-                        : state.key && state.secret
-                            ? {
-                                "x-api-key": state.key,
-                                "x-api-secret": state.secret,
-                            }
-                            : {}),
-                    "content-type": "application/json",
-                },
-            });
-            if (response.status === 200) {
-                if (response.body) {
-                    const stream = response.body
-                        .pipeThrough(new TextDecoderStream("utf-8"))
-                        .pipeThrough(new TransformStream({
-                        start(_controller) {
-                            this.tail = "";
-                        },
-                        transform(chunk, controller) {
-                            const data = this.tail + chunk; // prepend any carry‑over
-                            const parts = data.split(/\r?\n/); // split on CRLF or LF
-                            this.tail = parts.pop(); // last item may be incomplete
-                            for (const line of parts)
-                                controller.enqueue(line);
-                        },
-                        flush(controller) {
-                            if (this.tail)
-                                controller.enqueue(this.tail); // final unterminated line
-                        },
-                    }));
-                    res(stream);
-                }
-                else {
-                    rej({
-                        status: response.status,
-                        result: { error: "No response body", trace: [] },
-                    });
-                }
-            }
-            else {
-                try {
-                    const result = await response.json();
-                    rej({ status: response.status, result });
-                }
-                catch (error) {
-                    rej({
-                        status: response.status,
-                        result: {
-                            error: "Failed to get response body",
-                            trace: [JSON.stringify(error)],
-                        },
-                        error,
-                    });
-                }
-            }
-        }
-        catch (error) {
-            rej({
-                status: 1,
-                result: {
-                    error: "Request failed with error",
-                    trace: [JSON.stringify(error)],
-                },
-                error,
-            });
-        }
-    });
-    const execute_server_terminal = ({ server, terminal, command, init, }, callbacks) => execute_terminal({
-        target: { type: "Server", params: { server } },
-        terminal,
-        command,
-        init,
-    }, callbacks);
-    const execute_container_terminal = async ({ server, container, terminal, command, init, }, callbacks) => execute_terminal({
-        target: { type: "Container", params: { server, container } },
-        terminal,
-        command,
-        init,
-    }, callbacks);
-    const execute_stack_service_terminal = async ({ stack, service, terminal, command, init, }, callbacks) => execute_terminal({
-        target: { type: "Stack", params: { stack, service } },
-        terminal,
-        command,
-        init,
-    }, callbacks);
-    const execute_deployment_terminal = async ({ deployment, terminal, command, init, }, callbacks) => execute_terminal({
-        target: { type: "Deployment", params: { deployment } },
-        terminal,
-        command,
-        init,
-    }, callbacks);
-    // LEGACY METHODS
-    const execute_container_exec = ({ server, container, shell, command, terminal, recreate = Types.TerminalRecreateMode.DifferentCommand, }, callbacks) => execute_container_terminal({
-        server,
-        container,
-        command,
-        terminal,
-        init: {
-            command: shell,
-            recreate,
-        },
-    }, callbacks);
-    const execute_deployment_exec = ({ deployment, shell, command, terminal, recreate = Types.TerminalRecreateMode.DifferentCommand, }, callbacks) => execute_deployment_terminal({
-        deployment,
-        command,
-        terminal,
-        init: {
-            command: shell,
-            recreate,
-        },
-    }, callbacks);
-    const execute_stack_exec = ({ stack, service, shell, command, terminal, recreate = Types.TerminalRecreateMode.DifferentCommand, }, callbacks) => execute_stack_service_terminal({
-        stack,
-        service,
-        command,
-        terminal,
-        init: {
-            command: shell,
-            recreate,
-        },
-    }, callbacks);
-    return {
-        connect_terminal,
-        execute_terminal,
-        execute_terminal_stream,
-        // Convenience methods
-        execute_server_terminal,
-        execute_container_terminal,
-        execute_deployment_terminal,
-        execute_stack_service_terminal,
-        // Legacy convenience methods
-        execute_container_exec,
-        execute_deployment_exec,
-        execute_stack_exec,
-    };
+// komodo_client with mogh_auth_client 12.1.0 bundled in (the mogh_auth_client.* files are that package, served for the client's type declarations). Generated by ui/fix_public_client.mjs: do not edit.
+var __defProp = Object.defineProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
 };
-const connect_terminal_target_query = (target) => {
-    const base = `target[type]=${target.type}&`;
-    switch (target.type) {
-        case "Server":
-            return base + `target[params][server]=${target.params.server}`;
-        case "Container":
-            return (base +
-                `target[params][server]=${target.params.server}&target[params][container]=${target.params.container}`);
-        case "Stack":
-            return (base +
-                `target[params][stack]=${target.params.stack}&target[params][service]=${target.params.service}`);
-        case "Deployment":
-            return base + `target[params][deployment]=${target.params.deployment}`;
+
+// node_modules/mogh_auth_client/dist/signature.js
+var API_PUBLIC_KEY_HEADER = "x-api-public-key";
+var API_PQ_PUBLIC_KEY_HEADER = "x-api-pq-public-key";
+var API_HOST_HEADER = "x-api-host";
+var API_TIMESTAMP_HEADER = "x-api-timestamp";
+var API_NONCE_HEADER = "x-api-nonce";
+var API_SIGNATURE_HEADER = "x-api-signature";
+var HYBRID_SIGNED_REQUEST_VERSION = "MOGH2-ED25519-MLDSA65";
+var POST_QUANTUM_SIGNATURE_REQUIRED = "A post-quantum signature is required";
+var SIGNED_AT_ANOTHER_TIME = "Signed at a time too far from the clock of this server";
+var ENCODER = new TextEncoder();
+var PKCS8_V1_PREFIX = hexBytes("302e020100300506032b657004220420");
+var SPKI_PREFIX = hexBytes("302a300506032b6570032100");
+var PQ_SPKI_PREFIX = hexBytes("308207b2300b0609608648016503040312038207a100");
+var PQ_PUBLIC_KEY_LEN = 1952;
+var PQ_SEED_INFO = "mogh_pki ML-DSA-65 seed v1";
+var ML_DSA_65 = { name: "ML-DSA-65" };
+var ML_DSA_RUNTIMES = "eg. Node.js 24.7 or later built with OpenSSL 3.5 or later, Deno 2.9, Chromium 159";
+var NO_ML_DSA = `The WebCrypto of this runtime has no ML-DSA-65, which the post-quantum key of a signing key (and the signature of a request with both keys, scheme "hybrid") needs: use a runtime which has it (${ML_DSA_RUNTIMES})`;
+function postQuantumSignaturesSupported() {
+  postQuantumSupport ??= probePostQuantum().catch((error) => {
+    postQuantumSupport = void 0;
+    throw error;
+  });
+  return postQuantumSupport;
+}
+var postQuantumSupport;
+async function probePostQuantum() {
+  const subtle = webCrypto().subtle;
+  try {
+    const seed = new Uint8Array(32).fill(1);
+    const key = await postQuantumKeyOf(seed);
+    const message = ENCODER.encode(HYBRID_SIGNED_REQUEST_VERSION);
+    await subtle.sign(ML_DSA_65, key.privateKey, message);
+    return true;
+  } catch (error) {
+    if (lacksAlgorithm(error))
+      return false;
+    throw error;
+  }
+}
+function lacksAlgorithm(error) {
+  if (error instanceof TypeError)
+    return true;
+  return !!error && typeof error === "object" && error.name === "NotSupportedError";
+}
+async function importSeed(seed, extractable) {
+  return await webCrypto().subtle.importKey("raw-seed", seed, ML_DSA_65, extractable, ["sign"]);
+}
+async function postQuantumKeyOf(ed25519Seed) {
+  const subtle = webCrypto().subtle;
+  const ikm = await subtle.importKey("raw", bufferSource(ed25519Seed), "HKDF", false, ["deriveBits"]);
+  const seed = new Uint8Array(await subtle.deriveBits({
+    name: "HKDF",
+    hash: "SHA-256",
+    salt: new Uint8Array(0),
+    info: ENCODER.encode(PQ_SEED_INFO)
+  }, ikm, 256));
+  try {
+    const extractable = await importSeed(seed, true);
+    const jwk = await subtle.exportKey("jwk", extractable);
+    const raw = typeof jwk.pub === "string" ? base64UrlDecode(jwk.pub) : null;
+    if (raw?.length !== PQ_PUBLIC_KEY_LEN) {
+      throw new Error("Failed to derive the ML-DSA-65 public key of the private key");
     }
+    const spki = concatBytes(PQ_SPKI_PREFIX, raw);
+    const privateKey = await importSeed(seed, false);
+    const fingerprint = base64Encode(new Uint8Array(await subtle.digest("SHA-256", spki)));
+    return { privateKey, publicKey: base64Encode(spki), fingerprint };
+  } finally {
+    seed.fill(0);
+  }
+}
+var SIGNED_REQUEST_HEADERS = [
+  API_PUBLIC_KEY_HEADER,
+  API_PQ_PUBLIC_KEY_HEADER,
+  API_HOST_HEADER,
+  API_TIMESTAMP_HEADER,
+  API_NONCE_HEADER,
+  API_SIGNATURE_HEADER
+];
+function withoutSignatureHeaders(headers) {
+  return Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => !SIGNED_REQUEST_HEADERS.includes(name.toLowerCase())));
+}
+function webCrypto() {
+  const c = globalThis.crypto;
+  if (!c?.subtle) {
+    throw new Error("WebCrypto (crypto.subtle) is not available: signed requests need it");
+  }
+  return c;
+}
+function hexBytes(hexString) {
+  const bytes = new Uint8Array(hexString.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hexString.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+function bufferSource(bytes) {
+  return bytes.buffer instanceof ArrayBuffer ? bytes : new Uint8Array(bytes);
+}
+function concatBytes(...parts) {
+  const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+function isBase64(value) {
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value);
+}
+function base64Decode(value) {
+  if (!isBase64(value))
+    throw new Error("not base64");
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++)
+    bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+function base64UrlDecode(value) {
+  const standard = value.replace(/-/g, "+").replace(/_/g, "/");
+  return base64Decode(standard + "=".repeat((4 - standard.length % 4) % 4));
+}
+function base64Encode(bytes) {
+  let binary = "";
+  for (const byte of bytes)
+    binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+// node_modules/mogh_auth_client/dist/request.js
+var NO_REDIRECT_HEADERS = [
+  "x-api-key",
+  "x-api-secret",
+  "x-api-signature",
+  "authorization"
+];
+function credentialHeaders(credential) {
+  if (!credential)
+    return {};
+  if (typeof credential === "string")
+    return { authorization: credential };
+  const { jwt, key, secret } = credential;
+  if (typeof jwt === "string" && jwt)
+    return { authorization: jwt };
+  if (typeof key === "string" && key && typeof secret === "string" && secret) {
+    return { "x-api-key": key, "x-api-secret": secret };
+  }
+  return {};
+}
+function credentialSigner(credential) {
+  if (!credential || typeof credential !== "object")
+    return void 0;
+  const { sign } = credential;
+  return typeof sign === "function" ? sign : void 0;
+}
+function requestFailed(error) {
+  return {
+    status: 1,
+    result: {
+      error: "Request failed with error",
+      trace: describeError(error)
+    },
+    error
+  };
+}
+async function responseError(response) {
+  const body = await readBody(response);
+  if (!body.read)
+    return bodyNotRead(response, body.error);
+  const error = errorBody(body);
+  if (error) {
+    return {
+      status: response.status,
+      result: { ...error, trace: traceList(error.trace) },
+      ...Array.isArray(error.trace) ? { server: true } : {}
+    };
+  }
+  return {
+    status: response.status,
+    result: {
+      error: statusMessage(response),
+      trace: bodySnippet(body.text)
+    }
+  };
+}
+async function fetchResponse(input, init) {
+  refuseUrlCredentials(input);
+  let response;
+  try {
+    response = await fetch(input, withRedirectPolicy(init));
+  } catch (error) {
+    throw requestFailed(error);
+  }
+  if (response.status !== 200)
+    throw await responseError(response);
+  return response;
+}
+function withRedirectPolicy(init) {
+  if (!init)
+    return init;
+  const headers = checkedHeaders(init.headers);
+  if (init.redirect !== void 0)
+    return init;
+  if (!NO_REDIRECT_HEADERS.some((name) => headers.has(name)))
+    return init;
+  return { ...init, redirect: "error" };
+}
+function checkedHeaders(init) {
+  try {
+    return new Headers(init);
+  } catch {
+    throw new TypeError("A request header has an invalid name or value");
+  }
+}
+var OTHER_CREDENTIALS = "The request carries other credentials (an Authorization header holding a jwt: the Bearer scheme, or no scheme; or an api key), which the server takes over the signature";
+var URL_CREDENTIALS = "The url carries credentials (user:password@), which fetch does not send: leave them out of the url, and pass a proxy's credentials as an `Authorization: Basic ...` header instead, which the server passes over next to an api key or a signature";
+function refuseUrlCredentials(url) {
+  if (urlHasCredentials(url)) {
+    throw requestFailed(new Error(URL_CREDENTIALS));
+  }
+}
+function authorizationHoldsJwt(value) {
+  if (/[^\t\x20-\x7e]/.test(value))
+    return true;
+  const trimmed = value.trim();
+  const space = trimmed.search(/[\t\n\f\r ]/);
+  if (space < 0)
+    return true;
+  return trimmed.slice(0, space).toLowerCase() === "bearer";
+}
+function carriesOtherCredentials(headers) {
+  return Object.entries(headers).some(([name, value]) => {
+    const lower = name.toLowerCase();
+    return lower === "x-api-key" || lower === "x-api-secret" || lower === "authorization" && authorizationHoldsJwt(value);
+  });
+}
+async function fetchSignedResponse(input, init, sign) {
+  const url = typeof input === "string" ? input : input.href;
+  const method = sentMethod(init.method);
+  const body = init.body ?? void 0;
+  if (body !== void 0 && typeof body !== "string" && !(body instanceof Uint8Array)) {
+    throw requestFailed(new Error("A signed request body has to be a string or bytes, sent exactly as signed"));
+  }
+  let headers;
+  try {
+    headers = headerRecord(init.headers);
+  } catch (error) {
+    throw requestFailed(error);
+  }
+  refuseUrlCredentials(url);
+  if (carriesOtherCredentials(headers)) {
+    throw requestFailed(new Error(OTHER_CREDENTIALS));
+  }
+  let signed = {};
+  const attempt = async () => {
+    try {
+      signed = await sign({ method, url, body });
+    } catch (error) {
+      throw requestFailed(error);
+    }
+    if (carriesOtherCredentials(signed)) {
+      throw requestFailed(new Error(OTHER_CREDENTIALS));
+    }
+    try {
+      return await fetch(url, {
+        ...init,
+        method,
+        body,
+        headers: { ...withoutSignatureHeaders(headers), ...signed },
+        redirect: init.redirect ?? "error",
+        credentials: init.credentials ?? "omit"
+      });
+    } catch (error) {
+      throw requestFailed(error);
+    }
+  };
+  let response = await attempt();
+  if (response.status === 401 && await refusedTimestamp(response)) {
+    try {
+      const warm = await fetch(url, {
+        method: "HEAD",
+        // A proxy doing basic auth lets it through to open the
+        // connection the request takes.
+        headers: headers.authorization !== void 0 ? { authorization: headers.authorization } : void 0,
+        redirect: "error",
+        credentials: init.credentials ?? "omit",
+        signal: init.signal
+      });
+      await warm.arrayBuffer();
+    } catch {
+    }
+    response = await attempt();
+  }
+  if (response.status !== 200) {
+    throw await signedResponseError(response, signed);
+  }
+  return response;
+}
+var NOT_AN_ED25519_SIGNATURE = "X-API-SIGNATURE is not a signature (64 bytes, base64)";
+var HYBRID_SIGNATURE_WITHOUT_KEY = "it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY";
+async function signedResponseError(response, signed) {
+  const refused = await responseError(response);
+  if (refused.status !== 401 || !refused.server)
+    return refused;
+  const hybrid = Object.keys(signed).some((name) => name.toLowerCase() === API_PQ_PUBLIC_KEY_HEADER);
+  const hint = await signatureSchemeHint(refused.result.error, hybrid);
+  if (!hint)
+    return refused;
+  return {
+    ...refused,
+    result: {
+      ...refused.result,
+      trace: [hint, ...refused.result.trace ?? []]
+    }
+  };
+}
+async function signatureSchemeHint(error, hybrid) {
+  if (!hybrid && error.startsWith(POST_QUANTUM_SIGNATURE_REQUIRED)) {
+    let supported;
+    try {
+      supported = await postQuantumSignaturesSupported();
+    } catch {
+    }
+    if (supported === false) {
+      return `This client signed with the Ed25519 key alone: the WebCrypto of this runtime has no ML-DSA-65, which the signature of both keys needs. Send the requests of this key from a runtime which has it (${ML_DSA_RUNTIMES}), where mogh_auth_client signs with both keys by default, or give this client a signing key of its own which is not enrolled (where the server takes those)`;
+    }
+    return 'This client signed with the Ed25519 key alone: its signer is set to (scheme "ed25519"), or its keys have no ML-DSA-65 key. Sign with both keys: keys from signingKeys, and no scheme (or "hybrid")';
+  }
+  if (hybrid && error.startsWith(NOT_AN_ED25519_SIGNATURE)) {
+    if (error.includes(HYBRID_SIGNATURE_WITHOUT_KEY)) {
+      return "The request carried X-API-PQ-PUBLIC-KEY, which didn't reach the server: something in front of it drops the header (eg. a proxy with a limit on header size: the signature headers come to about 7.2 KB)";
+    }
+    return `This client signed with both keys (Ed25519 and ML-DSA-65), which a server before mogh_auth 12 doesn't take: upgrade the server, or sign with the Ed25519 key alone until then (scheme "ed25519", an option of requestSigner and signedRequestHeaders)`;
+  }
+  return void 0;
+}
+async function fetchResponseWithCredential(input, init, credential) {
+  const sign = credentialSigner(credential);
+  if (sign)
+    return await fetchSignedResponse(input, init, sign);
+  let headers;
+  try {
+    headers = headerRecord(credentialHeaders(credential), init.headers);
+  } catch (error) {
+    throw requestFailed(error);
+  }
+  return await fetchResponse(input, {
+    ...init,
+    headers,
+    credentials: init.credentials ?? "include"
+  });
+}
+function headerRecord(...headers) {
+  const record = {};
+  for (const init of headers) {
+    checkedHeaders(init).forEach((value, name) => {
+      record[name] = value;
+    });
+  }
+  return record;
+}
+function sentMethod(method) {
+  const given = method ?? "GET";
+  const upper = given.toUpperCase();
+  return ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(upper) ? upper : given;
+}
+function urlHasCredentials(url) {
+  const page = typeof location !== "undefined" ? String(location.href ?? "") : "";
+  for (const base of [void 0, page, "http://localhost/"]) {
+    try {
+      const parsed = new URL(url, base || void 0);
+      return Boolean(parsed.username || parsed.password);
+    } catch {
+    }
+  }
+  return false;
+}
+async function refusedTimestamp(response) {
+  try {
+    return (await response.clone().text()).includes(SIGNED_AT_ANOTHER_TIME);
+  } catch {
+    return false;
+  }
+}
+function describeError(error) {
+  const messages = [];
+  let current = error;
+  for (let depth = 0; depth < 5 && current != null; depth++) {
+    if (current instanceof Error) {
+      messages.push([current.name, current.message].filter(Boolean).join(": "));
+      current = current.cause;
+    } else {
+      messages.push(String(current));
+      break;
+    }
+  }
+  const filtered = messages.filter(Boolean);
+  return filtered.length ? filtered : ["Unknown error"];
+}
+async function readBody(response) {
+  let text;
+  try {
+    text = await response.text();
+  } catch (error) {
+    return { read: false, error };
+  }
+  try {
+    return { read: true, text, parsed: true, json: JSON.parse(text) };
+  } catch (parseError) {
+    return { read: true, text, parsed: false, parseError };
+  }
+}
+function errorBody(body) {
+  if (!body.read || !body.parsed)
+    return void 0;
+  const { json } = body;
+  if (!json || typeof json !== "object" || Array.isArray(json)) {
+    return void 0;
+  }
+  const { error } = json;
+  return typeof error === "string" ? json : void 0;
+}
+function traceList(trace) {
+  return Array.isArray(trace) ? trace.filter((line) => typeof line === "string") : [];
+}
+function bodySnippet(text) {
+  const snippet = text.replace(/\s+/g, " ").trim();
+  if (!snippet)
+    return [];
+  return [snippet.length > 500 ? snippet.slice(0, 500) + "..." : snippet];
+}
+function statusMessage({ status, statusText }) {
+  return `Request failed with status ${status} ${statusText}`.trim();
+}
+function bodyNotRead(response, error) {
+  return {
+    status: response.status,
+    result: {
+      error: "Failed to get response body",
+      trace: describeError(error)
+    },
+    error
+  };
+}
+
+// node_modules/mogh_auth_client/dist/types.js
+var ExternalLoginKind;
+(function(ExternalLoginKind2) {
+  ExternalLoginKind2["Oidc"] = "Oidc";
+  ExternalLoginKind2["Github"] = "Github";
+  ExternalLoginKind2["Google"] = "Google";
+})(ExternalLoginKind || (ExternalLoginKind = {}));
+var PostQuantumSignatures;
+(function(PostQuantumSignatures2) {
+  PostQuantumSignatures2["Optional"] = "optional";
+  PostQuantumSignatures2["Enrolled"] = "enrolled";
+  PostQuantumSignatures2["Required"] = "required";
+})(PostQuantumSignatures || (PostQuantumSignatures = {}));
+
+// node_modules/jwt-decode/build/esm/index.js
+var InvalidTokenError = class extends Error {
+};
+InvalidTokenError.prototype.name = "InvalidTokenError";
+function b64DecodeUnicode(str) {
+  return decodeURIComponent(atob(str).replace(/(.)/g, (m, p) => {
+    let code = p.charCodeAt(0).toString(16).toUpperCase();
+    if (code.length < 2) {
+      code = "0" + code;
+    }
+    return "%" + code;
+  }));
+}
+function base64UrlDecode2(str) {
+  let output = str.replace(/-/g, "+").replace(/_/g, "/");
+  switch (output.length % 4) {
+    case 0:
+      break;
+    case 2:
+      output += "==";
+      break;
+    case 3:
+      output += "=";
+      break;
+    default:
+      throw new Error("base64 string is not of the correct length");
+  }
+  try {
+    return b64DecodeUnicode(output);
+  } catch (err) {
+    return atob(output);
+  }
+}
+function jwtDecode(token, options) {
+  if (typeof token !== "string") {
+    throw new InvalidTokenError("Invalid token specified: must be a string");
+  }
+  options || (options = {});
+  const pos = options.header === true ? 0 : 1;
+  const part = token.split(".")[pos];
+  if (typeof part !== "string") {
+    throw new InvalidTokenError(`Invalid token specified: missing part #${pos + 1}`);
+  }
+  let decoded;
+  try {
+    decoded = base64UrlDecode2(part);
+  } catch (e) {
+    throw new InvalidTokenError(`Invalid token specified: invalid base64 for part #${pos + 1} (${e.message})`);
+  }
+  try {
+    return JSON.parse(decoded);
+  } catch (e) {
+    throw new InvalidTokenError(`Invalid token specified: invalid json for part #${pos + 1} (${e.message})`);
+  }
+}
+
+// node_modules/mogh_auth_client/dist/tokens.js
+var extractUserIdFromJwt = (jwt) => {
+  return jwtDecode(jwt).sub;
+};
+var LOGIN_TOKENS_KEY = "mogh-auth-tokens-v1";
+function createLoginTokens(options) {
+  const key = options?.key ?? LOGIN_TOKENS_KEY;
+  let storage;
+  let read_failed = false;
+  const read = (from) => {
+    try {
+      const stored = from.getItem(key);
+      read_failed = false;
+      return stored;
+    } catch (error) {
+      if (!read_failed) {
+        console.warn("Failed to read the stored login tokens.", error);
+      }
+      read_failed = true;
+      return void 0;
+    }
+  };
+  let raw = null;
+  let state = { current: void 0, tokens: [] };
+  let selected;
+  let notified_raw = null;
+  const ready = () => {
+    if (storage)
+      return storage;
+    const resolved = resolveStorage(key);
+    raw = read(resolved) ?? null;
+    state = parseLoginTokens(raw);
+    selected = state.current;
+    notified_raw = raw;
+    storage = resolved;
+    return resolved;
+  };
+  const load = () => {
+    if (!storage) {
+      ready();
+      return state;
+    }
+    const stored = read(storage);
+    if (stored !== void 0 && stored !== raw) {
+      raw = stored;
+      state = parseLoginTokens(stored);
+    }
+    return state;
+  };
+  const listeners = /* @__PURE__ */ new Set();
+  const notify = () => {
+    notified_raw = raw;
+    callListeners(listeners);
+  };
+  const save = (next) => {
+    const to = ready();
+    state = next;
+    const json = JSON.stringify(next);
+    try {
+      to.setItem(key, json);
+      raw = json;
+    } catch (error) {
+      console.warn("Failed to store the login tokens, they are lost when the page is closed.", error);
+    }
+    notify();
+  };
+  const onStorage = (event) => {
+    if (event.key !== null && event.key !== key)
+      return;
+    load();
+    if (raw !== notified_raw)
+      notify();
+  };
+  const subscribe = (listener) => {
+    listeners.add(listener);
+    if (listeners.size === 1 && typeof window !== "undefined") {
+      window.addEventListener?.("storage", onStorage);
+    }
+    return () => {
+      if (listeners.delete(listener) && listeners.size === 0 && typeof window !== "undefined") {
+        window.removeEventListener?.("storage", onStorage);
+      }
+    };
+  };
+  const jwt = () => {
+    const { tokens } = load();
+    return selected ? tokens.find((t) => t.user_id === selected)?.jwt ?? "" : "";
+  };
+  const accounts = () => {
+    const { tokens } = load();
+    const current_token = tokens.find((t) => t.user_id === selected);
+    const filtered = tokens.filter((t) => t.user_id !== selected);
+    return current_token ? [current_token, ...filtered] : filtered;
+  };
+  const add_and_change = (jwt2) => {
+    const user_id = extractUserIdFromJwt(jwt2);
+    if (!user_id)
+      return;
+    const filtered = load().tokens.filter((t) => t.user_id !== user_id);
+    filtered.push({ user_id, jwt: jwt2 });
+    filtered.sort((a, b) => a.user_id.localeCompare(b.user_id));
+    selected = user_id;
+    save({
+      current: user_id,
+      tokens: filtered
+    });
+  };
+  const remove = (user_id) => {
+    const { current, tokens } = load();
+    const filtered = tokens.filter((t) => t.user_id !== user_id);
+    if (selected === user_id)
+      selected = filtered[0]?.user_id;
+    let next = current;
+    if (current === user_id) {
+      next = filtered.some((t) => t.user_id === selected) ? selected : filtered[0]?.user_id;
+    }
+    save({
+      current: next,
+      tokens: filtered
+    });
+  };
+  const remove_all = () => {
+    ready();
+    selected = void 0;
+    save({
+      current: void 0,
+      tokens: []
+    });
+  };
+  const change = (to_id) => {
+    const { tokens } = load();
+    selected = to_id;
+    save({
+      current: to_id,
+      tokens
+    });
+  };
+  const refused = /* @__PURE__ */ new Set();
+  const refusal_listeners = /* @__PURE__ */ new Set();
+  const refuse = (jwt2) => {
+    if (!jwt2 || refused.has(jwt2))
+      return;
+    refused.add(jwt2);
+    callListeners(listeners);
+    callListeners(refusal_listeners);
+  };
+  const isRefused = (jwt2) => refused.has(jwt2);
+  const sendableJwt = () => {
+    const current = jwt();
+    return current && !refused.has(current) ? current : "";
+  };
+  const subscribeRefusals = (listener) => {
+    refusal_listeners.add(listener);
+    return () => {
+      refusal_listeners.delete(listener);
+    };
+  };
+  return {
+    jwt,
+    accounts,
+    add_and_change,
+    remove,
+    remove_all,
+    change,
+    subscribe,
+    refuse,
+    isRefused,
+    sendableJwt,
+    subscribeRefusals
+  };
+}
+function callListeners(listeners) {
+  for (const listener of [...listeners]) {
+    try {
+      listener();
+    } catch (error) {
+      console.error("Login tokens listener failed.", error);
+    }
+  }
+}
+var LOGIN_TOKENS = createLoginTokens();
+var memoryStorage;
+var warnedUnavailable = false;
+function resolveStorage(key) {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) {
+      localStorage.getItem(key);
+      return localStorage;
+    }
+  } catch (error) {
+    if (!warnedUnavailable) {
+      warnedUnavailable = true;
+      console.warn("localStorage is unavailable, the login tokens are only kept until the page is closed.", error);
+    }
+  }
+  memoryStorage ??= createMemoryStorage();
+  return memoryStorage;
+}
+function createMemoryStorage() {
+  const items = /* @__PURE__ */ new Map();
+  return {
+    getItem: (key) => items.get(key) ?? null,
+    setItem: (key, value) => {
+      items.set(key, String(value));
+    }
+  };
+}
+function parseLoginTokens(stored) {
+  try {
+    const parsed = stored ? JSON.parse(stored) : void 0;
+    if (parsed && Array.isArray(parsed.tokens)) {
+      return {
+        current: typeof parsed.current === "string" ? parsed.current : void 0,
+        tokens: parsed.tokens.filter((token) => typeof token?.user_id === "string" && typeof token?.jwt === "string")
+      };
+    }
+  } catch (error) {
+    console.warn("Invalid stored login tokens, starting without any.", error);
+  }
+  return { current: void 0, tokens: [] };
+}
+
+// dist/types.js
+var types_exports2 = {};
+__export(types_exports2, {
+  ActionSortBy: () => ActionSortBy,
+  ActionState: () => ActionState,
+  AlerterSortBy: () => AlerterSortBy,
+  BuildSortBy: () => BuildSortBy,
+  BuildState: () => BuildState,
+  BuilderSortBy: () => BuilderSortBy,
+  ClusterVolumePublishStatusStateEnum: () => ClusterVolumePublishStatusStateEnum,
+  ClusterVolumeSpecAccessModeAvailabilityEnum: () => ClusterVolumeSpecAccessModeAvailabilityEnum,
+  ClusterVolumeSpecAccessModeScopeEnum: () => ClusterVolumeSpecAccessModeScopeEnum,
+  ClusterVolumeSpecAccessModeSharingEnum: () => ClusterVolumeSpecAccessModeSharingEnum,
+  ContainerSortBy: () => ContainerSortBy,
+  ContainerStateStatusEnum: () => ContainerStateStatusEnum,
+  ContainerTerminalMode: () => ContainerTerminalMode,
+  DayOfWeek: () => DayOfWeek,
+  DefaultRepoFolder: () => DefaultRepoFolder,
+  DeploymentSortBy: () => DeploymentSortBy,
+  DeploymentState: () => DeploymentState,
+  EndpointPortConfigProtocolEnum: () => EndpointPortConfigProtocolEnum,
+  EndpointPortConfigPublishModeEnum: () => EndpointPortConfigPublishModeEnum,
+  EndpointSpecModeEnum: () => EndpointSpecModeEnum,
+  FileFormat: () => FileFormat,
+  HealthStatusEnum: () => HealthStatusEnum,
+  HostConfigCgroupnsModeEnum: () => HostConfigCgroupnsModeEnum,
+  HostConfigIsolationEnum: () => HostConfigIsolationEnum,
+  IanaTimezone: () => IanaTimezone,
+  ImageManifestSummaryKindEnum: () => ImageManifestSummaryKindEnum,
+  LoginSecondFactor: () => LoginSecondFactor,
+  MaintenanceScheduleType: () => MaintenanceScheduleType,
+  MountBindOptionsPropagationEnum: () => MountBindOptionsPropagationEnum,
+  MountType: () => MountType,
+  NodeReachability: () => NodeReachability,
+  NodeSpecAvailabilityEnum: () => NodeSpecAvailabilityEnum,
+  NodeSpecRoleEnum: () => NodeSpecRoleEnum,
+  NodeState: () => NodeState,
+  Operation: () => Operation,
+  PermissionLevel: () => PermissionLevel,
+  PortTypeEnum: () => PortTypeEnum,
+  ProcedureSortBy: () => ProcedureSortBy,
+  ProcedureState: () => ProcedureState,
+  RepoSortBy: () => RepoSortBy,
+  RepoState: () => RepoState,
+  RepoWebhookAction: () => RepoWebhookAction,
+  ResourceSyncSortBy: () => ResourceSyncSortBy,
+  ResourceSyncState: () => ResourceSyncState,
+  RestartMode: () => RestartMode,
+  RestartPolicyNameEnum: () => RestartPolicyNameEnum,
+  ScheduleFormat: () => ScheduleFormat,
+  ScheduleSortBy: () => ScheduleSortBy,
+  SearchCombinator: () => SearchCombinator,
+  ServerSortBy: () => ServerSortBy,
+  ServerState: () => ServerState,
+  ServiceSpecRollbackConfigFailureActionEnum: () => ServiceSpecRollbackConfigFailureActionEnum,
+  ServiceSpecRollbackConfigOrderEnum: () => ServiceSpecRollbackConfigOrderEnum,
+  ServiceSpecUpdateConfigFailureActionEnum: () => ServiceSpecUpdateConfigFailureActionEnum,
+  ServiceSpecUpdateConfigOrderEnum: () => ServiceSpecUpdateConfigOrderEnum,
+  ServiceUpdateStatusStateEnum: () => ServiceUpdateStatusStateEnum,
+  ServiceUserQueryBehavior: () => ServiceUserQueryBehavior,
+  SeverityLevel: () => SeverityLevel,
+  SpecificPermission: () => SpecificPermission,
+  StackFileRequires: () => StackFileRequires,
+  StackServiceState: () => StackServiceState,
+  StackSortBy: () => StackSortBy,
+  StackState: () => StackState,
+  StackWebhookAction: () => StackWebhookAction,
+  SwarmServiceMode: () => SwarmServiceMode,
+  SwarmSortBy: () => SwarmSortBy,
+  SwarmSpecCaConfigExternalCasProtocolEnum: () => SwarmSpecCaConfigExternalCasProtocolEnum,
+  SwarmState: () => SwarmState,
+  SyncWebhookAction: () => SyncWebhookAction,
+  TagColor: () => TagColor,
+  TagQueryBehavior: () => TagQueryBehavior,
+  TaskSpecContainerSpecIsolationEnum: () => TaskSpecContainerSpecIsolationEnum,
+  TaskSpecContainerSpecPrivilegesAppArmorModeEnum: () => TaskSpecContainerSpecPrivilegesAppArmorModeEnum,
+  TaskSpecContainerSpecPrivilegesSeccompModeEnum: () => TaskSpecContainerSpecPrivilegesSeccompModeEnum,
+  TaskSpecRestartPolicyConditionEnum: () => TaskSpecRestartPolicyConditionEnum,
+  TaskState: () => TaskState,
+  TemplatesQueryBehavior: () => TemplatesQueryBehavior,
+  TerminalRecreateMode: () => TerminalRecreateMode,
+  TerminalSortBy: () => TerminalSortBy,
+  TerminationSignal: () => TerminationSignal,
+  Timelength: () => Timelength,
+  UpdateStatus: () => UpdateStatus,
+  VolumeScopeEnum: () => VolumeScopeEnum
+});
+var PermissionLevel;
+(function(PermissionLevel2) {
+  PermissionLevel2["None"] = "None";
+  PermissionLevel2["Read"] = "Read";
+  PermissionLevel2["Execute"] = "Execute";
+  PermissionLevel2["Write"] = "Write";
+})(PermissionLevel || (PermissionLevel = {}));
+var ScheduleFormat;
+(function(ScheduleFormat2) {
+  ScheduleFormat2["English"] = "English";
+  ScheduleFormat2["Cron"] = "Cron";
+})(ScheduleFormat || (ScheduleFormat = {}));
+var FileFormat;
+(function(FileFormat2) {
+  FileFormat2["KeyValue"] = "key_value";
+  FileFormat2["Toml"] = "toml";
+  FileFormat2["Yaml"] = "yaml";
+  FileFormat2["Json"] = "json";
+})(FileFormat || (FileFormat = {}));
+var ActionState;
+(function(ActionState2) {
+  ActionState2["Running"] = "Running";
+  ActionState2["Ok"] = "Ok";
+  ActionState2["Failed"] = "Failed";
+  ActionState2["Unknown"] = "Unknown";
+})(ActionState || (ActionState = {}));
+var TagQueryBehavior;
+(function(TagQueryBehavior2) {
+  TagQueryBehavior2["All"] = "All";
+  TagQueryBehavior2["Any"] = "Any";
+})(TagQueryBehavior || (TagQueryBehavior = {}));
+var TemplatesQueryBehavior;
+(function(TemplatesQueryBehavior2) {
+  TemplatesQueryBehavior2["Include"] = "Include";
+  TemplatesQueryBehavior2["Exclude"] = "Exclude";
+  TemplatesQueryBehavior2["Only"] = "Only";
+})(TemplatesQueryBehavior || (TemplatesQueryBehavior = {}));
+var MaintenanceScheduleType;
+(function(MaintenanceScheduleType2) {
+  MaintenanceScheduleType2["Daily"] = "Daily";
+  MaintenanceScheduleType2["Weekly"] = "Weekly";
+  MaintenanceScheduleType2["OneTime"] = "OneTime";
+})(MaintenanceScheduleType || (MaintenanceScheduleType = {}));
+var Operation;
+(function(Operation2) {
+  Operation2["None"] = "None";
+  Operation2["CreateSwarm"] = "CreateSwarm";
+  Operation2["UpdateSwarm"] = "UpdateSwarm";
+  Operation2["RenameSwarm"] = "RenameSwarm";
+  Operation2["DeleteSwarm"] = "DeleteSwarm";
+  Operation2["RemoveSwarmNodes"] = "RemoveSwarmNodes";
+  Operation2["UpdateSwarmNode"] = "UpdateSwarmNode";
+  Operation2["RemoveSwarmStacks"] = "RemoveSwarmStacks";
+  Operation2["RemoveSwarmServices"] = "RemoveSwarmServices";
+  Operation2["CreateSwarmConfig"] = "CreateSwarmConfig";
+  Operation2["RotateSwarmConfig"] = "RotateSwarmConfig";
+  Operation2["RemoveSwarmConfigs"] = "RemoveSwarmConfigs";
+  Operation2["CreateSwarmSecret"] = "CreateSwarmSecret";
+  Operation2["RotateSwarmSecret"] = "RotateSwarmSecret";
+  Operation2["RemoveSwarmSecrets"] = "RemoveSwarmSecrets";
+  Operation2["CreateServer"] = "CreateServer";
+  Operation2["UpdateServer"] = "UpdateServer";
+  Operation2["UpdateServerKey"] = "UpdateServerKey";
+  Operation2["DeleteServer"] = "DeleteServer";
+  Operation2["RenameServer"] = "RenameServer";
+  Operation2["StartContainer"] = "StartContainer";
+  Operation2["RestartContainer"] = "RestartContainer";
+  Operation2["PauseContainer"] = "PauseContainer";
+  Operation2["UnpauseContainer"] = "UnpauseContainer";
+  Operation2["StopContainer"] = "StopContainer";
+  Operation2["DestroyContainer"] = "DestroyContainer";
+  Operation2["StartAllContainers"] = "StartAllContainers";
+  Operation2["RestartAllContainers"] = "RestartAllContainers";
+  Operation2["PauseAllContainers"] = "PauseAllContainers";
+  Operation2["UnpauseAllContainers"] = "UnpauseAllContainers";
+  Operation2["StopAllContainers"] = "StopAllContainers";
+  Operation2["PruneContainers"] = "PruneContainers";
+  Operation2["CreateNetwork"] = "CreateNetwork";
+  Operation2["DeleteNetwork"] = "DeleteNetwork";
+  Operation2["PruneNetworks"] = "PruneNetworks";
+  Operation2["DeleteImage"] = "DeleteImage";
+  Operation2["PruneImages"] = "PruneImages";
+  Operation2["DeleteVolume"] = "DeleteVolume";
+  Operation2["PruneVolumes"] = "PruneVolumes";
+  Operation2["PruneDockerBuilders"] = "PruneDockerBuilders";
+  Operation2["PruneBuildx"] = "PruneBuildx";
+  Operation2["PruneSystem"] = "PruneSystem";
+  Operation2["CreateStack"] = "CreateStack";
+  Operation2["UpdateStack"] = "UpdateStack";
+  Operation2["RenameStack"] = "RenameStack";
+  Operation2["DeleteStack"] = "DeleteStack";
+  Operation2["WriteStackContents"] = "WriteStackContents";
+  Operation2["RefreshStackCache"] = "RefreshStackCache";
+  Operation2["PullStack"] = "PullStack";
+  Operation2["DeployStack"] = "DeployStack";
+  Operation2["CancelStackDeploy"] = "CancelStackDeploy";
+  Operation2["StartStack"] = "StartStack";
+  Operation2["RestartStack"] = "RestartStack";
+  Operation2["PauseStack"] = "PauseStack";
+  Operation2["UnpauseStack"] = "UnpauseStack";
+  Operation2["StopStack"] = "StopStack";
+  Operation2["DestroyStack"] = "DestroyStack";
+  Operation2["RunStackService"] = "RunStackService";
+  Operation2["CheckStackForUpdate"] = "CheckStackForUpdate";
+  Operation2["DeployStackService"] = "DeployStackService";
+  Operation2["PullStackService"] = "PullStackService";
+  Operation2["StartStackService"] = "StartStackService";
+  Operation2["RestartStackService"] = "RestartStackService";
+  Operation2["PauseStackService"] = "PauseStackService";
+  Operation2["UnpauseStackService"] = "UnpauseStackService";
+  Operation2["StopStackService"] = "StopStackService";
+  Operation2["DestroyStackService"] = "DestroyStackService";
+  Operation2["CreateDeployment"] = "CreateDeployment";
+  Operation2["UpdateDeployment"] = "UpdateDeployment";
+  Operation2["RenameDeployment"] = "RenameDeployment";
+  Operation2["DeleteDeployment"] = "DeleteDeployment";
+  Operation2["Deploy"] = "Deploy";
+  Operation2["CancelDeploy"] = "CancelDeploy";
+  Operation2["PullDeployment"] = "PullDeployment";
+  Operation2["StartDeployment"] = "StartDeployment";
+  Operation2["RestartDeployment"] = "RestartDeployment";
+  Operation2["PauseDeployment"] = "PauseDeployment";
+  Operation2["UnpauseDeployment"] = "UnpauseDeployment";
+  Operation2["StopDeployment"] = "StopDeployment";
+  Operation2["DestroyDeployment"] = "DestroyDeployment";
+  Operation2["CheckDeploymentForUpdate"] = "CheckDeploymentForUpdate";
+  Operation2["CreateBuild"] = "CreateBuild";
+  Operation2["UpdateBuild"] = "UpdateBuild";
+  Operation2["RenameBuild"] = "RenameBuild";
+  Operation2["DeleteBuild"] = "DeleteBuild";
+  Operation2["RunBuild"] = "RunBuild";
+  Operation2["CancelBuild"] = "CancelBuild";
+  Operation2["WriteDockerfile"] = "WriteDockerfile";
+  Operation2["CreateRepo"] = "CreateRepo";
+  Operation2["UpdateRepo"] = "UpdateRepo";
+  Operation2["RenameRepo"] = "RenameRepo";
+  Operation2["DeleteRepo"] = "DeleteRepo";
+  Operation2["CloneRepo"] = "CloneRepo";
+  Operation2["PullRepo"] = "PullRepo";
+  Operation2["BuildRepo"] = "BuildRepo";
+  Operation2["CancelRepoBuild"] = "CancelRepoBuild";
+  Operation2["CreateProcedure"] = "CreateProcedure";
+  Operation2["UpdateProcedure"] = "UpdateProcedure";
+  Operation2["RenameProcedure"] = "RenameProcedure";
+  Operation2["DeleteProcedure"] = "DeleteProcedure";
+  Operation2["RunProcedure"] = "RunProcedure";
+  Operation2["CancelProcedure"] = "CancelProcedure";
+  Operation2["CreateAction"] = "CreateAction";
+  Operation2["UpdateAction"] = "UpdateAction";
+  Operation2["RenameAction"] = "RenameAction";
+  Operation2["DeleteAction"] = "DeleteAction";
+  Operation2["RunAction"] = "RunAction";
+  Operation2["CancelAction"] = "CancelAction";
+  Operation2["CreateResourceSync"] = "CreateResourceSync";
+  Operation2["UpdateResourceSync"] = "UpdateResourceSync";
+  Operation2["RenameResourceSync"] = "RenameResourceSync";
+  Operation2["DeleteResourceSync"] = "DeleteResourceSync";
+  Operation2["WriteSyncContents"] = "WriteSyncContents";
+  Operation2["CommitSync"] = "CommitSync";
+  Operation2["RunSync"] = "RunSync";
+  Operation2["CreateBuilder"] = "CreateBuilder";
+  Operation2["UpdateBuilder"] = "UpdateBuilder";
+  Operation2["RenameBuilder"] = "RenameBuilder";
+  Operation2["DeleteBuilder"] = "DeleteBuilder";
+  Operation2["CreateAlerter"] = "CreateAlerter";
+  Operation2["UpdateAlerter"] = "UpdateAlerter";
+  Operation2["RenameAlerter"] = "RenameAlerter";
+  Operation2["DeleteAlerter"] = "DeleteAlerter";
+  Operation2["TestAlerter"] = "TestAlerter";
+  Operation2["SendAlert"] = "SendAlert";
+  Operation2["ClearRepoCache"] = "ClearRepoCache";
+  Operation2["BackupCoreDatabase"] = "BackupCoreDatabase";
+  Operation2["GlobalAutoUpdate"] = "GlobalAutoUpdate";
+  Operation2["RotateAllServerKeys"] = "RotateAllServerKeys";
+  Operation2["RotateCoreKeys"] = "RotateCoreKeys";
+  Operation2["RotateEncryptionKey"] = "RotateEncryptionKey";
+  Operation2["CreateVariable"] = "CreateVariable";
+  Operation2["UpdateVariableValue"] = "UpdateVariableValue";
+  Operation2["UpdateVariableIsSecret"] = "UpdateVariableIsSecret";
+  Operation2["DeleteVariable"] = "DeleteVariable";
+  Operation2["CreateGitProviderAccount"] = "CreateGitProviderAccount";
+  Operation2["UpdateGitProviderAccount"] = "UpdateGitProviderAccount";
+  Operation2["DeleteGitProviderAccount"] = "DeleteGitProviderAccount";
+  Operation2["CreateDockerRegistryAccount"] = "CreateDockerRegistryAccount";
+  Operation2["UpdateDockerRegistryAccount"] = "UpdateDockerRegistryAccount";
+  Operation2["DeleteDockerRegistryAccount"] = "DeleteDockerRegistryAccount";
+  Operation2["CreateLoginProvider"] = "CreateLoginProvider";
+  Operation2["UpdateLoginProvider"] = "UpdateLoginProvider";
+  Operation2["DeleteLoginProvider"] = "DeleteLoginProvider";
+  Operation2["CreateTrustedIssuer"] = "CreateTrustedIssuer";
+  Operation2["UpdateTrustedIssuer"] = "UpdateTrustedIssuer";
+  Operation2["DeleteTrustedIssuer"] = "DeleteTrustedIssuer";
+})(Operation || (Operation = {}));
+var UpdateStatus;
+(function(UpdateStatus2) {
+  UpdateStatus2["Queued"] = "Queued";
+  UpdateStatus2["InProgress"] = "InProgress";
+  UpdateStatus2["Complete"] = "Complete";
+})(UpdateStatus || (UpdateStatus = {}));
+var BuildState;
+(function(BuildState2) {
+  BuildState2["Building"] = "Building";
+  BuildState2["Ok"] = "Ok";
+  BuildState2["Failed"] = "Failed";
+  BuildState2["Unknown"] = "Unknown";
+})(BuildState || (BuildState = {}));
+var RestartMode;
+(function(RestartMode2) {
+  RestartMode2["NoRestart"] = "no";
+  RestartMode2["OnFailure"] = "on-failure";
+  RestartMode2["Always"] = "always";
+  RestartMode2["UnlessStopped"] = "unless-stopped";
+})(RestartMode || (RestartMode = {}));
+var TerminationSignal;
+(function(TerminationSignal2) {
+  TerminationSignal2["SigHup"] = "SIGHUP";
+  TerminationSignal2["SigInt"] = "SIGINT";
+  TerminationSignal2["SigQuit"] = "SIGQUIT";
+  TerminationSignal2["SigTerm"] = "SIGTERM";
+})(TerminationSignal || (TerminationSignal = {}));
+var DeploymentState;
+(function(DeploymentState2) {
+  DeploymentState2["Deploying"] = "deploying";
+  DeploymentState2["Running"] = "running";
+  DeploymentState2["Created"] = "created";
+  DeploymentState2["Restarting"] = "restarting";
+  DeploymentState2["Stopping"] = "stopping";
+  DeploymentState2["Removing"] = "removing";
+  DeploymentState2["Paused"] = "paused";
+  DeploymentState2["Exited"] = "exited";
+  DeploymentState2["Dead"] = "dead";
+  DeploymentState2["Unhealthy"] = "unhealthy";
+  DeploymentState2["NotDeployed"] = "not_deployed";
+  DeploymentState2["Unknown"] = "unknown";
+})(DeploymentState || (DeploymentState = {}));
+var SeverityLevel;
+(function(SeverityLevel2) {
+  SeverityLevel2["Ok"] = "OK";
+  SeverityLevel2["Warning"] = "WARNING";
+  SeverityLevel2["Critical"] = "CRITICAL";
+})(SeverityLevel || (SeverityLevel = {}));
+var Timelength;
+(function(Timelength2) {
+  Timelength2["OneSecond"] = "1-sec";
+  Timelength2["TwoSeconds"] = "2-sec";
+  Timelength2["ThreeSeconds"] = "3-sec";
+  Timelength2["FiveSeconds"] = "5-sec";
+  Timelength2["TenSeconds"] = "10-sec";
+  Timelength2["FifteenSeconds"] = "15-sec";
+  Timelength2["ThirtySeconds"] = "30-sec";
+  Timelength2["OneMinute"] = "1-min";
+  Timelength2["TwoMinutes"] = "2-min";
+  Timelength2["ThreeMinutes"] = "3-min";
+  Timelength2["FiveMinutes"] = "5-min";
+  Timelength2["TenMinutes"] = "10-min";
+  Timelength2["FifteenMinutes"] = "15-min";
+  Timelength2["ThirtyMinutes"] = "30-min";
+  Timelength2["OneHour"] = "1-hr";
+  Timelength2["TwoHours"] = "2-hr";
+  Timelength2["ThreeHours"] = "3-hr";
+  Timelength2["SixHours"] = "6-hr";
+  Timelength2["EightHours"] = "8-hr";
+  Timelength2["TwelveHours"] = "12-hr";
+  Timelength2["OneDay"] = "1-day";
+  Timelength2["TwoDays"] = "2-day";
+  Timelength2["ThreeDays"] = "3-day";
+  Timelength2["OneWeek"] = "1-wk";
+  Timelength2["TwoWeeks"] = "2-wk";
+  Timelength2["ThirtyDays"] = "30-day";
+})(Timelength || (Timelength = {}));
+var StackFileRequires;
+(function(StackFileRequires2) {
+  StackFileRequires2["Redeploy"] = "Redeploy";
+  StackFileRequires2["Restart"] = "Restart";
+  StackFileRequires2["None"] = "None";
+})(StackFileRequires || (StackFileRequires = {}));
+var TagColor;
+(function(TagColor2) {
+  TagColor2["LightSlate"] = "LightSlate";
+  TagColor2["Slate"] = "Slate";
+  TagColor2["DarkSlate"] = "DarkSlate";
+  TagColor2["LightRed"] = "LightRed";
+  TagColor2["Red"] = "Red";
+  TagColor2["DarkRed"] = "DarkRed";
+  TagColor2["LightOrange"] = "LightOrange";
+  TagColor2["Orange"] = "Orange";
+  TagColor2["DarkOrange"] = "DarkOrange";
+  TagColor2["LightAmber"] = "LightAmber";
+  TagColor2["Amber"] = "Amber";
+  TagColor2["DarkAmber"] = "DarkAmber";
+  TagColor2["LightYellow"] = "LightYellow";
+  TagColor2["Yellow"] = "Yellow";
+  TagColor2["DarkYellow"] = "DarkYellow";
+  TagColor2["LightLime"] = "LightLime";
+  TagColor2["Lime"] = "Lime";
+  TagColor2["DarkLime"] = "DarkLime";
+  TagColor2["LightGreen"] = "LightGreen";
+  TagColor2["Green"] = "Green";
+  TagColor2["DarkGreen"] = "DarkGreen";
+  TagColor2["LightEmerald"] = "LightEmerald";
+  TagColor2["Emerald"] = "Emerald";
+  TagColor2["DarkEmerald"] = "DarkEmerald";
+  TagColor2["LightTeal"] = "LightTeal";
+  TagColor2["Teal"] = "Teal";
+  TagColor2["DarkTeal"] = "DarkTeal";
+  TagColor2["LightCyan"] = "LightCyan";
+  TagColor2["Cyan"] = "Cyan";
+  TagColor2["DarkCyan"] = "DarkCyan";
+  TagColor2["LightSky"] = "LightSky";
+  TagColor2["Sky"] = "Sky";
+  TagColor2["DarkSky"] = "DarkSky";
+  TagColor2["LightBlue"] = "LightBlue";
+  TagColor2["Blue"] = "Blue";
+  TagColor2["DarkBlue"] = "DarkBlue";
+  TagColor2["LightIndigo"] = "LightIndigo";
+  TagColor2["Indigo"] = "Indigo";
+  TagColor2["DarkIndigo"] = "DarkIndigo";
+  TagColor2["LightViolet"] = "LightViolet";
+  TagColor2["Violet"] = "Violet";
+  TagColor2["DarkViolet"] = "DarkViolet";
+  TagColor2["LightPurple"] = "LightPurple";
+  TagColor2["Purple"] = "Purple";
+  TagColor2["DarkPurple"] = "DarkPurple";
+  TagColor2["LightFuchsia"] = "LightFuchsia";
+  TagColor2["Fuchsia"] = "Fuchsia";
+  TagColor2["DarkFuchsia"] = "DarkFuchsia";
+  TagColor2["LightPink"] = "LightPink";
+  TagColor2["Pink"] = "Pink";
+  TagColor2["DarkPink"] = "DarkPink";
+  TagColor2["LightRose"] = "LightRose";
+  TagColor2["Rose"] = "Rose";
+  TagColor2["DarkRose"] = "DarkRose";
+})(TagColor || (TagColor = {}));
+var ContainerStateStatusEnum;
+(function(ContainerStateStatusEnum2) {
+  ContainerStateStatusEnum2["Running"] = "running";
+  ContainerStateStatusEnum2["Created"] = "created";
+  ContainerStateStatusEnum2["Restarting"] = "restarting";
+  ContainerStateStatusEnum2["Stopping"] = "stopping";
+  ContainerStateStatusEnum2["Removing"] = "removing";
+  ContainerStateStatusEnum2["Paused"] = "paused";
+  ContainerStateStatusEnum2["Exited"] = "exited";
+  ContainerStateStatusEnum2["Dead"] = "dead";
+  ContainerStateStatusEnum2["Empty"] = "";
+})(ContainerStateStatusEnum || (ContainerStateStatusEnum = {}));
+var HealthStatusEnum;
+(function(HealthStatusEnum2) {
+  HealthStatusEnum2["Empty"] = "";
+  HealthStatusEnum2["None"] = "none";
+  HealthStatusEnum2["Starting"] = "starting";
+  HealthStatusEnum2["Healthy"] = "healthy";
+  HealthStatusEnum2["Unhealthy"] = "unhealthy";
+})(HealthStatusEnum || (HealthStatusEnum = {}));
+var RestartPolicyNameEnum;
+(function(RestartPolicyNameEnum2) {
+  RestartPolicyNameEnum2["Empty"] = "";
+  RestartPolicyNameEnum2["No"] = "no";
+  RestartPolicyNameEnum2["Always"] = "always";
+  RestartPolicyNameEnum2["UnlessStopped"] = "unless-stopped";
+  RestartPolicyNameEnum2["OnFailure"] = "on-failure";
+})(RestartPolicyNameEnum || (RestartPolicyNameEnum = {}));
+var MountType;
+(function(MountType2) {
+  MountType2["Bind"] = "bind";
+  MountType2["Volume"] = "volume";
+  MountType2["Image"] = "image";
+  MountType2["Tmpfs"] = "tmpfs";
+  MountType2["Npipe"] = "npipe";
+  MountType2["Cluster"] = "cluster";
+})(MountType || (MountType = {}));
+var MountBindOptionsPropagationEnum;
+(function(MountBindOptionsPropagationEnum2) {
+  MountBindOptionsPropagationEnum2["Empty"] = "";
+  MountBindOptionsPropagationEnum2["Private"] = "private";
+  MountBindOptionsPropagationEnum2["Rprivate"] = "rprivate";
+  MountBindOptionsPropagationEnum2["Shared"] = "shared";
+  MountBindOptionsPropagationEnum2["Rshared"] = "rshared";
+  MountBindOptionsPropagationEnum2["Slave"] = "slave";
+  MountBindOptionsPropagationEnum2["Rslave"] = "rslave";
+})(MountBindOptionsPropagationEnum || (MountBindOptionsPropagationEnum = {}));
+var HostConfigCgroupnsModeEnum;
+(function(HostConfigCgroupnsModeEnum2) {
+  HostConfigCgroupnsModeEnum2["Empty"] = "";
+  HostConfigCgroupnsModeEnum2["Private"] = "private";
+  HostConfigCgroupnsModeEnum2["Host"] = "host";
+})(HostConfigCgroupnsModeEnum || (HostConfigCgroupnsModeEnum = {}));
+var HostConfigIsolationEnum;
+(function(HostConfigIsolationEnum2) {
+  HostConfigIsolationEnum2["Empty"] = "";
+  HostConfigIsolationEnum2["Default"] = "default";
+  HostConfigIsolationEnum2["Process"] = "process";
+  HostConfigIsolationEnum2["Hyperv"] = "hyperv";
+})(HostConfigIsolationEnum || (HostConfigIsolationEnum = {}));
+var SwarmServiceMode;
+(function(SwarmServiceMode2) {
+  SwarmServiceMode2["Replicated"] = "Replicated";
+  SwarmServiceMode2["Global"] = "Global";
+  SwarmServiceMode2["ReplicatedJob"] = "ReplicatedJob";
+  SwarmServiceMode2["GlobalJob"] = "GlobalJob";
+})(SwarmServiceMode || (SwarmServiceMode = {}));
+var SwarmState;
+(function(SwarmState2) {
+  SwarmState2["Healthy"] = "Healthy";
+  SwarmState2["Unhealthy"] = "Unhealthy";
+  SwarmState2["Down"] = "Down";
+  SwarmState2["Unknown"] = "Unknown";
+})(SwarmState || (SwarmState = {}));
+var TaskSpecContainerSpecPrivilegesSeccompModeEnum;
+(function(TaskSpecContainerSpecPrivilegesSeccompModeEnum2) {
+  TaskSpecContainerSpecPrivilegesSeccompModeEnum2["EMPTY"] = "";
+  TaskSpecContainerSpecPrivilegesSeccompModeEnum2["DEFAULT"] = "default";
+  TaskSpecContainerSpecPrivilegesSeccompModeEnum2["UNCONFINED"] = "unconfined";
+  TaskSpecContainerSpecPrivilegesSeccompModeEnum2["CUSTOM"] = "custom";
+})(TaskSpecContainerSpecPrivilegesSeccompModeEnum || (TaskSpecContainerSpecPrivilegesSeccompModeEnum = {}));
+var TaskSpecContainerSpecPrivilegesAppArmorModeEnum;
+(function(TaskSpecContainerSpecPrivilegesAppArmorModeEnum2) {
+  TaskSpecContainerSpecPrivilegesAppArmorModeEnum2["EMPTY"] = "";
+  TaskSpecContainerSpecPrivilegesAppArmorModeEnum2["DEFAULT"] = "default";
+  TaskSpecContainerSpecPrivilegesAppArmorModeEnum2["DISABLED"] = "disabled";
+})(TaskSpecContainerSpecPrivilegesAppArmorModeEnum || (TaskSpecContainerSpecPrivilegesAppArmorModeEnum = {}));
+var TaskSpecContainerSpecIsolationEnum;
+(function(TaskSpecContainerSpecIsolationEnum2) {
+  TaskSpecContainerSpecIsolationEnum2["DEFAULT"] = "default";
+  TaskSpecContainerSpecIsolationEnum2["PROCESS"] = "process";
+  TaskSpecContainerSpecIsolationEnum2["HYPERV"] = "hyperv";
+  TaskSpecContainerSpecIsolationEnum2["EMPTY"] = "";
+})(TaskSpecContainerSpecIsolationEnum || (TaskSpecContainerSpecIsolationEnum = {}));
+var TaskSpecRestartPolicyConditionEnum;
+(function(TaskSpecRestartPolicyConditionEnum2) {
+  TaskSpecRestartPolicyConditionEnum2["EMPTY"] = "";
+  TaskSpecRestartPolicyConditionEnum2["NONE"] = "none";
+  TaskSpecRestartPolicyConditionEnum2["ON_FAILURE"] = "on-failure";
+  TaskSpecRestartPolicyConditionEnum2["ANY"] = "any";
+})(TaskSpecRestartPolicyConditionEnum || (TaskSpecRestartPolicyConditionEnum = {}));
+var ServiceSpecUpdateConfigFailureActionEnum;
+(function(ServiceSpecUpdateConfigFailureActionEnum2) {
+  ServiceSpecUpdateConfigFailureActionEnum2["EMPTY"] = "";
+  ServiceSpecUpdateConfigFailureActionEnum2["CONTINUE"] = "continue";
+  ServiceSpecUpdateConfigFailureActionEnum2["PAUSE"] = "pause";
+  ServiceSpecUpdateConfigFailureActionEnum2["ROLLBACK"] = "rollback";
+})(ServiceSpecUpdateConfigFailureActionEnum || (ServiceSpecUpdateConfigFailureActionEnum = {}));
+var ServiceSpecUpdateConfigOrderEnum;
+(function(ServiceSpecUpdateConfigOrderEnum2) {
+  ServiceSpecUpdateConfigOrderEnum2["EMPTY"] = "";
+  ServiceSpecUpdateConfigOrderEnum2["STOP_FIRST"] = "stop-first";
+  ServiceSpecUpdateConfigOrderEnum2["START_FIRST"] = "start-first";
+})(ServiceSpecUpdateConfigOrderEnum || (ServiceSpecUpdateConfigOrderEnum = {}));
+var ServiceSpecRollbackConfigFailureActionEnum;
+(function(ServiceSpecRollbackConfigFailureActionEnum2) {
+  ServiceSpecRollbackConfigFailureActionEnum2["EMPTY"] = "";
+  ServiceSpecRollbackConfigFailureActionEnum2["CONTINUE"] = "continue";
+  ServiceSpecRollbackConfigFailureActionEnum2["PAUSE"] = "pause";
+})(ServiceSpecRollbackConfigFailureActionEnum || (ServiceSpecRollbackConfigFailureActionEnum = {}));
+var ServiceSpecRollbackConfigOrderEnum;
+(function(ServiceSpecRollbackConfigOrderEnum2) {
+  ServiceSpecRollbackConfigOrderEnum2["EMPTY"] = "";
+  ServiceSpecRollbackConfigOrderEnum2["STOP_FIRST"] = "stop-first";
+  ServiceSpecRollbackConfigOrderEnum2["START_FIRST"] = "start-first";
+})(ServiceSpecRollbackConfigOrderEnum || (ServiceSpecRollbackConfigOrderEnum = {}));
+var EndpointSpecModeEnum;
+(function(EndpointSpecModeEnum2) {
+  EndpointSpecModeEnum2["EMPTY"] = "";
+  EndpointSpecModeEnum2["VIP"] = "vip";
+  EndpointSpecModeEnum2["DNSRR"] = "dnsrr";
+})(EndpointSpecModeEnum || (EndpointSpecModeEnum = {}));
+var EndpointPortConfigProtocolEnum;
+(function(EndpointPortConfigProtocolEnum2) {
+  EndpointPortConfigProtocolEnum2["EMPTY"] = "";
+  EndpointPortConfigProtocolEnum2["TCP"] = "tcp";
+  EndpointPortConfigProtocolEnum2["UDP"] = "udp";
+  EndpointPortConfigProtocolEnum2["SCTP"] = "sctp";
+})(EndpointPortConfigProtocolEnum || (EndpointPortConfigProtocolEnum = {}));
+var EndpointPortConfigPublishModeEnum;
+(function(EndpointPortConfigPublishModeEnum2) {
+  EndpointPortConfigPublishModeEnum2["EMPTY"] = "";
+  EndpointPortConfigPublishModeEnum2["INGRESS"] = "ingress";
+  EndpointPortConfigPublishModeEnum2["HOST"] = "host";
+})(EndpointPortConfigPublishModeEnum || (EndpointPortConfigPublishModeEnum = {}));
+var ServiceUpdateStatusStateEnum;
+(function(ServiceUpdateStatusStateEnum2) {
+  ServiceUpdateStatusStateEnum2["EMPTY"] = "";
+  ServiceUpdateStatusStateEnum2["UPDATING"] = "updating";
+  ServiceUpdateStatusStateEnum2["PAUSED"] = "paused";
+  ServiceUpdateStatusStateEnum2["COMPLETED"] = "completed";
+  ServiceUpdateStatusStateEnum2["ROLLBACK_STARTED"] = "rollback_started";
+  ServiceUpdateStatusStateEnum2["ROLLBACK_PAUSED"] = "rollback_paused";
+  ServiceUpdateStatusStateEnum2["ROLLBACK_COMPLETED"] = "rollback_completed";
+})(ServiceUpdateStatusStateEnum || (ServiceUpdateStatusStateEnum = {}));
+var ImageManifestSummaryKindEnum;
+(function(ImageManifestSummaryKindEnum2) {
+  ImageManifestSummaryKindEnum2["Empty"] = "";
+  ImageManifestSummaryKindEnum2["Image"] = "image";
+  ImageManifestSummaryKindEnum2["Attestation"] = "attestation";
+  ImageManifestSummaryKindEnum2["Unknown"] = "unknown";
+})(ImageManifestSummaryKindEnum || (ImageManifestSummaryKindEnum = {}));
+var TaskState;
+(function(TaskState2) {
+  TaskState2["NEW"] = "new";
+  TaskState2["ALLOCATED"] = "allocated";
+  TaskState2["PENDING"] = "pending";
+  TaskState2["ASSIGNED"] = "assigned";
+  TaskState2["ACCEPTED"] = "accepted";
+  TaskState2["PREPARING"] = "preparing";
+  TaskState2["READY"] = "ready";
+  TaskState2["STARTING"] = "starting";
+  TaskState2["RUNNING"] = "running";
+  TaskState2["COMPLETE"] = "complete";
+  TaskState2["SHUTDOWN"] = "shutdown";
+  TaskState2["FAILED"] = "failed";
+  TaskState2["REJECTED"] = "rejected";
+  TaskState2["REMOVE"] = "remove";
+  TaskState2["ORPHANED"] = "orphaned";
+})(TaskState || (TaskState = {}));
+var NodeSpecRoleEnum;
+(function(NodeSpecRoleEnum2) {
+  NodeSpecRoleEnum2["EMPTY"] = "";
+  NodeSpecRoleEnum2["WORKER"] = "worker";
+  NodeSpecRoleEnum2["MANAGER"] = "manager";
+})(NodeSpecRoleEnum || (NodeSpecRoleEnum = {}));
+var NodeSpecAvailabilityEnum;
+(function(NodeSpecAvailabilityEnum2) {
+  NodeSpecAvailabilityEnum2["EMPTY"] = "";
+  NodeSpecAvailabilityEnum2["ACTIVE"] = "active";
+  NodeSpecAvailabilityEnum2["PAUSE"] = "pause";
+  NodeSpecAvailabilityEnum2["DRAIN"] = "drain";
+})(NodeSpecAvailabilityEnum || (NodeSpecAvailabilityEnum = {}));
+var NodeState;
+(function(NodeState2) {
+  NodeState2["UNKNOWN"] = "unknown";
+  NodeState2["DOWN"] = "down";
+  NodeState2["READY"] = "ready";
+  NodeState2["DISCONNECTED"] = "disconnected";
+})(NodeState || (NodeState = {}));
+var NodeReachability;
+(function(NodeReachability2) {
+  NodeReachability2["UNKNOWN"] = "unknown";
+  NodeReachability2["UNREACHABLE"] = "unreachable";
+  NodeReachability2["REACHABLE"] = "reachable";
+})(NodeReachability || (NodeReachability = {}));
+var SwarmSpecCaConfigExternalCasProtocolEnum;
+(function(SwarmSpecCaConfigExternalCasProtocolEnum2) {
+  SwarmSpecCaConfigExternalCasProtocolEnum2["EMPTY"] = "";
+  SwarmSpecCaConfigExternalCasProtocolEnum2["CFSSL"] = "cfssl";
+})(SwarmSpecCaConfigExternalCasProtocolEnum || (SwarmSpecCaConfigExternalCasProtocolEnum = {}));
+var VolumeScopeEnum;
+(function(VolumeScopeEnum2) {
+  VolumeScopeEnum2["Empty"] = "";
+  VolumeScopeEnum2["Local"] = "local";
+  VolumeScopeEnum2["Global"] = "global";
+})(VolumeScopeEnum || (VolumeScopeEnum = {}));
+var ClusterVolumeSpecAccessModeScopeEnum;
+(function(ClusterVolumeSpecAccessModeScopeEnum2) {
+  ClusterVolumeSpecAccessModeScopeEnum2["Empty"] = "";
+  ClusterVolumeSpecAccessModeScopeEnum2["Single"] = "single";
+  ClusterVolumeSpecAccessModeScopeEnum2["Multi"] = "multi";
+})(ClusterVolumeSpecAccessModeScopeEnum || (ClusterVolumeSpecAccessModeScopeEnum = {}));
+var ClusterVolumeSpecAccessModeSharingEnum;
+(function(ClusterVolumeSpecAccessModeSharingEnum2) {
+  ClusterVolumeSpecAccessModeSharingEnum2["Empty"] = "";
+  ClusterVolumeSpecAccessModeSharingEnum2["None"] = "none";
+  ClusterVolumeSpecAccessModeSharingEnum2["Readonly"] = "readonly";
+  ClusterVolumeSpecAccessModeSharingEnum2["Onewriter"] = "onewriter";
+  ClusterVolumeSpecAccessModeSharingEnum2["All"] = "all";
+})(ClusterVolumeSpecAccessModeSharingEnum || (ClusterVolumeSpecAccessModeSharingEnum = {}));
+var ClusterVolumeSpecAccessModeAvailabilityEnum;
+(function(ClusterVolumeSpecAccessModeAvailabilityEnum2) {
+  ClusterVolumeSpecAccessModeAvailabilityEnum2["Empty"] = "";
+  ClusterVolumeSpecAccessModeAvailabilityEnum2["Active"] = "active";
+  ClusterVolumeSpecAccessModeAvailabilityEnum2["Pause"] = "pause";
+  ClusterVolumeSpecAccessModeAvailabilityEnum2["Drain"] = "drain";
+})(ClusterVolumeSpecAccessModeAvailabilityEnum || (ClusterVolumeSpecAccessModeAvailabilityEnum = {}));
+var ClusterVolumePublishStatusStateEnum;
+(function(ClusterVolumePublishStatusStateEnum2) {
+  ClusterVolumePublishStatusStateEnum2["Empty"] = "";
+  ClusterVolumePublishStatusStateEnum2["PendingPublish"] = "pending-publish";
+  ClusterVolumePublishStatusStateEnum2["Published"] = "published";
+  ClusterVolumePublishStatusStateEnum2["PendingNodeUnpublish"] = "pending-node-unpublish";
+  ClusterVolumePublishStatusStateEnum2["PendingControllerUnpublish"] = "pending-controller-unpublish";
+})(ClusterVolumePublishStatusStateEnum || (ClusterVolumePublishStatusStateEnum = {}));
+var PortTypeEnum;
+(function(PortTypeEnum2) {
+  PortTypeEnum2["EMPTY"] = "";
+  PortTypeEnum2["TCP"] = "tcp";
+  PortTypeEnum2["UDP"] = "udp";
+  PortTypeEnum2["SCTP"] = "sctp";
+})(PortTypeEnum || (PortTypeEnum = {}));
+var StackServiceState;
+(function(StackServiceState2) {
+  StackServiceState2["Healthy"] = "Healthy";
+  StackServiceState2["Unhealthy"] = "Unhealthy";
+  StackServiceState2["Down"] = "Down";
+  StackServiceState2["Running"] = "Running";
+  StackServiceState2["Created"] = "Created";
+  StackServiceState2["Paused"] = "Paused";
+  StackServiceState2["Restarting"] = "Restarting";
+  StackServiceState2["Exited"] = "Exited";
+  StackServiceState2["Stopping"] = "Stopping";
+  StackServiceState2["Removing"] = "Removing";
+  StackServiceState2["Dead"] = "Dead";
+  StackServiceState2["Unknown"] = "Unknown";
+})(StackServiceState || (StackServiceState = {}));
+var ProcedureState;
+(function(ProcedureState2) {
+  ProcedureState2["Running"] = "Running";
+  ProcedureState2["Ok"] = "Ok";
+  ProcedureState2["Failed"] = "Failed";
+  ProcedureState2["Unknown"] = "Unknown";
+})(ProcedureState || (ProcedureState = {}));
+var RepoState;
+(function(RepoState2) {
+  RepoState2["Cloning"] = "Cloning";
+  RepoState2["Pulling"] = "Pulling";
+  RepoState2["Building"] = "Building";
+  RepoState2["Ok"] = "Ok";
+  RepoState2["Failed"] = "Failed";
+  RepoState2["Unknown"] = "Unknown";
+})(RepoState || (RepoState = {}));
+var ResourceSyncState;
+(function(ResourceSyncState2) {
+  ResourceSyncState2["Syncing"] = "Syncing";
+  ResourceSyncState2["Pending"] = "Pending";
+  ResourceSyncState2["Ok"] = "Ok";
+  ResourceSyncState2["Failed"] = "Failed";
+  ResourceSyncState2["Unknown"] = "Unknown";
+})(ResourceSyncState || (ResourceSyncState = {}));
+var ServerState;
+(function(ServerState2) {
+  ServerState2["Ok"] = "Ok";
+  ServerState2["NotOk"] = "NotOk";
+  ServerState2["Disabled"] = "Disabled";
+})(ServerState || (ServerState = {}));
+var StackState;
+(function(StackState2) {
+  StackState2["Deploying"] = "deploying";
+  StackState2["Running"] = "running";
+  StackState2["Paused"] = "paused";
+  StackState2["Stopped"] = "stopped";
+  StackState2["Created"] = "created";
+  StackState2["Restarting"] = "restarting";
+  StackState2["Dead"] = "dead";
+  StackState2["Removing"] = "removing";
+  StackState2["Unhealthy"] = "unhealthy";
+  StackState2["Down"] = "down";
+  StackState2["Unknown"] = "unknown";
+})(StackState || (StackState = {}));
+var TerminalRecreateMode;
+(function(TerminalRecreateMode2) {
+  TerminalRecreateMode2["Never"] = "Never";
+  TerminalRecreateMode2["Always"] = "Always";
+  TerminalRecreateMode2["DifferentCommand"] = "DifferentCommand";
+})(TerminalRecreateMode || (TerminalRecreateMode = {}));
+var ContainerTerminalMode;
+(function(ContainerTerminalMode2) {
+  ContainerTerminalMode2["Exec"] = "exec";
+  ContainerTerminalMode2["Attach"] = "attach";
+})(ContainerTerminalMode || (ContainerTerminalMode = {}));
+var ActionSortBy;
+(function(ActionSortBy2) {
+  ActionSortBy2["Name"] = "Name";
+  ActionSortBy2["State"] = "State";
+  ActionSortBy2["NextRun"] = "NextRun";
+})(ActionSortBy || (ActionSortBy = {}));
+var AlerterSortBy;
+(function(AlerterSortBy2) {
+  AlerterSortBy2["Name"] = "Name";
+  AlerterSortBy2["Type"] = "Type";
+  AlerterSortBy2["Enabled"] = "Enabled";
+})(AlerterSortBy || (AlerterSortBy = {}));
+var ContainerSortBy;
+(function(ContainerSortBy2) {
+  ContainerSortBy2["Name"] = "Name";
+  ContainerSortBy2["Server"] = "Server";
+  ContainerSortBy2["State"] = "State";
+  ContainerSortBy2["Image"] = "Image";
+  ContainerSortBy2["Networks"] = "Networks";
+  ContainerSortBy2["Ports"] = "Ports";
+  ContainerSortBy2["Volumes"] = "Volumes";
+})(ContainerSortBy || (ContainerSortBy = {}));
+var BuilderSortBy;
+(function(BuilderSortBy2) {
+  BuilderSortBy2["Name"] = "Name";
+  BuilderSortBy2["Provider"] = "Provider";
+  BuilderSortBy2["InstanceType"] = "InstanceType";
+})(BuilderSortBy || (BuilderSortBy = {}));
+var BuildSortBy;
+(function(BuildSortBy2) {
+  BuildSortBy2["Name"] = "Name";
+  BuildSortBy2["Source"] = "Source";
+  BuildSortBy2["State"] = "State";
+})(BuildSortBy || (BuildSortBy = {}));
+var DeploymentSortBy;
+(function(DeploymentSortBy2) {
+  DeploymentSortBy2["Name"] = "Name";
+  DeploymentSortBy2["Image"] = "Image";
+  DeploymentSortBy2["Host"] = "Host";
+  DeploymentSortBy2["State"] = "State";
+})(DeploymentSortBy || (DeploymentSortBy = {}));
+var LoginSecondFactor;
+(function(LoginSecondFactor2) {
+  LoginSecondFactor2["Passkey"] = "Passkey";
+  LoginSecondFactor2["Totp"] = "Totp";
+  LoginSecondFactor2["TotpRecovery"] = "TotpRecovery";
+})(LoginSecondFactor || (LoginSecondFactor = {}));
+var ProcedureSortBy;
+(function(ProcedureSortBy2) {
+  ProcedureSortBy2["Name"] = "Name";
+  ProcedureSortBy2["State"] = "State";
+  ProcedureSortBy2["NextRun"] = "NextRun";
+})(ProcedureSortBy || (ProcedureSortBy = {}));
+var RepoSortBy;
+(function(RepoSortBy2) {
+  RepoSortBy2["Name"] = "Name";
+  RepoSortBy2["Repo"] = "Repo";
+  RepoSortBy2["Branch"] = "Branch";
+  RepoSortBy2["State"] = "State";
+})(RepoSortBy || (RepoSortBy = {}));
+var ResourceSyncSortBy;
+(function(ResourceSyncSortBy2) {
+  ResourceSyncSortBy2["Name"] = "Name";
+  ResourceSyncSortBy2["Source"] = "Source";
+  ResourceSyncSortBy2["Branch"] = "Branch";
+  ResourceSyncSortBy2["State"] = "State";
+})(ResourceSyncSortBy || (ResourceSyncSortBy = {}));
+var ScheduleSortBy;
+(function(ScheduleSortBy2) {
+  ScheduleSortBy2["Name"] = "Name";
+  ScheduleSortBy2["Schedule"] = "Schedule";
+  ScheduleSortBy2["NextRun"] = "NextRun";
+  ScheduleSortBy2["Enabled"] = "Enabled";
+})(ScheduleSortBy || (ScheduleSortBy = {}));
+var ServerSortBy;
+(function(ServerSortBy2) {
+  ServerSortBy2["Name"] = "Name";
+  ServerSortBy2["Region"] = "Region";
+  ServerSortBy2["Version"] = "Version";
+  ServerSortBy2["State"] = "State";
+  ServerSortBy2["Cpu"] = "Cpu";
+  ServerSortBy2["Memory"] = "Memory";
+  ServerSortBy2["Disk"] = "Disk";
+  ServerSortBy2["LoadAverage"] = "LoadAverage";
+  ServerSortBy2["Network"] = "Network";
+})(ServerSortBy || (ServerSortBy = {}));
+var StackSortBy;
+(function(StackSortBy2) {
+  StackSortBy2["Name"] = "Name";
+  StackSortBy2["Source"] = "Source";
+  StackSortBy2["Host"] = "Host";
+  StackSortBy2["State"] = "State";
+})(StackSortBy || (StackSortBy = {}));
+var SwarmSortBy;
+(function(SwarmSortBy2) {
+  SwarmSortBy2["Name"] = "Name";
+  SwarmSortBy2["State"] = "State";
+})(SwarmSortBy || (SwarmSortBy = {}));
+var TerminalSortBy;
+(function(TerminalSortBy2) {
+  TerminalSortBy2["Name"] = "Name";
+  TerminalSortBy2["Target"] = "Target";
+  TerminalSortBy2["Command"] = "Command";
+  TerminalSortBy2["Size"] = "Size";
+  TerminalSortBy2["Created"] = "Created";
+})(TerminalSortBy || (TerminalSortBy = {}));
+var ServiceUserQueryBehavior;
+(function(ServiceUserQueryBehavior2) {
+  ServiceUserQueryBehavior2["Include"] = "Include";
+  ServiceUserQueryBehavior2["Exclude"] = "Exclude";
+  ServiceUserQueryBehavior2["Only"] = "Only";
+})(ServiceUserQueryBehavior || (ServiceUserQueryBehavior = {}));
+var DefaultRepoFolder;
+(function(DefaultRepoFolder2) {
+  DefaultRepoFolder2["Stacks"] = "Stacks";
+  DefaultRepoFolder2["Builds"] = "Builds";
+  DefaultRepoFolder2["Repos"] = "Repos";
+  DefaultRepoFolder2["NotApplicable"] = "NotApplicable";
+})(DefaultRepoFolder || (DefaultRepoFolder = {}));
+var SearchCombinator;
+(function(SearchCombinator2) {
+  SearchCombinator2["Or"] = "Or";
+  SearchCombinator2["And"] = "And";
+})(SearchCombinator || (SearchCombinator = {}));
+var DayOfWeek;
+(function(DayOfWeek2) {
+  DayOfWeek2["Monday"] = "Monday";
+  DayOfWeek2["Tuesday"] = "Tuesday";
+  DayOfWeek2["Wednesday"] = "Wednesday";
+  DayOfWeek2["Thursday"] = "Thursday";
+  DayOfWeek2["Friday"] = "Friday";
+  DayOfWeek2["Saturday"] = "Saturday";
+  DayOfWeek2["Sunday"] = "Sunday";
+})(DayOfWeek || (DayOfWeek = {}));
+var IanaTimezone;
+(function(IanaTimezone2) {
+  IanaTimezone2["EtcGmtMinus12"] = "Etc/GMT+12";
+  IanaTimezone2["PacificPagoPago"] = "Pacific/Pago_Pago";
+  IanaTimezone2["PacificHonolulu"] = "Pacific/Honolulu";
+  IanaTimezone2["PacificMarquesas"] = "Pacific/Marquesas";
+  IanaTimezone2["AmericaAnchorage"] = "America/Anchorage";
+  IanaTimezone2["AmericaLosAngeles"] = "America/Los_Angeles";
+  IanaTimezone2["AmericaVancouver"] = "America/Vancouver";
+  IanaTimezone2["AmericaDenver"] = "America/Denver";
+  IanaTimezone2["AmericaChicago"] = "America/Chicago";
+  IanaTimezone2["AmericaNewYork"] = "America/New_York";
+  IanaTimezone2["AmericaHalifax"] = "America/Halifax";
+  IanaTimezone2["AmericaStJohns"] = "America/St_Johns";
+  IanaTimezone2["AmericaSaoPaulo"] = "America/Sao_Paulo";
+  IanaTimezone2["AmericaNoronha"] = "America/Noronha";
+  IanaTimezone2["AtlanticAzores"] = "Atlantic/Azores";
+  IanaTimezone2["EtcUtc"] = "Etc/UTC";
+  IanaTimezone2["EuropeBerlin"] = "Europe/Berlin";
+  IanaTimezone2["EuropeBucharest"] = "Europe/Bucharest";
+  IanaTimezone2["EuropeMoscow"] = "Europe/Moscow";
+  IanaTimezone2["AsiaTehran"] = "Asia/Tehran";
+  IanaTimezone2["AsiaDubai"] = "Asia/Dubai";
+  IanaTimezone2["AsiaKabul"] = "Asia/Kabul";
+  IanaTimezone2["AsiaKarachi"] = "Asia/Karachi";
+  IanaTimezone2["AsiaKolkata"] = "Asia/Kolkata";
+  IanaTimezone2["AsiaKathmandu"] = "Asia/Kathmandu";
+  IanaTimezone2["AsiaDhaka"] = "Asia/Dhaka";
+  IanaTimezone2["AsiaYangon"] = "Asia/Yangon";
+  IanaTimezone2["AsiaBangkok"] = "Asia/Bangkok";
+  IanaTimezone2["AsiaShanghai"] = "Asia/Shanghai";
+  IanaTimezone2["AustraliaEucla"] = "Australia/Eucla";
+  IanaTimezone2["AsiaTokyo"] = "Asia/Tokyo";
+  IanaTimezone2["AustraliaAdelaide"] = "Australia/Adelaide";
+  IanaTimezone2["AustraliaSydney"] = "Australia/Sydney";
+  IanaTimezone2["AustraliaLordHowe"] = "Australia/Lord_Howe";
+  IanaTimezone2["PacificPortMoresby"] = "Pacific/Port_Moresby";
+  IanaTimezone2["PacificAuckland"] = "Pacific/Auckland";
+  IanaTimezone2["PacificChatham"] = "Pacific/Chatham";
+  IanaTimezone2["PacificTongatapu"] = "Pacific/Tongatapu";
+  IanaTimezone2["PacificKiritimati"] = "Pacific/Kiritimati";
+})(IanaTimezone || (IanaTimezone = {}));
+var RepoWebhookAction;
+(function(RepoWebhookAction2) {
+  RepoWebhookAction2["Clone"] = "Clone";
+  RepoWebhookAction2["Pull"] = "Pull";
+  RepoWebhookAction2["Build"] = "Build";
+})(RepoWebhookAction || (RepoWebhookAction = {}));
+var SpecificPermission;
+(function(SpecificPermission2) {
+  SpecificPermission2["Terminal"] = "Terminal";
+  SpecificPermission2["Attach"] = "Attach";
+  SpecificPermission2["Inspect"] = "Inspect";
+  SpecificPermission2["Logs"] = "Logs";
+  SpecificPermission2["Processes"] = "Processes";
+})(SpecificPermission || (SpecificPermission = {}));
+var StackWebhookAction;
+(function(StackWebhookAction2) {
+  StackWebhookAction2["Refresh"] = "Refresh";
+  StackWebhookAction2["Deploy"] = "Deploy";
+})(StackWebhookAction || (StackWebhookAction = {}));
+var SyncWebhookAction;
+(function(SyncWebhookAction2) {
+  SyncWebhookAction2["Refresh"] = "Refresh";
+  SyncWebhookAction2["Sync"] = "Sync";
+})(SyncWebhookAction || (SyncWebhookAction = {}));
+
+// dist/lib.js
+var DEFAULT_POLL_TIMEOUT_MS = 24 * 60 * 6e4;
+var POLL_MAX_FAILING_MS = 5 * 6e4;
+
+// dist/terminal.js
+function clientError(error, trace = []) {
+  return { status: 0, result: { error, trace } };
+}
+var KOMODO_EXIT_CODE = "__KOMODO_EXIT_CODE:";
+var terminal_methods = (url, state) => {
+  const connect_terminal = ({ query: { target, terminal, init }, on_message, on_login, on_open, on_close }) => {
+    if (state.sign) {
+      throw new Error("connect_terminal logs in with a jwt or an api key: a signing-key client runs commands with execute_terminal, over http");
+    }
+    let url_query = connect_terminal_target_query(target);
+    if (terminal) {
+      url_query += `&terminal=${encodeURIComponent(terminal)}`;
+    }
+    if (init?.command) {
+      url_query += `&init[command]=${encodeURIComponent(init.command)}`;
+    }
+    if (init?.recreate) {
+      url_query += `&init[recreate]=${encodeURIComponent(init.recreate)}`;
+    }
+    if (init?.mode) {
+      url_query += `&init[mode]=${encodeURIComponent(init.mode)}`;
+    }
+    const ws = new WebSocket(url.replace("http", "ws") + "/ws/terminal?" + url_query);
+    ws.onopen = () => {
+      const login_msg = state.jwt ? {
+        type: "Jwt",
+        params: {
+          jwt: state.jwt
+        }
+      } : {
+        type: "ApiKeys",
+        params: {
+          key: state.key,
+          secret: state.secret
+        }
+      };
+      ws.send(JSON.stringify(login_msg));
+      on_open?.();
+    };
+    ws.onmessage = (e) => {
+      if (e.data == "LOGGED_IN") {
+        ws.binaryType = "arraybuffer";
+        ws.onmessage = (e2) => on_message?.(e2);
+        on_login?.();
+        return;
+      } else {
+        on_message?.(e);
+      }
+    };
+    ws.onclose = () => on_close?.();
+    return ws;
+  };
+  const execute_terminal = async (request, callbacks) => {
+    const stream = await execute_terminal_stream(request);
+    for await (const line of stream) {
+      if (line.startsWith("__KOMODO_EXIT_CODE")) {
+        await callbacks?.onFinish?.(line.split(":")[1]);
+        return;
+      } else {
+        await callbacks?.onLine?.(line);
+      }
+    }
+    await callbacks?.onFinish?.("Early exit without code");
+  };
+  const execute_terminal_stream = (request) => execute_stream("/terminal/execute", request);
+  const execute_stream = async (path, request) => {
+    const response = await fetchResponseWithCredential(url + path, {
+      method: "POST",
+      body: JSON.stringify(request),
+      headers: { "content-type": "application/json" }
+    }, state);
+    if (!response.body) {
+      throw {
+        status: response.status,
+        result: { error: "No response body", trace: [] }
+      };
+    }
+    return response.body.pipeThrough(new TextDecoderStream("utf-8")).pipeThrough(new TransformStream({
+      start(_controller) {
+        this.tail = "";
+      },
+      transform(chunk, controller) {
+        const data = this.tail + chunk;
+        const parts = data.split(/\r?\n/);
+        this.tail = parts.pop();
+        for (const line of parts)
+          controller.enqueue(line);
+      },
+      flush(controller) {
+        if (this.tail)
+          controller.enqueue(this.tail);
+      }
+    }));
+  };
+  const execute_server_terminal = ({ server, terminal, command, init }, callbacks) => execute_terminal({
+    target: { type: "Server", params: { server } },
+    terminal,
+    command,
+    init
+  }, callbacks);
+  const execute_container_terminal = async ({ server, container, terminal, command, init }, callbacks) => execute_terminal({
+    target: { type: "Container", params: { server, container } },
+    terminal,
+    command,
+    init
+  }, callbacks);
+  const execute_stack_service_terminal = async ({ stack, service, terminal, command, init }, callbacks) => execute_terminal({
+    target: { type: "Stack", params: { stack, service } },
+    terminal,
+    command,
+    init
+  }, callbacks);
+  const execute_deployment_terminal = async ({ deployment, terminal, command, init }, callbacks) => execute_terminal({
+    target: { type: "Deployment", params: { deployment } },
+    terminal,
+    command,
+    init
+  }, callbacks);
+  const execute_container_exec = ({ server, container, shell, command, terminal, recreate = types_exports2.TerminalRecreateMode.DifferentCommand }, callbacks) => execute_container_terminal({
+    server,
+    container,
+    command,
+    terminal,
+    init: {
+      command: shell,
+      recreate
+    }
+  }, callbacks);
+  const execute_deployment_exec = ({ deployment, shell, command, terminal, recreate = types_exports2.TerminalRecreateMode.DifferentCommand }, callbacks) => execute_deployment_terminal({
+    deployment,
+    command,
+    terminal,
+    init: {
+      command: shell,
+      recreate
+    }
+  }, callbacks);
+  const execute_stack_exec = ({ stack, service, shell, command, terminal, recreate = types_exports2.TerminalRecreateMode.DifferentCommand }, callbacks) => execute_stack_service_terminal({
+    stack,
+    service,
+    command,
+    terminal,
+    init: {
+      command: shell,
+      recreate
+    }
+  }, callbacks);
+  return {
+    connect_terminal,
+    execute_terminal,
+    execute_terminal_stream,
+    // Convenience methods
+    execute_server_terminal,
+    execute_container_terminal,
+    execute_deployment_terminal,
+    execute_stack_service_terminal,
+    // Legacy convenience methods
+    execute_container_exec,
+    execute_deployment_exec,
+    execute_stack_exec
+  };
+};
+var enc = encodeURIComponent;
+var connect_terminal_target_query = (target) => {
+  const base = `target[type]=${target.type}&`;
+  switch (target.type) {
+    case "Server":
+      return base + `target[params][server]=${enc(target.params.server ?? "")}`;
+    case "Container":
+      return base + `target[params][server]=${enc(target.params.server ?? "")}&target[params][container]=${enc(target.params.container ?? "")}`;
+    case "Stack":
+      return base + `target[params][stack]=${enc(target.params.stack ?? "")}&target[params][service]=${enc(target.params.service ?? "")}`;
+    case "Deployment":
+      return base + `target[params][deployment]=${enc(target.params.deployment ?? "")}`;
+  }
+};
+export {
+  KOMODO_EXIT_CODE,
+  clientError,
+  terminal_methods
 };

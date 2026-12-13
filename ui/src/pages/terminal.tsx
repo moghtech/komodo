@@ -28,26 +28,18 @@ export default function Terminal() {
       if (container) {
         return (
           <ContainerTerminalPage
-            type={type as WithTerminal}
             id={id}
             container={container}
             terminal={terminal}
           />
         );
       } else {
-        return (
-          <ServerTerminalPage
-            type={type as WithTerminal}
-            id={id}
-            terminal={terminal}
-          />
-        );
+        return <ServerTerminalPage id={id} terminal={terminal} />;
       }
 
     case "stacks":
       return service ? (
         <StackServiceTerminalPage
-          type={type as WithTerminal}
           id={id}
           service={service}
           terminal={terminal}
@@ -57,13 +49,7 @@ export default function Terminal() {
       );
 
     case "deployments":
-      return (
-        <DeploymentTerminalPage
-          type={type as WithTerminal}
-          id={id}
-          terminal={terminal}
-        />
-      );
+      return <DeploymentTerminalPage id={id} terminal={terminal} />;
 
     default:
       return <Text>This resource type does not have any Terminals.</Text>;
@@ -71,11 +57,9 @@ export default function Terminal() {
 }
 
 function ServerTerminalPage({
-  type: _type,
   id,
   terminal,
 }: {
-  type: WithTerminal;
   id: string;
   terminal: string;
 }) {
@@ -98,12 +82,10 @@ function ServerTerminalPage({
 }
 
 function ContainerTerminalPage({
-  type: _type,
   id,
   container,
   terminal,
 }: {
-  type: WithTerminal;
   id: string;
   container: string;
   terminal: string;
@@ -129,12 +111,10 @@ function ContainerTerminalPage({
 }
 
 function StackServiceTerminalPage({
-  type: _type,
   id,
   service,
   terminal,
 }: {
-  type: WithTerminal;
   id: string;
   service: string;
   terminal: string;
@@ -168,11 +148,9 @@ function StackServiceTerminalPage({
 }
 
 function DeploymentTerminalPage({
-  type: _type,
   id,
   terminal,
 }: {
-  type: WithTerminal;
   id: string;
   terminal: string;
 }) {

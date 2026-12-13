@@ -1,12 +1,11 @@
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { CopyText } from "mogh_ui";
+import { HoldOpen, RevealOnce, useHoldOpen } from "mogh_ui";
 import {
   Button,
   Group,
   Modal,
   PasswordInput,
-  Select,
   Stack,
   Text,
   TextInput,
@@ -15,15 +14,18 @@ import {
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { useState } from "react";
-
-type ExpiresOptions = "1 day" | "7 days" | "30 days" | "Never";
-const ONE_DAY_MS = 1000 * 60 * 60 * 24;
+import ExpirySelect from "@/components/expiry-select";
+import {
+  ExpiryDays,
+  expiresAt,
+  ONBOARDING_KEY_EXPIRY_DAYS,
+} from "@/lib/expiry";
 
 export default function NewOnboardingKey() {
   const [opened, { open, close: _close }] = useDisclosure();
   const [name, setName] = useState("");
   const [privateKey, setPrivateKey] = useState("");
-  const [expires, setExpires] = useState<ExpiresOptions>("1 day");
+  const [expires, setExpires] = useState<ExpiryDays>(1);
 
   const [created, setCreated] = useState<{ private_key: string }>();
   const invalidate = useInvalidate();
@@ -34,24 +36,22 @@ export default function NewOnboardingKey() {
       setCreated({ private_key });
     },
   });
-  const now = Date.now();
-  const expiresOptions: Record<ExpiresOptions, number> = {
-    "1 day": now + ONE_DAY_MS,
-    "7 days": now + ONE_DAY_MS * 7,
-    "30 days": now + ONE_DAY_MS * 90,
-    Never: 0,
-  };
   const create = () =>
     mutate({
       name,
-      expires: expiresOptions[expires],
+      expires: expiresAt(expires),
       private_key: privateKey || undefined,
     });
+
+  // The onboarding key shown once must not vanish on a stray click or
+  // Escape: only its Done closes the dialog then, once the user said it
+  // is saved (RevealOnce's confirmSaved).
+  const { held, setHeld } = useHoldOpen();
 
   const close = () => {
     setName("");
     setPrivateKey("");
-    setExpires("1 day");
+    setExpires(1);
     setCreated(undefined);
     _close();
   };
@@ -63,6 +63,9 @@ export default function NewOnboardingKey() {
       <Modal
         opened={opened}
         onClose={close}
+        closeOnClickOutside={!held}
+        closeOnEscape={!held}
+        withCloseButton={!held}
         title={
           <Text size="lg">
             {!created && "Create Onboarding Key"}
@@ -90,19 +93,16 @@ export default function NewOnboardingKey() {
                   value={privateKey}
                   onChange={(e) => setPrivateKey(e.target.value)}
                   placeholder="Optional"
+                  description="PKCS#8 (PEM or base64 DER) or exactly 32 characters. Left empty, Komodo generates a key which takes Periphery v2.4 or later."
                   w={{ base: 200, lg: 300 }}
                 />
               </Group>
 
-              <Group justify="space-between">
-                <Text>Expiry</Text>
-                <Select
-                  value={expires}
-                  onChange={(expires) => expires && setExpires(expires as any)}
-                  data={Object.keys(expiresOptions)}
-                  w={{ base: 200, lg: 300 }}
-                />
-              </Group>
+              <ExpirySelect
+                options={ONBOARDING_KEY_EXPIRY_DAYS}
+                value={expires}
+                onChange={setExpires}
+              />
 
               <Group justify="end">
                 <Button
@@ -119,21 +119,24 @@ export default function NewOnboardingKey() {
           )}
 
           {created && (
-            <>
-              <Text size="md" my="sm">
-                Copy the onboarding key below. <b>It won't be shown again</b>.
-              </Text>
-
-              <CopyText
-                content={created.private_key}
-                label="private key"
-                w="90%"
+            <HoldOpen.Provider value={setHeld}>
+              <RevealOnce
+                confirmSaved
+                message={
+                  <>
+                    Copy the onboarding key. <b>It won't be shown again.</b>
+                  </>
+                }
+                values={[
+                  {
+                    label: "Onboarding key",
+                    value: created.private_key,
+                    monospace: true,
+                  },
+                ]}
+                onDone={close}
               />
-
-              <Group justify="end" onClick={close}>
-                <Button leftSection={<ICONS.Clear />}>Close</Button>
-              </Group>
-            </>
+            </HoldOpen.Provider>
           )}
         </Stack>
       </Modal>

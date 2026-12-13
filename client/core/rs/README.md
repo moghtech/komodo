@@ -20,6 +20,11 @@ The client includes a convenenience method to parse the Komodo API url and crede
 - `KOMODO_API_KEY`
 - `KOMODO_API_SECRET`
 
+Or, instead of an api key, a signing key (`KomodoClient::new_with_signing_key`), the private key of an Ed25519 pair
+whose public key Komodo stores. Every request is signed with it, the key is never sent:
+- `KOMODO_ADDRESS`
+- `KOMODO_SIGNING_KEY` (the key, or `file:/path/to/key`)
+
 ## Client Example
 ```rust
 dotenvy::dotenv().ok();
