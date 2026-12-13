@@ -1,0 +1,11 @@
+{
+  "title": "Dashboard",
+  "showDashboard": "Show Dashboard",
+  "showTables": "Show Tables",
+  "active": "Active",
+  "recentlyViewed": "Recently Viewed",
+  "globalAutoUpdate": "Global Auto Update",
+  "noResourcesPrefix": "No resources found.",
+  "noResourcesAdmin": "To get started, create a server.",
+  "noResourcesUser": "Contact an admin for access to resources."
+}

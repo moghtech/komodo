@@ -1,0 +1,32 @@
+{
+  "resources": {
+    "Server": "服务器",
+    "Swarm": "Swarm 集群",
+    "Stack": "Stack 堆栈",
+    "Deployment": "部署",
+    "Build": "构建",
+    "Repo": "代码仓库",
+    "Procedure": "流程",
+    "Action": "脚本动作",
+    "ResourceSync": "资源同步",
+    "Builder": "构建器",
+    "Alerter": "告警器",
+    "System": "系统"
+  },
+  "resourcesPlural": {
+    "Server": "服务器",
+    "Swarm": "Swarm 集群",
+    "Stack": "Stack 堆栈",
+    "Deployment": "部署",
+    "Build": "构建",
+    "Repo": "代码仓库",
+    "Procedure": "流程",
+    "Action": "脚本动作",
+    "ResourceSync": "资源同步",
+    "Builder": "构建器",
+    "Alerter": "告警器"
+  },
+  "resourcesShortPlural": {
+    "ResourceSync": "资源同步"
+  }
+}

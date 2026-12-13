@@ -1,0 +1,19 @@
+{
+  "save": "Save",
+  "cancel": "Cancel",
+  "search": "Search",
+  "name": "Name",
+  "resource": "Resource",
+  "state": "State",
+  "system": "System",
+  "tryAgain": "Try again",
+  "reloadPage": "Reload page",
+  "seeConsole": "See the browser console for details.",
+  "failedToShow": "Failed to show {{label}}",
+  "thisPage": "this page",
+  "waitingForCore": "Waiting for Komodo Core",
+  "coreUnreachable": "Core can't be reached.",
+  "coreNoAnswer": "Core didn't answer.",
+  "clearOnClose": "Clear on close",
+  "nothingFound": "Nothing found..."
+}

@@ -1,0 +1,45 @@
+{
+  "sidebar": {
+    "dashboard": "Dashboard",
+    "containers": "Containers",
+    "terminals": "Terminals",
+    "stats": "Stats",
+    "resources": "Resources",
+    "notifications": "Notifications",
+    "alerts": "Alerts",
+    "updates": "Updates",
+    "schedules": "Schedules",
+    "settings": "Settings"
+  },
+  "topbar": {
+    "api": "API",
+    "docs": "Docs",
+    "search": "Search",
+    "searchPlaceholder": "search...",
+    "language": "Language",
+    "supportedText": "Thank you for supporting Komodo.",
+    "unsupportedText": "Komodo is free and open source software. Supporters fund continued development.",
+    "websocketStatus": "Websocket Status",
+    "clickToReconnect": "Click to reconnect",
+    "triggeredReconnect": "Triggered websocket reconnect",
+    "triggeredConnect": "Triggered websocket connect"
+  },
+  "shortcuts": {
+    "title": "Keyboard Shortcuts",
+    "save": "Save",
+    "new": "New",
+    "goHome": "Go Home",
+    "goToServers": "Go to Servers",
+    "goToStacks": "Go to Stacks",
+    "goToDeployments": "Go to Deployments",
+    "goToBuilds": "Go to Builds",
+    "goToRepos": "Go to Repos",
+    "goToProcedures": "Go to Procedures",
+    "goToVariables": "Go to Variables",
+    "goToTerminals": "Go to Terminals",
+    "goToSchedules": "Go to Schedules",
+    "search": "Search",
+    "addFilterTag": "Add Filter Tag",
+    "clearFilterTags": "Clear Filter Tags"
+  }
+}

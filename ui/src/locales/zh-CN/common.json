@@ -1,0 +1,19 @@
+{
+  "save": "保存",
+  "cancel": "取消",
+  "search": "搜索",
+  "name": "名称",
+  "resource": "资源",
+  "state": "状态",
+  "system": "系统",
+  "tryAgain": "重试",
+  "reloadPage": "刷新页面",
+  "seeConsole": "请查看浏览器控制台了解详情。",
+  "failedToShow": "无法显示{{label}}",
+  "thisPage": "此页面",
+  "waitingForCore": "正在等待 Komodo Core",
+  "coreUnreachable": "无法连接到 Core。",
+  "coreNoAnswer": "Core 未响应。",
+  "clearOnClose": "关闭时清空",
+  "nothingFound": "未找到匹配项..."
+}

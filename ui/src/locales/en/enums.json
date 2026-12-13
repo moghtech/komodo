@@ -1,0 +1,32 @@
+{
+  "resources": {
+    "Server": "Server",
+    "Swarm": "Swarm",
+    "Stack": "Stack",
+    "Deployment": "Deployment",
+    "Build": "Build",
+    "Repo": "Repo",
+    "Procedure": "Procedure",
+    "Action": "Action",
+    "ResourceSync": "Resource Sync",
+    "Builder": "Builder",
+    "Alerter": "Alerter",
+    "System": "System"
+  },
+  "resourcesPlural": {
+    "Server": "Servers",
+    "Swarm": "Swarms",
+    "Stack": "Stacks",
+    "Deployment": "Deployments",
+    "Build": "Builds",
+    "Repo": "Repos",
+    "Procedure": "Procedures",
+    "Action": "Actions",
+    "ResourceSync": "Resource Syncs",
+    "Builder": "Builders",
+    "Alerter": "Alerters"
+  },
+  "resourcesShortPlural": {
+    "ResourceSync": "Syncs"
+  }
+}
