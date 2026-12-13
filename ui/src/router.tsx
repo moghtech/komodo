@@ -12,6 +12,7 @@ import { LoadingScreen, useAuthState, useResetOnUserChange } from "mogh_ui";
 import { type RequestError } from "komodo_client";
 import { isRefusedToken, sendableJwt, useJwt, useUser } from "@/lib/hooks";
 import App from "@/app";
+import { useTranslation } from "react-i18next";
 
 const Login = lazy(() => import("@/pages/login"));
 const UserDisabled = lazy(() => import("@/pages/user-disabled"));
@@ -181,18 +182,19 @@ const MAX_FAILURE_LENGTH = 200;
 
 /** The spinner shown until Core answers, with why it hasn't yet. */
 const WaitingForCore = ({ failure }: { failure: unknown }) => {
+  const { t } = useTranslation("common");
   if (!failure) return <LoadingScreen />;
   const { status, result } = failure as Partial<RequestError>;
   let detail: string;
   if (status === 1) {
-    detail = "Core can't be reached.";
+    detail = t("coreUnreachable");
   } else if (typeof result?.error === "string" && result.error) {
     detail =
       result.error.length > MAX_FAILURE_LENGTH
         ? result.error.slice(0, MAX_FAILURE_LENGTH) + "..."
         : result.error;
   } else {
-    detail = "Core didn't answer.";
+    detail = t("coreNoAnswer");
   }
   return (
     <Center mt="30vh" px="md">
@@ -200,7 +202,7 @@ const WaitingForCore = ({ failure }: { failure: unknown }) => {
         <Loader size="xl" />
         <Stack align="center" gap="0">
           <Text fw={500} mt="sm">
-            Waiting for Komodo Core
+            {t("waitingForCore")}
           </Text>
           <Text
             c="dimmed"

@@ -4,8 +4,10 @@ import { SIDEBAR_RESOURCES } from "@/resources";
 import { Button, Divider, ScrollArea, Stack, Text } from "@mantine/core";
 import { ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 
 const Sidebar = ({ close }: { close: () => void }) => {
+  const { t } = useTranslation(["nav", "enums"]);
   const location = useLocation().pathname;
   const linkProps = { location, close };
   return (
@@ -14,25 +16,25 @@ const Sidebar = ({ close }: { close: () => void }) => {
       <ScrollArea scrollbars="y">
         <Stack gap="0.15rem" mr="md">
           <SidebarLink
-            label="Dashboard"
+            label={t("nav:sidebar.dashboard")}
             icon={<ICONS.Dashboard size="1rem" />}
             to="/"
             {...linkProps}
           />
           <SidebarLink
-            label="Containers"
+            label={t("nav:sidebar.containers")}
             icon={<ICONS.Container size="1rem" />}
             to="/containers"
             {...linkProps}
           />
           <SidebarLink
-            label="Terminals"
+            label={t("nav:sidebar.terminals")}
             icon={<ICONS.Terminal size="1rem" />}
             to="/terminals"
             {...linkProps}
           />
           <SidebarLink
-            label="Stats"
+            label={t("nav:sidebar.stats")}
             icon={<ICONS.Stats size="1rem" />}
             to="/stats"
             {...linkProps}
@@ -41,7 +43,7 @@ const Sidebar = ({ close }: { close: () => void }) => {
           <Divider
             label={
               <Text opacity={0.7} size="sm">
-                Resources
+                {t("nav:sidebar.resources")}
               </Text>
             }
             my="0.1rem"
@@ -52,7 +54,11 @@ const Sidebar = ({ close }: { close: () => void }) => {
             return (
               <SidebarLink
                 key={type}
-                label={type === "ResourceSync" ? "Syncs" : type + "s"}
+                label={
+                  type === "ResourceSync"
+                    ? t("enums:resourcesShortPlural.ResourceSync")
+                    : t(`enums:resourcesPlural.${type}`)
+                }
                 icon={<Icon size="1rem" />}
                 to={`/${usableResourcePath(type)}`}
                 {...linkProps}
@@ -63,20 +69,20 @@ const Sidebar = ({ close }: { close: () => void }) => {
           <Divider
             label={
               <Text opacity={0.7} size="sm">
-                Notifications
+                {t("nav:sidebar.notifications")}
               </Text>
             }
             my="0.1rem"
           />
 
           <SidebarLink
-            label="Alerts"
+            label={t("nav:sidebar.alerts")}
             icon={<ICONS.Alert size="1rem" />}
             to="/alerts"
             {...linkProps}
           />
           <SidebarLink
-            label="Updates"
+            label={t("nav:sidebar.updates")}
             icon={<ICONS.Update size="1rem" />}
             to="/updates"
             {...linkProps}
@@ -85,13 +91,13 @@ const Sidebar = ({ close }: { close: () => void }) => {
           <Divider my="xs" />
 
           <SidebarLink
-            label="Schedules"
+            label={t("nav:sidebar.schedules")}
             icon={<ICONS.Schedule size="1rem" />}
             to="/schedules"
             {...linkProps}
           />
           <SidebarLink
-            label="Settings"
+            label={t("nav:sidebar.settings")}
             icon={<ICONS.Settings size="1rem" />}
             to="/settings"
             {...linkProps}

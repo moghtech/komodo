@@ -17,18 +17,11 @@ import { SUPPORTER_APP, SUPPORTER_ROOT_KEYS } from "@/lib/supporter";
 import TopbarLink from "./link";
 import TopbarAlerts from "./alerts";
 import KeyboardShortcuts from "./keyboard-shortcuts";
+import LanguageToggle from "./language-toggle";
+import { useTranslation } from "react-i18next";
 
 /** Komodo's logo on the home button. */
 const LOGO = <img src="/mogh-512x512.png" width={32} alt="moghtech" />;
-
-/**
- * What the hover card of the supporter badge says under the thanks,
- * and what the one of "Become a supporter" says. A supporter key
- * unlocks nothing: every feature stays free.
- */
-const SUPPORTED_TEXT = "Thank you for supporting Komodo.";
-const UNSUPPORTED_TEXT =
-  "Komodo is free and open source software. Supporters fund continued development.";
 
 const Topbar = ({
   opened,
@@ -37,6 +30,7 @@ const Topbar = ({
   opened: boolean;
   toggle: () => void;
 }) => {
+  const { t } = useTranslation("nav");
   const version = useRead("GetVersion", {}, { refetchInterval: 30_000 }).data
     ?.version;
   // The supporter key in use, verified in the browser once per page
@@ -89,8 +83,8 @@ const Topbar = ({
           ml="6px"
           supporter={supporter}
           branding={branding}
-          supportedText={SUPPORTED_TEXT}
-          unsupportedText={UNSUPPORTED_TEXT}
+          supportedText={t("topbar.supportedText")}
+          unsupportedText={t("topbar.unsupportedText")}
           visibleFrom="sm"
         />
       </Group>
@@ -113,8 +107,10 @@ const Topbar = ({
         <Box hiddenFrom="lg">
           <OmniSearchIcon />
         </Box>
-        <TopbarLink to="/docs">API</TopbarLink>
-        <TopbarLink to="https://komo.do/docs/intro">Docs</TopbarLink>
+        <TopbarLink to="/docs">{t("topbar.api")}</TopbarLink>
+        <TopbarLink to="https://komo.do/docs/intro">
+          {t("topbar.docs")}
+        </TopbarLink>
         {version && (
           <TopbarLink to="https://github.com/moghtech/komodo/releases">
             v{version}
@@ -124,6 +120,7 @@ const Topbar = ({
         <WebsocketStatus />
         <TopbarAlerts />
         <TopbarUpdates />
+        <LanguageToggle />
         <ThemeToggle />
         <UserDropdown />
       </Group>

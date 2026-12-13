@@ -1,6 +1,7 @@
 import { Alert, Button, Code, Group, Stack, Text } from "@mantine/core";
 import { Component, ErrorInfo, ReactNode } from "react";
 import { ICONS } from "@/lib/icons";
+import i18n from "@/lib/i18n";
 
 export interface ErrorBoundaryProps {
   children: ReactNode;
@@ -64,24 +65,24 @@ export default class ErrorBoundary extends Component<
       <Alert
         color="red"
         icon={<ICONS.Alert size="1.3rem" />}
-        title={`Failed to show ${this.props.label}`}
+        title={i18n.t("common:failedToShow", { label: this.props.label })}
       >
         <Stack gap="sm">
           <Code block style={{ whiteSpace: "pre-wrap" }}>
             {message}
           </Code>
           <Text size="sm" c="dimmed">
-            See the browser console for details.
+            {i18n.t("common:seeConsole")}
           </Text>
           <Group gap="sm">
             <Button
               variant="outline"
               onClick={() => this.setState({ failed: false, error: undefined })}
             >
-              Try again
+              {i18n.t("common:tryAgain")}
             </Button>
             <Button variant="outline" onClick={() => location.reload()}>
-              Reload page
+              {i18n.t("common:reloadPage")}
             </Button>
             {this.props.actions}
           </Group>
