@@ -1334,6 +1334,20 @@ fn resolve_deploy_if_changed_action(
     }
   }
 
+  // A file deployed last time that the Stack no longer has (eg. a
+  // config file removed from the repo along with its `config_files`
+  // entry) is a change the loop above can't see. A UI defined Stack's
+  // latest contents are only its compose file, so it is left out.
+  if !is_ui_defined(stack)
+    && deployed_contents.iter().any(|deployed| {
+      !latest_contents
+        .iter()
+        .any(|latest| latest.path == deployed.path)
+    })
+  {
+    full_deploy = true;
+  }
+
   if full_deploy {
     return DeployIfChangedAction::FullDeploy {
       force_recreate: full_deploy_force_recreate,
@@ -2500,6 +2514,37 @@ mod tests {
     );
     // Nothing changed stays nothing to do.
     assert!(services(&[], &[], false).for_swarm().is_no_op());
+  }
+
+  /// A file the last deploy had that the Stack no longer has is a
+  /// change: dropping a config file and its `config_files` entry
+  /// together must still redeploy, or the old file stays live.
+  #[test]
+  fn removed_file_is_a_full_deploy() {
+    let file = |path: &str| StackRemoteFileContents {
+      path: String::from(path),
+      contents: String::from("contents"),
+      services: Vec::new(),
+      requires: StackFileRequires::Redeploy,
+    };
+    let mut stack = Stack::default();
+    stack.config.repo = String::from("mbecker20/stacks");
+    let latest = [file("compose.yaml")];
+    let deployed = deployed_file_contents(
+      &stack,
+      &[file("compose.yaml"), file("tls.yaml")],
+    );
+    assert!(is_full_deploy(&deploy_if_changed_action(
+      &stack,
+      Some(&deployed),
+      Some(&latest),
+    )));
+    let deployed = deployed_file_contents(&stack, &latest);
+    assert!(is_no_change(&deploy_if_changed_action(
+      &stack,
+      Some(&deployed),
+      Some(&latest),
+    )));
   }
 
   /// Only a Services action with nothing to deploy or restart is a
