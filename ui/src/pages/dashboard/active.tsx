@@ -16,8 +16,10 @@ import { Group } from "@mantine/core";
 import { Types } from "komodo_client";
 import { Circle } from "lucide-react";
 import { ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 
 export default function DashboardActiveResources() {
+  const { t } = useTranslation(["dashboard", "common", "enums"]);
   const active = useRead(
     "ListActiveResources",
     {},
@@ -109,7 +111,7 @@ export default function DashboardActiveResources() {
     ...globalAutoUpdates.map((update) => ({
       type: "System" as Types.ResourceTarget["type"],
       id: update.id,
-      label: "Global Auto Update",
+      label: t("dashboard:globalAutoUpdate"),
       state: (
         <StatusBadge
           text={Types.ActionState.Running}
@@ -123,7 +125,7 @@ export default function DashboardActiveResources() {
 
   return (
     <Section
-      title="Active"
+      title={t("dashboard:active")}
       mb="xl"
       icon={
         <Circle
@@ -140,13 +142,13 @@ export default function DashboardActiveResources() {
           {
             accessorKey: "name",
             header: ({ column }) => (
-              <SortableHeader column={column} title="Name" />
+              <SortableHeader column={column} title={t("common:name")} />
             ),
             cell: ({ row }) =>
               row.original.type === "System" ? (
                 <Group gap="xs">
                   <ICONS.System size="1rem" />
-                  {row.original.label ?? "System"}
+                  {row.original.label ?? t("common:system")}
                 </Group>
               ) : (
                 <ResourceLink type={row.original.type} id={row.original.id} />
@@ -155,11 +157,12 @@ export default function DashboardActiveResources() {
           {
             accessorKey: "type",
             header: ({ column }) => (
-              <SortableHeader column={column} title="Resource" />
+              <SortableHeader column={column} title={t("common:resource")} />
             ),
+            cell: ({ row }) => t(`enums:resources.${row.original.type}`),
           },
           {
-            header: "State",
+            header: t("common:state"),
             cell: ({ row }) => row.original.state,
           },
         ]}

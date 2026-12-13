@@ -24,6 +24,7 @@ import DashboardNoResources from "./no-resources";
 import { ShowHideButton } from "mogh_ui";
 import { SearchInput } from "mogh_ui";
 import TemplateQuerySelector from "@/components/template-query-selector";
+import { useTranslation } from "react-i18next";
 
 export default function DashboardTables() {
   const { search, setSearch, terms } = useDebouncedTermSearch();
@@ -64,6 +65,7 @@ function TableSection({
   RC: RequiredResourceComponents;
   terms: string[];
 }) {
+  const { t } = useTranslation("enums");
   const canCreate = useCanCreate(type);
   const [show, setShow] = useState(true);
   const tags = useTagsFilter();
@@ -122,7 +124,7 @@ function TableSection({
             <Link to={`/${usableResourcePath(type)}`} {...props} />
           )}
         >
-          {type + "s"}
+          {t(`resourcesPlural.${type}`)}
         </Text>
       }
       titleRight={

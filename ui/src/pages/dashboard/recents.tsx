@@ -24,6 +24,7 @@ import { StackUpdateAvailableBadge } from "@/resources/stack/update-available";
 import DashboardNoResources from "./no-resources";
 import ServerStatsCard from "@/resources/server/stats-card";
 import { FancyCard } from "mogh_ui";
+import { useTranslation } from "react-i18next";
 
 export default function DashboardRecents() {
   return (
@@ -43,6 +44,7 @@ export default function DashboardRecents() {
  * of resources a Resource Sync created, saw no summary at all.)
  */
 function RecentRow({ type }: { type: UsableResource }) {
+  const { t } = useTranslation(["dashboard", "enums"]);
   const nav = useNavigate();
   const _recents = useUser().data?.recents?.[type]?.slice(0, 6) ?? [];
   const listed = useRead(
@@ -62,7 +64,7 @@ function RecentRow({ type }: { type: UsableResource }) {
 
   const data = RC.useDashboardSummaryData?.();
 
-  const name = type === "ResourceSync" ? "Resource Sync" : type;
+  const name = t(`enums:resourcesPlural.${type}`);
 
   const children = (
     <>
@@ -76,7 +78,7 @@ function RecentRow({ type }: { type: UsableResource }) {
         <Stack w="100%" px="lg" py="md">
           <Flex align="center" gap="xs" opacity={0.6}>
             <History size="1.2rem" />
-            Recently Viewed
+            {t("dashboard:recentlyViewed")}
           </Flex>
           <SimpleGrid cols={{ base: 1, lg: 2, xl2: 3, xl4: 4 }}>
             {recents.map((id, i) => (
