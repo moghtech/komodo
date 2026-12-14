@@ -6,6 +6,7 @@ import {
 } from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
 import { ReactNode, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { useFullResourceSync } from ".";
 import { Section } from "mogh_ui";
 import { Group, Text } from "@mantine/core";
@@ -19,6 +20,7 @@ export default function ResourceSyncInfo({
   id: string;
   titleOther: ReactNode;
 }) {
+  const { t } = useTranslation("resources");
   const [edits, setEdits] = useLocalDraft<Record<string, string | undefined>>(
     { key: `sync-${id}-edits-v1`, defaultValue: {} },
   );
@@ -32,8 +34,8 @@ export default function ResourceSyncInfo({
       onSuccess: (res) => {
         notifications.show({
           message: res.success
-            ? "Contents written."
-            : "Failed to write contents.",
+            ? t("contentsWritten")
+            : t("failedToWriteContents"),
           color: res.success ? "green" : "red",
         });
       },
@@ -64,16 +66,16 @@ export default function ResourceSyncInfo({
             error={error.contents}
             canEdit={canEdit}
             pending={isPending}
-            initialize={() => {
-              if (sync) {
-                writeContents({
-                  sync: sync.name,
-                  resource_path: error.resource_path ?? "",
-                  file_path: error.path,
-                  contents: "## Add resources to get started\n",
-                });
-              }
-            }}
+             initialize={() => {
+               if (sync) {
+                 writeContents({
+                   sync: sync.name,
+                   resource_path: error.resource_path ?? "",
+                   file_path: error.path,
+                   contents: `${t("addResourcesToGetStarted")}\n`,
+                 });
+               }
+             }}
           />
         ))}
 
@@ -87,20 +89,20 @@ export default function ResourceSyncInfo({
             // (Monaco) to another file.
             <RemoteFileCard
               key={keyPath}
-              label={
-                <DividedChildren ff="monospace">
-                  {content.resource_path && (
-                    <Group gap="xs">
-                      <Text c="dimmed">Folder:</Text>
-                      {content.resource_path}
-                    </Group>
-                  )}
-                  <Group gap="xs">
-                    <Text c="dimmed">File:</Text>
-                    {content.path}
-                  </Group>
-                </DividedChildren>
-              }
+               label={
+                 <DividedChildren ff="monospace">
+                   {content.resource_path && (
+                     <Group gap="xs">
+                       <Text c="dimmed">{t("folder")}</Text>
+                       {content.resource_path}
+                     </Group>
+                   )}
+                   <Group gap="xs">
+                     <Text c="dimmed">{t("file")}</Text>
+                     {content.path}
+                   </Group>
+                 </DividedChildren>
+               }
               contents={content.contents}
               draft={edits[keyPath]}
               setDraft={(contents) =>

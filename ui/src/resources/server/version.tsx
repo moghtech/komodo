@@ -2,11 +2,13 @@ import { serverVersionMismatch } from "@/lib/server-version";
 import { useRead } from "@/lib/hooks";
 import { useServer } from ".";
 import { Group, HoverCard, Text } from "@mantine/core";
+import { Trans, useTranslation } from "react-i18next";
 import { ICONS } from "@/lib/icons";
 import { Types } from "komodo_client";
 import { hexColorByIntention } from "mogh_ui";
 
 export default function ServerVersion({ id }: { id: string }) {
+  const { t } = useTranslation(["common", "resources"]);
   const coreVersion = useRead("GetVersion", {}).data?.version;
   const server = useServer(id);
   const serverVersion = server?.info.version;
@@ -25,27 +27,36 @@ export default function ServerVersion({ id }: { id: string }) {
             <ICONS.Check size="1rem" color={hexColorByIntention("Good")} />
           )}
           <Text style={{ textWrap: "nowrap" }}>
-            {serverVersion ?? "Unknown"}
+            {serverVersion ?? t("common:unknown")}
           </Text>
         </Group>
       </HoverCard.Target>
       <HoverCard.Dropdown>
         {server?.info.state === Types.ServerState.Disabled ? (
-          <Text>
-            Server version is <b>disabled</b>.
-          </Text>
+          <Trans
+            t={t}
+            i18nKey="resources:serverVersionDisabled"
+            components={{ b: <b /> }}
+          />
         ) : !serverVersion ? (
-          <Text>
-            Periphery version is <b>unknown</b>.
-          </Text>
+          <Trans
+            t={t}
+            i18nKey="resources:peripheryVersionUnknown"
+            components={{ b: <b /> }}
+          />
         ) : mismatch ? (
-          <Text>
-            Periphery version <b>mismatch</b>. Expected <b>{coreVersion}</b>.
-          </Text>
+          <Trans
+            t={t}
+            i18nKey="resources:peripheryVersionMismatch"
+            values={{ version: coreVersion }}
+            components={{ b: <b /> }}
+          />
         ) : (
-          <Text>
-            Periphery and Core version <b>match</b>.
-          </Text>
+          <Trans
+            t={t}
+            i18nKey="resources:peripheryVersionMatch"
+            components={{ b: <b /> }}
+          />
         )}
       </HoverCard.Dropdown>
     </HoverCard>

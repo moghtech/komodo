@@ -1,4 +1,5 @@
 import { useNavigate } from "react-router-dom";
+import { Trans, useTranslation } from "react-i18next";
 import { UsableResource } from ".";
 import { usePermissions, useRead, useWrite } from "@/lib/hooks";
 import { usableResourceGetParams, usableResourcePath } from "@/lib/utils";
@@ -12,6 +13,7 @@ export default function DeleteResource({
   type: UsableResource;
   id: string;
 }) {
+  const { t } = useTranslation("common");
   const nav = useNavigate();
   const { canWrite } = usePermissions({ type, id });
   const resource = useRead(
@@ -27,11 +29,9 @@ export default function DeleteResource({
   return (
     <ConfirmModal
       title={
-        <>
-          Confirm <b>Delete</b>
-        </>
+        <Trans t={t} i18nKey="confirmDelete" components={{ b: <b /> }} />
       }
-      confirmButtonContent="Delete"
+      confirmButtonContent={t("delete")}
       icon={<ICONS.Delete size="1rem" />}
       targetNoIcon
       targetProps={{ w: "fit", px: "xs" }}

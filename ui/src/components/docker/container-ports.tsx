@@ -14,6 +14,7 @@ import { EthernetPort } from "lucide-react";
 import { ICONS } from "@/lib/icons";
 import { fmtPortMount } from "@/lib/formatting";
 import { useServerAddress } from "@/resources/server/hooks";
+import { useTranslation } from "react-i18next";
 
 export interface ContainerPortsProps extends GroupProps {
   ports: Types.Port[];
@@ -83,6 +84,7 @@ export function ContainerPort({
   position = "bottom",
   ...hoverCardProps
 }: ContainerPortProps) {
+  const { t } = useTranslation("common");
   const serverAddress = useServerAddress(serverId);
 
   const isHttps = serverAddress?.protocol === "https:";
@@ -142,7 +144,7 @@ export function ContainerPort({
                 {link}
               </>
             ) : (
-              "Missing external address"
+              t("missingExternalAddress")
             )}
           </Group>
 
@@ -156,7 +158,7 @@ export function ContainerPort({
           {ports.length > 10 && (
             <Group c="dimmed">
               <Text>+</Text>
-              <Text>{ports.length - 10} more...</Text>
+              <Text>{t("moreCount", { count: ports.length - 10 })}</Text>
             </Group>
           )}
         </Stack>

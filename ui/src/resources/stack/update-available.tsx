@@ -6,6 +6,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
+import { Trans, useTranslation } from "react-i18next";
 import { useStack } from ".";
 import { Types } from "komodo_client";
 import {
@@ -48,6 +49,7 @@ export function StackUpdateAvailableBadge({ id }: { id: string }) {
  * who may execute the Stack, else the badge.
  */
 export default function StackUpdateAvailable({ id }: { id: string }) {
+  const { t } = useTranslation(["common", "resources"]);
   const { canExecute } = usePermissions({ type: "Stack", id });
   const { mutateAsync: deploy, isPending } = useExecute("DeployStack");
   const inv = useInvalidate();
@@ -55,7 +57,10 @@ export default function StackUpdateAvailable({ id }: { id: string }) {
     "CheckStackForUpdate",
     {
       onSuccess: () => {
-        notifications.show({ message: "Checked for updates", color: "blue" });
+        notifications.show({
+          message: t("resources:checkedForUpdates"),
+          color: "blue",
+        });
         inv(["ListStacks"]);
       },
     },
@@ -92,9 +97,11 @@ export default function StackUpdateAvailable({ id }: { id: string }) {
         <Box>
           <ConfirmModalWithDisable
             title={
-              <>
-                Confirm <b>Redeploy</b>
-              </>
+              <Trans
+                t={t}
+                i18nKey="common:confirmRedeploy"
+                components={{ b: <b /> }}
+              />
             }
             confirmText={stack.name}
             icon={<ICONS.UpdateAvailable size="1rem" />}
@@ -110,33 +117,32 @@ export default function StackUpdateAvailable({ id }: { id: string }) {
               (!info.auto_update_all_services || !!info.swarm_id) && (
                 <Stack className="bordered-light" p="md" bdrs="md" gap="sm">
                   <Text size="lg">
-                    Service
-                    {servicesWithUpdate.length === 1 ? "" : "s"} with update:
+                    {t("resources:servicesWithUpdate", {
+                      count: servicesWithUpdate.length,
+                    })}
                   </Text>
                   <Services services={info.services} />
                   {!!info.swarm_id && (
-                    <Text c="dimmed">
-                      In Swarm mode the whole Stack is redeployed.
-                    </Text>
+                    <Text c="dimmed">{t("resources:swarmRedeployNote")}</Text>
                   )}
                 </Stack>
               )
             }
           >
-            Update Available
+            {t("resources:updateAvailable")}
           </ConfirmModalWithDisable>
         </Box>
       )}
       <Box>
         <Button
-          title="Check for updates"
+          title={t("resources:checkForUpdates")}
           variant="outline"
           c="dimmed"
           rightSection={<ICONS.UpdateAvailable size="1rem" />}
           onClick={() => checkForUpdate({ stack: id })}
           loading={checkPending}
         >
-          Check
+          {t("resources:check")}
         </Button>
       </Box>
     </>
@@ -151,6 +157,7 @@ function UpdateAvailableHoverCard({
   small?: boolean;
 }) {
   const updates = services.filter((s) => s.update_available).length;
+  const { t } = useTranslation("resources");
   return (
     <Box>
       <HoverCard>
@@ -160,7 +167,7 @@ function UpdateAvailableHoverCard({
               variant="outline"
               bd={"1px solid " + hexColorByIntention("Neutral")}
               size="md"
-              aria-label="Update available"
+              aria-label={t("updateAvailable")}
             >
               <ICONS.UpdateAvailable size="1rem" />
             </ActionIcon>
@@ -170,7 +177,7 @@ function UpdateAvailableHoverCard({
               bd={"1px solid " + hexColorByIntention("Neutral")}
               leftSection={<ICONS.UpdateAvailable size="1rem" />}
             >
-              Update{updates > 1 ? "s" : ""} Available
+              {t("updatesAvailable", { count: updates })}
             </Button>
           )}
         </HoverCard.Target>

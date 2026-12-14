@@ -10,9 +10,11 @@ import { ConfirmButton } from "mogh_ui";
 import { DataTable } from "mogh_ui";
 import { Section } from "mogh_ui";
 import { Center, Group, Loader, Text } from "@mantine/core";
+import { useTranslation } from "react-i18next";
 import { useNavigate, useParams } from "react-router-dom";
 
 export default function Volume() {
+  const { t } = useTranslation("resources");
   const { type, id, volume } = useParams() as {
     type: string;
     id: string;
@@ -21,7 +23,7 @@ export default function Volume() {
   if (type !== "servers") {
     return (
       <Center h="50vh">
-        <Text>This resource type does not have any volumes.</Text>
+        <Text>{t("noVolumesOfType")}</Text>
       </Center>
     );
   }
@@ -35,8 +37,9 @@ function VolumeInner({
   serverId: string;
   volumeName: string;
 }) {
+  const { t } = useTranslation(["common", "resources"]);
   const server = useServer(serverId);
-  useSetTitle(`${server?.name} | Volume | ${volumeName}`);
+  useSetTitle(`${server?.name} | ${t("resources:volume")} | ${volumeName}`);
   const nav = useNavigate();
 
   // Volume inspect needs the Inspect permission on the Server.
@@ -89,7 +92,7 @@ function VolumeInner({
   if (isError) {
     return (
       <Center h="30vh">
-        <Text>Failed to inspect volume.</Text>
+        <Text>{t("resources:failedToInspectVolume")}</Text>
       </Center>
     );
   }
@@ -97,7 +100,9 @@ function VolumeInner({
   if (!volume && !listItem) {
     return (
       <Center h="30vh">
-        <Text>No volume found with given name: {volumeName}</Text>
+        <Text>
+          {t("resources:noVolumeFoundWithName", { name: volumeName })}
+        </Text>
       </Center>
     );
   }
@@ -116,17 +121,17 @@ function VolumeInner({
 
   return (
     <ResourceSubPage
-      entityTypeName="Volume"
+      entityTypeName={t("resources:volume")}
       parentType="Server"
       parentId={serverId}
       name={volumeName}
       icon={ICONS.Volume}
       intent={intention}
-      state={unused ? "Unused" : "In Use"}
+      state={unused ? t("resources:unused") : t("resources:inUse")}
       info={
         scope && (
           <Group gap="xs">
-            <Text c="dimmed">Scope:</Text>
+            <Text c="dimmed">{t("resources:scopeLabel")}</Text>
             <Text>{scope}</Text>
           </Group>
         )
@@ -139,7 +144,7 @@ function VolumeInner({
             loading={deletePending}
             onClick={() => deleteVolume({ server: serverId, name: volumeName })}
           >
-            Delete Volume
+            {t("resources:deleteVolume")}
           </ConfirmButton>
         )
       }
@@ -149,26 +154,29 @@ function VolumeInner({
       )}
 
       {/* TOP LEVEL VOLUME INFO */}
-      <Section title="Details" icon={<ICONS.Info size="1.3rem" />}>
+      <Section
+        title={t("common:details")}
+        icon={<ICONS.Info size="1.3rem" />}
+      >
         <DataTable
           tableKey="volume-info"
           data={[details]}
           columns={[
             {
               accessorKey: "Driver",
-              header: "Driver",
+              header: t("resources:driver"),
             },
             {
               accessorKey: "Scope",
-              header: "Scope",
+              header: t("resources:scope"),
             },
             {
               accessorKey: "CreatedAt",
-              header: "Created At",
+              header: t("resources:createdAt"),
             },
             {
               accessorKey: "Size",
-              header: "Used Size",
+              header: t("resources:usedSize"),
             },
           ]}
         />

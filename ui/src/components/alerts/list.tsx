@@ -4,6 +4,7 @@ import AlertCard from "./card";
 import { Button, Box, BoxProps, Stack } from "@mantine/core";
 import { ICONS } from "@/lib/icons";
 import { Link } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 
 export interface AlertListProps extends BoxProps {
   query?: Types.ListAlerts["query"];
@@ -23,6 +24,7 @@ export default function AlertList({
   style,
   ...scrollProps
 }: AlertListProps) {
+  const { t } = useTranslation("common");
   const alerts = useRead("ListAlerts", {
     query,
   }).data;
@@ -45,7 +47,7 @@ export default function AlertList({
             to={showAllLink}
             fullWidth
           >
-            Show All
+            {t("showAll")}
           </Button>
         )}
       </Stack>

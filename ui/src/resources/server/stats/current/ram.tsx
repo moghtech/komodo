@@ -2,6 +2,7 @@ import { ICONS } from "@/lib/icons";
 import { StatBar } from "mogh_ui";
 import { usagePercent } from "@/lib/stats";
 import { Types } from "komodo_client";
+import { Trans, useTranslation } from "react-i18next";
 import { useFullServer } from "@/resources/server";
 import { Group, Text } from "@mantine/core";
 
@@ -12,6 +13,7 @@ export function ServerRamUsage({
   id: string;
   stats: Types.SystemStats | undefined;
 }) {
+  const { t } = useTranslation("resources");
   const server = useFullServer(id);
   const usedRam = stats?.mem_used_gb;
   const totalRam = stats?.mem_total_gb;
@@ -24,20 +26,31 @@ export function ServerRamUsage({
       : undefined;
   return (
     <StatBar
-      title="RAM Usage"
+      title={t("ramUsage")}
       icon={<ICONS.Memory size="1.3rem" />}
       description={
         usedRam !== undefined &&
         totalRam !== undefined && (
           <>
             <Text span fz="sm">
-              Used <b>{usedRam.toFixed(1)} GB</b> of{" "}
-              <b>{totalRam.toFixed(1)} GB</b>
+              <Trans
+                t={t}
+                i18nKey="ramUsedOf"
+                values={{
+                  used: usedRam.toFixed(1),
+                  total: totalRam.toFixed(1),
+                }}
+                components={{ b: <b /> }}
+              />
             </Text>
             <Group gap="xs" fz="xs" c="dimmed" mt={2}>
-              <span>{availableRam?.toFixed(1)} GB available</span>
-              {zfsArc > 0 && <span>· ZFS ARC {zfsArc.toFixed(1)} GB</span>}
-              {buffCache > 0 && <span>· Cache {buffCache.toFixed(1)} GB</span>}
+              <span>{t("gbAvailable", { value: availableRam?.toFixed(1) })}</span>
+              {zfsArc > 0 && (
+                <span>{t("zfsArcGb", { value: zfsArc.toFixed(1) })}</span>
+              )}
+              {buffCache > 0 && (
+                <span>{t("cacheGb", { value: buffCache.toFixed(1) })}</span>
+              )}
             </Group>
           </>
         )

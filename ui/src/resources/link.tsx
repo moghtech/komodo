@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 import { TemplateMarker } from "@/components/template-marker";
 import { ICONS } from "@/lib/icons";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 
 export interface ResourceLinkProps extends TextProps {
   /**
@@ -33,10 +34,11 @@ export default function ResourceLink(props: ResourceLinkProps) {
 
 /** A System target (not a resource, so no link), as the tables show it. */
 export function SystemTarget({ label }: { label?: string }) {
+  const { t } = useTranslation("common");
   return (
     <Group gap="xs" wrap="nowrap">
       <ICONS.System size="1rem" />
-      <Text style={{ textWrap: "nowrap" }}>{label ?? "System"}</Text>
+      <Text style={{ textWrap: "nowrap" }}>{label ?? t("system")}</Text>
     </Group>
   );
 }

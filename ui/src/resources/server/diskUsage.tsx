@@ -1,4 +1,5 @@
 import { Group, Stack, Text } from "@mantine/core";
+import { Trans, useTranslation } from "react-i18next";
 import { Types } from "komodo_client";
 import { useServerThresholds } from "@/resources/server/hooks";
 import { hexColorByIntention } from "mogh_ui";
@@ -14,6 +15,7 @@ export default function ServerDiskUsage({
   stats: Types.SystemStats | undefined;
   withHeader?: boolean;
 }) {
+  const { t } = useTranslation("resources");
   const used = stats?.disks?.reduce((acc, d) => acc + (d.used_gb || 0), 0) ?? 0;
   const total =
     stats?.disks?.reduce((acc, d) => acc + (d.total_gb || 0), 0) ?? 0;
@@ -36,12 +38,12 @@ export default function ServerDiskUsage({
     >
       {withHeader && (
         <Group justify="space-between">
-          <Text fz="lg">Disk Usage</Text>
+          <Text fz="lg">{t("diskUsage")}</Text>
           <Group gap="xs">
-            <Text c="dimmed">Combined usage:</Text>
+            <Text c="dimmed">{t("combinedUsage")}</Text>
             {perc === undefined ? (
               <Text c="dimmed" fz="lg">
-                N/A
+                {t("notAvailable")}
               </Text>
             ) : (
               <Text c={hexColorByIntention(intent)} fz="lg">
@@ -61,16 +63,26 @@ export default function ServerDiskUsage({
           bdrs="sm"
         >
           <Group>
-            <Text c="dimmed">Mount:</Text>{" "}
+            <Text c="dimmed">{t("mount")}</Text>{" "}
             <Text ff="monospace" bg="accent.6" px="xs" bdrs="sm">
               {disk.mount}
             </Text>
           </Group>
           <Text>-</Text>
           <Group gap="0.4rem">
-            {disk.used_gb.toFixed(1)} GB <Text c="dimmed">of</Text>{" "}
-            {disk.total_gb.toFixed(1)} GB <Text c="dimmed">in use</Text> (
-            {usagePercent(disk.used_gb, disk.total_gb)?.toFixed(1) ?? "N/A"} %)
+            <Trans
+              t={t}
+              i18nKey="diskInUse"
+              values={{
+                used: disk.used_gb.toFixed(1),
+                total: disk.total_gb.toFixed(1),
+              }}
+              components={{ b: <b /> }}
+            />{" "}
+            (
+            {usagePercent(disk.used_gb, disk.total_gb)?.toFixed(1) ??
+              t("notAvailable")}
+            %)
           </Group>
         </Group>
       ))}

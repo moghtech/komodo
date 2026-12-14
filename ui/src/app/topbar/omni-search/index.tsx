@@ -6,15 +6,17 @@ import { useShiftKeyListener } from "mogh_ui";
 import classes from "./index.module.scss";
 import { useLocalStorage } from "@mantine/hooks";
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 
 /** The search icon which opens the omni search (small screens). */
 export function OmniSearchIcon() {
+  const { t } = useTranslation("nav");
   return (
     <ActionIcon
       variant="subtle"
       onClick={() => spotlight.open()}
       size="xl"
-      aria-label="Search"
+      aria-label={t("topbar.search")}
     >
       <ICONS.Search size="1.3rem" />
     </ActionIcon>
@@ -23,6 +25,7 @@ export function OmniSearchIcon() {
 
 /** The search button which opens the omni search (large screens). */
 export function OmniSearchButton() {
+  const { t } = useTranslation("nav");
   return (
     <Button
       justify="space-between"
@@ -36,7 +39,7 @@ export function OmniSearchButton() {
     >
       <Group>
         <ICONS.Search size="1rem" />
-        Search
+        {t("topbar.search")}
       </Group>
     </Button>
   );
@@ -49,6 +52,7 @@ export function OmniSearchButton() {
  * own first-result selection moving the visible one's.
  */
 export default function OmniSearch() {
+  const { t } = useTranslation(["nav", "common"]);
   const [opened, setOpened] = useState(false);
   const { search, setSearch, actions } = useOmniSearch(opened);
   useShiftKeyListener("S", () => spotlight.open());
@@ -69,11 +73,11 @@ export default function OmniSearch() {
       >
         <Spotlight.Search
           leftSection={<ICONS.Search size="1.3rem" />}
-          placeholder="search..."
+          placeholder={t("nav:topbar.searchPlaceholder")}
         />
         <Group justify="flex-end" p="0.5rem 1rem">
           <Switch
-            label="Clear on close"
+            label={t("common:clearOnClose")}
             labelPosition="left"
             checked={clearOnClose}
             onChange={(e) => setClearOnClose(e.currentTarget.checked)}
@@ -92,7 +96,7 @@ export default function OmniSearch() {
             </Spotlight.ActionsGroup>
           ))}
           {actions.length === 0 && (
-            <Spotlight.Empty>Nothing found...</Spotlight.Empty>
+            <Spotlight.Empty>{t("common:nothingFound")}</Spotlight.Empty>
           )}
         </Spotlight.ActionsList>
       </Spotlight.Root>

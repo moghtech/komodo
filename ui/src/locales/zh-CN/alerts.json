@@ -1,0 +1,17 @@
+{
+  "title": "告警",
+  "alert": "告警",
+  "description": "查看历史告警",
+  "thisAlert": "此告警",
+  "notFound": "未找到该告警。",
+  "closedAlert": "已关闭告警。",
+  "closeAlert": "关闭告警",
+  "onlyOpen": "仅显示未解决",
+  "selectAlertType": "选择告警类型",
+  "status": "状态",
+  "resolved": "已解决",
+  "open": "未解决",
+  "level": "级别",
+  "alertType": "告警类型",
+  "time": "时间"
+}

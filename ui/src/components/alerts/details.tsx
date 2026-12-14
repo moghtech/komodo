@@ -13,6 +13,7 @@ import ResourceLink from "@/resources/link";
 import { notifications } from "@mantine/notifications";
 import { ConfirmButton } from "mogh_ui";
 import { To, useLocation, useNavigate } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 
 const alertDetailsAtom = atom<string>();
 
@@ -32,6 +33,7 @@ export default function AlertDetails({
   alertId?: string;
 }) {
   const { alertId: _alertId, close } = useAlertDetails();
+  const { t } = useTranslation(["common", "alerts"]);
   const alertId = __alertId ?? _alertId;
   // https://github.com/remix-run/react-router/discussions/9788#discussioncomment-4604278
   const navTo = (useLocation().key === "default" ? "/" : -1) as To;
@@ -55,11 +57,11 @@ export default function AlertDetails({
           alert failing to render must not unmount the app. */}
       {alertId && (
         <ErrorBoundary
-          label="this alert"
+          label={t("alerts:thisAlert")}
           resetKey={alertId}
           actions={
             <Button variant="outline" onClick={onClose}>
-              Close
+              {t("common:close")}
             </Button>
           }
         >
@@ -93,12 +95,13 @@ export function AlertDetailsContent({
 
   const isAdmin = useUser().data?.admin ?? false;
   const inv = useInvalidate();
+  const { t } = useTranslation(["common", "alerts"]);
   const { mutate: closeAlert, isPending: closePending } = useWrite(
     "CloseAlert",
     {
       onSuccess: () => {
         inv(["ListAlerts"], ["GetAlert"]);
-        notifications.show({ message: "Closed alert." });
+        notifications.show({ message: t("alerts:closedAlert") });
         close();
       },
     },
@@ -137,7 +140,7 @@ export function AlertDetailsContent({
           ) : (
             <Group gap="xs" wrap="nowrap">
               <ICONS.Settings size="1rem" />
-              System
+              {t("common:system")}
             </Group>
           )}
         </Group>
@@ -152,12 +155,12 @@ export function AlertDetailsContent({
             <Clock size="1rem" />
             {alert.resolved_ts
               ? fmtDuration(alert.ts, alert.resolved_ts)
-              : "ongoing"}
+              : t("common:ongoing")}
           </Group>
           <CopyButton
             content={`${location.origin}/alerts/${alert._id?.$oid}`}
             icon={<Link2 size="1rem" />}
-            label="shareable link"
+            label={t("common:shareableLink")}
           />
         </Group>
 
@@ -171,7 +174,7 @@ export function AlertDetailsContent({
             loading={closePending}
             confirmProps={{ variant: "filled", color: "red" }}
           >
-            Close Alert
+            {t("alerts:closeAlert")}
           </ConfirmButton>
         )}
       </Stack>

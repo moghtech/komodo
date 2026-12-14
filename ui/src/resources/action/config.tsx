@@ -2,6 +2,7 @@ import { runWebhookGroup, scheduleGroup } from "@/components/config/run-groups";
 import { Anchor, Group, Select, Stack, Text } from "@mantine/core";
 import { useState } from "react";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import {
   useWebhookIdOrName,
   useWebhookIntegrations,
@@ -27,6 +28,7 @@ const ACTION_RUN_VALUES = [
 ];
 
 export default function ActionConfig({ id }: { id: string }) {
+  const { t } = useTranslation("resources");
   const [branch, setBranch] = useState("main");
   const canWrite = useConfigCanWrite({ type: "Action", id });
   const action = useFullAction(id);
@@ -59,8 +61,8 @@ export default function ActionConfig({ id }: { id: string }) {
       groups={{
         "": [
           {
-            label: "Action File",
-            description: "Manage the action file contents here.",
+            label: t("actionFile"),
+            description: t("actionFileDescription"),
             fields: {
               file_contents(value, set) {
                 return (
@@ -78,7 +80,7 @@ export default function ActionConfig({ id }: { id: string }) {
                         />
                       </Group>
                       <Group visibleFrom="lg">
-                        <Text c="dimmed">Docs</Text>
+                        <Text c="dimmed">{t("docs")}</Text>
                         {["read", "execute", "write"].map((api) => (
                           <Anchor
                             key={api}
@@ -103,8 +105,8 @@ export default function ActionConfig({ id }: { id: string }) {
             },
           },
           {
-            label: "Arguments",
-            description: "Manage the action file default arguments.",
+            label: t("argumentsLabel"),
+            description: t("argumentsDescription"),
             fields: {
               arguments(args, set) {
                 const format =
@@ -117,7 +119,7 @@ export default function ActionConfig({ id }: { id: string }) {
                     <Group>
                       <SecretsSearch />
                       <Select
-                        placeholder="Select format"
+                        placeholder={t("selectFormat")}
                         value={format}
                         onChange={(format) =>
                           format &&
@@ -150,7 +152,7 @@ export default function ActionConfig({ id }: { id: string }) {
             labelHidden: true,
             fields: {
               failure_alert: {
-                description: "Send an alert any time the Action fails",
+                description: t("failureAlertDescription"),
               },
             },
           },
@@ -165,9 +167,8 @@ export default function ActionConfig({ id }: { id: string }) {
             labelHidden: true,
             fields: {
               run_at_startup: {
-                label: "Run on Startup",
-                description:
-                  "Run this action on completion of startup of Komodo Core",
+                label: t("runOnStartup"),
+                description: t("runOnStartupDescription"),
               },
             },
           },
@@ -176,9 +177,8 @@ export default function ActionConfig({ id }: { id: string }) {
             labelHidden: true,
             fields: {
               reload_deno_deps: {
-                label: "Reload Dependencies",
-                description:
-                  "Whether deno will be instructed to reload all dependencies. This can usually be kept disabled outside of development.",
+                label: t("reloadDependencies"),
+                description: t("reloadDependenciesDescription"),
               },
             },
           },

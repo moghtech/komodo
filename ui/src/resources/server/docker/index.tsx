@@ -11,6 +11,7 @@ import {
   TabNoContent,
 } from "mogh_ui";
 import { serverStateIntention } from "@/lib/color";
+import { useTranslation } from "react-i18next";
 import ServerContainers from "./containers";
 import ServerNetworks from "./networks";
 import { ICONS } from "@/lib/icons";
@@ -32,6 +33,7 @@ export default function ServerDockerResources({
   id: string;
   titleOther: ReactNode;
 }) {
+  const { t } = useTranslation("resources");
   const coreVersion = useRead("GetVersion", {}).data?.version;
   const info = useServer(id)?.info;
   const state = info?.state ?? Types.ServerState.NotOk;
@@ -67,8 +69,8 @@ export default function ServerDockerResources({
       <Section titleOther={titleOther}>
         <Center h="20vh">
           <Stack align="center" justify="center" gap="0">
-            <Text fz="h2">Server unreachable</Text>
-            <Text c="dimmed">Docker resources are not available</Text>
+            <Text fz="h2">{t("serverUnreachable")}</Text>
+            <Text c="dimmed">{t("dockerResourcesNotAvailable")}</Text>
           </Stack>
         </Center>
       </Section>

@@ -7,6 +7,7 @@ import { Section } from "mogh_ui";
 import { Center, Stack, Tabs, Text } from "@mantine/core";
 import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
 import { swarmStateIntention } from "@/lib/color";
+import { useTranslation } from "react-i18next";
 import { ICONS } from "@/lib/icons";
 import SwarmNodes from "./nodes";
 import SwarmStacks from "./stacks";
@@ -29,6 +30,7 @@ export default function SwarmDockerResources({
   id: string;
   titleOther: ReactNode;
 }) {
+  const { t } = useTranslation("resources");
   const state = useSwarm(id)?.info.state ?? Types.SwarmState.Unknown;
   const [view, setView] = useLocalStorage<SwarmDockerView>({
     key: "swarm-info-view-v1",
@@ -71,8 +73,8 @@ export default function SwarmDockerResources({
       <Section titleOther={titleOther}>
         <Center h="20vh">
           <Stack align="center" justify="center" gap="0">
-            <Text fz="h2">Swarm unreachable</Text>
-            <Text c="dimmed">Docker resources are not available</Text>
+            <Text fz="h2">{t("swarmUnreachable")}</Text>
+            <Text c="dimmed">{t("dockerResourcesNotAvailable")}</Text>
           </Stack>
         </Center>
       </Section>

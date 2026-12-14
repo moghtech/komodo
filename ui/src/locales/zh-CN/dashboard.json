@@ -1,0 +1,11 @@
+{
+  "title": "仪表盘",
+  "showDashboard": "显示仪表盘",
+  "showTables": "显示表格",
+  "active": "运行中任务",
+  "recentlyViewed": "最近查看",
+  "globalAutoUpdate": "全局自动更新",
+  "noResourcesPrefix": "暂无资源。",
+  "noResourcesAdmin": "请先创建一个服务器开始使用。",
+  "noResourcesUser": "请联系管理员分配资源权限。"
+}

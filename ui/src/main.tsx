@@ -8,6 +8,8 @@ import { themeAdditionalColors } from "@/lib/color";
 import { Notifications } from "@mantine/notifications";
 import { clearLocalDrafts } from "@/lib/utils";
 import { clearStaleViewKeys } from "@/lib/tabs";
+import i18n, { initI18n } from "@/lib/i18n";
+import { I18nextProvider } from "react-i18next";
 
 import "@mantine/core/styles.css";
 // ‼️ import extra package styles after core package styles
@@ -43,15 +45,18 @@ const client = new QueryClient({
 
 setAuthUrl(KOMODO_BASE_URL + "/auth");
 setSupporterUrl(KOMODO_BASE_URL + "/supporter");
+initI18n();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <QueryClientProvider client={client}>
       <WebsocketProvider>
-        <ThemeProvider additionalColors={themeAdditionalColors()}>
-          <Router />
-          <Notifications />
-        </ThemeProvider>
+        <I18nextProvider i18n={i18n}>
+          <ThemeProvider additionalColors={themeAdditionalColors()}>
+            <Router />
+            <Notifications />
+          </ThemeProvider>
+        </I18nextProvider>
       </WebsocketProvider>
     </QueryClientProvider>
   </React.StrictMode>,

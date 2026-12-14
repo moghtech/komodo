@@ -1,8 +1,9 @@
-import { fmtResourceType } from "@/lib/formatting";
 import { UsableResource } from "@/resources";
 import { Badge, HoverCard, Text } from "@mantine/core";
+import { useTranslation } from "react-i18next";
 
 export const TemplateMarker = ({ type }: { type: UsableResource }) => {
+  const { t } = useTranslation(["common", "enums"]);
   return (
     <HoverCard>
       <HoverCard.Target>
@@ -11,7 +12,11 @@ export const TemplateMarker = ({ type }: { type: UsableResource }) => {
         </Badge>
       </HoverCard.Target>
       <HoverCard.Dropdown>
-        <Text>This {fmtResourceType(type).toLowerCase()} is a template.</Text>
+        <Text>
+          {t("common:isTemplate", {
+            type: t(`enums:resources.${type}`).toLowerCase(),
+          })}
+        </Text>
       </HoverCard.Dropdown>
     </HoverCard>
   );

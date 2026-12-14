@@ -12,9 +12,11 @@ import { Section } from "mogh_ui";
 import { ShowHideButton } from "mogh_ui";
 import { Box, Center, Group, Text } from "@mantine/core";
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import { useNavigate, useParams } from "react-router-dom";
 
 export default function Image() {
+  const { t } = useTranslation(["common", "resources"]);
   const { type, id, image } = useParams() as {
     type: string;
     id: string;
@@ -23,7 +25,7 @@ export default function Image() {
   if (type !== "servers") {
     return (
       <Center h="50vh">
-        <Text>This resource type does not have any images.</Text>
+        <Text>{t("resources:noImagesOfType")}</Text>
       </Center>
     );
   }
@@ -37,9 +39,10 @@ function ImageInner({
   serverId: string;
   imageName: string;
 }) {
+  const { t } = useTranslation(["common", "resources"]);
   const [showHistory, setShowHistory] = useState(false);
   const server = useServer(serverId);
-  useSetTitle(`${server?.name} | Image | ${imageName}`);
+  useSetTitle(`${server?.name} | ${t("resources:image")} | ${imageName}`);
   const nav = useNavigate();
 
   // Image inspect and history need the Inspect permission on the Server.
@@ -105,25 +108,25 @@ function ImageInner({
       isPending={isPending}
       error={
         isError
-          ? "Failed to inspect image."
+          ? t("resources:failedToInspectImage")
           : !found
-            ? "No image found with name: " + imageName
+            ? t("resources:noImageFoundWithName", { name: imageName })
             : undefined
       }
     >
       {found && (
         <ResourceSubPage
-          entityTypeName="Image"
+          entityTypeName={t("resources:image")}
           parentType="Server"
           parentId={serverId}
           name={imageName}
           icon={ICONS.Image}
           intent={intention}
-          state={unused ? "Unused" : "In Use"}
+          state={unused ? t("resources:unused") : t("resources:inUse")}
           info={
             imageId && (
               <Group gap="xs">
-                <Text>Id:</Text>
+                <Text>{t("resources:idLabel")}</Text>
                 <Text title={imageId} maw={150} className="text-ellipsis">
                   {imageId}
                 </Text>
@@ -141,7 +144,7 @@ function ImageInner({
                   deleteImage({ server: serverId, name: imageName })
                 }
               >
-                Delete Image
+                {t("resources:deleteImage")}
               </ConfirmButton>
             )
           }
@@ -151,7 +154,10 @@ function ImageInner({
           )}
 
           {/* TOP LEVEL IMAGE INFO */}
-          <Section title="Details" icon={<ICONS.Info size="1.3rem" />}>
+          <Section
+            title={t("common:details")}
+            icon={<ICONS.Info size="1.3rem" />}
+          >
             <DataTable
               tableKey="image-info"
               data={[details]}
@@ -160,21 +166,21 @@ function ImageInner({
                   ? [
                       {
                         accessorKey: "Architecture",
-                        header: "Architecture",
+                        header: t("resources:architecture"),
                       },
                       {
                         accessorKey: "Os",
-                        header: "Os",
+                        header: t("resources:os"),
                       },
                     ]
                   : []),
                 {
                   accessorKey: "Size",
-                  header: "Size",
+                  header: t("resources:size"),
                   cell: ({ row }) =>
                     row.original.Size
                       ? fmtSizeBytes(row.original.Size)
-                      : "Unknown",
+                      : t("common:unknown"),
                 },
               ]}
             />
@@ -182,7 +188,7 @@ function ImageInner({
 
           {history && history.length > 0 && (
             <Section
-              title="History"
+              title={t("resources:history")}
               icon={<ICONS.History size="1.3rem" />}
               titleRight={
                 <Box pl="md">

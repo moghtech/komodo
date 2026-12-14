@@ -63,7 +63,7 @@ export default function DashboardSummary({
     >
       <Group>
         {icon}
-        {name}s
+        {name}
       </Group>
       {children}
     </Paper>

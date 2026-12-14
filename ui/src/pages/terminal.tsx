@@ -9,6 +9,7 @@ import { Page } from "mogh_ui";
 import { Group, Text } from "@mantine/core";
 import { Types } from "komodo_client";
 import { ReactNode, useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import { useParams } from "react-router-dom";
 import ResourceLink from "@/resources/link";
 import DeleteTerminal from "./terminals/delete";
@@ -16,6 +17,7 @@ import DeleteTerminal from "./terminals/delete";
 type WithTerminal = "servers" | "deployments" | "stacks" | string;
 
 export default function Terminal() {
+  const { t } = useTranslation("resources");
   const { type, id, terminal, container, service } = useParams() as {
     type: WithTerminal;
     id: string;
@@ -45,14 +47,14 @@ export default function Terminal() {
           terminal={terminal}
         />
       ) : (
-        <Text>Missing :service in URL</Text>
+        <Text>{t("missingServiceInUrl")}</Text>
       );
 
     case "deployments":
       return <DeploymentTerminalPage id={id} terminal={terminal} />;
 
     default:
-      return <Text>This resource type does not have any Terminals.</Text>;
+      return <Text>{t("noTerminalsOfType")}</Text>;
   }
 }
 
@@ -63,8 +65,9 @@ function ServerTerminalPage({
   id: string;
   terminal: string;
 }) {
+  const { t } = useTranslation("resources");
   const server = useServer(id);
-  useSetTitle(`${server?.name} | Terminal | ${terminal}`);
+  useSetTitle(`${server?.name} | ${t("terminal")} | ${terminal}`);
   const target: Types.TerminalTarget = useMemo(
     () => ({
       type: "Server",
@@ -90,8 +93,9 @@ function ContainerTerminalPage({
   container: string;
   terminal: string;
 }) {
+  const { t } = useTranslation("resources");
   const server = useServer(id);
-  useSetTitle(`${server?.name} | ${container} Terminal | ${terminal}`);
+  useSetTitle(`${server?.name} | ${container} ${t("terminal")} | ${terminal}`);
   const target: Types.TerminalTarget = useMemo(
     () => ({
       type: "Container",
@@ -119,8 +123,9 @@ function StackServiceTerminalPage({
   service: string;
   terminal: string;
 }) {
+  const { t } = useTranslation("resources");
   const stack = useStack(id);
-  useSetTitle(`${stack?.name} | ${service} Terminal | ${terminal}`);
+  useSetTitle(`${stack?.name} | ${service} ${t("terminal")} | ${terminal}`);
   const target: Types.TerminalTarget = useMemo(
     () => ({
       type: "Stack",
@@ -154,8 +159,9 @@ function DeploymentTerminalPage({
   id: string;
   terminal: string;
 }) {
+  const { t } = useTranslation("resources");
   const deployment = useDeployment(id);
-  useSetTitle(`${deployment?.name} | Terminal | ${terminal}`);
+  useSetTitle(`${deployment?.name} | ${t("terminal")} | ${terminal}`);
   const target: Types.TerminalTarget = useMemo(
     () => ({
       type: "Deployment",
@@ -181,13 +187,14 @@ function TerminalLayout({
   target: Types.TerminalTarget;
   Link: ReactNode;
 }) {
+  const { t } = useTranslation("resources");
   return (
     <Page
       title={terminal}
       icon={ICONS.Terminal}
       customDescription={
         <>
-          <Text>Terminal</Text>|{Link}|
+          <Text>{t("terminal")}</Text>|{Link}|
           <DeleteTerminal
             terminal={terminal}
             target={target}

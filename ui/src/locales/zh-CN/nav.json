@@ -1,0 +1,45 @@
+{
+  "sidebar": {
+    "dashboard": "仪表盘",
+    "containers": "容器",
+    "terminals": "终端",
+    "stats": "监控统计",
+    "resources": "资源",
+    "notifications": "通知",
+    "alerts": "告警",
+    "updates": "更新记录",
+    "schedules": "定时任务",
+    "settings": "设置"
+  },
+  "topbar": {
+    "api": "API",
+    "docs": "文档",
+    "search": "搜索",
+    "searchPlaceholder": "搜索...",
+    "language": "语言",
+    "supportedText": "感谢支持 Komodo。",
+    "unsupportedText": "Komodo 是免费开源软件，赞助者的支持让项目得以持续开发。",
+    "websocketStatus": "WebSocket 状态",
+    "clickToReconnect": "点击重新连接",
+    "triggeredReconnect": "已触发 WebSocket 重连",
+    "triggeredConnect": "已触发 WebSocket 连接"
+  },
+  "shortcuts": {
+    "title": "键盘快捷键",
+    "save": "保存",
+    "new": "新建",
+    "goHome": "返回首页",
+    "goToServers": "前往服务器",
+    "goToStacks": "前往 Stack 堆栈",
+    "goToDeployments": "前往部署",
+    "goToBuilds": "前往构建",
+    "goToRepos": "前往代码仓库",
+    "goToProcedures": "前往流程",
+    "goToVariables": "前往变量",
+    "goToTerminals": "前往终端",
+    "goToSchedules": "前往定时任务",
+    "search": "搜索",
+    "addFilterTag": "添加过滤标签",
+    "clearFilterTags": "清除过滤标签"
+  }
+}

@@ -8,10 +8,12 @@ import { LoadingScreen } from "mogh_ui";
 import UpdateDetails from "@/components/updates/details";
 import AlertDetails from "@/components/alerts/details";
 import ErrorBoundary from "@/components/error-boundary";
+import { useTranslation } from "react-i18next";
 
 export const TOPBAR_HEIGHT = 62;
 
 const App = () => {
+  const { t } = useTranslation("common");
   const [opened, { toggle, close }] = useDisclosure();
   const { pathname } = useLocation();
   return (
@@ -41,7 +43,7 @@ const App = () => {
           <Box px={{ xl: "xl" }}>
             {/* A page failing to render keeps the rest of the app
                 usable, and navigating away shows the next page. */}
-            <ErrorBoundary label="this page" resetKey={pathname}>
+            <ErrorBoundary label={t("thisPage")} resetKey={pathname}>
               <Outlet />
             </ErrorBoundary>
           </Box>

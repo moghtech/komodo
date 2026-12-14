@@ -11,9 +11,11 @@ import { DataTable, SortableHeader } from "mogh_ui";
 import { Section } from "mogh_ui";
 import { Center, Group, Loader, Text } from "@mantine/core";
 import { Waypoints } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { useNavigate, useParams } from "react-router-dom";
 
 export default function Network() {
+  const { t } = useTranslation("resources");
   const { type, id, network } = useParams() as {
     type: string;
     id: string;
@@ -22,7 +24,7 @@ export default function Network() {
   if (type !== "servers") {
     return (
       <Center h="50vh">
-        <Text>This resource type does not have any networks.</Text>
+        <Text>{t("noNetworksOfType")}</Text>
       </Center>
     );
   }
@@ -36,8 +38,9 @@ function NetworkInner({
   serverId: string;
   networkName: string;
 }) {
+  const { t } = useTranslation(["common", "resources"]);
   const server = useServer(serverId);
-  useSetTitle(`${server?.name} | Network | ${networkName}`);
+  useSetTitle(`${server?.name} | ${t("resources:network")} | ${networkName}`);
   const nav = useNavigate();
 
   // Network inspect needs the Inspect permission on the Server.
@@ -82,7 +85,7 @@ function NetworkInner({
   if (isError) {
     return (
       <Center h="30vh">
-        <Text>Failed to inspect network.</Text>
+        <Text>{t("resources:failedToInspectNetwork")}</Text>
       </Center>
     );
   }
@@ -90,7 +93,9 @@ function NetworkInner({
   if (!network && !listItem) {
     return (
       <Center h="30vh">
-        <Text>No network found with given name: {networkName}</Text>
+        <Text>
+          {t("resources:noNetworkFoundWithName", { name: networkName })}
+        </Text>
       </Center>
     );
   }
@@ -133,22 +138,24 @@ function NetworkInner({
 
   return (
     <ResourceSubPage
-      entityTypeName="Network"
+      entityTypeName={t("resources:network")}
       parentType="Server"
       parentId={serverId}
       name={networkName}
       icon={ICONS.Network}
       intent={intention}
-      state={unused ? "Unused" : "In Use"}
+      state={unused ? t("resources:unused") : t("resources:inUse")}
       info={
         <>
           <Group gap="xs">
-            <Text c="dimmed">IPV6:</Text>
-            <Text>{enableIPv6 ? "Enabled" : "Disabled"}</Text>
+            <Text c="dimmed">{t("resources:ipv6Label")}</Text>
+            <Text>
+              {enableIPv6 ? t("resources:enabled") : t("resources:disabledState")}
+            </Text>
           </Group>
           {id && (
             <Group gap="xs">
-              <Text c="dimmed">Id:</Text>
+              <Text c="dimmed">{t("resources:idLabel")}</Text>
               <Text title={id} maw={150} className="text-ellipsis">
                 {id}
               </Text>
@@ -167,13 +174,16 @@ function NetworkInner({
               deleteNetwork({ server: serverId, name: networkName })
             }
           >
-            Delete Network
+            {t("resources:deleteNetwork")}
           </ConfirmButton>
         ) : undefined
       }
     >
       {containers && containers.length > 0 && (
-        <Section title="Containers" icon={<ICONS.Container size="1.3rem" />}>
+        <Section
+          title={t("resources:container")}
+          icon={<ICONS.Container size="1.3rem" />}
+        >
           <DataTable
             tableKey="network-containers"
             data={containers}
@@ -181,7 +191,10 @@ function NetworkInner({
               {
                 accessorKey: "Name",
                 header: ({ column }) => (
-                  <SortableHeader column={column} title="Name" />
+                  <SortableHeader
+                    column={column}
+                    title={t("common:name")}
+                  />
                 ),
                 cell: ({ row }) =>
                   row.original.Name ? (
@@ -191,7 +204,7 @@ function NetworkInner({
                       name={row.original.Name}
                     />
                   ) : (
-                    "Unknown"
+                    t("common:unknown")
                   ),
               },
               {
@@ -199,21 +212,21 @@ function NetworkInner({
                 header: ({ column }) => (
                   <SortableHeader column={column} title="IPv4" />
                 ),
-                cell: ({ row }) => row.original.IPv4Address || "None",
+                cell: ({ row }) => row.original.IPv4Address || t("common:none"),
               },
               {
                 accessorKey: "IPv6Address",
                 header: ({ column }) => (
                   <SortableHeader column={column} title="IPv6" />
                 ),
-                cell: ({ row }) => row.original.IPv6Address || "None",
+                cell: ({ row }) => row.original.IPv6Address || t("common:none"),
               },
               {
                 accessorKey: "MacAddress",
                 header: ({ column }) => (
                   <SortableHeader column={column} title="Mac" />
                 ),
-                cell: ({ row }) => row.original.MacAddress || "None",
+                cell: ({ row }) => row.original.MacAddress || t("common:none"),
               },
             ]}
           />
@@ -221,26 +234,29 @@ function NetworkInner({
       )}
 
       {/* TOP LEVEL NETWORK INFO */}
-      <Section title="Details" icon={<ICONS.Info size="1.3rem" />}>
+      <Section
+        title={t("common:details")}
+        icon={<ICONS.Info size="1.3rem" />}
+      >
         <DataTable
           tableKey="network-info"
           data={[details]}
           columns={[
             {
               accessorKey: "Driver",
-              header: "Driver",
+              header: t("resources:driver"),
             },
             {
               accessorKey: "Scope",
-              header: "Scope",
+              header: t("resources:scope"),
             },
             {
               accessorKey: "Attachable",
-              header: "Attachable",
+              header: t("resources:attachable"),
             },
             {
               accessorKey: "Internal",
-              header: "Internal",
+              header: t("resources:internal"),
             },
           ]}
         />
@@ -257,19 +273,19 @@ function NetworkInner({
             columns={[
               {
                 accessorKey: "Driver",
-                header: "Driver",
+                header: t("resources:driver"),
               },
               {
                 accessorKey: "Subnet",
-                header: "Subnet",
+                header: t("resources:subnet"),
               },
               {
                 accessorKey: "Gateway",
-                header: "Gateway",
+                header: t("resources:gateway"),
               },
               {
                 accessorKey: "IPRange",
-                header: "IPRange",
+                header: t("resources:ipRange"),
               },
             ]}
           />

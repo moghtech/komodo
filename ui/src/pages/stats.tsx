@@ -24,6 +24,7 @@ import { useLocalStorage } from "@mantine/hooks";
 import { keepPreviousData, useQueries } from "@tanstack/react-query";
 import { Types } from "komodo_client";
 import { ChartLine } from "lucide-react";
+import { Trans, useTranslation } from "react-i18next";
 import {
   fmtUpperCamelcase,
   InfoCard,
@@ -80,7 +81,8 @@ const SERVER_COLORS = [
 const MAX_CHART_SERVERS = SERVER_COLORS.length;
 
 export default function Stats() {
-  useSetTitle("Stats");
+  const { t } = useTranslation(["common", "resources"]);
+  useSetTitle(t("resources:statsTitle"));
 
   // Server ids
   const [selectedServers, setSelectedServers] = useLocalStorage<string[]>({
@@ -133,7 +135,7 @@ export default function Stats() {
   const Content = useMemo(
     () =>
       servers.length === 0 ? (
-        <Text c="dimmed">No Servers found.</Text>
+        <Text c="dimmed">{t("resources:noServersFound")}</Text>
       ) : (
         <>
           <CurrentStatsSummary servers={filteredServers} />
@@ -141,19 +143,22 @@ export default function Stats() {
             servers={filteredServers}
             serverColors={serverColors}
           />
-          <Section title="Servers" icon={<ICONS.Server size="1.3rem" />}>
+          <Section
+            title={t("resources:servers")}
+            icon={<ICONS.Server size="1.3rem" />}
+          >
             <StatsServerTable resources={filteredServers} disableSorting />
           </Section>
         </>
       ),
-    [servers, filteredServers, serverColors],
+    [servers, filteredServers, serverColors, t],
   );
 
   return (
     <Page
-      title="Stats"
+      title={t("resources:statsTitle")}
       icon={ICONS.Stats}
-      description="System stats across all servers."
+      description={t("resources:statsDescription")}
       mb="30vh"
     >
       <Stack gap="xl">
@@ -176,7 +181,7 @@ export default function Stats() {
             allowDeselect={false}
             leftSection={
               <Text c="dimmed" size="sm" ml="2">
-                Sort By:
+                {t("resources:sortBy")}
               </Text>
             }
             leftSectionWidth={64}
@@ -193,6 +198,7 @@ export default function Stats() {
 }
 
 function CurrentStatsSummary({ servers }: { servers: Types.ServerListItem[] }) {
+  const { t } = useTranslation("resources");
   const okCount = servers.filter(
     (server) => server.info.state === Types.ServerState.Ok,
   ).length;
@@ -218,50 +224,62 @@ function CurrentStatsSummary({ servers }: { servers: Types.ServerListItem[] }) {
     <Section>
       <Group align="stretch">
         <InfoCard
-          title="Servers"
+          title={t("servers")}
           info={<ICONS.Server size="1.3rem" />}
           w={{ base: "100%", lg: 300 }}
           gap="0.2rem"
           justify="space-between"
         >
           <Text c="dimmed" size="sm">
-            <b>{okCount}</b> of <b>{servers.length}</b> reachable
+            <Trans
+              t={t}
+              i18nKey="reachableCount"
+              values={{ ok: okCount, total: servers.length }}
+              components={{ b: <b /> }}
+            />
           </Text>
           <Group gap="md">
             {unreachableCount > 0 && (
               <Text c="red" size="sm">
-                {unreachableCount} unreachable
+                {t("unreachableCount", { count: unreachableCount })}
               </Text>
             )}
             {disabledCount > 0 && (
               <Text c="dimmed" size="sm">
-                {disabledCount} disabled
+                {t("disabledCount", { count: disabledCount })}
               </Text>
             )}
           </Group>
         </InfoCard>
         <StatBar
-          title="CPU Usage"
+          title={t("cpuUsage")}
           icon={<ICONS.Cpu size="1.3rem" />}
           description={
-            <>
-              Average across <b>{stats.length}</b> reachable server
-              {stats.length === 1 ? "" : "s"}
-            </>
+            <Trans
+              t={t}
+              i18nKey="averageAcrossReachable"
+              count={stats.length}
+              components={{ b: <b /> }}
+            />
           }
           percentage={cpu}
           warning={75}
           critical={90}
         />
         <StatBar
-          title="Memory Usage"
+          title={t("memoryUsage")}
           icon={<ICONS.Memory size="1.3rem" />}
           description={
             memTotal > 0 && (
-              <>
-                <b>{memUsed.toFixed(1)} GB</b> of{" "}
-                <b>{memTotal.toFixed(1)} GB</b> in use
-              </>
+              <Trans
+                t={t}
+                i18nKey="diskInUse"
+                values={{
+                  used: memUsed.toFixed(1),
+                  total: memTotal.toFixed(1),
+                }}
+                components={{ b: <b /> }}
+              />
             )
           }
           percentage={usagePercent(memUsed, memTotal)}
@@ -269,14 +287,19 @@ function CurrentStatsSummary({ servers }: { servers: Types.ServerListItem[] }) {
           critical={90}
         />
         <StatBar
-          title="Disk Usage"
+          title={t("diskUsage")}
           icon={<ICONS.Disk size="1.3rem" />}
           description={
             diskTotal > 0 && (
-              <>
-                <b>{diskUsed.toFixed(1)} GB</b> of{" "}
-                <b>{diskTotal.toFixed(1)} GB</b> in use
-              </>
+              <Trans
+                t={t}
+                i18nKey="diskInUse"
+                values={{
+                  used: diskUsed.toFixed(1),
+                  total: diskTotal.toFixed(1),
+                }}
+                components={{ b: <b /> }}
+              />
             )
           }
           percentage={usagePercent(diskUsed, diskTotal)}
@@ -295,6 +318,7 @@ function HistoricalStats({
   servers: Types.ServerListItem[];
   serverColors: Map<string, string>;
 }) {
+  const { t } = useTranslation("resources");
   const [granularity] = useStatsGranularity();
   const authenticated = useIsAuthenticated();
 
@@ -326,7 +350,7 @@ function HistoricalStats({
   return (
     <Section
       withBorder
-      title="Historical"
+      title={t("historical")}
       icon={<ChartLine size="1.3rem" />}
       titleRight={
         <Group ml={{ sm: "xl" }}>
@@ -337,8 +361,10 @@ function HistoricalStats({
       <Stack>
         {servers.length > MAX_CHART_SERVERS && (
           <Text c="dimmed" size="sm">
-            Charting the first {MAX_CHART_SERVERS} of {servers.length} servers.
-            Filter to specific Servers to compare the others.
+            {t("chartingFirst", {
+              max: MAX_CHART_SERVERS,
+              total: servers.length,
+            })}
           </Text>
         )}
         <SimpleGrid cols={{ base: 1, xl: 2 }} spacing="xl">
@@ -389,13 +415,14 @@ function MultiServerStatChart({
   const isNetwork = isNetworkStat(type);
   const isLoadAvg = type === "Load Average";
   const isPercent = !isNetwork && !isLoadAvg;
+  const { t } = useTranslation("resources");
 
   return (
     <Stack gap={4} className="bordered-light" p="md" bdrs="md">
       <Group gap="xs">
         {icon}
         <Text fz="xl" fw={500}>
-          {isLoadAvg ? "Load Average (1m)" : type}
+          {isLoadAvg ? t("loadAverage1m") : type}
         </Text>
       </Group>
       {isPending ? (

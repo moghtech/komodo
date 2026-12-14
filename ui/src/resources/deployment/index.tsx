@@ -4,6 +4,7 @@ import { useListItem, usePermissions, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import { StatusBadge } from "mogh_ui";
 import DeploymentTable from "./table";
 import DeploymentTabs from "./tabs";
@@ -102,7 +103,10 @@ export const DeploymentComponents: RequiredResourceComponents<
     ];
   },
 
-  Description: () => <>Deploy individual containers and swarm services.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("deploymentDescription")}</>;
+  },
 
   New: (props) => <NewResourceWithDeployTarget type="Deployment" {...props} />,
 

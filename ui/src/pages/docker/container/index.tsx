@@ -2,6 +2,7 @@ import { ContainerPort } from "@/components/docker/container-ports";
 import DockerResourceLink from "@/components/docker/link";
 import { containerStateIntention } from "@/lib/color";
 import { fmtContainerState } from "@/lib/formatting";
+import { useTranslation } from "react-i18next";
 import {
   useContainerPortsMap,
   usePermissions,
@@ -23,6 +24,7 @@ import ResourceLink from "@/resources/link";
 import ResourceSubPage from "@/resources/sub-page";
 
 export default function Container() {
+  const { t } = useTranslation(["common", "resources"]);
   const {
     type,
     id: serverId,
@@ -35,7 +37,7 @@ export default function Container() {
   if (type !== "servers") {
     return (
       <Center h="50vh">
-        <Text>This resource type does not have any containers.</Text>
+        <Text>{t("resources:noContainersOfType")}</Text>
       </Center>
     );
   }
@@ -49,8 +51,11 @@ function ContainerInner({
   serverId: string;
   containerName: string;
 }) {
+  const { t } = useTranslation(["common", "resources"]);
   const server = useServer(serverId);
-  useSetTitle(`${server?.name} | Container | ${containerName}`);
+  useSetTitle(
+    `${server?.name} | ${t("resources:container")} | ${containerName}`,
+  );
   const { specific } = usePermissions({
     type: "Server",
     id: serverId,
@@ -155,7 +160,10 @@ function ContainerInner({
 
       {/* TOP LEVEL CONTAINER INFO */}
       {listContainer && (
-        <Section title="Details" icon={<ICONS.Info size="1.3rem" />}>
+        <Section
+          title={t("common:details")}
+          icon={<ICONS.Info size="1.3rem" />}
+        >
           <DataTable
             tableKey="container-info"
             data={[listContainer]}
@@ -165,15 +173,15 @@ function ContainerInner({
                 accessorKey: "id",
               },
               {
-                header: "Image",
+                header: t("resources:image"),
                 accessorKey: "image",
               },
               {
-                header: "Network Mode",
+                header: t("resources:networkMode"),
                 accessorKey: "network_mode",
               },
               {
-                header: "Networks",
+                header: t("resources:networks"),
                 accessorKey: "networks",
               },
             ]}

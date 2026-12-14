@@ -3,6 +3,7 @@ import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import { StatusBadge } from "mogh_ui";
 import BuildTable from "./table";
 import NewResource from "@/resources/new";
@@ -68,7 +69,10 @@ export const BuildComponents: RequiredResourceComponents<
     ];
   },
 
-  Description: () => <>Build container images.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("buildDescription")}</>;
+  },
 
   New: ({ builderId: _builderId, repoId }) => {
     const [builderId, setBuilderId] = useState("");

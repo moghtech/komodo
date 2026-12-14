@@ -3,6 +3,7 @@ import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "@/resources";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import { StatusBadge } from "mogh_ui";
 import RepoTable from "./table";
 import NewResource from "@/resources/new";
@@ -65,7 +66,10 @@ export const RepoComponents: RequiredResourceComponents<
     ];
   },
 
-  Description: () => <>Configure git repositories.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("repoDescription")}</>;
+  },
 
   New: ({ serverId }) => (
     <NewResource<Types.RepoConfig>

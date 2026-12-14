@@ -1,10 +1,12 @@
 import UpdateDetails from "@/components/updates/details";
 import { useRead, useSetTitle } from "@/lib/hooks";
 import { PageGuard } from "mogh_ui";
+import { useTranslation } from "react-i18next";
 import { useParams } from "react-router-dom";
 
 export default function Update() {
-  useSetTitle("Update");
+  const { t } = useTranslation("updates");
+  useSetTitle(t("update"));
   const id = useParams().id as string;
   const { data: update, isPending } = useRead(
     "GetUpdate",
@@ -15,7 +17,7 @@ export default function Update() {
   return (
     <PageGuard
       isPending={isPending}
-      error={!update ? "Update could not be found." : undefined}
+      error={!update ? t("notFound") : undefined}
     >
       <UpdateDetails updateId={id} />
     </PageGuard>

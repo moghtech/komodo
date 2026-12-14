@@ -5,6 +5,7 @@ import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
 import { hexColorByIntention, StatusBadge } from "mogh_ui";
+import { useTranslation } from "react-i18next";
 import ScheduleErrorBadge from "@/components/schedule-error-badge";
 import NewResource from "@/resources/new";
 import ActionConfig from "./config";
@@ -40,7 +41,10 @@ export const ActionComponents: RequiredResourceComponents<
       useRead("GetActionsSummary", {}, { refetchInterval: 10_000 }).data,
     ),
 
-  Description: () => <>Custom scripts using the Komodo client.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("actionDescription")}</>;
+  },
 
   New: () => <NewResource type="Action" />,
 
