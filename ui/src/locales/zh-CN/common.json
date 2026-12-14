@@ -15,5 +15,10 @@
   "coreUnreachable": "无法连接到 Core。",
   "coreNoAnswer": "Core 未响应。",
   "clearOnClose": "关闭时清空",
-  "nothingFound": "未找到匹配项..."
+  "nothingFound": "未找到匹配项...",
+  "close": "关闭",
+  "details": "详情",
+  "showAll": "显示全部",
+  "ongoing": "进行中",
+  "shareableLink": "分享链接"
 }

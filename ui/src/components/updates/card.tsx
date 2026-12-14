@@ -17,6 +17,7 @@ import UserAvatar from "@/components/user-avatar";
 import { useUpdateDetails } from "./details";
 import ResourceLink from "@/resources/link";
 import { fmtDate, fmtUpperCamelcase, hexColorByIntention } from "mogh_ui";
+import { useTranslation } from "react-i18next";
 
 export default function UpdateCard({
   update,
@@ -32,6 +33,7 @@ export default function UpdateCard({
   large?: boolean;
 }) {
   const { open: openDetails } = useUpdateDetails();
+  const { t } = useTranslation(["common", "updates"]);
 
   const FirstRow = (flexProps: FlexProps) => (
     <Flex
@@ -42,7 +44,7 @@ export default function UpdateCard({
       <Group wrap="nowrap" gap="xs">
         <Icon update={update} />
         {fmtUpperCamelcase(update.operation)}
-        {update.no_op && <Text c="dimmed">no-op</Text>}
+        {update.no_op && <Text c="dimmed">{t("updates:noOp")}</Text>}
         {!versionIsNone(update.version) && (
           <Group c="dimmed" gap="xs">
             <ICONS.Version size="1rem" />
@@ -82,7 +84,7 @@ export default function UpdateCard({
             {update.target.type === "System" ? (
               <>
                 <ICONS.System size="1rem" />
-                System
+                {t("common:system")}
               </>
             ) : (
               <ResourceLink

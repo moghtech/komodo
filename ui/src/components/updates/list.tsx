@@ -4,6 +4,7 @@ import UpdateCard from "./card";
 import { Button, Box, BoxProps, Stack, Center } from "@mantine/core";
 import { ICONS } from "@/lib/icons";
 import { Link } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 
 export interface UpdateListProps extends BoxProps {
   query?: Types.ListUpdates["query"];
@@ -23,6 +24,7 @@ export default function UpdateList({
   style,
   ...boxProps
 }: UpdateListProps) {
+  const { t } = useTranslation(["common", "updates"]);
   const updates = useRead(
     "ListUpdates",
     {
@@ -33,7 +35,9 @@ export default function UpdateList({
   return (
     <Box style={{ overflow: "auto", ...style }} {...boxProps}>
       <Stack pr="sm" gap="0">
-        {!updates?.updates.length && <Center c="dimmed">No Updates</Center>}
+        {!updates?.updates.length && (
+          <Center c="dimmed">{t("updates:noUpdates")}</Center>
+        )}
         {updates?.updates.slice(0, max).map((update, i) => (
           <UpdateCard
             key={update.id}
@@ -50,7 +54,7 @@ export default function UpdateList({
             to={showAllLink}
             fullWidth
           >
-            Show All
+            {t("common:showAll")}
           </Button>
         )}
       </Stack>

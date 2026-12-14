@@ -7,6 +7,7 @@ import { useAlertDetails } from "./details";
 import AlertLevel from "./level";
 import ResourceLink from "@/resources/link";
 import { hexColorByIntention } from "mogh_ui";
+import { useTranslation } from "react-i18next";
 
 export default function AlertCard({
   alert,
@@ -22,6 +23,7 @@ export default function AlertCard({
   large?: boolean;
 }) {
   const { open: openDetails } = useAlertDetails();
+  const { t } = useTranslation("common");
 
   const FirstRow = (flexProps: FlexProps) => (
     <Flex justify="space-between" fz={{ base: "sm", lg: "md" }} {...flexProps}>
@@ -62,7 +64,7 @@ export default function AlertCard({
             {alert.target.type === "System" ? (
               <>
                 <ICONS.System size="1rem" />
-                System
+                {t("system")}
               </>
             ) : (
               <ResourceLink

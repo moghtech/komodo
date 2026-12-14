@@ -19,9 +19,11 @@ import { Types } from "komodo_client";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 
 export default function Updates() {
-  useSetTitle("Updates");
+  const { t } = useTranslation(["common", "updates"]);
+  useSetTitle(t("updates:title"));
   const [page, setPage] = useState(0);
   const [params, setParams] = useSearchParams();
   const { open: openDetails } = useUpdateDetails();
@@ -58,9 +60,9 @@ export default function Updates() {
 
   return (
     <Page
-      title="Updates"
+      title={t("updates:title")}
       icon={ICONS.Update}
-      description="View historical updates"
+      description={t("updates:description")}
     >
       <Stack>
         {/* QUERY */}
@@ -68,14 +70,14 @@ export default function Updates() {
           params={params}
           setParams={setParams}
           valueKey="operation"
-          valuePlaceholder="Select operation"
+          valuePlaceholder={t("updates:selectOperation")}
           values={operationsOf(type ?? undefined)}
           page={page}
           setPage={setPage}
           hasNextPage={!!updates?.next_page}
         >
           <LabelledSwitch
-            label="Hide No-ops"
+            label={t("updates:hideNoOps")}
             checked={hideNoOp}
             onCheckedChange={() => {
               const p = new URLSearchParams(params.toString());
@@ -90,7 +92,7 @@ export default function Updates() {
           data={updates?.updates ?? []}
           columns={[
             {
-              header: "Details",
+              header: t("common:details"),
               cell: () => {
                 return (
                   <ActionIcon>
@@ -100,7 +102,7 @@ export default function Updates() {
               },
             },
             !params.get("id") && {
-              header: "Resource",
+              header: t("common:resource"),
               cell: ({ row }) =>
                 row.original.target.type === "System" ? (
                   <SystemTarget />
@@ -112,14 +114,14 @@ export default function Updates() {
                 ),
             },
             {
-              header: "Operation",
+              header: t("updates:operation"),
               accessorKey: "operation",
               cell: ({ row }) => {
                 const more =
                   row.original.status === Types.UpdateStatus.InProgress
-                    ? "in progress"
+                    ? t("updates:inProgress")
                     : row.original.status === Types.UpdateStatus.Queued
-                      ? "queued"
+                      ? t("updates:queued")
                       : undefined;
                 return (
                   <Group gap="xs" wrap="nowrap">
@@ -130,28 +132,37 @@ export default function Updates() {
               },
             },
             {
-              header: "Result",
+              header: t("updates:result"),
               cell: ({ row }) => {
                 const { success, status, no_op } = row.original;
-                const [intent, text] =
-                  status !== Types.UpdateStatus.Complete
-                    ? (["None", "Processing"] as const)
-                    : no_op
-                      ? // The run found nothing to do.
-                        (["None", "No-op"] as const)
-                      : success
-                        ? (["Good", "Success"] as const)
-                        : (["Critical", "Failed"] as const);
-                return <StatusBadge intent={intent} text={text} />;
+                if (status !== Types.UpdateStatus.Complete) {
+                  return (
+                    <StatusBadge intent="None" text={t("updates:processing")} />
+                  );
+                }
+                // The run found nothing to do.
+                if (no_op) {
+                  return (
+                    <StatusBadge intent="None" text={t("updates:noOpBadge")} />
+                  );
+                }
+                return success ? (
+                  <StatusBadge intent="Good" text={t("updates:success")} />
+                ) : (
+                  <StatusBadge
+                    intent="Critical"
+                    text={t("updates:failed")}
+                  />
+                );
               },
             },
             {
-              header: "Start Time",
+              header: t("updates:startTime"),
               accessorFn: ({ start_ts }) =>
                 fmtDateWithMinutes(new Date(start_ts)),
             },
             {
-              header: "Operator",
+              header: t("updates:operator"),
               accessorKey: "operator",
               cell: ({ row }) => (
                 <UserAvatar userId={row.original.operator} fz="md" />

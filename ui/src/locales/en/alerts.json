@@ -1,0 +1,17 @@
+{
+  "title": "Alerts",
+  "alert": "Alert",
+  "description": "View historical alerts",
+  "thisAlert": "this alert",
+  "notFound": "Alert could not be found.",
+  "closedAlert": "Closed alert.",
+  "closeAlert": "Close Alert",
+  "onlyOpen": "Only Open",
+  "selectAlertType": "Select alert type",
+  "status": "Status",
+  "resolved": "RESOLVED",
+  "open": "OPEN",
+  "level": "Level",
+  "alertType": "Alert Type",
+  "time": "Time"
+}

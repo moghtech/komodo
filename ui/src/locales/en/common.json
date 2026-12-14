@@ -15,5 +15,10 @@
   "coreUnreachable": "Core can't be reached.",
   "coreNoAnswer": "Core didn't answer.",
   "clearOnClose": "Clear on close",
-  "nothingFound": "Nothing found..."
+  "nothingFound": "Nothing found...",
+  "close": "Close",
+  "details": "Details",
+  "showAll": "Show All",
+  "ongoing": "ongoing",
+  "shareableLink": "shareable link"
 }

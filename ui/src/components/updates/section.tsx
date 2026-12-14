@@ -3,6 +3,7 @@ import UpdateList, { UpdateListProps } from "./list";
 import { ICONS } from "@/lib/icons";
 import { ActionIcon, Stack } from "@mantine/core";
 import { Link } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 
 export interface UpdatesSectionProps extends UpdateListProps {
   link?: string;
@@ -12,9 +13,10 @@ export default function UpdatesSection({
   link,
   ...listProps
 }: UpdatesSectionProps) {
+  const { t } = useTranslation("updates");
   return (
     <Section
-      title="Updates"
+      title={t("title")}
      
       icon={<ICONS.Update size="1.3rem" />}
       actions={

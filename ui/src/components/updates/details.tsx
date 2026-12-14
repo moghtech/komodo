@@ -28,6 +28,7 @@ import { LoadingScreen } from "mogh_ui";
 import { atom, useAtom } from "jotai";
 import ResourceLink from "@/resources/link";
 import { To, useLocation, useNavigate } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 
 const updateDetailsAtom = atom<string>();
 
@@ -47,6 +48,7 @@ export default function UpdateDetails({
   updateId?: string;
 }) {
   const { updateId: _updateId, close } = useUpdateDetails();
+  const { t } = useTranslation(["common", "updates"]);
   const updateId = __updateId ?? _updateId;
   // https://github.com/remix-run/react-router/discussions/9788#discussioncomment-4604278
   const navTo = (useLocation().key === "default" ? "/" : -1) as To;
@@ -70,11 +72,11 @@ export default function UpdateDetails({
           update failing to render must not unmount the app. */}
       {updateId && (
         <ErrorBoundary
-          label="this update"
+          label={t("updates:thisUpdate")}
           resetKey={updateId}
           actions={
             <Button variant="outline" onClick={onClose}>
-              Close
+              {t("common:close")}
             </Button>
           }
         >
@@ -102,6 +104,7 @@ export function UpdateDetailsContent({
 }) {
   const { close: _close } = useUpdateDetails();
   const close = __close ?? _close;
+  const { t } = useTranslation(["common", "updates"]);
   // Each message about this Update invalidates it (lib/socket.tsx).
   const { data: update } = useRead("GetUpdate", { id });
 
@@ -126,7 +129,7 @@ export function UpdateDetailsContent({
           {update.no_op && (
             <Text span c="dimmed" fz="h4">
               {" "}
-              no-op
+              {t("updates:noOp")}
             </Text>
           )}
         </Text>
@@ -151,7 +154,7 @@ export function UpdateDetailsContent({
           ) : (
             <Group gap="xs" wrap="nowrap">
               <ICONS.Settings size="1rem" />
-              System
+              {t("common:system")}
             </Group>
           )}
 
@@ -173,12 +176,12 @@ export function UpdateDetailsContent({
             <Clock size="1rem" />
             {update.end_ts
               ? fmtDuration(update.start_ts, update.end_ts)
-              : "ongoing"}
+              : t("common:ongoing")}
           </Group>
           <CopyButton
             content={`${location.origin}/updates/${update._id?.$oid}`}
             icon={<Link2 size="1rem" />}
-            label="shareable link"
+            label={t("common:shareableLink")}
           />
         </Group>
       </Stack>
@@ -187,7 +190,7 @@ export function UpdateDetailsContent({
         {/** CONFIG CHANGE DIFF */}
         {update.prev_toml && update.current_toml && (
           <Section
-            title="Changes Made"
+            title={t("updates:changesMade")}
             titleFz="h3"
             icon={<SquarePen size="1.2rem" />}
             withBorder
@@ -211,7 +214,10 @@ export function UpdateDetailsContent({
             description={
               <Group c="dimmed" gap="xs">
                 <Text>
-                  Stage {i + 1} of {update.logs.length}
+                  {t("updates:stageOf", {
+                    current: i + 1,
+                    total: update.logs.length,
+                  })}
                 </Text>
                 <Text>|</Text>
                 <Clock size="1rem" />
@@ -223,7 +229,7 @@ export function UpdateDetailsContent({
           >
             {log.command && (
               <Stack className="bordered-light" bdrs="md" p="md">
-                <Text fw="bold">command</Text>
+                <Text fw="bold">{t("updates:command")}</Text>
                 <Code
                   fz="sm"
                   mah={500}
@@ -237,13 +243,13 @@ export function UpdateDetailsContent({
             )}
             {log.stdout && (
               <Stack className="bordered-light" bdrs="md" p="md">
-                <Text fw="bold">stdout</Text>
+                <Text fw="bold">{t("updates:stdout")}</Text>
                 <UpdateLog log={log.stdout} />
               </Stack>
             )}
             {log.stderr && (
               <Stack className="bordered-light" bdrs="md" p="md">
-                <Text fw="bold">stderr</Text>
+                <Text fw="bold">{t("updates:stderr")}</Text>
                 <UpdateLog log={log.stderr} />
               </Stack>
             )}
