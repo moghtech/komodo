@@ -28,6 +28,7 @@ import { Select, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { ReactNode } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { useFullResourceSync } from ".";
 import TagMultiSelector from "@/components/tags/multi-selector";
 
@@ -55,6 +56,7 @@ export default function ResourceSyncConfig({
   id: string;
   titleOther: ReactNode;
 }) {
+  const { t } = useTranslation(["common", "resources"]);
   const [show, setShow] = useLocalStorage({
     key: `sync-${id}-show`,
     defaultValue: {
@@ -124,21 +126,29 @@ export default function ResourceSyncConfig({
   let groups: ConfigProps<Types.ResourceSyncConfig>["groups"] = {};
 
   const chooseMode: ConfigGroupArgs<Types.ResourceSyncConfig> = {
-    label: "Choose Mode",
+    label: t("resources:chooseMode"),
     labelHidden: true,
     fields: {
       file_contents: () => {
         return (
           <ConfigItem
-            label="Choose Mode"
-            description="Will the file contents be defined in UI, stored on the server, or pulled from a git repo?"
+            label={t("resources:chooseMode")}
+            description={t("resources:chooseModeDescription")}
           >
             <Select
               w="fit-content"
-              placeholder="Choose Mode"
+              placeholder={t("resources:chooseMode")}
               value={mode}
               onChange={(mode) => mode && setMode(mode as SyncMode)}
-              data={SYNC_MODES}
+              data={SYNC_MODES.map((m) => ({
+                value: m,
+                label:
+                  m === "UI Defined"
+                    ? t("common:uiDefined")
+                    : m === "Files On Server"
+                      ? t("common:filesOnServer")
+                      : t("resources:gitRepo"),
+              }))}
               disabled={disabled}
             />
           </ConfigItem>
@@ -148,13 +158,13 @@ export default function ResourceSyncConfig({
   };
 
   const generalCommon: ConfigGroupArgs<Types.ResourceSyncConfig> = {
-    label: "General",
+    label: t("resources:general"),
     fields: {
       delete: (delete_mode, set) => {
         return (
           <ConfigSwitch
-            label="Delete Unmatched Resources"
-            description="Executions will delete any resources (and the variables / user groups, when included) not found in the resource files. Only use this when using one sync for everything."
+            label={t("resources:deleteUnmatchedResources")}
+            description={t("resources:deleteUnmatchedDescription")}
             value={managed || delete_mode}
             onCheckedChange={(delete_mode) => set({ delete: delete_mode })}
             disabled={disabled || managed}
@@ -162,16 +172,15 @@ export default function ResourceSyncConfig({
         );
       },
       managed: {
-        label: "Managed",
-        description:
-          "Enabled managed mode / the 'Commit' button. Commit is the 'reverse' of Execute, and will update the sync file with your configs updated in the UI. Also deletes unmatched resources on Execute (and the variables / user groups, when included).",
+        label: t("resources:managed"),
+        description: t("resources:managedDescription"),
       },
       // Only for a sync which deletes.
       allow_empty_delete: (allow, set) =>
         deletes && (
           <ConfigSwitch
-            label="Allow Deleting Everything"
-            description="When the files declare nothing this sync manages (an empty file, a file moved away from the resource path, an empty directory), executions refuse to delete, and the pending view says why. Enable to delete every included resource (and variable / user group) then."
+            label={t("resources:allowDeletingEverything")}
+            description={t("resources:allowDeletingEverythingDescription")}
             value={allow}
             onCheckedChange={(allow_empty_delete) =>
               set({ allow_empty_delete })
@@ -183,27 +192,27 @@ export default function ResourceSyncConfig({
   };
 
   const includeToggles: ConfigGroupArgs<Types.ResourceSyncConfig> = {
-    label: "Include",
+    label: t("resources:include"),
     fields: {
       include_resources: {
-        label: "Sync Resources",
-        description: "Include resources (servers, stacks, etc.) in the sync.",
+        label: t("resources:syncResources"),
+        description: t("resources:syncResourcesDescription"),
       },
       include_variables: {
-        label: "Sync Variables",
-        description: "Include variables in the sync.",
+        label: t("resources:syncVariables"),
+        description: t("resources:syncVariablesDescription"),
       },
       include_user_groups: {
-        label: "Sync User Groups",
-        description: "Include user groups in the sync.",
+        label: t("resources:syncUserGroups"),
+        description: t("resources:syncUserGroupsDescription"),
       },
     },
   };
 
   const includeResources = update.include_resources ?? config.include_resources;
   const matchTags: ConfigGroupArgs<Types.ResourceSyncConfig> = {
-    label: "Match Tags",
-    description: "Only sync resources matching all of these tags.",
+    label: t("resources:matchTags"),
+    description: t("resources:matchTagsDescription"),
     fields: {
       match_tags: (values, set) => {
         return (
@@ -220,12 +229,11 @@ export default function ResourceSyncConfig({
   };
 
   const pendingAlerts: ConfigGroupArgs<Types.ResourceSyncConfig> = {
-    label: "Alerts",
+    label: t("resources:alerts"),
     fields: {
       pending_alert: {
-        label: "Pending Alerts",
-        description:
-          "Send a message to your Alerters when the Sync has Pending Changes",
+        label: t("resources:pendingAlerts"),
+        description: t("resources:pendingAlertsDescription"),
       },
     },
   };
@@ -238,18 +246,18 @@ export default function ResourceSyncConfig({
     groups = {
       "": [
         {
-          label: "General",
+          label: t("resources:general"),
           fields: {
             resource_path: (values, set) => (
               <ConfigList
-                label="Resource Paths"
-                addLabel="Add Path"
-                description="Add '.toml' files or folders to the sync. Relative to '/syncs/{sync_name}'."
+                label={t("resources:resourcePaths")}
+                addLabel={t("resources:addPath")}
+                description={t("resources:resourcePathsDescription")}
                 field="resource_path"
                 values={values ?? []}
                 set={set}
                 disabled={disabled}
-                placeholder="Input resource path"
+                placeholder={t("resources:inputResourcePath")}
               />
             ),
             ...generalCommon.fields,
@@ -263,7 +271,7 @@ export default function ResourceSyncConfig({
   } else if (mode === "Git Repo") {
     const repoLinked = !!(update.linked_repo ?? config.linked_repo);
     const sourceConfig: ConfigGroupArgs<Types.ResourceSyncConfig> = {
-      label: "Source",
+      label: t("resources:source"),
       contentHidden: !show.git,
       actions: (
         <ShowHideButton
@@ -309,27 +317,27 @@ export default function ResourceSyncConfig({
                 );
               },
               repo: {
-                placeholder: "Enter repo",
-                description:
-                  "The repo path on the provider. {namespace}/{repo_name}",
+                placeholder: t("resources:enterRepo"),
+                description: t("resources:repoPathDescription"),
               },
               branch: {
-                placeholder: "Enter branch",
-                description: "Select a custom branch, or default to 'main'.",
+                placeholder: t("resources:enterBranch"),
+                description: t("resources:branchDescription"),
               },
               commit: {
-                label: "Commit Hash",
-                placeholder: "Input commit hash",
-                description:
-                  "Optional. Switch to a specific commit hash after cloning the branch.",
+                label: t("resources:commitHash"),
+                placeholder: t("resources:inputCommitHash"),
+                description: t("resources:commitHashDescription"),
               },
             }
           : {}),
       },
     };
     const webhooksConfig: ConfigGroupArgs<Types.ResourceSyncConfig> = {
-      label: "Webhooks",
-      description: `Copy the webhook given here, and configure your ${webhookIntegration}-style repo provider to send webhooks to Komodo`,
+      label: t("resources:webhooks"),
+      description: t("resources:webhooksDescription", {
+        integration: webhookIntegration,
+      }),
       contentHidden: !show.webhooks,
       actions: (
         <ShowHideButton
@@ -344,8 +352,8 @@ export default function ResourceSyncConfig({
               return null;
             }
             return (
-              <ConfigItem label="Configure Branch">
-                <Text>Must configure Branch before webhooks will work.</Text>
+              <ConfigItem label={t("resources:configureBranch")}>
+                <Text>{t("resources:mustConfigureBranch")}</Text>
               </ConfigItem>
             );
           },
@@ -353,8 +361,8 @@ export default function ResourceSyncConfig({
           Refresh: () =>
             (update.branch ?? config.branch) && (
               <CopyWebhookUrl
-                label="Webhook URL - Refresh Pending"
-                description="Trigger an update of the pending sync cache."
+                label={t("resources:webhookUrlRefreshPending")}
+                description={t("resources:webhookUrlRefreshPendingDescription")}
                 integration={webhookIntegration}
                 path={webhookPath("sync", { idOrName, id, name }, "refresh")}
               />
@@ -362,8 +370,8 @@ export default function ResourceSyncConfig({
           Sync: () =>
             (update.branch ?? config.branch) && (
               <CopyWebhookUrl
-                label="Webhook URL - Execute Sync"
-                description="Trigger an execution of the sync."
+                label={t("resources:webhookUrlExecuteSync")}
+                description={t("resources:webhookUrlExecuteSyncDescription")}
                 integration={webhookIntegration}
                 path={webhookPath("sync", { idOrName, id, name }, "sync")}
               />
@@ -377,23 +385,24 @@ export default function ResourceSyncConfig({
       "": [
         sourceConfig,
         {
-          label: "General",
+          label: t("resources:general"),
           fields: {
             resource_path: (values, set) => (
               <ConfigList
-                label="Resource Paths"
-                addLabel="Add Path"
+                label={t("resources:resourcePaths")}
+                addLabel={t("resources:addPath")}
                 description={
-                  <>
-                    Add '.toml' files or folders to the sync,{" "}
-                    <b>relative to the root of the repo.</b>
-                  </>
+                  <Trans
+                    t={t}
+                    i18nKey="resources:resourcePathsRepoDescription"
+                    components={{ b: <b /> }}
+                  />
                 }
                 field="resource_path"
                 values={values ?? []}
                 set={set}
                 disabled={disabled}
-                placeholder="Input resource path"
+                placeholder={t("resources:inputResourcePath")}
               />
             ),
             ...generalCommon.fields,
@@ -409,9 +418,8 @@ export default function ResourceSyncConfig({
     groups = {
       "": [
         {
-          label: "Resource File",
-          description:
-            "Manage the resource file contents here, or use a git repo / the files on host option.",
+          label: t("resources:resourceFile"),
+          description: t("resources:resourceFileDescription"),
           actions: (
             <ShowHideButton
               show={show.file}
@@ -425,7 +433,7 @@ export default function ResourceSyncConfig({
                 <MonacoEditor
                   value={
                     file_contents ||
-                    "# Initialize the sync to import your current resources.\n"
+                    `${t("resources:addResourcesToGetStarted")}\n`
                   }
                   onValueChange={(file_contents) => set({ file_contents })}
                   language="fancy_toml"

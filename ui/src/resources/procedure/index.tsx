@@ -4,6 +4,7 @@ import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import { StatusBadge } from "mogh_ui";
 import ProcedureTable from "./table";
 import NewResource from "@/resources/new";
@@ -42,7 +43,10 @@ export const ProcedureComponents: RequiredResourceComponents<
       useRead("GetProceduresSummary", {}, { refetchInterval: 10_000 }).data,
     ),
 
-  Description: () => <>Orchestrate multiple Komodo executions.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("procedureDescription")}</>;
+  },
 
   New: () => <NewResource type="Procedure" />,
 

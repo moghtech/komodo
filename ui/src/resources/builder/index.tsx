@@ -3,6 +3,7 @@ import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import ResourceLink from "@/resources/link";
 import NewResource from "@/resources/new";
 import BuilderTable from "./table";
@@ -45,7 +46,10 @@ export const BuilderComponents: RequiredResourceComponents<
     return [{ intention: "Good", value: summary?.total ?? 0, title: "Total" }];
   },
 
-  Description: () => <>Build on your servers, or single-use AWS instances.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("builderDescription")}</>;
+  },
 
   New: () => {
     const [type, setType] = useState<Types.BuilderConfig["type"]>("Server");

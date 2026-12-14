@@ -2,6 +2,7 @@ import { useExecute, useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import NewResource from "@/resources/new";
 import AlerterTable from "./table";
 import ResourceHeader from "../header";
@@ -42,7 +43,10 @@ export const AlerterComponents: RequiredResourceComponents<
     return [{ intention: "Good", value: summary?.total ?? 0, title: "Total" }];
   },
 
-  Description: () => <>Route alerts to various endpoints.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("alerterDescription")}</>;
+  },
 
   New: () => <NewResource type="Alerter" />,
 

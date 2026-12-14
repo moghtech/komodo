@@ -14,6 +14,7 @@ import {
   useLoginOptions,
 } from "mogh_ui";
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 
 export interface LoginRecordsTableProps extends Omit<SectionProps, "title"> {
   title?: string;
@@ -30,12 +31,13 @@ export interface LoginRecordsTableProps extends Omit<SectionProps, "title"> {
  * everyone's logins, other users only their own.
  */
 export default function LoginRecordsTable({
-  title = "Logins",
+  title,
   user,
   providerId,
   issuerId,
   ...sectionProps
 }: LoginRecordsTableProps) {
+  const { t } = useTranslation("common");
   const [page, setPage] = useState(0);
   const { data, isPending } = useRead(
     "ListLoginRecords",
@@ -58,7 +60,7 @@ export default function LoginRecordsTable({
 
   return (
     <Section
-      title={title}
+      title={title ?? t("logins")}
       icon={<ICONS.Login size="1.3rem" />}
       isPending={isPending}
       actions={
@@ -82,15 +84,15 @@ export default function LoginRecordsTable({
       <DataTable
         tableKey="login-records-v1"
         data={records}
-        noResults={<Text c="dimmed">No logins recorded.</Text>}
+        noResults={<Text c="dimmed">{t("noLoginsRecorded")}</Text>}
         columns={[
           {
-            header: "Time",
+            header: t("time"),
             accessorKey: "ts",
             cell: ({ row }) => fmtDateWithMinutes(new Date(row.original.ts)),
           },
           !user && {
-            header: "User",
+            header: t("user"),
             accessorKey: "username",
             cell: ({ row: { original: record } }) =>
               admin ? (
@@ -108,7 +110,7 @@ export default function LoginRecordsTable({
               ),
           },
           {
-            header: "Method",
+            header: t("method"),
             accessorFn: (record) => loginKindLabel(record.kind),
             cell: ({ row: { original: record } }) => {
               const kind = record.kind;
@@ -128,7 +130,7 @@ export default function LoginRecordsTable({
             },
           },
           showExpires && {
-            header: "Expires",
+            header: t("expires"),
             accessorFn: (record) =>
               record.kind.type === "Workload"
                 ? (record.kind.data.expires_at ?? 0)
@@ -140,14 +142,24 @@ export default function LoginRecordsTable({
           {
             header: "2FA",
             accessorKey: "second_factor",
-            cell: ({ row }) =>
-              row.original.second_factor ? (
-                secondFactorLabel(row.original.second_factor)
-              ) : (
-                <Text c="dimmed" size="sm">
-                  None
-                </Text>
-              ),
+            cell: ({ row }) => {
+              const factor = row.original.second_factor;
+              if (!factor) {
+                return (
+                  <Text c="dimmed" size="sm">
+                    {t("none")}
+                  </Text>
+                );
+              }
+              switch (factor) {
+                case Types.LoginSecondFactor.Passkey:
+                  return t("passkey");
+                case Types.LoginSecondFactor.Totp:
+                  return "TOTP";
+                case Types.LoginSecondFactor.TotpRecovery:
+                  return t("recoveryCode");
+              }
+            },
           },
           {
             header: "IP",
@@ -196,12 +208,13 @@ function LoginKind({
   /** Link the provider / issuer page, only available to super admins. */
   link: boolean;
 }) {
+  const { t } = useTranslation("common");
   switch (kind.type) {
     case "Local":
       return (
         <Group gap="0.35rem" wrap="nowrap">
           <ICONS.Key size="1rem" />
-          Local
+          {t("local")}
         </Group>
       );
     case "Provider": {
@@ -250,16 +263,5 @@ function loginKindLabel(kind: Types.LoginRecordKind) {
       return kind.data.provider_name;
     case "Workload":
       return `${kind.data.issuer_name} / ${kind.data.rule_name}`;
-  }
-}
-
-function secondFactorLabel(factor: Types.LoginSecondFactor) {
-  switch (factor) {
-    case Types.LoginSecondFactor.Passkey:
-      return "Passkey";
-    case Types.LoginSecondFactor.Totp:
-      return "TOTP";
-    case Types.LoginSecondFactor.TotpRecovery:
-      return "Recovery code";
   }
 }

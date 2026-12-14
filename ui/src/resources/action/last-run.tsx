@@ -4,8 +4,10 @@ import UpdateLog from "@/components/update-log";
 import { Section } from "mogh_ui";
 import { Group, Stack, Text } from "@mantine/core";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 
 export default function ActionLastRun({ id }: { id: string }) {
+  const { t } = useTranslation(["common", "resources"]);
   const updates = useRead("ListUpdates", {
     query: {
       ...getUpdateQuery({ type: "Action", id }, undefined),
@@ -35,16 +37,12 @@ export default function ActionLastRun({ id }: { id: string }) {
 
   return (
     <Stack>
-      {running && (
-        <Text c="dimmed">
-          A run is in progress: its output shows here when it ends.
-        </Text>
-      )}
+      {running && <Text c="dimmed">{t("resources:runInProgress")}</Text>}
       {log?.stdout && (
         <Stack className="bordered-light" p="lg" bdrs="md">
           <Group gap="xs">
-            <Text>Last run:</Text>
-            <Text c="Good">Stdout</Text>
+            <Text>{t("resources:lastRun")}</Text>
+            <Text c="Good">{t("resources:stdout")}</Text>
           </Group>
           <UpdateLog log={log.stdout} />
         </Stack>
@@ -52,21 +50,21 @@ export default function ActionLastRun({ id }: { id: string }) {
       {log?.stderr && (
         <Stack className="bordered-light" p="lg" bdrs="md">
           <Group gap="xs">
-            <Text>Last run:</Text>
-            <Text c="Critical">Stderr</Text>
+            <Text>{t("resources:lastRun")}</Text>
+            <Text c="Critical">{t("resources:stderr")}</Text>
           </Group>
           <UpdateLog log={log.stderr} />
         </Stack>
       )}
       {log && !log.stdout && !log.stderr && (
         <Section withBorder>
-          <Text c="dimmed">Last run: no output</Text>
+          <Text c="dimmed">{t("resources:lastRunNoOutput")}</Text>
         </Section>
       )}
       {errors.map((error, i) => (
         <Stack key={i} className="bordered-light" p="lg" bdrs="md">
           <Group gap="xs">
-            <Text>Last run failed before running:</Text>
+            <Text>{t("resources:lastRunFailedBeforeRunning")}</Text>
             <Text c="Critical">{error.stage}</Text>
           </Group>
           <UpdateLog log={error.stderr} />
@@ -74,7 +72,7 @@ export default function ActionLastRun({ id }: { id: string }) {
       ))}
       {updates && !finished && !running && (
         <Section withBorder>
-          <Text c="Neutral">Never run</Text>
+          <Text c="Neutral">{t("common:neverRun")}</Text>
         </Section>
       )}
     </Stack>

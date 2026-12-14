@@ -2,6 +2,7 @@ import { resourceSyncStateIntention } from "@/lib/color";
 import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import { fmtDate, StatusBadge } from "mogh_ui";
 import ResourceSyncTable from "./table";
 import { RequiredResourceComponents } from "@/resources";
@@ -70,7 +71,10 @@ export const ResourceSyncComponents: RequiredResourceComponents<
     ];
   },
 
-  Description: () => <>Declare resources in TOML files.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("syncDescription")}</>;
+  },
 
   New: ({ repoId }) => (
     <NewResource

@@ -7,6 +7,7 @@ import { useListItem, usePermissions, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import { StatusBadge } from "mogh_ui";
 import SwarmTable from "./table";
 import NewResource from "@/resources/new";
@@ -63,7 +64,10 @@ export const SwarmComponents: RequiredResourceComponents<
     ];
   },
 
-  Description: () => <>Control and monitor docker swarms.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("swarmDescription")}</>;
+  },
 
   New: () => <NewResource type="Swarm" />,
 

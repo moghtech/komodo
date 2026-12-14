@@ -4,6 +4,7 @@ import { useSessionStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import { useState } from "react";
 import { ActionIcon, Box, Button, Group, Stack, Text } from "@mantine/core";
+import { Trans, useTranslation } from "react-i18next";
 import TargetTerminal from "./target";
 import { ICONS } from "@/lib/icons";
 import NewTerminal from "./new";
@@ -20,6 +21,7 @@ export default function TerminalSection({
   services,
   ...props
 }: TerminalSectionProps) {
+  const { t } = useTranslation("resources");
   const { data: terminals, refetch: refetchTerminals } = useRead(
     "ListTerminals",
     {
@@ -34,7 +36,10 @@ export default function TerminalSection({
 
   const { mutateAsync: deleteTerminal } = useWrite("DeleteTerminal", {
     onSuccess: () =>
-      notifications.show({ message: "Terminal deleted.", color: "green" }),
+      notifications.show({
+        message: t("terminalDeleted"),
+        color: "green",
+      }),
   });
 
   // Per browser tab session, under the target: a localStorage key per
@@ -117,7 +122,7 @@ export default function TerminalSection({
             leftSection={<ICONS.Refresh size="1rem" />}
             onClick={() => triggerReconnect()}
           >
-            Reconnect
+            {t("reconnect")}
           </Button>
         ) : null}
       </Group>
@@ -149,10 +154,14 @@ export default function TerminalSection({
           >
             <Group>
               <ICONS.Terminal size="2rem" />
-              <Text fz="h2">No Terminals</Text>
+              <Text fz="h2">{t("noTerminals")}</Text>
             </Group>
             <Text c="dimmed">
-              Create a terminal using the <b>New</b> button.
+              <Trans
+                t={t}
+                i18nKey="createTerminalHint"
+                components={{ b: <b /> }}
+              />
             </Text>
           </Stack>
         </Stack>

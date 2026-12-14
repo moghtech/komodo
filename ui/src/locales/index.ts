@@ -5,6 +5,7 @@ import enEnums from "./en/enums.json";
 import enDashboard from "./en/dashboard.json";
 import enAlerts from "./en/alerts.json";
 import enUpdates from "./en/updates.json";
+import enResources from "./en/resources.json";
 
 export const NAMESPACES = [
   "common",
@@ -13,6 +14,7 @@ export const NAMESPACES = [
   "dashboard",
   "alerts",
   "updates",
+  "resources",
 ] as const;
 export type Namespace = (typeof NAMESPACES)[number];
 export const DEFAULT_NS: Namespace = "common";
@@ -24,6 +26,7 @@ export const EN_RESOURCES = {
   dashboard: enDashboard,
   alerts: enAlerts,
   updates: enUpdates,
+  resources: enResources,
 } as const;
 
 export type LocaleResources = {
@@ -32,14 +35,16 @@ export type LocaleResources = {
 
 const LOADERS: Record<Exclude<Locale, "en">, () => Promise<LocaleResources>> = {
   "zh-CN": async () => {
-    const [common, nav, enums, dashboard, alerts, updates] = await Promise.all([
-      import("./zh-CN/common.json"),
-      import("./zh-CN/nav.json"),
-      import("./zh-CN/enums.json"),
-      import("./zh-CN/dashboard.json"),
-      import("./zh-CN/alerts.json"),
-      import("./zh-CN/updates.json"),
-    ]);
+    const [common, nav, enums, dashboard, alerts, updates, resources] =
+      await Promise.all([
+        import("./zh-CN/common.json"),
+        import("./zh-CN/nav.json"),
+        import("./zh-CN/enums.json"),
+        import("./zh-CN/dashboard.json"),
+        import("./zh-CN/alerts.json"),
+        import("./zh-CN/updates.json"),
+        import("./zh-CN/resources.json"),
+      ]);
     return {
       common: common.default,
       nav: nav.default,
@@ -47,6 +52,7 @@ const LOADERS: Record<Exclude<Locale, "en">, () => Promise<LocaleResources>> = {
       dashboard: dashboard.default,
       alerts: alerts.default,
       updates: updates.default,
+      resources: resources.default,
     };
   },
 };

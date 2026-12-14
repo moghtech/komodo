@@ -15,6 +15,7 @@ import {
 import { notifications } from "@mantine/notifications";
 import { Types } from "komodo_client";
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import { useSearchCombobox } from "mogh_ui";
 import { nextTerminalName } from "@/lib/links";
 
@@ -39,10 +40,14 @@ export default function NewTerminal({
   targetProps,
   ...comboboxProps
 }: NewTerminalProps) {
+  const { t } = useTranslation("resources");
   const [service, setService] = useState<string | undefined>(undefined);
   const { mutateAsync: createTerminal } = useWrite("CreateTerminal", {
     onSuccess: () =>
-      notifications.show({ message: "Terminal created.", color: "green" }),
+      notifications.show({
+        message: t("terminalCreated"),
+        color: "green",
+      }),
   });
 
   const picker = useSearchCombobox();
@@ -110,7 +115,7 @@ export default function NewTerminal({
       }}
       onClose={() => setService(undefined)}
       searchPlaceholder={
-        !!services && !service ? "Select Service" : "Select Command"
+        !!services && !service ? t("selectService") : t("selectCommand")
       }
       {...comboboxProps}
       target={
@@ -119,7 +124,7 @@ export default function NewTerminal({
           onClick={() => combobox.toggleDropdown()}
           {...targetProps}
         >
-          New
+          {t("new")}
         </Button>
       }
     >
@@ -133,7 +138,7 @@ export default function NewTerminal({
       {(!services || !!service) && (
         <>
           {isServer && !search && (
-            <Combobox.Option value="Default">Default</Combobox.Option>
+            <Combobox.Option value="Default">{t("default")}</Combobox.Option>
           )}
           {filtered.map((command) => (
             <Combobox.Option key={command} value={command}>
@@ -144,8 +149,8 @@ export default function NewTerminal({
                     size="sm"
                     variant="subtle"
                     color="red"
-                    aria-label={`Remove ${command}`}
-                    title="Remove"
+                    aria-label={`${t("remove")} ${command}`}
+                    title={t("remove")}
                     onClick={(e) => {
                       // Not a pick of the option.
                       e.stopPropagation();
@@ -170,7 +175,7 @@ export default function NewTerminal({
           >
             <Group justify="center" gap="xs">
               <ICONS.Create size="1rem" />
-              Custom
+              {t("custom")}
             </Group>
           </Combobox.Option>
         </>

@@ -6,6 +6,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { notifications } from "@mantine/notifications";
+import { Trans, useTranslation } from "react-i18next";
 import { useDeployment } from ".";
 import { Types } from "komodo_client";
 import { ActionIcon, Box, Button, HoverCard } from "@mantine/core";
@@ -48,6 +49,7 @@ export function DeploymentUpdateAvailableBadge({ id }: { id: string }) {
  * who may execute the Deployment, else the badge.
  */
 export default function DeploymentUpdateAvailable({ id }: { id: string }) {
+  const { t } = useTranslation(["common", "resources"]);
   const { canExecute } = usePermissions({ type: "Deployment", id });
   const { mutateAsync: deploy, isPending } = useExecute("Deploy");
   const inv = useInvalidate();
@@ -55,7 +57,10 @@ export default function DeploymentUpdateAvailable({ id }: { id: string }) {
     "CheckDeploymentForUpdate",
     {
       onSuccess: () => {
-        notifications.show({ message: "Checked for updates", color: "blue" });
+        notifications.show({
+          message: t("resources:checkedForUpdates"),
+          color: "blue",
+        });
         inv(["ListDeployments"]);
       },
     },
@@ -82,23 +87,25 @@ export default function DeploymentUpdateAvailable({ id }: { id: string }) {
     <>
       <Box>
         <Button
-          title="Check for updates"
+          title={t("resources:checkForUpdates")}
           variant="outline"
           c="dimmed"
           rightSection={<ICONS.UpdateAvailable size="1rem" />}
           onClick={() => checkForUpdate({ deployment: id })}
           loading={checkPending}
         >
-          Check
+          {t("resources:check")}
         </Button>
       </Box>
       {info?.update_available && (
         <Box>
           <ConfirmModalWithDisable
             title={
-              <>
-                Confirm <b>Redeploy</b>
-              </>
+              <Trans
+                t={t}
+                i18nKey="common:confirmRedeploy"
+                components={{ b: <b /> }}
+              />
             }
             confirmText={deployment.name}
             icon={<ICONS.UpdateAvailable size="1rem" />}
@@ -113,7 +120,7 @@ export default function DeploymentUpdateAvailable({ id }: { id: string }) {
             }
             loading={pending}
           >
-            Update Available
+            {t("resources:updateAvailable")}
           </ConfirmModalWithDisable>
         </Box>
       )}
@@ -122,6 +129,7 @@ export default function DeploymentUpdateAvailable({ id }: { id: string }) {
 }
 
 function UpdateAvailableHoverCard({ small }: { small?: boolean }) {
+  const { t } = useTranslation("resources");
   return (
     <Box>
       <HoverCard>
@@ -131,7 +139,7 @@ function UpdateAvailableHoverCard({ small }: { small?: boolean }) {
               variant="outline"
               bd={"1px solid " + hexColorByIntention("Neutral")}
               size="md"
-              aria-label="Update available"
+              aria-label={t("updateAvailable")}
             >
               <ICONS.UpdateAvailable size="1rem" />
             </ActionIcon>
@@ -141,11 +149,11 @@ function UpdateAvailableHoverCard({ small }: { small?: boolean }) {
               bd={"1px solid " + hexColorByIntention("Neutral")}
               leftSection={<ICONS.UpdateAvailable size="1rem" />}
             >
-              Update Available
+              {t("updateAvailable")}
             </Button>
           )}
         </HoverCard.Target>
-        <HoverCard.Dropdown>There is a newer image available.</HoverCard.Dropdown>
+        <HoverCard.Dropdown>{t("newerImageAvailable")}</HoverCard.Dropdown>
       </HoverCard>
     </Box>
   );

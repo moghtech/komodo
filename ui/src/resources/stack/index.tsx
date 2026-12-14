@@ -2,6 +2,7 @@ import { stackStateIntention } from "@/lib/color";
 import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Types } from "komodo_client";
+import { useTranslation } from "react-i18next";
 import { StatusBadge } from "mogh_ui";
 import { RequiredResourceComponents } from "@/resources";
 import StackTable from "./table";
@@ -96,7 +97,10 @@ export const StackComponents: RequiredResourceComponents<
     ];
   },
 
-  Description: () => <>Deploy docker compose files.</>,
+  Description: () => {
+    const { t } = useTranslation("resources");
+    return <>{t("stackDescription")}</>;
+  },
 
   New: (props) => <NewResourceWithDeployTarget type="Stack" {...props} />,
 

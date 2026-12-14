@@ -7,6 +7,7 @@ import {
 } from "@/lib/hooks";
 import { SyncRunPreview, syncFilesHidden, syncRunPreview } from "@/lib/sync";
 import { Group, Text } from "@mantine/core";
+import { useTranslation } from "react-i18next";
 import { useQueries } from "@tanstack/react-query";
 import { Types } from "komodo_client";
 
@@ -84,10 +85,11 @@ export function SyncRunPreviewLine({
 }: {
   preview: SyncRunPreview | undefined;
 }) {
+  const { t } = useTranslation("resources");
   if (!preview) {
     return (
       <Text fz="sm" c="dimmed">
-        Loading pending changes...
+        {t("loadingPendingChanges")}
       </Text>
     );
   }
@@ -102,16 +104,16 @@ export function SyncRunPreviewLine({
   if (!creates && !updates && !deletes && !deploys) {
     return (
       <Text fz="sm" c="dimmed">
-        No pending changes
+        {t("noPendingChanges")}
       </Text>
     );
   }
   return (
     <Group gap="sm" fz="sm">
-      {!!creates && <Text c="green">{creates} to create</Text>}
-      {!!updates && <Text c="blue">{updates} to update</Text>}
-      {!!deletes && <Text c="red">{deletes} to delete</Text>}
-      {!!deploys && <Text c="yellow">{deploys} to deploy</Text>}
+      {!!creates && <Text c="green">{t("toCreate", { count: creates })}</Text>}
+      {!!updates && <Text c="blue">{t("toUpdate", { count: updates })}</Text>}
+      {!!deletes && <Text c="red">{t("toDelete", { count: deletes })}</Text>}
+      {!!deploys && <Text c="yellow">{t("toDeploy", { count: deploys })}</Text>}
     </Group>
   );
 }
