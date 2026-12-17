@@ -34,6 +34,7 @@ Terminal sessions can also be accessed from the command line using the [Komodo C
 
 - `km ssh <server>` — open a shell on a server
 - `km exec <container> <shell>` — exec into a container
+- `km exec --stack <stack> <service> <shell>` / `km exec --deployment <deployment> <shell>` — exec into the container of a Stack service / Deployment, with terminal permission on the Stack / Deployment
 - `km attach <container>` — attach to a container's main process
 
 Press **Alt+Q** to disconnect from any CLI terminal session while the session itself stays running.
