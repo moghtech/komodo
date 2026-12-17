@@ -25,6 +25,7 @@ use crate::{
     },
     validations::validated_user_group_name,
   },
+  permission::invalidate_readable_tags_cache,
   state::db_client,
 };
 
@@ -165,6 +166,8 @@ impl Resolve<WriteArgs> for DeleteUserGroup {
       .await
       .context("failed to clean up UserGroups permissions. User Group has been deleted")?;
 
+    invalidate_readable_tags_cache();
+
     Ok(ug)
   }
 }
@@ -273,6 +276,7 @@ async fn change_membership(
     .update_one(filter.clone(), update)
     .await
     .context(failed)?;
+  invalidate_readable_tags_cache();
   let res = db
     .user_groups
     .find_one(filter)
@@ -350,6 +354,7 @@ impl Resolve<WriteArgs> for SetUsersInUserGroup {
       .update_one(filter.clone(), doc! { "$set": { "users": users } })
       .await
       .context("failed to set users on user group")?;
+    invalidate_readable_tags_cache();
     let res = db
       .user_groups
       .find_one(filter)
@@ -391,6 +396,7 @@ impl Resolve<WriteArgs> for SetEveryoneUserGroup {
       )
       .await
       .context("failed to set everyone on user group")?;
+    invalidate_readable_tags_cache();
     let res = db
       .user_groups
       .find_one(filter)

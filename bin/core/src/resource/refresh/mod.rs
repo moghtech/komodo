@@ -75,6 +75,7 @@ pub async fn refresh_all_resources_cache() {
     }
   };
   all_resources_cache().store(all.into());
+  crate::permission::refresh_readable_tags_cache().await;
 }
 
 pub fn spawn_resource_refresh_loop() {

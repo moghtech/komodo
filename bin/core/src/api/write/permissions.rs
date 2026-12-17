@@ -39,6 +39,7 @@ use crate::{
     status::{NotFoundContext as _, request_object_id},
     user::lock_user,
   },
+  permission::invalidate_readable_tags_cache,
   resource::{self, KomodoResource},
   state::db_client,
 };
@@ -185,6 +186,8 @@ impl Resolve<WriteArgs> for UpdateUserAdmin {
     .await
     .context("Failed to update user admin status on database")?;
 
+    invalidate_readable_tags_cache();
+
     Ok(UpdateUserAdminResponse {})
   }
 }
@@ -284,6 +287,8 @@ impl Resolve<WriteArgs> for UpdateUserBasePermissions {
     .await
     .context("Failed to update user base permissions on database")?;
 
+    invalidate_readable_tags_cache();
+
     Ok(UpdateUserBasePermissionsResponse {})
   }
 }
@@ -374,6 +379,8 @@ impl Resolve<WriteArgs> for UpdatePermissionOnResourceType {
           })?;
       }
     }
+
+    invalidate_readable_tags_cache();
 
     Ok(UpdatePermissionOnResourceTypeResponse {})
   }
@@ -469,6 +476,8 @@ impl Resolve<WriteArgs> for UpdatePermissionOnTarget {
       )
       .with_options(UpdateOptions::builder().upsert(true).build())
       .await?;
+
+    invalidate_readable_tags_cache();
 
     Ok(UpdatePermissionOnTargetResponse {})
   }

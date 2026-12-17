@@ -10,7 +10,10 @@ use mogh_auth_server::AuthImpl as _;
 use mogh_cache::CloneCache;
 use mogh_error::{AddStatusCodeError as _, StatusCode};
 
-use crate::{auth::KomodoAuthImpl, state::db_client};
+use crate::{
+  auth::KomodoAuthImpl, permission::invalidate_readable_tags_cache,
+  state::db_client,
+};
 
 /// Refuses (403) a workload user (the user of a trusted issuer rule,
 /// eg. a CI job's) the requests which make a credential: a service
@@ -217,6 +220,7 @@ pub async fn delete_users_with_cleanup(
   {
     warn!("Failed to clean up deleted users permissions | {e:?}");
   };
+  invalidate_readable_tags_cache();
   if let Err(e) = db
     .api_keys
     .delete_many(doc! { "user_id": { "$in": user_ids } })
