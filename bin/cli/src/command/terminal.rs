@@ -49,31 +49,26 @@ pub async fn handle_exec(
     server,
     container,
     shell,
+    stack,
+    deployment,
     recreate,
   }: &Exec,
 ) -> anyhow::Result<()> {
-  let server = get_server(server.clone(), container).await?;
+  let target =
+    ContainerTarget::resolve(server, stack, *deployment, container)
+      .await?;
+  let label = target.label();
   handle_terminal_forwarding(
-    &format!("{server}/{container}"),
-    async {
-      super::komodo_client()
-        .await?
-        .connect_container_terminal(
-          server,
-          container.to_string(),
-          None,
-          Some(InitTerminal {
-            command: Some(shell.to_string()),
-            recreate: if *recreate {
-              TerminalRecreateMode::Always
-            } else {
-              TerminalRecreateMode::DifferentCommand
-            },
-            mode: Some(ContainerTerminalMode::Exec),
-          }),
-        )
-        .await
-    },
+    &label,
+    target.connect(InitTerminal {
+      command: Some(shell.to_string()),
+      recreate: if *recreate {
+        TerminalRecreateMode::Always
+      } else {
+        TerminalRecreateMode::DifferentCommand
+      },
+      mode: Some(ContainerTerminalMode::Exec),
+    }),
   )
   .await
 }
@@ -82,33 +77,112 @@ pub async fn handle_attach(
   Attach {
     server,
     container,
+    stack,
+    deployment,
     recreate,
   }: &Attach,
 ) -> anyhow::Result<()> {
-  let server = get_server(server.clone(), container).await?;
+  let target =
+    ContainerTarget::resolve(server, stack, *deployment, container)
+      .await?;
+  let label = format!("{}-attach", target.label());
   handle_terminal_forwarding(
-    &format!("{server}/{container}-attach"),
-    async {
-      super::komodo_client()
-        .await?
-        .connect_container_terminal(
-          server,
-          container.to_string(),
-          None,
-          Some(InitTerminal {
-            command: None,
-            recreate: if *recreate {
-              TerminalRecreateMode::Always
-            } else {
-              TerminalRecreateMode::DifferentCommand
-            },
-            mode: Some(ContainerTerminalMode::Attach),
-          }),
-        )
-        .await
-    },
+    &label,
+    target.connect(InitTerminal {
+      command: None,
+      recreate: if *recreate {
+        TerminalRecreateMode::Always
+      } else {
+        TerminalRecreateMode::DifferentCommand
+      },
+      mode: Some(ContainerTerminalMode::Attach),
+    }),
   )
   .await
+}
+
+/// The container a `km exec` / `km attach` terminal connects to.
+/// Core checks the terminal permission on what it is addressed by:
+/// the Server for a container, the Stack / Deployment otherwise.
+/// So users with terminal permission on a Stack or Deployment, but
+/// not on its Server, can connect with `--stack` / `--deployment`.
+enum ContainerTarget {
+  Container { server: String, container: String },
+  StackService { stack: String, service: String },
+  Deployment { deployment: String },
+}
+
+impl ContainerTarget {
+  /// `name` is the container, the Stack service with `--stack`,
+  /// or the Deployment with `--deployment`.
+  async fn resolve(
+    server: &Option<String>,
+    stack: &Option<String>,
+    deployment: bool,
+    name: &str,
+  ) -> anyhow::Result<Self> {
+    if let Some(stack) = stack {
+      return Ok(Self::StackService {
+        stack: stack.clone(),
+        service: name.to_string(),
+      });
+    }
+    if deployment {
+      return Ok(Self::Deployment {
+        deployment: name.to_string(),
+      });
+    }
+    Ok(Self::Container {
+      server: get_server(server.clone(), name).await?,
+      container: name.to_string(),
+    })
+  }
+
+  fn label(&self) -> String {
+    match self {
+      Self::Container { server, container } => {
+        format!("{server}/{container}")
+      }
+      Self::StackService { stack, service } => {
+        format!("{stack}/{service}")
+      }
+      Self::Deployment { deployment } => deployment.clone(),
+    }
+  }
+
+  async fn connect(
+    self,
+    init: InitTerminal,
+  ) -> anyhow::Result<TerminalWebsocket> {
+    let client = super::komodo_client().await?;
+    match self {
+      Self::Container { server, container } => {
+        client
+          .connect_container_terminal(
+            server,
+            container,
+            None,
+            Some(init),
+          )
+          .await
+      }
+      Self::StackService { stack, service } => {
+        client
+          .connect_stack_service_terminal(
+            stack,
+            service,
+            None,
+            Some(init),
+          )
+          .await
+      }
+      Self::Deployment { deployment } => {
+        client
+          .connect_deployment_terminal(deployment, None, Some(init))
+          .await
+      }
+    }
+  }
 }
 
 async fn get_server(
