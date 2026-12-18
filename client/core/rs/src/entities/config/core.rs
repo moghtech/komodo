@@ -707,6 +707,14 @@ pub struct CoreConfig {
   #[serde(default = "default_unhealthy_alert_dwell")]
   pub unhealthy_alert_dwell: Timelength,
 
+  /// How long the latest image digest fetched from a registry is reused
+  /// by automated update checks (Global Auto Update, batch checks)
+  /// before querying the registry again. Manual single resource
+  /// update checks always query the registry.
+  /// Default: `10-min`
+  #[serde(default = "default_image_digest_cache_ttl")]
+  pub image_digest_cache_ttl: Timelength,
+
   // ===================
   // = Cloud Providers =
   // ===================
@@ -1001,6 +1009,10 @@ fn default_unhealthy_alert_dwell() -> Timelength {
   Timelength::OneMinute
 }
 
+fn default_image_digest_cache_ttl() -> Timelength {
+  Timelength::TenMinutes
+}
+
 fn default_ssl_key_file() -> String {
   "/config/ssl/key.pem".to_string()
 }
@@ -1094,6 +1106,7 @@ impl Default for CoreConfig {
       resource_poll_interval: default_poll_interval(),
       monitoring_interval: default_monitoring_interval(),
       unhealthy_alert_dwell: default_unhealthy_alert_dwell(),
+      image_digest_cache_ttl: default_image_digest_cache_ttl(),
       aws: Default::default(),
       git_providers: Default::default(),
       image_registries: Default::default(),
@@ -1171,6 +1184,7 @@ impl CoreConfig {
       resource_poll_interval: config.resource_poll_interval,
       monitoring_interval: config.monitoring_interval,
       unhealthy_alert_dwell: config.unhealthy_alert_dwell,
+      image_digest_cache_ttl: config.image_digest_cache_ttl,
       keep_stats_for_days: config.keep_stats_for_days,
       keep_alerts_for_days: config.keep_alerts_for_days,
       keep_updates_for_days: config.keep_updates_for_days,

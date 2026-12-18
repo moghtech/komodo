@@ -276,6 +276,7 @@ mod tests {
     "KOMODO_RESOURCE_POLL_INTERVAL" = "5-min" => |c| c.resource_poll_interval == Timelength::FiveMinutes;
     "KOMODO_MONITORING_INTERVAL" = "30-sec" => |c| c.monitoring_interval == Timelength::ThirtySeconds;
     "KOMODO_UNHEALTHY_ALERT_DWELL" = "2-min" => |c| c.unhealthy_alert_dwell == Timelength::TwoMinutes;
+    "KOMODO_IMAGE_DIGEST_CACHE_TTL" = "5-min" => |c| c.image_digest_cache_ttl == Timelength::FiveMinutes;
     "KOMODO_KEEP_STATS_FOR_DAYS" = "3" => |c| c.keep_stats_for_days == 3;
     "KOMODO_KEEP_ALERTS_FOR_DAYS" = "4" => |c| c.keep_alerts_for_days == 4;
     "KOMODO_KEEP_UPDATES_FOR_DAYS" = "5" => |c| c.keep_updates_for_days == 5;

@@ -374,6 +374,7 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
         self.skip_auto_update,
         true,
         false,
+        true,
       );
       if let Err(e) =
         tokio::time::timeout(AUTO_UPDATE_CHECK_TIMEOUT, check)
@@ -437,6 +438,7 @@ impl Resolve<ExecuteArgs> for GlobalAutoUpdate {
         deployment,
         &swarm_or_server,
         self.skip_auto_update,
+        true,
         true,
       );
       if let Err(e) =
