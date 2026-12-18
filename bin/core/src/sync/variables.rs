@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use anyhow::Context;
-use database::encryption::REDACTED;
+use database::encryption::{
+  Classified, REDACTED, classify, is_sealed,
+};
 use formatting::{Color, bold, colored, muted};
 use komodo_client::{
   api::write::*,
@@ -12,7 +14,9 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs, helpers::mask::mask_variable_value,
+  api::write::WriteArgs,
+  encryption::{self, VARIABLE_VALUE},
+  helpers::mask::mask_variable_value,
   variables::list_variables,
 };
 
@@ -47,9 +51,35 @@ pub struct ToUpdateItem {
   pub update_is_secret: bool,
 }
 
+/// A sync file holds the value of a secret Variable encrypted as a
+/// Commit with `encrypt_secret_variables` writes it: sealed under
+/// Core's key for the Variable of its name, as Core stores it. Opened
+/// here, so it is compared and written like a plaintext value. Err:
+/// it can't be decrypted (eg. sealed with a key Core no longer has).
+fn open_declared(mut variable: Variable) -> anyhow::Result<Variable> {
+  if is_sealed(&variable.value) {
+    variable.value =
+      encryption::open(&variable.value, VARIABLE_VALUE, &variable.name)
+        .with_context(|| {
+          format!(
+            "The value of Variable '{}' in the sync file can't be decrypted: it may be encrypted with a key Core doesn't have, or for another Variable. Commit the Sync again, or set the value in plaintext.",
+            variable.name
+          )
+        })?
+        .to_string();
+    variable.is_secret = true;
+  }
+  Ok(variable)
+}
+
+/// `commit_encrypted`: for a managed Sync, whether a Commit writes the
+/// secret values encrypted. A value which matches, but isn't written
+/// as a Commit would write it ([written_as_committed]), is then a
+/// change too, which the Commit makes.
 pub async fn get_updates_for_view(
   variables: &[Variable],
   delete: bool,
+  commit_encrypted: Option<bool>,
 ) -> anyhow::Result<Vec<DiffData>> {
   let map = list_variables(None)
     .await?
@@ -72,15 +102,44 @@ pub async fn get_updates_for_view(
     }
   }
 
-  for variable in variables {
-    if let Some(diff) =
-      diff_for_view(map.get(&variable.name), variable)?
-    {
+  for declared in variables {
+    let variable = open_declared(declared.clone())?;
+    let current = map.get(&variable.name);
+    if let Some(diff) = diff_for_view(current, &variable)? {
       diffs.push(diff);
+    } else if let Some(encrypt) = commit_encrypted
+      && let Some(current) = current
+      && !is_redacted(declared)
+      && !written_as_committed(
+        &declared.value,
+        encrypt && current.is_secret,
+      )
+    {
+      let masked = variable_to_masked_toml(&variable, true)?;
+      diffs.push(DiffData::Update {
+        proposed: format!(
+          "# The (secret) value is committed {}.\n{masked}",
+          if encrypt { "encrypted" } else { "in plaintext" },
+        ),
+        current: masked,
+      });
     }
   }
 
   Ok(diffs)
+}
+
+/// Whether a value in a sync file is written as a Commit writes it:
+/// `encrypted` under Core's current key (eg. not the previous one,
+/// after a rotation), or in plaintext. Not the exact text: Core seals a
+/// value again whenever it is written, also by a run of the Sync.
+fn written_as_committed(value: &str, encrypted: bool) -> bool {
+  if encrypted {
+    classify(value)
+      == Classified::Sealed(encryption::keys().current_id())
+  } else {
+    !is_sealed(value)
+  }
 }
 
 /// A Variable value of [REDACTED] in a sync file, eg. from contents
@@ -166,6 +225,7 @@ pub async fn get_updates_for_execution(
   }
 
   for variable in variables {
+    let variable = open_declared(variable)?;
     match map.get(&variable.name) {
       Some(original) => {
         to_update.extend(update_for_execution(original, variable))
@@ -428,6 +488,7 @@ async fn update_variable_is_secret(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::resource::toml_export::export_variable;
 
   fn variable(value: &str, is_secret: bool) -> Variable {
     Variable {
@@ -436,6 +497,63 @@ mod tests {
       value: value.to_string(),
       is_secret,
     }
+  }
+
+  /// A value exported encrypted reads back in a Sync as the
+  /// plaintext of a secret Variable, and only for the Variable of the
+  /// name it was sealed for.
+  #[test]
+  fn encrypted_export_round_trips() {
+    encryption::init_test_keys();
+    let stored = Variable {
+      value: encryption::seal("hunter2", VARIABLE_VALUE, "VAR")
+        .unwrap(),
+      ..variable("", true)
+    };
+
+    // Exported as stored to admins, masked otherwise, or opened.
+    let exported = export_variable(stored.clone(), false, true);
+    assert_eq!(exported.value, stored.value);
+    let masked = export_variable(stored.clone(), true, true);
+    assert_eq!(masked.value, mask_variable_value("hunter2"));
+    let plain = export_variable(stored.clone(), false, false);
+    assert_eq!(plain.value, "hunter2");
+    // A non secret Variable is exported as it is.
+    let public =
+      export_variable(variable("value", false), false, true);
+    assert_eq!(public.value, "value");
+
+    // The Sync opens it, also when the file drops the secret flag.
+    let declared = open_declared(Variable {
+      is_secret: false,
+      ..exported.clone()
+    })
+    .unwrap();
+    assert_eq!(declared.value, "hunter2");
+    assert!(declared.is_secret);
+    // A plaintext value is read as it is.
+    assert_eq!(open_declared(plain).unwrap().value, "hunter2");
+    // Sealed for another Variable: refused, never written.
+    let moved = Variable {
+      name: String::from("OTHER"),
+      ..exported
+    };
+    let e = open_declared(moved).unwrap_err().to_string();
+    assert!(e.contains("Variable 'OTHER'"), "{e}");
+  }
+
+  /// A managed Sync compares how a value is written by the key it is
+  /// sealed under, not the text, which changes whenever Core writes it.
+  #[test]
+  fn written_as_committed_by_key() {
+    encryption::init_test_keys();
+    let sealed =
+      || encryption::seal("hunter2", VARIABLE_VALUE, "VAR").unwrap();
+    assert_ne!(sealed(), sealed());
+    assert!(written_as_committed(&sealed(), true));
+    assert!(!written_as_committed("hunter2", true));
+    assert!(written_as_committed("hunter2", false));
+    assert!(!written_as_committed(&sealed(), false));
   }
 
   #[test]

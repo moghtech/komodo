@@ -6465,6 +6465,13 @@
             "null"
           ]
         },
+        "encrypt_secret_variables": {
+          "description": "Whether Commit writes the values of secret Variables encrypted,\nas Core stores them (sealed under its encryption key). The sync\nopens them with the key. Otherwise they are committed in\nplaintext.\nDefault: true",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "include_user_groups": {
           "description": "Whether sync should include user groups.",
           "type": [

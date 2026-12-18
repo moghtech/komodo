@@ -2674,6 +2674,14 @@ export interface ResourceSyncConfig {
     match_tags?: string[];
     /** Whether sync should include variables. */
     include_variables?: boolean;
+    /**
+     * Whether Commit writes the values of secret Variables encrypted,
+     * as Core stores them (sealed under its encryption key). The sync
+     * opens them with the key. Otherwise they are committed in
+     * plaintext.
+     * Default: true
+     */
+    encrypt_secret_variables: boolean;
     /** Whether sync should include user groups. */
     include_user_groups?: boolean;
     /**
@@ -8374,7 +8382,8 @@ export interface ResourcesToml {
  * url, Build secret args) are exported as `##############`, and so
  * is each environment or file of it which holds a secret Komodo
  * knows. The values of secret Variables are exported as
- * `##############` to non admins. A Sync keeps the current value of
+ * `##############` to non admins, and to admins encrypted (see
+ * `encrypt_secret_variables`). A Sync keeps the current value of
  * whatever a sync file sets to `##############`.
  */
 export interface ExportAllResourcesToToml {
@@ -8394,6 +8403,14 @@ export interface ExportAllResourcesToToml {
      * Default: false
      */
     include_variables?: boolean;
+    /**
+     * Whether to export the values of secret Variables encrypted, as
+     * Core stores them (sealed under its encryption key, for the
+     * Variable of the name). A Sync of the export opens them with the
+     * key. Otherwise they are exported in plaintext (to admins).
+     * Default: `true`
+     */
+    encrypt_secret_variables: boolean;
     /**
      * Whether to include user groups in the exported contents.
      * Default: false
@@ -8418,6 +8435,11 @@ export interface ExportResourcesToToml {
     user_groups?: string[];
     /** Whether to include variables */
     include_variables?: boolean;
+    /**
+     * See [ExportAllResourcesToToml::encrypt_secret_variables].
+     * Default: `true`
+     */
+    encrypt_secret_variables: boolean;
     /**
      * Pass an existing [ResourcesToml] to preserve
      * the meta configuration.

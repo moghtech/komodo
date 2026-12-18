@@ -31,7 +31,9 @@ With `delete` (always on in managed mode), running the Sync also deletes the res
 
 ## Secrets in sync files
 
-Komodo [encrypts](../configuration/encryption.md) the secret variables it stores on the database, but sync files are plain TOML. **Commit to Syncs writes these values in plaintext**, and so does `Export to Toml` for admins and users with Write access on the resource. For everyone else, the UI and API show the secrets
+Komodo [encrypts](../configuration/encryption.md) the secret variables it stores on the database. Commit to Syncs writes their values **encrypted** as Komodo stores them, under the [encryption key](../configuration/encryption.md#the-encryption-key) and bound to the variable's name, and a Sync opens them with the key. So does `Export to Toml` for admins. Turn off `Encrypt Secret Variables` on the Sync (or in the export) to write them in plaintext, eg. to sync them to a Komodo with another key.
+
+Resource secrets and config contents (environments, compose files, ...) are written in plaintext, for admins and users with Write access on the resource. For everyone else, the UI and API show the secrets
 as `##############` in the sync's file contents, pending changes and errors.
 
 ## TOML schema
