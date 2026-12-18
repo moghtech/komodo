@@ -27,7 +27,9 @@ use crate::{
     query::{create_tag, get_tag, get_tag_check_owner},
     status::{conflict_on_duplicate, forbidden},
   },
-  permission::list_resource_ids_for_user,
+  permission::{
+    invalidate_readable_tags_cache, list_resource_ids_for_user,
+  },
   resource::{self, KomodoResource},
   state::db_client,
 };
@@ -167,6 +169,7 @@ impl Resolve<WriteArgs> for DeleteTag {
     )?;
 
     delete_one_by_id(&db_client().tags, &tag.id, None).await?;
+    invalidate_readable_tags_cache();
 
     Ok(tag)
   }

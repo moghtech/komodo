@@ -60,7 +60,10 @@ use crate::{
     },
     update::{add_update, make_update},
   },
-  permission::{get_check_permissions, list_resources_for_user},
+  permission::{
+    get_check_permissions, invalidate_readable_tags_cache,
+    list_resources_for_user,
+  },
   state::{db_client, deployment_status_cache, stack_status_cache},
   sync::include_resource_by_tags,
 };
@@ -1153,6 +1156,7 @@ pub async fn update_meta<T: KomodoResource>(
   if meta.is_none() {
     return Ok(());
   }
+  let tags_changed = meta.tags.is_some();
   let tags = match &meta.tags {
     Some(tags) => Some(resolve_tag_ids(tags, user).await?),
     None => None,
@@ -1166,8 +1170,12 @@ pub async fn update_meta<T: KomodoResource>(
       doc! { "$set": set },
     )
     .await?;
-  // No all resources cache reload: its readers go by the names,
-  // ids and configs, never the description, template or tags.
+  if tags_changed {
+    invalidate_readable_tags_cache();
+    refresh_cache_after_write().await;
+  }
+  // No all resources cache reload for description or template-only
+  // updates: its readers go by names, ids and configs.
   Ok(())
 }
 

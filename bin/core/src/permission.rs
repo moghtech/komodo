@@ -1,20 +1,31 @@
-use std::{collections::HashMap, future::Future};
+use std::{
+  collections::{HashMap, HashSet},
+  future::Future,
+  str::FromStr as _,
+  sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU64, Ordering},
+  },
+};
 
 use anyhow::Context;
 use database::{
-  bson::Document, mongo_indexed::doc, mungos::find::find_collect,
+  bson::{Document, oid::ObjectId},
+  mongo_indexed::doc,
+  mungos::find::find_collect,
 };
 use futures_util::{TryStreamExt, future::BoxFuture};
 use indexmap::IndexSet;
 use komodo_client::{
   api::read::GetPermission,
   entities::{
-    Operation, ResourceTarget,
+    Operation, ResourceTarget, ResourceTargetVariant,
     action::Action,
     alerter::Alerter,
     build::Build,
     builder::Builder,
     deployment::Deployment,
+    komodo_timestamp,
     permission::SpecificPermission,
     permission::{
       Permission, PermissionLevel, PermissionLevelAndSpecifics,
@@ -30,6 +41,7 @@ use komodo_client::{
     user_group::UserGroup,
   },
 };
+use mogh_cache::CloneCache;
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -799,6 +811,317 @@ async fn check_target<T: KomodoResource>(
   )))
 }
 
+macro_rules! for_each_resource_collection {
+  ($all:expr, |$variant:ident, $map:ident| $body:block) => {{
+    for_each_resource_collection!(@one $all, Swarm, swarms, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, Server, servers, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, Stack, stacks, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, Deployment, deployments, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, Build, builds, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, Repo, repos, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, Procedure, procedures, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, Action, actions, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, ResourceSync, syncs, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, Builder, builders, $variant, $map, $body);
+    for_each_resource_collection!(@one $all, Alerter, alerters, $variant, $map, $body);
+  }};
+  (@one $all:expr, $ty:ident, $field:ident, $variant:ident, $map:ident, $body:block) => {{
+    let $variant = ResourceTargetVariant::$ty;
+    let $map = &$all.$field;
+    $body
+  }};
+}
+
+fn base_read_level_for_variant(
+  user: &User,
+  groups: &[UserGroup],
+  resource_type: ResourceTargetVariant,
+  transparent_mode: bool,
+) -> PermissionLevel {
+  let mut level = if transparent_mode {
+    PermissionLevel::Read
+  } else {
+    PermissionLevel::None
+  };
+  if let Some(all_permission) = user.all.get(&resource_type)
+    && all_permission.level > level
+  {
+    level = all_permission.level;
+  }
+  for group in groups {
+    if let Some(all_permission) = group.all.get(&resource_type)
+      && all_permission.level > level
+    {
+      level = all_permission.level;
+    }
+  }
+  level
+}
+
+fn combine_read_levels_by_type(
+  rows: impl IntoIterator<Item = Permission>,
+) -> HashMap<ResourceTargetVariant, HashMap<String, PermissionLevel>>
+{
+  let mut combined: HashMap<
+    ResourceTargetVariant,
+    HashMap<String, PermissionLevel>,
+  > = HashMap::new();
+  for row in rows {
+    let (variant, id) = row.resource_target.extract_variant_id();
+    let entry = combined
+      .entry(variant)
+      .or_default()
+      .entry(id.to_string())
+      .or_insert(PermissionLevel::None);
+    if row.level > *entry {
+      *entry = row.level;
+    }
+  }
+  combined
+}
+
+/// Phase 1 of [readable_tag_object_ids_for_user]: collects tags from
+/// every resource readable via `user.admin`, `transparent_mode`,
+/// `user.all`, `group.all`, or `resource.base_permission`, and returns
+/// the resource types that still have tagged resources with unseen tags.
+fn collect_unrestricted_tag_ids<'a>(
+  all: &'a AllResourcesById,
+  user: &User,
+  groups: &[UserGroup],
+  transparent_mode: bool,
+  tag_ids: &mut HashSet<&'a str>,
+) -> Vec<ResourceTargetVariant> {
+  let mut needed_types = Vec::new();
+  for_each_resource_collection!(all, |variant, map| {
+    let unrestricted = user.admin
+      || base_read_level_for_variant(
+        user,
+        groups,
+        variant,
+        transparent_mode,
+      ) >= PermissionLevel::Read;
+    for resource in map.values() {
+      if resource.tags.is_empty() {
+        continue;
+      }
+      if unrestricted
+        || resource.base_permission.level >= PermissionLevel::Read
+      {
+        for tag in &resource.tags {
+          tag_ids.insert(tag.as_str());
+        }
+      }
+    }
+    if !unrestricted
+      && map.values().any(|resource| {
+        resource.base_permission.level < PermissionLevel::Read
+          && resource
+            .tags
+            .iter()
+            .any(|tag| !tag_ids.contains(tag.as_str()))
+      })
+    {
+      needed_types.push(variant);
+    }
+  });
+  needed_types
+}
+
+/// Phase 2 of [readable_tag_object_ids_for_user]: adds tags from
+/// resources granted `Read`+ by permission rows.
+fn collect_permitted_tag_ids<'a>(
+  all: &'a AllResourcesById,
+  levels_by_type: &HashMap<
+    ResourceTargetVariant,
+    HashMap<String, PermissionLevel>,
+  >,
+  tag_ids: &mut HashSet<&'a str>,
+) {
+  for_each_resource_collection!(all, |variant, map| {
+    if let Some(levels) = levels_by_type.get(&variant) {
+      for (resource_id, &level) in levels {
+        if level < PermissionLevel::Read {
+          continue;
+        }
+        let Some(resource) = map.get(resource_id) else {
+          continue;
+        };
+        for tag in &resource.tags {
+          tag_ids.insert(tag.as_str());
+        }
+      }
+    }
+  });
+}
+
+/// How long a cached readable tag list stays valid before being
+/// recomputed (matches the `all_resources_cache` 15s refresh loop,
+/// bounding any out-of-band permission or group edits).
+const READABLE_TAGS_CACHE_TTL_MS: i64 = 15_000;
+
+static READABLE_TAGS_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ReadableTagsCacheKey {
+  Transparent,
+  User(String),
+}
+
+#[derive(Clone)]
+struct CachedReadableTags {
+  epoch: u64,
+  valid_until: i64,
+  ids: Arc<Vec<ObjectId>>,
+}
+
+fn readable_tags_cache()
+-> &'static CloneCache<ReadableTagsCacheKey, CachedReadableTags> {
+  static CACHE: OnceLock<
+    CloneCache<ReadableTagsCacheKey, CachedReadableTags>,
+  > = OnceLock::new();
+  CACHE.get_or_init(Default::default)
+}
+
+/// Invalidates all cached non-admin readable tag lists.
+/// Call whenever resource tags, permissions, or user group
+/// memberships change.
+pub fn invalidate_readable_tags_cache() {
+  READABLE_TAGS_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Invalidates the readable tags cache and drops stale or expired
+/// entries. Called by [crate::resource::refresh_all_resources_cache]
+/// after storing a new snapshot.
+pub async fn refresh_readable_tags_cache() {
+  let epoch =
+    READABLE_TAGS_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+  let now = komodo_timestamp();
+  readable_tags_cache()
+    .retain(|_, entry| {
+      entry.epoch == epoch && entry.valid_until > now
+    })
+    .await;
+}
+
+async fn get_or_compute_readable_tag_ids<F>(
+  cache: &CloneCache<ReadableTagsCacheKey, CachedReadableTags>,
+  epoch_counter: &AtomicU64,
+  key: ReadableTagsCacheKey,
+  ttl_ms: i64,
+  compute: impl FnOnce() -> F,
+) -> anyhow::Result<Arc<Vec<ObjectId>>>
+where
+  F: Future<Output = anyhow::Result<Vec<ObjectId>>>,
+{
+  let epoch_before = epoch_counter.load(Ordering::SeqCst);
+  let now = komodo_timestamp();
+  if let Some(entry) = cache.get(&key).await
+    && entry.epoch == epoch_before
+    && entry.valid_until > now
+  {
+    return Ok(entry.ids);
+  }
+
+  let mut ids = compute().await?;
+  ids.sort_unstable();
+  ids.dedup();
+  let ids = Arc::new(ids);
+
+  let epoch_after = epoch_counter.load(Ordering::SeqCst);
+  if epoch_after == epoch_before {
+    cache
+      .insert(
+        key,
+        CachedReadableTags {
+          epoch: epoch_before,
+          valid_until: komodo_timestamp() + ttl_ms,
+          ids: ids.clone(),
+        },
+      )
+      .await;
+  }
+
+  Ok(ids)
+}
+
+/// Sorted, deduplicated ObjectIds of the tags used on resources
+/// `user` can read. Cached per user (or shared in `transparent_mode`)
+/// and invalidated on resource cache refreshes and permission/group
+/// mutations, avoiding repeated resource-cache scans and permissions
+/// queries on frequent `ListTags` / `GetTag` requests.
+pub async fn readable_tag_object_ids_for_user(
+  user: &User,
+) -> anyhow::Result<Arc<Vec<ObjectId>>> {
+  let transparent_mode = core_config().transparent_mode;
+  let key = if user.admin || transparent_mode {
+    ReadableTagsCacheKey::Transparent
+  } else {
+    ReadableTagsCacheKey::User(user.id.clone())
+  };
+  get_or_compute_readable_tag_ids(
+    readable_tags_cache(),
+    &READABLE_TAGS_CACHE_EPOCH,
+    key,
+    READABLE_TAGS_CACHE_TTL_MS,
+    || {
+      compute_readable_tag_object_ids_for_user(user, transparent_mode)
+    },
+  )
+  .await
+}
+
+async fn compute_readable_tag_object_ids_for_user(
+  user: &User,
+  transparent_mode: bool,
+) -> anyhow::Result<Vec<ObjectId>> {
+  let all = all_resources_cache().load_full();
+  let mut tag_ids = HashSet::<&str>::new();
+
+  if user.admin || transparent_mode {
+    collect_unrestricted_tag_ids(
+      &all,
+      user,
+      &[],
+      transparent_mode,
+      &mut tag_ids,
+    );
+  } else {
+    let groups = get_user_user_groups(&user.id).await?;
+    let needed_types = collect_unrestricted_tag_ids(
+      &all,
+      user,
+      &groups,
+      false,
+      &mut tag_ids,
+    );
+    if !needed_types.is_empty() {
+      let type_names = needed_types
+        .iter()
+        .map(ResourceTargetVariant::as_ref)
+        .collect::<Vec<_>>();
+      let permissions = find_collect(
+        &db_client().permissions,
+        doc! {
+          "$or": user_target_query(&user.id, &groups)?,
+          "resource_target.type": { "$in": type_names },
+        },
+        None,
+      )
+      .await
+      .context("failed to query permissions on db")?;
+      let levels_by_type = combine_read_levels_by_type(permissions);
+      collect_permitted_tag_ids(&all, &levels_by_type, &mut tag_ids);
+    }
+  }
+
+  Ok(
+    tag_ids
+      .into_iter()
+      .filter_map(|id| ObjectId::from_str(id).ok())
+      .collect(),
+  )
+}
+
 #[cfg(test)]
 mod tests {
   use komodo_client::entities::permission::UserTarget;
@@ -909,5 +1232,245 @@ mod tests {
     assert_eq!(combined["y"].level, PermissionLevel::Write);
     assert_eq!(combined["z"].level, PermissionLevel::Read);
     assert_eq!(combined.len(), 2);
+  }
+
+  #[test]
+  fn readable_tag_collection_respects_permissions_and_skips_unneeded_types()
+   {
+    let stack =
+      |id: &str, base: PermissionLevel, tags: &[&str]| Stack {
+        id: id.to_string(),
+        name: id.to_string(),
+        base_permission: base.into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+      };
+    let server =
+      |id: &str, base: PermissionLevel, tags: &[&str]| Server {
+        id: id.to_string(),
+        name: id.to_string(),
+        base_permission: base.into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+      };
+    let build =
+      |id: &str, base: PermissionLevel, tags: &[&str]| Build {
+        id: id.to_string(),
+        name: id.to_string(),
+        base_permission: base.into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+      };
+
+    let all = AllResourcesById {
+      stacks: HashMap::from([
+        (
+          "s-public".into(),
+          stack("s-public", PermissionLevel::Read, &["t-public"]),
+        ),
+        (
+          "s-granted".into(),
+          stack(
+            "s-granted",
+            PermissionLevel::None,
+            &["t-granted", "t-shared"],
+          ),
+        ),
+        (
+          "s-hidden".into(),
+          stack("s-hidden", PermissionLevel::None, &["t-secret"]),
+        ),
+      ]),
+      servers: HashMap::from([
+        (
+          "srv-group".into(),
+          server("srv-group", PermissionLevel::None, &["t-group"]),
+        ),
+        (
+          "srv-untagged".into(),
+          server("srv-untagged", PermissionLevel::None, &[]),
+        ),
+      ]),
+      builds: HashMap::from([(
+        "b-dup".into(),
+        // Only carries a tag already granted via s-public.
+        build("b-dup", PermissionLevel::None, &["t-public"]),
+      )]),
+      ..Default::default()
+    };
+
+    let user = User {
+      id: String::from("alice"),
+      ..Default::default()
+    };
+    let groups = [UserGroup {
+      id: String::from("g1"),
+      all: [(
+        ResourceTargetVariant::Server,
+        PermissionLevel::Read.into(),
+      )]
+      .into_iter()
+      .collect(),
+      ..Default::default()
+    }];
+
+    let mut tag_ids = HashSet::new();
+    let needed = collect_unrestricted_tag_ids(
+      &all,
+      &user,
+      &groups,
+      false,
+      &mut tag_ids,
+    );
+    // Servers covered by group.all, Builds only had t-public (already seen).
+    assert_eq!(needed, [ResourceTargetVariant::Stack]);
+    assert_eq!(tag_ids, HashSet::from(["t-public", "t-group"]));
+
+    let levels_by_type = combine_read_levels_by_type([
+      row(
+        UserTarget::User(String::from("alice")),
+        "s-granted",
+        PermissionLevel::Read,
+        &[],
+      ),
+      row(
+        UserTarget::User(String::from("alice")),
+        "s-hidden",
+        PermissionLevel::None,
+        &[],
+      ),
+    ]);
+    collect_permitted_tag_ids(&all, &levels_by_type, &mut tag_ids);
+    assert_eq!(
+      tag_ids,
+      HashSet::from(["t-public", "t-group", "t-granted", "t-shared"])
+    );
+
+    // Transparent mode collects every tag (including t-secret) without needed types.
+    let mut transparent_tags = HashSet::new();
+    let needed_transparent = collect_unrestricted_tag_ids(
+      &all,
+      &user,
+      &[],
+      true,
+      &mut transparent_tags,
+    );
+    assert!(needed_transparent.is_empty());
+    assert!(transparent_tags.contains("t-secret"));
+  }
+
+  #[tokio::test]
+  async fn readable_tag_cache_reuses_sorted_entries_and_honors_invalidation()
+   {
+    use std::sync::atomic::AtomicUsize;
+
+    let cache = CloneCache::default();
+    let epoch = AtomicU64::new(0);
+    let calls = AtomicUsize::new(0);
+    let id1 = ObjectId::from_str("6630f0c2a1b2c3d4e5f60719").unwrap();
+    let id2 = ObjectId::from_str("6630f0c2a1b2c3d4e5f60718").unwrap();
+    let key = ReadableTagsCacheKey::User(String::from("alice"));
+
+    let load = || async {
+      calls.fetch_add(1, Ordering::SeqCst);
+      // Unsorted + duplicate to verify canonical sorting & dedup.
+      Ok(vec![id1, id2, id1])
+    };
+
+    let first = get_or_compute_readable_tag_ids(
+      &cache,
+      &epoch,
+      key.clone(),
+      15_000,
+      load,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.as_slice(), &[id2, id1]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Second call hits cache without calling compute.
+    let second = get_or_compute_readable_tag_ids(
+      &cache,
+      &epoch,
+      key.clone(),
+      15_000,
+      load,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.as_slice(), &[id2, id1]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Epoch bump invalidates entry and triggers recomputation.
+    // Store with negative TTL so the next call sees it expired.
+    epoch.fetch_add(1, Ordering::SeqCst);
+    let third = get_or_compute_readable_tag_ids(
+      &cache,
+      &epoch,
+      key.clone(),
+      -1,
+      || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![id2])
+      },
+    )
+    .await
+    .unwrap();
+    assert_eq!(third.as_slice(), &[id2]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Expired TTL recomputes even with the same epoch.
+    let fourth = get_or_compute_readable_tag_ids(
+      &cache,
+      &epoch,
+      key.clone(),
+      15_000,
+      || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![id1])
+      },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fourth.as_slice(), &[id1]);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Subsequent call hits fourth's fresh cache entry.
+    let fifth = get_or_compute_readable_tag_ids(
+      &cache,
+      &epoch,
+      key.clone(),
+      15_000,
+      load,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fifth.as_slice(), &[id1]);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Concurrent invalidation during compute must not poison cache.
+    epoch.fetch_add(1, Ordering::SeqCst);
+    let sixth = get_or_compute_readable_tag_ids(
+      &cache,
+      &epoch,
+      key.clone(),
+      15_000,
+      || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+        epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![])
+      },
+    )
+    .await
+    .unwrap();
+    assert!(sixth.is_empty());
+    let seventh = get_or_compute_readable_tag_ids(
+      &cache, &epoch, key, 15_000, load,
+    )
+    .await
+    .unwrap();
+    assert_eq!(seventh.as_slice(), &[id2, id1]);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
   }
 }
