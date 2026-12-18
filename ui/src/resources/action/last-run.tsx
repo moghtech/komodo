@@ -13,54 +13,52 @@ export default function ActionLastRun({ id }: { id: string }) {
     },
   }).data?.updates;
 
-  // Core writes a run's output when it ends: a run in progress has none
-  // yet, so the last finished one is shown (it showed "Never run").
+  // Core writes the output of a run in progress as it runs, so the
+  // latest run is shown, followed until it ends.
   const running =
     !!updates?.[0] && updates[0].status !== Types.UpdateStatus.Complete;
-  const finished = updates?.find(
-    (update) => update.status === Types.UpdateStatus.Complete,
-  );
+  const shown = updates?.[0];
+  const label = running ? "Running:" : "Last run:";
 
+  // Each message about the Update invalidates it (lib/socket.tsx).
   const full_update = useRead(
     "GetUpdate",
-    { id: finished?.id ?? "" },
-    { enabled: !!finished?.id },
+    { id: shown?.id ?? "" },
+    { enabled: !!shown?.id },
   ).data;
 
   const log = full_update?.logs.find((log) => log.stage === "Execute Action");
   // A run which failed before its script ran has no output, its errors
   // tell why.
   const errors =
-    full_update && !log ? full_update.logs.filter((log) => log.stderr) : [];
+    full_update && !log && !running
+      ? full_update.logs.filter((log) => log.stderr)
+      : [];
 
   return (
     <Stack>
-      {running && (
-        <Text c="dimmed">
-          A run is in progress: its output shows here when it ends.
-        </Text>
-      )}
+      {running && !log && <Text c="dimmed">A run is in progress.</Text>}
       {log?.stdout && (
         <Stack className="bordered-light" p="lg" bdrs="md">
           <Group gap="xs">
-            <Text>Last run:</Text>
+            <Text>{label}</Text>
             <Text c="Good">Stdout</Text>
           </Group>
-          <UpdateLog log={log.stdout} />
+          <UpdateLog log={log.stdout} follow={running} />
         </Stack>
       )}
       {log?.stderr && (
         <Stack className="bordered-light" p="lg" bdrs="md">
           <Group gap="xs">
-            <Text>Last run:</Text>
+            <Text>{label}</Text>
             <Text c="Critical">Stderr</Text>
           </Group>
-          <UpdateLog log={log.stderr} />
+          <UpdateLog log={log.stderr} follow={running} />
         </Stack>
       )}
       {log && !log.stdout && !log.stderr && (
         <Section withBorder>
-          <Text c="dimmed">Last run: no output</Text>
+          <Text c="dimmed">{label} no output</Text>
         </Section>
       )}
       {errors.map((error, i) => (
@@ -72,7 +70,7 @@ export default function ActionLastRun({ id }: { id: string }) {
           <UpdateLog log={error.stderr} />
         </Stack>
       ))}
-      {updates && !finished && !running && (
+      {updates && !shown && (
         <Section withBorder>
           <Text c="Neutral">Never run</Text>
         </Section>
