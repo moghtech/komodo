@@ -5,6 +5,7 @@
 use anyhow::Context;
 use database::{
   bson::doc,
+  encryption::is_sealed,
   mungos::{find::find_collect, mongodb::options::FindOptions},
 };
 use komodo_client::{
@@ -15,7 +16,7 @@ use komodo_client::{
     permission::PermissionLevel, procedure::Procedure, repo::Repo,
     resource::ResourceQuery, server::Server, stack::Stack,
     swarm::Swarm, sync::ResourceSync, toml::ResourcesToml,
-    user::User,
+    user::User, variable::Variable,
   },
 };
 
@@ -39,7 +40,7 @@ use crate::{
     user_groups::{convert_user_groups, user_group_to_toml},
     variables::variable_to_toml,
   },
-  variables::list_variables,
+  variables::{open_variable_or_redact, stored_is_secret},
 };
 
 async fn get_all_targets(
@@ -117,6 +118,7 @@ pub async fn export_all_resources(
     include_resources,
     tags,
     include_variables,
+    encrypt_secret_variables,
     include_user_groups,
     existing,
   }: ExportAllResourcesToToml,
@@ -149,6 +151,7 @@ pub async fn export_all_resources(
       targets,
       user_groups,
       include_variables,
+      encrypt_secret_variables,
       existing,
     },
     user,
@@ -175,6 +178,7 @@ pub async fn export_resources(
     targets,
     user_groups,
     include_variables,
+    encrypt_secret_variables,
     existing,
   }: ExportResourcesToToml,
   user: &User,
@@ -323,21 +327,49 @@ pub async fn export_resources(
       ExportSecrets::ForUser => !user.admin,
       ExportSecrets::Redact => true,
     };
-    res.variables = list_variables(
+    res.variables = find_collect(
+      &db_client().variables,
+      None,
       FindOptions::builder().sort(doc! { "name": 1 }).build(),
     )
-    .await?
+    .await
+    .context("Failed to query database for variables")?
     .into_iter()
-    .map(|mut variable| {
-      if mask && variable.is_secret {
-        variable.value = mask_variable_value(&variable.value);
-      }
-      variable
+    .map(|stored| {
+      export_variable(stored, mask, encrypt_secret_variables)
     })
     .collect();
   }
 
   Ok(res)
+}
+
+/// The Variable as exported, from the one stored: a secret value
+/// masked (`mask`), or as it is stored, sealed under Core's key for
+/// the Variable of its name (`encrypt`), which a Sync opens
+/// ([crate::sync::variables]). Otherwise opened, as the API returns
+/// it.
+pub fn export_variable(
+  stored: Variable,
+  mask: bool,
+  encrypt: bool,
+) -> Variable {
+  if encrypt
+    && !mask
+    && stored_is_secret(&stored)
+    && is_sealed(&stored.value)
+  {
+    return Variable {
+      is_secret: true,
+      ..stored
+    };
+  }
+  let mut variable = stored;
+  open_variable_or_redact(&mut variable);
+  if mask && variable.is_secret {
+    variable.value = mask_variable_value(&variable.value);
+  }
+  variable
 }
 
 /// Redacts the resource secrets and masks the secret

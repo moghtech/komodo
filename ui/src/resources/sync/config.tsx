@@ -68,10 +68,8 @@ export default function ResourceSyncConfig({
   const config = sync?.config;
   const name = sync?.name;
   const coreInfo = useRead("GetCoreInfo", {}).data;
-    const enableFancyToml = coreInfo?.enable_fancy_toml ?? false;
-  const [update, setUpdate] = useLocalDraft<
-    Partial<Types.ResourceSyncConfig>
-  >({
+  const enableFancyToml = coreInfo?.enable_fancy_toml ?? false;
+  const [update, setUpdate] = useLocalDraft<Partial<Types.ResourceSyncConfig>>({
     key: `sync-${id}-update-v1`,
     defaultValue: {},
     readOnly: !canWrite,
@@ -192,6 +190,12 @@ export default function ResourceSyncConfig({
       include_variables: {
         label: "Sync Variables",
         description: "Include variables in the sync.",
+      },
+      encrypt_secret_variables: {
+        hidden: !(update.include_variables ?? config.include_variables),
+        label: "Encrypt Secret Variables",
+        description:
+          "Commit secret variables with their value encrypted under Core's encryption key. Syncing them to another Core requires the same key.",
       },
       include_user_groups: {
         label: "Sync User Groups",

@@ -36,7 +36,8 @@ pub fn export_all_resources_to_toml() {}
 /// url, Build secret args) are exported as `##############`, and so
 /// is each environment or file of it which holds a secret Komodo
 /// knows. The values of secret Variables are exported as
-/// `##############` to non admins. A Sync keeps the current value of
+/// `##############` to non admins, and to admins encrypted (see
+/// `encrypt_secret_variables`). A Sync keeps the current value of
 /// whatever a sync file sets to `##############`.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
@@ -58,6 +59,13 @@ pub struct ExportAllResourcesToToml {
   /// Default: false
   #[serde(default)]
   pub include_variables: bool,
+  /// Whether to export the values of secret Variables encrypted, as
+  /// Core stores them (sealed under its encryption key, for the
+  /// Variable of the name). A Sync of the export opens them with the
+  /// key. Otherwise they are exported in plaintext (to admins).
+  /// Default: `true`
+  #[serde(default = "default_encrypt_secret_variables")]
+  pub encrypt_secret_variables: bool,
   /// Whether to include user groups in the exported contents.
   /// Default: false
   #[serde(default)]
@@ -68,6 +76,10 @@ pub struct ExportAllResourcesToToml {
 }
 
 fn default_include_resources() -> bool {
+  true
+}
+
+fn default_encrypt_secret_variables() -> bool {
   true
 }
 
@@ -108,6 +120,10 @@ pub struct ExportResourcesToToml {
   /// Whether to include variables
   #[serde(default)]
   pub include_variables: bool,
+  /// See [ExportAllResourcesToToml::encrypt_secret_variables].
+  /// Default: `true`
+  #[serde(default = "default_encrypt_secret_variables")]
+  pub encrypt_secret_variables: bool,
   /// Pass an existing [ResourcesToml] to preserve
   /// the meta configuration.
   pub existing: Option<ResourcesToml>,

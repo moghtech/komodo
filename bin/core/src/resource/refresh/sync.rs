@@ -167,6 +167,10 @@ pub async fn refresh_sync_pending(
       crate::sync::variables::get_updates_for_view(
         &resources.variables,
         delete,
+        sync
+          .config
+          .managed
+          .then_some(sync.config.encrypt_secret_variables),
       )
       .await?
     } else {

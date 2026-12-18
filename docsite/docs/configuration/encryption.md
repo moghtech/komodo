@@ -52,6 +52,8 @@ There are two ways to rotate the key:
 - **The admin-only `RotateEncryptionKey` execution**. This works when the key is a file in a directory Komodo Core can write to (`file:/path`). It can be scheduled with a Procedure, just make sure to backup the new key afterwards. Note: this execution does not rotate a key file in `/run/secrets/`.
 - **Through the config**: Set the old key as `last_encryption_key` and the new one as `encryption_key`, then restart Komodo.
 
+A [Resource Sync](../automate/sync-resources.md#secrets-in-sync-files) commits secret Variables encrypted with the key. After a rotation, the encrypted values in its files are under the previous key: a managed Sync shows them as pending, and committing it again writes them under the new key. Until then, running the Sync only opens them while Komodo still has the previous key (eg. as `last_encryption_key`), so commit managed Syncs right after a rotation.
+
 A key rotation also encrypts the texts of the Updates again with the new key, which can take some time with many updates. When you start Komodo with `last_encryption_key`, Komodo does this in the background. Keep the previous key until the log shows that the Updates are done.
 
 :::info
