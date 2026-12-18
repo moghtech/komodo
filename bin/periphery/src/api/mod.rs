@@ -13,6 +13,7 @@ use periphery_client::api::{
 };
 use serde::{Deserialize, Serialize};
 use strum::EnumDiscriminants;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{config::periphery_config, state::stats_client};
@@ -34,6 +35,10 @@ pub struct Args {
   /// The execution id.
   /// Unique for every /execute call.
   pub id: Uuid,
+  /// Logs of running commands, sent to Core while the request
+  /// is pending, when Core asks for them (`"live_log": true` next to
+  /// the request). See [command::CommandOptions::live_log].
+  pub live_log: Option<mpsc::Sender<Log>>,
 }
 
 #[derive(

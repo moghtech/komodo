@@ -91,13 +91,28 @@ async fn insert_update(
 }
 
 pub async fn update_update(update: Update) -> anyhow::Result<()> {
+  let fields = write_update(update).await?;
+  // The broadcast never fails the write it follows.
+  let _ = send_update(update_list_item(fields).await).await;
+  Ok(())
+}
+
+/// [update_update], without broadcasting it to clients.
+pub async fn update_update_without_send(
+  update: Update,
+) -> anyhow::Result<()> {
+  write_update(update).await?;
+  Ok(())
+}
+
+async fn write_update(
+  update: Update,
+) -> anyhow::Result<UpdateListFields> {
   let (document, fields) = store_update(update).await?;
   update_one_by_id(&db_client().updates, &fields.id, rewrite(document), None)
     .await
     .context("failed to update the update on db. the update build process was deleted")?;
-  // The broadcast never fails the write it follows.
-  let _ = send_update(update_list_item(fields).await).await;
-  Ok(())
+  Ok(fields)
 }
 
 /// The keys of an Update's document which hold texts, besides its

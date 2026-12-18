@@ -34,7 +34,7 @@ use crate::{
       update_update,
     },
   },
-  periphery::PeripheryClient,
+  periphery::{LiveLogs, PeripheryClient},
 };
 
 /// Refuses a cancel (CancelBuild, CancelRepoBuild, CancelStackDeploy,
@@ -315,11 +315,13 @@ impl DeployCancels {
   /// Sends the deploy `request` to the Server, and returns its
   /// response. The cancels of the deploy which come in meanwhile are
   /// sent there too ([api::CancelDeploy]): the response is then what
-  /// ran until the deploy stopped.
+  /// ran until the deploy stopped. See
+  /// [PeripheryClient::request_with_live_logs] for `live`.
   pub async fn request<T>(
     &mut self,
     periphery: &PeripheryClient,
     request: T,
+    live: Option<LiveLogs<'_>>,
   ) -> anyhow::Result<T::Response>
   where
     T: std::fmt::Debug + Serialize + HasResponse,
@@ -332,7 +334,11 @@ impl DeployCancels {
     let id = self.target_id.clone();
     self
       .run(
-        periphery.request_on(deploy_request, request),
+        periphery.request_on_with_live_logs(
+          deploy_request,
+          request,
+          live,
+        ),
         move || {
           let cancel = api::CancelDeploy {
             id: id.clone(),

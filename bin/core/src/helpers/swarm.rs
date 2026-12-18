@@ -169,7 +169,7 @@ where
     }
     let res = match cancels.as_deref_mut() {
       Some(cancels) => {
-        cancels.request(&periphery, request.clone()).await
+        cancels.request(&periphery, request.clone(), None).await
       }
       None => periphery.request(request.clone()).await,
     };

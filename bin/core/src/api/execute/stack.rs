@@ -43,6 +43,7 @@ use crate::{
     update::update_update,
   },
   monitor::{refresh_server_cache, refresh_swarm_cache},
+  periphery::LiveLogs,
   permission::get_check_permissions,
   resource,
   stack::{
@@ -270,6 +271,12 @@ impl Resolve<ExecuteArgs> for DeployStack {
     )
     .await?;
     let masker = secrets.map(|secrets| SecretMasker::new(&secrets));
+    // Live logs only once the secrets loaded to mask them.
+    let mask = |logs: &mut [Log]| {
+      if let Ok(masker) = &masker {
+        masker.mask_logs(logs)
+      }
+    };
 
     let DeployStackResponse {
       mut logs,
@@ -312,6 +319,10 @@ impl Resolve<ExecuteArgs> for DeployStack {
               registry_token,
               replacers,
             },
+            masker.is_ok().then(|| LiveLogs {
+              update: &update,
+              mask: &mask,
+            }),
           )
           .await?
       }
@@ -1516,22 +1527,36 @@ async fn pull_stack_inner(
   } = prepare_stack_run(
     &mut stack,
     repo.as_mut(),
-    update.map(|update| &mut update.logs),
+    update.as_mut().map(|update| &mut update.logs),
   )
   .await?;
   let masker = secrets.map(|secrets| SecretMasker::new(&secrets));
+  // Live logs only once the secrets loaded to mask them.
+  let mask = |logs: &mut [Log]| {
+    if let Ok(masker) = &masker {
+      masker.mask_logs(logs)
+    }
+  };
 
   let mut res = periphery_client(server)
     .await?
-    .request(ComposePull {
-      stack,
-      services,
-      repo,
-      git_token,
-      registry_token,
-      replacers,
-      write_only,
-    })
+    .request_with_live_logs(
+      ComposePull {
+        stack,
+        services,
+        repo,
+        git_token,
+        registry_token,
+        replacers,
+        write_only,
+      },
+      update.as_deref().filter(|_| masker.is_ok()).map(|update| {
+        LiveLogs {
+          update,
+          mask: &mask,
+        }
+      }),
+    )
     .await?;
 
   // Compose pull output (and a compose error quoting the files)
@@ -2029,27 +2054,40 @@ impl Resolve<ExecuteArgs> for RunStackService {
     let masker = secrets.map(|secrets| {
       SecretMasker::new(&run_env.with_secrets(secrets))
     });
+    // Live logs only once the secrets loaded to mask them.
+    let mask = |logs: &mut [Log]| {
+      if let Ok(masker) = &masker {
+        masker.mask_logs(logs);
+      }
+      run_env.mask_tokens_in_logs(logs);
+    };
 
     let log = periphery_client(&server)
       .await?
-      .request(ComposeRun {
-        stack,
-        repo,
-        git_token,
-        registry_token,
-        replacers,
-        service: self.service,
-        command: self.command,
-        no_tty: self.no_tty,
-        no_deps: self.no_deps,
-        detach: self.detach,
-        service_ports: self.service_ports,
-        env: self.env,
-        workdir: self.workdir,
-        user: self.user,
-        entrypoint: self.entrypoint,
-        pull: self.pull,
-      })
+      .request_with_live_logs(
+        ComposeRun {
+          stack,
+          repo,
+          git_token,
+          registry_token,
+          replacers,
+          service: self.service,
+          command: self.command,
+          no_tty: self.no_tty,
+          no_deps: self.no_deps,
+          detach: self.detach,
+          service_ports: self.service_ports,
+          env: self.env,
+          workdir: self.workdir,
+          user: self.user,
+          entrypoint: self.entrypoint,
+          pull: self.pull,
+        },
+        masker.is_ok().then(|| LiveLogs {
+          update: &update,
+          mask: &mask,
+        }),
+      )
       .await?;
 
     // The run output (and the compose pull / errors before it)

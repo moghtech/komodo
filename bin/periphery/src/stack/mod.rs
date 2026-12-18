@@ -22,6 +22,7 @@ use komodo_client::{
   parsers::parse_multiline_command,
 };
 use periphery_client::api::DeployStackResponse;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
@@ -141,13 +142,15 @@ fn validate_run_directory(
 /// Runs the Stack's Pre Deploy / Post Deploy command (`stage`) in its
 /// path, relative to the run directory, its log sanitized. None when
 /// no command is set (or it is only comments). `cancel` is the
-/// deploy's ([crate::deploy::RunningDeploy::cancel]).
+/// deploy's ([crate::deploy::RunningDeploy::cancel]). See
+/// [CommandOptions::live_log] for `live_log`.
 pub async fn run_deploy_hook(
   stage: &str,
   hook: &SystemCommand,
   run_directory: &Path,
   replacers: &[(String, String)],
   cancel: CancellationToken,
+  live_log: Option<mpsc::Sender<Log>>,
 ) -> Option<Log> {
   if hook.is_none() {
     return None;
@@ -158,7 +161,8 @@ pub async fn run_deploy_hook(
     &hook.command,
     CommandOptions::default()
       .path(path.as_path())
-      .cancel(cancel),
+      .cancel(cancel)
+      .live_log(live_log),
     if hook.shell_mode {
       KomodoCommandMode::Shell
     } else {
@@ -559,6 +563,7 @@ mod tests {
       &dir,
       &replacers,
       cancel.clone(),
+      None,
     )
     .await
     .unwrap();
@@ -573,7 +578,8 @@ mod tests {
         &none,
         &dir,
         &replacers,
-        cancel.clone()
+        cancel.clone(),
+        None,
       )
       .await
       .is_none()
@@ -617,6 +623,7 @@ mod tests {
       &dir,
       &replacers,
       cancel.clone(),
+      None,
     )
     .await
     .unwrap();
@@ -654,10 +661,16 @@ mod tests {
       command: String::from("touch started"),
       ..hook
     };
-    let log =
-      run_deploy_hook("Post Deploy", &post, &dir, &replacers, cancel)
-        .await
-        .unwrap();
+    let log = run_deploy_hook(
+      "Post Deploy",
+      &post,
+      &dir,
+      &replacers,
+      cancel,
+      None,
+    )
+    .await
+    .unwrap();
     assert!(!log.success, "{log:?}");
     assert!(!dir.join("started").exists());
     assert!(!dir.join("finished").exists());

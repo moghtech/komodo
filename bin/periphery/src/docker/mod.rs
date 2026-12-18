@@ -1,7 +1,8 @@
 use anyhow::{Context, anyhow};
 use bollard::Docker;
 use command::{
-  CommandOptions, run_komodo_standard_command, run_standard_command,
+  CommandOptions, KomodoCommandMode,
+  run_komodo_command_with_sanitization, run_standard_command,
 };
 use komodo_client::entities::{
   TerminationSignal,
@@ -9,6 +10,7 @@ use komodo_client::entities::{
   update::Log,
 };
 use shell_escape::unix::escape;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub mod compose;
@@ -120,18 +122,28 @@ pub async fn docker_login(
 }
 
 /// `cancel` is the deploy's ([crate::deploy::RunningDeploy::cancel]).
-#[instrument("PullImage", skip(cancel))]
+/// See [CommandOptions::live_log] for `live_log`.
+#[instrument("PullImage", skip(cancel, live_log))]
 pub async fn pull_image(
   image: &str,
   cancel: CancellationToken,
+  live_log: Option<mpsc::Sender<Log>>,
 ) -> Log {
   let command = format!("docker pull -- {image}");
-  run_komodo_standard_command(
+  let Some(log) = run_komodo_command_with_sanitization(
     "Docker Pull",
     command,
-    CommandOptions::default().cancel(cancel),
+    CommandOptions::default().cancel(cancel).live_log(live_log),
+    KomodoCommandMode::Standard,
+    &[],
   )
   .await
+  else {
+    // Only reachable if command is empty,
+    // not the case since it is provided above.
+    unreachable!()
+  };
+  log
 }
 
 pub fn stop_container_command(

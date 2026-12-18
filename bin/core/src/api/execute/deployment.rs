@@ -35,6 +35,7 @@ use crate::{
     update::update_update,
   },
   monitor::{refresh_server_cache, refresh_swarm_cache},
+  periphery::LiveLogs,
   permission::get_check_permissions,
   resource::{self, setup_deployment_execution},
   state::action_states,
@@ -294,6 +295,10 @@ async fn deploy(
             replacers: secret_replacers.into_iter().collect(),
             require_pull: origin.require_pull(),
           },
+          Some(LiveLogs {
+            update: &update,
+            mask: &|_| {},
+          }),
         )
         .await
       {
@@ -511,6 +516,7 @@ async fn resolve_deployment_image(
 async fn pull_deployment_inner(
   deployment: Deployment,
   server: &Server,
+  update: &Update,
 ) -> anyhow::Result<Log> {
   // The same image, account and token Deploy runs with.
   let DeploymentImageRun {
@@ -526,11 +532,17 @@ async fn pull_deployment_inner(
   // image (eg. a batch over Deployments sharing it) cost one.
   let log = match periphery_client(server)
     .await?
-    .request(api::docker::PullImage {
-      name: image,
-      account,
-      token,
-    })
+    .request_with_live_logs(
+      api::docker::PullImage {
+        name: image,
+        account,
+        token,
+      },
+      Some(LiveLogs {
+        update,
+        mask: &|_| {},
+      }),
+    )
     .await
   {
     Ok(log) => log,
@@ -590,7 +602,8 @@ impl Resolve<ExecuteArgs> for PullDeployment {
     // Send update after setting action state, this way UI gets correct state.
     update_update(update.clone()).await?;
 
-    let log = pull_deployment_inner(deployment, &server).await?;
+    let log =
+      pull_deployment_inner(deployment, &server, &update).await?;
 
     update.logs.push(log);
     update.finalize();

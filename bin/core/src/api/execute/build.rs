@@ -51,6 +51,7 @@ use crate::{
     registry_token,
     update::update_update,
   },
+  periphery::LiveLogs,
   permission::get_check_permissions,
   resource,
   state::{action_states, db_client},
@@ -324,16 +325,22 @@ impl Resolve<ExecuteArgs> for RunBuild {
     if all_logs_success(&update.logs) {
       // RUN BUILD
       let Some(res) = run
-        .race(periphery.request(api::build::Build {
-          build: build.clone(),
-          repo,
-          registry_tokens,
-          replacers: secret_replacers.into_iter().collect(),
-          // To push a commit hash tagged image
-          commit_hash: optional_string(&update.commit_hash),
-          // Unused for now
-          additional_tags: Default::default(),
-        }))
+        .race(periphery.request_with_live_logs(
+          api::build::Build {
+            build: build.clone(),
+            repo,
+            registry_tokens,
+            replacers: secret_replacers.into_iter().collect(),
+            // To push a commit hash tagged image
+            commit_hash: optional_string(&update.commit_hash),
+            // Unused for now
+            additional_tags: Default::default(),
+          },
+          Some(LiveLogs {
+            update: &update,
+            mask: &|_| {},
+          }),
+        ))
         .await
       else {
         info!("Build cancelled during build, cleaning up builder");

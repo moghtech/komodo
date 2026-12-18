@@ -16,7 +16,9 @@ use mogh_resolver::Resolve;
 use periphery_client::api::docker::*;
 
 use crate::{
-  docker::{docker_login, image::get_image_digest_from_registry},
+  docker::{
+    docker_login, image::get_image_digest_from_registry, pull_image,
+  },
   state::docker_client,
 };
 
@@ -129,13 +131,10 @@ impl Resolve<crate::api::Args> for PullImage {
         token.as_deref(),
       )
       .await?;
+      // Not part of a deploy, so nothing cancels it.
       anyhow::Ok(
-        run_komodo_standard_command(
-          "Docker Pull",
-          format!("docker pull -- {name}"),
-          CommandOptions::default(),
-        )
-        .await,
+        pull_image(&name, Default::default(), args.live_log.clone())
+          .await,
       )
     }
     .await;
