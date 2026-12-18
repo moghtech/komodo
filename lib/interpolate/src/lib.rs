@@ -34,6 +34,16 @@ impl<'a> Interpolator<'a> {
       return Ok(self);
     }
     let config = &mut stack.config;
+    for file in &mut config.config_files {
+      self.interpolate_string(&mut file.contents).with_context(
+        || {
+          format!(
+            "failed to interpolate into Stack config file '{}'",
+            file.path
+          )
+        },
+      )?;
+    }
     self
       .interpolate_fields(
         "Stack",
