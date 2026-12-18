@@ -26,6 +26,8 @@ import { Section } from "mogh_ui";
 import { MonacoDiffEditor } from "mogh_ui";
 import { LoadingScreen } from "mogh_ui";
 import { atom, useAtom } from "jotai";
+import { Types } from "komodo_client";
+import LogDuration from "./log-duration";
 import ResourceLink from "@/resources/link";
 import { To, useLocation, useNavigate } from "react-router-dom";
 
@@ -103,13 +105,32 @@ export function UpdateDetailsContent({
   const { close: _close } = useUpdateDetails();
   const close = __close ?? _close;
   // Each message about this Update invalidates it (lib/socket.tsx).
-  const { data: update } = useRead("GetUpdate", { id });
+  const { data: update } = useRead(
+    "GetUpdate",
+    { id },
+    {
+      // Live logs aren't sent over the websocket
+      refetchInterval: ({ state }) =>
+        state.data?.status === Types.UpdateStatus.InProgress ? 1000 : false,
+    },
+  );
 
   const enableFancyToml = useRead("GetCoreInfo", {}).data?.enable_fancy_toml;
 
   if (!update) {
     return <LoadingScreen mt="0" h="50vh" />;
   }
+
+  const inProgress = update.status !== Types.UpdateStatus.Complete;
+  // Keyed by stage and start, so a running command's log keeps its box
+  // when the final logs, which may include more stages, arrive.
+  const seen = new Map<string, number>();
+  const logKeys = update.logs.map(({ stage, start_ts }) => {
+    const key = `${stage}-${start_ts}`;
+    const count = seen.get(key) ?? 0;
+    seen.set(key, count + 1);
+    return `${key}-${count}`;
+  });
 
   const Components =
     update.target.type === "System"
@@ -205,7 +226,7 @@ export function UpdateDetailsContent({
         {/** LOGS */}
         {update?.logs.map((log, i) => (
           <Section
-            key={i}
+            key={logKeys[i]}
             title={log.stage}
             titleFz="h3"
             description={
@@ -214,8 +235,7 @@ export function UpdateDetailsContent({
                   Stage {i + 1} of {update.logs.length}
                 </Text>
                 <Text>|</Text>
-                <Clock size="1rem" />
-                {fmtDuration(log.start_ts, log.end_ts)}
+                <LogDuration log={log} inProgress={inProgress} />
               </Group>
             }
             gap="xs"
@@ -238,13 +258,13 @@ export function UpdateDetailsContent({
             {log.stdout && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stdout</Text>
-                <UpdateLog log={log.stdout} />
+                <UpdateLog log={log.stdout} follow={inProgress} />
               </Stack>
             )}
             {log.stderr && (
               <Stack className="bordered-light" bdrs="md" p="md">
                 <Text fw="bold">stderr</Text>
-                <UpdateLog log={log.stderr} />
+                <UpdateLog log={log.stderr} follow={inProgress} />
               </Stack>
             )}
           </Section>

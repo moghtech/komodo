@@ -103,7 +103,8 @@ impl Resolve<crate::api::Args> for RunContainer {
     // A failed pull deploys the image already on the host (eg. one
     // built there, which no registry has), so it doesn't stop the run,
     // unless the run is only for a newer image (an auto update).
-    let mut pull = pull_image(image, deploy.cancel()).await;
+    let mut pull =
+      pull_image(image, deploy.cancel(), args.live_log.clone()).await;
     debug!("image pulled");
     // Cancelled during the pull (or before it): nothing after it
     // runs, so the running container is left as is. The pull log is
@@ -149,7 +150,9 @@ impl Resolve<crate::api::Args> for RunContainer {
     let Some(mut log) = run_komodo_command_with_sanitization(
       "Docker Run",
       command,
-      CommandOptions::default().cancel(deploy.cancel()),
+      CommandOptions::default()
+        .cancel(deploy.cancel())
+        .live_log(args.live_log.clone()),
       KomodoCommandMode::Shell,
       &replacers,
     )

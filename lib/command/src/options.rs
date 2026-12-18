@@ -1,5 +1,11 @@
-use std::{path::Path, time::Duration};
+use std::{
+  path::Path,
+  sync::{Arc, Mutex},
+  time::Duration,
+};
 
+use komodo_client::entities::update::Log;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// How long a cancelled command gets to stop after `SIGTERM`, before
@@ -43,6 +49,12 @@ pub struct CommandOptions<'a> {
   /// environment it inherits. A later entry wins over an earlier one
   /// with the same name.
   pub env: &'a [(String, String)],
+  /// Set by the command runners for [Self::live_log].
+  pub(crate) live_output: Option<LiveOutput>,
+  /// Send the sanitized log of the command to this channel when it
+  /// starts, while it runs, and once more when it finishes. Only used by
+  /// [crate::run_komodo_command_with_sanitization].
+  pub live_log: Option<mpsc::Sender<Log>>,
 }
 
 impl Default for CommandOptions<'_> {
@@ -54,7 +66,37 @@ impl Default for CommandOptions<'_> {
       cancel_grace: CANCEL_GRACE,
       stdin: None,
       env: &[],
+      live_output: None,
+      live_log: None,
     }
+  }
+}
+
+/// Raw (stdout, stderr) of a running command, so far.
+pub(crate) type LiveOutput = Arc<Mutex<(LiveStream, LiveStream)>>;
+
+/// The end of a stream of a running command: `bytes` holds at least
+/// its last [crate::LIVE_LOG_MAX_LENGTH] bytes, of `total` so far.
+#[derive(Default)]
+pub(crate) struct LiveStream {
+  pub bytes: Vec<u8>,
+  pub total: usize,
+}
+
+impl LiveStream {
+  pub fn push(&mut self, bytes: &[u8]) {
+    self.total += bytes.len();
+    self.bytes.extend_from_slice(bytes);
+    if self.bytes.len() > 2 * crate::LIVE_LOG_MAX_LENGTH {
+      self
+        .bytes
+        .drain(..self.bytes.len() - crate::LIVE_LOG_MAX_LENGTH);
+    }
+  }
+
+  /// Whether the start of the stream was dropped.
+  pub fn cut(&self) -> bool {
+    self.total > self.bytes.len()
   }
 }
 
@@ -94,6 +136,14 @@ impl CommandOptions<'_> {
 
   pub fn cancel_grace(mut self, grace: Duration) -> Self {
     self.cancel_grace = grace;
+    self
+  }
+
+  pub fn live_log(
+    mut self,
+    live_log: impl Into<Option<mpsc::Sender<Log>>>,
+  ) -> Self {
+    self.live_log = live_log.into();
     self
   }
 }

@@ -322,7 +322,9 @@ impl Resolve<crate::api::Args> for ComposePull {
       pull_command,
       &wrapper,
       false,
-      CommandOptions::default().path(run_directory.as_path()),
+      CommandOptions::default()
+        .path(run_directory.as_path())
+        .live_log(args.live_log.clone()),
       &replacers,
     )
     .await
@@ -411,6 +413,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       &run_directory,
       &replacers,
       deploy.cancel(),
+      args.live_log.clone(),
     )
     .await
     {
@@ -544,7 +547,8 @@ impl Resolve<crate::api::Args> for ComposeUp {
         false,
         CommandOptions::default()
           .path(run_directory.as_path())
-          .cancel(deploy.cancel()),
+          .cancel(deploy.cancel())
+          .live_log(args.live_log.clone()),
         &replacers,
       )
       .await
@@ -571,7 +575,8 @@ impl Resolve<crate::api::Args> for ComposeUp {
         false,
         CommandOptions::default()
           .path(run_directory.as_path())
-          .cancel(deploy.cancel()),
+          .cancel(deploy.cancel())
+          .live_log(args.live_log.clone()),
         &replacers,
       )
       .await
@@ -622,7 +627,8 @@ impl Resolve<crate::api::Args> for ComposeUp {
       true,
       CommandOptions::default()
         .path(run_directory.as_path())
-        .cancel(deploy.cancel()),
+        .cancel(deploy.cancel())
+        .live_log(args.live_log.clone()),
       &replacers,
     )
     .await
@@ -650,6 +656,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
         &run_directory,
         &replacers,
         deploy.cancel(),
+        args.live_log.clone(),
       )
       .await
     {
@@ -789,7 +796,9 @@ impl Resolve<crate::api::Args> for ComposeRun {
         pull_command,
         &wrapper,
         false,
-        CommandOptions::default().path(run_directory.as_path()),
+        CommandOptions::default()
+          .path(run_directory.as_path())
+          .live_log(args.live_log.clone()),
         &replacers,
       )
       .await
@@ -877,7 +886,9 @@ impl Resolve<crate::api::Args> for ComposeRun {
       run_command,
       &wrapper,
       true,
-      CommandOptions::default().path(run_directory.as_path()),
+      CommandOptions::default()
+        .path(run_directory.as_path())
+        .live_log(args.live_log.clone()),
       &replacers,
     )
     .await
@@ -1219,6 +1230,7 @@ mod tests {
     let args = crate::api::Args {
       core: String::from("test"),
       id: Uuid::new_v4(),
+      live_log: None,
     };
     let res = ComposeUp {
       stack,
@@ -1270,6 +1282,7 @@ mod tests {
     let args = crate::api::Args {
       core: String::from("test"),
       id: Uuid::new_v4(),
+      live_log: None,
     };
     let written = pull(true).resolve(&args).await.unwrap();
     let pulled = pull(false).resolve(&args).await.unwrap();
@@ -1343,6 +1356,7 @@ mod tests {
       let args = crate::api::Args {
         core: String::from("test"),
         id: request_id,
+        live_log: None,
       };
       request.resolve(&args).await
     });
@@ -1490,6 +1504,7 @@ mod tests {
           .resolve(&crate::api::Args {
             core: String::from("test"),
             id: request,
+            live_log: None,
           })
           .await
           .unwrap()
@@ -1626,6 +1641,7 @@ mod tests {
     let args = crate::api::Args {
       core: String::from("test"),
       id: Uuid::new_v4(),
+      live_log: None,
     };
     let log = ComposeRun {
       stack,
@@ -1705,6 +1721,7 @@ mod tests {
     let args = crate::api::Args {
       core: String::from("test"),
       id: Uuid::new_v4(),
+      live_log: None,
     };
     let res = GetComposeContentsOnHost {
       name: String::from("komodo-capped-compose"),

@@ -1,21 +1,35 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, anyhow};
-use encoding::Decode as _;
+use encoding::{Decode as _, Response};
+use komodo_client::entities::update::{Log, Update};
 use mogh_cache::CloneCache;
 use mogh_resolver::HasResponse;
 use periphery_client::api;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
+use tokio::sync::mpsc;
 use transport::channel::channel;
 use uuid::Uuid;
 
 use crate::{
   connection::{PeripheryConnection, PeripheryConnectionArgs},
+  helpers::update::update_update_without_send,
   state::periphery_connections,
 };
 
 pub mod terminal;
+
+/// Where the logs of a request's commands go while they run
+/// ([PeripheryClient::request_with_live_logs]).
+pub struct LiveLogs<'a> {
+  /// Written with the logs, without sending it to clients: the open
+  /// Update polls while it is in progress.
+  pub update: &'a Update,
+  /// Applied to each log before it is written, like to the final
+  /// logs of the request.
+  pub mask: &'a (dyn Fn(&mut [Log]) + Send + Sync),
+}
 
 /// Sends requests over the current connection of a Server (or
 /// Builder). It holds only the id: each request looks the connection
@@ -125,6 +139,91 @@ impl PeripheryClient {
     T: std::fmt::Debug + Serialize + HasResponse,
     T::Response: DeserializeOwned,
   {
+    self.request_inner(channel_id, request, None).await
+  }
+
+  /// Like [Self::request], and adds the logs of commands
+  /// Periphery sends while they run to the update.
+  pub async fn request_with_live_logs<T>(
+    &self,
+    request: T,
+    live: Option<LiveLogs<'_>>,
+  ) -> anyhow::Result<T::Response>
+  where
+    T: std::fmt::Debug + Serialize + HasResponse,
+    T::Response: DeserializeOwned,
+  {
+    self
+      .request_on_with_live_logs(Uuid::new_v4(), request, live)
+      .await
+  }
+
+  /// [Self::request_with_live_logs], on the response channel
+  /// `channel_id`, see [Self::request_on].
+  pub async fn request_on_with_live_logs<T>(
+    &self,
+    channel_id: Uuid,
+    request: T,
+    live: Option<LiveLogs<'_>>,
+  ) -> anyhow::Result<T::Response>
+  where
+    T: std::fmt::Debug + Serialize + HasResponse,
+    T::Response: DeserializeOwned,
+  {
+    // The requests (eg. a Stack with its files) are boxed: the futures
+    // of the executions awaiting them are large enough already, and
+    // nest deep (eg. in a Procedure).
+    // Only an Update stored in the database can show them.
+    let Some(LiveLogs { update, mask }) =
+      live.filter(|live| !live.update.id.is_empty())
+    else {
+      return Box::pin(self.request_on(channel_id, request)).await;
+    };
+    let (live_log, mut live_logs) = mpsc::channel(10);
+    let mut res = Box::pin(self.request_inner(
+      channel_id,
+      request,
+      Some(live_log),
+    ));
+    let mut update = update.clone();
+    let prev_len = update.logs.len();
+    loop {
+      tokio::select! {
+        res = &mut res => {
+          // The logs so far may be incomplete. Remove them, as on error
+          // the Update may be finished from the one in the database.
+          if res.is_err() && update.logs.len() > prev_len {
+            update.logs.truncate(prev_len);
+            let _ = update_update_without_send(update.clone()).await;
+          }
+          return res;
+        }
+        Some(mut log) = live_logs.recv() => {
+          mask(std::slice::from_mut(&mut log));
+          // A command sends its log again as it grows, replace it.
+          match update.logs[prev_len..].iter_mut().find(|prev| {
+            prev.stage == log.stage && prev.start_ts == log.start_ts
+          }) {
+            Some(prev) => *prev = log,
+            None => update.logs.push(log),
+          }
+          // Not sent to clients, the open Update polls while in progress.
+          let _ = update_update_without_send(update.clone()).await;
+        }
+      }
+    }
+  }
+
+  async fn request_inner<T>(
+    &self,
+    channel_id: Uuid,
+    request: T,
+    live_log: Option<mpsc::Sender<Log>>,
+  ) -> anyhow::Result<T::Response>
+  where
+    T: std::fmt::Debug + Serialize + HasResponse,
+    T::Response: DeserializeOwned,
+  {
     // Connected, or once it is (a Periphery which connects again
     // within a moment is in time).
     let connection =
@@ -146,7 +245,10 @@ impl PeripheryClient {
         channel_id,
         &json!({
           "type": T::req_type(),
-          "params": request
+          "params": request,
+          // Periphery sends the logs of the request's commands while
+          // they run only when asked, as Core v2.4.0 fails on them.
+          "live_log": live_log.is_some(),
         }),
       )
       .await
@@ -168,12 +270,20 @@ impl PeripheryClient {
           .with_timeout(Duration::from_secs(10))
           .await?;
 
-        let Some(message) = message.decode()? else {
+        match message.decode_response()? {
+          Response::Ok(message) => return message.decode(),
+          Response::Err(e) => return Err(e),
           // Just a ping from periphery request handler
-          continue;
-        };
-
-        return message.decode();
+          Response::Pending => continue,
+          Response::Progress(log) => {
+            if let Some(live_log) = &live_log
+              && let Ok(log) = log.decode()
+            {
+              // Only for display, so dropped when the update is behind.
+              let _ = live_log.try_send(log);
+            }
+          }
+        }
       }
     }
     .await;

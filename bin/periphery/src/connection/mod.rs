@@ -8,6 +8,7 @@ use periphery_client::transport::{
   EncodedRequestMessage, EncodedTransportMessage, RequestMessage,
   TransportMessage,
 };
+use tokio::sync::mpsc;
 use transport::{
   auth::{
     ConnectionIdentifiers, LoginFlow, LoginFlowArgs,
@@ -320,6 +321,20 @@ fn unreadable_request(
   )
 }
 
+/// Whether Core asks for the logs of the request's commands while
+/// they run, which it does with `"live_log": true` next to the
+/// request: Core v2.4.0 fails on them. A Periphery from before them
+/// ignores the field.
+fn wants_live_log(json: &[u8]) -> bool {
+  #[derive(serde::Deserialize)]
+  struct LiveLog {
+    #[serde(default)]
+    live_log: bool,
+  }
+  serde_json::from_slice::<LiveLog>(json)
+    .is_ok_and(|request| request.live_log)
+}
+
 fn handle_request(
   core: String,
   sender: Sender<EncodedTransportMessage>,
@@ -352,22 +367,38 @@ fn handle_request(
         }
       };
 
+    let (live_log, mut live_logs) = mpsc::channel(10);
+    let live_log = wants_live_log(&json).then_some(live_log);
+
     let resolve_response = async {
-      let response =
-        match request.resolve(&Args { core, id: channel }).await {
-          Ok(res) => res,
-          Err(e) => (&e).encode(),
-        };
+      let args = Args {
+        core,
+        id: channel,
+        live_log,
+      };
+      let response = match request.resolve(&args).await {
+        Ok(res) => res,
+        Err(e) => (&e).encode(),
+      };
       if let Err(e) = sender.send_response(channel, response).await {
         error!("Failed to send response over channel | {e:#}");
       }
     };
 
+    // Also sends the logs of running commands.
     let ping_in_progress = async {
       loop {
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        if let Err(e) = sender.send_in_progress(channel).await {
-          error!("Failed to ping in progress over channel | {e:?}");
+        tokio::select! {
+          Some(log) = live_logs.recv() => {
+            if let Err(e) = sender.send_progress(channel, &log).await {
+              error!("Failed to send live log over channel | {e:?}");
+            }
+          }
+          _ = tokio::time::sleep(Duration::from_secs(4)) => {
+            if let Err(e) = sender.send_in_progress(channel).await {
+              error!("Failed to ping in progress over channel | {e:?}");
+            }
+          }
         }
       }
     };
@@ -391,6 +422,15 @@ mod tests {
     let e =
       serde_json::from_str::<PeripheryRequest>(json).unwrap_err();
     unreadable_request(json.as_bytes(), &e).to_string()
+  }
+
+  /// Periphery from before `live_log` reads such a request too.
+  #[test]
+  fn live_log_is_asked_for_next_to_the_request() {
+    let json = r#"{"type":"GetHealth","params":{},"live_log":true}"#;
+    assert!(serde_json::from_str::<PeripheryRequest>(json).is_ok());
+    assert!(wants_live_log(json.as_bytes()));
+    assert!(!wants_live_log(br#"{"type":"GetHealth","params":{}}"#));
   }
 
   #[test]

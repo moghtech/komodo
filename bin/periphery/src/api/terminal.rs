@@ -947,6 +947,7 @@ mod tests {
     let args = crate::api::Args {
       core: String::from("test"),
       id: Uuid::new_v4(),
+      live_log: None,
     };
     let target = TerminalTarget::Container {
       server: String::from("server"),

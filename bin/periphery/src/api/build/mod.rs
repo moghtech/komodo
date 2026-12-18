@@ -289,7 +289,8 @@ impl Resolve<crate::api::Args> for build::Build {
         CommandOptions::default()
           .path(pre_build_path.as_path())
           .cancel(cancel.clone())
-          .cancel_grace(cancel_grace),
+          .cancel_grace(cancel_grace)
+          .live_log(args.live_log.clone()),
         if pre_build.shell_mode {
           KomodoCommandMode::Shell
         } else {
@@ -391,7 +392,8 @@ impl Resolve<crate::api::Args> for build::Build {
       CommandOptions::default()
         .path(build_path.as_path())
         .cancel(cancel)
-        .cancel_grace(cancel_grace),
+        .cancel_grace(cancel_grace)
+        .live_log(args.live_log.clone()),
       KomodoCommandMode::Shell,
       &replacers,
     )
@@ -543,6 +545,7 @@ mod tests {
     let args = crate::api::Args {
       core: String::from("test"),
       id: Uuid::new_v4(),
+      live_log: None,
     };
     let e = request.resolve(&args).await.unwrap_err();
     assert!(format!("{e:#}").contains("Invalid labels"), "{e:#}");
@@ -597,6 +600,7 @@ mod tests {
     let args = crate::api::Args {
       core: String::from("test"),
       id: Uuid::new_v4(),
+      live_log: None,
     };
     let request =
       |dockerfile_path: &str| GetDockerfileContentsOnHost {

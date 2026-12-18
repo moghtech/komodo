@@ -7,7 +7,10 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow};
-use command::{CommandOptions, run_komodo_standard_command};
+use command::{
+  CommandOptions, KomodoCommandMode,
+  run_komodo_command_with_sanitization,
+};
 use database::bson::doc;
 use interpolate::Interpolator;
 use komodo_client::{
@@ -23,14 +26,14 @@ use komodo_client::{
     komodo_timestamp,
     permission::PermissionLevel,
     random_string,
-    update::{Update, UpdateStatus},
+    update::{Log, Update, UpdateStatus},
   },
   parsers::{QUOTE_PATTERN, parse_key_value_list},
 };
 use mogh_config::merge_objects;
 use mogh_resolver::Resolve;
 use serde::Deserialize;
-use tokio::fs;
+use tokio::{fs, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -196,20 +199,6 @@ impl Resolve<ExecuteArgs> for RunAction {
         .insert(update.id.clone(), cancel.clone())
         .await;
 
-      let mut res = run_komodo_standard_command(
-        // Keep this stage name as is, the UI will find the latest update log by matching the stage name
-        "Execute Action",
-        deno_run_command(&path, action.config.reload_deno_deps),
-        // A cancelled Action is still killed at once: the grace to
-        // stop on SIGTERM ([CommandOptions::cancel_grace]) is for the
-        // steps of a deploy, which may have to clean up after them.
-        CommandOptions::default()
-          .cancel(cancel)
-          .cancel_grace(Duration::ZERO)
-          .env(&env),
-      )
-      .await;
-
       // The script runs as the admin Action user: whatever it reads
       // through the client (eg. GetVariable of a secret) comes back in
       // plaintext, and what it prints is stored on the Update, which
@@ -217,6 +206,42 @@ impl Resolve<ExecuteArgs> for RunAction {
       // Core knows is masked, as in the Stack logs, along with the
       // run's own api key and secret.
       let masker = SecretMasker::new(&secrets);
+
+      // Keep this stage name as is, the UI will find the latest update log by matching the stage name
+      let stage = "Execute Action";
+      let (live_log, mut live_logs) = mpsc::channel(10);
+      let run = run_komodo_command_with_sanitization(
+        stage,
+        deno_run_command(&path, action.config.reload_deno_deps),
+        // A cancelled Action is still killed at once: the grace to
+        // stop on SIGTERM ([CommandOptions::cancel_grace]) is for the
+        // steps of a deploy, which may have to clean up after them.
+        CommandOptions::default()
+          .cancel(cancel)
+          .cancel_grace(Duration::ZERO)
+          .env(&env)
+          .live_log(live_log),
+        KomodoCommandMode::Standard,
+        &replacers,
+      );
+      tokio::pin!(run);
+      // The output so far is written to the Update while the Action
+      // runs, masked like the final log below.
+      let res = loop {
+        tokio::select! {
+          res = &mut run => break res,
+          Some(mut log) = live_logs.recv() => {
+            masker.mask_logs(std::slice::from_mut(&mut log));
+            let mut live_update = update.clone();
+            live_update.logs.push(log);
+            let _ = update_update(live_update).await;
+          }
+        }
+      };
+      // Only None for an empty command, which this never is.
+      let mut res = res.unwrap_or_else(|| {
+        Log::error(stage, String::from("The command is empty"))
+      });
       res.stdout = mask_run_output(&res.stdout, &replacers, &masker);
       res.stderr = mask_run_output(&res.stderr, &replacers, &masker);
 

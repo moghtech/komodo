@@ -236,6 +236,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
       &run_directory,
       &replacers,
       deploy.cancel(),
+      None,
     )
     .await
     {
@@ -417,6 +418,7 @@ impl Resolve<crate::api::Args> for DeploySwarmStack {
         &run_directory,
         &replacers,
         deploy.cancel(),
+        None,
       )
       .await
     {
@@ -602,6 +604,7 @@ mod tests {
     let args = crate::api::Args {
       core: String::from("test"),
       id: Uuid::new_v4(),
+      live_log: None,
     };
     let res = DeploySwarmStack {
       stack,
