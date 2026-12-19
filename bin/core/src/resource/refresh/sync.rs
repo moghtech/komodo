@@ -285,15 +285,7 @@ pub async fn refresh_sync_pending(
     match (existing, has_updates) {
       // OPEN A NEW ALERT
       (None, true) => {
-        let alert = Alert {
-          id: Default::default(),
-          ts: komodo_timestamp(),
-          resolved: false,
-          level: SeverityLevel::Ok,
-          target: ResourceTarget::ResourceSync(id.clone()),
-          data: AlertData::ResourceSyncPendingUpdates { id, name },
-          resolved_ts: None,
-        };
+        let alert = resource_sync_pending_updates_alert(id, name);
         let opened = db
           .alerts
           .insert_one(&alert)
@@ -351,6 +343,21 @@ fn nothing_to_refresh(config: &ResourceSyncConfig) -> bool {
     && config.linked_repo.is_empty()
 }
 
+fn resource_sync_pending_updates_alert(
+  id: String,
+  name: String,
+) -> Alert {
+  Alert {
+    id: Default::default(),
+    ts: komodo_timestamp(),
+    resolved: false,
+    level: SeverityLevel::Warning,
+    target: ResourceTarget::ResourceSync(id.clone()),
+    data: AlertData::ResourceSyncPendingUpdates { id, name },
+    resolved_ts: None,
+  }
+}
+
 /// Serializes the pending updates alert check of each sync,
 /// see [refresh_sync_pending].
 fn pending_alert_locks() -> &'static mogh_cache::CloneCache<
@@ -394,5 +401,15 @@ mod tests {
       ..Default::default()
     };
     assert!(!nothing_to_refresh(&ui_defined));
+  }
+
+  #[test]
+  fn pending_resource_sync_updates_are_warning_alerts() {
+    let alert = resource_sync_pending_updates_alert(
+      "sync-id".to_string(),
+      "sync-name".to_string(),
+    );
+
+    assert_eq!(alert.level, SeverityLevel::Warning);
   }
 }
