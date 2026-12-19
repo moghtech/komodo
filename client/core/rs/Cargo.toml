@@ -1,7 +1,7 @@
 [package]
 name = "komodo_client"
 description = "Client for the Komodo build and deployment system"
-version = "2.3.3"
+version = "2.4.0"
 edition.workspace = true
 license.workspace = true
 homepage.workspace = true
@@ -9,32 +9,39 @@ repository.workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+# docs.rs builds the default features, without the Core / Periphery / km
+# config modules which the docs link to as the configuration reference.
+# Not `all-features`, which would turn on `blocking`.
+[package.metadata.docs.rs]
+features = ["core", "periphery", "cli"]
+
 [features]
-blocking = ["reqwest/blocking"]
+blocking = ["reqwest/blocking", "mogh_auth_client/blocking"]
 mongo = ["dep:mongo_indexed"]
 utoipa = ["dep:utoipa", "mogh_auth_client/utoipa", "mogh_error/utoipa"]
 schemars = ["dep:schemars"]
-logger = ["dep:mogh_logger"]
 svi = ["dep:svi"]
-cli = ["logger", "dep:mogh_pki",]
-core = ["mongo", "utoipa", "logger", "svi", "dep:mogh_server"]
-periphery = ["cli", "dep:ipnetwork", "svi", "dep:mogh_server"]
+cli = ["mogh_pki/cli"]
+core = ["mongo", "utoipa", "svi", "dep:mogh_server"]
+periphery = ["cli", "dep:mogh_request_ip", "svi", "dep:mogh_server"]
 
 [dependencies]
 # mogh
-mogh_pki = { workspace = true, optional = true, features = ["cli"] }
+# The signing key of a client (`KomodoClient::new_with_signing_key`)
+# is an Ed25519 pair: mogh_pki holds it, mogh_auth_client signs.
+mogh_pki.workspace = true
 mongo_indexed = { workspace = true, optional = true }
-mogh_logger = { workspace = true, optional = true }
 mogh_server = { workspace = true, optional = true }
+mogh_request_ip = { workspace = true, optional = true }
 mogh_error = { workspace = true, features = ["axum"] }
 svi = { workspace = true, optional = true }
 derive_default_builder.workspace = true
 async_timing_util.workspace = true
-mogh_auth_client.workspace = true
+mogh_auth_client = { workspace = true, features = ["pki"] }
+mogh_logger.workspace = true
 partial_derive2.workspace = true
 mogh_resolver.workspace = true
 # external
-ipnetwork = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 utoipa = { workspace = true, optional = true }
 tokio-tungstenite.workspace = true

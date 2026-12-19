@@ -366,13 +366,6 @@
             "null"
           ]
         },
-        "passkey": {
-          "description": "Deprecated. Use private / public keys instead.\nAn optional override passkey to use\nto authenticate with periphery agent.\nIf this is empty, will use passkey in core config.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "ignore_mounts": {
           "description": "Sometimes the system stats reports a mount path that is not desired.\nUse this field to filter it out from the report.",
           "type": [
@@ -408,7 +401,7 @@
           ]
         },
         "send_unreachable_alerts": {
-          "description": "Whether to send alerts about the servers reachability",
+          "description": "Whether to send alerts about the servers reachability: the\nPeriphery can't be reached (ServerUnreachable), or it answers but\nDocker on it doesn't list the containers of the Stacks /\nDeployments on it (ServerDockerUnavailable).",
           "type": [
             "boolean",
             "null"
@@ -583,7 +576,7 @@
           ]
         },
         "auto_pull": {
-          "description": "Whether to automatically `compose pull` before redeploying stack.\nEnsured latest images are deployed.\nWill fail if the compose file specifies a locally build image.\n\nNote. Not used in Swarm mode.",
+          "description": "Whether to automatically `compose pull` before redeploying stack.\nEnsures the latest images are deployed.\n\nThe pull passes `--ignore-buildable`, so services with a `build`\nsection are skipped rather than failing the pull. Note this also\nmeans a service declaring both `image` and `build` is not pulled.\n\nNote. Auto Update ignores this and always pulls. Without a pull\n`compose up` finds nothing to do, and the same image update\nwould be rediscovered on every poll.\n\nNote. Not used in Swarm mode.",
           "type": [
             "boolean",
             "null"
@@ -604,7 +597,7 @@
           ]
         },
         "auto_update": {
-          "description": "Whether to automatically redeploy when\nnewer images are found. Will implicitly\nenable `poll_for_updates`, you don't need to\nenable both.",
+          "description": "Whether to automatically redeploy when\nnewer images are found. Will implicitly\nenable `poll_for_updates`, you don't need to\nenable both.\n\nThe redeploy always pulls, regardless of `auto_pull`.",
           "type": [
             "boolean",
             "null"
@@ -627,8 +620,15 @@
             "type": "string"
           }
         },
+        "force_recreate": {
+          "description": "Whether to pass `--force-recreate` to `docker compose up`.\nRecreates the containers even if the compose config and images\nare unchanged, eg. to pick up changes to a bind mounted config file.\n\nUnlike `destroy_before_deploy`, the project network and any\nanonymous volumes are preserved, and services are recreated\none at a time rather than the whole Stack being taken down first.\n\nIn Swarm mode, every service of the Stack is restarted after\n`docker stack deploy` with `docker service update --force`\n(rolling, following each service's update config).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "destroy_before_deploy": {
-          "description": "Whether to run `docker compose down` before `compose up`.",
+          "description": "Whether to run `docker compose down` before `compose up`.\n\nNote. A partial (per service) deploy removes just the given\nservices (`compose rm -sf`) rather than taking down the whole\nproject, so the project network and any services which\n`depends_on` them keep running.\n\nNote. In Swarm mode this runs `docker stack rm` instead.",
           "type": [
             "boolean",
             "null"
@@ -750,14 +750,14 @@
           }
         },
         "env_file_path": {
-          "description": "The name of the written environment file before `docker compose up`.\nRelative to the run directory root.\nDefault: .env\n\nNote. Not used in Swarm mode.",
+          "description": "The name of the written environment file before `docker compose up`.\nRelative to the run directory root.\nDefault: .env\n\nIn Swarm mode, where `docker stack deploy` has no `--env-file`,\nthe env files are read the way `docker compose --env-file` reads\nthem, and passed as the environment of `docker stack deploy`.",
           "type": [
             "string",
             "null"
           ]
         },
         "additional_env_files": {
-          "description": "Add additional env files to attach with `--env-file`.\nRelative to the run directory root.\n\nNote. It is already included as an `additional_file`.\nDon't add it again there.",
+          "description": "Add additional env files to attach with `--env-file`.\nRelative to the run directory root. They come before the\n`env_file_path` file, which overrides them.\n\nIn Swarm mode, they are read the way `docker compose --env-file`\nreads them, and passed as the environment of `docker stack deploy`.\n\nNote. It is already included as an `additional_file`.\nDon't add it again there.",
           "type": [
             "array",
             "null"
@@ -778,6 +778,13 @@
         },
         "send_alerts": {
           "description": "Whether to send StackStateChange alerts for this stack.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "send_unhealthy_alerts": {
+          "description": "Whether to send StackUnhealthy alerts for this stack,\nopened when a service's container is running but failing its healthcheck.",
           "type": [
             "boolean",
             "null"
@@ -857,7 +864,7 @@
           }
         },
         "ignore_services": {
-          "description": "Ignore certain services declared in the compose file when checking\nthe stack status. For example, an init service might be exited, but the\nstack should be healthy. This init service should be in `ignore_services`",
+          "description": "Ignore certain services declared in the compose file when checking\nthe stack status (container state and healthcheck results).\nFor example, an init service might be exited, but the\nstack should be healthy. This init service should be in `ignore_services`",
           "type": [
             "array",
             "null"
@@ -867,14 +874,14 @@
           }
         },
         "file_contents": {
-          "description": "The contents of the file directly, for management in the UI.\nIf this is empty, it will fall back to checking git config for\nrepo based compose file.\nSupports variable / secret interpolation.",
+          "description": "The contents of the file directly, for management in the UI.\nIf this is empty, it will fall back to checking git config for\nrepo based compose file.\nSupports variable / secret interpolation.\n\nReturned as is to users with Write on the Stack, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
           ]
         },
         "environment": {
-          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.\n\nNote. Not used in Swarm mode.",
+          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.\n\nIn Swarm mode they are used for interpolation the same way,\nsee `env_file_path`.\n\nReturned as is to users with Write on the Stack, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -931,7 +938,7 @@
     "StackFileRequires": {
       "oneOf": [
         {
-          "description": "Diff requires service redeploy.",
+          "description": "Diff requires service redeploy.\n\nA config file lives outside the compose config, so its contents\ndo not change `docker compose config` and a plain `compose up`\nwould find nothing to do. The redeploy therefore passes\n`--force-recreate` to actually replace the running containers.",
           "type": "string",
           "const": "Redeploy"
         },
@@ -1027,6 +1034,13 @@
             "null"
           ]
         },
+        "custom_name": {
+          "description": "Specify a custom container / service name,\nif different from Deployment name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "image": {
           "description": "The image which the deployment deploys.\nCan either be a user inputted image, or a Komodo Build.",
           "anyOf": [
@@ -1075,6 +1089,13 @@
         },
         "send_alerts": {
           "description": "Whether to send ContainerStateChange alerts for this deployment.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "send_unhealthy_alerts": {
+          "description": "Whether to send ContainerUnhealthy alerts for this deployment,\nopened when the container is running but failing its healthcheck.",
           "type": [
             "boolean",
             "null"
@@ -1174,7 +1195,7 @@
           ]
         },
         "environment": {
-          "description": "The environment variables passed to the container / service.",
+          "description": "The environment variables passed to the container / service.\n\nReturned as is to users with Write on the Deployment, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -1511,7 +1532,7 @@
           }
         },
         "skip_secret_interp": {
-          "description": "Whether to skip secret interpolation in the build_args.",
+          "description": "Whether to skip the interpolation of Variables and secrets into\nthe Build fields (build args, secret args, labels, the Dockerfile,\nthe pre build command, and extra args).",
           "type": [
             "boolean",
             "null"
@@ -1546,7 +1567,7 @@
           ]
         },
         "dockerfile": {
-          "description": "UI defined dockerfile contents.\nSupports variable / secret interpolation.",
+          "description": "UI defined dockerfile contents.\nSupports variable / secret interpolation.\n\nReturned as is to users with Write on the Build, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -1560,7 +1581,7 @@
           ]
         },
         "secret_args": {
-          "description": "Secret arguments.\n\nThese values remain hidden in the final image by using\ndocker secret mounts. See <https://docs.docker.com/build/building/secrets>.\n\nThe values can be used in RUN commands:\n```sh\nRUN --mount=type=secret,id=SECRET_KEY \\\n  SECRET_KEY=$(cat /run/secrets/SECRET_KEY) ...\n```",
+          "description": "Secret arguments.\n\nThese values remain hidden in the final image by using\ndocker secret mounts. See <https://docs.docker.com/build/building/secrets>.\n\nThe values can be used in RUN commands:\n```sh\nRUN --mount=type=secret,id=SECRET_KEY \\\n  SECRET_KEY=$(cat /run/secrets/SECRET_KEY) ...\n```\n\nReturned as is to users with Write on the Build. Everyone else\ngets them redacted (`##############`), and they are redacted in\nthe Update logs and a Sync's pending view, like a secret.",
           "type": [
             "string",
             "null"
@@ -1755,7 +1776,7 @@
           }
         },
         "environment": {
-          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.",
+          "description": "The environment variables passed to the compose file.\nThey will be written to path defined in env_file_path,\nwhich is given relative to the run directory.\n\nIf it is empty, no file will be written.\n\nReturned as is to users with Write on the Repo, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -2036,6 +2057,22 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "CancelStackDeploy"
+            },
+            "params": {
+              "$ref": "#/definitions/CancelStackDeploy"
+            }
+          },
+          "required": [
+            "type",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "PullStack"
             },
             "params": {
@@ -2217,6 +2254,22 @@
             },
             "params": {
               "$ref": "#/definitions/BatchDeploy"
+            }
+          },
+          "required": [
+            "type",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "CancelDeploy"
+            },
+            "params": {
+              "$ref": "#/definitions/CancelDeploy"
             }
           },
           "required": [
@@ -3259,6 +3312,22 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "RotateEncryptionKey"
+            },
+            "params": {
+              "$ref": "#/definitions/RotateEncryptionKey"
+            }
+          },
+          "required": [
+            "type",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "Sleep"
             },
             "params": {
@@ -3299,6 +3368,27 @@
             "null"
           ],
           "format": "int32"
+        },
+        "auto_pull": {
+          "description": "Override the Stack's `auto_pull` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "force_recreate": {
+          "description": "Override the Stack's `force_recreate` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "destroy_before_deploy": {
+          "description": "Override the Stack's `destroy_before_deploy` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3312,6 +3402,35 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* stacks\nfoo-*\n# add some more\nextra-stack-1, extra-stack-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "auto_pull": {
+          "description": "Override the Stack's `auto_pull` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "force_recreate": {
+          "description": "Override the Stack's `force_recreate` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "destroy_before_deploy": {
+          "description": "Override the Stack's `destroy_before_deploy` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3333,6 +3452,27 @@
             "null"
           ],
           "format": "int32"
+        },
+        "auto_pull": {
+          "description": "Override the Stack's `auto_pull` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "force_recreate": {
+          "description": "Override the Stack's `force_recreate` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "destroy_before_deploy": {
+          "description": "Override the Stack's `destroy_before_deploy` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3346,14 +3486,56 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* stacks\nfoo-*\n# add some more\nextra-stack-1, extra-stack-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "auto_pull": {
+          "description": "Override the Stack's `auto_pull` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "force_recreate": {
+          "description": "Override the Stack's `force_recreate` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "destroy_before_deploy": {
+          "description": "Override the Stack's `destroy_before_deploy` for this run only.\nIf null, the Stack config is used.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
         "pattern"
       ]
     },
+    "CancelStackDeploy": {
+      "description": "Cancels the deploy of the target stack\n([DeployStack] / [DeployStackIfChanged]).\nOnly does anything if the stack is `deploying` when called.\nResponse: [Update]\n\nThe step the deploy is on is stopped: its processes get `SIGTERM`,\nand `SIGKILL` after 10 seconds if they still run. The steps after\nit don't run. Nothing is rolled back:\n- Cancelled during the pre deploy command, `docker compose build`\n  or `pull`, the running services are left as they are.\n- Cancelled during `docker compose up`, services can be left\n  down. Compose replaces the changed services one by one (stops\n  and removes each old container) before it starts them: one it\n  created or replaced but did not start yet is left with a new\n  container which does not run, the one it was replacing with its\n  old container stopped, and one it did not get to keeps its old\n  container. Compose leaves the new container of the one it was\n  replacing under a temporary name (`<id>_<container name>`),\n  which the deploy removes, so that the next deploy brings the\n  service up under its own name. With `destroy_before_deploy`,\n  the services are down already when `docker compose up` starts.\n- Cancelled during the post deploy command, the services run the\n  new version and are recorded as deployed. The deploy still ends\n  as cancelled.\n- In Swarm mode, cancelled while the old stack is removed (with\n  `destroy_before_deploy`, or when the project name changed), the\n  stack is left removed.\n\nThe deploy's Update shows the steps which ran.\n\nThe Update of the cancel completes once the deploy is over (the\nstack can be deployed again), successful when it stopped the\ndeploy. Needs Periphery v2.4.0 or newer on the Server: with an\nolder one the cancel fails, and the deploy goes on.",
+      "type": "object",
+      "properties": {
+        "stack": {
+          "description": "Id or name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "stack"
+      ]
+    },
     "PullStack": {
-      "description": "Pulls images for the target stack. `docker compose pull`. Response: [Update]",
+      "description": "Pulls images for the target stack. `docker compose pull`. Response: [Update]\n\nPasses `--ignore-buildable`, so services with a `build` section\nare skipped rather than failing the pull.",
       "type": "object",
       "properties": {
         "stack": {
@@ -3380,6 +3562,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* stacks\nfoo-*\n# add some more\nextra-stack-1, extra-stack-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3540,6 +3730,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* stacks\nfoo-*\n# add some more\nextra-stack-1, extra-stack-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3547,7 +3745,7 @@
       ]
     },
     "RunStackService": {
-      "description": "Runs a one-time command against a service using `docker compose run`. Response: [Update]",
+      "description": "Runs a one-time command against a service using `docker compose run`.\nRequires Execute on the Stack and Terminal permission.\nResponse: [Update]",
       "type": "object",
       "properties": {
         "stack": {
@@ -3679,10 +3877,31 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* deployments\nfoo-*\n# add some more\nextra-deployment-1, extra-deployment-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
         "pattern"
+      ]
+    },
+    "CancelDeploy": {
+      "description": "Cancels the deploy of the target Deployment ([Deploy]).\nOnly does anything if the Deployment is `deploying` when called.\nResponse: [Update]\n\nThe step the deploy is on is stopped: its processes get `SIGTERM`,\nand `SIGKILL` after 10 seconds if they still run. The steps after\nit don't run. What it did until then stays as it\nis: a deploy cancelled during the image pull leaves the running\ncontainer as it is, one cancelled while that container is stopped\nand removed leaves the Deployment without a running one. The\ndeploy's Update shows the steps which ran.\n\nThe Update of the cancel completes once the deploy is over (the\nDeployment can be deployed again), successful when it stopped the\ndeploy. Needs Periphery v2.4.0 or newer on the Server: with an\nolder one the cancel fails, and the deploy goes on.",
+      "type": "object",
+      "properties": {
+        "deployment": {
+          "description": "Name or id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "deployment"
       ]
     },
     "PullDeployment": {
@@ -3821,6 +4040,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* deployments\nfoo-*\n# add some more\nextra-deployment-1, extra-deployment-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3847,6 +4074,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* builds\nfoo-*\n# add some more\nextra-build-1, extra-build-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3886,6 +4121,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* repos\nfoo-*\n# add some more\nextra-repo-1, extra-repo-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3912,6 +4155,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* repos\nfoo-*\n# add some more\nextra-repo-1, extra-repo-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3938,6 +4189,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* repos\nfoo-*\n# add some more\nextra-repo-1, extra-repo-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -3977,6 +4236,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* procedures\nfoo-*\n# add some more\nextra-procedure-1, extra-procedure-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -4031,6 +4298,14 @@
         "pattern": {
           "description": "Id or name or wildcard pattern or regex.\nSupports multiline and comma delineated combinations of the above.\n\nExample:\n```text\n# match all foo-* actions\nfoo-*\n# add some more\nextra-action-1, extra-action-2\n```",
           "type": "string"
+        },
+        "tags": {
+          "description": "Filter matches by tag.\nIf empty, skips tag filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "required": [
@@ -4709,7 +4984,7 @@
           "type": "string"
         },
         "data": {
-          "description": "The data to store in the config",
+          "description": "The data to store in the config, exactly as given: nothing is\ntrimmed or added, eg. no trailing newline. Cannot be empty.",
           "type": "string"
         },
         "labels": {
@@ -4747,7 +5022,7 @@
           "type": "string"
         },
         "data": {
-          "description": "The new config data as a string",
+          "description": "The new config data, stored exactly as given: nothing is trimmed\nor added, eg. no trailing newline. Cannot be empty.",
           "type": "string"
         }
       },
@@ -4779,7 +5054,7 @@
       ]
     },
     "CreateSwarmSecret": {
-      "description": "`docker config create [OPTIONS] CONFIG file|-`\n\nhttps://docs.docker.com/reference/cli/docker/config/create/",
+      "description": "`docker secret create [OPTIONS] SECRET [file|-]`\n\nhttps://docs.docker.com/reference/cli/docker/secret/create/",
       "type": "object",
       "properties": {
         "swarm": {
@@ -4791,11 +5066,11 @@
           "type": "string"
         },
         "data": {
-          "description": "The data to store in the secret",
+          "description": "The data to store in the secret, exactly as given: nothing is\ntrimmed or added, eg. no trailing newline. Must be empty with a\n`driver`, and cannot be empty without one.",
           "type": "string"
         },
         "driver": {
-          "description": "Optional custom secret driver",
+          "description": "Optional custom secret driver, which provides the value.",
           "type": [
             "string",
             "null"
@@ -4836,7 +5111,7 @@
           "type": "string"
         },
         "data": {
-          "description": "The new secret data as a string",
+          "description": "The new secret data, stored exactly as given: nothing is trimmed\nor added, eg. no trailing newline. Must be empty for a secret\nwith a driver, and cannot be empty otherwise.",
           "type": "string"
         }
       },
@@ -4891,7 +5166,7 @@
       "type": "object"
     },
     "RotateCoreKeys": {
-      "description": "**Admin only.** Rotates the Core private key,\nand all Server public keys.\nResponse: [Update].\n\nIf any Server is `NotOk`, this will fail.\nTo proceed anyways, pass `force: true`.",
+      "description": "**Admin only.** Rotates the Core private key, in two phases: every\nreachable Server's Periphery first accepts Core's next public key\ntoo, then Core switches to it, and the Peripheries drop the\nprevious one. A reachable Server which can't take the next key (an\nerror, or a Periphery older than Core) aborts the rotation: Core\nkeeps its key. A Core restart at any point leaves every Periphery\nable to log in.\nResponse: [Update].\n\nIf any Server is `NotOk`, this will fail before anything changes.\nTo proceed anyways, pass `force: true`: the Servers not reached are\nnamed in the Update, their Peripheries need the new key by hand.",
       "type": "object",
       "properties": {
         "force": {
@@ -4900,6 +5175,10 @@
           "default": false
         }
       }
+    },
+    "RotateEncryptionKey": {
+      "description": "**Admin only.** Rotates the database encryption key\nwhen `encryption_key` is a `file:` path (the default).\nResponse: [Update].\n\nGenerates a new key, writes it to the key file, keeps the\nprevious key at `<key file>.old`, and re-encrypts every\nstored secret under the new key. Back up the new key file\nafterwards. The previous key at `<key file>.old` is needed to\nrestore database backups taken before the rotation.\n\nA key given directly in the config is rotated through the\nconfig instead: set `last_encryption_key` to the current key and\n`encryption_key` to the new one, then restart Core.",
+      "type": "object"
     },
     "Sleep": {
       "description": "Sleeps for the specified time.",
@@ -5043,7 +5322,7 @@
           ]
         },
         "file_contents": {
-          "description": "Typescript file contents using pre-initialized `komodo` client.\nSupports variable / secret interpolation.",
+          "description": "Typescript file contents using pre-initialized `komodo` client.\nSupports variable / secret interpolation.\n\nReturned as is to users with Write on the Action, masked for\neveryone else (the secrets Komodo knows shown as `<NAME>`).",
           "type": [
             "string",
             "null"
@@ -5156,7 +5435,7 @@
           }
         },
         "resources": {
-          "description": "Only send alerts on specific resources.\nIf empty, will send alerts for all resources.",
+          "description": "Only send alerts on specific resources.\nIf empty, will send alerts for all resources.\nListing a resource needs Read on it.",
           "type": [
             "array",
             "null"
@@ -5166,7 +5445,7 @@
           }
         },
         "except_resources": {
-          "description": "DON'T send alerts on these resources.",
+          "description": "DON'T send alerts on these resources.\nListing a resource needs Read on it.",
           "type": [
             "array",
             "null"
@@ -5352,7 +5631,7 @@
           "const": "Test"
         },
         {
-          "description": "A server could not be reached.",
+          "description": "A swarm is not healthy: some of its nodes / tasks don't match\ntheir desired state, all are down, or no manager could be\nreached.",
           "type": "string",
           "const": "SwarmUnhealthy"
         },
@@ -5360,6 +5639,11 @@
           "description": "A server could not be reached.",
           "type": "string",
           "const": "ServerUnreachable"
+        },
+        {
+          "description": "A server's Periphery answers, but Docker on it doesn't list the\ncontainers (the daemon is stopped or hangs, its socket can't be\nreached, or Periphery has no Docker client), so the states of\nthe Stacks and Deployments on it are unknown. Only for a server\nwith at least one of them.",
+          "type": "string",
+          "const": "ServerDockerUnavailable"
         },
         {
           "description": "A server has high CPU usage.",
@@ -5387,6 +5671,11 @@
           "const": "ContainerStateChange"
         },
         {
+          "description": "A Deployment's container is running, but its Docker healthcheck reports unhealthy.\nIn Swarm mode, the service's tasks don't match their desired state.\nOpened once the deployment has been continuously unhealthy for `unhealthy_alert_dwell`,\nand resolved once it is healthy again.",
+          "type": "string",
+          "const": "ContainerUnhealthy"
+        },
+        {
           "description": "A Deployment has an image update available",
           "type": "string",
           "const": "DeploymentImageUpdateAvailable"
@@ -5400,6 +5689,11 @@
           "description": "A stack's state has changed unexpectedly.",
           "type": "string",
           "const": "StackStateChange"
+        },
+        {
+          "description": "One or more of a Stack's containers are running, but their Docker healthcheck reports unhealthy.\nIn Swarm mode, some services' tasks don't match their desired state.\nOpened once a service has been continuously unhealthy for `unhealthy_alert_dwell`,\nand resolved once all services are healthy again.",
+          "type": "string",
+          "const": "StackUnhealthy"
         },
         {
           "description": "A Stack has an image update available",
@@ -5760,7 +6054,7 @@
           ]
         },
         "periphery_public_key": {
-          "description": "An expected public key associated with Periphery private key.\nIf empty, doesn't validate Periphery public key.",
+          "description": "An expected public key associated with Periphery private key.\nIf empty, doesn't validate Periphery public key.\n\nGiven as Periphery logs it at startup: with the fingerprint of\nits post-quantum key behind it (`<public key>.<fingerprint>`),\nPeriphery has to prove both.",
           "type": [
             "string",
             "null"
@@ -5770,13 +6064,6 @@
           "description": "Whether to validate the Periphery tls certificates.",
           "type": [
             "boolean",
-            "null"
-          ]
-        },
-        "passkey": {
-          "description": "Deprecated. Use private / public keys instead.\nAn optional override passkey to use\nto authenticate with periphery agent.\nIf this is empty, will use passkey in core config.",
-          "type": [
-            "string",
             "null"
           ]
         }
@@ -5889,7 +6176,7 @@
           ]
         },
         "periphery_public_key": {
-          "description": "An expected public key associated with Periphery private key.\nIf empty, doesn't validate Periphery public key.",
+          "description": "An expected public key associated with Periphery private key.\nIf empty, doesn't validate Periphery public key.\n\nGiven as Periphery logs it at startup: with the fingerprint of\nits post-quantum key behind it (`<public key>.<fingerprint>`),\nPeriphery has to prove both.",
           "type": [
             "string",
             "null"
@@ -6054,7 +6341,7 @@
       "type": "object",
       "properties": {
         "linked_repo": {
-          "description": "Choose a Komodo Repo (Resource) to source the sync files.",
+          "description": "Choose a Komodo Repo (Resource) to source the sync files.\nThe sync then follows wherever the Repo points, so Write on\nthe Repo is equivalent to Write on this sync (and so to Admin).",
           "type": [
             "string",
             "null"
@@ -6124,7 +6411,7 @@
           ]
         },
         "resource_path": {
-          "description": "The path of the resource file(s) to sync.\n - If Files on Host, this is relative to the configured `sync_directory` in core config.\n - If Git Repo based, this is relative to the root of the repo.\nCan be a specific file, or a directory containing multiple files / folders.\nSee [https://komo.do/docs/sync-resources](https://komo.do/docs/sync-resources) for more information.",
+          "description": "The path of the resource file(s) to sync.\n - If Files on Host, this is relative to the directory of the Sync, `<sync_directory>/<sync name>` (default `/syncs/<sync name>`).\n - If Git Repo based, this is relative to the root of the repo.\nCan be a specific file, or a directory containing multiple files / folders.\nRequired for both: without a path nothing is read, which is a file error.\nSee [https://komo.do/docs/automate/sync-resources](https://komo.do/docs/automate/sync-resources) for more information.",
           "type": [
             "array",
             "null"
@@ -6142,6 +6429,13 @@
         },
         "delete": {
           "description": "Whether sync should delete resources\nnot declared in the resource files",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "allow_empty_delete": {
+          "description": "Lets a `delete` / `managed` sync whose files declare nothing it\nmanages (no resources, nor Variables / User Groups when it\nincludes those) run its delete pass anyway, deleting every\nresource, Variable and User Group it includes. Without it such a\nrun refuses the delete pass, and the pending view shows why: an\nempty file, a file renamed or moved away from the resource path,\nor an empty directory reads as nothing declared.\nDefault: false",
           "type": [
             "boolean",
             "null"
@@ -6186,7 +6480,7 @@
           ]
         },
         "file_contents": {
-          "description": "Manage the file contents in the UI.",
+          "description": "Manage the file contents in the UI.\n\nReturned as is to users with Write on the Sync, masked for\neveryone else (the secrets Komodo knows, and the ones the file\ndeclares, shown as `##############`).",
           "type": [
             "string",
             "null"
@@ -6329,7 +6623,7 @@
           "const": "Attach"
         },
         {
-          "description": "On **Server**\n  - Access the `container inspect` apis\nOn **Stack / Deployment**\n  - Access `container inspect` apis for associated containers",
+          "description": "On **Server**\n  - Access the `docker inspect` apis: containers, images (and their history),\n    networks and volumes\nOn **Stack / Deployment**\n  - Access `container inspect` apis for associated containers\nOn **Stack / Build / Resource Sync**\n  - See the file contents cached on the info: a Stack's remote / deployed\n    files and resolved compose config, a Build's dockerfile, a Sync's files\n    (users with Write see them too)",
           "type": "string",
           "const": "Inspect"
         },
@@ -6396,7 +6690,7 @@
           "default": ""
         },
         "is_secret": {
-          "description": "If marked as secret, the variable value will be hidden in updates / logs.\nAdditionally the value will not be served in read requests by non admin users.\n\nNote that the value is NOT encrypted in the database, and will likely show up in database logs.\nThe security of these variables comes down to the security\nof the database (system level encryption, network isolation, etc.)",
+          "description": "If marked as secret, the variable value will be hidden in updates / logs.\nAdditionally the value will not be served in read requests by non admin users.\n\nThe value of a secret variable is encrypted on the database with\nCore's encryption key (see `encryption_key` in the Core config),\nso database backups hold it as ciphertext. The value of a plain\nvariable is stored as it is.",
           "type": "boolean",
           "default": false
         }

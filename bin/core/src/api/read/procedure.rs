@@ -1,4 +1,3 @@
-use anyhow::Context;
 use komodo_client::{
   api::read::*,
   entities::{
@@ -12,9 +11,11 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::query::{get_all_tags, get_procedure_state},
-  permission::get_check_permissions,
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  state::{action_states, procedure_state_cache},
+  state::{
+    action_states, all_resources_cache, procedure_state_cache,
+  },
 };
 
 use super::{ReadArgs, list_limit};
@@ -24,14 +25,18 @@ impl Resolve<ReadArgs> for GetProcedure {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetProcedureResponse> {
-    Ok(
-      get_check_permissions::<Procedure>(
-        &self.procedure,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut procedure = get_check_permissions::<Procedure>(
+      &self.procedure,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Procedure>(
+      &mut procedure,
+      user,
+    )
+    .await?;
+    Ok(procedure)
   }
 }
 
@@ -99,7 +104,7 @@ impl Resolve<ReadArgs> for ListFullProcedures {
     };
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
-    Ok(
+    let mut resources =
       resource::list_full_for_user_filtered::<Procedure, _>(
         self.query,
         limit,
@@ -121,8 +126,13 @@ impl Resolve<ReadArgs> for ListFullProcedures {
           }
         },
       )
-      .await?,
-    )
+      .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Procedure>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 
@@ -131,16 +141,13 @@ impl Resolve<ReadArgs> for GetProceduresSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetProceduresSummaryResponse> {
-    let procedures = resource::list_full_for_user::<Procedure>(
-      Default::default(),
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let procedures = cached_resources_for_user::<Procedure>(
+      &all,
       user,
       PermissionLevel::Read.into(),
-      &[],
     )
-    .await
-    .context("failed to get procedures from db")?;
+    .await?;
 
     let mut res = GetProceduresSummaryResponse::default();
 

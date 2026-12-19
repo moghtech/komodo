@@ -6,10 +6,17 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[features]
+# `websocket::session::test_session`, for the tests of Core and
+# Periphery which run a connection over a socket of their own.
+test-util = []
+
 [dependencies]
 periphery_client.workspace = true
 encoding.workspace = true
-mogh_pki.workspace = true
+# `hybrid`: the handshake of v2.4, and the session every message
+# after the login goes through.
+mogh_pki = { workspace = true, features = ["hybrid"] }
 #
 mogh_error.workspace = true
 #
@@ -30,3 +37,7 @@ sha1.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+# Paused time, for the tests of a login nobody answers.
+tokio = { workspace = true, features = ["test-util"] }

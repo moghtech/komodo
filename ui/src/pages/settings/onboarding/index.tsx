@@ -7,6 +7,7 @@ import {
   DataTable,
   DataTableFeatures,
   fmtDateWithMinutes,
+  PostQuantumStatus,
   SortableHeader,
 } from "mogh_ui";
 import { Badge, Group, Switch, TextInput, useMatches } from "@mantine/core";
@@ -19,7 +20,7 @@ import { Section } from "mogh_ui";
 import NewOnboardingKey from "./new";
 
 export default function SettingsOnboardingKeys() {
-  useSetTitle("Onboarding");
+  useSetTitle("Onboard");
   const { data } = useRead("ListOnboardingKeys", {});
   const keys = data ?? [];
   const invalidate = useInvalidate();
@@ -74,48 +75,9 @@ export default function SettingsOnboardingKeys() {
       {
         accessorKey: "tags",
         header: "Tags",
-        cell: ({ row }) => {
-          const tags = useRead("ListTags", {}).data;
-          const otherTags = tags?.filter(
-            (tag) => !row.original.tags?.includes(tag.name),
-          );
-          return (
-            <Group wrap="nowrap" gap="sm">
-              <TagSelector
-                title="Select Tags"
-                tags={otherTags}
-                onSelect={(tag) =>
-                  mutate({
-                    public_key: row.original.public_key,
-                    tags: [...(row.original.tags ?? []), tag],
-                  })
-                }
-                position="bottom-start"
-                useName
-                canCreate
-              />
-
-              <Tags
-                tagIds={
-                  tags
-                    ?.filter((tag) => row.original.tags?.includes(tag.name))
-                    .map((tag) => tag.name) ?? []
-                }
-                onBadgeClick={(toRemove) =>
-                  mutate({
-                    public_key: row.original.public_key,
-                    tags: row.original.tags?.filter(
-                      (tagName) => tagName !== toRemove,
-                    ),
-                  })
-                }
-                icon={<ICONS.Remove size="1rem" />}
-                fz="1rem"
-                useName
-              />
-            </Group>
-          );
-        },
+        cell: ({ row }) => (
+          <OnboardingKeyTags onboardingKey={row.original} mutate={mutate} />
+        ),
       },
       {
         accessorKey: "privileged",
@@ -136,6 +98,18 @@ export default function SettingsOnboardingKeys() {
               })
             }
           />
+        ),
+      },
+      {
+        accessorKey: "post_quantum",
+        // Never wrapped at its hyphen: the header's line clamp would cut
+        // it to "Post-…" in a crowded table.
+        header: () => (
+          <span style={{ whiteSpace: "nowrap" }}>Post-Quantum</span>
+        ),
+        enableSorting: false,
+        cell: ({ row }) => (
+          <PostQuantumKey fingerprint={row.original.post_quantum} />
         ),
       },
       {
@@ -186,7 +160,6 @@ export default function SettingsOnboardingKeys() {
             color={expires && expires <= Date.now() ? "red" : "accent"}
             fz="sm"
             p="sm"
-            styles={{ label: { width: "fit-content", height: "fit-content" } }}
             size={expiresSize}
           >
             {expires ? fmtDateWithMinutes(new Date(expires)) : "Never"}
@@ -201,20 +174,89 @@ export default function SettingsOnboardingKeys() {
         ),
       },
     ],
-    [mutate],
+    [mutate, expiresSize],
   );
 
   return (
     <Section
       title="Server Onboarding Keys"
-      icon={<ICONS.OnboardingKey className="w-5 h-5" />}
-      actions={<NewOnboardingKey />}
+      icon={<ICONS.OnboardingKey size="1.2rem" />}
     >
+      <Group>
+        <NewOnboardingKey />
+      </Group>
       <DataTable
         tableKey="server-onboarding-keys-v1"
         data={keys}
         columns={columns}
+        getRowId={(key) => key.public_key}
       />
     </Section>
+  );
+}
+
+/**
+ * Whether an onboarding key has a post-quantum key (the fingerprint
+ * Core keeps of it), and what that means on hover.
+ */
+function PostQuantumKey({ fingerprint }: { fingerprint?: string }) {
+  return (
+    <PostQuantumStatus
+      fingerprint={fingerprint}
+      tooltip={
+        fingerprint
+          ? `Has a post-quantum key (ML-DSA-65, fingerprint ${fingerprint}). Periphery proves both to onboard, which takes Periphery v2.4 or later.`
+          : "Has no post-quantum key: the X25519 key alone onboards. If privileged, it doesn't change the public key of a Server which has a post-quantum key saved."
+      }
+    >
+      {fingerprint ? "Yes" : "No"}
+    </PostQuantumStatus>
+  );
+}
+
+function OnboardingKeyTags({
+  onboardingKey,
+  mutate,
+}: {
+  onboardingKey: Types.OnboardingKey;
+  mutate: (params: Types.UpdateOnboardingKey) => void;
+}) {
+  const tags = useRead("ListTags", {}).data;
+  const otherTags = tags?.filter(
+    (tag) => !onboardingKey.tags?.includes(tag.name),
+  );
+  return (
+    <Group wrap="nowrap" gap="sm">
+      <TagSelector
+        title="Select Tags"
+        tags={otherTags}
+        onSelect={(tag) =>
+          mutate({
+            public_key: onboardingKey.public_key,
+            tags: [...(onboardingKey.tags ?? []), tag],
+          })
+        }
+        position="bottom-start"
+        useName
+        canCreate
+      />
+
+      <Tags
+        tagIds={
+          tags
+            ?.filter((tag) => onboardingKey.tags?.includes(tag.name))
+            .map((tag) => tag.name) ?? []
+        }
+        onBadgeClick={(toRemove) =>
+          mutate({
+            public_key: onboardingKey.public_key,
+            tags: onboardingKey.tags?.filter((tagName) => tagName !== toRemove),
+          })
+        }
+        icon={<ICONS.Remove size="1rem" />}
+        fz="1rem"
+        useName
+      />
+    </Group>
   );
 }

@@ -1,6 +1,6 @@
 import { Box, useComputedColorScheme } from "@mantine/core";
 import { useEffect, useMemo, useRef } from "react";
-import { ITheme } from "@xterm/xterm";
+import type { ITheme, Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { useXTerm, UseXTermProps } from "react-xtermjs";
 import { TerminalCallbacks } from "komodo_client";
@@ -19,6 +19,11 @@ const DARK_THEME: ITheme = {
   cursor: "#FFFFFF",
   selectionBackground: "#B4BFD6",
   scrollbarSliderBackground: "#232528",
+};
+
+/** The private xterm internals holding the scrolling viewport element. */
+type XTermInternals = {
+  _core?: { viewport?: { _viewportElement?: HTMLDivElement } };
 };
 
 export default function Terminal({
@@ -45,9 +50,10 @@ export default function Terminal({
           rows: term.rows,
           cols: term.cols,
         });
-        const buf = new Uint8Array(json.length + 1);
-        for (let i = 0; i < json.length; i++) buf[i] = json.charCodeAt(i);
-        buf[json.length] = 0xff; // resize postfix
+        const encoded = new TextEncoder().encode(json);
+        const buf = new Uint8Array(encoded.length + 1);
+        buf.set(encoded);
+        buf[encoded.length] = 0xff; // resize postfix
         wsRef.current.send(buf);
       }
       term.focus();
@@ -58,12 +64,17 @@ export default function Terminal({
     // This is data user writes to stdin
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
-    const buf = new Uint8Array(data.length + 1);
-    for (let i = 0; i < data.length; i++) buf[i] = data.charCodeAt(i);
-    buf[data.length] = 0x01; // forward data postfix
+    // TextEncoder handles non-ASCII input correctly,
+    // charCodeAt would truncate it to garbage bytes.
+    const encoded = new TextEncoder().encode(data);
+    const buf = new Uint8Array(encoded.length + 1);
+    buf.set(encoded);
+    buf[encoded.length] = 0x01; // forward data postfix
     wsRef.current.send(buf);
   };
 
+  // Refits (and focuses) the terminal when it is shown / hidden.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- only on show / hide, a new terminal instance is fitted when its websocket opens (on_open)
   useEffect(resize, [selected]);
 
   const params: UseXTermProps = useMemo(
@@ -84,14 +95,15 @@ export default function Terminal({
       },
       addons: [fitRef.current],
     }),
+    // useXTerm registers the listeners once per terminal.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- useXTerm recreates the terminal whenever the options / addons change, so only the theme may change them
     [theme],
   );
 
   const { instance: term, ref: termRef } = useXTerm(params);
 
-  const viewport = (term as any)?._core?.viewport?._viewportElement as
-    | HTMLDivElement
-    | undefined;
+  const viewport = (term as (XTerm & XTermInternals) | null)?._core?.viewport
+    ?._viewportElement;
 
   useEffect(() => {
     if (!term || !viewport) return;
@@ -109,7 +121,7 @@ export default function Terminal({
       delta = 0;
     }, 100);
     return () => clearInterval(int);
-  }, [term, termRef.current]);
+  }, [term, viewport]);
 
   useEffect(() => {
     if (!selected || !term) return;
@@ -123,16 +135,22 @@ export default function Terminal({
         // console.log("Logged into terminal");
       },
       on_open: resize,
-      on_message: (e: MessageEvent<any>) => {
-        term.write(new Uint8Array(e.data as ArrayBuffer), () => {
+      on_message: (e: MessageEvent<unknown>) => {
+        // Core sends errors / exit notices as text frames,
+        // the PTY output as binary frames.
+        const data =
+          typeof e.data === "string"
+            ? e.data
+            : new Uint8Array(e.data as ArrayBuffer);
+        term.write(data, () => {
           if (viewport) {
             viewport.scrollTop = viewport.scrollHeight - viewport.clientHeight;
           }
           clearTimeout(debounce);
-          debounce = setTimeout(() => {
+          debounce = window.setTimeout(() => {
             if (!viewport) return;
             viewport.scrollTop = viewport.scrollHeight - viewport.clientHeight;
-          }, 500) as any;
+          }, 500);
         });
       },
       on_close: () => {
@@ -150,9 +168,10 @@ export default function Terminal({
       ws.close();
       wsRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- resize (on_open) is recreated every render, depending on it would reconnect every render. It only closes over term, a dependency
   }, [term, viewport, makeWs, selected, _reconnect]);
 
-  useEffect(() => term?.clear(), [_clear]);
+  useEffect(() => term?.clear(), [_clear, term]);
 
   return (
     <Box

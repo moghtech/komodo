@@ -55,7 +55,7 @@ export default function ContainerPorts({
   }
 
   return (
-    <DividedChildren gap={gap} wrap="nowrap" {...groupProps}>
+    <DividedChildren gap={gap} wrap={wrap} {...groupProps}>
       {groupedPorts.map((group) => (
         <Box key={group.start}>
           <ContainerPort

@@ -1,26 +1,23 @@
 use std::fmt::Write;
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use bollard::query_parameters::ListSecretsOptions;
-use command::{
-  CommandOptions, run_komodo_shell_command,
-  run_komodo_standard_command,
-};
-use futures_util::{TryStreamExt as _, stream::FuturesUnordered};
+use command::{CommandOptions, run_komodo_standard_command};
 use komodo_client::entities::{
-  all_logs_success,
   docker::{
     secret::{SecretSpec, SwarmSecret, SwarmSecretListItem},
-    service::{SwarmService, SwarmServiceListItem},
-    task::TaskSpecContainerSpecFile,
+    service::SwarmServiceListItem,
   },
-  random_string,
   update::Log,
 };
 use periphery_client::api::swarm::CreateSwarmSecret;
 use shell_escape::unix::escape;
 
-use super::DockerClient;
+use super::{
+  DockerClient,
+  rotation::{SwarmObject, rotate_swarm_object, service_files},
+  url_path_name,
+};
 
 impl DockerClient {
   pub async fn list_swarm_secrets(
@@ -51,7 +48,7 @@ impl DockerClient {
   ) -> anyhow::Result<SwarmSecret> {
     self
       .docker
-      .inspect_secret(secret_id)
+      .inspect_secret(url_path_name("secret", secret_id)?)
       .await
       .map(convert_secret)
       .with_context(|| {
@@ -120,6 +117,9 @@ pub async fn create_swarm_secret(
     template_driver,
   }: &CreateSwarmSecret,
 ) -> anyhow::Result<Log> {
+  let driver = driver.as_deref().filter(|driver| !driver.is_empty());
+  validate_secret_data(data, driver)?;
+
   let mut flags = String::new();
 
   if let Some(driver) = driver {
@@ -139,24 +139,55 @@ pub async fn create_swarm_secret(
   }
 
   let name = escape(name.into());
-  let command = format!(
-    "printf '%s\\n' {} | docker secret create{flags} {name} -",
-    escape(data.trim().into())
-  );
-  let sanitized_command = format!(
-    "printf '%s\\n' <secret-data> | docker secret create{flags} {name} -"
-  );
-
-  let mut log = run_komodo_shell_command(
+  // The data goes on stdin exactly as given. Programs read a secret
+  // byte for byte, so a trimmed space or an added trailing newline
+  // would break eg. a password. Stdin also keeps it out of the
+  // command, whose arguments any user on the host can read.
+  // A driver provides the value itself, and Docker refuses any
+  // data source (even `-`) alongside it.
+  let (command, stdin) = if driver.is_some() {
+    (format!("docker secret create{flags} {name}"), None)
+  } else {
+    (
+      format!("docker secret create{flags} {name} -"),
+      Some(data.as_str()),
+    )
+  };
+  let log = run_komodo_standard_command(
     "Create Secret",
     command,
-    CommandOptions::default(),
+    CommandOptions::default().stdin(stdin),
   )
   .await;
 
-  log.command = sanitized_command;
-
   Ok(log)
+}
+
+/// Docker's limit on the size of secret and config data.
+pub const MAX_SWARM_DATA_BYTES: usize = 500 * 1024;
+
+/// Docker takes a secret's value from either its data or its driver,
+/// never both, and refuses empty data. Checked before anything is
+/// created or removed, so a rotation which can't succeed leaves the
+/// existing secret untouched.
+fn validate_secret_data(
+  data: &str,
+  driver: Option<&str>,
+) -> anyhow::Result<()> {
+  match driver {
+    Some(driver) if !data.is_empty() => Err(anyhow!(
+      "The secret gets its value from the '{driver}' driver, so its data must be empty"
+    )),
+    Some(_) => Ok(()),
+    None if data.is_empty() => {
+      Err(anyhow!("Secret data cannot be empty"))
+    }
+    None if data.len() >= MAX_SWARM_DATA_BYTES => Err(anyhow!(
+      "Secret data must be smaller than 500 KiB, got {} bytes",
+      data.len()
+    )),
+    None => Ok(()),
+  }
 }
 
 pub async fn remove_swarm_secrets(
@@ -167,7 +198,7 @@ pub async fn remove_swarm_secrets(
   command += " --";
   for secret in secrets {
     command += " ";
-    command += secret;
+    command += &escape(secret.into());
   }
   run_komodo_standard_command(
     "Remove Swarm Secrets",
@@ -177,30 +208,33 @@ pub async fn remove_swarm_secrets(
   .await
 }
 
-pub async fn recreate_swarm_secret(
-  secret: &CreateSwarmSecret,
-  logs: &mut Vec<Log>,
-) -> anyhow::Result<()> {
-  let remove =
-    remove_swarm_secrets([secret.name.as_str()].into_iter()).await;
-  let success = remove.success;
-  logs.push(remove);
-  if !success {
-    return Ok(());
-  }
-  let log = create_swarm_secret(secret).await?;
-  logs.push(log);
-  Ok(())
-}
+impl SwarmObject for CreateSwarmSecret {
+  const KIND: &'static str = "secret";
+  const SWITCH_STAGE: &'static str = "Switch Service Secret";
 
-struct ServiceSecretFile {
-  /// Service name
-  service: String,
-  /// Secret file spec
-  file: TaskSpecContainerSpecFile,
+  fn name(&self) -> &str {
+    &self.name
+  }
+
+  fn renamed(&self, name: String) -> Self {
+    CreateSwarmSecret {
+      name,
+      ..self.clone()
+    }
+  }
+
+  async fn create(&self) -> anyhow::Result<Log> {
+    create_swarm_secret(self).await
+  }
+
+  async fn remove(name: &str) -> Log {
+    remove_swarm_secrets([name].into_iter()).await
+  }
 }
 
 impl DockerClient {
+  /// Replaces the secret's data without taking down the services
+  /// using it, see [rotate_swarm_object].
   pub async fn rotate_swarm_secret(
     &self,
     secret: &str,
@@ -224,158 +258,55 @@ impl DockerClient {
     let template_driver =
       spec.templating.map(|templating| templating.name);
 
-    let create_secret = CreateSwarmSecret {
+    // Before the secret is removed for the recreate.
+    validate_secret_data(
+      &data,
+      driver.as_deref().filter(|driver| !driver.is_empty()),
+    )?;
+
+    let services = self
+      .filter_map_swarm_services(|service| {
+        let spec = service.spec?;
+        let references = spec
+          .task_template?
+          .container_spec?
+          .secrets?
+          .into_iter()
+          .map(|secret| (secret.secret_id, secret.file));
+        service_files::<CreateSwarmSecret>(
+          spec.name, references, &secret_id,
+        )
+      })
+      .await?
+      .into_iter()
+      .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let secret = CreateSwarmSecret {
       name,
       data,
       driver,
       labels,
       template_driver,
     };
-
-    let services = self
-      .filter_map_swarm_services(|service| {
-        extract_from_service(service, &secret_id)
-      })
-      .await?;
-    if services.is_empty() {
-      return recreate_swarm_secret(&create_secret, logs).await;
-    }
-
-    // Create a tmp secret for rotation
-    let tmp_create_config = CreateSwarmSecret {
-      name: format!(
-        "{}-tmp-{}",
-        create_secret.name,
-        random_string(10)
-      ),
-      data: create_secret.data.clone(),
-      driver: create_secret.driver.clone(),
-      labels: create_secret.labels.clone(),
-      template_driver: create_secret.template_driver.clone(),
-    };
-    let log = create_swarm_secret(&tmp_create_config).await?;
-    logs.push(log);
-    if !all_logs_success(logs) {
-      return Ok(());
-    }
-
-    // Update services to tmp
-    switch_services_secret(
-      &services,
-      &create_secret.name,
-      &tmp_create_config.name,
-      logs,
-    )
-    .await?;
-    if !all_logs_success(logs) {
-      return Ok(());
-    }
-
-    // Recreate actual secret
-    recreate_swarm_secret(&create_secret, logs).await?;
-    if !all_logs_success(logs) {
-      return Ok(());
-    }
-
-    // Update back to original
-    switch_services_secret(
-      &services,
-      &tmp_create_config.name,
-      &create_secret.name,
-      logs,
-    )
-    .await?;
-    if !all_logs_success(logs) {
-      return Ok(());
-    }
-
-    // Remove tmp secret
-    let log = remove_swarm_secrets(
-      [tmp_create_config.name.as_str()].into_iter(),
-    )
-    .await;
-    logs.push(log);
-
-    Ok(())
+    rotate_swarm_object(secret, services, logs).await
   }
 }
 
-async fn switch_services_secret(
-  services: &[ServiceSecretFile],
-  from: &str,
-  to: &str,
-  logs: &mut Vec<Log>,
-) -> anyhow::Result<()> {
-  let res = services
-    .iter()
-    .map(|service| async move {
-      switch_service_secret(&service.service, from, to, &service.file)
-        .await
-    })
-    .collect::<FuturesUnordered<_>>()
-    .try_collect::<Vec<_>>()
-    .await?;
-  logs.extend(res);
-  Ok(())
-}
+#[cfg(test)]
+mod tests {
+  use super::*;
 
-async fn switch_service_secret(
-  service: &str,
-  from: &str,
-  to: &str,
-  TaskSpecContainerSpecFile {
-    name: path,
-    uid,
-    gid,
-    mode,
-  }: &TaskSpecContainerSpecFile,
-) -> anyhow::Result<Log> {
-  let mut command = format!(
-    "docker service update --secret-rm {from} --secret-add source={to}"
-  );
-
-  // Add same file mount options
-  if let Some(container_path) = path {
-    write!(&mut command, ",target={container_path}")?;
+  #[test]
+  fn secret_data_follows_docker_rules() {
+    assert!(validate_secret_data("hunter2", None).is_ok());
+    assert!(validate_secret_data(" spaced\n", None).is_ok());
+    assert!(validate_secret_data("", None).is_err());
+    assert!(
+      validate_secret_data(&"a".repeat(MAX_SWARM_DATA_BYTES), None)
+        .is_err()
+    );
+    // A driver provides the value, so data must be empty.
+    assert!(validate_secret_data("", Some("vault")).is_ok());
+    assert!(validate_secret_data("hunter2", Some("vault")).is_err());
   }
-  if let Some(uid) = uid {
-    write!(&mut command, ",uid={uid}")?;
-  }
-  if let Some(gid) = gid {
-    write!(&mut command, ",gid={gid}")?;
-  }
-  if let Some(mode) = mode {
-    write!(&mut command, ",mode={mode}")?;
-  }
-
-  // `--` so a name beginning with `-` is not parsed as a flag.
-  write!(&mut command, " -- {service}")?;
-
-  let log = run_komodo_standard_command(
-    "Switch Service Secret",
-    command,
-    CommandOptions::default(),
-  )
-  .await;
-
-  Ok(log)
-}
-
-fn extract_from_service(
-  service: SwarmService,
-  secret_id: &str,
-) -> Option<ServiceSecretFile> {
-  let spec = service.spec?;
-  let secrets = spec.task_template?.container_spec?.secrets?;
-  let secret = secrets.into_iter().find(|cfg| {
-    cfg
-      .secret_id
-      .as_ref()
-      .map(|id| id == secret_id)
-      .unwrap_or_default()
-  })?;
-  Some(ServiceSecretFile {
-    service: spec.name?,
-    file: secret.file?,
-  })
 }

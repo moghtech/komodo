@@ -48,7 +48,7 @@ pub type GetVariableResponse = Variable;
   description = "List all available global variables.",
   request_body(content = ListVariables),
   responses(
-    (status = 200, description = "The list of variables", body = ListVariablesResponse),
+    (status = 200, description = "The list of variables", body = [Variable]),
   ),
 )]
 pub fn list_variables() {}

@@ -26,7 +26,8 @@ export default function SwarmHeaderInfo<R>({
     <Box>
       <HoverCard position="bottom-start">
         <HoverCard.Target>
-          <Text>
+          {/* Focusable: the card also opens on keyboard focus. */}
+          <Text tabIndex={0}>
             {resources ? (
               <>
                 <b>{resources.length}</b>{" "}
@@ -41,6 +42,7 @@ export default function SwarmHeaderInfo<R>({
           <Stack gap="xs">
             {resources?.map((resource) => (
               <Group
+                key={resourceId(resource as R)}
                 justify="space-between"
                 className="bordered-light"
                 p="sm"

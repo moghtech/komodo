@@ -1,6 +1,7 @@
 import TagsFilter from "@/components/tags/filter";
 import { keepPreviousData } from "@tanstack/react-query";
 import {
+  useCanCreate,
   useDebouncedTermSearch,
   useRead,
   useTagsFilter,
@@ -10,6 +11,7 @@ import { usableResourcePath } from "@/lib/utils";
 import {
   RequiredResourceComponents,
   ResourceComponents,
+  ResourceTypeDependent,
   UsableResource,
 } from "@/resources";
 import { ICONS } from "@/lib/icons";
@@ -62,6 +64,7 @@ function TableSection({
   RC: RequiredResourceComponents;
   terms: string[];
 }) {
+  const canCreate = useCanCreate(type);
   const [show, setShow] = useState(true);
   const tags = useTagsFilter();
   const [templates] = useTemplatesQueryBehavior();
@@ -78,26 +81,27 @@ function TableSection({
     setPage(0);
   }, [terms, tags, templates, sort.sort_by, sort.sort_desc]);
 
-  const resources =
-    useRead(
-      `List${type}s`,
-      {
-        query: { terms, tags, templates },
-        page,
-        sort_by: sort.sort_by as any,
-        sort_desc: sort.sort_desc,
-      },
-      {
-        refetchInterval: 15_000,
-        // Keep the previous rows visible while fetching after a query key
-        // change (page / sort / search / filters) to prevent table flashing.
-        placeholderData: keepPreviousData,
-      },
-    ).data ?? [];
+  const resourcesData = useRead(
+    `List${type}s`,
+    {
+      query: { terms, tags, templates },
+      page,
+      sort_by: sort.sort_by as ResourceTypeDependent,
+      sort_desc: sort.sort_desc,
+    },
+    {
+      refetchInterval: 15_000,
+      // Keep the previous rows visible while fetching after a query key
+      // change (page / sort / search / filters) to prevent table flashing.
+      placeholderData: keepPreviousData,
+    },
+  ).data;
+  // A stable empty list while loading, for the table memo below.
+  const resources = useMemo(() => resourcesData ?? [], [resourcesData]);
 
   const Table = useMemo(
     () => show && <RC.Table resources={resources} onServerSort={setSort} />,
-    [resources, show],
+    [RC, resources, show],
   );
 
   // Keep the section visible on empty pages past the first,
@@ -124,7 +128,7 @@ function TableSection({
       titleRight={
         <Group>
           <ShowHideButton show={show} setShow={setShow} />
-          <RC.New />
+          {canCreate && <RC.New />}
           <RC.BatchExecutions />
           <ListPagination
             page={page}

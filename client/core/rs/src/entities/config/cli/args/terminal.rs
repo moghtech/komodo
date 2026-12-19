@@ -18,8 +18,9 @@ pub struct Connect {
 
 #[derive(Debug, Clone, clap::Parser)]
 pub struct Exec {
-  /// The container (name) to connect to.
-  /// Will error if matches multiple containers but no Server is defined.
+  /// The name of the container to connect to, matched exactly.
+  /// Will error if containers with this name run on multiple
+  /// Servers and no Server is given.
   pub container: String,
   /// The shell, eg `bash`.
   pub shell: String,
@@ -35,8 +36,9 @@ pub struct Exec {
 
 #[derive(Debug, Clone, clap::Parser)]
 pub struct Attach {
-  /// The container (name) to attach to.
-  /// Will error if matches multiple containers but no Server is defined.
+  /// The name of the container to attach to, matched exactly.
+  /// Will error if containers with this name run on multiple
+  /// Servers and no Server is given.
   pub container: String,
   /// Specify Server.
   /// Required if multiple servers have same container name.

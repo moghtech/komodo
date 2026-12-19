@@ -1,4 +1,4 @@
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { CopyText } from "mogh_ui";

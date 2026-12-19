@@ -1,14 +1,21 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { linksGroup } from "@/components/config/links";
+import { useWrite, useLocalDraft, useConfigCanWrite } from "@/lib/hooks";
 import { useFullServer } from ".";
 import { ReactNode, useEffect, useState } from "react";
 import { Types } from "komodo_client";
-import { useLocalStorage } from "@mantine/hooks";
 import { Config, ConfigInput, ConfigList } from "mogh_ui";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import { Group } from "@mantine/core";
 import { useIsServerAvailable } from "./hooks";
 import ConfigMaintenanceWindows from "@/components/maintenance-windows";
+import { PostQuantumEnrollment } from "@/components/post-quantum-enrollment";
+import {
+  PERIPHERY_PUBLIC_KEY_DESCRIPTION,
+  pinnedPublicKey,
+  removesPostQuantumKey,
+  savedPostQuantumKey,
+} from "@/lib/server-identity";
 
 export default function ServerConfig({
   id,
@@ -17,23 +24,24 @@ export default function ServerConfig({
   id: string;
   titleOther: ReactNode;
 }) {
-  const globalDisabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
-  const { canWrite } = usePermissions({ type: "Server", id });
+  const canWrite = useConfigCanWrite({ type: "Server", id });
   const isAvailable = useIsServerAvailable(id);
 
   const server = useFullServer(id);
   const config = server?.config;
   const [publicKey, setPublicKey] = useState("");
+  // With the post-quantum key pinned with it, as it is saved.
+  const pinned = pinnedPublicKey(server?.info);
+  // The saved key's enrollment, while the field holds that key.
+  const postQuantum = savedPostQuantumKey(server?.info, publicKey);
 
-  useEffect(() => {
-    if (server?.info?.public_key) {
-      setPublicKey(server.info.public_key);
-    }
-  }, [server?.info?.public_key]);
-  const [update, setUpdate] = useLocalStorage<Partial<Types.ServerConfig>>({
+  // Also when the key is cleared elsewhere: the field would show the
+  // old one as if it were typed here, with Save enabled.
+  useEffect(() => setPublicKey(pinned), [pinned]);
+  const [update, setUpdate] = useLocalDraft<Partial<Types.ServerConfig>>({
     key: `server-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
 
   const { mutateAsync } = useWrite("UpdateServer");
@@ -45,7 +53,8 @@ export default function ServerConfig({
 
   if (!config) return null;
 
-  const disabled = globalDisabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
   const address = update.address ?? config.address;
   const tlsAddress = !!address && !address.startsWith("ws://");
 
@@ -76,13 +85,23 @@ export default function ServerConfig({
               enabled: () => (
                 <ConfigInput
                   label="Periphery Public Key"
-                  description="If provided, the associated private key must be set as Periphery 'private_key'. For Periphery -> Core connection, either this or using 'periphery_public_key' in Core config is required for Periphery to be able to connect."
+                  description={PERIPHERY_PUBLIC_KEY_DESCRIPTION}
                   placeholder="custom-public-key"
                   value={publicKey}
                   onValueChange={(publicKey) => setPublicKey(publicKey)}
+                  inputProps={{
+                    description: postQuantum !== undefined && (
+                      <PostQuantumEnrollment fingerprint={postQuantum} />
+                    ),
+                    // The badge is a div, under the input.
+                    descriptionProps: { component: "div" },
+                    inputWrapperOrder: ["input", "description", "error"],
+                  }}
                   inputRight={
                     !disabled && (
-                      <Group>
+                      // Level with the input, which has the badge
+                      // under it: centered, the buttons sit lower.
+                      <Group style={{ alignSelf: "flex-start" }}>
                         <ConfirmButton
                           icon={<ICONS.Save size="1rem" />}
                           maw="120px"
@@ -90,10 +109,17 @@ export default function ServerConfig({
                             updatePublicKey({
                               server: id,
                               public_key: publicKey,
+                              // The fingerprint was taken out of
+                              // the field: Core keeps the
+                              // post-quantum key otherwise.
+                              remove_post_quantum: removesPostQuantumKey(
+                                pinned,
+                                publicKey,
+                              ),
                             })
                           }
                           loading={updatePublicPending}
-                          disabled={publicKey === server?.info?.public_key}
+                          disabled={publicKey === pinned}
                         >
                           Save
                         </ConfirmButton>
@@ -182,6 +208,8 @@ export default function ServerConfig({
               },
             },
           },
+          // Its header shows them, but the config had no editor.
+          linksGroup<Types.ServerConfig>(disabled),
         ],
         alerts: [
           {
@@ -190,7 +218,7 @@ export default function ServerConfig({
             fields: {
               send_unreachable_alerts: {
                 description:
-                  "Send an alert if the Periphery agent cannot be reached.",
+                  "Send an alert if the Periphery agent cannot be reached, or Docker on it doesn't list the containers of its Stacks and Deployments.",
               },
             },
           },

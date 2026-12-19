@@ -19,8 +19,8 @@ import DashboardSummary from "@/components/dashboard-summary";
 import { TemplateMarker } from "@/components/template-marker";
 import Tags from "@/components/tags";
 import ResourceName from "@/resources/name";
-import DeploymentUpdateAvailable from "@/resources/deployment/update-available";
-import StackUpdateAvailable from "@/resources/stack/update-available";
+import { DeploymentUpdateAvailableBadge } from "@/resources/deployment/update-available";
+import { StackUpdateAvailableBadge } from "@/resources/stack/update-available";
 import DashboardNoResources from "./no-resources";
 import ServerStatsCard from "@/resources/server/stats-card";
 import { FancyCard } from "mogh_ui";
@@ -36,34 +36,31 @@ export default function DashboardRecents() {
   );
 }
 
+/**
+ * A resource type's summary card, always shown, and next to it the
+ * resources of the type the user viewed recently, if any. (The row was
+ * shown only with recents of the type: a user who never opened one, eg.
+ * of resources a Resource Sync created, saw no summary at all.)
+ */
 function RecentRow({ type }: { type: UsableResource }) {
   const nav = useNavigate();
   const _recents = useUser().data?.recents?.[type]?.slice(0, 6) ?? [];
-  const _resources = useRead(
+  const listed = useRead(
     `List${type}s`,
     { query: { names: _recents } },
     { enabled: _recents.length > 0 },
   ).data;
-  const recents = _recents?.filter(
-    (recent) => !_resources?.every((resource) => resource.id !== recent),
-  );
-
-  const resources = _resources
-    ?.filter((r) => !recents?.includes(r.id))
-    .map((r) => r.id);
-
-  const ids = [
-    ...(recents ?? []),
-    ...(resources?.slice(0, 8 - (recents?.length || 0)) ?? []),
-  ];
+  // Once listed, only the recents the user can still read (not
+  // deleted, still permitted).
+  const recents = listed
+    ? _recents.filter((recent) =>
+        listed.some((resource) => resource.id === recent),
+      )
+    : _recents;
 
   const RC = ResourceComponents[type];
 
   const data = RC.useDashboardSummaryData?.();
-
-  if (ids.length === 0) {
-    return;
-  }
 
   const name = type === "ResourceSync" ? "Resource Sync" : type;
 
@@ -74,27 +71,25 @@ function RecentRow({ type }: { type: UsableResource }) {
         icon={<RC.Icon />}
         data={data}
         onClick={() => nav(`/${usableResourcePath(type)}`)}
-      >
-        {RC.DashboardSummary && <RC.DashboardSummary />}
-      </DashboardSummary>
-      <Stack w="100%" px="lg" py="md">
-        <Flex align="center" gap="xs" opacity={0.6}>
-          <History size="1.2rem" />
-          Recently Viewed
-        </Flex>
-        <SimpleGrid cols={{ base: 1, lg: 2, xl2: 3, xl4: 4 }}>
-          {ids.map((id, i) => (
-            <RecentCard
-              key={type + id}
-              type={type}
-              id={id}
-              visibleFrom={
-                i > 5 ? "xl4" : i > 3 ? "xl2" : i > 1 ? "lg" : undefined
-              }
-            />
-          ))}
-        </SimpleGrid>
-      </Stack>
+      />
+      {recents.length > 0 && (
+        <Stack w="100%" px="lg" py="md">
+          <Flex align="center" gap="xs" opacity={0.6}>
+            <History size="1.2rem" />
+            Recently Viewed
+          </Flex>
+          <SimpleGrid cols={{ base: 1, lg: 2, xl2: 3, xl4: 4 }}>
+            {recents.map((id, i) => (
+              <RecentCard
+                key={type + id}
+                type={type}
+                id={id}
+                visibleFrom={i > 3 ? "xl2" : i > 1 ? "lg" : undefined}
+              />
+            ))}
+          </SimpleGrid>
+        </Stack>
+      )}
     </>
   );
 
@@ -153,8 +148,8 @@ function RecentCard({
           <ResourceName type={type} id={id} />
           {resource.template && <TemplateMarker type={type} />}
         </Group>
-        {type === "Deployment" && <DeploymentUpdateAvailable id={id} small />}
-        {type === "Stack" && <StackUpdateAvailable id={id} small />}
+        {type === "Deployment" && <DeploymentUpdateAvailableBadge id={id} />}
+        {type === "Stack" && <StackUpdateAvailableBadge id={id} />}
       </Group>
 
       {type === "Server" && (

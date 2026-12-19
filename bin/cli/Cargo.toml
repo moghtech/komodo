@@ -14,27 +14,46 @@ path = "src/main.rs"
 [dependencies]
 # local
 komodo_client = { workspace = true, features = ["cli"] }
-mogh_secret_file.workspace = true
+mogh_secret_file = { workspace = true, features = ["write"] }
+mogh_encryption.workspace = true
 mogh_pki.workspace = true
+# The host a signing key client signs for (`url_host`), checked
+# before the client is made.
+mogh_auth_client.workspace = true
+# The validator of mogh_auth_server's api key name rule.
+mogh_validations.workspace = true
 database.workspace = true
 mogh_config.workspace = true
-mogh_logger.workspace = true
+mogh_logger = { workspace = true, features = ["init"] }
+# The redaction of serde's messages (as mogh_config reads a config
+# with it), and the env file grammar.
+mogh_env_parser.workspace = true
 # external
+serde_path_to_error.workspace = true
 futures-util.workspace = true
 comfy-table.workspace = true
 tokio-util.workspace = true
 serde_json.workspace = true
 crossterm.workspace = true
 serde_qs.workspace = true
+rustix.workspace = true
+zeroize.workspace = true
 wildcard.workspace = true
 tracing.workspace = true
 colored.workspace = true
 dotenvy.workspace = true
 anyhow.workspace = true
 bcrypt.workspace = true
-chrono.workspace = true
 rustls.workspace = true
 tokio.workspace = true
 serde.workspace = true
 clap.workspace = true
+# With the tz database compiled in, as Core has it (see src/timezone.rs).
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 envy.workspace = true
+
+[dev-dependencies]
+# Only for the tests which compare km's api key minting with the auth
+# server's (km writes keys to the database itself, and doesn't ship the
+# auth server's dependencies).
+mogh_auth_server.workspace = true

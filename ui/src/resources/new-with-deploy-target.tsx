@@ -35,6 +35,15 @@ export default function NewResourceWithDeployTarget({
           : undefined,
         linked_repo: repoId,
       })}
+      // Only what the page gives: a template keeps its own otherwise.
+      copyConfig={() => ({
+        ...(_serverId ? { server_id: _serverId, swarm_id: "" } : {}),
+        ...(_swarmId ? { swarm_id: _swarmId, server_id: "" } : {}),
+        ...(buildId
+          ? { image: { type: "Build", params: { build_id: buildId } } }
+          : {}),
+        ...(repoId ? { linked_repo: repoId } : {}),
+      })}
       extraInputs={
         !(_serverId ?? _swarmId) ? (
           <>

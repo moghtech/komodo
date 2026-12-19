@@ -2,7 +2,7 @@ import { useRead } from "@/lib/hooks";
 import { deploymentContainerName, useDeployment } from ".";
 import SwarmServiceTasksSection, {
   SwarmServiceTasksSectionProps,
-} from "@/pages/swarm/service/tasks";
+} from "@/components/swarm/service-tasks-section";
 import { useState } from "react";
 import { Section } from "mogh_ui";
 import { Text } from "@mantine/core";

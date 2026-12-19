@@ -1,8 +1,9 @@
 use anyhow::Context;
-use database::mungos::mongodb::Collection;
+use database::mungos::mongodb::{Collection, bson::doc};
+use indexmap::IndexSet;
 use komodo_client::entities::{
-  Operation, ResourceTarget, ResourceTargetVariant,
-  permission::PermissionLevel,
+  Operation, ResourceTarget, ResourceTargetVariant, komodo_timestamp,
+  permission::{PermissionLevel, SpecificPermission},
   resource::Resource,
   server::Server,
   swarm::{
@@ -15,7 +16,7 @@ use komodo_client::entities::{
 
 use crate::{
   config::core_config,
-  monitor::refresh_swarm_cache,
+  monitor::{forget_swarm, refresh_swarm_cache},
   state::{db_client, swarm_status_cache},
 };
 
@@ -33,6 +34,18 @@ impl super::KomodoResource for Swarm {
     ResourceTargetVariant::Swarm
   }
 
+  /// The creator needs Inspect / Logs to use the Swarm's own pages, and Attach to deploy Stacks /
+  /// Deployments to it.
+  fn creator_specific_permissions() -> IndexSet<SpecificPermission> {
+    [
+      SpecificPermission::Attach,
+      SpecificPermission::Inspect,
+      SpecificPermission::Logs,
+    ]
+    .into_iter()
+    .collect()
+  }
+
   fn resource_target(id: impl Into<String>) -> ResourceTarget {
     ResourceTarget::Swarm(id.into())
   }
@@ -40,6 +53,15 @@ impl super::KomodoResource for Swarm {
   fn coll() -> &'static Collection<Resource<Self::Config, Self::Info>>
   {
     &db_client().swarms
+  }
+
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.swarms
   }
 
   async fn to_list_item(
@@ -128,9 +150,51 @@ impl super::KomodoResource for Swarm {
   }
 
   async fn pre_delete(
-    _swarm: &Self,
+    swarm: &Self,
     _update: &mut Update,
   ) -> anyhow::Result<()> {
+    let db = db_client();
+
+    let id = &swarm.id;
+
+    // Clear server_id too: the swarm overrode it, and falling back
+    // to the server would switch the resource out of Swarm mode.
+    let detach = doc! { "$set": {
+      "config.swarm_id": "",
+      "config.server_id": ""
+    } };
+
+    let detached = super::stack_and_deployment_targets(
+      doc! { "config.swarm_id": &id },
+    )
+    .await?;
+
+    db.deployments
+      .update_many(doc! { "config.swarm_id": &id }, detach.clone())
+      .await
+      .context("failed to detach swarm from deployments")?;
+
+    db.stacks
+      .update_many(doc! { "config.swarm_id": &id }, detach)
+      .await
+      .context("failed to detach swarm from stacks")?;
+
+    for target in detached {
+      super::clear_detached_status(target).await;
+    }
+
+    // Resolve any open alerts on the swarm, they will
+    // never be resolved by the monitor once it is deleted.
+    db.alerts
+      .update_many(
+        doc! { "target.type": "Swarm", "target.id": &id },
+        doc! { "$set": {
+          "resolved": true,
+          "resolved_ts": komodo_timestamp()
+        } },
+      )
+      .await
+      .context("failed to resolve open alerts for deleted swarm")?;
     Ok(())
   }
 
@@ -138,7 +202,10 @@ impl super::KomodoResource for Swarm {
     swarm: &Self,
     _update: &mut Update,
   ) -> anyhow::Result<()> {
-    swarm_status_cache().remove(&swarm.id).await;
+    tokio::join!(
+      swarm_status_cache().remove(&swarm.id),
+      forget_swarm(&swarm.id),
+    );
     Ok(())
   }
 }
@@ -148,6 +215,11 @@ async fn validate_config(
   config: &mut PartialSwarmConfig,
   user: &User,
 ) -> anyhow::Result<()> {
+  if let Some(windows) = &config.maintenance_windows {
+    crate::helpers::maintenance::validate_maintenance_windows(
+      windows,
+    )?;
+  }
   if let Some(server_ids) = &mut config.server_ids {
     let mut res = Vec::with_capacity(server_ids.capacity());
     for server_id in server_ids.iter_mut() {

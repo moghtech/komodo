@@ -1,11 +1,5 @@
 import { stackStateIntention } from "@/lib/color";
-import {
-  useInvalidate,
-  useListItem,
-  usePermissions,
-  useRead,
-  useWrite,
-} from "@/lib/hooks";
+import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Types } from "komodo_client";
 import { StatusBadge } from "mogh_ui";
@@ -33,11 +27,11 @@ import {
 } from "@mantine/core";
 import FileSource from "@/components/file-source";
 import { ArrowUp } from "lucide-react";
-import { notifications } from "@mantine/notifications";
 import ResourceLink from "@/resources/link";
 import HashCompare from "@/components/hash-compare";
 import StackUpdateAvailable from "./update-available";
 import ResourceHeader from "../header";
+import RefreshCacheButton from "../refresh-cache";
 import BatchExecutions from "@/resources/batch-executions";
 import NewResourceWithDeployTarget from "../new-with-deploy-target";
 import { hexColorByIntention } from "mogh_ui";
@@ -57,11 +51,8 @@ export function useFullStack(id: string) {
 export const StackComponents: RequiredResourceComponents<
   Types.StackConfig,
   Types.StackInfo,
-  Types.StackListItemInfo,
-  Types.StackQuerySpecifics
+  Types.StackListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListStacks", { query, limit, page }).data,
   useListItem: useStack,
   useFull: useFullStack,
 
@@ -116,6 +107,7 @@ export const StackComponents: RequiredResourceComponents<
         ["CheckStackForUpdate", ICONS.UpdateAvailable],
         ["PullStack", ICONS.Pull],
         ["DeployStack", ICONS.Deploy],
+        ["CancelStackDeploy", ICONS.Cancel],
         ["RestartStack", ICONS.Restart],
         ["StopStack", ICONS.Stop],
         ["DestroyStack", ICONS.Destroy],
@@ -165,7 +157,7 @@ export const StackComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let info = useStack(id)?.info;
+    const info = useStack(id)?.info;
     return (
       <StatusBadge
         text={info?.state}
@@ -202,7 +194,8 @@ export const StackComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Text>
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Text tabIndex={0}>
               <b>{info?.services.length}</b> Service
               {(info?.services.length ?? 0) !== 1 ? "s" : ""}
             </Text>
@@ -216,7 +209,12 @@ export const StackComponents: RequiredResourceComponents<
                     <Text c="dimmed">-</Text>
                     <Text c="dimmed">{service.image}</Text>
                     {service.update_available && (
-                      <ActionIcon color="cyan" size="xs">
+                      <ActionIcon
+                        color="cyan"
+                        size="xs"
+                        aria-label="Update available"
+                        title="Update available"
+                      >
                         <ArrowUp size="0.9rem" />
                       </ActionIcon>
                     )}
@@ -229,7 +227,7 @@ export const StackComponents: RequiredResourceComponents<
       );
     },
 
-    UpdateAvalable: StackUpdateAvailable,
+    UpdateAvailable: StackUpdateAvailable,
     Hash: ({ id }) => {
       const fullInfo = useFullStack(id)?.info;
       const info = useStack(id)?.info;
@@ -346,30 +344,7 @@ export const StackComponents: RequiredResourceComponents<
         </Box>
       );
     },
-    Refresh: ({ id }) => {
-      const inv = useInvalidate();
-      const info = useStack(id)?.info;
-      const { canExecute } = usePermissions({ type: "Stack", id });
-      const { mutate, isPending } = useWrite("RefreshStackCache", {
-        onSuccess: () => {
-          inv(["ListStacks"], ["GetStack", { stack: id }]);
-          notifications.show({ message: "Refreshed source file contents" });
-        },
-      });
-
-      if (
-        !canExecute ||
-        // Don't show for UI defined, doesn't do anything
-        (!info?.files_on_host && !info?.linked_repo && !info?.repo)
-      )
-        return null;
-
-      return (
-        <ActionIcon onClick={() => mutate({ stack: id })} loading={isPending}>
-          <ICONS.Refresh size="1rem" />
-        </ActionIcon>
-      );
-    },
+    Refresh: ({ id }) => <RefreshCacheButton type="Stack" id={id} />,
   },
 
   Executions: {
@@ -382,8 +357,6 @@ export const StackComponents: RequiredResourceComponents<
   },
 
   Config: StackTabs,
-
-  Page: {},
 };
 
 export const DEFAULT_STACK_FILE_CONTENTS = `## Add your compose file here

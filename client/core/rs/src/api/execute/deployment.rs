@@ -58,7 +58,7 @@ pub struct Deploy {
   description = "Deploys multiple Deployments in parallel that match pattern.",
   request_body(content = BatchDeploy),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_deploy() {}
@@ -90,6 +90,50 @@ pub struct BatchDeploy {
   /// If empty, skips tag filtering.
   #[serde(default)]
   pub tags: Vec<String>,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/CancelDeploy",
+  description = "Cancels the deploy of the target Deployment.",
+  request_body(content = CancelDeploy),
+  responses(
+    (status = 200, description = "The update", body = Update),
+  ),
+)]
+pub fn cancel_deploy() {}
+
+/// Cancels the deploy of the target Deployment ([Deploy]).
+/// Only does anything if the Deployment is `deploying` when called.
+/// Response: [Update]
+///
+/// The step the deploy is on is stopped: its processes get `SIGTERM`,
+/// and `SIGKILL` after 10 seconds if they still run. The steps after
+/// it don't run. What it did until then stays as it
+/// is: a deploy cancelled during the image pull leaves the running
+/// container as it is, one cancelled while that container is stopped
+/// and removed leaves the Deployment without a running one. The
+/// deploy's Update shows the steps which ran.
+///
+/// The Update of the cancel completes once the deploy is over (the
+/// Deployment can be deployed again), successful when it stopped the
+/// deploy. Needs Periphery v2.4.0 or newer on the Server: with an
+/// older one the cancel fails, and the deploy goes on.
+#[typeshare]
+#[derive(
+  Serialize, Deserialize, Debug, Clone, PartialEq, Resolve, Parser,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[empty_traits(KomodoExecuteRequest)]
+#[response(Update)]
+#[error(mogh_error::Error)]
+pub struct CancelDeploy {
+  /// Name or id
+  pub deployment: String,
 }
 
 //
@@ -330,7 +374,7 @@ pub struct DestroyDeployment {
   description = "Destroys multiple Deployments in parallel that match pattern.",
   request_body(content = BatchDestroyDeployment),
   responses(
-    (status = 200, description = "The batch execution response", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution response", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_destroy_deployment() {}

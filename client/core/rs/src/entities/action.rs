@@ -14,12 +14,18 @@ use crate::{
 };
 
 use super::{
-  ScheduleFormat,
+  ScheduleFormat, default_webhook_enabled,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
 #[typeshare]
 pub type ActionListItem = ResourceListItem<ActionListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ActionListItemSchema, "ActionListItem", ActionListItem,
+  deps: [ActionListItemInfo]
+);
 
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -65,10 +71,9 @@ pub enum ActionState {
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Action)]
-pub struct ActionSchema(
-  #[schema(inline)] pub Resource<ActionConfig, NoData>,
+super::resource::alias_schema!(
+  ActionSchema, "Action", Action,
+  deps: [ActionConfig, NoData]
 );
 
 #[typeshare]
@@ -164,6 +169,9 @@ pub struct ActionConfig {
 
   /// Typescript file contents using pre-initialized `komodo` client.
   /// Supports variable / secret interpolation.
+  ///
+  /// Returned as is to users with Write on the Action, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "file_contents_deserializer")]
   #[partial_attr(serde(
     default,
@@ -202,10 +210,6 @@ fn default_failure_alert() -> bool {
 
 fn default_run_at_startup() -> bool {
   false
-}
-
-fn default_webhook_enabled() -> bool {
-  true
 }
 
 impl ActionConfig {
@@ -255,6 +259,12 @@ pub struct ActionActionState {
 
 #[typeshare]
 pub type ActionQuery = ResourceQuery<ActionQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ActionQuerySchema, "ActionQuery", ActionQuery,
+  deps: [ActionQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

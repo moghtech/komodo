@@ -15,11 +15,9 @@ use super::{
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Builder)]
-pub struct BuilderSchema(
-  #[schema(inline)]
-  pub  Resource<BuilderConfig, crate::entities::NoData>,
+super::resource::alias_schema!(
+  BuilderSchema, "Builder", Builder,
+  deps: [BuilderConfig, ()]
 );
 
 #[typeshare]
@@ -27,6 +25,12 @@ pub type Builder = Resource<BuilderConfig, ()>;
 
 #[typeshare]
 pub type BuilderListItem = ResourceListItem<BuilderListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  BuilderListItemSchema, "BuilderListItem", BuilderListItem,
+  deps: [BuilderListItemInfo]
+);
 
 #[typeshare(serialized_as = "Partial<BuilderConfig>")]
 pub type _PartialBuilderConfig = PartialBuilderConfig;
@@ -302,7 +306,6 @@ impl MergePartial for BuilderConfig {
             insecure_tls: partial
               .insecure_tls
               .unwrap_or(config.insecure_tls),
-            passkey: partial.passkey.unwrap_or(config.passkey),
           };
           BuilderConfig::Url(config)
         }
@@ -388,6 +391,10 @@ pub struct UrlBuilderConfig {
   pub address: String,
   /// An expected public key associated with Periphery private key.
   /// If empty, doesn't validate Periphery public key.
+  ///
+  /// Given as Periphery logs it at startup: with the fingerprint of
+  /// its post-quantum key behind it (`<public key>.<fingerprint>`),
+  /// Periphery has to prove both.
   #[serde(default)]
   #[builder(default)]
   pub periphery_public_key: String,
@@ -396,13 +403,6 @@ pub struct UrlBuilderConfig {
   #[builder(default = default_insecure_tls())]
   #[partial_default(default_insecure_tls())]
   pub insecure_tls: bool,
-  /// Deprecated. Use private / public keys instead.
-  /// An optional override passkey to use
-  /// to authenticate with periphery agent.
-  /// If this is empty, will use passkey in core config.
-  #[serde(default)]
-  #[builder(default)]
-  pub passkey: String,
 }
 
 fn default_address() -> String {
@@ -419,7 +419,6 @@ impl Default for UrlBuilderConfig {
       address: default_address(),
       periphery_public_key: Default::default(),
       insecure_tls: default_insecure_tls(),
-      passkey: Default::default(),
     }
   }
 }
@@ -585,6 +584,10 @@ pub struct AwsBuilderConfig {
 
   /// An expected public key associated with Periphery private key.
   /// If empty, doesn't validate Periphery public key.
+  ///
+  /// Given as Periphery logs it at startup: with the fingerprint of
+  /// its post-quantum key behind it (`<public key>.<fingerprint>`),
+  /// Periphery has to prove both.
   #[serde(default)]
   pub periphery_public_key: String,
 
@@ -677,6 +680,12 @@ impl utoipa::ToSchema for PartialAwsBuilderConfig {}
 
 #[typeshare]
 pub type BuilderQuery = ResourceQuery<BuilderQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  BuilderQuerySchema, "BuilderQuery", BuilderQuery,
+  deps: [BuilderQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

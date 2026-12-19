@@ -1,6 +1,6 @@
 import {
   useExecute,
-  useInvalidate,
+  useInvalidateActionStateAfter,
   usePermissions,
   useRead,
 } from "@/lib/hooks";
@@ -8,7 +8,6 @@ import { useServer } from ".";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
-import { EXECUTION_ACTION_STATE_REQUERY_MS } from "@/lib/utils";
 
 export const Prune = ({
   serverId,
@@ -18,14 +17,10 @@ export const Prune = ({
   type: "Containers" | "Networks" | "Images" | "Volumes" | "Buildx" | "System";
 }) => {
   const server = useServer(serverId);
-  const invalidate = useInvalidate();
-  const { mutateAsync: prune, isPending } = useExecute(`Prune${type}`, {
-    onSuccess: () =>
-      setTimeout(
-        () => invalidate(["GetServerActionState"]),
-        EXECUTION_ACTION_STATE_REQUERY_MS,
-      ),
-  });
+  const { mutateAsync: prune, isPending } = useExecute(
+    `Prune${type}`,
+    useInvalidateActionStateAfter("GetServerActionState"),
+  );
   const action_state = useRead(
     "GetServerActionState",
     { server: serverId },

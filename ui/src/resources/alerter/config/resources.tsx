@@ -22,7 +22,10 @@ export default function AlerterConfigResources({
   disabled: boolean;
   blacklist: boolean;
 }) {
-  const resourcesMap = useAllResources(undefined, 0);
+  const [opened, { open, close }] = useDisclosure();
+  // Every resource of 11 types, only needed in the closed by default
+  // "Edit Resources" dialog: loaded when it opens.
+  const resourcesMap = useAllResources(undefined, 0, undefined, opened);
   const allResources = [
     ...(resourcesMap.Server?.map((server) => {
       return {
@@ -92,9 +95,38 @@ export default function AlerterConfigResources({
         ? true
         : false,
     })) ?? []),
+    // Alerts also target these resource types
+    // (ActionFailed, ProcedureFailed, AwsBuilderTerminationFailed).
+    ...(resourcesMap.Action?.map((action) => ({
+      type: "Action",
+      id: action.id,
+      name: action.name.toLowerCase(),
+      enabled: resources.find((r) => r.type === "Action" && r.id === action.id)
+        ? true
+        : false,
+    })) ?? []),
+    ...(resourcesMap.Procedure?.map((procedure) => ({
+      type: "Procedure",
+      id: procedure.id,
+      name: procedure.name.toLowerCase(),
+      enabled: resources.find(
+        (r) => r.type === "Procedure" && r.id === procedure.id,
+      )
+        ? true
+        : false,
+    })) ?? []),
+    ...(resourcesMap.Builder?.map((builder) => ({
+      type: "Builder",
+      id: builder.id,
+      name: builder.name.toLowerCase(),
+      enabled: resources.find(
+        (r) => r.type === "Builder" && r.id === builder.id,
+      )
+        ? true
+        : false,
+    })) ?? []),
   ];
 
-  const [opened, { open, close }] = useDisclosure();
   const [search, setSearch] = useState("");
   const filtered = filterBySplit(
     allResources,

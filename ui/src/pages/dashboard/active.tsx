@@ -18,97 +18,18 @@ import { Circle } from "lucide-react";
 import { ReactNode } from "react";
 
 export default function DashboardActiveResources() {
-  const stacks =
-    useRead(
-      "ListStacks",
-      {
-      query: {
-        specific: {
-          states: [
-            Types.StackState.Deploying,
-            Types.StackState.Restarting,
-            Types.StackState.Removing,
-          ],
-        },
-      },
-      limit: 0,
-      },
-      { refetchInterval: 10_000 },
-    ).data ?? [];
-  const deployments =
-    useRead(
-      "ListDeployments",
-      {
-      query: {
-        specific: {
-          states: [
-            Types.DeploymentState.Deploying,
-            Types.DeploymentState.Restarting,
-            Types.DeploymentState.Removing,
-          ],
-        },
-      },
-      limit: 0,
-      },
-      { refetchInterval: 10_000 },
-    ).data ?? [];
-  const builds =
-    useRead(
-      "ListBuilds",
-      {
-      query: {
-        specific: { states: [Types.BuildState.Building] },
-      },
-      limit: 0,
-      },
-      { refetchInterval: 10_000 },
-    ).data ?? [];
-  const repos =
-    useRead(
-      "ListRepos",
-      {
-      query: {
-        specific: {
-          states: [
-            Types.RepoState.Building,
-            Types.RepoState.Cloning,
-            Types.RepoState.Pulling,
-          ],
-        },
-      },
-      limit: 0,
-      },
-      { refetchInterval: 10_000 },
-    ).data ?? [];
-  const procedures =
-    useRead(
-      "ListProcedures",
-      {
-      query: {
-        specific: { states: [Types.ProcedureState.Running] },
-      },
-      limit: 0,
-      },
-      { refetchInterval: 10_000 },
-    ).data ?? [];
-  const actions =
-    useRead(
-      "ListActions",
-      {
-      query: {
-        specific: { states: [Types.ActionState.Running] },
-      },
-      limit: 0,
-      },
-      { refetchInterval: 10_000 },
-    ).data ?? [];
-  const globalAutoUpdates =
-    useRead("ListUpdates", {
-      query: {
-        operation: Types.Operation.GlobalAutoUpdate,
-        status: Types.UpdateStatus.InProgress,
-      },
-    }).data?.updates ?? [];
+  const active = useRead(
+    "ListActiveResources",
+    {},
+    { refetchInterval: 10_000 },
+  ).data;
+  const stacks = active?.stacks ?? [];
+  const deployments = active?.deployments ?? [];
+  const builds = active?.builds ?? [];
+  const repos = active?.repos ?? [];
+  const procedures = active?.procedures ?? [];
+  const actions = active?.actions ?? [];
+  const globalAutoUpdates = active?.global_auto_updates ?? [];
 
   const resources: {
     type: Types.ResourceTarget["type"];

@@ -35,11 +35,8 @@ export function useFullSwarm(id: string) {
 export const SwarmComponents: RequiredResourceComponents<
   Types.SwarmConfig,
   Types.SwarmInfo,
-  Types.SwarmListItemInfo,
-  Types.SwarmQuerySpecifics
+  Types.SwarmListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListSwarms", { query, limit, page }).data,
   useListItem: useSwarm,
   useFull: useFullSwarm,
 
@@ -98,13 +95,18 @@ export const SwarmComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useSwarm(id)?.info.state;
+    const state = useSwarm(id)?.info.state;
     return <StatusBadge text={state} intent={swarmStateIntention(state)} />;
   },
   Info: {
     Join: ({ id }) => {
       const [opened, { open, close }] = useDisclosure();
-      const { specificInspect } = usePermissions({ type: "Swarm", id });
+      const { level, specificInspect } = usePermissions({ type: "Swarm", id });
+      // The join tokens let any machine which reaches a manager join the
+      // swarm, as a manager in control of all of it: Core only gives
+      // them with Write on the Swarm (in `InspectSwarm`, which needs
+      // Inspect as well).
+      if (level !== Types.PermissionLevel.Write) return null;
       return (
         <Box>
           <Modal
@@ -120,6 +122,11 @@ export const SwarmComponents: RequiredResourceComponents<
             onClick={open}
             leftSection={<ICONS.JoinSwarm size="1rem" />}
             disabled={!specificInspect}
+            title={
+              specificInspect
+                ? undefined
+                : "Needs the Inspect permission on the Swarm"
+            }
           >
             Join
           </Button>
@@ -181,7 +188,7 @@ export const SwarmComponents: RequiredResourceComponents<
         <SwarmHeaderInfo<Types.SwarmConfigListItem>
           swarmId={id}
           type="Config"
-          resourceId={(config) => config.ID}
+          resourceId={(config) => config.Name}
           resourceName={(config) => config.Name}
           resourceState={(config) => (config.InUse ? "In Use" : "Unused")}
           resourceStateIntent={(config) => (config.InUse ? "Good" : "Critical")}
@@ -193,7 +200,7 @@ export const SwarmComponents: RequiredResourceComponents<
         <SwarmHeaderInfo<Types.SwarmSecretListItem>
           swarmId={id}
           type="Secret"
-          resourceId={(secret) => secret.ID}
+          resourceId={(secret) => secret.Name}
           resourceName={(secret) => secret.Name}
           resourceState={(secret) => (secret.InUse ? "In Use" : "Unused")}
           resourceStateIntent={(secret) => (secret.InUse ? "Good" : "Critical")}
@@ -214,6 +221,4 @@ export const SwarmComponents: RequiredResourceComponents<
   Executions: {},
 
   Config: SwarmTabs,
-
-  Page: {},
 };

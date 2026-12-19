@@ -64,9 +64,7 @@ export default function ServerStatsCard({ id }: ServerStatsCardProps) {
     },
   ).data;
 
-  if (!server) {
-    return null;
-  }
+  const serverState = server?.info.state;
 
   const calculations = useMemo(() => {
     const diskUsed = stats
@@ -83,10 +81,10 @@ export default function ServerStatsCard({ id }: ServerStatsCardProps) {
           ? (stats.mem_used_gb / stats.mem_total_gb) * 100
           : 0,
       diskPercentage: diskTotal > 0 ? (diskUsed / diskTotal) * 100 : 0,
-      isUnreachable: !stats || server.info.state === Types.ServerState.NotOk,
-      isDisabled: server.info.state === Types.ServerState.Disabled,
+      isUnreachable: !stats || serverState === Types.ServerState.NotOk,
+      isDisabled: serverState === Types.ServerState.Disabled,
     };
-  }, [stats, server.info.state]);
+  }, [stats, serverState]);
 
   const {
     cpuPercentage,
@@ -120,6 +118,11 @@ export default function ServerStatsCard({ id }: ServerStatsCardProps) {
     [cpuPercentage, memoryPercentage, diskPercentage],
   );
   const theme = useComputedColorScheme();
+
+  if (!server) {
+    return null;
+  }
+
   return (
     <Stack
       gap="xs"

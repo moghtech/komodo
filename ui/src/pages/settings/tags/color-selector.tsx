@@ -1,7 +1,7 @@
+import { SearchPicker } from "mogh_ui";
 import { fmtUpperCamelcase, useSearchCombobox } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { filterBySplit } from "mogh_ui";
-import { ICONS } from "@/lib/icons";
 import {
   Box,
   Button,
@@ -24,7 +24,8 @@ export default function TagColorSelector({
   disabled,
   ...comboboxProps
 }: TagColorSelectorProps) {
-  const { search, setSearch, combobox } = useSearchCombobox();
+  const picker = useSearchCombobox();
+  const { search, combobox } = picker;
   const filtered = filterBySplit(
     Object.values(Types.TagColor),
     search,
@@ -39,8 +40,8 @@ export default function TagColorSelector({
   });
 
   return (
-    <Combobox
-      store={combobox}
+    <SearchPicker
+      picker={picker}
       width={200}
       onOptionSubmit={(color) => {
         updateColor({ tag: tagId, color: color as Types.TagColor });
@@ -48,8 +49,8 @@ export default function TagColorSelector({
       }}
       disabled={disabled}
       {...comboboxProps}
-    >
-      <Combobox.Target>
+      empty={filtered.length === 0}
+      target={
         <Button
           onClick={() => combobox.toggleDropdown()}
           rightSection={<Box w={25} h={25} bg={"Tag" + color} bdrs="md" />}
@@ -59,33 +60,16 @@ export default function TagColorSelector({
         >
           {fmtUpperCamelcase(color)}
         </Button>
-      </Combobox.Target>
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" />}
-          placeholder="Search"
-          styles={{
-            section: {
-              marginRight: 4,
-            },
-          }}
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((color) => (
-            <Combobox.Option key={color} value={color}>
-              <Group justify="space-between">
-                <Text>{fmtUpperCamelcase(color)}</Text>
-                <Box w={25} h={25} bg={`Tag${color}.9`} bdrs="md" />
-              </Group>
-            </Combobox.Option>
-          ))}
-          {filtered.length === 0 && (
-            <Combobox.Empty>No results.</Combobox.Empty>
-          )}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+    >
+      {filtered.map((color) => (
+        <Combobox.Option key={color} value={color}>
+          <Group justify="space-between">
+            <Text>{fmtUpperCamelcase(color)}</Text>
+            <Box w={25} h={25} bg={`Tag${color}.9`} bdrs="md" />
+          </Group>
+        </Combobox.Option>
+      ))}
+    </SearchPicker>
   );
 }

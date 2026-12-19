@@ -71,6 +71,44 @@ pub type SetLastSeenUpdateResponse = NoData;
 #[cfg(feature = "utoipa")]
 #[utoipa::path(
   post,
+  path = "/EndUserSessions",
+  description = "End all of a user's login sessions (log out everywhere).",
+  request_body(content = EndUserSessions),
+  responses(
+    (status = 200, description = "The sessions were ended", body = EndUserSessionsResponse),
+    (status = 500, description = "Failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn end_user_sessions() {}
+
+/// End all of a user's login sessions (the login tokens of the UI
+/// and `km`), logging them out everywhere. Ending your own sessions
+/// ends the one making the request too. Api keys are separate
+/// credentials, they keep working.
+///
+/// Any user can end their own sessions. Ending another user's
+/// is admin only, and an admin's needs a Super Admin.
+/// Response: [NoData].
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(KomodoWriteRequest)]
+#[response(EndUserSessionsResponse)]
+#[error(mogh_error::Error)]
+pub struct EndUserSessions {
+  /// User id or username. Empty for the calling user.
+  #[serde(default, alias = "username", alias = "id")]
+  pub user: String,
+}
+
+#[typeshare]
+pub type EndUserSessionsResponse = NoData;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
   path = "/DeleteUser",
   description = "**Admin only.** Delete a user.",
   request_body(content = DeleteUser),

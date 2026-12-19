@@ -27,7 +27,7 @@ const DestroyContainer = ({
     "GetServerActionState",
     { server: serverId },
     { refetchInterval: 5_000 },
-  ).data?.pruning_containers;
+  ).data?.destroying_containers;
 
   if (!container) {
     return null;
@@ -40,7 +40,7 @@ const DestroyContainer = ({
       icon={<Trash size="1rem" />}
       onConfirm={() => destroy({ server: serverId, container: containerName })}
       disabled={isPending}
-      loading={isPending || destroying}
+      loading={isPending || !!destroying}
     >
       Destroy
     </ConfirmModalWithDisable>

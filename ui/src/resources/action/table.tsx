@@ -1,6 +1,6 @@
+import ResourceDataTable from "@/resources/data-table";
 import { Types } from "komodo_client";
-import { DataTable, SortableHeader } from "mogh_ui";
-import { useResourceSelectionState } from "@/lib/hooks";
+import { SortableHeader } from "mogh_ui";
 import { ActionComponents } from ".";
 import TableTags from "@/components/tags/table";
 import { BoxProps } from "@mantine/core";
@@ -18,24 +18,14 @@ export default function ActionTable({
    * and sort updates are passed to this callback. */
   onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const selectionState = useResourceSelectionState("Action");
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
-      manualSorting={!!onServerSort}
-      onSortingStateChange={
-        onServerSort &&
-        ((sorting) => {
-          const sort = sorting.find((s) => SORT_KEYS.includes(s.id));
-          onServerSort(sort ? { sort_by: sort.id, sort_desc: sort.desc } : {});
-        })
-      }
+      type="Action"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="actions-table"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        state: selectionState,
-      }}
+      resources={resources}
       columns={[
         {
           id: "Name",
@@ -61,18 +51,6 @@ export default function ActionTable({
           header: ({ column }) => (
             <SortableHeader column={column} title="Next Run" />
           ),
-          sortFn: (a, b) => {
-            const sa = a.original.info.next_scheduled_run;
-            const sb = b.original.info.next_scheduled_run;
-
-            if (!sa && !sb) return 0;
-            if (!sa) return 1;
-            if (!sb) return -1;
-
-            if (sa > sb) return 1;
-            else if (sa < sb) return -1;
-            else return 0;
-          },
           cell: ({ row }) =>
             row.original.info.next_scheduled_run
               ? new Date(row.original.info.next_scheduled_run).toLocaleString()

@@ -1,23 +1,20 @@
-import { fmtUpperCamelcase, sendCopyNotification } from "mogh_ui";
+import { fmtUpperCamelcase } from "mogh_ui";
 import { useExecute, useRead, useSelectedDockerResources } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
-  Box,
   Button,
   Divider,
   Group,
   List,
-  Loader,
   Menu,
-  Modal,
   Stack,
   Text,
-  TextInput,
   useMatches,
 } from "@mantine/core";
 import { ChevronDown } from "lucide-react";
 import { FC, useState } from "react";
 import { DockerResourceType } from ".";
+import BatchConfirmModal from "@/components/batch-confirm-modal";
 
 type DockerExecution =
   | "StartContainer"
@@ -174,7 +171,7 @@ function DockerBatchExecutionsModal({
   type,
   execution,
   icon: Icon,
-  onClose: _onClose,
+  onClose,
 }: {
   type: DockerResourceType;
   execution: DockerExecution | undefined;
@@ -182,15 +179,7 @@ function DockerBatchExecutionsModal({
   onClose: () => void;
 }) {
   const [selected, setSelected] = useSelectedDockerResources(type);
-  const [input, setInput] = useState("");
-  const onClose = () => {
-    setInput("");
-    _onClose();
-  };
-
-  const { mutate: execute, isPending } = useExecute(execution!, {
-    onSuccess: onClose,
-  });
+  const { mutateAsync: execute } = useExecute(execution!);
 
   if (!execution) return;
 
@@ -198,69 +187,30 @@ function DockerBatchExecutionsModal({
   const isDelete = execution === DELETE_EXECUTIONS[type];
 
   return (
-    <Modal
+    <BatchConfirmModal
       opened={!!execution}
-      onClose={() => onClose()}
-      title={<Text size="lg">Group Execute - {formatted}</Text>}
-      size="lg"
-    >
-      <Stack>
-        <Box bg="accent.1" p="md">
-          <List>
-            {selected.map((resource) => (
-              <SelectedDockerResource key={resource} resource={resource} />
-            ))}
-          </List>
-        </Box>
-
-        <Text
-          onClick={() => {
-            navigator.clipboard.writeText(formatted);
-            sendCopyNotification();
-          }}
-          style={{ cursor: "pointer" }}
-        >
-          Please enter <b>{formatted}</b> below to confirm this action.
-          {(location.origin.startsWith("https") ||
-            // For dev
-            location.origin.startsWith("http://localhost:")) && (
-            <Text fz="sm" c="dimmed">
-              You may click the text in bold to copy it
-            </Text>
-          )}
-        </Text>
-
-        <TextInput
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          error={input === formatted ? undefined : "Does not match"}
-        />
-
-        <Group justify="end">
-          <Button
-            leftSection={
-              isPending ? <Loader size="1rem" /> : <Icon size="1rem" />
-            }
-            onClick={() => {
-              for (const resource of selected) {
-                const [server, name] = splitDockerResource(resource);
-                execute(
-                  type === "Container"
-                    ? ({ server, container: name } as any)
-                    : ({ server, name } as any),
-                );
-              }
-              if (isDelete) {
-                setSelected([]);
-              }
-            }}
-            disabled={input !== formatted}
-          >
-            {formatted}
-          </Button>
-        </Group>
-      </Stack>
-    </Modal>
+      onClose={onClose}
+      action={formatted}
+      icon={<Icon size="1rem" />}
+      items={selected.map((resource) => (
+        <SelectedDockerResource key={resource} resource={resource} />
+      ))}
+      onConfirm={async () => {
+        await Promise.allSettled(
+          selected.map((resource) => {
+            const [server, name] = splitDockerResource(resource);
+            return execute(
+              type === "Container"
+                ? { server, container: name }
+                : { server, name },
+            );
+          }),
+        );
+        if (isDelete) {
+          setSelected([]);
+        }
+      }}
+    />
   );
 }
 

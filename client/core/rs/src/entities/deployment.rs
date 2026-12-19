@@ -18,16 +18,14 @@ use crate::{
 
 use super::{
   TerminationSignal, Version,
-  docker::container::ContainerStateStatusEnum,
+  docker::container::{ContainerListItem, ContainerStateStatusEnum},
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Deployment)]
-pub struct DeploymentSchema(
-  #[schema(inline)]
-  pub  Resource<DeploymentConfig, crate::entities::NoData>,
+super::resource::alias_schema!(
+  DeploymentSchema, "Deployment", Deployment,
+  deps: [DeploymentConfig, DeploymentInfo]
 );
 
 #[typeshare]
@@ -60,6 +58,12 @@ impl Deployment {
 #[typeshare]
 pub type DeploymentListItem =
   ResourceListItem<DeploymentListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  DeploymentListItemSchema, "DeploymentListItem", DeploymentListItem,
+  deps: [DeploymentListItemInfo]
+);
 
 impl DeploymentListItem {
   /// Configured custom container / service name,
@@ -206,6 +210,13 @@ pub struct DeploymentConfig {
   #[partial_default(default_send_alerts())]
   pub send_alerts: bool,
 
+  /// Whether to send ContainerUnhealthy alerts for this deployment,
+  /// opened when the container is running but failing its healthcheck.
+  #[serde(default = "default_send_alerts")]
+  #[builder(default = "default_send_alerts()")]
+  #[partial_default(default_send_alerts())]
+  pub send_unhealthy_alerts: bool,
+
   /// Configure quick links that are displayed in the resource header
   #[serde(default)]
   #[builder(default)]
@@ -297,6 +308,9 @@ pub struct DeploymentConfig {
   pub volumes: String,
 
   /// The environment variables passed to the container / service.
+  ///
+  /// Returned as is to users with Write on the Deployment, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,
@@ -355,6 +369,7 @@ impl Default for DeploymentConfig {
       poll_for_updates: Default::default(),
       auto_update: Default::default(),
       send_alerts: default_send_alerts(),
+      send_unhealthy_alerts: default_send_alerts(),
       links: Default::default(),
       network: default_network(),
       restart: Default::default(),
@@ -519,17 +534,32 @@ pub enum DeploymentState {
   Removing,
   /// Server mode only. Container is paused
   Paused,
-  /// Server mode only. Container is exited
+  /// Server mode: Container is exited.
+  /// Swarm mode: The service exists, but runs no tasks
+  /// (scaled to 0 replicas, or a job which finished).
   Exited,
   /// Server mode only. Container is dead
   Dead,
-  /// Swarm mode only. Some tasks don't match their desired state.
+  /// Swarm mode: Some tasks don't match their desired state.
+  /// Server mode: Container is running, but its healthcheck reports `unhealthy`.
   Unhealthy,
-  /// The deployment is not deployed (no matching Container / Service)
+  /// The deployment is not deployed:
+  /// no matching Container / Service.
   NotDeployed,
   /// Server / Swarm not reachable for status
   #[default]
   Unknown,
+}
+
+impl DeploymentState {
+  /// The container / service is up: `Running`, or `Unhealthy`
+  /// (running, but failing its healthcheck / some Swarm tasks not matching desired state).
+  pub fn is_up(&self) -> bool {
+    matches!(
+      self,
+      DeploymentState::Running | DeploymentState::Unhealthy
+    )
+  }
 }
 
 impl From<ContainerStateStatusEnum> for DeploymentState {
@@ -546,6 +576,17 @@ impl From<ContainerStateStatusEnum> for DeploymentState {
       ContainerStateStatusEnum::Removing => DeploymentState::Removing,
       ContainerStateStatusEnum::Exited => DeploymentState::Exited,
       ContainerStateStatusEnum::Dead => DeploymentState::Dead,
+    }
+  }
+}
+
+/// The effective state of a container, considering healthcheck results.
+impl From<&ContainerListItem> for DeploymentState {
+  fn from(container: &ContainerListItem) -> Self {
+    if container.is_unhealthy() {
+      DeploymentState::Unhealthy
+    } else {
+      container.state.into()
     }
   }
 }
@@ -636,6 +677,12 @@ pub struct DeploymentActionState {
 
 #[typeshare]
 pub type DeploymentQuery = ResourceQuery<DeploymentQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  DeploymentQuerySchema, "DeploymentQuery", DeploymentQuery,
+  deps: [DeploymentQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

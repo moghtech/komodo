@@ -1,9 +1,18 @@
-import { themes as prismThemes } from "prism-react-renderer";
+import { themes as prismThemes, type PrismTheme } from "prism-react-renderer";
 import type { Config } from "@docusaurus/types";
 import type * as Preset from "@docusaurus/preset-classic";
 
 import dotenv from "dotenv";
 dotenv.config();
+
+/** A Prism theme on another background color. */
+const onBackground = (
+  theme: PrismTheme,
+  backgroundColor: string,
+): PrismTheme => ({
+  ...theme,
+  plain: { ...theme.plain, backgroundColor },
+});
 
 const config: Config = {
   title: "Komodo",
@@ -24,8 +33,10 @@ const config: Config = {
   deploymentBranch: "gh-pages-docs",
 
   onBrokenLinks: "throw",
+  onBrokenAnchors: "throw",
 
   markdown: {
+    mermaid: true,
     hooks: {
       onBrokenMarkdownLinks: "warn",
     },
@@ -55,7 +66,36 @@ const config: Config = {
     ],
   ],
 
+  clientModules: ["./src/clientModules/themeBfcache.ts"],
+
+  plugins: [
+    // Mermaid imports only `select` from "d3", and relies on the d3 index
+    // also loading d3-transition, which adds `selection.transition()`.
+    // d3 7.9.2 is flagged `sideEffects: false`, so webpack skips its index
+    // (and d3-transition with it), and moving the mouse off a flowchart node
+    // throws "tooltipElem.transition is not a function".
+    // Keeping the index's side effects loads d3-transition again.
+    function d3TransitionSideEffects() {
+      return {
+        name: "d3-transition-side-effects",
+        configureWebpack() {
+          return {
+            module: {
+              rules: [
+                {
+                  test: /[\\/]node_modules[\\/]d3[\\/]/,
+                  sideEffects: true,
+                },
+              ],
+            },
+          };
+        },
+      };
+    },
+  ],
+
   themes: [
+    "@docusaurus/theme-mermaid",
     [
       "@easyops-cn/docusaurus-search-local",
       {
@@ -68,10 +108,8 @@ const config: Config = {
 
   themeConfig: {
     image: "img/monitor-lizard.png",
-    docs: {
-      sidebar: {
-        autoCollapseCategories: true,
-      },
+    colorMode: {
+      respectPrefersColorScheme: true,
     },
     navbar: {
       title: "KOMODO",
@@ -83,15 +121,19 @@ const config: Config = {
       },
       items: [
         {
+          // src/theme/NavbarItem/ComponentTypes.tsx
+          type: "custom-supporterBadge",
+          position: "left",
+          label: "Mogh Technologies",
+          logo: "img/komodo-512x512.png",
+          href:
+            (process.env.MOGH_TECH_URL || "https://mogh.tech") + "/supporter",
+        },
+        {
           type: "docSidebar",
           sidebarId: "docs",
           position: "left",
           label: "Docs",
-        },
-        {
-          href: "https://opencollective.com/komodo",
-          label: "Donate",
-          position: "right",
         },
         {
           href: "https://docs.rs/komodo_client/latest/komodo_client",
@@ -103,10 +145,14 @@ const config: Config = {
           label: "GitHub",
           position: "right",
         },
+        {
+          href: process.env.MOGH_TECH_URL || "https://mogh.tech",
+          label: "Mogh Tech",
+          position: "right",
+        },
       ],
     },
     footer: {
-      style: "dark",
       links: [
         {
           title: "Docs",
@@ -127,18 +173,30 @@ const config: Config = {
         {
           title: "Project",
           items: [
+            {
+              label: "Mogh Tech",
+              href: process.env.MOGH_TECH_URL || "https://mogh.tech",
+            },
             { label: "GitHub", href: "https://github.com/moghtech/komodo" },
-            { label: "Donate", href: "https://opencollective.com/komodo" },
             { label: "Demo", href: "https://demo.komo.do" },
           ],
         },
       ],
-      copyright: "© 2026 Mogh Technologies Inc. Licensed under GPL-3.0",
+      copyright: "© 2026 Mogh Technologies Inc. Licensed under GPL-3.0-or-later",
     },
     prism: {
-      theme: prismThemes.oneLight,
-      darkTheme: prismThemes.oneDark,
-      additionalLanguages: ["bash", "yaml", "toml", "rust", "json", "nginx"],
+      // Code blocks sit on the surface color of src/css/custom.css.
+      theme: onBackground(prismThemes.oneLight, "#f1f2f3"),
+      darkTheme: onBackground(prismThemes.oneDark, "#212328"),
+      additionalLanguages: [
+        "bash",
+        "yaml",
+        "toml",
+        "rust",
+        "json",
+        "nginx",
+        "hcl",
+      ],
     },
   } satisfies Preset.ThemeConfig,
 };

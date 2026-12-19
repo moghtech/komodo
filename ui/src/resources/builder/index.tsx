@@ -1,3 +1,4 @@
+import { serverVersionMismatch } from "@/lib/server-version";
 import { useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { RequiredResourceComponents } from "..";
@@ -28,11 +29,8 @@ export function useFullBuilder(id: string) {
 export const BuilderComponents: RequiredResourceComponents<
   Types.BuilderConfig,
   undefined,
-  Types.BuilderListItemInfo,
-  Types.BuilderQuerySpecifics
+  Types.BuilderListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListBuilders", { query, limit, page }).data,
   useListItem: useBuilder,
   useFull: useFullBuilder,
 
@@ -52,7 +50,11 @@ export const BuilderComponents: RequiredResourceComponents<
   New: () => {
     const [type, setType] = useState<Types.BuilderConfig["type"]>("Server");
     return (
-      <NewResource<{ type: Types.BuilderConfig["type"]; params: {} }>
+      // Empty params: Core fills in the defaults of the builder type.
+      <NewResource<{
+        type: Types.BuilderConfig["type"];
+        params: Record<string, never>;
+      }>
         type="Builder"
         config={() => ({ type, params: {} })}
         extraInputs={
@@ -97,9 +99,7 @@ export const BuilderComponents: RequiredResourceComponents<
       : servers.length === 1
         ? serverStateIntention(
             servers[0].info.state,
-            !!coreVersion &&
-              !!servers[0].info.version &&
-              coreVersion !== servers[0].info.version,
+            serverVersionMismatch(coreVersion, servers[0].info.version),
           )
         : // All servers connected
           servers.every((s) => s.info.state === Types.ServerState.Ok)
@@ -127,7 +127,7 @@ export const BuilderComponents: RequiredResourceComponents<
                 ?.split(",")
                 .slice(0, 3)
                 .map((id) => (
-                  <ResourceLink type="Server" id={id.trim()} />
+                  <ResourceLink key={id} type="Server" id={id.trim()} />
                 ))}
             </Group>
           ) : undefined
@@ -142,6 +142,4 @@ export const BuilderComponents: RequiredResourceComponents<
   Executions: {},
 
   Config: BuilderConfig,
-
-  Page: {},
 };

@@ -1,13 +1,10 @@
 use anyhow::{Context, anyhow};
 use colored::Colorize;
 use komodo_client::{
-  api::{
-    read::{GetServer, ListAllContainers, ListServers},
-    terminal::InitTerminal,
-  },
+  api::{read::ListAllContainers, terminal::InitTerminal},
   entities::{
     config::cli::args::terminal::{Attach, Connect, Exec},
-    server::ServerQuery,
+    docker::container::ContainerListItem,
     terminal::{
       ContainerTerminalMode, TerminalRecreateMode,
       TerminalResizeMessage, TerminalStdinMessage,
@@ -126,7 +123,7 @@ async fn get_server(
 
   let client = super::komodo_client().await?;
 
-  let mut containers = client
+  let containers = client
     .read(ListAllContainers {
       servers: Default::default(),
       tags: Default::default(),
@@ -139,43 +136,63 @@ async fn get_server(
     })
     .await?;
 
-  if containers.is_empty() {
+  server_for_container(container, containers)
+}
+
+/// The Server running the container named `container`, given the
+/// containers whose name contains it (the `terms` search matches
+/// substrings, case insensitively). Core connects the terminal to
+/// the container with exactly this name, so only those count, and
+/// the others are only listed as suggestions.
+fn server_for_container(
+  container: &str,
+  containers: Vec<ContainerListItem>,
+) -> anyhow::Result<String> {
+  let (exact, similar): (Vec<_>, Vec<_>) =
+    containers.into_iter().partition(|c| c.name == container);
+
+  if !exact.is_empty() {
+    let mut servers = exact
+      .into_iter()
+      .map(|c| {
+        c.server_name.context("Container doesn't have server_name")
+      })
+      .collect::<anyhow::Result<Vec<_>>>()?;
+    servers.sort();
+    servers.dedup();
+    if servers.len() == 1 {
+      return Ok(servers.remove(0));
+    }
+    let servers = servers
+      .iter()
+      .map(|name| format!("\t- {}", name.bold()))
+      .collect::<Vec<_>>()
+      .join("\n");
+    return Err(anyhow!(
+      "Containers named '{}' run on multiple Servers, choose one with --server:\n{servers}",
+      container.bold(),
+    ));
+  }
+
+  if similar.is_empty() {
     return Err(anyhow!(
       "Did not find any container matching {container}"
     ));
   }
 
-  if containers.len() == 1 {
-    let server_id = containers
-      .pop()
-      .context("Shouldn't happen")?
-      .server_id
-      .context("Container doesn't have server_id")?;
-    let server_name =
-      client.read(GetServer { server: server_id }).await?.name;
-    return Ok(server_name);
-  }
-
-  let servers = containers
+  let mut similar = similar
     .into_iter()
-    .flat_map(|container| container.server_id)
-    .collect::<Vec<_>>();
-
-  let servers = client
-    .read(ListServers {
-      query: ServerQuery::builder().names(servers).build(),
-      limit: Some(0),
-      ..Default::default()
+    .map(|c| match c.server_name {
+      Some(server) => format!("\t- {} (on {server})", c.name.bold()),
+      None => format!("\t- {}", c.name.bold()),
     })
-    .await?
-    .into_iter()
-    .map(|server| format!("\t- {}", server.name.bold()))
-    .collect::<Vec<_>>()
-    .join("\n");
-
+    .collect::<Vec<_>>();
+  similar.sort();
+  similar.dedup();
   Err(anyhow!(
-    "Multiple containers matching '{}' on Servers:\n{servers}",
+    "No container named '{}'. Containers with similar names:\n{}",
     container.bold(),
+    similar.join("\n")
   ))
 }
 
@@ -222,6 +239,7 @@ async fn handle_terminal_forwarding<
   let forward_stdin = async {
     let mut stdin = tokio::io::stdin();
     let mut buf = [0u8; 8192];
+    let mut detached = false;
     while let Some(Ok(n)) =
       future_or_cancel(stdin.read(&mut buf), &cancel).await
     {
@@ -229,21 +247,23 @@ async fn handle_terminal_forwarding<
       if n == 0 {
         break;
       }
-      let bytes = &buf[..n];
-      // Check for disconnect sequence (alt + q)
-      if bytes == [197, 147] {
-        break;
-      }
+      let (bytes, detach) = split_detach(&buf[..n]);
       // Forward bytes
-      if write_tx
-        .send(TerminalStdinMessage::Forward(bytes.to_vec()))
-        .await
-        .is_err()
+      if !bytes.is_empty()
+        && write_tx
+          .send(TerminalStdinMessage::Forward(bytes.to_vec()))
+          .await
+          .is_err()
       {
         break;
       };
+      if detach {
+        detached = true;
+        break;
+      }
     }
     cancel.cancel();
+    detached
   };
 
   // =====================
@@ -304,7 +324,7 @@ async fn handle_terminal_forwarding<
 
   let guard = RawModeGuard::enable_raw_mode()?;
 
-  let (_, _, write_error, read_error) = tokio::join!(
+  let (_, detached, write_error, read_error) = tokio::join!(
     forward_resize,
     forward_stdin,
     forward_write,
@@ -312,6 +332,8 @@ async fn handle_terminal_forwarding<
   );
 
   drop(guard);
+
+  let failed = write_error.is_some() || read_error.is_some();
 
   if let Some(e) = write_error {
     eprintln!("\nFailed to forward stdin | {e:#}");
@@ -321,10 +343,38 @@ async fn handle_terminal_forwarding<
     eprintln!("\nFailed to forward stdout | {e:#}");
   }
 
-  println!("\n\n{} {}", "connection".bold(), "closed".red().bold());
+  if detached {
+    println!(
+      "\n\n{}: the terminal keeps running, connect again to resume it",
+      "detached".bold()
+    );
+  } else {
+    println!("\n\n{} {}", "connection".bold(), "closed".red().bold());
+  }
 
-  // It doesn't seem to exit by itself after the raw mode stuff.
-  std::process::exit(0)
+  // Exits right away: the read of stdin runs on a blocking thread,
+  // which the runtime would wait for until the next key press.
+  std::process::exit(if failed { 1 } else { 0 })
+}
+
+/// What terminals send for the detach shortcut, Alt+Q: `ESC q` when
+/// Alt (Option on macOS) acts as Meta (Linux and Windows terminals,
+/// tmux, iTerm2 / Terminal.app with "Option as Meta"), and `œ` from
+/// macOS's default Option key.
+const DETACH_SEQUENCES: [&[u8]; 2] = [b"\x1bq", "œ".as_bytes()];
+
+/// The bytes of a stdin read to forward, and whether the read ends
+/// with the detach shortcut (which is not forwarded). Only at the
+/// end: the shortcut arrives as the last bytes of a read, also when
+/// typed right after other keys, while the same bytes in the middle
+/// of a read are part of something else (eg. pasted text).
+fn split_detach(bytes: &[u8]) -> (&[u8], bool) {
+  for sequence in DETACH_SEQUENCES {
+    if let Some(rest) = bytes.strip_suffix(sequence) {
+      return (rest, true);
+    }
+  }
+  (bytes, false)
 }
 
 async fn write_connection_message(
@@ -385,5 +435,93 @@ async fn future_or_cancel<T, F: Future<Output = T>>(
   tokio::select! {
     res = fut => Some(res),
     _ = cancel.cancelled() => None
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn containers(
+    containers: &[(&str, &str)],
+  ) -> Vec<ContainerListItem> {
+    containers
+      .iter()
+      .map(|(name, server)| ContainerListItem {
+        name: name.to_string(),
+        server_name: Some(server.to_string()),
+        ..Default::default()
+      })
+      .collect()
+  }
+
+  #[test]
+  fn alt_q_detaches_as_esc_q_or_the_macos_character() {
+    // Linux / Windows (Alt as Meta), and macOS's default Option layer.
+    assert_eq!(split_detach(b"\x1bq"), (&b""[..], true));
+    assert_eq!(split_detach("œ".as_bytes()), (&b""[..], true));
+    // Typed right after other keys, in the same read.
+    assert_eq!(split_detach(b"ls\x1bq"), (&b"ls"[..], true));
+    // Anything else is forwarded as is.
+    assert_eq!(split_detach(b"q"), (&b"q"[..], false));
+    assert_eq!(split_detach(b"\x1b"), (&b"\x1b"[..], false));
+    assert_eq!(split_detach(b"\x1bQ"), (&b"\x1bQ"[..], false));
+    assert_eq!(split_detach(b"\x1bqx"), (&b"\x1bqx"[..], false));
+  }
+
+  #[test]
+  fn exact_name_wins_over_names_containing_it() {
+    let found = server_for_container(
+      "postgres",
+      containers(&[
+        ("postgres-backup", "server-b"),
+        ("postgres", "server-a"),
+        ("my-postgres", "server-a"),
+      ]),
+    )
+    .unwrap();
+    assert_eq!(found, "server-a");
+  }
+
+  #[test]
+  fn exact_name_on_several_servers_is_ambiguous() {
+    let e = server_for_container(
+      "postgres",
+      containers(&[
+        ("postgres", "server-a"),
+        ("postgres", "server-b"),
+        ("postgres-backup", "server-c"),
+      ]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("--server"), "{e}");
+    assert!(e.contains("server-a") && e.contains("server-b"), "{e}");
+    assert!(!e.contains("server-c"), "{e}");
+  }
+
+  #[test]
+  fn similar_names_are_only_suggested() {
+    let e = server_for_container(
+      "postgres",
+      containers(&[("postgres-backup", "server-a")]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("No container named"), "{e}");
+    assert!(e.contains("postgres-backup"), "{e}");
+    assert!(e.contains("server-a"), "{e}");
+    // The search is case insensitive, container names aren't.
+    assert!(
+      server_for_container(
+        "postgres",
+        containers(&[("Postgres", "server-a")])
+      )
+      .is_err()
+    );
+    let e = server_for_container("postgres", Vec::new())
+      .unwrap_err()
+      .to_string();
+    assert!(e.contains("Did not find any container"), "{e}");
   }
 }

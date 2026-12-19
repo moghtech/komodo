@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::{Context, anyhow};
 use komodo_client::entities::{
   RepoExecutionArgs, RepoExecutionResponse,
@@ -8,9 +10,12 @@ use komodo_client::entities::{
   update::Log,
 };
 
-use crate::{config::core_config, helpers::git_token};
+use crate::{
+  config::core_config,
+  helpers::{git_token, query::get_id_to_tags},
+};
 
-use super::file::extend_resources;
+use super::file::{MatchTags, extend_resources};
 
 pub struct RemoteResources {
   pub resources: anyhow::Result<ResourcesToml>,
@@ -21,24 +26,36 @@ pub struct RemoteResources {
   pub message: Option<String>,
 }
 
-/// Use `match_tags` to filter resources by tag.
+/// Reads the Sync's declared resources, keeping those which carry
+/// its `match_tags` (by tag id or name, see [MatchTags]).
 pub async fn get_remote_resources(
   sync: &ResourceSync,
   repo: Option<&Repo>,
 ) -> anyhow::Result<RemoteResources> {
-  if sync.config.files_on_host {
-    get_files_on_host(sync).await
-  } else if let Some(repo) = repo {
-    get_repo(sync, repo.into()).await
-  } else if !sync.config.repo.is_empty() {
-    get_repo(sync, sync.into()).await
+  // Only needed to match the tags.
+  let id_to_tags = if sync.config.match_tags.is_empty() {
+    HashMap::new()
   } else {
-    get_ui_defined(sync).await
+    get_id_to_tags(None).await?
+  };
+  let match_tags = MatchTags {
+    names: &sync.config.match_tags,
+    id_to_tags: &id_to_tags,
+  };
+  if sync.config.files_on_host {
+    get_files_on_host(sync, match_tags).await
+  } else if let Some(repo) = repo {
+    get_repo(sync, repo.into(), match_tags).await
+  } else if !sync.config.repo.is_empty() {
+    get_repo(sync, sync.into(), match_tags).await
+  } else {
+    get_ui_defined(sync, match_tags).await
   }
 }
 
 async fn get_files_on_host(
   sync: &ResourceSync,
+  match_tags: MatchTags<'_>,
 ) -> anyhow::Result<RemoteResources> {
   let root_path = core_config()
     .sync_directory
@@ -48,7 +65,7 @@ async fn get_files_on_host(
   let resources = super::file::read_resources(
     &root_path,
     &sync.config.resource_path,
-    &sync.config.match_tags,
+    match_tags,
     &mut logs,
     &mut files,
     &mut file_errors,
@@ -66,6 +83,7 @@ async fn get_files_on_host(
 async fn get_repo(
   sync: &ResourceSync,
   mut clone_args: RepoExecutionArgs,
+  match_tags: MatchTags<'_>,
 ) -> anyhow::Result<RemoteResources> {
   let access_token = if let Some(account) = &clone_args.account {
     git_token(&clone_args.provider, account, |https| clone_args.https = https)
@@ -120,7 +138,7 @@ async fn get_repo(
   let resources = super::file::read_resources(
     &repo_path,
     &sync.config.resource_path,
-    &sync.config.match_tags,
+    match_tags,
     &mut logs,
     &mut files,
     &mut file_errors,
@@ -138,17 +156,14 @@ async fn get_repo(
 
 async fn get_ui_defined(
   sync: &ResourceSync,
+  match_tags: MatchTags<'_>,
 ) -> anyhow::Result<RemoteResources> {
   let mut resources = ResourcesToml::default();
   let resources =
     super::deserialize_resources_toml(&sync.config.file_contents)
       .context("failed to parse resource file contents")
       .map(|more| {
-        extend_resources(
-          &mut resources,
-          more,
-          &sync.config.match_tags,
-        );
+        extend_resources(&mut resources, more, match_tags);
         resources
       });
 

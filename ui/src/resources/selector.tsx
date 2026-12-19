@@ -1,7 +1,6 @@
 import { Types } from "komodo_client";
 import { ResourceComponents, UsableResource } from ".";
 import {
-  ActionIcon,
   Button,
   ButtonProps,
   Combobox,
@@ -11,13 +10,16 @@ import {
   InputWrapperProps,
   Text,
 } from "@mantine/core";
-import { ChevronsUpDown } from "lucide-react";
 import { fmtResourceType } from "@/lib/formatting";
-import { ICONS } from "@/lib/icons";
 import { useDebounce, useSearchCombobox } from "mogh_ui";
+import { SearchPicker, pickerTargetProps } from "mogh_ui";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { useRead } from "@/lib/hooks";
+import {
+  SELECTOR_LIMIT,
+  resourceSelectorParams,
+} from "@/lib/resource-options";
 
 export interface ResourceSelectorProps extends ComboboxProps {
   type: UsableResource;
@@ -43,14 +45,15 @@ export default function ResourceSelector({
   state,
   excludeIds,
   onOptionSubmit,
-  position = "bottom-start",
   targetProps,
   wrapperProps,
   clearable = true,
   ...comboboxProps
 }: ResourceSelectorProps) {
-  const { search, setSearch, combobox } = useSearchCombobox();
-  const debouncedSearch = useDebounce(search, 200);
+  const picker = useSearchCombobox();
+  const { combobox } = picker;
+  // Searched by Core (the query's terms), not in the browser.
+  const debouncedSearch = useDebounce(picker.search, 200);
   const terms = useMemo(
     () =>
       debouncedSearch
@@ -63,25 +66,29 @@ export default function ResourceSelector({
   const Components = ResourceComponents[type];
   const selectedResource = Components.useListItem(selected);
 
+  // The `state` filter goes to Core where the query takes it, and
+  // enough rows come to leave 10 after the filters here
+  // (lib/resource-options.ts): filtering the first 10 rows could leave
+  // none while matching resources existed.
   const { data: __resources } = useRead(
     `List${type}s`,
-    {
-      query: { templates, terms },
-      limit: 10,
-    },
+    resourceSelectorParams(type, { templates, terms }, { state, excludeIds }),
     // Keep the previous options visible while the
     // next search fetches, to prevent flashing.
     { placeholderData: keepPreviousData },
   );
 
   const resources = useMemo(
-    () =>
-      (__resources?.filter(
-        (r) =>
-          (!state || (r.info as any).state === state) &&
-          (!excludeIds || r.id === selected || !excludeIds?.includes(r.id)),
-      ) ?? []) as Array<Types.ResourceListItem<any>>,
-    [__resources],
+    (): Types.ResourceListItem<unknown>[] =>
+      __resources
+        ?.filter(
+          (r) =>
+            // Only the infos of some resource types have a state.
+            (!state || (r.info as { state?: unknown }).state === state) &&
+            (!excludeIds || r.id === selected || !excludeIds?.includes(r.id)),
+        )
+        .slice(0, SELECTOR_LIMIT) ?? [],
+    [__resources, state, excludeIds, selected],
   );
 
   useEffect(() => {
@@ -90,6 +97,7 @@ export default function ResourceSelector({
     // which can leave nothing selected. Select the first option
     // whenever newly settled options render.
     combobox.selectFirstOption();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- combobox (Mantine's useCombobox) is a new object every render, depending on it would reset the highlighted option on every render
   }, [resources]);
 
   const name = selectedResource?.name;
@@ -103,48 +111,24 @@ export default function ResourceSelector({
   }
 
   const Selector = (
-    <Combobox
-      store={combobox}
-      width={300}
-      position={position}
+    <SearchPicker
+      picker={picker}
       onOptionSubmit={(id, props) => {
         onSelect?.(id);
         onOptionSubmit?.(id, props);
         combobox.closeDropdown();
       }}
-      {...comboboxProps}
-    >
-      <Combobox.Target>
+      onClear={clearable ? () => onSelect?.("") : undefined}
+      canClear={!!selected}
+      clearLabel={`Clear the ${fmtResourceType(type)}`}
+      disabled={disabled}
+      empty={resources.length === 0}
+      searchPlaceholder="search..."
+      target={
         <Button
-          justify="space-between"
           w="fit-content"
           maw="100%"
-          rightSection={
-            <Group gap="xs" ml="sm" wrap="nowrap">
-              {clearable && (
-                <ActionIcon
-                  component="div"
-                  size="sm"
-                  variant="filled"
-                  color="red"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelect?.("");
-                  }}
-                  data-disabled={disabled || !selected || undefined}
-                  style={
-                    disabled || !selected
-                      ? { pointerEvents: "none" }
-                      : undefined
-                  }
-                >
-                  <ICONS.Clear size="0.8rem" />
-                </ActionIcon>
-              )}
-              <ChevronsUpDown size="1rem" />
-            </Group>
-          }
-          onClick={() => combobox.toggleDropdown()}
+          {...pickerTargetProps(combobox)}
           disabled={disabled}
           loading={!resources}
           {...targetProps}
@@ -156,35 +140,18 @@ export default function ResourceSelector({
             </Text>
           </Group>
         </Button>
-      </Combobox.Target>
-
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" style={{ marginRight: 6 }} />}
-          placeholder="search..."
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {/* {isFetching && (
-            <Center pt="xs">
-              <Loader size="sm" />
-            </Center>
-          )} */}
-          {resources.map((resource) => (
-            <Combobox.Option key={resource.id} value={resource.id}>
-              <Group gap="xs">
-                <Components.Icon id={resource.id} />
-                <Text>{resource.name}</Text>
-              </Group>
-            </Combobox.Option>
-          ))}
-          {resources.length === 0 && (
-            <Combobox.Empty>No results.</Combobox.Empty>
-          )}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+      {...comboboxProps}
+    >
+      {resources.map((resource) => (
+        <Combobox.Option key={resource.id} value={resource.id}>
+          <Group gap="xs">
+            <Components.Icon id={resource.id} />
+            <Text>{resource.name}</Text>
+          </Group>
+        </Combobox.Option>
+      ))}
+    </SearchPicker>
   );
 
   if (wrapperProps) {

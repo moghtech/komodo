@@ -1,26 +1,31 @@
 import { fmtUpperCamelcase } from "mogh_ui";
-import { useExecute, useSelectedResources, useWrite } from "@/lib/hooks";
+import {
+  useExecute,
+  useInvalidate,
+  useRead,
+  useSelectedResources,
+  useWrite,
+} from "@/lib/hooks";
+import { batchFailed, batchPermissionNeeded } from "@/lib/batch";
 import { usableResourceExecuteKey } from "@/lib/utils";
 import { UsableResource } from "@/resources";
 import { ICONS } from "@/lib/icons";
 import {
-  Box,
   Button,
   Divider,
   Group,
   List,
-  Loader,
   Menu,
-  Modal,
   Stack,
   Text,
-  TextInput,
   useMatches,
 } from "@mantine/core";
+import { notifications } from "@mantine/notifications";
 import { Types } from "komodo_client";
 import { ChevronDown } from "lucide-react";
 import { FC, useState } from "react";
-import { sendCopyNotification } from "mogh_ui";
+import BatchConfirmModal from "@/components/batch-confirm-modal";
+import { useBatchPreview } from "@/resources/batch-preview";
 
 type Request = Types.ExecuteRequest["type"] | Types.WriteRequest["type"];
 
@@ -33,14 +38,32 @@ export default function BatchExecutions<T extends Request>({
   type,
   executions,
 }: BatchExecutionsProps<T>) {
-  const [execution, setExecution] = useState<T>();
+  // Also the Refresh / Delete writes added by the dropdown menu.
+  const [execution, setExecution] = useState<Request>();
   const [selected] = useSelectedResources(type);
+  // `ui_write_disabled` locks the writes in the UI for everyone, an
+  // admin too (usePermissions' `canWrite`): the menu offers none of
+  // the requests which need Write (Delete, Commit Sync), as a
+  // resource's own page shows neither button then.
+  const writeDisabled =
+    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
+  const offered = writeDisabled
+    ? executions.filter(
+        ([request]) => batchPermissionNeeded(request) !== "Write",
+      )
+    : executions;
+
+  // Nothing left to offer (the Sync menu always has its Refresh).
+  if (writeDisabled && !offered.length && type !== "ResourceSync") {
+    return null;
+  }
 
   return (
     <>
       <BatchExecutionsDropdownMenu
         type={type}
-        executions={executions}
+        executions={offered}
+        canDelete={!writeDisabled}
         onSelect={setExecution}
         disabled={!selected.length}
       />
@@ -57,12 +80,14 @@ export default function BatchExecutions<T extends Request>({
 function BatchExecutionsDropdownMenu<T extends Request>({
   type,
   executions,
+  canDelete,
   onSelect,
   disabled,
 }: {
   type: UsableResource;
   executions: [T, FC<{ size?: string | number }>][];
-  onSelect: (item: T) => void;
+  canDelete: boolean;
+  onSelect: (item: Request) => void;
   disabled: boolean;
 }) {
   const width = useMatches({
@@ -85,7 +110,7 @@ function BatchExecutionsDropdownMenu<T extends Request>({
         <Stack gap="xs" p="sm">
           {type === "ResourceSync" && (
             <Menu.Item
-              onClick={() => onSelect("RefreshResourceSyncPending" as any)}
+              onClick={() => onSelect("RefreshResourceSyncPending")}
               renderRoot={(props) => <Button fullWidth {...props} />}
             >
               Refresh
@@ -105,22 +130,26 @@ function BatchExecutionsDropdownMenu<T extends Request>({
             </Menu.Item>
           ))}
 
-          <Divider />
+          {canDelete && (
+            <>
+              <Divider />
 
-          <Menu.Item
-            onClick={() => onSelect(`Delete${type}` as any)}
-            renderRoot={(props) => (
-              <Button
-                variant="filled"
-                color="red"
-                leftSection={<ICONS.Delete size="1rem" />}
-                fullWidth
-                {...props}
-              />
-            )}
-          >
-            Delete
-          </Menu.Item>
+              <Menu.Item
+                onClick={() => onSelect(`Delete${type}`)}
+                renderRoot={(props) => (
+                  <Button
+                    variant="filled"
+                    color="red"
+                    leftSection={<ICONS.Delete size="1rem" />}
+                    fullWidth
+                    {...props}
+                  />
+                )}
+              >
+                Delete
+              </Menu.Item>
+            </>
+          )}
         </Stack>
       </Menu.Dropdown>
     </Menu>
@@ -131,7 +160,7 @@ function BatchExecutionsModal({
   type,
   execution,
   icon: Icon,
-  onClose: _onClose,
+  onClose,
 }: {
   type: UsableResource;
   execution: Request | undefined;
@@ -139,109 +168,100 @@ function BatchExecutionsModal({
   onClose: () => void;
 }) {
   const [selected, setSelected] = useSelectedResources(type);
-  const [input, setInput] = useState("");
-  const onClose = () => {
-    setInput("");
-    _onClose();
-  };
-
-  const { mutate: execute, isPending: executePending } = useExecute(
+  const inv = useInvalidate();
+  const { mutateAsync: execute } = useExecute(
     execution as Types.ExecuteRequest["type"],
-    {
-      onSuccess: onClose,
-    },
   );
-  const { mutate: write, isPending: writePending } = useWrite(
+  const { mutateAsync: write } = useWrite(
     execution as Types.WriteRequest["type"],
-    {
-      onSuccess: onClose,
-    },
   );
+  // What Core would refuse, told before the requests are sent.
+  const preview = useBatchPreview(type, execution, selected);
 
   if (!execution) return;
 
   const formatted = fmtUpperCamelcase(
     execution.replaceAll("Batch", "").replaceAll(type, ""),
   );
-  const isPending = executePending || writePending;
+  const isDelete = execution.startsWith("Delete");
+  const harmless =
+    execution.startsWith("Refresh") || execution.startsWith("Check");
+
+  const run = (resource: string) => {
+    if (isDelete) {
+      return write({ id: resource });
+    } else if (
+      harmless ||
+      // A write request, Core's execute api doesn't take it.
+      execution === "CommitSync"
+    ) {
+      return write({ [usableResourceExecuteKey(type)]: resource });
+    } else {
+      return execute({ [usableResourceExecuteKey(type)]: resource });
+    }
+  };
+
+  // Also offered when every selected one is refused: a resource deleted
+  // or renamed since it was selected has no row left in the table to
+  // untick it with, so this is the one way to drop it. With nothing left
+  // to run on, the dialog closes.
+  const deselectRefused = () => {
+    const rest = selected.filter((name) => !preview.refused.includes(name));
+    setSelected(rest);
+    if (!rest.length) onClose();
+  };
 
   return (
-    <Modal
+    <BatchConfirmModal
       opened={!!execution}
-      onClose={() => onClose()}
-      title={<Text size="lg">Group Execute - {formatted}</Text>}
-      size="lg"
+      onClose={onClose}
+      action={formatted}
+      icon={<Icon size="1rem" />}
+      items={selected.map((resource) => (
+        <List.Item key={resource}>
+          {resource}
+          {preview.lines[resource]}
+        </List.Item>
+      ))}
+      requireText={!harmless}
+      disabled={preview.blocked}
+      onConfirm={async () => {
+        const results = await Promise.allSettled(selected.map(run));
+        const failed = batchFailed(selected, results);
+        if (failed.length) {
+          // Each failed request showed Core's error, without the
+          // resource it was about.
+          notifications.show({
+            title: `${formatted} failed on ${failed.length} of ${selected.length}`,
+            message: failed.join(", "),
+            color: "red",
+          });
+        }
+        if (isDelete) {
+          // The deleted ones are gone, the others stay selected (every
+          // one was deselected, also when its delete failed).
+          setSelected(failed);
+        } else if (harmless) {
+          // Refresh / Check write no Update, so nothing comes in over
+          // the websocket for them: the table (and the Run Sync
+          // preview) kept the state of before until its next poll. Each
+          // one's own button re-queries the same way.
+          inv([`List${type}s`], [`ListFull${type}s`]);
+        }
+      }}
     >
-      <Stack>
-        <Box bg="accent.1" p="md">
-          <List>
-            {selected.map((resource) => (
-              <List.Item key={resource}>{resource}</List.Item>
-            ))}
-          </List>
-        </Box>
-
-        {!execution.startsWith("Refresh") && !execution.startsWith("Check") && (
-          <>
-            <Text
-              onClick={() => {
-                navigator.clipboard.writeText(formatted);
-                sendCopyNotification();
-              }}
-              style={{ cursor: "pointer" }}
-            >
-              Please enter <b>{formatted}</b> below to confirm this action.
-              {(location.origin.startsWith("https") ||
-                // For dev
-                location.origin.startsWith("http://localhost:")) && (
-                <Text fz="sm" c="dimmed">
-                  You may click the text in bold to copy it
-                </Text>
-              )}
-            </Text>
-
-            <TextInput
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              error={input === formatted ? undefined : "Does not match"}
-            />
-          </>
-        )}
-
-        <Group justify="end">
-          <Button
-            leftSection={
-              isPending ? <Loader size="1rem" /> : <Icon size="1rem" />
-            }
-            onClick={() => {
-              for (const resource of selected) {
-                if (execution.startsWith("Delete")) {
-                  write({ id: resource } as any);
-                } else if (
-                  execution.startsWith("Refresh") ||
-                  execution.startsWith("Check")
-                ) {
-                  write({ [usableResourceExecuteKey(type)]: resource } as any);
-                } else {
-                  execute({
-                    [usableResourceExecuteKey(type)]: resource,
-                  } as any);
-                }
-              }
-              if (execution.startsWith("Delete")) {
-                setSelected([]);
-              }
-            }}
-            disabled={
-              execution.startsWith("Refresh") || execution.startsWith("Check")
-                ? false
-                : input !== formatted
-            }
-          >
-            {formatted}
+      {!!preview.refused.length && (
+        <Group gap="sm" wrap="nowrap" align="start">
+          <Text c="red" flex={1}>
+            {preview.refused.length === selected.length
+              ? "This can't run on any of the selected."
+              : `Deselect ${preview.refused.join(", ")} to continue with the others.`}
+          </Text>
+          <Button size="compact-sm" onClick={deselectRefused}>
+            Deselect
           </Button>
         </Group>
-      </Stack>
-    </Modal>
+      )}
+    </BatchConfirmModal>
   );
 }

@@ -71,14 +71,14 @@ export default function Schedules() {
       description="See an overview of your scheduled Actions and Procedures."
     >
       <Stack>
-        <Group justify="end">
+        <Group w={{ base: "100%", xs: "fit-content" }}>
+          <SearchInput value={search} onSearch={setSearch} />
+          <TagsFilter />
           <ListPagination
             page={page}
             setPage={setPage}
             count={schedules.length}
           />
-          <TagsFilter />
-          <SearchInput value={search} onSearch={setSearch} />
         </Group>
 
         <DataTable

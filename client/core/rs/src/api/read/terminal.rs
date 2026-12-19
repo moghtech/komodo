@@ -18,7 +18,7 @@ use super::KomodoReadRequest;
   description = "List Terminals.",
   request_body(content = ListTerminals),
   responses(
-    (status = 200, description = "The list of terminals", body = ListTerminalsResponse),
+    (status = 200, description = "The list of terminals", body = [Terminal]),
   ),
 )]
 pub fn list_terminals() {}
@@ -50,7 +50,7 @@ pub struct ListTerminals {
 
   /// Set the limit for number of terminals per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///

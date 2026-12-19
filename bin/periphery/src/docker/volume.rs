@@ -3,7 +3,7 @@ use komodo_client::entities::docker::{
   Topology, container::ContainerListItem, volume::*,
 };
 
-use crate::docker::DockerClient;
+use crate::docker::{DockerClient, url_path_name};
 
 impl DockerClient {
   pub async fn list_volumes(
@@ -58,7 +58,10 @@ impl DockerClient {
     &self,
     volume_name: &str,
   ) -> anyhow::Result<Volume> {
-    let volume = self.docker.inspect_volume(volume_name).await?;
+    let volume = self
+      .docker
+      .inspect_volume(url_path_name("volume", volume_name)?)
+      .await?;
     Ok(Volume {
       name: volume.name,
       driver: volume.driver,

@@ -36,7 +36,15 @@ pub struct CreateServer {
   /// Optional partial config to initialize the server with.
   #[serde(default)]
   pub config: _PartialServerConfig,
-  /// Initial public key to assign to Server.
+  /// Initial public key to assign to Server. A key another Server
+  /// has already is refused (`409`): a Periphery is the identity of
+  /// one Server. Without one, the key of the Server's first login is
+  /// pinned.
+  ///
+  /// Given as Periphery logs it at startup, `<public key>` or
+  /// `<public key>.<fingerprint>`: with the fingerprint of its
+  /// post-quantum key, the Server's logins have to prove both from
+  /// the first one.
   pub public_key: Option<String>,
 }
 
@@ -55,7 +63,10 @@ pub struct CreateServer {
 pub fn copy_server() {}
 
 /// Creates a new server with given `name` and the configuration
-/// of the server at the given `id`. Response: [Server].
+/// of the server at the given `id`. The `address` is copied only for
+/// a user with Write on the source, otherwise the copy has none (an
+/// inbound Server). The Periphery public key is never copied.
+/// Response: [Server].
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -67,7 +78,9 @@ pub struct CopyServer {
   pub name: String,
   /// The id of the server to copy.
   pub id: String,
-  /// Initial public key to assign to Server.
+  /// Initial public key to assign to Server, as
+  /// [CreateServer]'s. A key another Server has already is refused
+  /// (`409`).
   pub public_key: Option<String>,
 }
 
@@ -207,7 +220,28 @@ pub struct CreateNetwork {
 )]
 pub fn update_server_public_key() {}
 
-/// Updates the Server with an explicit Public Key.
+/// Updates the Server with an explicit Public Key. A key another
+/// Server has already (as its key, or the next key of its rotation)
+/// is refused (`409`): a Periphery is the identity of one Server. The
+/// other Server is named only to a user who can read it.
+///
+/// A key given with a fingerprint (`<public key>.<fingerprint>`)
+/// pins that post-quantum key with it, in place of the one pinned
+/// before. One which the Core config's `periphery_public_keys` give
+/// with other fingerprints is refused (`400`).
+///
+/// A key the Server has, given alone, keeps the post-quantum key
+/// pinned with it: only `remove_post_quantum` removes it, and the
+/// next one the Periphery proves is pinned then. Any other key given
+/// alone replaces the Server's key and its post-quantum key. So
+/// saving the Server's `attempted_public_key` accepts a Periphery
+/// which was refused for its post-quantum key, with
+/// `remove_post_quantum` when it proved none (eg. its key file
+/// replaced by one from before v2.4).
+///
+/// The Update tells what became of the post-quantum key. A
+/// connection of the Server which logged in with a key it no longer
+/// accepts is closed.
 /// Response: [Update]
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
@@ -218,8 +252,15 @@ pub fn update_server_public_key() {}
 pub struct UpdateServerPublicKey {
   /// Server Id or name
   pub server: String,
-  /// Spki base64 public key
+  /// Spki base64 public key (or pem), alone or followed by a `.`
+  /// and the fingerprint of the post-quantum key: as Periphery logs
+  /// it at startup, and as the Server shows its keys.
   pub public_key: String,
+  /// Remove the post-quantum key pinned with `public_key`, when the
+  /// key is given without a fingerprint. Without this it is kept, so
+  /// saving a key again never removes it unnoticed.
+  #[serde(default)]
+  pub remove_post_quantum: bool,
 }
 
 //

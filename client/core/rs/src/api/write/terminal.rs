@@ -141,5 +141,9 @@ pub fn batch_delete_all_terminals() {}
 pub struct BatchDeleteAllTerminals {
   /// Optional structured query to filter servers.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::server::ServerQuerySchema)
+  )]
   pub query: ServerQuery,
 }

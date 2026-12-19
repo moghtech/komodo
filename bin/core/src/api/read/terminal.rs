@@ -1,9 +1,7 @@
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 use anyhow::Context as _;
-use futures_util::{
-  FutureExt, StreamExt as _, stream::FuturesUnordered,
-};
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use komodo_client::{
   api::read::{ListTerminals, ListTerminalsResponse},
   entities::{
@@ -15,13 +13,16 @@ use komodo_client::{
     user::User,
   },
 };
-use mogh_error::AddStatusCode;
 use mogh_resolver::Resolve;
-use reqwest::StatusCode;
 
 use crate::{
-  helpers::periphery_client, permission::get_check_permissions,
+  helpers::{
+    all_resources::AllResourcesById, reachable_periphery_client,
+    terminal::terminal_host,
+  },
+  permission::cached_resources_for_user,
   resource,
+  state::all_resources_cache,
 };
 
 use super::{ReadArgs, list_limit};
@@ -37,54 +38,12 @@ impl Resolve<ReadArgs> for ListTerminals {
       None => {
         list_all_terminals_for_user(user, self.use_names).await?
       }
-      Some(target) => match &target {
-        TerminalTarget::Server { server } => {
-          let server = server
-            .as_ref()
-            .context("Must provide 'target.params.server'")
-            .status_code(StatusCode::BAD_REQUEST)?;
-          let server = get_check_permissions::<Server>(
-            server,
-            user,
-            PermissionLevel::Read.terminal(),
-          )
-          .await?;
-          list_terminals_on_server(&server, Some(target)).await?
-        }
-        TerminalTarget::Container { server, .. } => {
-          let server = get_check_permissions::<Server>(
-            server,
-            user,
-            PermissionLevel::Read.terminal(),
-          )
-          .await?;
-          list_terminals_on_server(&server, Some(target)).await?
-        }
-        TerminalTarget::Stack { stack, .. } => {
-          let server = get_check_permissions::<Stack>(
-            stack,
-            user,
-            PermissionLevel::Read.terminal(),
-          )
-          .await?
-          .config
-          .server_id;
-          let server = resource::get::<Server>(&server).await?;
-          list_terminals_on_server(&server, Some(target)).await?
-        }
-        TerminalTarget::Deployment { deployment } => {
-          let server = get_check_permissions::<Deployment>(
-            deployment,
-            user,
-            PermissionLevel::Read.terminal(),
-          )
-          .await?
-          .config
-          .server_id;
-          let server = resource::get::<Server>(&server).await?;
-          list_terminals_on_server(&server, Some(target)).await?
-        }
-      },
+      Some(target) => {
+        // The target by the ids, as Periphery keys the terminals,
+        // whatever the request named.
+        let (target, server) = terminal_host(target, user).await?;
+        list_terminals_on_server(&server, Some(target)).await?
+      }
     };
 
     // The terminals come from Periphery agents rather than the db,
@@ -141,72 +100,42 @@ impl Resolve<ReadArgs> for ListTerminals {
   }
 }
 
+/// The terminals of every Server, Stack and Deployment the user can
+/// use the terminals of. Polled (eg. every 15 s while the omni search
+/// is open), so the resources come from the all resources cache, not
+/// their collections: only their names, hosts and permissions are
+/// needed, which every resource write reloads.
 async fn list_all_terminals_for_user(
   user: &User,
   use_names: bool,
 ) -> mogh_error::Result<Vec<Terminal>> {
-  let (mut servers, stacks, deployments) = tokio::try_join!(
-    resource::list_full_for_user::<Server>(
-      Default::default(),
-      None,
-      None,
+  let all = all_resources_cache().load_full();
+  let (servers, stacks, deployments) = tokio::try_join!(
+    cached_resources_for_user::<Server>(
+      &all,
       user,
       PermissionLevel::Read.terminal(),
-      &[]
-    )
-    .map(|res| res.map(|servers| servers
-      .into_iter()
-      // true denotes user actually has permission on this Server.
-      .map(|server| (server, true))
-      .collect::<Vec<_>>())),
-    resource::list_full_for_user::<Stack>(
-      Default::default(),
-      None,
-      None,
-      user,
-      PermissionLevel::Read.terminal(),
-      &[]
     ),
-    resource::list_full_for_user::<Deployment>(
-      Default::default(),
-      None,
-      None,
+    cached_resources_for_user::<Stack>(
+      &all,
       user,
       PermissionLevel::Read.terminal(),
-      &[]
+    ),
+    cached_resources_for_user::<Deployment>(
+      &all,
+      user,
+      PermissionLevel::Read.terminal(),
     ),
   )?;
-
-  // Ensure any missing servers are present to query
-  for stack in &stacks {
-    if !stack.config.server_id.is_empty()
-      && !servers
-        .iter()
-        .any(|(server, _)| server.id == stack.config.server_id)
-    {
-      let server =
-        resource::get::<Server>(&stack.config.server_id).await?;
-      servers.push((server, false));
-    }
-  }
-  for deployment in &deployments {
-    if !deployment.config.server_id.is_empty()
-      && !servers
-        .iter()
-        .any(|(server, _)| server.id == deployment.config.server_id)
-    {
-      let server =
-        resource::get::<Server>(&deployment.config.server_id).await?;
-      servers.push((server, false));
-    }
-  }
+  let servers =
+    terminal_servers(&all, servers, &stacks, &deployments).await?;
 
   let terminals = servers
     .into_iter()
     .map(|(server, server_permission)| async move {
       (
         list_terminals_on_server(&server, None).await,
-        (server.id, server.name, server_permission),
+        (server.id.clone(), server.name.clone(), server_permission),
       )
     })
     .collect::<FuturesUnordered<_>>()
@@ -289,11 +218,49 @@ async fn list_all_terminals_for_user(
   Ok(terminals)
 }
 
+/// The Servers to list the terminals of: those the user can use the
+/// terminals of (`true`), and the Servers of the Stacks / Deployments
+/// they can (`false`: the Server's own terminals stay hidden). Stacks /
+/// Deployments in Swarm mode have no container terminals.
+async fn terminal_servers<'a>(
+  all: &'a AllResourcesById,
+  servers: Vec<&'a Server>,
+  stacks: &[&Stack],
+  deployments: &[&Deployment],
+) -> anyhow::Result<Vec<(Cow<'a, Server>, bool)>> {
+  let mut servers = servers
+    .into_iter()
+    .map(|server| (Cow::Borrowed(server), true))
+    .collect::<Vec<_>>();
+  let hosts = stacks
+    .iter()
+    .map(|stack| (&stack.config.swarm_id, &stack.config.server_id))
+    .chain(deployments.iter().map(|deployment| {
+      (&deployment.config.swarm_id, &deployment.config.server_id)
+    }));
+  for (swarm_id, server_id) in hosts {
+    if swarm_id.is_empty()
+      && !server_id.is_empty()
+      && !servers.iter().any(|(server, _)| &server.id == server_id)
+    {
+      let server = match all.servers.get(server_id) {
+        Some(server) => Cow::Borrowed(server),
+        // Not in the cache yet (created meanwhile).
+        None => {
+          Cow::Owned(resource::get_stored::<Server>(server_id).await?)
+        }
+      };
+      servers.push((server, false));
+    }
+  }
+  Ok(servers)
+}
+
 async fn list_terminals_on_server(
   server: &Server,
   target: Option<TerminalTarget>,
 ) -> mogh_error::Result<Vec<Terminal>> {
-  periphery_client(server)
+  reachable_periphery_client(server, "list terminals")
     .await?
     .request(periphery_client::api::terminal::ListTerminals {
       target,
@@ -306,4 +273,75 @@ async fn list_terminals_on_server(
       )
     })
     .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::HashMap;
+
+  use komodo_client::entities::{
+    deployment::DeploymentConfig, stack::StackConfig,
+  };
+
+  use super::*;
+
+  /// The Servers of the user's Stacks / Deployments are asked too
+  /// (their own terminals hidden), each once, from the cache.
+  #[tokio::test]
+  async fn the_servers_of_stacks_and_deployments_are_asked_too() {
+    let server = |id: &str| Server {
+      id: id.to_string(),
+      name: format!("{id}-name"),
+      ..Default::default()
+    };
+    let all = AllResourcesById {
+      servers: HashMap::from(
+        ["usable", "stack-host", "deployment-host"]
+          .map(|id| (id.to_string(), server(id))),
+      ),
+      ..Default::default()
+    };
+    let stack = |swarm_id: &str, server_id: &str| Stack {
+      config: StackConfig {
+        swarm_id: swarm_id.to_string(),
+        server_id: server_id.to_string(),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let deployment = Deployment {
+      config: DeploymentConfig {
+        server_id: String::from("deployment-host"),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let stacks = [
+      stack("", "stack-host"),
+      stack("", "stack-host"),
+      stack("", "usable"),
+      // Swarm mode: no container terminals.
+      stack("swarm", "unknown"),
+      stack("", ""),
+    ];
+    let servers = terminal_servers(
+      &all,
+      vec![&all.servers["usable"]],
+      &stacks.iter().collect::<Vec<_>>(),
+      &[&deployment],
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(server, permission)| (server.id.clone(), permission))
+    .collect::<Vec<_>>();
+    assert_eq!(
+      servers,
+      [
+        (String::from("usable"), true),
+        (String::from("stack-host"), false),
+        (String::from("deployment-host"), false),
+      ]
+    );
+  }
 }

@@ -1,18 +1,21 @@
 [package]
 name = "update_logger"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-homepage.workspace = true
-repository.workspace = true
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/moghtech/komodo"
+homepage = "https://komo.do"
+publish = false
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+# A template built on its own, not a member of the repo's workspace
+# (see the Dockerfile).
+[workspace]
 
 [dependencies]
 # local
-komodo_client.workspace = true
-mogh_logger.workspace = true
+komodo_client = { path = "../../client/core/rs" }
+mogh_logger = "2.1.0"
 # external
-tokio.workspace = true
-tracing.workspace = true
-anyhow.workspace = true
+tokio = { version = "1.53.1", features = ["full"] }
+tracing = "0.1.44"
+anyhow = "1.0.104"

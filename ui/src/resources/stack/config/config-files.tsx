@@ -1,4 +1,5 @@
 import { ICONS } from "@/lib/icons";
+import { multiSelectStyles } from "@/lib/utils";
 import { ConfigItem } from "mogh_ui";
 import {
   ActionIcon,
@@ -10,23 +11,22 @@ import {
   TextInput,
 } from "@mantine/core";
 import { Types } from "komodo_client";
-import { useStack } from "..";
 
 export interface StackConfigFilesProps {
-  id: string;
+  /** The names of the Stack's services, to pick the ones a file is for. */
+  services: string[];
   value: Types.StackFileDependency[] | undefined;
   set: (value: Partial<Types.StackConfig>) => void;
   disabled: boolean;
 }
 
 export default function StackConfigFiles({
-  id,
+  services: allServices,
   value,
   set,
   disabled,
 }: StackConfigFilesProps) {
   const values = value ?? [];
-  const allServices = useStack(id)?.info.services.map((s) => s.service) ?? [];
   return (
     <ConfigItem>
       {!disabled && (
@@ -69,6 +69,7 @@ export default function StackConfigFiles({
                   disabled={disabled}
                   rightSection={
                     <ActionIcon
+                      aria-label="Remove config file"
                       color="red"
                       onClick={() =>
                         set({
@@ -101,6 +102,8 @@ export default function StackConfigFiles({
                       });
                     }}
                     disabled={disabled}
+                    maw={{ base: "100%", xs: 400 }}
+                    styles={multiSelectStyles()}
                     searchable
                     clearable
                   />

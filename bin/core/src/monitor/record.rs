@@ -1,13 +1,21 @@
+use std::collections::HashSet;
+
 use komodo_client::entities::stats::{
   SystemStatsRecord, TotalDiskUsage, sum_disk_usage,
 };
 
 use crate::state::{db_client, server_status_cache};
 
-pub async fn record_server_stats(ts: i64) {
+/// Records the stats of the Servers refreshed this tick. A Server
+/// still refreshing has the stats of an earlier tick cached.
+pub async fn record_server_stats(
+  ts: i64,
+  refreshed: &HashSet<String>,
+) {
   let status = server_status_cache().get_values().await;
   let records = status
     .into_iter()
+    .filter(|status| refreshed.contains(&status.id))
     .filter_map(|status| {
       let stats = status.system_stats.as_ref()?;
 

@@ -4,10 +4,11 @@ import { ConfirmButton } from "mogh_ui";
 import { ConfirmModal } from "mogh_ui";
 import { DataTable, DataTableFeatures } from "mogh_ui";
 import { StatusBadge } from "mogh_ui";
-import { Badge, BoxProps } from "@mantine/core";
+import { BoxProps, Text } from "@mantine/core";
 import { ColumnDef } from "@tanstack/react-table";
 import { Types } from "komodo_client";
 import { useNavigate } from "react-router-dom";
+import UserTypeBadge from "./user-type-badge";
 
 export interface UserTableProps extends BoxProps {
   users: Types.User[];
@@ -36,7 +37,7 @@ export default function UserTable({
     {
       header: "Type",
       accessorKey: "config.type",
-      cell: ({ row }) => <Badge>{row.original.config.type}</Badge>,
+      cell: ({ row }) => <UserTypeBadge config={row.original.config} />,
     },
     {
       header: "Level",
@@ -59,19 +60,26 @@ export default function UserTable({
   if (onUserRemove) {
     columns.push({
       header: "Remove",
-      cell: ({ row }) => (
-        <ConfirmButton
-          variant="filled"
-          color="red"
-          icon={<ICONS.Remove size="1rem" />}
-          onClick={(e) => {
-            e.stopPropagation();
-            onUserRemove(row.original._id?.$oid!);
-          }}
-        >
-          Remove
-        </ConfirmButton>
-      ),
+      cell: ({ row }) =>
+        row.original.config.type === "Workload" ? (
+          // The groups of a workload user are defined by its rule.
+          <Text c="dimmed" size="sm">
+            Set by rule
+          </Text>
+        ) : (
+          <ConfirmButton
+            variant="filled"
+            color="red"
+            icon={<ICONS.Remove size="1rem" />}
+            onClick={(e) => {
+              e.stopPropagation();
+              const userId = row.original._id?.$oid;
+              if (userId) onUserRemove(userId);
+            }}
+          >
+            Remove
+          </ConfirmButton>
+        ),
     });
   }
 
@@ -82,7 +90,11 @@ export default function UserTable({
         <ConfirmModal
           icon={<ICONS.Delete size="1rem" />}
           confirmText={row.original.username}
-          onConfirm={() => onUserDelete(row.original._id?.$oid!)}
+          onConfirm={async () => {
+            // Without an id the modal is disabled, see below.
+            const userId = row.original._id?.$oid;
+            if (userId) await onUserDelete(userId);
+          }}
           disabled={
             row.original._id?.$oid
               ? (userDeleteDisabled?.(row.original._id.$oid) ?? true)

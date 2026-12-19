@@ -18,7 +18,7 @@ use super::KomodoReadRequest;
 #[utoipa::path(
   post,
   path = "/GetResourceSync",
-  description = "Get a specific sync.",
+  description = "Get a specific sync. The cached sync files on `info` need Write (or Inspect: masked), empty otherwise.",
   request_body(content = GetResourceSync),
   responses(
     (status = 200, description = "The resource sync", body = crate::entities::sync::ResourceSyncSchema),
@@ -27,6 +27,13 @@ use super::KomodoReadRequest;
 pub fn get_resource_sync() {}
 
 /// Get a specific sync. Response: [ResourceSync].
+///
+/// The cached sync files on `info` (`remote_contents`,
+/// `remote_errors`) are a permission outcome: as they are for admins
+/// and users with Write on the Sync, masked for users with only the
+/// Inspect permission (secret values as `[REDACTED]`, so not to be
+/// written back as they are), and empty for everyone else. The
+/// pending changes are masked the same way without Write.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -51,7 +58,7 @@ pub type GetResourceSyncResponse = ResourceSync;
   description = "List syncs matching optional query.",
   request_body(content = ListResourceSyncs),
   responses(
-    (status = 200, description = "The list of resource syncs", body = ListResourceSyncsResponse),
+    (status = 200, description = "The list of resource syncs", body = [crate::entities::sync::ResourceSyncListItemSchema]),
   ),
 )]
 pub fn list_resource_syncs() {}
@@ -66,6 +73,10 @@ pub fn list_resource_syncs() {}
 pub struct ListResourceSyncs {
   /// optional structured query to filter syncs.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::sync::ResourceSyncQuerySchema)
+  )]
   pub query: ResourceSyncQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -75,7 +86,7 @@ pub struct ListResourceSyncs {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -103,15 +114,18 @@ pub type ListResourceSyncsResponse = Vec<ResourceSyncListItem>;
 #[utoipa::path(
   post,
   path = "/ListFullResourceSyncs",
-  description = "List syncs matching optional query.",
+  description = "List syncs matching optional query. The cached sync files on `info` need Write (or Inspect: masked), empty otherwise.",
   request_body(content = ListFullResourceSyncs),
   responses(
-    (status = 200, description = "The list of resource syncs", body = ListFullResourceSyncsResponse),
+    (status = 200, description = "The list of resource syncs", body = [crate::entities::sync::ResourceSyncSchema]),
   ),
 )]
 pub fn list_full_resource_syncs() {}
 
 /// List syncs matching optional query. Response: [ListFullResourceSyncsResponse].
+///
+/// As [GetResourceSync], each one's cached sync files on `info`
+/// depend on the user's permission on it.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -121,6 +135,10 @@ pub fn list_full_resource_syncs() {}
 pub struct ListFullResourceSyncs {
   /// optional structured query to filter syncs.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::sync::ResourceSyncQuerySchema)
+  )]
   pub query: ResourceSyncQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -130,7 +148,7 @@ pub struct ListFullResourceSyncs {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///

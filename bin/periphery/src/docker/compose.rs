@@ -15,6 +15,19 @@ pub fn docker_compose() -> &'static str {
   }
 }
 
+/// The `compose pull` flag to skip services with a `build` section, which
+/// would otherwise fail the whole pull for a locally built image.
+///
+/// Empty for the legacy `docker-compose` (Compose v1) CLI, which does not
+/// have the flag and would reject the command outright.
+pub fn ignore_buildable() -> &'static str {
+  if periphery_config().legacy_compose_cli {
+    ""
+  } else {
+    " --ignore-buildable"
+  }
+}
+
 pub async fn list_compose_projects()
 -> anyhow::Result<Vec<ComposeProject>> {
   let docker_compose = docker_compose();
@@ -70,6 +83,12 @@ pub struct DockerComposeLsItem {
   pub config_files: String,
 }
 
+/// One entry per compose service, named as compose names it, like
+/// Core's own parsing of the compose files. A service with
+/// `deploy.replicas` runs `{project}-{service}-{i}` containers, which
+/// Core matches to the service by its container name prefix: they
+/// aren't separate services, and compose doesn't know them by
+/// `{service}-{i}` (per service restart, logs, image update checks).
 pub fn parse_compose_services(
   raw_config: &str,
   project_name: &str,
@@ -82,39 +101,53 @@ pub fn parse_compose_services(
     service_name,
     ComposeService {
       container_name,
-      deploy,
       image,
+      ..
     },
   ) in compose.services
   {
-    let image = image.unwrap_or_default();
-    match deploy {
-      Some(ComposeServiceDeploy {
-        replicas: Some(replicas),
-      }) if replicas > 1 => {
-        for i in 1..1 + replicas {
-          services.push(StackServiceNames {
-            container_name: format!(
-              "{project_name}-{service_name}-{i}"
-            ),
-            service_name: format!("{service_name}-{i}"),
-            image: image.clone(),
-            image_digest: None,
-          });
-        }
-      }
-      _ => {
-        services.push(StackServiceNames {
-          container_name: container_name.unwrap_or_else(|| {
-            format!("{project_name}-{service_name}")
-          }),
-          service_name,
-          image,
-          image_digest: None,
-        });
-      }
-    }
+    services.push(StackServiceNames {
+      container_name: container_name
+        .unwrap_or_else(|| format!("{project_name}-{service_name}")),
+      service_name,
+      image: image.unwrap_or_default(),
+      image_digest: None,
+    });
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn replicated_services_are_one_service() {
+    let mut services = Vec::new();
+    parse_compose_services(
+      "services:\n  web:\n    image: nginx:1.27\n    deploy:\n      replicas: 3\n  db:\n    image: postgres:17\n    container_name: my-db\n",
+      "app",
+      &mut services,
+    )
+    .unwrap();
+    services.sort_by(|a, b| a.service_name.cmp(&b.service_name));
+    let names = services
+      .iter()
+      .map(|s| {
+        (
+          s.service_name.as_str(),
+          s.container_name.as_str(),
+          s.image.as_str(),
+        )
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      names,
+      [
+        ("db", "my-db", "postgres:17"),
+        ("web", "app-web", "nginx:1.27"),
+      ]
+    );
+  }
 }

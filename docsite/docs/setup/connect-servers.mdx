@@ -33,7 +33,7 @@ curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-p
   | python3 - \
   --core-address="https://<core-address>" \
   --connect-as="$(hostname)" \
-  --onboarding-key="O-..."
+  --onboarding-key="<onboarding-key>"
 ```
 
 #### User install
@@ -45,13 +45,34 @@ curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-p
   | python3 - --user \
   --core-address="https://<core-address>" \
   --connect-as="$(hostname)" \
-  --onboarding-key="O-..."
+  --onboarding-key="<onboarding-key>"
 ```
+
+You can also give the onboarding key in the `PERIPHERY_ONBOARDING_KEY` environment variable, or in a file with `--onboarding-key-file`. Then the key does not stay in the shell history.
+
+#### Inbound install
+
+Without `--core-address`, Periphery accepts inbound connections from Komodo Core on port `8120` instead, and you add the Server in Komodo with the address `https://<host>:8120`. At the first connection, Core saves the public key of this Periphery for the Server and after that, accepts only this key. Configure Periphery with Komodo Core's public key, which is on the Komodo **Settings** page, so Periphery only accepts connections from that Core:
+
+```bash
+curl -sSL https://raw.githubusercontent.com/moghtech/komodo/main/scripts/setup-periphery.py \
+  | python3 - \
+  --core-public-keys="<core-public-key>"
+```
+
+The script writes the key to `${root_directory}/keys/core.pub` so it works with the built-in key rotation. If the file already holds another key, the script stops and changes nothing. On an install which has the key in `core_public_keys` of its config, a run with `--core-public-keys` will move it to this file.
+
+From v2.4, the Settings page shows the key as `<public key>.<fingerprint>`. Give the full value to the script. Periphery then accepts Core only with its [post-quantum key](#post-quantum-authentication), from the first connection. The script writes the value to `${root_directory}/keys/core.pq`.
+
+Without `--core-public-keys`, Periphery trusts the first Core which connects, and pins its key (see [Core's public key](#komodo-core-public-key)). Until the first Core has connected, anyone who can reach port `8120` could connect first, so let only the intended Komodo Core reach the port until then.
 
 #### Enable the Periphery service to start automatically after a reboot.
 
 ```bash
+## Root install
 sudo systemctl enable periphery
+## User install
+systemctl --user enable periphery
 ```
 
 :::warning Important
@@ -70,12 +91,17 @@ The configuration file location will depend on root vs system install:
 - Root install: `/etc/komodo/periphery.config.toml`
 - User install: `$HOME/.config/komodo/periphery.config.toml`
 
+The script writes it readable by its owner only, as it can hold the onboarding key and other secrets (and restricts a config file written by an earlier version of the script when run again).
+Once the Server shows up in Komodo, remove `onboarding_key` from the file: it isn't needed anymore, and it can onboard more Servers.
+
 The [full example configuration file is here](#configuration).
 
 You can find more information (and view the script) in the [script readme](https://github.com/moghtech/komodo/tree/main/scripts).
 
 :::info
 This script can be run multiple times without issue, and it won't change existing config after the first run. Just run it again after a Komodo version release, and it will update the periphery version.
+The new binary only replaces the installed one once it is fully downloaded and runs, so a failed download leaves Periphery as it was.
+Periphery restarts at the end. If the script runs in a Komodo terminal on that Server, the terminal closes then.
 :::
 
 :::tip
@@ -85,7 +111,12 @@ An example of such a setup can be found here: https://github.com/bpbradley/ansib
 
 ### Container
 
-You can use a docker compose file:
+Download `periphery.compose.yaml` and `periphery.env`,
+set `PERIPHERY_CORE_ADDRESS`, `PERIPHERY_CONNECT_AS` and `PERIPHERY_ONBOARDING_KEY` in `periphery.env`, then deploy:
+
+```bash
+docker compose -p periphery -f periphery.compose.yaml --env-file periphery.env up -d
+```
 
 ```mdx-code-block
 <RemoteCodeFile
@@ -93,7 +124,24 @@ You can use a docker compose file:
 	url="https://raw.githubusercontent.com/moghtech/komodo/main/compose/periphery.compose.yaml"
 	language="yaml"
 />
+<RemoteCodeFile
+	title="https://github.com/moghtech/komodo/blob/main/compose/periphery.env"
+	url="https://raw.githubusercontent.com/moghtech/komodo/main/compose/periphery.env"
+	language="bash"
+/>
 ```
+
+:::info
+The Periphery image defines a Docker healthcheck which reports `healthy` only while Periphery is connected to Core.
+See [Container Healthchecks](./advanced.mdx#container-healthchecks).
+:::
+
+:::note
+The Periphery image sets `PERIPHERY_CONFIG_PATHS=/config`, `PERIPHERY_PRIVATE_KEY=file:/config/keys/periphery.key`
+and `PERIPHERY_HEALTH_FILE=/tmp/periphery-healthy` in its environment. Environment variables override config files,
+so `private_key` and `health_file` in a mounted config file have no effect in the container.
+Set the variables on the container instead, eg. `PERIPHERY_PRIVATE_KEY_FILE` to use another key.
+:::
 
 ### Binary
 
@@ -137,7 +185,7 @@ command: periphery --config-path /path/in/container/to/periphery.config.base.tom
 
 ## Authentication and Key Rotation
 
-Core and Periphery authenticate using automatically generated public/private key pairs. No manual key management is required.
+Core and Periphery authenticate each other using automatically generated public/private key pairs.
 
 ### How it works
 
@@ -147,8 +195,100 @@ Core and Periphery authenticate using automatically generated public/private key
 3. All subsequent communication is authenticated by performing a
    [cryptographic handshake](https://noiseprotocol.org/noise.html#interactive-handshake-patterns-fundamental)
    and validating the transfered public key matches.
+4. The handshake also gives Core and Periphery a key for the connection. This key encrypts all messages after the handshake. Refer to [Connection encryption](#connection-encryption).
+5. From v2.4, each key pair also has a post-quantum key. Each side must also sign the handshake with this key. Refer to [Post-quantum authentication](#post-quantum-authentication).
 
-The onboarding key is no longer needed after the initial connection, and the Periphery private key never leaves the server.
+The onboarding key is no longer needed after the initial connection, and the Periphery private key never leaves the server. Remove it from the Periphery config once the Server is onboarded: onboarding keys are reusable.
+
+### Connection encryption
+
+From v2.4, Core and Periphery encrypt and authenticate each message after the handshake. They use a key that the handshake gives to both sides of the connection. Only the two sides that have the private keys of the handshake have this key. Each side also makes sure that the public key of the other side is correct. As a result, a middleman between Core and Periphery cannot read or change the messages.
+
+This includes the public key that Periphery sends when it onboards. This protection is also available without TLS:
+
+- By default, Core does not examine the certificate of a Periphery that it connects to, because Periphery makes a self-signed certificate. The `insecure_tls` setting of the Server controls this.
+- A `ws://` or `http://` address does not use TLS.
+
+This protection has one limit. Core or Periphery can accept a public key that it did not know before, for example the [first Core that a Periphery accepts](#komodo-core-public-key). The connection is then encrypted with the side that connected, but Komodo cannot make sure that this is the correct side.
+
+The handshake makes the connection key from X25519 and ML-KEM-768, a post-quantum algorithm. If an attacker records a connection and subsequently breaks X25519, the attacker cannot decrypt the connection. Core and Periphery also authenticate with a post-quantum key. Refer to [Post-quantum authentication](#post-quantum-authentication).
+
+:::warning
+Core and Periphery versions before v2.4 do not have this encryption. Komodo v2.4 connects to them with the handshake available to these versions. Then only TLS gives protection to the messages after the handshake. Komodo writes a warning to the log for each of these connections and for each such onboarding. Update Komodo Core plus Periphery on all Servers to encrypt their connections.
+:::
+
+### Post-quantum authentication
+
+The key pairs of Core and Periphery are X25519 keys. A sufficiently large quantum computer could calculate such a private key from its public key. An attacker could then connect as that Core or Periphery. To prevent this, from v2.4 each private key also contains a post-quantum key (ML-DSA-65). Each side signs the handshake with its post-quantum key, and the other side makes sure that the signature is correct. A login is then possible only with the two private keys.
+
+Komodo shows a public key together with the fingerprint of its post-quantum key, as `<public key>.<fingerprint>`. You can find this value in these locations:
+
+- The Komodo **Settings** page.
+- The startup logs of Core and Periphery (`Public Key: ...`).
+- The **Periphery Public Key** field of a Server.
+
+You can set a public key with or without the fingerprint:
+
+| Value                        | Accepted login                                                                                                                                                        |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<public key>.<fingerprint>` | Only a login with the two keys.                                                                                                                                       |
+| `<public key>`               | A login with only the X25519 key, until the other side signs with a post-quantum key. Komodo then keeps this post-quantum key, and each subsequent login must use it. |
+
+This applies to these settings:
+
+- On Periphery: `core_public_keys`, and `--core-public-keys` of the install script.
+- On Core: `periphery_public_keys`, and the public key of a Server.
+
+A Periphery before v2.4 cannot read a value with a fingerprint. In the `core_public_keys` of such a Periphery, set only `<public key>`.
+
+The `periphery_public_key` of a Builder is different. Core keeps keys only for Servers. For a Builder, Core uses only the value that you set. Without the fingerprint, Core continues to accept a login with only the X25519 key. With the fingerprint, Core accepts only a login with the two keys.
+
+A fingerprint in `periphery_public_keys` applies to each Periphery that connects with that public key. If a Server has a different fingerprint for the same public key, Core uses the fingerprint in `periphery_public_keys`.
+
+If `UpdateServerPublicKey` gets the public key of the Server without a fingerprint, Core keeps the post-quantum key of the Server. Set `remove_post_quantum` to remove it. The **Periphery Public Key** field sets `remove_post_quantum` when you remove the fingerprint and select **Save**.
+
+After the upgrade to v2.4, these steps occur:
+
+- At the first start, Core and Periphery add a post-quantum key to their private key file. The public key does not change.
+- At the first login between a Core and a Periphery on v2.4, each side keeps the post-quantum key of the other side. Core stores it on the database with the Server configuration, while Periphery keeps it in `${root_directory}/keys/core.pq` (`/etc/komodo/keys/core.pq` by default).
+- After that, the two sides reject a login with only the X25519 key, and a login with a different post-quantum key.
+
+:::warning
+Read [Downgrading](../releases/v2.4.0.md#downgrading) before you install a previous version. Core and Periphery before v2.4 cannot read a private key file that has a post-quantum key.
+:::
+
+#### When a login is refused for the post-quantum key
+
+Komodo rejects a login that has the correct X25519 key but not the post-quantum key that Komodo keeps for it. An attacker who calculated the private key from the public key can send such a login. The same result occurs when a private key does not have its post-quantum key. These are the possible causes:
+
+- A copy from before v2.4 replaced the private key. The next start adds a new post-quantum key, which has a different fingerprint. It does not add one to an inline key, or to a file that Core or Periphery cannot write. It also does not add one to a file in `/run/secrets/`.
+- Core or Periphery changed back to a version before v2.4.
+
+To correct this:
+
+- **Core refuses a Periphery**: The Server shows **Invalid Pubkey**, the same as for each other key that Core does not accept. Make sure that the key in the dialog is the key that this Periphery writes to the log at startup. Then confirm the key. Core then replaces the post-quantum key that it keeps with the key that the Periphery used. If the Periphery used no post-quantum key, Core removes it. For this, the dialog sets `remove_post_quantum`. If the error tells you that the fingerprint comes from `periphery_public_keys`, change the fingerprint in the Core config and restart Core.
+- **Periphery refuses Core**: The Server shows the connection error `Core proved the public key ..., which this Periphery trusts, but not the post-quantum key pinned with it`. On the Periphery host, remove the line of that Core key from `keys/core.pq`, and restart Periphery. Periphery then keeps the post-quantum key that Core uses at the next login. If the fingerprint is in `core_public_keys` or in the `core.pub` file, change or remove it there.
+
+If Komodo cannot read a fingerprint, it rejects each login with the key of that fingerprint. This continues until you correct the entry in `periphery_public_keys` or the line in `keys/core.pq`. Periphery does not start if it cannot read the `keys/core.pq` file, a value in `core_public_keys`, or the Core public key file.
+
+### Komodo Core public key
+
+Periphery checks Core's public key on every connection, in either direction, against `core_public_keys`.
+By default, that is the key in `${root_directory}/keys/core.pub`. The bundled compose files point Periphery at
+`/config/keys/core.pub` instead, in the `keys` volume Core writes its public key to.
+
+While that file doesn't exist, Periphery **trusts the first Core to log in**, and writes its public key there (and its [post-quantum key](#post-quantum-authentication) to `${root_directory}/keys/core.pq`). Cores with another key are refused from then on. If this file is empty or contains no public key, Periphery does not start. Put the public key of Core in the file, or remove the file. To trust another Core, put its public key in that file (or set `core_public_keys`), and restart Periphery. A Periphery which accepts inbound connections trusts the first Core only when `core_public_keys` is not set: a file set in `core_public_keys` must already exist and hold Core's public key before Periphery starts.
+
+`core_public_keys` set but empty (`PERIPHERY_CORE_PUBLIC_KEYS=`, eg. from an undefined compose variable, or
+`core_public_keys = ""`) stops Periphery at startup: remove it to use the default, or set Core's key.
+
+:::warning
+For a Periphery which accepts inbound connections (installed without `--core-address`, or an [AWS Builder](../build.md#aws-ec2-builder)),
+the first client to reach port `8120` is trusted as Core. Give the Core public key up front
+(`--core-public-keys` with the install script),
+or let only Core reach the port until it has connected.
+Core's public key is on the Komodo **Settings** page, and Core logs it on startup (`Public Key: ...`).
+:::
 
 ### Default key locations
 
@@ -158,16 +298,18 @@ The onboarding key is no longer needed after the initial connection, and the Per
 | Periphery | Container      | `/config/keys/periphery.key`           |
 | Periphery | Systemd        | `${root_directory}/keys/periphery.key` |
 
-Keys can also be specified inline in config instead of as file paths.
+Keys can also be specified inline in config instead of as file paths. An inline key must be PKCS#8, PEM or base64 DER (matching `km key gen`, `periphery key gen` and `openssl genpkey -algorithm X25519`), or exactly 32 raw bytes. A shorter value would make the key more easily guessable, so they prevent Core / Periphery from starting up. For the Periphery container, its key must be set with `PERIPHERY_PRIVATE_KEY` in the container environment, as the image's default environment overrides any `private_key` in a config file.
+
+:::note
+The Core `keys` volume also holds `/config/keys/encryption.key`, which encrypts the secrets Core stores on the database.
+Unlike the key pairs, it can't be regenerated without losing those secrets. See [Encryption](../configuration/encryption.md).
+:::
 
 ### Automatic key rotation
 
-Komodo supports automatic rotation of the Periphery key pairs.
-When triggered, already connected Periphery agents generate a new key pair and send the public key to Komodo Core,
-which updates its expected public key for that server.
+Komodo supports automatic rotation of the Periphery key pairs. When triggered, connected Periphery agents generate a new key pair (with a new post-quantum key) and send the public key to Komodo Core, which stores it alongside the current one. Periphery then reconnects using the new key and removes the old one. The private key never leaves the Periphery host.
 
-Each Server has an `auto_rotate_keys` setting (default: `true`) that controls whether it participates in the bulk `RotateAllServerKeys` operation.
-You can also rotate keys for individual servers at any time through the API or UI.
+Each Server has an `auto_rotate_keys` setting (default: `true`) that controls whether it participates in the bulk `RotateAllServerKeys` operation. You can also rotate keys for individual servers at any time through the API or UI. A Periphery key file which can't be rotated where it is (eg. in a read-only mount) is skipped by `RotateAllServerKeys` with the reason included in the Update logs. Periphery does not rotate a key file in `/run/secrets/`. Docker Compose writes the secret to this directory each time that it starts the container. The new copy has the previous key, which Core does not accept after the rotation.
 
 ### Onboarding key options
 
@@ -181,6 +323,13 @@ Onboarding keys are reusable and support several options:
 | `copy_server`    | Template Server to copy configuration from.                 |
 | `create_builder` | Automatically create a Builder resource for the new server. |
 | `privileged`     | Allow the key to update public keys on existing servers.    |
+
+An onboarding key that Komodo v2.4 makes also has a [post-quantum key](#post-quantum-authentication). The Periphery that onboards with it must use both keys. For this, Periphery v2.4 or a subsequent version is necessary. To onboard a previous Periphery version, make the onboarding key from a **Pre-Existing Key** that has 32 characters (for example `openssl rand -hex 16`). Such a key has no post-quantum key. Onboarding keys from before the upgrade continue to operate without changes.
+
+#### Additional notes
+
+- A `privileged` onboarding key without a post-quantum key can not change the public key of a post-quantum enrolled Server. Use an onboarding key made by Komodo v2.4+.
+- A `privileged` onboarding key also does not change the public key of a Server to a key that `periphery_public_keys` (in the Core config file / environment) already includes with a different fingerprint. To correct this, change fix the fingerprint in the Core config and restart Core.
 
 ## Configuration
 
@@ -206,23 +355,37 @@ wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/config/per
 
 ### Passing config files
 
-Either file paths or directory paths can be passed to `--config-path` (alias: `-c`). By default, no paths will be used, meaning the configuration is entirely
-loaded via environment variables.
+:::warning
+A config file which can't be read, or doesn't parse, stops Periphery at startup, with an error naming the file.
+So does an `allowed_ips` entry which isn't an ip address or subnet (CIDR), eg. a hostname or `10.0.0.*`.
+Before v2.4, these were skipped with a warning, which could leave Periphery without its `allowed_ips` or Core public keys.
+Blank files and files with only comments are fine.
+:::
 
-When using directories, the file entries can be filtered by name with the `--config-keyword` argument, which can be passed multiple times to add more keywords.
-These are each wildcard patterns to match file names.
-Only config files with file names that contain a keyword will be merged, with files matching later defined keywords having higher priority on field conflicts.
-By default, the only keyword is `*config*.*`. This matches files like `config.toml`, `periphery.config.yaml`, etc.
+Either file paths or directory paths can be passed to `--config-path` (alias: `-c`), which can be given multiple times,
+or as `PERIPHERY_CONFIG_PATHS` (comma separated). By default, no paths will be used, meaning the configuration is entirely
+loaded via environment variables. The Periphery image sets `PERIPHERY_CONFIG_PATHS=/config`.
 
-When passing multiple config files, later --config-path given in the command will always override previous ones.
-Directory config files are merged in alphabetical order by name, so `config_b.toml` will override `config_a.toml`.
+When using directories, the file entries can be filtered by name with the `--config-keyword` argument (alias: `-m`, or `PERIPHERY_CONFIG_KEYWORDS`),
+which can be passed multiple times to add more keywords.
+These are each wildcard patterns which have to match the **whole** file name (`*` matches any characters, `?` one character),
+with files matching later defined keywords having higher priority on field conflicts.
+By default, the only keyword is `*config.*`. This matches files like `config.toml`, `periphery.config.yaml`, etc, but not `config_old.toml`.
 
-There are two ways to merge config files.
-The default behavior is to completely replace any base fields with whatever fields are present in the override config.
-So if you pass `allowed_ips = []` in your override config, the final allowed_ips will be an empty list as well.
+When passing multiple config files, later --config-path given in the command will always override previous ones. Directory config files are merged in alphabetical order by name, so `b.config.toml` will override `a.config.toml`. A `.peripheryinclude` file in a directory lists more files or directories to load after the directory's own files, one per line.
 
-`--merge-nested-config true` will merge config fields recursively and extend config array fields.
+A path can also be a `cicada://` source, eg. `PERIPHERY_CONFIG_PATHS=/config,cicada://komodo/periphery.config.toml?env=server-1`, which Periphery loads straight from [Cicada](https://docs.mogh.tech/cicada/docs/intro) into memory. Periphery uses the file as Cicada supplies it, after Cicada replaces its `[[SECRET]]` placeholders. Periphery does not replace `${VARIABLE}` and `$(command)` in the file, and gives no warning about unknown keys in it. Its Cicada device key defaults to `/config/keys/cicada.key`, in the `keys` volume of the Periphery container. The bundled compose files give Core and Periphery the same `keys` volume, so there give Periphery a key file of its own (`CICADA_PRIVATE_KEY=file:/config/keys/cicada-periphery.key`) to make it a separate Cicada device. On a systemd install, where `/config/keys` doesn't exist, set `CICADA_PRIVATE_KEY=file:/etc/komodo/keys/cicada.key`. With `CICADA_EXIT_ON_CHANGE`, Periphery stops with exit code `0` when its configuration changes in Cicada. On a systemd install, set `Restart=always` in the unit. The install script writes `Restart=on-failure`, which does not start Periphery again after this exit. See [Loading Komodo configuration from Cicada](https://docs.mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada).
 
-For example, with `--merge-nested-config true` you can specify an allowed ip in the base config, and another in the override config, they will both be present in the final config.
+There are two settings for merging config files, both on by default:
+
+- `--merge-nested-config` (`PERIPHERY_MERGE_NESTED_CONFIG`): tables are merged key by key, rather than replaced.
+- `--extend-config-arrays` (`PERIPHERY_EXTEND_CONFIG_ARRAYS`): lists are extended, rather than replaced.
+
+For example, you can specify an allowed ip in the base config, and another in the override config, they will both be present in the final config.
 
 Similarly, you can specify a base Docker / GitHub account pair, and extend them with additional accounts in the override config.
+
+So an override config can't remove list entries, eg. narrow down the base config's `allowed_ips` or `core_public_keys`.
+To have the last file which sets a list replace it, pass `--extend-config-arrays false`.
+
+Values in a file can read environment variables with `${VARIABLE}`, and Environment variables themselves also override the config files with the same rules as for [Komodo Core](./advanced.mdx#config-files).

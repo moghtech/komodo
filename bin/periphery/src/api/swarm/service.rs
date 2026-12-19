@@ -20,14 +20,15 @@ use komodo_client::entities::{
 use mogh_resolver::Resolve;
 use periphery_client::api::swarm::{
   CreateSwarmService, GetSwarmServiceLog, GetSwarmServiceLogSearch,
-  InspectSwarmService, RemoveSwarmServices, RollbackSwarmService,
-  UpdateSwarmService,
+  InspectSwarmService, RemoveSwarmServices,
 };
 use shell_escape::unix::escape;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{
   config::periphery_config,
+  deploy::RunningDeploy,
   docker::docker_login,
   helpers::{
     format_log_grep, push_conversions, push_environment,
@@ -83,6 +84,7 @@ impl Resolve<crate::api::Args> for GetSwarmServiceLog {
     } else {
       Default::default()
     };
+    let service = escape(service.into());
     let command = format!(
       "docker service logs --tail {tail}{timestamps}{no_task_ids}{no_resolve}{details} -- {service}",
     );
@@ -102,50 +104,55 @@ impl Resolve<crate::api::Args> for GetSwarmServiceLogSearch {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<Log> {
-    let GetSwarmServiceLogSearch {
-      service,
-      terms,
-      combinator,
-      invert,
-      timestamps,
-      no_task_ids,
-      no_resolve,
-      details,
-    } = self;
-    let timestamps = if timestamps {
-      " --timestamps"
-    } else {
-      Default::default()
-    };
-    let no_task_ids = if no_task_ids {
-      " --no-task-ids"
-    } else {
-      Default::default()
-    };
-    let no_resolve = if no_resolve {
-      " --no-resolve"
-    } else {
-      Default::default()
-    };
-    let details = if details {
-      " --details"
-    } else {
-      Default::default()
-    };
-    let grep = format_log_grep(&terms, combinator, invert);
-    let service = escape(service.into());
-    let command = format!(
-      "docker service logs --tail 5000{timestamps}{no_task_ids}{no_resolve}{details} {service} 2>&1 | {grep}",
-    );
     Ok(
       run_komodo_shell_command(
         "Search Swarm Service Log",
-        command,
+        service_log_search_command(self),
         CommandOptions::default().timeout(Duration::from_secs(10)),
       )
       .await,
     )
   }
+}
+
+fn service_log_search_command(
+  GetSwarmServiceLogSearch {
+    service,
+    terms,
+    combinator,
+    invert,
+    timestamps,
+    no_task_ids,
+    no_resolve,
+    details,
+  }: GetSwarmServiceLogSearch,
+) -> String {
+  let timestamps = if timestamps {
+    " --timestamps"
+  } else {
+    Default::default()
+  };
+  let no_task_ids = if no_task_ids {
+    " --no-task-ids"
+  } else {
+    Default::default()
+  };
+  let no_resolve = if no_resolve {
+    " --no-resolve"
+  } else {
+    Default::default()
+  };
+  let details = if details {
+    " --details"
+  } else {
+    Default::default()
+  };
+  let grep = format_log_grep(&terms, combinator, invert);
+  let service = escape(service.into());
+  // `--` so a name beginning with `-` is not parsed as a flag.
+  format!(
+    "docker service logs --tail 5000{timestamps}{no_task_ids}{no_resolve}{details} -- {service} 2>&1 | {grep}",
+  )
 }
 
 impl Resolve<crate::api::Args> for RemoveSwarmServices {
@@ -162,47 +169,30 @@ impl Resolve<crate::api::Args> for RemoveSwarmServices {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Log> {
-    let mut command = String::from("docker service rm");
-    // `--` so a service beginning with `-` is not parsed as a flag.
-    command += " --";
-    for service in self.services {
-      command += " ";
-      command += &service;
-    }
-    Ok(
-      run_komodo_standard_command(
-        "Remove Swarm Services",
-        command,
-        CommandOptions::default(),
-      )
-      .await,
-    )
+    Ok(remove_swarm_services(self.services, None).await)
   }
 }
 
-impl Resolve<crate::api::Args> for RollbackSwarmService {
-  #[instrument(
-    "RollbackSwarmService",
-    skip_all,
-    fields(
-      id = args.id.to_string(),
-      core = args.core,
-      service = self.service,
-    )
-  )]
-  async fn resolve(
-    self,
-    args: &crate::api::Args,
-  ) -> anyhow::Result<Log> {
-    Ok(
-      run_komodo_standard_command(
-        "Rollback Swarm Service",
-        format!("docker service rollback -- {}", self.service),
-        CommandOptions::default(),
-      )
-      .await,
-    )
+/// `docker service rm` of the services. With the `cancel` token of
+/// a deploy replacing one ([RunningDeploy::cancel]), a cancel stops
+/// it, or keeps it from starting.
+async fn remove_swarm_services(
+  services: Vec<String>,
+  cancel: Option<CancellationToken>,
+) -> Log {
+  let mut command = String::from("docker service rm");
+  // `--` so a service beginning with `-` is not parsed as a flag.
+  command += " --";
+  for service in services {
+    command += " ";
+    command += &escape(service.into());
   }
+  run_komodo_standard_command(
+    "Remove Swarm Services",
+    command,
+    CommandOptions::default().cancel(cancel),
+  )
+  .await
 }
 
 impl Resolve<crate::api::Args> for CreateSwarmService {
@@ -224,6 +214,11 @@ impl Resolve<crate::api::Args> for CreateSwarmService {
       registry_token,
       mut replacers,
     } = self;
+
+    // CancelDeploy finds the deploy by the Deployment's id until it
+    // returns. Each step below takes its token: a cancel stops the
+    // one running, and the ones after it don't start.
+    let deploy = RunningDeploy::register(&deployment.id, args.id);
 
     let mut logs = Vec::new();
 
@@ -272,22 +267,8 @@ impl Resolve<crate::api::Args> for CreateSwarmService {
       }
     };
 
-    // Remove the existing service under the previously deployed name,
-    // in case the name configuration changed since the last deploy.
-    let log = (RemoveSwarmServices {
-      services: vec![deployment.deployed_name().to_string()],
-    })
-    .resolve(args)
-    .await;
-
-    // This is only necessary when it successfully
-    // takes down existing service before redeploy.
-    if let Ok(log) = log
-      && log.success
-    {
-      logs.push(log)
-    }
-
+    // Before the existing service is removed,
+    // so an invalid configuration leaves it running.
     let command = docker_service_create_command(
       &deployment,
       image,
@@ -297,11 +278,27 @@ impl Resolve<crate::api::Args> for CreateSwarmService {
       "Unable to generate valid docker service create command",
     )?;
 
+    // Remove the existing service under the previously deployed name,
+    // in case the name configuration changed since the last deploy.
+    let log = remove_swarm_services(
+      vec![deployment.deployed_name().to_string()],
+      Some(deploy.cancel()),
+    )
+    .await;
+
+    // This is only necessary when it successfully
+    // takes down existing service before redeploy, or when the
+    // deploy was cancelled: it then shows how far the removal got
+    // (the create below doesn't start).
+    if log.success || deploy.is_cancelled() {
+      logs.push(log)
+    }
+
     let span = info_span!("ExecuteDockerServiceCreate");
     if let Some(log) = run_komodo_command_with_sanitization(
       "Docker Service Create",
       command,
-      CommandOptions::default(),
+      CommandOptions::default().cancel(deploy.cancel()),
       KomodoCommandMode::Shell,
       &replacers,
     )
@@ -329,11 +326,23 @@ fn docker_service_create_command(
     environment,
     labels,
     extra_args,
+    replicas,
     ..
   } = &deployment.config;
+  // `--detach` returns once the service is created, like the stack
+  // deploys. Otherwise it waits for the service to converge, which
+  // never happens when its tasks can't start (eg. the image can't be
+  // pulled, or no node matches a constraint), and the deploy would
+  // hang. The task states show the convergence instead.
   let mut res = format!(
-    "docker service create --name {name} --network {network}"
+    "docker service create --detach --name {name} --network {network}"
   );
+
+  // Unless the extra args set the replicas themselves,
+  // or a global mode, which takes none.
+  if !sets_replicas_or_global_mode(extra_args) {
+    write!(&mut res, " --replicas {replicas}")?;
+  }
 
   push_conversions(
     &mut res,
@@ -363,7 +372,9 @@ fn docker_service_create_command(
 
   push_extra_args(&mut res, extra_args)?;
 
-  write!(&mut res, " {image}")?;
+  // The image may come from a Build, which other users can edit,
+  // and the command runs in a shell.
+  write!(&mut res, " {}", escape(image.into()))?;
 
   if !command.is_empty() {
     write!(&mut res, " {command}")?;
@@ -372,82 +383,23 @@ fn docker_service_create_command(
   Ok(res)
 }
 
-impl Resolve<crate::api::Args> for UpdateSwarmService {
-  #[instrument(
-    "UpdateSwarmService",
-    skip_all,
-    fields(
-      id = args.id.to_string(),
-      core = args.core,
-      service = self.service,
-      update = serde_json::to_string(&self).unwrap_or_else(|e| e.to_string()),
-    )
-  )]
-  async fn resolve(
-    self,
-    args: &crate::api::Args,
-  ) -> Result<Self::Response, Self::Error> {
-    let UpdateSwarmService {
-      service,
-      registry_account,
-      registry_token,
-      image,
-      replicas,
-      rollback,
-      extra_args,
-    } = self;
-
-    let mut command = String::from("docker service update");
-
-    if let Some(image) = image {
-      write!(&mut command, " --image {image}")?;
-
-      match docker_login(
-        &extract_registry_domain(&image)?,
-        &registry_account.unwrap_or_default(),
-        registry_token.as_deref(),
-      )
-      .await
-      {
-        Ok(res) if res => {
-          write!(&mut command, " --with-registry-auth")?;
-        }
-        Ok(_) => {}
-        Err(e) => {
-          return Ok(Log::error(
-            "Docker Login",
-            format_serror(
-              &e.context("Failed to login to docker registry").into(),
-            ),
-          ));
-        }
-      };
-    }
-
-    if let Some(replicas) = replicas {
-      write!(&mut command, " --replicas={replicas}")?;
-    }
-
-    if rollback {
-      write!(&mut command, " --rollback")?;
-    }
-
-    push_extra_args(&mut command, &extra_args)?;
-
-    // `--` so a name beginning with `-` is not parsed as a flag.
-    write!(&mut command, " -- {service}")?;
-
-    let span = info_span!("ExecuteDockerServiceCreate");
-    let log = run_komodo_standard_command(
-      "Docker Service Create",
-      command,
-      CommandOptions::default(),
-    )
-    .instrument(span)
-    .await;
-
-    Ok(log)
-  }
+/// Whether the extra args set `--replicas`,
+/// or a global `--mode` (which can't take replicas).
+fn sets_replicas_or_global_mode(extra_args: &[String]) -> bool {
+  let args = extra_args.join(" ");
+  let tokens = shlex::split(&args).unwrap_or_else(|| {
+    args.split_whitespace().map(str::to_string).collect()
+  });
+  tokens.iter().enumerate().any(|(i, token)| {
+    // Matched exactly, as eg. `--replicas-max-per-node` is another flag.
+    token == "--replicas"
+      || token.starts_with("--replicas=")
+      || token.starts_with("--mode=global")
+      || (token == "--mode"
+        && tokens
+          .get(i + 1)
+          .is_some_and(|mode| mode.starts_with("global")))
+  })
 }
 
 pub fn push_mounts(
@@ -481,4 +433,138 @@ pub fn push_mounts(
     }
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::SearchCombinator;
+
+  use super::*;
+
+  fn args(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| arg.to_string()).collect()
+  }
+
+  #[test]
+  fn replicas_come_from_the_config_unless_extra_args_set_them() {
+    assert!(!sets_replicas_or_global_mode(&[]));
+    assert!(!sets_replicas_or_global_mode(&args(&[
+      "--constraint node.role==worker"
+    ])));
+    assert!(sets_replicas_or_global_mode(&args(&["--replicas 3"])));
+    assert!(sets_replicas_or_global_mode(&args(&["--replicas=3"])));
+    assert!(sets_replicas_or_global_mode(&args(&[
+      "--mode", "global"
+    ])));
+    assert!(sets_replicas_or_global_mode(&args(&[
+      "--mode global-job"
+    ])));
+    assert!(sets_replicas_or_global_mode(&args(&["--mode=global"])));
+    // Replicated modes take replicas.
+    assert!(!sets_replicas_or_global_mode(&args(&[
+      "--mode replicated-job"
+    ])));
+    // A different flag, which caps the tasks per node.
+    assert!(!sets_replicas_or_global_mode(&args(&[
+      "--replicas-max-per-node 1"
+    ])));
+    assert!(!sets_replicas_or_global_mode(&args(&[
+      "--replicas-max-per-node=1"
+    ])));
+    assert!(sets_replicas_or_global_mode(&args(&[
+      "--replicas-max-per-node 1",
+      "--replicas 2"
+    ])));
+  }
+
+  #[test]
+  fn service_create_passes_the_replicas() {
+    let mut deployment = Deployment {
+      name: String::from("web"),
+      ..Default::default()
+    };
+    deployment.config.replicas = 3;
+    let command = docker_service_create_command(
+      &deployment,
+      "nginx:latest",
+      false,
+    )
+    .unwrap();
+    assert!(command.contains(" --replicas 3 "), "{command}");
+    // Doesn't wait for the service to converge.
+    assert!(
+      command.starts_with("docker service create --detach "),
+      "{command}"
+    );
+
+    deployment.config.extra_args =
+      args(&["--replicas-max-per-node 1"]);
+    let command = docker_service_create_command(
+      &deployment,
+      "nginx:latest",
+      false,
+    )
+    .unwrap();
+    assert!(command.contains(" --replicas 3 "), "{command}");
+
+    deployment.config.extra_args = args(&["--mode global"]);
+    let command = docker_service_create_command(
+      &deployment,
+      "nginx:latest",
+      false,
+    )
+    .unwrap();
+    assert!(!command.contains("--replicas"), "{command}");
+  }
+
+  /// The service name of a log search comes behind `--`, as in
+  /// GetSwarmServiceLog, so `docker service logs` never takes it as
+  /// a flag.
+  #[test]
+  fn service_log_search_ends_the_docker_flags() {
+    let command =
+      service_log_search_command(GetSwarmServiceLogSearch {
+        service: String::from("--raw"),
+        terms: vec![String::from("-rIetoken")],
+        combinator: SearchCombinator::Or,
+        invert: true,
+        timestamps: false,
+        no_task_ids: true,
+        no_resolve: false,
+        details: false,
+      });
+    let (docker, grep) = command.split_once(" 2>&1 | ").unwrap();
+    assert_eq!(
+      shlex::split(docker).unwrap(),
+      [
+        "docker",
+        "service",
+        "logs",
+        "--tail",
+        "5000",
+        "--no-task-ids",
+        "--",
+        "--raw"
+      ]
+    );
+    assert_eq!(grep, "grep -v -E -e -rIetoken");
+  }
+
+  #[test]
+  fn service_create_escapes_the_image() {
+    let deployment = Deployment {
+      name: String::from("web"),
+      ..Default::default()
+    };
+    let command = docker_service_create_command(
+      &deployment,
+      "nginx:latest$(touch /tmp/pwned)",
+      false,
+    )
+    .unwrap();
+    assert!(
+      command.ends_with(" 'nginx:latest$(touch /tmp/pwned)'"),
+      "{command}"
+    );
+  }
 }

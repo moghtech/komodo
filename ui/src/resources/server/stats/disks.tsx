@@ -15,11 +15,8 @@ export default function ServerDisks({
     key: "server-stats-disks-show-v2",
     defaultValue: true,
   });
-  const diskUsed = stats?.disks.reduce((acc, curr) => (acc += curr.used_gb), 0);
-  const diskTotal = stats?.disks.reduce(
-    (acc, curr) => (acc += curr.total_gb),
-    0,
-  );
+  const diskUsed = stats?.disks.reduce((acc, curr) => acc + curr.used_gb, 0);
+  const diskTotal = stats?.disks.reduce((acc, curr) => acc + curr.total_gb, 0);
 
   return (
     <Section

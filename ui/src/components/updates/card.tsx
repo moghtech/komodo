@@ -1,7 +1,15 @@
-import { BoxProps, Flex, FlexProps, Group, Loader, Stack } from "@mantine/core";
+import {
+  BoxProps,
+  Flex,
+  FlexProps,
+  Group,
+  Loader,
+  Stack,
+  Text,
+} from "@mantine/core";
 import { Types } from "komodo_client";
 import { UpdateStatus } from "komodo_client/dist/types";
-import { Check, X } from "lucide-react";
+import { Check, Minus, X } from "lucide-react";
 import { fmtVersion } from "@/lib/formatting";
 import { versionIsNone } from "@/lib/utils";
 import { ICONS } from "@/lib/icons";
@@ -34,6 +42,7 @@ export default function UpdateCard({
       <Group wrap="nowrap" gap="xs">
         <Icon update={update} />
         {fmtUpperCamelcase(update.operation)}
+        {update.no_op && <Text c="dimmed">no-op</Text>}
         {!versionIsNone(update.version) && (
           <Group c="dimmed" gap="xs">
             <ICONS.Version size="1rem" />
@@ -95,6 +104,9 @@ export default function UpdateCard({
 
 const Icon = ({ update }: { update: Types.UpdateListItem }) => {
   if (update.status === UpdateStatus.Complete) {
+    // The run found nothing to do.
+    if (update.no_op)
+      return <Minus size="1rem" color="var(--mantine-color-dimmed)" />;
     if (update.success)
       return <Check size="1rem" color={hexColorByIntention("Good")} />;
     else return <X size="1rem" color={hexColorByIntention("Critical")} />;

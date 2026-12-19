@@ -2,6 +2,13 @@
 
 Providers allow Komodo to authenticate against external git providers and docker registries on behalf of your resources. Once configured, provider accounts are available to attach to Builds, Repos, Stacks, and Resource Syncs.
 
+```mermaid
+flowchart LR
+  G["Git provider accounts"] -->|pull, push| R["Builds, Repos, Stacks, Resource Syncs"]
+  I["Docker registry accounts"] -->|pull| D["Deployments, Stacks"]
+  I -->|push| B["Builds"]
+```
+
 ### Usage
 
 When configuring a Build, Repo, Stack, or Resource Sync that references a private repository, select the matching git provider and account in the resource's configuration. Komodo will use the token to authenticate the clone.
@@ -14,6 +21,8 @@ The easiest way to set up providers is through the Komodo UI. Navigate to **Sett
 - **View** accounts that were added via the UI as well as those loaded from config files.
 - **Edit or delete** database-managed accounts.
 
+The tokens of accounts added in the UI are stored [encrypted](./encryption.md) on the database.
+
 ## Configuring via Config Files
 
 As an alternative to the UI, providers can be defined in config files:
@@ -25,21 +34,22 @@ Accounts from config files also appear in the UI under **Settings > Providers**,
 
 ## Git Providers
 
-Komodo supports cloning repos over HTTP/S from any provider that supports 
+Komodo supports cloning repos over HTTP/S from any provider that accepts the token with HTTP Basic auth,
+the same credentials as
+
+```shell
+git clone https://token:<Token>@<domain>/<Owner>/<Repo>
+```
+
+or, with the account's token written as `<Username>:<Token>`,
 
 ```shell
 git clone https://<Username>:<Token>@<domain>/<Owner>/<Repo>
 ```
 
-or 
+This includes GitHub, GitLab, [Bitbucket](https://github.com/moghtech/komodo/issues/387#issuecomment-3240726344), Forgejo, Gitea, and many other git providers.
 
-```shell
-git clone https://<Token>@<domain>/<Owner>/<Repo>
-```
-
-This includes GitHub, GitLab,
-[Bitbucket](https://github.com/moghtech/komodo/issues/387#issuecomment-3240726344),
-Forgejo, Gitea, and many other git providers.
+Komodo doesn't put the token in the url, but rather uses it as the `Authorization` header of each command which reaches the remote, so it isn't saved in the clone. This needs git 2.23 or newer on the host.
 
 ### Fields
 
@@ -47,7 +57,7 @@ Forgejo, Gitea, and many other git providers.
 |-------|---------|-------------|
 | `domain` | `github.com` | The hostname of the git provider. Do not include the protocol (`http://` or `https://`). |
 | `https` | `true` | Whether to clone over HTTPS. Set to `false` for HTTP (e.g. local development). |
-| `accounts` | `[]` | A list of `{ username, token }` pairs. Each account provides access to repos visible to that user. |
+| `accounts` | Required | A list of `{ username, token }` pairs. Each account provides access to repos visible to that user. |
 
 ### Configuration
 
@@ -83,7 +93,7 @@ Komodo supports pushing and pulling images from any Docker-compatible registry, 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `domain` | `docker.io` | The hostname of the registry. Can include `http://` for insecure registries, but this requires [insecure registries](https://docs.docker.com/reference/cli/dockerd/#insecure-registries) enabled on your hosts. |
-| `accounts` | `[]` | A list of `{ username, token }` pairs for registry authentication. |
+| `accounts` | Required | A list of `{ username, token }` pairs for registry authentication. |
 | `organizations` | `[]` | Optional list of organization/namespace names. When attached to a Build, images are published under the organization's namespace instead of the account's. |
 
 ### Configuration

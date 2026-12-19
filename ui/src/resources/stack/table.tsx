@@ -1,12 +1,12 @@
-import { useResourceSelectionState } from "@/lib/hooks";
-import { DataTable, SortableHeader } from "mogh_ui";
+import ResourceDataTable from "@/resources/data-table";
+import { SortableHeader } from "mogh_ui";
 import { Group, BoxProps } from "@mantine/core";
 import { Types } from "komodo_client";
 import ResourceLink from "@/resources/link";
 import { StackComponents } from ".";
 import TableTags from "@/components/tags/table";
 import FileSource from "@/components/file-source";
-import StackUpdateAvailable from "./update-available";
+import { StackUpdateAvailableBadge } from "./update-available";
 
 const SORT_KEYS = ["Name", "Source", "Host", "State"];
 
@@ -18,32 +18,16 @@ export default function StackTable({
   resources: Types.StackListItem[];
   /** When provided, sorting is handled server side,
    * and sort updates are passed to this callback. */
-  onServerSort?: (sort: {
-    sort_by?: string;
-    sort_desc?: boolean;
-  }) => void;
+  onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const selectionState = useResourceSelectionState("Stack");
-
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
-      manualSorting={!!onServerSort}
-      onSortingStateChange={
-        onServerSort &&
-        ((sorting) => {
-          const sort = sorting.find((s) => SORT_KEYS.includes(s.id));
-          onServerSort(
-            sort ? { sort_by: sort.id, sort_desc: sort.desc } : {},
-          );
-        })
-      }
+      type="Stack"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="stack-table"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        state: selectionState,
-      }}
+      resources={resources}
       columns={[
         {
           header: ({ column }) => (
@@ -55,7 +39,7 @@ export default function StackTable({
             return (
               <Group wrap="nowrap">
                 <ResourceLink type="Stack" id={row.original.id} />
-                <StackUpdateAvailable id={row.original.id} small />
+                <StackUpdateAvailableBadge id={row.original.id} />
               </Group>
             );
           },
@@ -74,22 +58,6 @@ export default function StackTable({
           ),
           id: "Host",
           accessorKey: "info.server_id",
-          sortFn: (a, b) => {
-            const name_a = a.original.info.swarm_id
-              ? a.original.info.swarm_name
-              : a.original.info.server_name;
-            const name_b = b.original.info.swarm_id
-              ? b.original.info.swarm_name
-              : b.original.info.server_name;
-
-            if (!name_a && !name_b) return 0;
-            if (!name_a) return 1;
-            if (!name_b) return -1;
-
-            if (name_a > name_b) return 1;
-            else if (name_a < name_b) return -1;
-            else return 0;
-          },
           cell: ({ row }) =>
             row.original.info.swarm_id ? (
               <ResourceLink type="Swarm" id={row.original.info.swarm_id} />

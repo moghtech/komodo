@@ -1,14 +1,24 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
-import { Config, ConfigItem, ConfigList, ConfigSwitch } from "mogh_ui";
+import { deployTargetGroups } from "@/components/config/deploy-target";
+import { linksField } from "@/components/config/links";
+import {
+  useListItem,
+  useLocalDraft,
+  useRead,
+  useWrite,
+  useConfigCanWrite,
+} from "@/lib/hooks";
+import {
+  Config,
+  ConfigItem,
+  ConfigNumberInput,
+  ConfigSwitch,
+} from "mogh_ui";
 import { Group, Stack, Text } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
-import ResourceLink from "@/resources/link";
-import ResourceSelector from "@/resources/selector";
 import { AccountSelectorConfig } from "@/components/config/account-selector";
 import { extractRegistryDomain } from "@/lib/utils";
 import DeploymentImageConfig from "./image";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import DeploymentNetworkSelector from "./network";
 import SecretsSearch from "@/components/config/secrets-search";
 import DeploymentRestartSelector from "./restart";
@@ -19,6 +29,9 @@ import { TerminationSignal, TerminationTimeout } from "./termination";
 import { ReactNode } from "react";
 import { useFullDeployment } from "..";
 
+/** Core's `replicas` is an i32. */
+const MAX_REPLICAS = 2_147_483_647;
+
 export default function DeploymentConfig({
   id,
   titleOther,
@@ -26,17 +39,21 @@ export default function DeploymentConfig({
   id: string;
   titleOther?: ReactNode;
 }) {
-  const { canWrite } = usePermissions({ type: "Deployment", id });
+  const canWrite = useConfigCanWrite({ type: "Deployment", id });
   const config = useFullDeployment(id)?.config;
-  const builds = useRead("ListBuilds", { limit: 0 }).data;
-  const globalDisabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const swarmsExist = useRead("ListSwarms", {}).data?.length ? true : false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.DeploymentConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.DeploymentConfig>>({
     key: `deployment-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateDeployment");
+  // The attached Build (for its registry domain), not every Build.
+  const image = update.image ?? config?.image;
+  const build = useListItem(
+    "Build",
+    image?.type === "Build" ? image.params.build_id : undefined,
+  );
 
   if (!config) return null;
 
@@ -44,7 +61,8 @@ export default function DeploymentConfig({
   const hidePorts = network === "host" || network === "none";
   const autoUpdate = update.auto_update ?? config.auto_update ?? false;
 
-  const disabled = globalDisabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
 
   const currSwarmId = update.swarm_id ?? config.swarm_id;
   const currServerId = update.server_id ?? config.server_id;
@@ -59,80 +77,12 @@ export default function DeploymentConfig({
       onSave={() => mutateAsync({ id, config: update })}
       groups={{
         "": [
-          {
-            label: "Swarm",
-            labelHidden: true,
-            hidden: !swarmsExist || !!currServerId,
-            fields: {
-              swarm_id: (swarm_id, set) => {
-                return (
-                  <ConfigItem
-                    label={
-                      swarm_id ? (
-                        <Group fz="h3" fw="bold">
-                          Swarm:
-                          <ResourceLink
-                            type="Swarm"
-                            id={swarm_id}
-                            fz="h3"
-                            iconSize="1.2rem"
-                          />
-                        </Group>
-                      ) : (
-                        "Select Swarm"
-                      )
-                    }
-                    description="Select the Swarm to deploy on."
-                  >
-                    <ResourceSelector
-                      type="Swarm"
-                      selected={swarm_id}
-                      onSelect={(swarm_id) => set({ swarm_id, server_id: "" })}
-                      disabled={disabled}
-                      clearable
-                    />
-                  </ConfigItem>
-                );
-              },
-            },
-          },
-          {
-            label: "Server",
-            labelHidden: true,
-            hidden: swarmsExist && !!currSwarmId,
-            fields: {
-              server_id: (server_id, set) => {
-                return (
-                  <ConfigItem
-                    label={
-                      server_id ? (
-                        <Group fz="h3" fw="bold">
-                          Server:
-                          <ResourceLink
-                            type="Server"
-                            id={server_id}
-                            fz="h3"
-                            iconSize="1.2rem"
-                          />
-                        </Group>
-                      ) : (
-                        "Select Server"
-                      )
-                    }
-                    description="Select the Server to deploy on."
-                  >
-                    <ResourceSelector
-                      type="Server"
-                      selected={server_id}
-                      onSelect={(server_id) => set({ server_id, swarm_id: "" })}
-                      disabled={disabled}
-                      clearable
-                    />
-                  </ConfigItem>
-                );
-              },
-            },
-          },
+          ...deployTargetGroups<Types.DeploymentConfig>({
+            disabled,
+            swarmsExist,
+            swarmId: currSwarmId,
+            serverId: currServerId,
+          }),
           {
             label:
               (update.image ?? config.image)?.type === "Build"
@@ -149,13 +99,11 @@ export default function DeploymentConfig({
                 />
               ),
               image_registry_account: (account, set) => {
-                const image = update.image ?? config.image;
                 const provider =
                   image?.type === "Image" && image.params.image
                     ? extractRegistryDomain(image.params.image)
-                    : image?.type === "Build" && image.params.build_id
-                      ? builds?.find((b) => b.id === image.params.build_id)
-                          ?.info.image_registry_domain
+                    : image?.type === "Build"
+                      ? build?.info.image_registry_domain
                       : undefined;
                 return (
                   <AccountSelectorConfig
@@ -213,16 +161,32 @@ export default function DeploymentConfig({
                     />
                   </ConfigItem>
                 )),
-              links: (values, set) => (
-                <ConfigList
-                  label="Links"
-                  description="Add quick links in the resource header"
-                  field="links"
-                  values={values ?? []}
-                  set={set}
-                  disabled={disabled}
-                  placeholder="Input link"
-                />
+              links: linksField<Types.DeploymentConfig>(disabled),
+            },
+          },
+          {
+            label: "Replicas",
+            hidden: !currSwarmId,
+            labelHidden: true,
+            fields: {
+              // Periphery creates the Swarm service with `--replicas`,
+              // so a hand scaled service goes back to it on redeploy.
+              replicas: (value, set) => (
+                <ConfigItem
+                  label="Replicas"
+                  description="The number of tasks the Swarm service runs, unless Extra Args set '--replicas' or a global '--mode'."
+                >
+                  <ConfigNumberInput
+                    w={160}
+                    value={value}
+                    onValueChange={(replicas) => set({ replicas })}
+                    min={0}
+                    max={MAX_REPLICAS}
+                    allowDecimal={false}
+                    aria-label="Replicas"
+                    disabled={disabled}
+                  />
+                </ConfigItem>
               ),
             },
           },
@@ -296,6 +260,23 @@ export default function DeploymentConfig({
               },
             },
           },
+          {
+            label: "Alerts",
+            labelHidden: true,
+            fields: {
+              send_alerts: {
+                label: "Send State Change Alerts",
+                description: currSwarmId
+                  ? "Send an alert when the service is deployed to or removed from the Swarm."
+                  : "Send an alert when the container state changes (starting, stopping, crashing).",
+              },
+              send_unhealthy_alerts: {
+                description: currSwarmId
+                  ? "Send an alert when the service is running, but its tasks don't match their desired state."
+                  : "Send an alert when the container is running, but failing its healthcheck.",
+              },
+            },
+          },
         ],
         advanced: [
           {
@@ -303,7 +284,8 @@ export default function DeploymentConfig({
             labelHidden: true,
             fields: {
               custom_name: {
-                placeholder: `Custom ${currServerId ? "service" : "container"} name`,
+                // A Swarm Deployment names a service, a Server one a container.
+                placeholder: `Custom ${currSwarmId ? "service" : "container"} name`,
                 description: currSwarmId
                   ? "Optionally set a custom service name, if different from the Deployment name."
                   : "Optionally set a custom container name, if different from the Deployment name.",

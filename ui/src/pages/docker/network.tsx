@@ -10,7 +10,6 @@ import { ConfirmButton } from "mogh_ui";
 import { DataTable, SortableHeader } from "mogh_ui";
 import { Section } from "mogh_ui";
 import { Center, Group, Loader, Text } from "@mantine/core";
-import { Types } from "komodo_client";
 import { Waypoints } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 
@@ -41,19 +40,29 @@ function NetworkInner({
   useSetTitle(`${server?.name} | Network | ${networkName}`);
   const nav = useNavigate();
 
-  const { specific } = usePermissions({
+  // Network inspect needs the Inspect permission on the Server.
+  // Without it, the page shows what the network list carries.
+  const { specificInspect } = usePermissions({
     type: "Server",
     id: serverId,
   });
 
-  const {
-    data: network,
-    isPending,
-    isError,
-  } = useRead("InspectNetwork", {
-    server: serverId,
-    network: networkName,
-  });
+  const inspect = useRead(
+    "InspectNetwork",
+    { server: serverId, network: networkName },
+    { enabled: specificInspect },
+  );
+  const list = useRead(
+    "ListNetworks",
+    { server: serverId },
+    { enabled: !specificInspect },
+  );
+  const network = specificInspect ? inspect.data : undefined;
+  const listItem = specificInspect
+    ? undefined
+    : list.data?.find((network) => network.name === networkName);
+  const isPending = specificInspect ? inspect.isPending : list.isPending;
+  const isError = specificInspect ? inspect.isError : list.isError;
 
   const { mutate: deleteNetwork, isPending: deletePending } = useExecute(
     "DeleteNetwork",
@@ -78,7 +87,7 @@ function NetworkInner({
     );
   }
 
-  if (!network) {
+  if (!network && !listItem) {
     return (
       <Center h="30vh">
         <Text>No network found with given name: {networkName}</Text>
@@ -86,22 +95,41 @@ function NetworkInner({
     );
   }
 
-  const containers = Object.values(network.Containers ?? {});
-  const ipamDriver = network.IPAM?.Driver;
-  const ipamConfig =
-    network.IPAM?.Config.map((config) => ({
-      ...config,
-      Driver: ipamDriver,
-    })) ?? [];
+  const containers = Object.values(network?.Containers ?? {});
+  const ipamDriver = network?.IPAM?.Driver ?? listItem?.ipam_driver;
+  const ipamConfig: {
+    Driver?: string;
+    Subnet?: string;
+    Gateway?: string;
+    IPRange?: string;
+  }[] = network
+    ? (network.IPAM?.Config.map((config) => ({
+        ...config,
+        Driver: ipamDriver,
+      })) ?? [])
+    : listItem?.ipam_subnet || listItem?.ipam_gateway
+      ? [
+          {
+            Driver: ipamDriver,
+            Subnet: listItem?.ipam_subnet,
+            Gateway: listItem?.ipam_gateway,
+          },
+        ]
+      : [];
 
-  const unused =
-    !["none", "host", "bridge"].includes(networkName) &&
-    containers &&
-    containers.length === 0
-      ? true
-      : false;
+  const inUse = network ? containers.length > 0 : !!listItem?.in_use;
+  const unused = !["none", "host", "bridge"].includes(networkName) && !inUse;
 
   const intention = unused ? "Critical" : "Good";
+
+  const id = network?.Id ?? listItem?.id;
+  const enableIPv6 = network?.EnableIPv6 ?? listItem?.enable_ipv6;
+  const details = {
+    Driver: network?.Driver ?? listItem?.driver,
+    Scope: network?.Scope ?? listItem?.scope,
+    Attachable: network?.Attachable ?? listItem?.attachable,
+    Internal: network?.Internal ?? listItem?.internal,
+  };
 
   return (
     <ResourceSubPage
@@ -116,13 +144,13 @@ function NetworkInner({
         <>
           <Group gap="xs">
             <Text c="dimmed">IPV6:</Text>
-            <Text>{network.EnableIPv6 ? "Enabled" : "Disabled"}</Text>
+            <Text>{enableIPv6 ? "Enabled" : "Disabled"}</Text>
           </Group>
-          {network.Id && (
+          {id && (
             <Group gap="xs">
               <Text c="dimmed">Id:</Text>
-              <Text title={network.Id} maw={150} className="text-ellipsis">
-                {network.Id}
+              <Text title={id} maw={150} className="text-ellipsis">
+                {id}
               </Text>
             </Group>
           )}
@@ -196,7 +224,7 @@ function NetworkInner({
       <Section title="Details" icon={<ICONS.Info size="1.3rem" />}>
         <DataTable
           tableKey="network-info"
-          data={[network]}
+          data={[details]}
           columns={[
             {
               accessorKey: "Driver",
@@ -216,7 +244,7 @@ function NetworkInner({
             },
           ]}
         />
-        {network.Options && (
+        {network?.Options && (
           <DockerOptions options={Object.entries(network.Options)} />
         )}
       </Section>
@@ -245,15 +273,13 @@ function NetworkInner({
               },
             ]}
           />
-          {network.IPAM?.Options && (
+          {network?.IPAM?.Options && (
             <DockerOptions options={Object.entries(network.IPAM.Options)} />
           )}
         </Section>
       )}
 
-      {specific.includes(Types.SpecificPermission.Inspect) && (
-        <InspectSection json={network} showToggle />
-      )}
+      {network && <InspectSection json={network} showToggle />}
 
       <DockerLabelsSection labels={network?.Labels} />
     </ResourceSubPage>

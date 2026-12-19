@@ -2,7 +2,7 @@ import TerminalTargetLink from "@/pages/terminals/target-link";
 import ListPagination from "@/components/list-pagination";
 import { useDebouncedTermSearch, useRead, useSetTitle } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { terminalLink } from "@/lib/utils";
+import { terminalLink } from "@/lib/links";
 import { DataTable, fmtDateWithMinutes, SortableHeader } from "mogh_ui";
 import { Page } from "mogh_ui";
 import { Group, Stack, Text } from "@mantine/core";
@@ -71,15 +71,14 @@ export default function Terminals() {
             <BatchDeleteAllTerminals
               refetch={refetch}
               noTerminals={!terminals?.length}
+              searching={search.trim() !== "" || terms.length > 0}
             />
-          </Group>
-          <Group>
+            <SearchInput value={search} onSearch={setSearch} />
             <ListPagination
               page={page}
               setPage={setPage}
               count={terminals?.length ?? 0}
             />
-            <SearchInput value={search} onSearch={setSearch} />
           </Group>
         </Group>
 

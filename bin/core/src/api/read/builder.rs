@@ -1,6 +1,3 @@
-use anyhow::Context;
-use database::mongo_indexed::Document;
-use database::mungos::mongodb::bson::doc;
 use komodo_client::{
   api::read::*,
   entities::{
@@ -12,9 +9,9 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::query::get_all_tags,
-  permission::{get_check_permissions, list_resource_ids_for_user},
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  state::db_client,
+  state::all_resources_cache,
 };
 
 use super::{ReadArgs, list_limit};
@@ -24,14 +21,18 @@ impl Resolve<ReadArgs> for GetBuilder {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Builder> {
-    Ok(
-      get_check_permissions::<Builder>(
-        &self.builder,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut builder = get_check_permissions::<Builder>(
+      &self.builder,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Builder>(
+      &mut builder,
+      user,
+    )
+    .await?;
+    Ok(builder)
   }
 }
 
@@ -91,17 +92,21 @@ impl Resolve<ReadArgs> for ListFullBuilders {
       get_all_tags(None).await?
     };
     let limit = list_limit(self.limit);
-    Ok(
-      resource::list_full_for_user::<Builder>(
-        self.query,
-        limit as i64,
-        self.page.saturating_mul(limit),
-        user,
-        PermissionLevel::Read.into(),
-        &all_tags,
-      )
-      .await?,
+    let mut resources = resource::list_full_for_user::<Builder>(
+      self.query,
+      limit as i64,
+      self.page.saturating_mul(limit),
+      user,
+      PermissionLevel::Read.into(),
+      &all_tags,
     )
+    .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Builder>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 
@@ -110,25 +115,14 @@ impl Resolve<ReadArgs> for GetBuildersSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetBuildersSummaryResponse> {
-    let query = match list_resource_ids_for_user::<Builder>(
-      None,
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let total = cached_resources_for_user::<Builder>(
+      &all,
       user,
       PermissionLevel::Read.into(),
     )
     .await?
-    {
-      Some(ids) => doc! {
-        "_id": { "$in": ids }
-      },
-      None => Document::new(),
-    };
-    let total = db_client()
-      .builders
-      .count_documents(query)
-      .await
-      .context("failed to count all builder documents")?;
+    .len();
     let res = GetBuildersSummaryResponse {
       total: total as u32,
     };

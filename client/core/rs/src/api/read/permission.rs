@@ -18,7 +18,7 @@ use super::KomodoReadRequest;
   description = "List permissions for the calling user.",
   request_body(content = ListPermissions),
   responses(
-    (status = 200, description = "The list of permissions", body = ListPermissionsResponse),
+    (status = 200, description = "The list of permissions", body = [Permission]),
   ),
 )]
 pub fn list_permissions() {}
@@ -77,7 +77,7 @@ pub type GetPermissionResponse = PermissionLevelAndSpecifics;
   description = "List permissions for a specific user.",
   request_body(content = ListUserTargetPermissions),
   responses(
-    (status = 200, description = "The list of permissions", body = ListUserTargetPermissionsResponse),
+    (status = 200, description = "The list of permissions", body = [Permission]),
   ),
 )]
 pub fn list_user_target_permissions() {}

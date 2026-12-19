@@ -1,17 +1,15 @@
-import { fmtSizeBytes, Section } from "mogh_ui";
+import { Section } from "mogh_ui";
 import { useStatsGranularity } from "../hooks";
 import { ReactNode, useMemo } from "react";
-import { Types } from "komodo_client";
 import { hexColorByIntention } from "mogh_ui";
 import { useRead } from "@/lib/hooks";
-import { ChartLine, Download, Upload } from "lucide-react";
+import { ChartLine } from "lucide-react";
 import { ShowHideButton } from "mogh_ui";
 import {
   Center,
   Group,
   lighten,
   Loader,
-  Select,
   SimpleGrid,
   Stack,
   Text,
@@ -26,30 +24,25 @@ import {
   ResponsiveContainer,
   Legend,
 } from "recharts";
-import { ICONS } from "@/lib/icons";
 import { useLocalStorage } from "@mantine/hooks";
-
-type StatType =
-  | "Cpu"
-  | "Memory"
-  | "Disk"
-  | "Network Ingress"
-  | "Network Egress"
-  | "Load Average";
+import {
+  fmtChartTime,
+  historicalRefetchMs,
+  StatType,
+  statValue,
+} from "@/lib/stat-charts";
+import {
+  CHART_TOOLTIP,
+  fmtStatTick,
+  fmtStatValue,
+  GranularitySelect,
+  isNetworkStat,
+  STAT_TYPES,
+} from "./charts";
 
 type StatDatapoint = { date: number; value: number };
 
-const STAT_TYPES: [StatType, ReactNode][] = [
-  ["Load Average", <ICONS.LoadAvg size="1.1rem" />],
-  ["Cpu", <ICONS.Cpu size="1.1rem" />],
-  ["Memory", <ICONS.Memory size="1.1rem" />],
-  ["Disk", <ICONS.Disk size="1.1rem" />],
-  ["Network Ingress", <Download size="1.1rem" />],
-  ["Network Egress", <Upload size="1.1rem" />],
-];
-
 export default function ServerHistoricalStats({ id }: { id: string }) {
-  const [interval, setInterval] = useStatsGranularity();
   const [show, setShow] = useLocalStorage({
     key: "server-stats-historical-show-v1",
     defaultValue: true,
@@ -61,25 +54,7 @@ export default function ServerHistoricalStats({ id }: { id: string }) {
       icon={<ChartLine size="1.3rem" />}
       titleRight={
         <Group ml={{ sm: "xl" }} onClick={(e) => e.stopPropagation()}>
-          <Select
-            value={interval}
-            onChange={(interval) =>
-              interval && setInterval(interval as Types.Timelength)
-            }
-            data={[
-              Types.Timelength.FiveSeconds,
-              Types.Timelength.FifteenSeconds,
-              Types.Timelength.ThirtySeconds,
-              Types.Timelength.OneMinute,
-              Types.Timelength.FiveMinutes,
-              Types.Timelength.FifteenMinutes,
-              Types.Timelength.ThirtyMinutes,
-              Types.Timelength.OneHour,
-              Types.Timelength.SixHours,
-              Types.Timelength.OneDay,
-            ]}
-            w={120}
-          />
+          <GranularitySelect />
           <ShowHideButton show={show} setShow={setShow} />
         </Group>
       }
@@ -113,14 +88,7 @@ function StatChart({
       server: serverId,
       granularity,
     },
-    {
-      refetchInterval:
-        granularity === Types.Timelength.FiveSeconds
-          ? 5_000
-          : granularity === Types.Timelength.FifteenSeconds
-            ? 10_000
-            : 15_000,
-    },
+    { refetchInterval: historicalRefetchMs(granularity) },
   );
 
   const seriesData = useMemo(() => {
@@ -175,7 +143,7 @@ function StatChart({
     }
     const single = records.map((stat) => ({
       date: stat.ts,
-      value: getStat(stat, type),
+      value: statValue(stat, type),
     }));
     return [{ label: type, data: single }];
   }, [data, type]);
@@ -217,8 +185,9 @@ function StatChart({
     });
   }, [seriesData]);
 
-  const isNetwork = type === "Network Ingress" || type === "Network Egress";
+  const isNetwork = isNetworkStat(type);
   const isLoadAvg = type === "Load Average";
+  // In GB, stacked: used, then the reclaimable bands.
   const isMemory = type === "Memory";
 
   // Cap Y axis at total RAM so the gap above the stack reads as free.
@@ -233,28 +202,8 @@ function StatChart({
     [data, isMemory],
   );
 
-  const yTickFormatter = (value: number) => {
-    if (isNetwork) return fmtSizeBytes(value);
-    if (isLoadAvg) return value.toFixed(1);
-    if (isMemory) return `${value.toFixed(0)} GB`;
-    return `${value.toFixed(0)}%`;
-  };
-
-  const xTickFormatter = (ts: number) => {
-    const date = new Date(ts);
-    if (timeDiff < 2 * 60 * 60 * 1000) {
-      return date.toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-    }
-    return date.toLocaleString([], {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  };
+  const yTickFormatter = (value: number) =>
+    isMemory ? `${value.toFixed(0)} GB` : fmtStatTick(type, value);
 
   const gradientId = (label: string) =>
     `grad-${serverId}-${type.replace(/\s+/g, "-")}-${label.replace(/\s+/g, "-")}`;
@@ -307,7 +256,7 @@ function StatChart({
             />
             <XAxis
               dataKey="date"
-              tickFormatter={xTickFormatter}
+              tickFormatter={(ts: number) => fmtChartTime(ts, timeDiff)}
               tick={{ fontSize: 10, fill: "var(--mantine-color-dimmed)" }}
               axisLine={false}
               tickLine={false}
@@ -328,44 +277,42 @@ function StatChart({
               }
             />
             <Tooltip
-              contentStyle={{
-                backgroundColor: "var(--mantine-color-dark-7)",
-                border: "1px solid var(--mantine-color-dark-4)",
-                borderRadius: "var(--mantine-radius-sm)",
-                fontSize: 12,
+              {...CHART_TOOLTIP}
+              // Recharts sorts tooltip items by name by default, so sort by
+              // series order instead. Memory is reversed to list top-of-stack
+              // first, matching the chart.
+              itemSorter={(item) => {
+                const index = seriesData.findIndex(
+                  (s) => s.label === item.dataKey,
+                );
+                return isMemory ? -index : index;
               }}
-              labelStyle={{ color: "var(--mantine-color-dimmed)" }}
-              labelFormatter={(label) => new Date(Number(label)).toLocaleString()}
-              // Memory tooltip lists top-of-stack first, matching the chart.
-              itemSorter={
-                isMemory
-                  ? (item) =>
-                      -seriesData.findIndex((s) => s.label === item.dataKey)
-                  : undefined
-              }
               formatter={(value, name) => {
                 const v = Number(value);
-                const formatted = isNetwork
-                  ? fmtSizeBytes(v)
-                  : isLoadAvg
-                    ? v.toFixed(2)
-                    : isMemory
-                      ? `${v.toFixed(2)} GB`
-                      : `${v.toFixed(1)}%`;
-                return [formatted, name];
+                return [
+                  isMemory ? `${v.toFixed(2)} GB` : fmtStatValue(type, v),
+                  name,
+                ];
               }}
             />
             {(isLoadAvg || isMemory) && (
               <Legend
                 iconType="line"
                 wrapperStyle={{ fontSize: 11, paddingTop: 4 }}
+                // Recharts sorts legend items by label by default, which puts
+                // 15m ahead of 1m. Null keeps the series order.
+                itemSorter={null}
                 // Reversed so the legend reads top-of-stack first, like the chart.
                 content={
                   isMemory
                     ? ({ payload }) => (
                         <Group justify="center" gap="lg" pt={4}>
                           {[...(payload ?? [])].reverse().map((entry) => (
-                            <Group key={String(entry.value)} gap={6} wrap="nowrap">
+                            <Group
+                              key={String(entry.value)}
+                              gap={6}
+                              wrap="nowrap"
+                            >
                               <span
                                 style={{
                                   display: "inline-block",
@@ -409,14 +356,6 @@ function StatChart({
       )}
     </Stack>
   );
-}
-
-function getStat(stat: Types.SystemStatsRecord, type: StatType) {
-  if (type === "Cpu") return stat.cpu_perc || 0;
-  if (type === "Disk") return (100 * stat.disk_used_gb) / stat.disk_total_gb;
-  if (type === "Network Ingress") return stat.network_ingress_bytes || 0;
-  if (type === "Network Egress") return stat.network_egress_bytes || 0;
-  return 0;
 }
 
 function getColor(type: StatType) {

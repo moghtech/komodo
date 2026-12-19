@@ -1,4 +1,3 @@
-use anyhow::Context;
 use komodo_client::{
   api::read::*,
   entities::{
@@ -12,9 +11,9 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::query::get_all_tags,
-  permission::get_check_permissions,
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  state::{action_states, repo_state_cache},
+  state::{action_states, all_resources_cache, repo_state_cache},
 };
 
 use super::{ReadArgs, list_limit};
@@ -24,14 +23,17 @@ impl Resolve<ReadArgs> for GetRepo {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Repo> {
-    Ok(
-      get_check_permissions::<Repo>(
-        &self.repo,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut repo = get_check_permissions::<Repo>(
+      &self.repo,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Repo>(
+      &mut repo, user,
+    )
+    .await?;
+    Ok(repo)
   }
 }
 
@@ -95,7 +97,7 @@ impl Resolve<ReadArgs> for ListFullRepos {
     };
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
-    Ok(
+    let mut resources =
       resource::list_full_for_user_filtered::<Repo, _>(
         self.query,
         limit,
@@ -117,8 +119,19 @@ impl Resolve<ReadArgs> for ListFullRepos {
           }
         },
       )
-      .await?,
+      .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Repo>(
+      &mut resources,
+      user,
+    );
+    // The environment masked without Write.
+    resource::contents::config_contents_list_for_user::<Repo>(
+      &mut resources,
+      user,
     )
+    .await?;
+    Ok(resources)
   }
 }
 
@@ -148,16 +161,13 @@ impl Resolve<ReadArgs> for GetReposSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetReposSummaryResponse> {
-    let repos = resource::list_full_for_user::<Repo>(
-      Default::default(),
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let repos = cached_resources_for_user::<Repo>(
+      &all,
       user,
       PermissionLevel::Read.into(),
-      &[],
     )
-    .await
-    .context("failed to get repos from db")?;
+    .await?;
 
     let mut res = GetReposSummaryResponse::default();
 

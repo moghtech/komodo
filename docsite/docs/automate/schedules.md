@@ -27,7 +27,7 @@ failure_alert = true
 | `schedule_enabled` | Whether the schedule is active. | `true` |
 | `schedule_timezone` | [TZ identifier](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) (e.g. `America/New_York`). Uses Core's timezone if empty. | `""` |
 | `schedule_alert` | Send an alert each time the schedule runs. | `true` |
-| `failure_alert` | Send an alert when a scheduled run fails. | `true` |
+| `failure_alert` | Send an alert when a run gives an error. | `true` |
 
 ## Schedule formats
 
@@ -69,4 +69,4 @@ The **ListSchedules** API endpoint returns all configured schedules with their s
 
 ## Alerts
 
-When `schedule_alert` is enabled, Komodo sends an alert through your configured [Alerters](../resources) each time a scheduled Procedure or Action runs. If `failure_alert` is enabled, an additional alert is sent when the run fails.
+When `schedule_alert` is enabled, Komodo sends an alert through your configured [Alerters](../configuration/alerting.md#alerters) each time a scheduled Procedure or Action runs. If `failure_alert` is enabled, Komodo also sends an alert each time a run gives an error.

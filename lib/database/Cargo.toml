@@ -12,13 +12,24 @@ komodo_client = { workspace = true, features = ["mongo"] }
 # mogh
 mongo_indexed.workspace = true
 mungos.workspace = true
+mogh_encryption.workspace = true
 # external
 async-compression.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+mongodb.workspace = true
 anyhow.workspace = true
 bcrypt.workspace = true
-chrono.workspace = true
 tokio.workspace = true
+hmac.workspace = true
+jiff.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+regex.workspace = true

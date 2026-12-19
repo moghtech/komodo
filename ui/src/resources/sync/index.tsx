@@ -32,11 +32,8 @@ export function useFullResourceSync(id: string) {
 export const ResourceSyncComponents: RequiredResourceComponents<
   Types.ResourceSyncConfig,
   Types.ResourceSyncInfo,
-  Types.ResourceSyncListItemInfo,
-  Types.ResourceSyncQuerySpecifics
+  Types.ResourceSyncListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListResourceSyncs", { query, limit, page }).data,
   useListItem: useResourceSync,
   useFull: useFullResourceSync,
 
@@ -80,6 +77,7 @@ export const ResourceSyncComponents: RequiredResourceComponents<
       type="ResourceSync"
       readableType="Sync"
       config={() => ({ linked_repo: repoId })}
+      copyConfig={() => (repoId ? { linked_repo: repoId } : {})}
     />
   ),
 
@@ -119,7 +117,7 @@ export const ResourceSyncComponents: RequiredResourceComponents<
   },
 
   State: ({ id }) => {
-    let state = useResourceSync(id)?.info.state;
+    const state = useResourceSync(id)?.info.state;
     return (
       <StatusBadge text={state} intent={resourceSyncStateIntention(state)} />
     );
@@ -165,6 +163,4 @@ export const ResourceSyncComponents: RequiredResourceComponents<
   },
 
   Config: ResourceSyncTabs,
-
-  Page: {},
 };

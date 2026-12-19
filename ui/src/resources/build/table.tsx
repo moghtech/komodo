@@ -1,5 +1,5 @@
-import { useResourceSelectionState } from "@/lib/hooks";
-import { DataTable, SortableHeader } from "mogh_ui";
+import ResourceDataTable from "@/resources/data-table";
+import { SortableHeader } from "mogh_ui";
 import { Types } from "komodo_client";
 import { fmtVersion } from "@/lib/formatting";
 import { BuildComponents } from ".";
@@ -18,32 +18,16 @@ export default function BuildTable({
   resources: Types.BuildListItem[];
   /** When provided, sorting is handled server side,
    * and sort updates are passed to this callback. */
-  onServerSort?: (sort: {
-    sort_by?: string;
-    sort_desc?: boolean;
-  }) => void;
+  onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const selectionState = useResourceSelectionState("Build");
-
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
-      manualSorting={!!onServerSort}
-      onSortingStateChange={
-        onServerSort &&
-        ((sorting) => {
-          const sort = sorting.find((s) => SORT_KEYS.includes(s.id));
-          onServerSort(
-            sort ? { sort_by: sort.id, sort_desc: sort.desc } : {},
-          );
-        })
-      }
+      type="Build"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="builds"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        state: selectionState,
-      }}
+      resources={resources}
       columns={[
         {
           header: ({ column }) => (

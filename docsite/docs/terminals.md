@@ -65,7 +65,7 @@ await komodo.execute_container_terminal({
   container: "my-container",
   terminal: "debug",
   command: "cat /var/log/errors.log",
-  init: { command: "sh", mode: "Exec", recreate: "Never" },
+  init: { command: "sh", mode: "exec", recreate: "Never" },
 });
 
 // Stack service terminal

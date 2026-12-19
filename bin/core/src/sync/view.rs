@@ -1,16 +1,20 @@
 use std::collections::HashMap;
 
-use anyhow::Context;
-use database::mungos::find::find_collect;
 use komodo_client::entities::{
   ResourceTargetVariant,
   sync::{DiffData, ResourceDiff},
   tag::Tag,
   toml::ResourceToml,
 };
-use partial_derive2::MaybeNone;
 
-use super::ResourceSyncTrait;
+use crate::resource::secrets;
+
+use super::{
+  ResourceSyncTrait,
+  deltas::{
+    ResourceChange, ResourceDeltas, ResourceUpdate, compute_deltas,
+  },
+};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
@@ -22,129 +26,136 @@ pub async fn push_updates_for_view<Resource: ResourceSyncTrait>(
   match_tags: &[String],
   diffs: &mut Vec<ResourceDiff>,
 ) -> anyhow::Result<()> {
-  let current_map = find_collect(Resource::coll(), None, None)
-    .await
-    .context("failed to get resources from db")?
-    .into_iter()
-    .filter(|r| {
-      Resource::include_resource(
-        &r.name,
-        &r.config,
-        match_resource_type,
-        match_resources,
-        &r.tags,
-        id_to_tags,
-        match_tags,
-      )
-    })
-    .map(|r| (r.name.clone(), r))
-    .collect::<HashMap<_, _>>();
+  // The same deltas RunSync applies, rendered.
+  let ResourceDeltas { changes, to_delete } =
+    compute_deltas::<Resource>(
+      resources,
+      delete,
+      match_resource_type,
+      match_resources,
+      id_to_tags,
+      match_tags,
+    )
+    .await?;
 
-  let resources = resources
-    .into_iter()
-    .filter(|r| {
-      Resource::include_resource_partial(
-        &r.name,
-        &r.config,
-        match_resource_type,
-        match_resources,
-        &r.tags,
-        id_to_tags,
-        match_tags,
-      )
-    })
-    .collect::<Vec<_>>();
-
-  if delete {
-    for current_resource in current_map.values() {
-      if !resources.iter().any(|r| r.name == current_resource.name) {
-        diffs.push(ResourceDiff {
-          target: Resource::resource_target(
-            current_resource.id.clone(),
-          ),
-          data: DiffData::Delete {
-            current: super::toml::resource_to_toml::<Resource>(
-              current_resource.clone(),
-              false,
-              vec![],
-              id_to_tags,
-            )?,
-          },
-        });
-      }
-    }
+  for current in to_delete {
+    diffs.push(ResourceDiff {
+      target: Resource::resource_target(current.id.clone()),
+      data: DiffData::Delete {
+        current: super::toml::resource_to_toml::<Resource>(
+          redacted::<Resource>(&current),
+          false,
+          vec![],
+          id_to_tags,
+        )?,
+      },
+    });
   }
 
-  for mut proposed_resource in resources {
-    match current_map.get(&proposed_resource.name) {
-      Some(current_resource) => {
-        // First merge toml resource config (partial) onto default resource config.
-        // Makes sure things that aren't defined in toml (come through as None) actually get removed.
-        let propsed_config: Resource::Config =
-          proposed_resource.config.into();
-        proposed_resource.config = propsed_config.into();
-
-        // Resource::validate_partial_config(
-        //   &mut proposed_resource.config,
-        // );
-
-        let proposed = super::toml::resource_toml_to_toml_string::<
-          Resource,
-        >(proposed_resource.clone())?;
-
-        let mut diff = Resource::get_diff(
-          current_resource.config.clone(),
-          proposed_resource.config,
-        )?;
-
-        Resource::validate_diff(&mut diff);
-
-        let current_tags = current_resource
-          .tags
-          .iter()
-          .filter_map(|id| id_to_tags.get(id).map(|t| t.name.clone()))
-          .collect::<Vec<_>>();
-
-        // Only proceed if there are any fields to update,
-        // or a change to tags / description
-        if diff.is_none()
-          && proposed_resource.description
-            == current_resource.description
-          && proposed_resource.tags == current_tags
-        {
-          continue;
-        }
-
-        diffs.push(ResourceDiff {
-          target: Resource::resource_target(
-            current_resource.id.clone(),
-          ),
+  for change in changes {
+    let diff = match change {
+      ResourceChange::Create(proposed) => ResourceDiff {
+        // resources to Create don't have ids yet.
+        target: Resource::resource_target(String::new()),
+        data: DiffData::Create {
+          name: proposed.name.clone(),
+          proposed: super::toml::resource_toml_to_toml_string::<
+            Resource,
+          >(redacted_toml::<Resource>(
+            &proposed,
+          ))?,
+        },
+      },
+      ResourceChange::Update(update) => {
+        let ResourceUpdate {
+          current, proposed, ..
+        } = *update;
+        ResourceDiff {
+          target: Resource::resource_target(current.id.clone()),
           data: DiffData::Update {
-            current: super::toml::resource_to_toml::<Resource>(
-              current_resource.clone(),
-              proposed_resource.deploy,
-              proposed_resource.after,
-              id_to_tags,
-            )?,
-            proposed,
-          },
-        });
-      }
-      None => {
-        diffs.push(ResourceDiff {
-          // resources to Create don't have ids yet.
-          target: Resource::resource_target(String::new()),
-
-          data: DiffData::Create {
-            name: proposed_resource.name.clone(),
             proposed: super::toml::resource_toml_to_toml_string::<
               Resource,
-            >(proposed_resource)?,
+            >(redacted_toml::<Resource>(
+              &proposed,
+            ))?,
+            current: super::toml::resource_to_toml::<Resource>(
+              redacted::<Resource>(&current),
+              proposed.deploy,
+              proposed.after,
+              id_to_tags,
+            )?,
           },
-        });
+        }
       }
-    }
+    };
+    diffs.push(diff);
   }
 
   Ok(())
+}
+
+/// The pending view is stored on the sync,
+/// and shows the secrets redacted.
+fn redacted<R: ResourceSyncTrait>(
+  resource: &komodo_client::entities::resource::Resource<
+    R::Config,
+    R::Info,
+  >,
+) -> komodo_client::entities::resource::Resource<R::Config, R::Info> {
+  let mut resource = resource.clone();
+  secrets::redact_config::<R>(&mut resource.config);
+  resource
+}
+
+fn redacted_toml<R: ResourceSyncTrait>(
+  resource: &ResourceToml<R::PartialConfig>,
+) -> ResourceToml<R::PartialConfig> {
+  let mut resource = resource.clone();
+  secrets::redact_partial_config::<R>(&mut resource.config);
+  resource
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::{
+    build::{Build, BuildConfig},
+    resource::Resource,
+  };
+
+  use database::encryption::REDACTED;
+
+  use super::*;
+
+  /// The stored pending view quotes a Build's config with its secret
+  /// args redacted like its webhook secret, on both sides of a diff.
+  #[test]
+  fn pending_view_redacts_the_secret_args() {
+    let build = Resource::<BuildConfig, _> {
+      config: BuildConfig {
+        secret_args: String::from("TOKEN=hunter2"),
+        webhook_secret: String::from("hook"),
+        dockerfile: String::from("FROM alpine"),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let current = redacted::<Build>(&build);
+    assert_eq!(current.config.secret_args, REDACTED);
+    assert_eq!(current.config.webhook_secret, REDACTED);
+    assert_eq!(current.config.dockerfile, "FROM alpine");
+    let proposed = ResourceToml {
+      name: String::from("build"),
+      description: String::new(),
+      template: false,
+      tags: Vec::new(),
+      deploy: false,
+      after: Vec::new(),
+      config: build.config.clone().into(),
+    };
+    let proposed = redacted_toml::<Build>(&proposed);
+    assert_eq!(
+      proposed.config.secret_args.as_deref(),
+      Some(REDACTED)
+    );
+  }
 }

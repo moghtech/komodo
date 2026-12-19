@@ -71,7 +71,7 @@ pub struct GetContainersSummaryResponse {
   description = "List all containers on the target servers.",
   request_body(content = ListAllContainers),
   responses(
-    (status = 200, description = "The list of containers", body = ListAllContainersResponse),
+    (status = 200, description = "The list of containers", body = [ContainerListItem]),
   ),
 )]
 pub fn list_all_containers() {}
@@ -111,7 +111,7 @@ pub struct ListAllContainers {
 
   /// Set the limit for number of containers per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -141,7 +141,7 @@ pub type ListAllContainersResponse = Vec<ContainerListItem>;
   description = "List all containers on the target server.",
   request_body(content = ListContainers),
   responses(
-    (status = 200, description = "The list of containers", body = ListContainersResponse),
+    (status = 200, description = "The list of containers", body = [ContainerListItem]),
   ),
 )]
 pub fn list_containers() {}
@@ -180,6 +180,14 @@ pub type ListContainersResponse = Vec<ContainerListItem>;
 pub fn inspect_container() {}
 
 /// Inspect a container on the server. Response: [Container].
+///
+/// Needs the Inspect permission on the Server. The answer holds the
+/// container's environment, with the secrets interpolated: for users
+/// without Write on the Server (admins aside), every secret Komodo
+/// knows is masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, entrypoint, labels, healthcheck,
+/// mounts). A keyword of the answer (eg. a container state) stays as
+/// it is, also when a secret has the same value: it is no secret.
 ///
 /// Pre v2.3.0, called `InspectDockerContainer`
 #[typeshare]
@@ -341,7 +349,7 @@ pub type SearchContainerLogResponse = Log;
   description = "List all compose projects on the target server.",
   request_body(content = ListComposeProjects),
   responses(
-    (status = 200, description = "The list of compose projects", body = ListComposeProjectsResponse),
+    (status = 200, description = "The list of compose projects", body = [ComposeProject]),
   ),
 )]
 pub fn list_compose_projects() {}
@@ -372,7 +380,7 @@ pub type ListComposeProjectsResponse = Vec<ComposeProject>;
   description = "List the container networks on the server.",
   request_body(content = ListNetworks),
   responses(
-    (status = 200, description = "The list of networks", body = ListNetworksResponse),
+    (status = 200, description = "The list of networks", body = [NetworkListItem]),
   ),
 )]
 pub fn list_networks() {}
@@ -411,6 +419,11 @@ pub fn inspect_network() {}
 
 /// Inspect a container network on the server. Response: [InspectNetworkResponse].
 ///
+/// Needs the Inspect permission on the Server. For users without
+/// Write on the Server (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer, as
+/// `InspectContainer` masks it.
+///
 /// Pre v2.3.0, called `InspectDockerNetwork`
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
@@ -438,7 +451,7 @@ pub type InspectNetworkResponse = Network;
   description = "List the container images locally cached on the target server.",
   request_body(content = ListImages),
   responses(
-    (status = 200, description = "The list of images", body = ListImagesResponse),
+    (status = 200, description = "The list of images", body = [ImageListItem]),
   ),
 )]
 pub fn list_images() {}
@@ -478,6 +491,11 @@ pub fn inspect_image() {}
 
 /// Inspect a container image on the server. Response: [Image].
 ///
+/// Needs the Inspect permission on the Server. For users without
+/// Write on the Server (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer, as
+/// `InspectContainer` masks it.
+///
 /// Pre v2.3.0, called `InspectDockerImage`
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
@@ -505,12 +523,17 @@ pub type InspectImageResponse = Image;
   description = "Get image history from the server.",
   request_body(content = ListImageHistory),
   responses(
-    (status = 200, description = "The image history", body = ListImageHistoryResponse),
+    (status = 200, description = "The image history", body = [ImageHistoryResponseItem]),
   ),
 )]
 pub fn list_image_history() {}
 
 /// Get image history from the server. Response: [ListImageHistoryResponse].
+///
+/// Needs the Inspect permission on the Server. For users without
+/// Write on the Server (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer, as
+/// `InspectContainer` masks it.
 ///
 /// Pre v2.3.0, called `ListDockerImageHistory`
 #[typeshare]
@@ -539,7 +562,7 @@ pub type ListImageHistoryResponse = Vec<ImageHistoryResponseItem>;
   description = "List all container volumes on the target server.",
   request_body(content = ListVolumes),
   responses(
-    (status = 200, description = "The list of volumes", body = ListVolumesResponse),
+    (status = 200, description = "The list of volumes", body = [VolumeListItem]),
   ),
 )]
 pub fn list_volumes() {}
@@ -578,6 +601,11 @@ pub type ListVolumesResponse = Vec<VolumeListItem>;
 pub fn inspect_volume() {}
 
 /// Inspect a container volume on the server. Response: [Volume].
+///
+/// Needs the Inspect permission on the Server. For users without
+/// Write on the Server (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer, as
+/// `InspectContainer` masks it.
 ///
 /// Pre v2.3.0, called `InspectDockerVolume`
 #[typeshare]

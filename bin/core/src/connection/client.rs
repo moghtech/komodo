@@ -2,26 +2,19 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use komodo_client::entities::server::Server;
-use periphery_client::{
-  CONNECTION_RETRY_SECONDS, transport::LoginMessage,
-};
+use periphery_client::CONNECTION_RETRY_SECONDS;
 use transport::{
   auth::{
     AddressConnectionIdentifiers, ClientLoginFlow,
     ConnectionIdentifiers,
   },
   fix_ws_address,
-  websocket::{
-    Websocket, WebsocketExt as _, login::LoginWebsocketExt,
-    tungstenite::TungsteniteWebsocket,
-  },
+  websocket::tungstenite::{Connected, TungsteniteWebsocket},
 };
 
 use crate::{
-  config::{core_config, core_connection_query},
-  monitor::refresh_server_cache,
-  periphery::PeripheryClient,
-  state::periphery_connections,
+  config::core_connection_query, monitor::refresh_server_cache,
+  periphery::PeripheryClient, state::periphery_connections,
 };
 
 use super::{PeripheryConnection, PeripheryConnectionArgs};
@@ -30,7 +23,6 @@ impl PeripheryConnectionArgs<'_> {
   pub async fn spawn_client_connection(
     self,
     id: String,
-    insecure: bool,
   ) -> anyhow::Result<PeripheryClient> {
     let Some(address) = self.address else {
       return Err(anyhow!(
@@ -41,12 +33,12 @@ impl PeripheryConnectionArgs<'_> {
     let address = fix_ws_address(address);
     let identifiers =
       AddressConnectionIdentifiers::extract(&address)?;
-    let endpoint = format!("{address}/?{}", core_connection_query());
+    let query = core_connection_query()?;
+    let endpoint = format!("{address}/?{query}");
+    let insecure = self.insecure_tls();
 
     let (connection, mut receiver) =
       periphery_connections().insert(id.clone(), self).await;
-
-    let responses = connection.responses.clone();
 
     let _id = id.clone();
     tokio::spawn(async move {
@@ -75,16 +67,14 @@ impl PeripheryConnectionArgs<'_> {
 
         debug!(
           host = identifiers.host(),
-          query = core_connection_query(),
+          query = query,
           sec_websocket_accept = accept.to_str().unwrap_or_default(),
           resource_id = connection.args.id,
           "[PERIPHERY AUTH] Zero trust identifiers"
         );
 
-        let identifiers = identifiers.build(
-          accept.as_bytes(),
-          core_connection_query().as_bytes(),
-        );
+        let identifiers =
+          identifiers.build(accept.as_bytes(), query.as_bytes());
 
         if let Err(e) =
           connection.client_login(&mut socket, identifiers).await
@@ -113,13 +103,18 @@ impl PeripheryConnectionArgs<'_> {
       }
     });
 
-    Ok(PeripheryClient { id, responses })
+    Ok(PeripheryClient { id })
   }
 }
 
 impl PeripheryConnection {
-  /// Custom Core -> Periphery side only login wrapper
-  /// to implement passkey support for backward compatibility
+  /// The Core -> Periphery side only login wrapper.
+  ///
+  /// Periphery first sends the `V1PasskeyFlow` message, which used to
+  /// pick the legacy passkey login, removed in v2.4. A Periphery from
+  /// v2.4 on always sends `false`. One before v2.4 with `passkeys`
+  /// but no `core_public_keys` configured sends `true`, and is
+  /// refused.
   #[instrument(
     "PeripheryLogin",
     skip(self, socket, identifiers),
@@ -131,7 +126,7 @@ impl PeripheryConnection {
   )]
   async fn client_login(
     &self,
-    socket: &mut TungsteniteWebsocket,
+    socket: &mut Connected,
     identifiers: ConnectionIdentifiers<'_>,
   ) -> anyhow::Result<()> {
     // Get the required auth type
@@ -142,61 +137,26 @@ impl PeripheryConnection {
         .context("Failed to receive Login V1PasskeyFlow message")?;
 
     if v1_passkey_flow {
-      handle_passkey_login(socket, self.args.passkey.as_deref()).await
-    } else {
-      self
-        .handle_login::<_, ClientLoginFlow>(socket, identifiers, true)
+      let e = anyhow!(
+        "Periphery is still configured for legacy passkey login, which Komodo v2.4 \
+        removed. Set 'core_public_keys' (PERIPHERY_CORE_PUBLIC_KEYS) instead."
+      );
+      // Periphery is waiting for the passkey: tell it why none comes.
+      if let Err(e) = socket
+        .send_login_error(&e)
         .await
+        .context("Failed to send login failed to Periphery")
+      {
+        // Log additional error
+        warn!("{e:#}");
+      }
+      // Close socket
+      let _ = socket.close().await;
+      return Err(e);
     }
-  }
-}
 
-#[instrument("V1PasskeyPeripheryLoginFlow", skip(socket, passkey))]
-async fn handle_passkey_login(
-  socket: &mut TungsteniteWebsocket,
-  // for legacy auth
-  passkey: Option<&str>,
-) -> anyhow::Result<()> {
-  let res = async {
-    let passkey = if let Some(passkey) = passkey {
-      passkey.as_bytes().to_vec()
-    } else {
-      core_config()
-        .passkey
-        .as_deref()
-        .context("Periphery requires passkey auth")?
-        .as_bytes()
-        .to_vec()
-    };
-
-    socket
-      .send_message(LoginMessage::V1Passkey(passkey))
+    self
+      .handle_login::<_, ClientLoginFlow>(socket, identifiers, true)
       .await
-      .context("Failed to send Login V1Passkey message")?;
-
-    // Receive login state message and return based on value
-    socket
-      .recv_login_success()
-      .await
-      .context("Failed to receive Login Success message")?;
-
-    anyhow::Ok(())
-  }
-  .await;
-  if let Err(e) = res {
-    if let Err(e) = socket
-      .send_login_error(&e)
-      .await
-      .context("Failed to send login failed to Periphery")
-    {
-      // Log additional error
-      warn!("{e:#}");
-    }
-    // Close socket
-    let _ = socket.close().await;
-    // Return the original error
-    Err(e)
-  } else {
-    Ok(())
   }
 }

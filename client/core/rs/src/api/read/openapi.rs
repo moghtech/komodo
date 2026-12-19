@@ -11,6 +11,7 @@ use crate::api::read;
     read::list_secrets,
     read::list_onboarding_keys,
     read::list_schedules,
+    read::list_active_resources,
     // git / registry providers
     read::get_git_provider_account,
     read::list_git_provider_accounts,
@@ -46,6 +47,7 @@ use crate::api::read;
     read::get_server,
     read::get_server_action_state,
     read::get_servers_summary,
+    read::get_server_resource_counts,
     read::get_server_state,
     read::get_periphery_information,
     read::get_system_information,
@@ -159,6 +161,9 @@ use crate::api::read;
     // user
     read::list_api_keys,
     read::list_api_keys_for_service_user,
+    read::list_signing_keys,
+    read::list_signing_keys_for_service_user,
+    read::list_login_records,
     read::list_users,
     read::find_user,
     read::get_username,

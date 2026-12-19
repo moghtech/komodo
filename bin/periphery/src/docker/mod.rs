@@ -9,10 +9,12 @@ use komodo_client::entities::{
   update::Log,
 };
 use shell_escape::unix::escape;
+use tokio_util::sync::CancellationToken;
 
 pub mod compose;
 pub mod config;
 pub mod image;
+pub mod rotation;
 pub mod secret;
 pub mod stack;
 pub mod stats;
@@ -35,6 +37,37 @@ impl DockerClient {
       .context("Failed to connect to docker api. Docker monitoring won't work and will return empty results.")?;
     Ok(DockerClient { docker })
   }
+}
+
+/// Checks a container / volume / network name (or a swarm service,
+/// node, task or secret name / id) which a request puts into a
+/// bollard url path, before it does.
+///
+/// bollard up to 0.21 put it there as is (`/containers/{name}/json`),
+/// so a name holding `/`, `?`, `#` or `%`, or a `.` / `..` segment,
+/// pointed the request at another GET endpoint of the Docker API
+/// (`../swarm`, `x/archive?path=...#`). bollard 0.22 percent-encodes
+/// the name as one path segment and refuses a `.` / `..` segment
+/// itself, so this check is a second line now. It stays to refuse
+/// such a name before any request, with an error which names the
+/// kind of object, and to keep the guard if a later bollard changes
+/// its escaping. Docker accepts none of these characters in these
+/// names, so no real one is refused. Image names are not checked
+/// here: they hold `/`.
+fn url_path_name<'a>(
+  kind: &str,
+  name: &'a str,
+) -> anyhow::Result<&'a str> {
+  if name.is_empty()
+    || name == "."
+    || name == ".."
+    || name.contains(['/', '?', '#', '%'])
+  {
+    return Err(anyhow!(
+      "Invalid {kind} name {name:?}: Docker {kind} names hold no '/', '?', '#' or '%'"
+    ));
+  }
+  Ok(name)
 }
 
 /// Returns whether login was actually performed.
@@ -86,13 +119,17 @@ pub async fn docker_login(
   Err(e.context(format!("Registry {domain} login error")))
 }
 
-#[instrument("PullImage")]
-pub async fn pull_image(image: &str) -> Log {
+/// `cancel` is the deploy's ([crate::deploy::RunningDeploy::cancel]).
+#[instrument("PullImage", skip(cancel))]
+pub async fn pull_image(
+  image: &str,
+  cancel: CancellationToken,
+) -> Log {
   let command = format!("docker pull -- {image}");
   run_komodo_standard_command(
     "Docker Pull",
     command,
-    CommandOptions::default(),
+    CommandOptions::default().cancel(cancel),
   )
   .await
 }
@@ -438,7 +475,7 @@ fn convert_task_spec_container_spec(
     mounts: spec.mounts.map(|mounts| mounts.into_iter().map(convert_mount).collect()),
     stop_signal: spec.stop_signal,
     stop_grace_period: spec.stop_grace_period,
-    health_check: spec.health_check.map(convert_health_config),
+    health_check: spec.healthcheck.map(convert_health_config),
     hosts: spec.hosts,
     dns_config: spec.dns_config.map(|config| TaskSpecContainerSpecDnsConfig {
       nameservers: config.nameservers,
@@ -496,5 +533,101 @@ fn convert_tls_info(tls_info: bollard::models::TlsInfo) -> TlsInfo {
     trust_root: tls_info.trust_root,
     cert_issuer_subject: tls_info.cert_issuer_subject,
     cert_issuer_public_key: tls_info.cert_issuer_public_key,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn url_path_names_stay_one_path_segment() {
+    for valid in [
+      "web",
+      "komodo-core-1",
+      "my_app.v2",
+      "4f6c1a2b3c4d",
+      "bridge",
+      "docker_gwbridge",
+      "stack_db-data",
+      "x1abcdefghij",
+      "node.example.com",
+    ] {
+      assert_eq!(url_path_name("container", valid).unwrap(), valid);
+    }
+    for invalid in [
+      "",
+      ".",
+      "..",
+      "../swarm",
+      "x/archive?path=/etc/shadow#",
+      "web?size=1",
+      "web#",
+      "%2e%2e",
+      "/web",
+    ] {
+      assert!(
+        url_path_name("container", invalid).is_err(),
+        "{invalid}"
+      );
+    }
+  }
+
+  /// Every inspect which puts a name into the url path refuses one
+  /// which would leave its path segment, before any request: the
+  /// client here points at a plain file, not a Docker socket, so a
+  /// request made would fail with a connection error instead.
+  #[tokio::test]
+  async fn inspects_refuse_names_leaving_the_path_segment() {
+    let socket = std::env::temp_dir().join(format!(
+      "komodo-not-a-docker-socket-{}",
+      std::process::id()
+    ));
+    std::fs::write(&socket, "").unwrap();
+    let client = DockerClient {
+      docker: Docker::connect_with_socket(
+        socket.to_str().unwrap(),
+        1,
+        bollard::API_DEFAULT_VERSION,
+      )
+      .unwrap(),
+    };
+    let name = "../swarm";
+    let errors = [
+      client
+        .inspect_container(name)
+        .await
+        .map(|_| ())
+        .unwrap_err(),
+      client.inspect_volume(name).await.map(|_| ()).unwrap_err(),
+      client.inspect_network(name).await.map(|_| ()).unwrap_err(),
+      client
+        .inspect_swarm_service(name)
+        .await
+        .map(|_| ())
+        .unwrap_err(),
+      client
+        .inspect_swarm_node(name)
+        .await
+        .map(|_| ())
+        .unwrap_err(),
+      client
+        .inspect_swarm_task(name)
+        .await
+        .map(|_| ())
+        .unwrap_err(),
+      client
+        .inspect_swarm_secret(name)
+        .await
+        .map(|_| ())
+        .unwrap_err(),
+    ];
+    for e in errors {
+      assert!(format!("{e:#}").contains("Invalid"), "{e:#}");
+    }
+    // A valid name does reach the (not a) socket.
+    let e = client.inspect_container("web").await.unwrap_err();
+    assert!(!format!("{e:#}").contains("Invalid"), "{e:#}");
+    let _ = std::fs::remove_file(&socket);
   }
 }

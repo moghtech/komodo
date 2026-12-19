@@ -65,7 +65,7 @@ export default function ImageRegistryConfig({
           id={builderId}
           type="Builder"
           accountType="docker"
-          provider={registry?.domain!}
+          provider={registry?.domain}
           selected={registry?.account}
           onSelect={(account) =>
             setRegistry({
@@ -78,7 +78,7 @@ export default function ImageRegistryConfig({
         />
         <OrganizationSelector
           organizations={organizations}
-          selected={registry?.organization!}
+          selected={registry?.organization}
           onSelect={(organization) =>
             setRegistry({
               ...registry,

@@ -17,10 +17,17 @@ export default function ComposeAndEnv({
           language="yaml"
         />
       </TabItem>
-      <TabItem value="compose.env">
+      <TabItem value="core.env">
         <RemoteCodeFile
-          title="https://github.com/moghtech/komodo/blob/main/compose/compose.env"
-          url="https://raw.githubusercontent.com/moghtech/komodo/main/compose/compose.env"
+          title="https://github.com/moghtech/komodo/blob/main/compose/core.env"
+          url="https://raw.githubusercontent.com/moghtech/komodo/main/compose/core.env"
+          language="bash"
+        />
+      </TabItem>
+      <TabItem value="periphery.env">
+        <RemoteCodeFile
+          title="https://github.com/moghtech/komodo/blob/main/compose/periphery.env"
+          url="https://raw.githubusercontent.com/moghtech/komodo/main/compose/periphery.env"
           language="bash"
         />
       </TabItem>

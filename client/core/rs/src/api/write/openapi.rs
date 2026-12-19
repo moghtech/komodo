@@ -35,6 +35,7 @@ use crate::api::write;
     write::write_stack_file_contents,
     write::refresh_stack_cache,
     write::check_stack_for_update,
+    write::batch_check_stack_for_update,
     // deployment
     write::create_deployment,
     write::copy_deployment,
@@ -43,6 +44,7 @@ use crate::api::write;
     write::update_deployment,
     write::rename_deployment,
     write::check_deployment_for_update,
+    write::batch_check_deployment_for_update,
     // build
     write::create_build,
     write::copy_build,
@@ -125,6 +127,7 @@ use crate::api::write;
     // user
     write::push_recently_viewed,
     write::set_last_seen_update,
+    write::end_user_sessions,
     write::delete_user,
     write::create_local_user,
     write::create_service_user,
@@ -132,6 +135,11 @@ use crate::api::write;
     // api key
     write::create_api_key_for_service_user,
     write::delete_api_key_for_service_user,
+    write::update_api_key,
+    // signing key
+    write::create_signing_key_for_service_user,
+    write::delete_signing_key_for_service_user,
+    write::update_signing_key,
     // provider
     write::create_git_provider_account,
     write::update_git_provider_account,

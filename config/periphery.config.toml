@@ -13,8 +13,32 @@
 ## file will be located either in `/etc/komodo/periphery.config.toml`,
 ## or for user installs, `$HOME/.config/komodo/periphery.config.toml`.
 
-## Most fields can also be configured using environment variables.
-## Environment variables will override values set in this file.
+## Most fields can also be configured using environment variables, named on the field's
+## `Env:` line. Environment variables will override values set in this file,
+## and command line arguments override both.
+## Every variable can also be given as a file holding its value (eg. a docker secret):
+## PERIPHERY_ONBOARDING_KEY_FILE=/run/secrets/onboarding_key for PERIPHERY_ONBOARDING_KEY. The file wins.
+## Except PERIPHERY_PRIVATE_KEY_FILE, which names the key file itself (`file:<path>`), which
+## Periphery reads, creates when missing, and rotates.
+## A blank variable (empty, or only spaces or commas) counts as not set: the value of
+## the config file stays. PERIPHERY_HEALTH_FILE set empty disables the health file,
+## and PERIPHERY_CORE_PUBLIC_KEYS set blank stops Periphery (see `core_public_keys`).
+## Lists are comma separated, eg. PERIPHERY_ALLOWED_IPS="10.0.0.1, 10.0.10.0/24".
+## Spaces around the entries are trimmed, and empty entries dropped.
+## A value which doesn't parse stops Periphery, with an error naming the variable (never the value).
+## The Periphery image sets PERIPHERY_PRIVATE_KEY and PERIPHERY_HEALTH_FILE,
+## so `private_key` and `health_file` in a config file don't apply in the container.
+
+## Values in config files can read environment variables with `${VARIABLE}`.
+
+## Periphery reads the config files given with `--config-path` (or PERIPHERY_CONFIG_PATHS,
+## which the image sets to `/config`), files or directories. In a directory, it loads the files
+## whose whole name matches one of the config keywords (default: `*config.*`), in name order,
+## later ones overriding earlier ones. A config file which can't be read,
+## or doesn't parse, stops Periphery from starting.
+## A path can also be a `cicada://` source, to load the file from Cicada:
+## https://docs.mogh.tech/cicada/docs/intro#loading-komodo-configuration-from-cicada
+## Docs: https://komo.do/docs/setup/connect-servers#passing-config-files
 
 ## You can also use JSON or YAML if preferred. You can convert here:
 ##   - YAML: https://it-tools.tech/toml-to-yaml
@@ -75,6 +99,11 @@ disable_terminals = false
 disable_container_terminals = false
 
 ## How often Periphery polls the host for system stats, like CPU / memory usage.
+## Network ingress / egress count the host's physical interfaces only (not loopback,
+## bridges, container / VM links, tunnels, bonds or VLANs, told apart by name), read from
+## the network namespace of the host's init: in the Periphery container, this needs the
+## host's /proc mounted (`/proc:/proc`, as in the bundled compose file), without it the
+## numbers are the Periphery container's own traffic.
 ## To effectively disable polling, set this to something like 1-hr.
 ## Env: PERIPHERY_STATS_POLLING_RATE
 ## Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html
@@ -105,6 +134,17 @@ include_disk_mounts = []
 ## Default: empty, which won't exclude any disks.
 exclude_disk_mounts = []
 
+## Optional. Path to a file Periphery maintains to reflect its connection status.
+## The file is created (containing the connected Core hosts) once a Core connection
+## is logged in, in either connection direction, and removed when the last connection drops.
+## Any stale file is removed on startup. The Periphery Docker image uses this for its HEALTHCHECK.
+## Env: PERIPHERY_HEALTH_FILE
+## Default: none, no file is written.
+## The Periphery image sets PERIPHERY_HEALTH_FILE=/tmp/periphery-healthy, which overrides
+## this field: change it (or disable it with an empty value) in the container environment.
+## If you disable it, also disable the healthcheck of the container (`healthcheck: disable: true`).
+# health_file = "/tmp/periphery-healthy"
+
 ########
 # AUTH #
 ########
@@ -112,23 +152,47 @@ exclude_disk_mounts = []
 ## The private key used with the Noise handshake.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Periphery will generate and write new key to the path.
+## PERIPHERY_PRIVATE_KEY_FILE=/path/to/file is the same as PERIPHERY_PRIVATE_KEY=file:/path/to/file.
+## A key rotation (RotateServerKeys) writes beside the file (`.next`, `.old`), so its directory
+## must be writable for a rotation. A key file which can't be rotated where it is (one under
+## /run/secrets/, a read-only mount, or a single file mount Periphery can't write) loads, and is
+## not rotated: the daily rotation of all Servers skips it, and rotating that Server alone says why.
+## A key given inline must be PKCS#8, PEM or base64 DER as `periphery key gen` /
+## `openssl genpkey -algorithm X25519` write it, or exactly 32 raw bytes: a shorter value
+## would make a guessable key, and stops Periphery. A key file holds PEM or base64 DER, or
+## exactly 32 raw bytes (one trailing line break allowed). A PERIPHERY_PRIVATE_KEY_FILE
+## holding a shorter raw value (before v2.4 it was trimmed and zero padded) stops
+## Periphery. An inline key is never rotated.
+## At startup, Periphery adds a post-quantum key to a key file which has none (the public key stays).
+## Docs: https://komo.do/docs/setup/connect-servers#post-quantum-authentication
 ## Env: PERIPHERY_PRIVATE_KEY or PERIPHERY_PRIVATE_KEY_FILE
 ## Default: "file:${root_directory}/keys/periphery.key"
-## Image Default: "file:/config/keys/periphery.key" (matching Core image)
+## The Periphery image sets PERIPHERY_PRIVATE_KEY="file:/config/keys/periphery.key" (matching
+## the Core image), which overrides this field: change it in the container environment,
+## with PERIPHERY_PRIVATE_KEY or PERIPHERY_PRIVATE_KEY_FILE.
 # private_key = "file:/path/to/file"
 
-## Accepted public keys to allow Core(s) to connect.
-## Periphery gains knowledge of the Core public key through the noise handshake.
-## If neither these nor passkeys provided, inbound connections will not be authenticated.
+## The public keys Core may have. They are checked on every Core connection,
+## in both directions (Core -> Periphery and Periphery -> Core).
 ## Accepts Spki base64 DER directly and PEM file. Use `file:/path/to/core.pub` to load from file.
+## Core's public key is in the Core logs on startup, and in the Komodo UI on the Settings page.
 ## Env: PERIPHERY_CORE_PUBLIC_KEYS
-## Optional, no default.
+## Default: "file:${root_directory}/keys/core.pub". While that file doesn't exist, the first
+## Core to log in (in either direction) is trusted, and its public key is written there.
+## Cores with another key are refused from then on. To trust another Core,
+## put its public key there (or set this field), and restart Periphery.
+## With the inbound server on, whoever reaches it first is trusted as that first Core:
+## set Core's key here, or let only Core reach the port until it has connected.
+## (With the inbound server on, a `file:` key set here must exist, or Periphery doesn't start.)
+## Set but empty (`core_public_keys = ""`, or `PERIPHERY_CORE_PUBLIC_KEYS=` from an undefined
+## compose variable) stops Periphery at startup: remove it to use the default.
+## Core key rotation (RotateCoreKeys) writes Core's next key beside the `file:` pin of that Core
+## (`<file>.next`, accepted too until Core switches), then into the pin: a Core key given inline
+## here can't be rotated (the rotation is aborted): use a `file:` pin for it, or disable this
+## Server in Komodo for the rotation, then add Core's new key here and enable it again.
+## A key followed by `.<fingerprint>` (as Core shows it from v2.4) also requires Core's post-quantum key.
+## Docs: https://komo.do/docs/setup/connect-servers#post-quantum-authentication
 # core_public_keys = "MCowBQYDK2VuAyEATZgrjGHeF0KJUe0+n77+qAWOg3YzEzXOmQWaRgO3OGQ=, file:/path/to/key2.pub"
-
-## Deprecated. Legacy v1 compatibility.
-## Users should upgrade to private / public key authentication.
-## Env: PERIPHERY_PASSKEYS
-# passkeys = ["default-passkey"]
 
 #################
 # OUTBOUND MODE #
@@ -136,9 +200,15 @@ exclude_disk_mounts = []
 
 ## The address of Komodo Core. Must be reachable from this host.
 ## If provided, Periphery will operate in outbound mode.
-## Env: PERIPHERY_CORE_ADDRESS
+## Env: PERIPHERY_CORE_ADDRESS (or PERIPHERY_CORE_ADDRESSES)
 ## Default: None
 # core_address = "demo.komo.do"
+
+## Connect to Core over `wss://` without verifying its TLS certificate,
+## eg. a self signed one. Core is still checked against `core_public_keys`.
+## Env: PERIPHERY_CORE_TLS_INSECURE_SKIP_VERIFY
+## Default: false
+# core_tls_insecure_skip_verify = false
 
 ## The Server this Periphery agent should connect as.
 ## Must match an existing Server name or id.
@@ -147,8 +217,9 @@ exclude_disk_mounts = []
 # connect_as = "server-name"
 
 ## Make Onboarding Keys in Server settings.
-## Not needed if connecting as Server that already exists.
-## Env: PERIPHERY_ONBOARDING_KEY
+## Not needed if connecting as Server that already exists. Once the Server
+## is onboarded, remove the key from here: it can onboard more Servers.
+## Env: PERIPHERY_ONBOARDING_KEY or PERIPHERY_ONBOARDING_KEY_FILE
 # onboarding_key = "MC4CAQAwBQYDK2VuBCIEIHPHNA/0M9ejFviE2y4dpyczAvnAwPWDQtGGGhEJ2G6K"
 
 ################
@@ -157,7 +228,7 @@ exclude_disk_mounts = []
 
 ## Enable the inbound connection server for
 ## Core -> Periphery connection.
-## Env: PERIHERY_SERVER_ENABLED
+## Env: PERIPHERY_SERVER_ENABLED
 ## Default: If 'core_addresses' are defined, false, otherwise true.
 # server_enabled = true
 
@@ -173,14 +244,18 @@ port = 8120
 bind_ip = "[::]"
 
 ## Optional. Limit the ip addresses which can connect to Periphery.
-## Supports Ipv4 / Ipv6 addresses and subnets.
+## Each entry is an IPv4 / IPv6 address, or a subnet in CIDR notation,
+## eg. "12.34.56.78", "10.0.10.0/24", "fd00::/8". An IPv4 client matches its
+## address in either form, "12.34.56.78" or "::ffff:12.34.56.78".
+## Hostnames, wildcards (10.0.0.*) and ranges aren't supported: an entry which isn't
+## an address or subnet stops Periphery from starting, with an error naming it.
 ## Examples: allowed_ips = ["::ffff:12.34.56.78", "10.0.10.0/24"]
 ## Env: PERIPHERY_ALLOWED_IPS
 ## Default: empty, which will not block any request by ip.
 allowed_ips = []
 
 ## Enable HTTPS server using the given key and cert.
-## If true and a key / cert at the given paths are not found, 
+## If true and a key / cert at the given paths are not found,
 ## self signed keys will be generated using openssl.
 ## Env: PERIPHERY_SSL_ENABLED
 ## Default: true
@@ -192,35 +267,65 @@ ssl_enabled = true
 # ssl_key_file = "/etc/komodo/ssl/key.pem"
 
 ## Path to the ssl cert.
+## A renewed key / cert written to these paths is served within a minute, no
+## restart needed (open connections keep the one they started with).
 ## Env: PERIPHERY_SSL_CERT_FILE
 ## Default: ${root_directory}/ssl/cert.pem
 # ssl_cert_file = "/etc/komodo/ssl/cert.pem"
+
+## How long a client has to send the headers of a request, in seconds,
+## from connecting (after the TLS handshake) or, on a kept alive HTTP/1
+## connection, from the previous response. Clients which don't are
+## disconnected (slowloris), and idle keep-alive connections are closed
+## after this long. The Core websocket, once connected, is not affected.
+## 0 waits without a limit.
+## Env: PERIPHERY_HTTP_HEADER_READ_TIMEOUT_SECONDS
+## Default: 30
+http_header_read_timeout_seconds = 30
 
 ###########
 # LOGGING #
 ###########
 
-## Specify the logging verbosity
-## Options: off, error, warn, info, debug, trace
+## Specify the logging verbosity. The `--log-level` argument overrides it.
+## Options: error, warn, info, debug, trace
 ## Default: info
 ## Env: PERIPHERY_LOGGING_LEVEL
 logging.level = "info"
 
 ## Specify the logging format for stdout / stderr.
+## `none` turns off logging to stdout / stderr.
 ## Env: PERIPHERY_LOGGING_STDIO
 ## Options: standard, json, none
 ## Default: standard
 logging.stdio = "standard"
 
+## Include the location of each log (the module which logged it).
+## Env: PERIPHERY_LOGGING_LOCATION
+## Default: false
+logging.location = false
+
+## Color the logs with ANSI codes.
+## Env: PERIPHERY_LOGGING_ANSI
+## Default: true
+logging.ansi = true
+
+## Start each log with a timestamp.
+## Env: PERIPHERY_LOGGING_TIMESTAMPS
+## Default: true
+logging.timestamps = true
+
 ## Specify a opentelemetry otlp endpoint to send traces to.
-## Example: http://localhost:4317.
+## This is OTLP over HTTP (protobuf), gRPC (port 4317) is not supported.
+## A url without a path gets the standard `/v1/traces` appended.
+## Example: http://localhost:4318/v1/traces
 ## Env: PERIPHERY_LOGGING_OTLP_ENDPOINT
 ## Optional, no default
 logging.otlp_endpoint = ""
 
 ## Set the opentelemetry service name attached to the telemetry Periphery will send.
 ## Env: PERIPHERY_LOGGING_OPENTELEMETRY_SERVICE_NAME
-## Default: "Komodo"
+## Default: "Periphery", to tell it apart from Core ("Komodo").
 logging.opentelemetry_service_name = "Periphery"
 
 ## Set the opentelemetry scope name.
@@ -246,6 +351,7 @@ pretty_startup_config = false
 #################
 
 ## configure Periphery based git providers
+## These can't be configured in the environment, only in a config file.
 # [[git_provider]]
 # domain = "github.com"
 # accounts = [
@@ -271,6 +377,7 @@ pretty_startup_config = false
 ######################
 
 ## Configure Periphery based image registries
+## These can't be configured in the environment, only in a config file.
 # [[image_registry]]
 # domain = "docker.io"
 # accounts = [
@@ -289,7 +396,11 @@ pretty_startup_config = false
 # SECRETS #
 ###########
 
-## Provide periphery-based secrets
+## Provide periphery-based secrets, for the resources on this Server.
+## Periphery fills them in itself, so Core never sends them. But Core also can't
+## mask them: a Stack's deployed files holding them go back to Core, where users
+## with Write or Inspect on the Stack can see them. Docs: https://komo.do/docs/configuration/variables
+## These can't be configured in the environment, only in a config file.
 # [secrets]
 # SECRET_1 = "value_1"
 # SECRET_2 = "value_2"

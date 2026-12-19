@@ -39,12 +39,14 @@ pub struct SystemInformation {
   derive(mongo_indexed::derive::MongoIndexed)
 )]
 #[cfg_attr(feature = "mongo", collection_name(Stats))]
+// The stats history of a Server, by time.
+#[cfg_attr(feature = "mongo", doc_index({ "sid": 1, "ts": -1 }))]
 pub struct SystemStatsRecord {
   /// Unix timestamp in milliseconds
   #[cfg_attr(feature = "mongo", index)]
   pub ts: I64,
   /// Server id
-  #[cfg_attr(feature = "mongo", index)]
+  // Queried with the time, by the `{sid, ts}` index.
   pub sid: String,
   // basic stats
   /// Cpu usage percentage
@@ -189,6 +191,7 @@ pub struct MinimalSystemStats {
 
 impl From<&SystemStats> for MinimalSystemStats {
   fn from(value: &SystemStats) -> Self {
+    let disks = sum_disk_usage(&value.disks);
     Self {
       cpu_perc: value.cpu_perc,
       load_average: value.load_average,
@@ -199,14 +202,8 @@ impl From<&SystemStats> for MinimalSystemStats {
       mem_zfs_arc_gb: value.mem_zfs_arc_gb,
       swap_total_gb: value.swap_total_gb,
       swap_used_gb: value.swap_used_gb,
-      disk_total_gb: value
-        .disks
-        .iter()
-        .fold(0.0, |total, disk| total + disk.total_gb),
-      disk_used_gb: value
-        .disks
-        .iter()
-        .fold(0.0, |used, disk| used + disk.used_gb),
+      disk_total_gb: disks.total_gb,
+      disk_used_gb: disks.used_gb,
       network_ingress_bytes: value.network_ingress_bytes,
       network_egress_bytes: value.network_egress_bytes,
       polling_rate: value.polling_rate,
@@ -305,4 +302,29 @@ pub struct SystemLoadAverage {
   pub five: f64,
   /// 15m load average
   pub fifteen: f64,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn disk(used_gb: f64, total_gb: f64) -> SingleDiskUsage {
+    SingleDiskUsage {
+      mount: PathBuf::from("/"),
+      file_system: String::from("ext4"),
+      used_gb,
+      total_gb,
+    }
+  }
+
+  #[test]
+  fn minimal_stats_sum_the_disks() {
+    let stats = SystemStats {
+      disks: vec![disk(1.5, 10.0), disk(2.0, 20.0)],
+      ..Default::default()
+    };
+    let minimal = MinimalSystemStats::from(&stats);
+    assert_eq!(minimal.disk_used_gb, 3.5);
+    assert_eq!(minimal.disk_total_gb, 30.0);
+  }
 }

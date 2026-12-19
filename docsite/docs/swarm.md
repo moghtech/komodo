@@ -4,7 +4,7 @@ Komodo can manage Docker Swarm clusters through the `Swarm` resource. Connect yo
 
 ## Configuration
 
-A Swarm resource points to one or more **manager nodes** — these are Servers that already have Periphery installed and are part of a Docker Swarm as managers. If one manager is unreachable, Komodo will try the next one in the list.
+A Swarm resource points to one or more **manager nodes**: Servers that already have Periphery installed and are part of a Docker Swarm as managers. Komodo sends each Swarm command to the first reachable Server in the list. If a Server is not reachable, Komodo tries the next Server.
 
 ```toml
 [[swarm]]
@@ -16,12 +16,12 @@ send_unhealthy_alerts = true
 
 ### Config fields
 
-| Field | Description | Default |
-|---|---|---|
-| `servers` | List of Swarm manager Server names/IDs. Tries each sequentially on failure. | `[]` |
-| `send_unhealthy_alerts` | Send alerts when nodes or tasks are unhealthy. | `true` |
-| `maintenance_windows` | Scheduled windows during which alerts are suppressed. | `[]` |
-| `links` | Quick links displayed in the resource header. | `[]` |
+| Field                   | Description                                                                                                                  | Default |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `servers`               | List of Swarm manager Server names/IDs. Komodo uses the first reachable Server.                                               | `[]`    |
+| `send_unhealthy_alerts` | Send alerts when nodes or tasks are unhealthy.                                                                               | `true`  |
+| `maintenance_windows`   | Scheduled windows during which alerts are suppressed. See [Maintenance Windows](configuration/alerting#maintenance-windows). | `[]`    |
+| `links`                 | Quick links displayed in the resource header.                                                                                | `[]`    |
 
 ## Getting Started
 
@@ -44,64 +44,75 @@ Create a new Swarm resource and add the server as a manager node. Once created, 
 To add more servers to the swarm, navigate to the Swarm's node list in the UI and click the **Join** button. This will display the [`docker swarm join`](https://docs.docker.com/reference/cli/docker/swarm/join/) command with the correct token and address — copy it and run it on the server you want to add.
 
 There are separate join commands for **worker** and **manager** nodes.
+They hold the swarm's join tokens, so only admins and users with **Write** on the Swarm see them: any machine which can reach a manager can join with a token, and the manager token gives full control of the swarm (every node, service and secret).
 
 :::tip
 After a node joins, add it as a Server in Komodo and (for managers) include it in the Swarm resource's `servers` list for redundancy.
 :::
 
-## Nodes
+## Health Monitoring
 
-View all nodes in the swarm with their role, availability, status, and other information.
+Komodo tracks the overall health of each Swarm from the status of its nodes:
+
+| State         | Meaning                                                                           |
+| ------------- | --------------------------------------------------------------------------------- |
+| **Healthy**   | Every node is `ready`.                                                            |
+| **Unhealthy** | At least one node is not `ready` (eg. `down` or `disconnected`).                  |
+| **Unknown**   | No manager Server could answer, or none is configured. The Swarm shows the error. |
+
+A manager which can't report on the swarm (a worker, a demoted manager, or a manager which lost quorum) counts as failing,
+so the Swarm shows **Unknown** with its error rather than **Healthy** with empty lists.
+
+The health of the services running on the Swarm is tracked by their Stacks and Deployments, see below.
+
+When `send_unhealthy_alerts` is enabled, Komodo will route alerts through your configured [Alerters](configuration/alerting#alerters).
+
+Deployments and Stacks deployed to a Swarm also get the `ContainerUnhealthy` / `StackUnhealthy` alerts described in [Containers](deploy/containers.md#container-health) and [Compose](deploy/compose.md#stack-state) while their service tasks don't match the desired state, after the core `unhealthy_alert_dwell`. Disable them per resource with `send_unhealthy_alerts = false`.
 
 ## Services
 
-Swarm services can be managed directly, or created from 
+Swarm services can be managed directly, or created from
 **Deployment** resources by configuring `swarm` instead of `server` in the Deployment config.
 
 - View running, desired, and completed task counts.
 - Inspect service configuration and attached configs/secrets.
 - View and search service logs with grep support.
 
+## Deploying to a Swarm
+
+Both **Deployments** and **Stacks** can target a Swarm instead of a single Server:
+
+- On a **Deployment**, set `swarm` to deploy the container as a Swarm service. You can attach swarm configs and secrets to the service. `replicas` sets the number of tasks, unless the `extra_args` set `--replicas` themselves or a global `--mode`. Deploying removes the existing service and creates it again (`docker service rm`, then `docker service create`), so the service is briefly down, like a container Deployment is recreated on its Server. Swarm's rolling update and `docker service rollback` don't apply: the new service has no previous spec to roll back to. Use a Stack for services which need rolling updates.
+- On a **Stack**, set `swarm` to deploy via `docker stack deploy` instead of `docker compose up`.
+
+Deploys use `--detach` (`docker service create --detach`, `docker stack deploy --detach=true`): they return once Docker accepts the change,
+not once the tasks run. Tasks which can't start (eg. the image can't be pulled, or no node matches a constraint) show as **Unhealthy**, and get the unhealthy alerts described above.
+
+A service which exists but runs no tasks (scaled to 0, or a finished job) shows as **Exited** on a Deployment and **Stopped** on a Stack.
+It is still deployed: Destroy (or deleting the resource) removes it.
+
 ## Stacks
 
-Deploy compose-based stacks to the swarm using `docker stack deploy`.
-**Stack** resources can target a Swarm by configuring `swarm` instead of `server` in the Stack config.
+Deploy compose-based stacks to the swarm using `docker stack deploy`. **Stack** resources can target a Swarm by configuring `swarm` instead of `server` in the Stack config. Swarm Stacks need Docker 26.0 or newer on the manager Servers, since Komodo passes `--detach` to `docker stack deploy` and `docker stack rm`.
 
-- Define compose files in the UI, on the host, or in a git repo (same as regular Stacks).
-- View the services and tasks that make up a stack.
+- Define compose files in the UI, on the host, or in a git repo (same as regular Stacks). The files are written or cloned on the manager node which runs the deploy.
+- View the services and tasks that make up a stack. Swarm names each service `{stack}_{service}`.
+- `docker stack deploy` always deploys the whole Stack, so deploying, or destroying, specific services is not available in Swarm mode.
+- `docker stack deploy` only updates the services whose spec changed. Set `force_recreate` to also restart every service after the deploy (`docker service update --force`, rolling per each service's update config), eg. to pick up a changed bind mounted file. **Deploy If Changed** does this for changed files which require a restart or a recreate, and otherwise deploys the whole Stack.
+- Services removed from the compose file stay in the Swarm unless `--prune` is added to the Stack's `extra_args`.
+- Container terminals are not available for Stacks in Swarm mode: the containers are Swarm tasks, on any node. Use a Server terminal on the node running the task.
+
+### Stack Environments
+
+`docker stack deploy` doesn't take an `--env-file` parameter directly, so Periphery reads any env files following the same rules as `docker compose --env-file`, and populates the variables in the shell environment running the `docker stack` commands.
 
 ## Configs and Secrets
 
 Manage Docker Swarm configs and secrets directly from Komodo.
 
-- **Create** configs and secrets with labels and an optional template driver.
+- **Create** configs and secrets with labels and an optional template driver. Remove unused ones later on.
 - **Rotate** configs and secrets — since they are immutable in Docker, Komodo handles the rotation pattern automatically:
-  1. Creates a temporary replacement.
+  1. Creates a temporary replacement config / secret.
   2. Updates all referencing services to use the temporary version.
   3. Removes and recreates the original with the new data.
   4. Updates services back to the original name.
-- **Remove** configs and secrets.
-
-:::note
-Configs and secrets have a maximum size of 500KB.
-:::
-
-## Health Monitoring
-
-Komodo tracks the overall health of each Swarm:
-
-| State | Meaning |
-|---|---|
-| **Healthy** | All nodes and tasks are OK. |
-| **Unhealthy** | Some nodes or tasks don't match the desired state. |
-| **Down** | All nodes or tasks are down. |
-| **Unknown** | Status cannot be determined. |
-
-When `send_unhealthy_alerts` is enabled, Komodo will route alerts through your configured [Alerters](resources#alerter).
-
-## Deploying to a Swarm
-
-Both **Deployments** and **Stacks** can target a Swarm instead of a single Server:
-
-- On a **Deployment**, set `swarm` to deploy the container as a Swarm service. You can attach swarm configs and secrets to the service.
-- On a **Stack**, set `swarm` to deploy via `docker stack deploy` instead of `docker compose up`.

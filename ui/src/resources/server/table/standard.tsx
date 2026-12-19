@@ -1,8 +1,8 @@
-import { useRead, useResourceSelectionState } from "@/lib/hooks";
+import ResourceDataTable from "@/resources/data-table";
 import ResourceLink from "@/resources/link";
-import { DataTable, SortableHeader } from "mogh_ui";
+import { SortableHeader } from "mogh_ui";
 import { Types } from "komodo_client";
-import { useCallback } from "react";
+import { useServerResourceCounts } from "./resource-counts";
 import { ServerComponents } from "..";
 import TableTags from "@/components/tags/table";
 import { BoxProps } from "@mantine/core";
@@ -19,38 +19,18 @@ export default function StandardServerTable({
    * and sort updates are passed to this callback. */
   onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const selectionState = useResourceSelectionState("Server");
-  const deployments = useRead("ListDeployments", { limit: 0 }).data;
-  const stacks = useRead("ListStacks", { limit: 0 }).data;
-  const repos = useRead("ListRepos", { limit: 0 }).data;
-  const resourcesCount = useCallback(
-    (id: string) => {
-      return (
-        (deployments?.filter((d) => d.info.server_id === id).length || 0) +
-        (stacks?.filter((d) => d.info.server_id === id).length || 0) +
-        (repos?.filter((d) => d.info.server_id === id).length || 0)
-      );
-    },
-    [deployments, stacks, repos],
-  );
+  const counts = useServerResourceCounts(
+    resources.map((server) => server.id),
+  ).data;
 
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
-      manualSorting={!!onServerSort}
-      onSortingStateChange={
-        onServerSort &&
-        ((sorting) => {
-          const sort = sorting.find((s) => SORT_KEYS.includes(s.id));
-          onServerSort(sort ? { sort_by: sort.id, sort_desc: sort.desc } : {});
-        })
-      }
+      type="Server"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="standard-server-table"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        state: selectionState,
-      }}
+      resources={resources}
       columns={[
         {
           id: "Name",
@@ -64,27 +44,15 @@ export default function StandardServerTable({
         },
         {
           accessorKey: "id",
-          // The resource count is computed on the client,
-          // it cannot be sorted server side.
-          enableSorting: !onServerSort,
-          sortFn: (a, b) => {
-            const sa = resourcesCount(a.original.id);
-            const sb = resourcesCount(b.original.id);
-
-            if (!sa && !sb) return 0;
-            if (!sa) return 1;
-            if (!sb) return -1;
-
-            if (sa > sb) return 1;
-            else if (sa < sb) return -1;
-            else return 0;
-          },
+          // The resource count is computed on the client: the table
+          // is sorted server side, which can't sort by it.
+          enableSorting: false,
           header: ({ column }) => (
             <SortableHeader column={column} title="Resources" />
           ),
-          cell: ({ row }) => {
-            return <>{resourcesCount(row.original.id)}</>;
-          },
+          cell: ({ row }) => (
+            <>{counts ? (counts[row.original.id] ?? 0) : ""}</>
+          ),
         },
         {
           id: "Region",

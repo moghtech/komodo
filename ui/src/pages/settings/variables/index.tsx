@@ -16,6 +16,10 @@ import DeleteVariable from "./delete";
 import { SharedTextUpdate, useSharedTextUpdateData } from "mogh_ui";
 import { CopyText } from "mogh_ui";
 import { SearchInput } from "mogh_ui";
+import ExportToml from "@/components/export-toml";
+
+/** Names which usually hold a credential, warned about when not secret. */
+const SECRET_LOOKING_NAME = /PASS|SECRET|TOKEN|KEY|CREDENTIAL/i;
 
 export default function SettingsVariables() {
   const user = useUser().data;
@@ -56,9 +60,10 @@ export default function SettingsVariables() {
   return (
     <>
       <Stack>
-        <Group justify="space-between">
+        <Group>
           <NewVariable />
           <SearchInput value={search} onSearch={setSearch} />
+          <ExportToml includeVariables />
         </Group>
 
         <DataTable
@@ -76,6 +81,23 @@ export default function SettingsVariables() {
                 );
               },
             },
+            // Before the value: a secret is set secret before its
+            // value, which Core then stores encrypted and never logs.
+            {
+              header: "Secret",
+              cell: ({ row }) => (
+                <Switch
+                  checked={row.original.is_secret}
+                  onChange={(e) =>
+                    updateIsSecret({
+                      name: row.original.name,
+                      is_secret: e.target.checked,
+                    })
+                  }
+                  disabled={disabled}
+                />
+              ),
+            },
             {
               accessorKey: "value",
               header: ({ column }) => (
@@ -89,6 +111,13 @@ export default function SettingsVariables() {
                       onClick={() => {
                         setUpdateMenuData({
                           title: `${row.original.name} - Value`,
+                          titleRight: !row.original.is_secret &&
+                            SECRET_LOOKING_NAME.test(row.original.name) && (
+                              <Badge color="yellow" tt="none">
+                                Not secret: the value is stored and logged in
+                                plain text
+                              </Badge>
+                            ),
                           value: row.original.value ?? "",
                           placeholder: "Set value",
                           onUpdate: (value) => {
@@ -147,21 +176,6 @@ export default function SettingsVariables() {
                   </Button>
                 );
               },
-            },
-            {
-              header: "Secret",
-              cell: ({ row }) => (
-                <Switch
-                  checked={row.original.is_secret}
-                  onChange={(e) =>
-                    updateIsSecret({
-                      name: row.original.name,
-                      is_secret: e.target.checked,
-                    })
-                  }
-                  disabled={disabled}
-                />
-              ),
             },
             {
               header: "Delete",

@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumDiscriminants, EnumString};
 use typeshare::typeshare;
 
+#[cfg(feature = "utoipa")]
+pub mod openapi;
+
 mod action;
 mod alerter;
 mod build;
@@ -32,9 +35,6 @@ use crate::{
   api::write::CommitSync,
   entities::{_Serror, I64, NoData, update::Update},
 };
-
-#[cfg(feature = "utoipa")]
-pub mod openapi;
 
 pub trait KomodoExecuteRequest: HasResponse {}
 
@@ -91,6 +91,7 @@ pub enum Execution {
   BatchDeployStack(BatchDeployStack),
   DeployStackIfChanged(DeployStackIfChanged),
   BatchDeployStackIfChanged(BatchDeployStackIfChanged),
+  CancelStackDeploy(CancelStackDeploy),
   PullStack(PullStack),
   BatchPullStack(BatchPullStack),
   StartStack(StartStack),
@@ -107,6 +108,7 @@ pub enum Execution {
   #[clap(alias = "dp")]
   Deploy(Deploy),
   BatchDeploy(BatchDeploy),
+  CancelDeploy(CancelDeploy),
   PullDeployment(PullDeployment),
   StartDeployment(StartDeployment),
   RestartDeployment(RestartDeployment),
@@ -209,6 +211,7 @@ pub enum Execution {
   #[clap(alias = "rotate-keys")]
   RotateAllServerKeys(RotateAllServerKeys),
   RotateCoreKeys(RotateCoreKeys),
+  RotateEncryptionKey(RotateEncryptionKey),
 
   // SLEEP
   Sleep(Sleep),
