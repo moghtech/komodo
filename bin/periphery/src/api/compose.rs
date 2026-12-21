@@ -1,6 +1,5 @@
 use std::{
-  borrow::Cow, collections::HashMap, fmt::Write, path::PathBuf,
-  time::Duration,
+  borrow::Cow, collections::HashMap, path::PathBuf, time::Duration,
 };
 
 use anyhow::{Context, anyhow};
@@ -11,9 +10,7 @@ use command::{
 use formatting::format_serror;
 use komodo_client::entities::{
   FileContents, all_logs_success, random_string,
-  stack::{
-    AdditionalEnvFile, StackRemoteFileContents, StackServiceNames,
-  },
+  stack::{StackRemoteFileContents, StackServiceNames},
   to_path_compatible_name,
   update::{Log, file_contents_stage},
 };
@@ -27,7 +24,8 @@ use crate::{
   config::periphery_config,
   deploy::RunningDeploy,
   docker::compose::{
-    docker_compose, ignore_buildable, parse_compose_services,
+    ConfigFormat, compose_command, config_command, docker_compose,
+    ignore_buildable, ordered_env_files, parse_compose_services,
   },
   helpers::{format_extra_args, format_log_grep},
   stack::{
@@ -301,20 +299,24 @@ impl Resolve<crate::api::Args> for ComposePull {
       format!(" -- {}", escaped_services(&services))
     };
 
-    let file_args = stack.compose_file_paths().join(" -f ");
-
-    let env_file_args = env_file_args(
+    let env_files = ordered_env_files(
       env_file_path.as_deref(),
       &stack.config.additional_env_files,
     );
 
     let project_name = stack.project_name(false);
+    let compose_command = compose_command(
+      docker_compose,
+      &project_name,
+      stack.compose_file_paths(),
+      &env_files,
+    );
 
     let wrapper = ComposeWrapper::new(&stack, "up");
 
     let ignore_buildable = ignore_buildable();
     let pull_command = format!(
-      "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull{ignore_buildable}{service_args}",
+      "{compose_command} pull{ignore_buildable}{service_args}",
     );
     let log = run_compose_step(
       "Compose Pull",
@@ -422,8 +424,6 @@ impl Resolve<crate::api::Args> for ComposeUp {
 
     let docker_compose = docker_compose();
 
-    let file_args = stack.compose_file_paths().join(" -f ");
-
     // This will be the last project name, which is the one that needs to be destroyed.
     // Might be different from the current project name, if user renames stack / changes to custom project name.
     let last_project_name = stack.project_name(false);
@@ -447,6 +447,16 @@ impl Resolve<crate::api::Args> for ComposeUp {
     } else {
       services
     };
+    let env_files = ordered_env_files(
+      env_file_path.as_deref(),
+      &stack.config.additional_env_files,
+    );
+    let compose_command = compose_command(
+      docker_compose,
+      &project_name,
+      stack.compose_file_paths(),
+      &env_files,
+    );
 
     let service_args = if services.is_empty() {
       String::new()
@@ -455,18 +465,17 @@ impl Resolve<crate::api::Args> for ComposeUp {
       format!(" -- {}", escaped_services(&services))
     };
 
-    let env_file_args = env_file_args(
-      env_file_path.as_deref(),
-      &stack.config.additional_env_files,
-    );
-
     let wrapper = ComposeWrapper::new(&stack, "up");
 
     // Uses 'docker compose config' command to extract services (including image)
     // after performing interpolation
     {
-      let command = format!(
-        "{docker_compose} -p {project_name} -f {file_args}{env_file_args} config",
+      let command = config_command(
+        docker_compose,
+        &project_name,
+        stack.compose_file_paths(),
+        &env_files,
+        ConfigFormat::Yaml,
       );
       let (command, wrapped) = match wrapper.wrap(command, "config") {
         Ok(result) => result,
@@ -534,7 +543,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       let build_extra_args =
         format_extra_args(&stack.config.build_extra_args);
       let command = format!(
-        "{docker_compose} -p {project_name} -f {file_args}{env_file_args} build{build_extra_args}{service_args}",
+        "{compose_command} build{build_extra_args}{service_args}",
       );
       let log = run_compose_step(
         "Compose Build",
@@ -561,7 +570,7 @@ impl Resolve<crate::api::Args> for ComposeUp {
       // If this fails, do not continue.
       let ignore_buildable = ignore_buildable();
       let command = format!(
-        "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull{ignore_buildable}{service_args}",
+        "{compose_command} pull{ignore_buildable}{service_args}",
       );
       let log = run_compose_step(
         "Compose Pull",
@@ -611,9 +620,8 @@ impl Resolve<crate::api::Args> for ComposeUp {
     };
     let extra_args = format_extra_args(&stack.config.extra_args);
     let command = format!(
-      "{docker_compose} -p {project_name} -f {file_args}{env_file_args} up -d{force_recreate}{extra_args}{service_args}",
+      "{compose_command} up -d{force_recreate}{extra_args}{service_args}",
     );
-    // In a shell, wrapped or not.
     let log = run_compose_step(
       "Compose Up",
       "up",
@@ -630,7 +638,6 @@ impl Resolve<crate::api::Args> for ComposeUp {
 
     res.deployed = log.success;
     res.logs.push(log);
-
     // A cancel during `compose up` can leave a service compose was
     // replacing down, under a container which the next deploy
     // doesn't bring back (see [remove_cancelled_replacements]).
@@ -660,8 +667,6 @@ impl Resolve<crate::api::Args> for ComposeUp {
   }
 }
 
-//
-
 impl Resolve<crate::api::Args> for ComposeExecution {
   #[instrument(
     "ComposeExecution",
@@ -688,8 +693,6 @@ impl Resolve<crate::api::Args> for ComposeExecution {
     Ok(log)
   }
 }
-
-//
 
 impl Resolve<crate::api::Args> for ComposeRun {
   #[instrument(
@@ -764,14 +767,18 @@ impl Resolve<crate::api::Args> for ComposeRun {
 
     let docker_compose = docker_compose();
 
-    let file_args = stack.compose_file_paths().join(" -f ");
-
-    let env_file_args = env_file_args(
+    let env_files = ordered_env_files(
       env_file_path.as_deref(),
       &stack.config.additional_env_files,
     );
 
     let project_name = stack.project_name(true);
+    let compose_command = compose_command(
+      docker_compose,
+      &project_name,
+      stack.compose_file_paths(),
+      &env_files,
+    );
 
     // Comes straight off the request and interpolated into a
     // command string which is handed to `bash -c`, so must be escaped.
@@ -780,9 +787,8 @@ impl Resolve<crate::api::Args> for ComposeRun {
     let wrapper = ComposeWrapper::new(&stack, "up");
 
     if pull.unwrap_or_default() {
-      let pull_command = format!(
-        "{docker_compose} -p {project_name} -f {file_args}{env_file_args} pull -- {service}",
-      );
+      let pull_command =
+        format!("{compose_command} pull -- {service}",);
       let pull_log = run_compose_step(
         "Compose Pull",
         "pull",
@@ -868,7 +874,7 @@ impl Resolve<crate::api::Args> for ComposeRun {
       .unwrap_or_default();
 
     let run_command = format!(
-      "{docker_compose} -p {project_name} -f {file_args}{env_file_args} run{run_flags} -- {service}{command_args}",
+      "{compose_command} run{run_flags} -- {service}{command_args}",
     );
     // In a shell, wrapped or not.
     let mut log = run_compose_step(
@@ -997,29 +1003,6 @@ fn run_env_file_contents(
     contents.push_str("\"\n");
   }
   Ok(contents)
-}
-
-fn env_file_args(
-  env_file_path: Option<&str>,
-  additional_env_files: &[AdditionalEnvFile],
-) -> String {
-  let mut res = String::new();
-
-  // Add additional env files (except komodo's own, which comes last)
-  for file in additional_env_files
-    .iter()
-    .filter(|f| env_file_path != Some(f.path.as_str()))
-  {
-    // Writing to a String doesn't fail.
-    let _ = write!(res, " --env-file {}", file.path);
-  }
-
-  // Add komodo's env file last for highest priority
-  if let Some(file) = env_file_path {
-    let _ = write!(res, " --env-file {file}");
-  }
-
-  res
 }
 
 /// Takes down the currently deployed container(s) before `compose up`.
@@ -1730,5 +1713,88 @@ mod tests {
     let error = &res.errors[0].contents;
     assert!(error.contains("big.yaml"), "{error}");
     assert!(error.contains("is 1048577 bytes"), "{error}");
+  }
+}
+
+impl Resolve<crate::api::Args> for ResolveComposeStack {
+  async fn resolve(
+    self,
+    args: &crate::api::Args,
+  ) -> anyhow::Result<Self::Response> {
+    use periphery_client::api::compose::ResolveComposeStackResponse;
+    if let Err(error) = self.validate() {
+      return Ok(ResolveComposeStackResponse::Failure {
+        request_identity: None,
+        error,
+      });
+    }
+    Ok(
+      crate::stack::resolve::resolve_sources(
+        self,
+        args.core.clone(),
+        periphery_config(),
+      )
+      .await,
+    )
+  }
+}
+
+#[cfg(test)]
+mod resolution_tests {
+  use super::*;
+  use crate::api::{Args, PeripheryRequest};
+  use komodo_client::entities::stack::{
+    ComposeResolutionErrorKind, ComposeResolutionSource,
+    ResolutionRequestIdentity, Stack,
+  };
+
+  #[tokio::test]
+  async fn compose_resolution_dispatch_rejects_invalid_ui_identity()
+  -> anyhow::Result<()> {
+    {
+      let mut stack = Stack::default();
+      stack.id = "a".repeat(24);
+      stack.config.file_contents = "synthetic-secret".into();
+      let request = ResolveComposeStack {
+        request_identity: ResolutionRequestIdentity {
+          stack_id: "another-stack".into(),
+          config_generation: "generation".into(),
+          source: ComposeResolutionSource::Ui,
+        },
+        stack,
+        repo: None,
+        git_token: Some("synthetic-secret".into()),
+        replacers: Vec::new(),
+      };
+      let encoded = serde_json::json!({"type":"ResolveComposeStack","params":request});
+      let request: PeripheryRequest =
+        serde_json::from_value(encoded)?;
+      assert!(!format!("{request:?}").contains("synthetic-secret"));
+      let PeripheryRequest::ResolveComposeStack(request) = request
+      else {
+        panic!("Resolver request was not registered");
+      };
+      let response = request
+        .resolve(&Args {
+          core: "synthetic".into(),
+          id: uuid::Uuid::new_v4(),
+        })
+        .await?;
+      let ResolveComposeStackResponse::Failure {
+        request_identity,
+        error,
+      } = response
+      else {
+        panic!(
+          "Invalid requests must never produce a successful snapshot"
+        );
+      };
+      assert!(request_identity.is_none());
+      assert_eq!(
+        error.category,
+        ComposeResolutionErrorKind::InvalidIdentity
+      );
+    }
+    Ok(())
   }
 }

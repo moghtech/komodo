@@ -3436,6 +3436,7 @@ dependencies = [
  "shell-escape",
  "shlex",
  "strum",
+ "svi",
  "sysinfo",
  "tokio",
  "tokio-util",

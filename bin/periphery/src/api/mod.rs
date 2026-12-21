@@ -74,6 +74,7 @@ pub enum PeripheryRequest {
   PruneBuildx(PruneBuildx),
 
   // Compose (Read)
+  ResolveComposeStack(ResolveComposeStack),
   GetComposeContentsOnHost(GetComposeContentsOnHost),
   GetComposeLog(GetComposeLog),
   GetComposeLogSearch(GetComposeLogSearch),
