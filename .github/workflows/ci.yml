@@ -112,3 +112,58 @@ jobs:
       - name: Lint UI
         working-directory: ui
         run: npm run lint:install && npm run lint
+
+  compose-include:
+    name: Compose Include Conformance
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master, 2026-10-01
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+
+      - name: Install verified Docker Compose
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.docker/cli-plugins"
+          curl -fsSL \
+            -o "$HOME/.docker/cli-plugins/docker-compose" \
+            "https://github.com/docker/compose/releases/download/v5.7.0/docker-compose-linux-x86_64"
+          echo "7758048ad38e580f22559603312874fec8bb638d021a9e64182385fc17cc12a2  $HOME/.docker/cli-plugins/docker-compose" | sha256sum --check
+          chmod 0755 "$HOME/.docker/cli-plugins/docker-compose"
+          docker compose version
+          docker compose version --short | grep -Fx '5.7.0'
+          command -v openssl
+
+      - name: Build private resolver executable
+        run: cargo build --locked -p komodo_periphery --bin periphery
+
+      - name: Run real-CLI conformance
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: 2
+          KOMODO_COMPOSE_RESOLVER_EXE: ${{ github.workspace }}/target/debug/periphery
+        run: |
+          set -o pipefail
+          cargo test --locked -p komodo_periphery compose_include_cli \
+            -- --ignored --nocapture --test-threads=1 |
+            tee compose-include-cli.log
+          if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed;' compose-include-cli.log; then
+            echo "Compose conformance selected zero passing cases" >&2
+            exit 1
+          fi
+
+      - name: Preserve conformance log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compose-include-cli-log
+          path: compose-include-cli.log
+          if-no-files-found: warn
