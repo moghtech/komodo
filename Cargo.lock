@@ -4535,6 +4535,7 @@ dependencies = [
  "mogh_pki",
  "mogh_resolver",
  "serde",
+ "serde_json",
  "strum",
  "uuid",
 ]
