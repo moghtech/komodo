@@ -208,7 +208,7 @@ fn parse_git_version(output: &str) -> Option<(u32, u32)> {
 }
 
 /// Quotes `value` the way git reads `GIT_CONFIG_PARAMETERS` entries.
-fn single_quote(value: &str) -> String {
+pub(crate) fn single_quote(value: &str) -> String {
   format!("'{}'", value.replace('\'', r"'\''"))
 }
 
