@@ -440,6 +440,8 @@ impl Resolve<ExecuteArgs> for DeployStack {
           .then_some(remote_errors),
         latest_hash: commit_hash,
         latest_message: commit_message,
+        resolution: stack.info.resolution.clone(),
+        comparison_resolution: stack.info.comparison_resolution.clone(),
       };
 
       // The fresh contents are sealed, the `deployed_*` carried over

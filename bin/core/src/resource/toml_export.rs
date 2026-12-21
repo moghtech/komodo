@@ -248,7 +248,8 @@ pub async fn export_resources(
         // the update logs ([ExportSecrets::ForUser] redacts it without
         // Write, as the environment).
         if secrets == ExportSecrets::Redact
-          && !stack.config.file_contents.is_empty()
+          && (!stack.config.file_contents.is_empty()
+            || !stack.config.inline_files.is_empty())
         {
           if masker.is_none() {
             masker = SecretMasker::load()
@@ -266,9 +267,17 @@ pub async fn export_resources(
           match &masker {
             Some(masker) => {
               stack.config.file_contents =
-                masker.mask(&stack.config.file_contents)
+                masker.mask(&stack.config.file_contents);
+              for file in &mut stack.config.inline_files {
+                file.contents = masker.mask(&file.contents);
+              }
             }
-            None => stack.config.file_contents.clear(),
+            None => {
+              stack.config.file_contents.clear();
+              for file in &mut stack.config.inline_files {
+                file.contents.clear();
+              }
+            }
           }
         }
         push_target!(stack, Stack, stacks)

@@ -713,6 +713,25 @@ mod tests {
     }
   }
 
+  #[test]
+  fn inline_compose_files_are_sealed_and_opened() {
+    encryption::init_test_keys();
+    let mut config = stack_config();
+    config.inline_files.push(FileContents {
+      path: "child.yaml".into(),
+      contents: "synthetic-secret".into(),
+    });
+    seal_config::<Stack>(ID, &mut config).unwrap();
+    assert!(is_sealed(&config.inline_files[0].contents));
+    open_config::<Stack>(ID, &mut config);
+    assert_eq!(config.inline_files[0].contents, "synthetic-secret");
+    let mut partial: PartialStackConfig = config.into();
+    seal_partial_config::<Stack>(ID, &mut partial).unwrap();
+    assert!(is_sealed(
+      &partial.inline_files.as_ref().unwrap()[0].contents
+    ));
+  }
+
   fn repo_config() -> RepoConfig {
     RepoConfig {
       environment: environment(),
@@ -1736,6 +1755,13 @@ mod tests {
   #[test]
   fn accessor_fields_match_the_sweep_registry() {
     let mut accessed = Vec::new();
+    let stack_config = StackConfig {
+      inline_files: vec![FileContents {
+        path: "child.yaml".into(),
+        contents: String::new(),
+      }],
+      ..Default::default()
+    };
     for (fields, entity) in [
       (fields_of::<Stack>(&stack_info()), "Stack"),
       (fields_of::<ResourceSync>(&sync_info()), "ResourceSync"),
@@ -1744,7 +1770,7 @@ mod tests {
         config_fields_of::<Deployment>(&Default::default()),
         "Deployment",
       ),
-      (config_fields_of::<Stack>(&Default::default()), "Stack"),
+      (config_fields_of::<Stack>(&stack_config), "Stack"),
       (config_fields_of::<Repo>(&Default::default()), "Repo"),
       (config_fields_of::<Build>(&Default::default()), "Build"),
       (

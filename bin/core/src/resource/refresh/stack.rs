@@ -184,6 +184,8 @@ pub async fn refresh_stack_cache(
     remote_errors,
     latest_hash,
     latest_message,
+    resolution: stack.info.resolution.clone(),
+    comparison_resolution: stack.info.comparison_resolution.clone(),
   };
 
   // Only the fields computed by this refresh are written.
