@@ -233,6 +233,9 @@ async fn run_command(
   mut cmd: Command,
   options: CommandOptions<'_>,
 ) -> CommandOutput {
+  if options.output_limit.is_some() {
+    return run_strict_command(cmd, options).await;
+  }
   let CommandOptions {
     path,
     timeout,
@@ -240,7 +243,16 @@ async fn run_command(
     cancel_grace,
     stdin,
     env,
+    clear_env,
+    output_limit: _,
+    inherit_process_group,
   } = options;
+
+  if inherit_process_group {
+    return CommandOutput::from_err_message(
+      "Inheriting a process group requires bounded output".into(),
+    );
+  }
 
   // The steps of a cancelled run (a build, a deploy) share its token:
   // the ones after the step which was killed don't start, rather
@@ -253,6 +265,9 @@ async fn run_command(
     );
   }
 
+  if clear_env {
+    cmd.env_clear();
+  }
   cmd.envs(env.iter().map(|(key, value)| (key, value)));
 
   // Attach the path to cmd as current dir
@@ -429,6 +444,185 @@ async fn run_command(
   CommandOutput::killed(stdout, stderr, &killed_reason)
 }
 
+async fn run_strict_command(
+  mut cmd: Command,
+  options: CommandOptions<'_>,
+) -> CommandOutput {
+  let CommandOptions {
+    path,
+    timeout,
+    cancel,
+    cancel_grace,
+    stdin,
+    env,
+    clear_env,
+    output_limit,
+    inherit_process_group,
+  } = options;
+  let Some(limit) = output_limit else {
+    return CommandOutput::from_err_message(
+      "Strict capture requires an output limit".into(),
+    );
+  };
+  if inherit_process_group && (timeout.is_some() || cancel.is_some())
+  {
+    return CommandOutput::from_err_message(
+      "Inherited process-group commands require parent timeout/cancellation".into(),
+    );
+  }
+  if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+    return CommandOutput::from_err_message(
+      CANCELLED_BEFORE_START.into(),
+    );
+  }
+  if clear_env {
+    cmd.env_clear();
+  }
+  cmd.envs(env.iter().map(|(key, value)| (key, value)));
+  if let Some(path) = path {
+    match path.canonicalize() {
+      Ok(path) => {
+        cmd.current_dir(path);
+      }
+      Err(error) => return CommandOutput::from_err(error),
+    }
+  }
+  cmd.stdin(if stdin.is_some() {
+    Stdio::piped()
+  } else {
+    Stdio::null()
+  });
+  cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+  if !inherit_process_group {
+    cmd.process_group(0);
+  }
+  let mut child = match cmd.spawn() {
+    Ok(child) => child,
+    Err(error) => return CommandOutput::from_err(error),
+  };
+  if let Some(stdin) = stdin
+    && let Some(mut pipe) = child.stdin.take()
+  {
+    let stdin = stdin.to_owned();
+    tokio::spawn(async move {
+      use tokio::io::AsyncWriteExt;
+      let _ = pipe.write_all(stdin.as_bytes()).await;
+      let _ = pipe.shutdown().await;
+    });
+  }
+  let group = StrictGroup(
+    (!inherit_process_group).then(|| child.id()).flatten(),
+  );
+  let mut output = std::pin::pin!(strict_output(child, limit));
+  let on_timeout = async {
+    match timeout {
+      Some(timeout) => tokio::time::sleep(timeout).await,
+      None => std::future::pending().await,
+    }
+  };
+  let on_cancel = async {
+    match &cancel {
+      Some(cancel) => cancel.cancelled().await,
+      None => std::future::pending().await,
+    }
+  };
+  let result = tokio::select! {
+    result = &mut output => match result {
+      Ok((status, stdout, stderr)) => CommandOutput { status, stdout, stderr },
+      Err(error) => CommandOutput::from_err(error),
+    },
+    _ = on_timeout => {
+      signal_process_group(group.0, libc::SIGKILL);
+      strict_stopped_output(
+        tokio::time::timeout(KILLED_OUTPUT_GRACE, &mut output).await.ok(),
+        "Command timed out (process group killed)",
+      )
+    },
+    _ = on_cancel => {
+      signal_process_group(group.0, libc::SIGTERM);
+      let output = match tokio::time::timeout(cancel_grace, &mut output).await {
+        Ok(output) => Some(output),
+        Err(_) => {
+          signal_process_group(group.0, libc::SIGKILL);
+          tokio::time::timeout(KILLED_OUTPUT_GRACE, &mut output).await.ok()
+        }
+      };
+      strict_stopped_output(output, "Command cancelled")
+    },
+  };
+  drop(group);
+  result
+}
+
+fn strict_stopped_output(
+  output: Option<
+    std::io::Result<(std::process::ExitStatus, String, String)>,
+  >,
+  reason: &str,
+) -> CommandOutput {
+  use std::os::unix::process::ExitStatusExt;
+  match output {
+    Some(Ok((_, stdout, mut stderr))) => {
+      if !stderr.is_empty() && !stderr.ends_with('\n') {
+        stderr.push('\n');
+      }
+      stderr.push_str(reason);
+      CommandOutput {
+        status: std::process::ExitStatus::from_raw(1),
+        stdout,
+        stderr,
+      }
+    }
+    Some(Err(error)) => {
+      CommandOutput::from_err_message(format!("{reason}: {error}"))
+    }
+    None => CommandOutput::from_err_message(format!(
+      "{reason}; output did not close"
+    )),
+  }
+}
+
+struct StrictGroup(Option<u32>);
+
+impl Drop for StrictGroup {
+  fn drop(&mut self) {
+    signal_process_group(self.0, libc::SIGKILL);
+  }
+}
+
+async fn strict_output(
+  mut child: tokio::process::Child,
+  limit: usize,
+) -> std::io::Result<(std::process::ExitStatus, String, String)> {
+  async fn read(
+    pipe: Option<impl AsyncRead + Unpin>,
+    limit: usize,
+  ) -> std::io::Result<String> {
+    let pipe = pipe.ok_or_else(|| {
+      std::io::Error::other("Command output pipe unavailable")
+    })?;
+    let mut bytes = Vec::new();
+    pipe
+      .take(limit.saturating_add(1) as u64)
+      .read_to_end(&mut bytes)
+      .await?;
+    if bytes.len() > limit {
+      return Err(std::io::Error::other(
+        "Command output limit exceeded",
+      ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+      std::io::Error::other("Command output is not valid UTF-8")
+    })
+  }
+  let (stdout, stderr, status) = tokio::try_join!(
+    read(child.stdout.take(), limit),
+    read(child.stderr.take(), limit),
+    child.wait(),
+  )?;
+  Ok((status, stdout, stderr))
+}
+
 /// How long the output of a killed command is read on for, waiting
 /// for its pipes to close.
 const KILLED_OUTPUT_GRACE: Duration = Duration::from_secs(1);
@@ -486,6 +680,50 @@ mod tests {
   use tokio_util::sync::CancellationToken;
 
   use super::*;
+
+  #[tokio::test]
+  async fn compose_include_strict_output_fails_closed() {
+    let exact = run_standard_command(
+      "head -c 64 /dev/zero",
+      CommandOptions::default().output_limit(64),
+    )
+    .await;
+    assert!(exact.success());
+    assert_eq!(exact.stdout.len(), 64);
+    let over = run_standard_command(
+      "head -c 65 /dev/zero",
+      CommandOptions::default().output_limit(64),
+    )
+    .await;
+    assert!(!over.success());
+    assert!(over.stderr.contains("output limit"));
+    let invalid = run_shell_command(
+      "printf '\\377'",
+      CommandOptions::default().output_limit(64),
+    )
+    .await;
+    assert!(!invalid.success());
+    assert!(invalid.stderr.contains("UTF-8"));
+  }
+
+  #[tokio::test]
+  async fn compose_include_strict_cancel_preserves_output() {
+    let cancel = CancellationToken::new();
+    let signal = cancel.clone();
+    let task = tokio::spawn(async move {
+      run_shell_command(
+        "printf started; sleep 30",
+        CommandOptions::default().output_limit(64).cancel(cancel),
+      )
+      .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    signal.cancel();
+    let output = task.await.unwrap();
+    assert!(!output.success());
+    assert_eq!(output.stdout, "started");
+    assert!(output.stderr.contains("cancelled"));
+  }
 
   fn replacers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs
