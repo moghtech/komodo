@@ -136,6 +136,18 @@ impl Resolve<ExecuteArgs> for DeployStack {
     .await?;
 
     swarm_or_server.verify_has_target()?;
+    crate::stack::discovery::ensure_companion_capability(&stack)
+      .await?;
+    let refreshed = resource::get::<Stack>(&stack.id).await?;
+    if crate::stack::discovery::generation(&stack, None)?
+      != crate::stack::discovery::generation(&refreshed, None)?
+    {
+      return Err(
+        anyhow!("Stack configuration changed before deployment")
+          .into(),
+      );
+    }
+    stack.info = refreshed.info;
 
     // `docker stack deploy` always deploys every service.
     if matches!(swarm_or_server, SwarmOrServer::Swarm(_))
@@ -163,6 +175,9 @@ impl Resolve<ExecuteArgs> for DeployStack {
     } else {
       None
     };
+    let refresh_discovery =
+      crate::stack::discovery::uses_discovery(&stack, repo.as_ref());
+    let stack_id = stack.id.clone();
 
     // Subscribed before the stack is marked deploying (see
     // [DeployCancels::subscribe]).
@@ -362,13 +377,13 @@ impl Resolve<ExecuteArgs> for DeployStack {
         &resolved,
         &file_contents,
       );
-
       let (
         deployed_services,
         deployed_contents,
         deployed_config,
         deployed_hash,
         deployed_message,
+        comparison_resolution,
       ) = if deployed {
         (
           // The services this deploy brought up, as it resolved them
@@ -408,6 +423,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
           merged_config,
           commit_hash.clone(),
           commit_message.clone(),
+          None,
         )
       } else {
         (
@@ -416,6 +432,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
           stack.info.deployed_config,
           stack.info.deployed_hash,
           stack.info.deployed_message,
+          stack.info.comparison_resolution.clone(),
         )
       };
 
@@ -440,8 +457,8 @@ impl Resolve<ExecuteArgs> for DeployStack {
           .then_some(remote_errors),
         latest_hash: commit_hash,
         latest_message: commit_message,
-        resolution: stack.info.resolution.clone(),
-        comparison_resolution: stack.info.comparison_resolution.clone(),
+        resolution: stack.info.resolution,
+        comparison_resolution,
       };
 
       // The fresh contents are sealed, the `deployed_*` carried over
@@ -449,7 +466,18 @@ impl Resolve<ExecuteArgs> for DeployStack {
       resource::contents::seal_info::<Stack>(&stack.id, &mut info)?;
 
       if deployed && !partial {
-        resource::update_info::<Stack>(&stack.id, &info).await
+        let id = ObjectId::from_str(&stack.id)
+          .context("Stack id is not a valid ObjectId")?;
+        let result = db_client()
+          .stacks
+          .update_one(
+            doc! { "_id": id },
+            doc! { "$set": { "info": info.to_document()? } },
+          )
+          .await
+          .context("Failed to update stack info")?;
+        anyhow::ensure!(result.matched_count == 1, "Stack not found");
+        Ok(())
       } else {
         // A failed deploy only refreshes the latest / remote fields.
         // The `deployed_*` fields above are the snapshot read before
@@ -483,13 +511,52 @@ impl Resolve<ExecuteArgs> for DeployStack {
       anyhow::Ok(())
     };
 
-    if let Err(e) = update_info.await {
-      update.push_error_log(
+    match update_info.await {
+      Err(e) => update.push_error_log(
         "Refresh Stack Info",
         format_serror(
           &e.context("Failed to refresh stack info on db").into(),
         ),
-      )
+      ),
+      Ok(()) if refresh_discovery => {
+        if let Err(error) = (RefreshStackCache {
+          stack: stack_id.clone(),
+        })
+        .resolve(&WriteArgs {
+          user: user.clone(),
+          authenticated_at: None,
+        })
+        .await
+        {
+          update.push_error_log(
+            "Refresh Stack Info",
+            format_serror(
+              &error
+                .error
+                .context(
+                  "Deployment finished, but source refresh failed",
+                )
+                .into(),
+            ),
+          );
+        } else if deployed
+          && !partial
+          && let Err(error) =
+            record_comparison_baseline(&stack_id).await
+        {
+          update.push_error_log(
+            "Refresh Stack Info",
+            format_serror(
+              &error
+                .context(
+                  "Failed to record source comparison baseline",
+                )
+                .into(),
+            ),
+          );
+        }
+      }
+      Ok(()) => {}
     }
 
     // Ensure cached stack state up to date by updating server cache
@@ -687,13 +754,13 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
       &mut stack.info,
     );
 
+    crate::stack::discovery::ensure_change_comparable(&stack).await?;
     let latest_contents = latest_stack_contents(&stack).await?;
 
-    let action = deploy_if_changed_action(
+    let action = effective_deploy_if_changed_action(
       &stack,
-      stack.info.deployed_contents.as_deref(),
       latest_contents.as_deref(),
-    );
+    )?;
 
     let action = if stack.config.swarm_id.is_empty() {
       action
@@ -708,7 +775,7 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
     // progress, so no deploy shows for it (the topbar leaves no-ops
     // out, the Updates page can hide them).
     if action.is_no_op() {
-      record_no_op(&mut update);
+      record_no_op(&mut update, &stack);
       update_update(update.clone()).await?;
       return Ok(update);
     }
@@ -771,7 +838,7 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
         match (deploy.is_empty(), restart.is_empty()) {
           // Both empty: nothing to do. Returned above before the
           // Update went out in progress, kept for exhaustiveness.
-          (true, true) => record_no_op(&mut update),
+          (true, true) => record_no_op(&mut update, &stack),
           // Only restart
           (true, false) => {
             // For git repo based stacks, the Stack is written (the
@@ -818,6 +885,8 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
               update_deployed_contents_with_latest(
                 &stack.id,
                 latest_contents,
+                stack.info.comparison_resolution.clone(),
+                stack.info.resolution.clone(),
                 &mut update,
               )
               .await;
@@ -869,10 +938,20 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
 
 /// Records on the DeployStackIfChanged Update that nothing changed,
 /// and finalizes it as a no-op (see [Update::no_op]).
-fn record_no_op(update: &mut Update) {
+fn record_no_op(update: &mut Update, stack: &Stack) {
+  let untracked_remote = matches!(
+    &stack.info.resolution,
+    Some(komodo_client::entities::stack::ComposeResolutionState::Success(
+      resolution
+    )) if !resolution.source_identity.observed_snapshot.complete
+  );
   update.push_simple_log(
     "Diff compose files",
-    "Deploy cancelled after no changes detected.",
+    if untracked_remote {
+      "Deploy cancelled after no tracked source changes detected. Remote Compose includes were not compared; deploy manually to apply remote-only changes."
+    } else {
+      "Deploy cancelled after no changes detected."
+    },
   );
   update.no_op = true;
   update.finalize();
@@ -902,6 +981,8 @@ async fn restart_and_record(
     update_deployed_contents_with_latest(
       &stack.id,
       latest_contents,
+      stack.info.comparison_resolution.clone(),
+      stack.info.resolution.clone(),
       update,
     )
     .await;
@@ -1049,37 +1130,81 @@ async fn restart_services(
 async fn update_deployed_contents_with_latest(
   id: &str,
   contents: Option<Vec<StackRemoteFileContents>>,
+  comparison_resolution: Option<
+    komodo_client::entities::stack::AcceptedComposeResolution,
+  >,
+  resolution: Option<
+    komodo_client::entities::stack::ComposeResolutionState,
+  >,
   update: &mut Update,
 ) {
-  let Some(contents) = contents else {
-    return;
-  };
-  let contents = contents
-    .into_iter()
-    .map(|f| FileContents {
-      path: f.path,
-      contents: f.contents,
-    })
-    .collect::<Vec<_>>();
   if let Err(e) = (async {
-    // Stored encrypted, under the deployed contents field.
-    let mut info = StackInfo {
-      deployed_contents: Some(contents),
-      ..Default::default()
-    };
-    resource::contents::seal_info::<Stack>(id, &mut info)?;
-    let contents = to_bson(&info.deployed_contents)
-      .context("Failed to serialize contents to bson")?;
+    let mut fields = database::bson::Document::new();
+    if let Some(contents) = contents {
+      let contents = contents
+        .into_iter()
+        .map(|f| FileContents {
+          path: f.path,
+          contents: f.contents,
+        })
+        .collect::<Vec<_>>();
+      let mut info = StackInfo {
+        deployed_contents: Some(contents),
+        ..Default::default()
+      };
+      resource::contents::seal_info::<Stack>(id, &mut info)?;
+      fields.insert(
+        "info.deployed_contents",
+        to_bson(&info.deployed_contents)
+          .context("Failed to serialize contents to bson")?,
+      );
+    }
+    let mut filter = doc! {};
+    if let Some(deployed) = comparison_resolution {
+      filter.insert(
+        "info.comparison_resolution",
+        to_bson(&deployed)
+          .context("Failed to serialize deployed source evidence")?,
+      );
+      let deployed = match resolution.as_ref() {
+        Some(komodo_client::entities::stack::ComposeResolutionState::Success(current)) => {
+          filter.insert(
+            "info.resolution",
+            to_bson(&resolution)
+              .context("Failed to serialize current source evidence")?,
+          );
+          current.clone()
+        }
+        _ => {
+          let mut deployed = deployed;
+          deployed.source_identity.observed_snapshot.complete = false;
+          deployed
+        }
+      };
+      fields.insert(
+        "info.comparison_resolution",
+        to_bson(&deployed)
+          .context("Failed to serialize deployed source evidence")?,
+      );
+    }
+    if fields.is_empty() {
+      return Ok(());
+    }
     let id =
       ObjectId::from_str(id).context("Id is not valid ObjectId")?;
-    db_client()
+    filter.insert("_id", id);
+    let result = db_client()
       .stacks
       .update_one(
-        doc! { "_id": id },
-        doc! { "$set": { "info.deployed_contents": contents } },
+        filter,
+        doc! { "$set": fields },
       )
       .await
       .context("Failed to update stack 'deployed_contents'")?;
+    anyhow::ensure!(
+      result.matched_count == 1,
+      "Stack source evidence changed before restart state could be recorded"
+    );
     anyhow::Ok(())
   })
   .await
@@ -1199,7 +1324,15 @@ async fn latest_stack_contents(
     Interpolator::new(Some(&variables), &secrets)
       .interpolate_stack(&mut stack)?;
   }
-  Ok(Some(ui_defined_contents(&stack)))
+  let mut contents = ui_defined_contents(&stack);
+  if let Some(remote) = &stack.info.remote_contents {
+    for file in remote {
+      if !contents.iter().any(|sent| sent.path == file.path) {
+        contents.push(file.clone());
+      }
+    }
+  }
+  Ok(Some(contents))
 }
 
 /// The deployed contents a successful deploy records: the files
@@ -1216,28 +1349,27 @@ fn deployed_file_contents(
   stack: &Stack,
   read_back: &[StackRemoteFileContents],
 ) -> Vec<FileContents> {
-  let sent = is_ui_defined(stack)
-    .then(|| ui_defined_contents(stack))
-    .and_then(|contents| contents.into_iter().next());
+  let sent = is_ui_defined(stack).then(|| ui_defined_contents(stack));
   read_back
     .iter()
     .map(|file| FileContents {
       path: file.path.clone(),
-      contents: match &sent {
-        Some(sent) if sent.path == file.path => sent.contents.clone(),
-        _ => file.contents.clone(),
-      },
+      contents: sent
+        .as_ref()
+        .and_then(|sent| {
+          sent.iter().find(|sent| sent.path == file.path)
+        })
+        .map(|sent| sent.contents.clone())
+        .unwrap_or_else(|| file.contents.clone()),
     })
     .collect()
 }
 
-/// The one file Periphery writes for a UI defined Stack: the
-/// (interpolated) `config.file_contents`, at the first compose file
-/// path. Any change to it needs a full deploy.
+/// The UI-defined files Periphery writes after Core interpolation.
 fn ui_defined_contents(
   stack: &Stack,
 ) -> Vec<StackRemoteFileContents> {
-  vec![StackRemoteFileContents {
+  let mut files = vec![StackRemoteFileContents {
     path: stack
       .compose_file_paths()
       .first()
@@ -1246,7 +1378,125 @@ fn ui_defined_contents(
     contents: stack.config.file_contents.clone(),
     services: Vec::new(),
     requires: StackFileRequires::Redeploy,
-  }]
+  }];
+  files.extend(stack.config.inline_files.iter().map(|file| {
+    StackRemoteFileContents {
+      path: file.path.clone(),
+      contents: file.contents.clone(),
+      services: Vec::new(),
+      requires: StackFileRequires::Redeploy,
+    }
+  }));
+  files
+}
+
+fn comparison_baseline(
+  resolution: &Option<
+    komodo_client::entities::stack::ComposeResolutionState,
+  >,
+  generation: &str,
+) -> Option<komodo_client::entities::stack::AcceptedComposeResolution>
+{
+  match resolution {
+    Some(
+      komodo_client::entities::stack::ComposeResolutionState::Success(
+        current,
+      ),
+    ) if current
+      .source_identity
+      .request_identity
+      .config_generation
+      == generation =>
+    {
+      Some(current.clone())
+    }
+    _ => None,
+  }
+}
+
+async fn record_comparison_baseline(id: &str) -> anyhow::Result<()> {
+  let stack = resource::get::<Stack>(id).await?;
+  crate::stack::discovery::ensure_current(&stack).await?;
+  let repo = if !stack.config.files_on_host
+    && !stack.config.linked_repo.is_empty()
+  {
+    Some(resource::get::<Repo>(&stack.config.linked_repo).await?)
+  } else {
+    None
+  };
+  let generation =
+    crate::stack::discovery::generation(&stack, repo.as_ref())?;
+  let Some(baseline) =
+    comparison_baseline(&stack.info.resolution, &generation)
+  else {
+    return Ok(());
+  };
+  let result = db_client()
+    .stacks
+    .update_one(
+      doc! {
+        "_id": ObjectId::from_str(id)?,
+        "info.resolution": to_bson(&stack.info.resolution)?,
+      },
+      doc! {
+        "$set": { "info.comparison_resolution": to_bson(&baseline)? },
+      },
+    )
+    .await
+    .context("Failed to update source comparison baseline")?;
+  anyhow::ensure!(
+    result.matched_count == 1,
+    "Stack source changed before its comparison baseline was recorded"
+  );
+  Ok(())
+}
+
+fn effective_deploy_if_changed_action(
+  stack: &Stack,
+  latest_contents: Option<&[StackRemoteFileContents]>,
+) -> anyhow::Result<DeployIfChangedAction> {
+  use komodo_client::entities::stack::ComposeResolutionState;
+  if crate::stack::discovery::uses_discovery(stack, None)
+    && let Some(ComposeResolutionState::Success(latest)) =
+      &stack.info.resolution
+    && latest.source_identity.observed_snapshot.complete
+    && stack.info.comparison_resolution.as_ref().is_some_and(
+      |deployed| deployed.source_identity.observed_snapshot.complete,
+    )
+  {
+    let services = stack
+      .info
+      .latest_services
+      .iter()
+      .map(|service| service.service_name.clone())
+      .collect::<Vec<_>>();
+    return resolve_discovered_deploy_action(&stack.info, &services);
+  }
+  if crate::stack::discovery::uses_discovery(stack, None)
+    && let Some(ComposeResolutionState::Success(latest)) =
+      &stack.info.resolution
+    && let (Some(deployed), Some(contents)) =
+      (stack.info.deployed_contents.as_deref(), latest_contents)
+    && (!stack.config.environment.trim().is_empty()
+      || !stack.config.compose_cmd_wrapper.trim().is_empty()
+      || contents.iter().any(|file| file.contents.contains('$'))
+      || latest.dependencies.iter().any(|dependency| {
+        !contents.iter().any(|file| file.path == dependency.path)
+          || !deployed.iter().any(|file| file.path == dependency.path)
+      })
+      || deployed.iter().any(|file| {
+        !contents.iter().any(|latest| latest.path == file.path)
+      }))
+  {
+    return Ok(DeployIfChangedAction::FullDeploy {
+      force_recreate: false,
+    });
+  }
+  Ok(deploy_if_changed_action(
+    stack,
+    stack.info.deployed_contents.as_deref(),
+    latest_contents,
+  ))
 }
 
 fn deploy_if_changed_action(
@@ -1279,19 +1529,408 @@ fn deploy_if_changed_action(
   }
 }
 
+#[cfg(test)]
+mod compose_diff_tests {
+  use super::*;
+  use komodo_client::entities::stack::{
+    AcceptedComposeResolution, ComposeResolutionSource,
+    ComposeResolutionState, ComposeSourceIdentity,
+    DerivedComposeDependency, ObservedComposeSnapshot,
+    ResolutionRequestIdentity,
+  };
+
+  fn dependency(path: &str, kind: &str) -> DerivedComposeDependency {
+    serde_json::from_value(serde_json::json!({
+      "path":path,"kind":kind,"project_directory":".","fingerprint":"a".repeat(64),
+    })).unwrap()
+  }
+
+  fn accepted(
+    dependencies: Vec<DerivedComposeDependency>,
+  ) -> AcceptedComposeResolution {
+    AcceptedComposeResolution {
+      source_identity: ComposeSourceIdentity {
+        request_identity: ResolutionRequestIdentity {
+          stack_id: "stack-id".into(),
+          config_generation: "generation".into(),
+          source: ComposeResolutionSource::Host {
+            server_id: "server".into(),
+            run_directory: ".".into(),
+          },
+        },
+        observed_snapshot: ObservedComposeSnapshot {
+          complete: true,
+          dependency_fingerprints: dependencies
+            .iter()
+            .map(DerivedComposeDependency::observed_fingerprint)
+            .collect(),
+          commit_id: None,
+          config_generation: None,
+        },
+      },
+      dependencies,
+    }
+  }
+
+  fn info(
+    latest: Vec<DerivedComposeDependency>,
+    deployed: Vec<DerivedComposeDependency>,
+  ) -> StackInfo {
+    StackInfo {
+      resolution: Some(ComposeResolutionState::Success(accepted(
+        latest,
+      ))),
+      comparison_resolution: Some(accepted(deployed)),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn compose_include_comparison_baseline_uses_only_current_discovery()
+  {
+    let current =
+      accepted(vec![dependency("compose.yaml", "compose")]);
+    let generation = current
+      .source_identity
+      .request_identity
+      .config_generation
+      .clone();
+    let resolution =
+      Some(ComposeResolutionState::Success(current.clone()));
+    assert!(
+      comparison_baseline(&resolution, &generation) == Some(current)
+    );
+    assert!(comparison_baseline(&resolution, "stale").is_none());
+    assert!(comparison_baseline(&None, &generation).is_none());
+  }
+
+  #[test]
+  fn compose_include_ui_compares_recorded_files_without_proof()
+  -> anyhow::Result<()> {
+    let mut stack = Stack::default();
+    stack.config.file_contents = "include: [child.yaml]".into();
+    stack.config.inline_files = vec![FileContents {
+      path: "child.yaml".into(),
+      contents: "services: {child: {image: old}}".into(),
+    }];
+    let latest = ui_defined_contents(&stack);
+    stack.info.deployed_contents =
+      Some(deployed_file_contents(&stack, &latest));
+    stack.info.resolution =
+      Some(ComposeResolutionState::Success(accepted(vec![
+        dependency("compose.yaml", "compose"),
+        dependency("child.yaml", "compose"),
+      ])));
+
+    assert!(
+      effective_deploy_if_changed_action(&stack, Some(&latest))?
+        .is_no_op()
+    );
+    stack.config.environment = "IMAGE=old".into();
+    assert!(matches!(
+      effective_deploy_if_changed_action(&stack, Some(&latest))?,
+      DeployIfChangedAction::FullDeploy { .. }
+    ));
+    stack.config.environment.clear();
+    stack.config.inline_files[0].contents =
+      "services: {child: {image: new}}".into();
+    let changed = ui_defined_contents(&stack);
+    assert!(matches!(
+      effective_deploy_if_changed_action(&stack, Some(&changed))?,
+      DeployIfChangedAction::FullDeploy { .. }
+    ));
+    if let Some(ComposeResolutionState::Success(latest)) =
+      &mut stack.info.resolution
+    {
+      latest.dependencies.push(dependency(".env", "environment"));
+    }
+    assert!(matches!(
+      effective_deploy_if_changed_action(&stack, Some(&latest))?,
+      DeployIfChangedAction::FullDeploy { .. }
+    ));
+    stack.info.deployed_contents = None;
+    assert!(matches!(
+      effective_deploy_if_changed_action(&stack, Some(&changed))?,
+      DeployIfChangedAction::FullDeploy { .. }
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn compose_include_untracked_remote_no_op_reports_comparison_limit()
+  -> anyhow::Result<()> {
+    let mut stack = Stack::default();
+    stack.config.file_contents =
+      "include: [https://example.invalid/fixture.git]".into();
+    let latest = ui_defined_contents(&stack);
+    stack.info.deployed_contents =
+      Some(deployed_file_contents(&stack, &latest));
+    let mut resolution =
+      accepted(vec![dependency("compose.yaml", "compose")]);
+    resolution.source_identity.observed_snapshot.complete = false;
+    stack.info.resolution =
+      Some(ComposeResolutionState::Success(resolution));
+    assert!(
+      effective_deploy_if_changed_action(&stack, Some(&latest))?
+        .is_no_op()
+    );
+    let mut update = Update::default();
+    record_no_op(&mut update, &stack);
+    assert!(update.no_op);
+    assert!(update.logs[0].stdout.contains("not compared"));
+    assert!(update.logs[0].stdout.contains("deploy manually"));
+    Ok(())
+  }
+
+  #[test]
+  fn compose_include_diff_detects_include_edit_add_remove_and_private_environment_changes()
+  -> anyhow::Result<()> {
+    let original = vec![
+      dependency("compose.yaml", "compose"),
+      dependency("modules/child.yaml", "compose"),
+      dependency(".env", "environment"),
+    ];
+    for changed in [1, 2] {
+      let mut latest = original.clone();
+      latest[changed].fingerprint = "b".repeat(64);
+      assert!(matches!(
+        resolve_discovered_deploy_action(
+          &info(latest, original.clone()),
+          &[]
+        )?,
+        DeployIfChangedAction::FullDeploy { .. }
+      ));
+    }
+    let mut added = original.clone();
+    added.push(dependency("modules/nested.yaml", "compose"));
+    assert!(matches!(
+      resolve_discovered_deploy_action(
+        &info(added, original.clone()),
+        &[]
+      )?,
+      DeployIfChangedAction::FullDeploy { .. }
+    ));
+    let mut removed = original.clone();
+    removed.remove(1);
+    assert!(matches!(
+      resolve_discovered_deploy_action(
+        &info(removed, original.clone()),
+        &[]
+      )?,
+      DeployIfChangedAction::FullDeploy { .. }
+    ));
+    assert!(
+      matches!(resolve_discovered_deploy_action(&info(original.clone(),original), &[])?, DeployIfChangedAction::Services { deploy, restart, .. } if deploy.is_empty() && restart.is_empty())
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn compose_include_no_include_diff_keeps_upstream_behavior_without_proof()
+  -> anyhow::Result<()> {
+    let unchanged = vec![dependency("compose.yaml", "compose")];
+    let mut state = info(unchanged.clone(), unchanged.clone());
+
+    assert!(matches!(
+      resolve_discovered_deploy_action(&state, &[])?,
+      DeployIfChangedAction::Services { deploy, restart, .. }
+        if deploy.is_empty() && restart.is_empty()
+    ));
+
+    let mut changed = unchanged.clone();
+    changed[0].fingerprint = "b".repeat(64);
+    state.resolution =
+      Some(ComposeResolutionState::Success(accepted(changed)));
+    assert!(matches!(
+      resolve_discovered_deploy_action(&state, &[])?,
+      DeployIfChangedAction::FullDeploy { .. }
+    ));
+
+    state.comparison_resolution = None;
+    assert!(matches!(
+      resolve_discovered_deploy_action(&state, &[])?,
+      DeployIfChangedAction::FullDeploy { .. }
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn compose_include_conditional_deploy_stops_after_failed_discovery()
+  {
+    use komodo_client::entities::stack::{
+      ComposeResolutionError, ComposeResolutionErrorKind,
+      ComposeResolutionStage,
+    };
+
+    let dependencies = vec![dependency("compose.yaml", "compose")];
+    let mut state = info(dependencies.clone(), dependencies);
+    state.resolution = Some(ComposeResolutionState::Failed {
+      source_identity: None,
+      error: ComposeResolutionError::new(
+        ComposeResolutionErrorKind::MissingSource,
+        ComposeResolutionStage::Config,
+      ),
+    });
+
+    let error = resolve_discovered_deploy_action(&state, &[])
+      .err()
+      .expect("failed discovery must stop conditional deployment");
+    assert!(
+      error
+        .to_string()
+        .contains("successful current Compose resolution")
+    );
+  }
+
+  #[test]
+  fn compose_include_diff_preserves_auxiliary_policies_and_accepts_matching_snapshots()
+  -> anyhow::Result<()> {
+    let mut auxiliary = dependency("settings.conf", "auxiliary");
+    auxiliary.requires = StackFileRequires::Restart;
+    auxiliary.services = vec!["app".into()];
+    let deployed =
+      vec![dependency("compose.yaml", "compose"), auxiliary];
+    let mut latest = deployed.clone();
+    latest[1].fingerprint = "b".repeat(64);
+    let mut state = info(latest.clone(), deployed);
+    assert!(
+      matches!(resolve_discovered_deploy_action(&state, &["app".into()])?, DeployIfChangedAction::Services {deploy, restart, ..} if deploy.is_empty() && restart == ["app"])
+    );
+    state.comparison_resolution = Some(accepted(latest));
+    assert!(
+      matches!(resolve_discovered_deploy_action(&state, &[])?, DeployIfChangedAction::Services {deploy, restart, ..} if deploy.is_empty() && restart.is_empty())
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn compose_include_diff_forces_recreate_for_changed_auxiliary_files()
+  -> anyhow::Result<()> {
+    let mut auxiliary = dependency("settings.conf", "auxiliary");
+    auxiliary.requires = StackFileRequires::Redeploy;
+    auxiliary.services = vec!["app".into()];
+    let deployed =
+      vec![dependency("compose.yaml", "compose"), auxiliary];
+    let mut latest = deployed.clone();
+    latest[1].fingerprint = "b".repeat(64);
+    assert!(matches!(
+      resolve_discovered_deploy_action(
+        &info(latest.clone(), deployed.clone()),
+        &["app".into()]
+      )?,
+      DeployIfChangedAction::Services { deploy, force_recreate: true, .. }
+        if deploy == ["app"]
+    ));
+    latest[0].fingerprint = "c".repeat(64);
+    assert!(matches!(
+      resolve_discovered_deploy_action(&info(latest, deployed), &[])?,
+      DeployIfChangedAction::FullDeploy {
+        force_recreate: true
+      }
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn compose_include_diff_rejects_incomplete_source_evidence() {
+    let dependencies = vec![dependency("compose.yaml", "compose")];
+    let mut state = info(dependencies.clone(), dependencies);
+    if let Some(ComposeResolutionState::Success(latest)) =
+      &mut state.resolution
+    {
+      latest.source_identity.observed_snapshot.complete = false;
+    }
+    assert!(resolve_discovered_deploy_action(&state, &[]).is_err());
+    if let Some(ComposeResolutionState::Success(latest)) =
+      &mut state.resolution
+    {
+      latest.source_identity.observed_snapshot.complete = true;
+    }
+    state
+      .comparison_resolution
+      .as_mut()
+      .unwrap()
+      .source_identity
+      .observed_snapshot
+      .complete = false;
+    assert!(resolve_discovered_deploy_action(&state, &[]).is_err());
+  }
+}
+
+fn resolve_discovered_deploy_action(
+  info: &StackInfo,
+  all_services: &[String],
+) -> anyhow::Result<DeployIfChangedAction> {
+  use komodo_client::entities::stack::{
+    ComposeResolutionState, DerivedComposeDependency,
+  };
+  let Some(ComposeResolutionState::Success(latest)) =
+    &info.resolution
+  else {
+    anyhow::bail!(
+      "A successful current Compose resolution is required before comparing sources"
+    );
+  };
+  anyhow::ensure!(
+    latest.source_identity.observed_snapshot.complete,
+    "Compose includes untracked remote sources; automatic change decisions are unavailable"
+  );
+  latest.source_identity.observed_snapshot.validate(
+    &latest.source_identity.request_identity,
+    &latest.dependencies,
+  )?;
+  let Some(deployed) = &info.comparison_resolution else {
+    return Ok(DeployIfChangedAction::FullDeploy {
+      force_recreate: false,
+    });
+  };
+  anyhow::ensure!(
+    deployed.source_identity.observed_snapshot.complete,
+    "Deployed Compose source snapshot is incomplete; cannot compare changes"
+  );
+  deployed.source_identity.observed_snapshot.validate(
+    &deployed.source_identity.request_identity,
+    &deployed.dependencies,
+  )?;
+  let same_input =
+    |left: &DerivedComposeDependency,
+     right: &DerivedComposeDependency| {
+      left.path == right.path
+        && left.kind == right.kind
+        && left.project_directory == right.project_directory
+    };
+  let changed = latest.dependencies.iter().filter(|latest| {
+    deployed
+      .dependencies
+      .iter()
+      .find(|old| same_input(latest, old))
+      .is_none_or(|old| old.fingerprint != latest.fingerprint)
+  });
+  let removed = deployed.dependencies.iter().filter(|old| {
+    !latest
+      .dependencies
+      .iter()
+      .any(|latest| same_input(latest, old))
+  });
+  Ok(resolve_changed_file_policies(
+    changed
+      .chain(removed)
+      .map(|file| (
+        file.requires,
+        file.services.as_slice(),
+        file.kind == komodo_client::entities::stack::ComposeDependencyKind::Auxiliary,
+      )),
+    all_services,
+  ))
+}
+
 fn resolve_deploy_if_changed_action(
   stack: &Stack,
   deployed_contents: &[FileContents],
   latest_contents: &[StackRemoteFileContents],
   all_services: &[String],
 ) -> DeployIfChangedAction {
-  let mut full_deploy = false;
-  let mut full_deploy_force_recreate = false;
-  let mut full_restart = false;
-  let mut deploy = HashSet::<String>::new();
-  let mut deploy_force_recreate = false;
-  let mut restart = HashSet::<String>::new();
-
+  let mut changed = Vec::new();
   for latest in latest_contents {
     // A compose / env file diff shows up in `docker compose config`,
     // so `compose up` recreates on its own. A config file diff does not,
@@ -1302,15 +1941,38 @@ fn resolve_deploy_if_changed_action(
     else {
       // If file doesn't exist in deployed contents, do full
       // deploy to align this.
-      full_deploy = true;
-      full_deploy_force_recreate |= needs_force_recreate;
+      changed.push((
+        StackFileRequires::Redeploy,
+        &[][..],
+        needs_force_recreate,
+      ));
       continue;
     };
     // Ignore unchanged files
     if latest.contents == deployed.contents {
       continue;
     }
-    match (latest.requires, latest.services.is_empty()) {
+    changed.push((
+      latest.requires,
+      latest.services.as_slice(),
+      needs_force_recreate,
+    ));
+  }
+  resolve_changed_file_policies(changed.into_iter(), all_services)
+}
+
+fn resolve_changed_file_policies<'a>(
+  changed: impl Iterator<Item = (StackFileRequires, &'a [String], bool)>,
+  all_services: &[String],
+) -> DeployIfChangedAction {
+  let mut full_deploy = false;
+  let mut full_deploy_force_recreate = false;
+  let mut full_restart = false;
+  let mut deploy = HashSet::<String>::new();
+  let mut deploy_force_recreate = false;
+  let mut restart = HashSet::<String>::new();
+  for (requires, services, needs_force_recreate) in changed {
+    match (requires, services.is_empty()) {
       (StackFileRequires::Redeploy, true) => {
         // File has requires = "Redeploy" at global level.
         // Keep scanning, a later config file may still force the recreate.
@@ -1319,7 +1981,7 @@ fn resolve_deploy_if_changed_action(
       }
       (StackFileRequires::Redeploy, false) => {
         // Requires redeploy on specific services
-        deploy.extend(latest.services.clone());
+        deploy.extend(services.iter().cloned());
         deploy_force_recreate |= needs_force_recreate;
       }
       (StackFileRequires::Restart, true) => {
@@ -1327,7 +1989,7 @@ fn resolve_deploy_if_changed_action(
         full_restart = true;
       }
       (StackFileRequires::Restart, false) => {
-        restart.extend(latest.services.clone());
+        restart.extend(services.iter().cloned());
       }
       (StackFileRequires::None, _) => {
         // File can be ignored even with changes.
@@ -1338,7 +2000,8 @@ fn resolve_deploy_if_changed_action(
 
   if full_deploy {
     return DeployIfChangedAction::FullDeploy {
-      force_recreate: full_deploy_force_recreate,
+      force_recreate: full_deploy_force_recreate
+        || deploy_force_recreate,
     };
   }
 
@@ -1498,6 +2161,8 @@ async fn pull_stack_inner(
   // Only write the Stack, see [ComposePull::write_only].
   write_only: bool,
 ) -> anyhow::Result<ComposePullResponse> {
+  crate::stack::discovery::ensure_companion_capability(&stack)
+    .await?;
   if let Some(update) = update.as_mut()
     && !services.is_empty()
   {
@@ -1978,6 +2643,8 @@ impl Resolve<ExecuteArgs> for RunStackService {
     // its volumes), which mustn't be another Stack's.
     ensure_deploy_project(&stack).await?;
 
+    crate::stack::discovery::ensure_companion_capability(&stack)
+      .await?;
     let mut repo = if !stack.config.files_on_host
       && !stack.config.linked_repo.is_empty()
     {
@@ -2465,6 +3132,21 @@ mod tests {
     )));
   }
 
+  #[test]
+  fn missing_deployed_contents_is_a_full_deploy() {
+    let stack = Stack::default();
+    let latest = [StackRemoteFileContents {
+      path: String::from("compose.yaml"),
+      contents: String::from("services: {}"),
+      ..Default::default()
+    }];
+    assert!(is_full_deploy(&deploy_if_changed_action(
+      &stack,
+      None,
+      Some(&latest),
+    )));
+  }
+
   /// Swarm mode only deploys whole Stacks, restarting the
   /// services (force recreate) when a changed file needs it.
   #[test]
@@ -2522,7 +3204,7 @@ mod tests {
     assert!(!DeployIfChangedAction::FullRestart.is_no_op());
 
     let mut update = Update::default();
-    record_no_op(&mut update);
+    record_no_op(&mut update, &Stack::default());
     assert!(update.no_op);
     assert!(update.success);
     assert_eq!(update.status, UpdateStatus::Complete);

@@ -157,7 +157,8 @@ impl Resolve<WriteArgs> for UpdateStack {
     let compose_update = self.config.linked_repo.is_some()
       || self.config.repo.is_some()
       || self.config.files_on_host.is_some()
-      || self.config.file_contents.is_some();
+      || self.config.file_contents.is_some()
+      || self.config.inline_files.is_some();
 
     let stack =
       resource::update::<Stack>(&self.id, self.config, user).await?;
@@ -617,6 +618,7 @@ pub async fn check_stack_for_update_inner(
 
   // Query again after refresh
   let mut stack = resource::get::<Stack>(&stack).await?;
+  crate::stack::discovery::ensure_change_comparable(&stack).await?;
 
   let cache = image_digest_cache();
 
