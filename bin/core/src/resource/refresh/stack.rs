@@ -56,6 +56,10 @@ pub async fn refresh_stack_cache(
     return Ok(());
   }
 
+  if crate::stack::discovery::uses_discovery(&stack, repo.as_ref()) {
+    return crate::stack::discovery::refresh(stack, repo).await;
+  }
+
   let mut missing_files = Vec::new();
   let service_image_digests = latest_image_digests(&stack);
 
@@ -124,9 +128,7 @@ pub async fn refresh_stack_cache(
     let RemoteComposeContents {
       successful: remote_contents,
       errored: remote_errors,
-      hash: latest_hash,
-      message: latest_message,
-      ..
+      revision,
     } = get_repo_compose_contents(
       &stack,
       repo.as_ref(),
@@ -147,8 +149,10 @@ pub async fn refresh_stack_cache(
       services,
       Some(remote_contents),
       Some(remote_errors),
-      latest_hash,
-      latest_message,
+      revision
+        .as_ref()
+        .map(|revision| revision.display.hash.clone()),
+      revision.map(|revision| revision.display.message),
     )
   } else {
     // =============
@@ -184,6 +188,8 @@ pub async fn refresh_stack_cache(
     remote_errors,
     latest_hash,
     latest_message,
+    resolution: stack.info.resolution.clone(),
+    comparison_resolution: stack.info.comparison_resolution.clone(),
   };
 
   // Only the fields computed by this refresh are written.

@@ -257,6 +257,18 @@ pub trait KomodoResource {
     Vec::new()
   }
 
+  fn restore_keyed_contents(
+    _config: &mut Self::Config,
+    _current: &Self::Config,
+  ) {
+  }
+
+  fn restore_keyed_partial_contents(
+    _config: &mut Self::PartialConfig,
+    _current: &Self::Config,
+  ) {
+  }
+
   // =======
   // CREATE
   // =======

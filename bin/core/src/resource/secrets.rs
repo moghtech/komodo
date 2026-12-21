@@ -280,6 +280,7 @@ pub fn restore_redacted_partial<T: KomodoResource>(
   config: &mut T::PartialConfig,
   current_opened: &T::Config,
 ) {
+  T::restore_keyed_partial_contents(config, current_opened);
   restore(
     T::partial_config_secrets(config),
     current_opened,
@@ -287,7 +288,10 @@ pub fn restore_redacted_partial<T: KomodoResource>(
     is_redacted,
   );
   restore(
-    T::partial_config_contents(config),
+    T::partial_config_contents(config)
+      .into_iter()
+      .filter(|(field, _)| *field != encryption::STACK_INLINE_FILES)
+      .collect(),
     current_opened,
     T::config_contents,
     is_redacted_content,
@@ -299,6 +303,7 @@ pub fn restore_redacted_config<T: KomodoResource>(
   config: &mut T::Config,
   current_opened: &T::Config,
 ) {
+  T::restore_keyed_contents(config, current_opened);
   restore(
     T::config_secrets(config),
     current_opened,
@@ -306,7 +311,10 @@ pub fn restore_redacted_config<T: KomodoResource>(
     is_redacted,
   );
   restore(
-    T::config_contents(config),
+    T::config_contents(config)
+      .into_iter()
+      .filter(|(field, _)| *field != encryption::STACK_INLINE_FILES)
+      .collect(),
     current_opened,
     T::config_contents,
     is_redacted_content,
@@ -323,7 +331,7 @@ fn is_redacted(secret: &str) -> bool {
 /// (`env_vars_deserializer`, `file_contents_deserializer`), so the
 /// placeholder of a sync file or a request arrives as
 /// `##############\n`.
-fn is_redacted_content(content: &str) -> bool {
+pub(super) fn is_redacted_content(content: &str) -> bool {
   content.trim() == REDACTED
 }
 

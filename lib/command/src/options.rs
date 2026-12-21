@@ -43,6 +43,12 @@ pub struct CommandOptions<'a> {
   /// environment it inherits. A later entry wins over an earlier one
   /// with the same name.
   pub env: &'a [(String, String)],
+  /// Do not inherit the parent environment.
+  pub clear_env: bool,
+  /// Fail if either output stream exceeds this many bytes.
+  pub output_limit: Option<usize>,
+  /// Inherit an already supervised parent process group.
+  pub inherit_process_group: bool,
 }
 
 impl Default for CommandOptions<'_> {
@@ -54,6 +60,9 @@ impl Default for CommandOptions<'_> {
       cancel_grace: CANCEL_GRACE,
       stdin: None,
       env: &[],
+      clear_env: false,
+      output_limit: None,
+      inherit_process_group: false,
     }
   }
 }
@@ -71,6 +80,21 @@ impl<'a> CommandOptions<'a> {
 
   pub fn env(mut self, env: &'a [(String, String)]) -> Self {
     self.env = env;
+    self
+  }
+
+  pub fn clear_env(mut self, clear: bool) -> Self {
+    self.clear_env = clear;
+    self
+  }
+
+  pub fn output_limit(mut self, limit: usize) -> Self {
+    self.output_limit = Some(limit);
+    self
+  }
+
+  pub fn inherit_process_group(mut self, inherit: bool) -> Self {
+    self.inherit_process_group = inherit;
     self
   }
 }

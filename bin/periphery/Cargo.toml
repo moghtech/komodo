@@ -56,11 +56,14 @@ rustls.workspace = true
 bytes.workspace = true
 serde.workspace = true
 shlex.workspace = true
+sha2.workspace = true
 strum.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap.workspace = true
-sha2.workspace = true
 uuid.workspace = true
 hex.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+svi.workspace = true

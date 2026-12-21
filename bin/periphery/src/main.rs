@@ -120,6 +120,15 @@ async fn app() -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
+  let mode = std::env::args_os().nth(1);
+  if mode.as_deref()
+    == Some(std::ffi::OsStr::new(stack::resolve::WORKER_FLAG))
+  {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()?;
+    return runtime.block_on(stack::resolve::worker_entry());
+  }
   dotenvy::dotenv().ok();
   let runtime = tokio::runtime::Builder::new_multi_thread()
     .enable_all()

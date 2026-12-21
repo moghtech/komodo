@@ -4,9 +4,8 @@ use anyhow::Context;
 use komodo_client::entities::{
   ImageDigest,
   stack::{
-    ComposeFile, ComposeService, Stack, StackInfo,
-    StackRemoteFileContents, StackService, StackServiceNames,
-    StackState,
+    ComposeFile, Stack, StackInfo, StackRemoteFileContents,
+    StackService, StackServiceNames, StackState,
   },
 };
 
@@ -696,45 +695,12 @@ pub fn extract_services_into_res(
         "failed to parse service names from compose contents",
       )?;
 
-  for (
-    service_name,
-    ComposeService {
-      container_name,
-      image,
-      ..
-    },
-  ) in compose.services
-  {
-    if let Some(existing) =
-      res.iter_mut().find(|s| s.service_name == service_name)
-    {
-      // Override any defined fields
-      if let Some(container_name) = container_name {
-        existing.container_name = container_name;
-      }
-      if let Some(image) = image {
-        existing.image = image;
-      }
-    } else {
-      res.push(StackServiceNames {
-        container_name: container_name.unwrap_or_else(|| {
-          format!("{project_name}-{service_name}")
-        }),
-        image_digest: service_image_digests
-          .get(&service_name)
-          .cloned(),
-        image: image.unwrap_or_default(),
-        service_name,
-      });
-    }
-  }
-
-  // By name. The services of a compose file are read as a map, in
-  // another order every time: stored as read, the latest services of
-  // an unchanged file differ from the stored ones on most refreshes,
-  // which then writes them again every time.
+  compose.append_source_services(
+    project_name,
+    service_image_digests,
+    res,
+  );
   res.sort_by(|a, b| a.service_name.cmp(&b.service_name));
-
   Ok(())
 }
 

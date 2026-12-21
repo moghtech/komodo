@@ -204,6 +204,10 @@ pub fn contents_registry() -> Vec<SealedField> {
     sealed(fields::DEPLOYMENT_ENVIRONMENT, deployments),
     sealed(fields::STACK_ENVIRONMENT, stacks),
     sealed(fields::STACK_FILE_CONTENTS, stacks),
+    SealedField {
+      shape: files,
+      ..sealed(fields::STACK_INLINE_FILES, stacks)
+    },
     sealed(fields::REPO_ENVIRONMENT, repos),
     sealed(fields::BUILD_SECRET_ARGS, builds),
     sealed(fields::BUILD_DOCKERFILE, builds),
@@ -1530,12 +1534,12 @@ mod tests {
         + resource_registry().len()
         + contents_registry().len()
     );
-    // The cached file arrays are sealed per file, the rest (the
-    // other caches, and the config contents) are strings.
+    // File arrays are sealed per file; other contents are strings.
     let file_arrays = [
       fields::STACK_DEPLOYED_CONTENTS,
       fields::STACK_REMOTE_CONTENTS,
       fields::STACK_REMOTE_ERRORS,
+      fields::STACK_INLINE_FILES,
       fields::RESOURCE_SYNC_REMOTE_CONTENTS,
       fields::RESOURCE_SYNC_REMOTE_ERRORS,
     ];
@@ -1570,7 +1574,7 @@ mod tests {
         config_contents += 1;
       }
     }
-    assert_eq!(config_contents, 8);
+    assert_eq!(config_contents, 9);
     for (i, a) in full.iter().enumerate() {
       for b in &full[i + 1..] {
         assert_ne!(a.field, b.field);

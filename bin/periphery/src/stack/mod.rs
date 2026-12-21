@@ -34,6 +34,14 @@ use crate::{
 
 pub mod write;
 
+mod include;
+mod inline;
+mod repository;
+pub(crate) mod resolve;
+
+#[cfg(test)]
+pub(crate) use include::tests::Fixture;
+
 /// A Stack written to the host, ready to run.
 pub struct StackRun {
   /// The run directory, canonical: it exists.

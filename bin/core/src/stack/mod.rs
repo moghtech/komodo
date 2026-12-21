@@ -19,6 +19,7 @@ use crate::{
   variables::{VariablesAndSecrets, get_variables_and_secrets},
 };
 
+pub mod discovery;
 pub mod execute;
 pub mod mask;
 pub mod remote;

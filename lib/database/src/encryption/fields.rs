@@ -122,6 +122,8 @@ pub const STACK_ENVIRONMENT: FieldId =
   FieldId::new("Stack", "config.environment");
 pub const STACK_FILE_CONTENTS: FieldId =
   FieldId::new("Stack", "config.file_contents");
+pub const STACK_INLINE_FILES: FieldId =
+  FieldId::new("Stack", "config.inline_files");
 pub const REPO_ENVIRONMENT: FieldId =
   FieldId::new("Repo", "config.environment");
 pub const BUILD_SECRET_ARGS: FieldId =

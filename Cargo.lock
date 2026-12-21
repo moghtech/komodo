@@ -3436,6 +3436,7 @@ dependencies = [
  "shell-escape",
  "shlex",
  "strum",
+ "svi",
  "sysinfo",
  "tokio",
  "tokio-util",
@@ -4535,6 +4536,7 @@ dependencies = [
  "mogh_pki",
  "mogh_resolver",
  "serde",
+ "serde_json",
  "strum",
  "uuid",
 ]

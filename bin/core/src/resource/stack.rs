@@ -25,14 +25,15 @@ use crate::{
   config::core_config,
   encryption::{
     STACK_DEPLOYED_CONFIG, STACK_DEPLOYED_CONTENTS,
-    STACK_ENVIRONMENT, STACK_FILE_CONTENTS, STACK_REMOTE_CONTENTS,
-    STACK_REMOTE_ERRORS, STACK_WEBHOOK_SECRET,
+    STACK_ENVIRONMENT, STACK_FILE_CONTENTS, STACK_INLINE_FILES,
+    STACK_REMOTE_CONTENTS, STACK_REMOTE_ERRORS, STACK_WEBHOOK_SECRET,
   },
   helpers::{
     periphery_client,
     query::{
       get_cached_stack_state, get_stack_state, get_swarm_or_server,
     },
+    status::bad_request,
     swarm::swarm_request,
   },
   stack::services::service_update_available,
@@ -90,10 +91,17 @@ impl super::KomodoResource for Stack {
   fn config_contents(
     config: &mut Self::Config,
   ) -> Vec<(FieldId, &mut String)> {
-    vec![
+    let mut contents = vec![
       (STACK_ENVIRONMENT, &mut config.environment),
       (STACK_FILE_CONTENTS, &mut config.file_contents),
-    ]
+    ];
+    contents.extend(
+      config
+        .inline_files
+        .iter_mut()
+        .map(|file| (STACK_INLINE_FILES, &mut file.contents)),
+    );
+    contents
   }
 
   fn partial_config_contents(
@@ -109,7 +117,33 @@ impl super::KomodoResource for Stack {
           .iter_mut()
           .map(|value| (STACK_FILE_CONTENTS, value)),
       )
+      .chain(
+        config
+          .inline_files
+          .iter_mut()
+          .flatten()
+          .map(|file| (STACK_INLINE_FILES, &mut file.contents)),
+      )
       .collect()
+  }
+
+  fn restore_keyed_contents(
+    config: &mut Self::Config,
+    current: &Self::Config,
+  ) {
+    restore_inline_contents(
+      &mut config.inline_files,
+      &current.inline_files,
+    );
+  }
+
+  fn restore_keyed_partial_contents(
+    config: &mut Self::PartialConfig,
+    current: &Self::Config,
+  ) {
+    if let Some(files) = &mut config.inline_files {
+      restore_inline_contents(files, &current.inline_files);
+    }
   }
 
   fn info_contents(
@@ -330,7 +364,8 @@ impl super::KomodoResource for Stack {
     config: &mut Self::PartialConfig,
     user: &User,
   ) -> anyhow::Result<()> {
-    validate_config(config, user).await
+    validate_config(config, user).await?;
+    validate_inline_sources(&config.clone().into())
   }
 
   async fn post_create(
@@ -354,11 +389,28 @@ impl super::KomodoResource for Stack {
   }
 
   async fn validate_update_config(
-    _id: &str,
+    id: &str,
     config: &mut Self::PartialConfig,
     user: &User,
   ) -> anyhow::Result<()> {
-    validate_config(config, user).await
+    validate_config(config, user).await?;
+    let existing = super::get::<Stack>(id).await?;
+    let mut candidate = serde_json::to_value(&existing.config)?;
+    let update = serde_json::to_value(config)?;
+    candidate
+      .as_object_mut()
+      .context("Stack config must be an object")?
+      .extend(
+        update
+          .as_object()
+          .context("Stack config update must be an object")?
+          .clone(),
+      );
+    let candidate =
+      serde_json::from_value(candidate).map_err(|_| {
+        anyhow::anyhow!("Invalid Stack source configuration")
+      })?;
+    validate_inline_sources(&candidate)
   }
 
   async fn post_update(
@@ -541,6 +593,37 @@ async fn refresh_contents(stack: &Stack, update: &mut Update) {
   };
 }
 
+fn restore_inline_contents(
+  files: &mut [komodo_client::entities::FileContents],
+  current: &[komodo_client::entities::FileContents],
+) {
+  for file in files {
+    if super::secrets::is_redacted_content(&file.contents) {
+      file.contents = current
+        .iter()
+        .find(|existing| existing.path == file.path)
+        .map(|existing| existing.contents.clone())
+        .unwrap_or_default();
+    }
+  }
+}
+
+fn validate_inline_sources(
+  config: &StackConfig,
+) -> anyhow::Result<()> {
+  if !config.files_on_host
+    && config.repo.is_empty()
+    && config.linked_repo.is_empty()
+    && (!config.file_contents.is_empty()
+      || !config.inline_files.is_empty())
+  {
+    config
+      .inline_sources()
+      .map_err(|error| bad_request(error.to_string()))?;
+  }
+  Ok(())
+}
+
 #[instrument("ValidateStackConfig", skip_all)]
 async fn validate_config(
   config: &mut PartialStackConfig,
@@ -567,4 +650,113 @@ async fn validate_config(
     config.linked_repo = Some(repo.id);
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use komodo_client::entities::FileContents;
+
+  #[test]
+  fn compose_include_inline_validation_respects_active_source_precedence()
+  -> anyhow::Result<()> {
+    let mut config = StackConfig::default();
+    config.file_contents = "services: {}".into();
+    config.inline_files = vec![FileContents {
+      path: "../escape".into(),
+      contents: String::new(),
+    }];
+    assert!(validate_inline_sources(&config).is_err());
+    config.files_on_host = true;
+    validate_inline_sources(&config)?;
+    config.files_on_host = false;
+    config.repo = "synthetic/repository".into();
+    validate_inline_sources(&config)?;
+    config.repo.clear();
+    config.linked_repo = "linked".into();
+    validate_inline_sources(&config)?;
+    config.linked_repo.clear();
+    assert!(validate_inline_sources(&config).is_err());
+    config.inline_files[0].path = "child.yaml".into();
+    validate_inline_sources(&config)?;
+    Ok(())
+  }
+
+  #[test]
+  fn compose_include_invalid_inline_sources_are_bad_requests() {
+    let file = |path: &str| FileContents {
+      path: path.into(),
+      contents: "services: {}".into(),
+    };
+    for (files, expected) in [
+      (vec![file("../escape.yaml")], "normalized relative paths"),
+      (
+        vec![file("child.yaml"), file("child.yaml")],
+        "paths must be unique",
+      ),
+    ] {
+      let config = StackConfig {
+        file_contents: "services: {}".into(),
+        inline_files: files,
+        ..Default::default()
+      };
+      let error = validate_inline_sources(&config)
+        .unwrap_err()
+        .context("Failed to validate Stack configuration");
+      let error = crate::helpers::status::marked_status(error.into());
+      assert_eq!(error.status, mogh_error::StatusCode::BAD_REQUEST);
+      assert!(format!("{:#}", error.error).contains(expected));
+    }
+  }
+
+  #[test]
+  fn compose_include_redacted_companions_restore_by_path() {
+    let file = |path: &str, contents: &str| FileContents {
+      path: path.into(),
+      contents: contents.into(),
+    };
+    let current = StackConfig {
+      inline_files: vec![
+        file("a.yaml", "first"),
+        file("b.yaml", "second"),
+      ],
+      ..Default::default()
+    };
+    let redacted = database::encryption::REDACTED;
+    let mut config = StackConfig {
+      inline_files: vec![
+        file("b.yaml", redacted),
+        file("missing.yaml", redacted),
+        file("a.yaml", redacted),
+      ],
+      ..Default::default()
+    };
+    let mut partial: PartialStackConfig = config.clone().into();
+    super::super::secrets::restore_redacted_config::<Stack>(
+      &mut config,
+      &current,
+    );
+    super::super::secrets::restore_redacted_partial::<Stack>(
+      &mut partial,
+      &current,
+    );
+    let expected = ["second", "", "first"];
+    assert_eq!(
+      config
+        .inline_files
+        .iter()
+        .map(|file| file.contents.as_str())
+        .collect::<Vec<_>>(),
+      expected
+    );
+    assert_eq!(
+      partial
+        .inline_files
+        .unwrap()
+        .iter()
+        .map(|file| file.contents.clone())
+        .collect::<Vec<_>>(),
+      expected
+    );
+  }
 }
