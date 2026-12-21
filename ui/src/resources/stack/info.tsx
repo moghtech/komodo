@@ -99,7 +99,7 @@ export default function StackInfo({
             }
             // Compose files: yaml unless the name says otherwise.
             language={languageFromPath(content.path) ?? "yaml"}
-            filename={content.path}
+            filename={`stack-${id}-source-${encodeURIComponent(content.path)}`}
             write={(contents) =>
               mutateAsync({
                 stack: stack.name,
@@ -110,7 +110,6 @@ export default function StackInfo({
             pending={isPending}
           />
         ))}
-
       {stack?.info?.deployed_config && notDown && (
         <Stack className="bordered-light" bdrs="md" p="xl">
           {/* HEADER */}
