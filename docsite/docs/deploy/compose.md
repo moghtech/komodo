@@ -25,6 +25,7 @@ LOG_LEVEL = info
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
 | `server`                | The Server to deploy on.                                                                                                                                                                                                                                                                                  | —            |
 | `file_paths`            | List of compose files. Supports composing multiple files via `docker compose -f ... -f ...`.                                                                                                                                                                                                              | `[]`         |
+| `inline_files`          | UI companion sources as `{ path, contents }` entries; these do not add Compose roots.                                                                                                                                                                                                                     | `[]`         |
 | `run_directory`         | Working directory for compose commands.                                                                                                                                                                                                                                                                   | —            |
 | `project_name`          | Override the compose project name. Defaults to the Stack name.                                                                                                                                                                                                                                            | Stack name   |
 | `environment`           | Environment variables written to a `.env` file and passed via `--env-file`. Supports [variable interpolation](../configuration/variables.md).                                                                                                                                                             | `""`         |
@@ -95,6 +96,82 @@ The cancel's own Update completes once the deploy is over, so the Stack can be d
 
 Writing the Stack's files to the host (the clone / pull of a repo) isn't interrupted: a cancel sent during it stops the deploy once they are written.
 Cancelling needs Periphery v2.4 or newer on the Server. With an older Periphery the cancel fails, and the deploy goes on.
+
+### Compose service discovery
+
+For non-Swarm Host, Git, and UI stacks, service refresh follows local Compose `include`
+dependencies. Keep `file_paths` as the ordered explicit roots; do not add included
+files as extra roots. Git discovery uses a separate temporary checkout pinned to
+the full revision selected by Core, without running repository or deployment hooks.
+Host discovery reads the current on-disk environment and does not apply undeployed
+changes to the Stack's `environment`.
+
+If `compose_cmd_wrapper_include` contains `config`, the trusted
+`compose_cmd_wrapper` also runs during background refresh. The default selection
+is `up`, so it does not enable refresh wrapping. Wrapper filesystem/network side
+effects remain the operator's responsibility.
+
+Simple UI-defined files without includes retain legacy source-only parsing when no
+wrapper is selected for `config`. Host and Git stacks with self-contained roots,
+distinct service names across roots, and no wrapper selected for `config` also
+retain that path when all tracked files can be read.
+Sources containing includes, extensions, overlapping services, or other uncertain
+forms use discovery. Include resolution requires compatible Core/Periphery versions
+and a Compose command that supports the configured includes;
+it does not require user or network namespace creation. Git checkout inputs must remain
+inside the discovery checkout; existing external Host paths remain allowed.
+
+UI stacks retain `file_contents` as their primary root. Supply included files in
+`inline_files` using unique normalized relative paths. Every explicit `file_paths`
+root must have supplied contents. Absolute paths, traversal, symlinks, file/directory
+collisions, `.git`, and collisions with the generated environment or ownership manifest
+are rejected. The complete supplied tree is limited to 512 files and 32 MiB of text.
+Primary and companion contents share variable/secret interpolation and its opt-out.
+When a companion is also configured as an additional config file, its configured
+restart or redeploy policy applies to changes.
+In UI Defined mode, use **Add Companion File** to add source contents and rename
+their relative paths. Update the corresponding `include` references when renaming
+or removing files. **Explicit Compose Roots** remains a separate ordered list.
+Companion edits use the same save/unsaved-change workflow and write permissions
+as the primary editor.
+
+UI refresh uses a separate private temporary tree and never changes deployed input files.
+Deployment writes files with restricted permissions and records only owned companion
+paths in a private manifest. Removing a companion deletes only its previously owned file;
+unrelated files are retained, and existing unowned companions are never overwritten.
+Before deploy, pull, or run with companions, Core rechecks the additive discovery operation
+so an older Periphery cannot silently ignore them. UI companions currently require a
+Compose server target, not Swarm.
+
+Compose may access remote includes during background refresh, as it can during deployment.
+Remote include contents are not tracked as local dependencies; change decisions do not
+detect changes confined to those remote inputs. Deploy manually to apply remote-only
+changes. Unsupported syntax and resource limits fail explicitly. No source fallback
+substitutes only explicit roots.
+
+An older Periphery can continue to serve simple UI-defined and Host or Git files
+without includes when they meet the conditions above.
+Discovery requires a compatible Periphery; companions are rejected before deploy, pull,
+or run instead of silently deploying only the primary root. Swarm stacks remain on the
+existing deployment path.
+
+Do not operate stacks with UI companion files after downgrading Core to v2.4.0:
+the older Core does not read or send those files to Periphery.
+
+The trusted `compose_cmd_wrapper` runs for wrappers selected by
+`compose_cmd_wrapper_include`; background discovery may therefore inherit wrapper
+filesystem/network effects. The wrapper must contain `[[COMPOSE_COMMAND]]` exactly once
+when selected. Discovery never runs deploy hooks or repository hooks and never uses an
+active Git checkout.
+
+A failed refresh clears latest service discovery, reports a safe error, and blocks
+change-driven deployment and automatic update decisions without changing deployed state.
+`DeployStackIfChanged` uses the v2.4.0 comparison behavior and the observable source
+dependencies recorded by refresh. It does not prove which immutable bytes a deployment
+consumed; that guarantee is excluded from this feature and belongs in a future dedicated
+feature branch and PR. When prior comparison data cannot account for every tracked input,
+or when interpolation or wrappers make that comparison uncertain, it deploys rather than
+treating the Stack as unchanged.
 
 ## Importing Existing Projects
 
