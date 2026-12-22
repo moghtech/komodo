@@ -13,6 +13,7 @@ Community-built tools, guides, and alerter integrations for Komodo.
 - [How To: Automate version updates for your self-hosted Docker containers with Gitea, Renovate, and Komodo](https://nickcunningh.am/blog/how-to-automate-version-updates-for-your-self-hosted-docker-containers-with-gitea-renovate-and-komodo) by [TheNickOfTime](https://github.com/TheNickOfTime)
 - [Scaling Renovate + Komodo](https://blog.foxxmd.dev/posts/scaling-renovate/) by [FoxxMD](https://github.com/FoxxMD)
 - [Setting up Komodo, comparison to Portainer, and FAQ](https://skyblog.one/komodo-the-better-alternative-to-portainer-for-container-management) by [Skyfay](https://skyblog.one/authors/)
+- [Run BrowserBox in a Komodo Stack](https://dosaygo.com/blog/browserbox-komodo.html) by [DOSAYGO](https://dosaygo.com/)
 ## Community Alerters
 These provide alerting implementations which can be used with the `Custom` Alerter type.
 - [Discord](https://github.com/FoxxMD/deploy-discord-alerter) by [FoxxMD](https://github.com/FoxxMD)
