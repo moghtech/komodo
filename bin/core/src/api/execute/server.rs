@@ -813,17 +813,34 @@ impl Resolve<ExecuteArgs> for PruneBuildx {
       task_id,
     }: &ExecuteArgs,
   ) -> mogh_error::Result<Update> {
-    server_op(
-      &self.server,
-      user,
-      update,
-      ServerFlag::Exclusive(|state| &mut state.pruning_buildx),
-      "Prune Buildx",
-      String::from("Failed to prune buildx cache"),
-      api::build::PruneBuildx {},
-      None,
-    )
-    .await
+    let flag =
+      ServerFlag::Exclusive(|state| &mut state.pruning_buildx);
+    let failure = String::from("Failed to prune buildx cache");
+    if let Some(max_used_space) = self.max_used_space {
+      server_op(
+        &self.server,
+        user,
+        update,
+        flag,
+        "Prune Buildx",
+        failure,
+        api::build::PruneBuildxWithLimit { max_used_space },
+        None,
+      )
+      .await
+    } else {
+      server_op(
+        &self.server,
+        user,
+        update,
+        flag,
+        "Prune Buildx",
+        failure,
+        api::build::PruneBuildx {},
+        None,
+      )
+      .await
+    }
   }
 }
 

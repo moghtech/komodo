@@ -632,7 +632,7 @@ pub fn prune_buildx() {}
 
 /// Prunes the docker buildx cache on the target server. Response: [Update].
 ///
-/// 1. Runs `docker buildx prune -a -f`.
+/// Runs `docker buildx prune -a -f` with an optional cache size limit.
 #[typeshare]
 #[derive(
   Serialize, Deserialize, Debug, Clone, PartialEq, Resolve, Parser,
@@ -645,6 +645,11 @@ pub fn prune_buildx() {}
 pub struct PruneBuildx {
   /// Id or name
   pub server: String,
+  /// Maximum cache size to retain, e.g. 8GB. Requires Buildx
+  /// support for --max-used-space.
+  #[arg(long)]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_used_space: Option<String>,
 }
 
 //
