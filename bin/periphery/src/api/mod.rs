@@ -72,6 +72,7 @@ pub enum PeripheryRequest {
   CancelBuild(CancelBuild),
   PruneBuilders(PruneBuilders),
   PruneBuildx(PruneBuildx),
+  PruneBuildxWithLimit(PruneBuildxWithLimit),
 
   // Compose (Read)
   GetComposeContentsOnHost(GetComposeContentsOnHost),

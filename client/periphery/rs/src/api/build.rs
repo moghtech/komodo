@@ -87,3 +87,11 @@ pub struct PruneBuilders {}
 #[response(Log)]
 #[error(anyhow::Error)]
 pub struct PruneBuildx {}
+
+// Use a distinct request so older agents cannot silently prune without a limit.
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[response(Log)]
+#[error(anyhow::Error)]
+pub struct PruneBuildxWithLimit {
+  pub max_used_space: String,
+}

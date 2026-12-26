@@ -478,16 +478,52 @@ impl Resolve<crate::api::Args> for PruneBuildx {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Log> {
-    let command = String::from("docker buildx prune -a -f");
-    Ok(
-      run_komodo_standard_command(
-        "Prune Buildx",
-        command,
-        CommandOptions::default(),
-      )
-      .await,
-    )
+    prune_buildx(None).await
   }
+}
+
+impl Resolve<crate::api::Args> for build::PruneBuildxWithLimit {
+  #[instrument(
+    "PruneBuildxWithLimit",
+    skip_all,
+    fields(id = args.id.to_string(), core = args.core)
+  )]
+  async fn resolve(
+    self,
+    args: &crate::api::Args,
+  ) -> anyhow::Result<Log> {
+    prune_buildx(Some(&self.max_used_space)).await
+  }
+}
+
+async fn prune_buildx(limit: Option<&str>) -> anyhow::Result<Log> {
+  Ok(
+    run_komodo_standard_command(
+      "Prune Buildx",
+      buildx_prune_command(limit)?,
+      CommandOptions::default(),
+    )
+    .await,
+  )
+}
+
+fn buildx_prune_command(
+  limit: Option<&str>,
+) -> anyhow::Result<String> {
+  let mut command = String::from("docker buildx prune -a -f");
+  if let Some(limit) = limit {
+    // Keep the size a single argument. Buildx validates its units.
+    anyhow::ensure!(
+      !limit.is_empty()
+        && limit
+          .bytes()
+          .all(|b| b.is_ascii_alphanumeric() || b == b'.'),
+      "Expected a Buildx space limit such as 8GB"
+    );
+    command.push_str(" --max-used-space=");
+    command.push_str(limit);
+  }
+  Ok(command)
 }
 
 #[cfg(test)]
@@ -496,6 +532,20 @@ mod tests {
   use uuid::Uuid;
 
   use super::*;
+
+  #[test]
+  fn buildx_prune_limit_is_opt_in() {
+    assert_eq!(
+      buildx_prune_command(None).unwrap(),
+      "docker buildx prune -a -f"
+    );
+    assert_eq!(
+      buildx_prune_command(Some("8GB")).unwrap(),
+      "docker buildx prune -a -f --max-used-space=8GB"
+    );
+    assert!(buildx_prune_command(Some("")).is_err());
+    assert!(buildx_prune_command(Some("1GB --all")).is_err());
+  }
 
   /// The tests making build secrets directories run one at a time:
   /// [a_failed_build_removes_its_secrets] scans the temp dir for the
