@@ -13,6 +13,7 @@ use crate::{
   config::core_config,
   helpers::{
     git_token,
+    repo_cache::hold_repo,
     validations::{contained_path, is_not_found, read_capped_file},
   },
 };
@@ -35,6 +36,10 @@ pub async fn get_repo_compose_contents(
 ) -> anyhow::Result<RemoteComposeContents> {
   let clone_args: RepoExecutionArgs =
     repo.map(Into::into).unwrap_or(stack.into());
+  let _in_use = hold_repo(
+    &clone_args.unique_path(&core_config().repo_directory)?,
+  )
+  .await;
   let (repo_path, logs, hash, message) =
     ensure_remote_repo(clone_args)
       .await

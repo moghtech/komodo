@@ -17,7 +17,10 @@ use mogh_error::{AddStatusCode as _, StatusCode};
 
 use crate::{
   config::core_config,
-  helpers::{git_token, validations::contained_write_path},
+  helpers::{
+    git_token, repo_cache::hold_repo,
+    validations::contained_write_path,
+  },
 };
 
 /// A file write into a resource's git checkout: prepared
@@ -106,6 +109,8 @@ impl SourceFileCommit {
       token,
       auth,
     } = self;
+
+    let _in_use = hold_repo(&root).await;
 
     if !root.join(".git").exists() {
       git::init_folder_as_repo(&root, &args, logs).await;

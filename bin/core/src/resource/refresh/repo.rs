@@ -6,7 +6,11 @@ use komodo_client::entities::{
   repo::{Repo, RepoInfo},
 };
 
-use crate::{config::core_config, helpers::git_token, resource};
+use crate::{
+  config::core_config,
+  helpers::{git_token, repo_cache::hold_repo},
+  resource,
+};
 
 /// Refreshes the Repo's cached latest commit (RefreshRepoCache, and
 /// the refresh loop). Writes only the info fields it computes.
@@ -24,6 +28,7 @@ pub async fn refresh_repo_cache(repo: Repo) -> anyhow::Result<()> {
   let repo_path =
     clone_args.unique_path(&core_config().repo_directory)?;
   clone_args.destination = Some(repo_path.display().to_string());
+  let _in_use = hold_repo(&repo_path).await;
 
   let access_token = if let Some(username) = &clone_args.account {
     git_token(&clone_args.provider, username, |https| {
