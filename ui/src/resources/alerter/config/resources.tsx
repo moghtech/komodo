@@ -4,7 +4,8 @@ import { UsableResource } from "@/resources";
 import ResourceLink from "@/resources/link";
 import { ICONS } from "@/lib/icons";
 import { ConfigItem } from "mogh_ui";
-import { DataTable, SortableHeader } from "mogh_ui";
+import { SortableHeader } from "mogh_ui";
+import PagedDataTable from "@/components/paged-data-table";
 import { SearchInput } from "mogh_ui";
 import { Button, Group, Modal, Stack, Switch, Text } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
@@ -157,8 +158,9 @@ export default function AlerterConfigResources({
       >
         <Stack gap="xs">
           <SearchInput value={search} onSearch={setSearch} />
-          <DataTable
+          <PagedDataTable
             tableKey="alerter-resources"
+            resetKey={search}
             data={filtered}
             columns={[
               {
