@@ -3,6 +3,11 @@
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import {
+  QueryClient,
+  QueryObserver,
+  focusManager,
+} from "@tanstack/react-query";
+import {
   coalescedInvalidator,
   updateListItemChanged,
 } from "./socket-batching.ts";
@@ -84,4 +89,50 @@ test("only a new Update or a change of its list item refetches the lists", () =>
     updateListItemChanged(seen, { ...update, id: "u2", status: "Complete" }),
     true,
   );
+});
+
+test("a hidden tab refetches once, when it is shown again", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) {
+      mock.timers.tick(0);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  const qc = new QueryClient();
+  let unsubscribe;
+  try {
+    globalThis.document = { visibilityState: "visible" };
+    qc.mount();
+    let fetches = 0;
+    unsubscribe = new QueryObserver(qc, {
+      queryKey: ["ListStacks", { page: 0 }],
+      queryFn: () => ++fetches,
+    }).subscribe(() => {});
+    await settle();
+    assert.equal(fetches, 1);
+
+    const invalidate = coalescedInvalidator(qc, 500);
+    invalidate(["ListStacks"]);
+    await settle();
+    assert.equal(fetches, 2, "a visible tab refetches");
+
+    globalThis.document.visibilityState = "hidden";
+    for (let i = 0; i < 5; i++) {
+      mock.timers.tick(1_000);
+      invalidate(["ListStacks"]);
+      await settle();
+    }
+    assert.equal(fetches, 2, "a hidden tab doesn't");
+
+    globalThis.document.visibilityState = "visible";
+    focusManager.onFocus();
+    await settle();
+    assert.equal(fetches, 3, "one refetch for the five messages");
+  } finally {
+    unsubscribe?.();
+    qc.unmount();
+    delete globalThis.document;
+    mock.timers.reset();
+  }
 });
