@@ -1,5 +1,5 @@
-import { useResourceSelectionState } from "@/lib/hooks";
-import { DataTable, SortableHeader } from "mogh_ui";
+import ResourceDataTable from "@/resources/data-table";
+import { SortableHeader } from "mogh_ui";
 import { BoxProps } from "@mantine/core";
 import { Types } from "komodo_client";
 import ResourceLink from "@/resources/link";
@@ -16,31 +16,16 @@ export default function BuilderTable({
   resources: Types.BuilderListItem[];
   /** When provided, sorting is handled server side,
    * and sort updates are passed to this callback. */
-  onServerSort?: (sort: {
-    sort_by?: string;
-    sort_desc?: boolean;
-  }) => void;
+  onServerSort?: (sort: { sort_by?: string; sort_desc?: boolean }) => void;
 } & BoxProps) {
-  const selectionState = useResourceSelectionState("Builder");
   return (
-    <DataTable
+    <ResourceDataTable
       {...boxProps}
-      manualSorting={!!onServerSort}
-      onSortingStateChange={
-        onServerSort &&
-        ((sorting) => {
-          const sort = sorting.find((s) => SORT_KEYS.includes(s.id));
-          onServerSort(
-            sort ? { sort_by: sort.id, sort_desc: sort.desc } : {},
-          );
-        })
-      }
+      type="Builder"
+      sortKeys={SORT_KEYS}
+      onServerSort={onServerSort}
       tableKey="builders"
-      data={resources}
-      selectOptions={{
-        selectKey: ({ name }) => name,
-        state: selectionState,
-      }}
+      resources={resources}
       columns={[
         {
           id: "Name",

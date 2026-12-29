@@ -1,10 +1,16 @@
+import { deployTargetGroups } from "@/components/config/deploy-target";
+import { linksGroup } from "@/components/config/links";
+import { WEBHOOK_SECRET_FIELD } from "@/components/webhook/secret";
+import { webhookPath } from "@/lib/webhook";
 import {
-  usePermissions,
   useRead,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
+  useLocalDraft,
+  useConfigCanWrite,
 } from "@/lib/hooks";
+import { multiSelectStyles, renderOnlyFields } from "@/lib/utils";
 import { ICONS } from "@/lib/icons";
 import {
   Config,
@@ -26,11 +32,9 @@ import {
 } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
-import ResourceLink from "@/resources/link";
-import ResourceSelector from "@/resources/selector";
 import { ShowHideButton } from "mogh_ui";
 import SecretsSearch from "@/components/config/secrets-search";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { EnableSwitch } from "mogh_ui";
 import StackConfigFiles from "./config-files";
 import SystemCommand from "@/components/config/system-command";
@@ -77,20 +81,26 @@ export default function StackConfig({
       webhooks: true,
     },
   });
-  const { canWrite } = usePermissions({ type: "Stack", id });
+  const canWrite = useConfigCanWrite({ type: "Stack", id });
   const stack = useFullStack(id);
-  const allServices =
-    (stack?.info?.deployed_services ?? stack?.info?.latest_services)?.map(
-      (s) => s.service_name,
-    ) ?? [];
+  // The services to pick from: the deployed ones, and the ones the
+  // latest files declare, so a service just added to the files can be
+  // configured before it is deployed.
+  const allServices = [
+    ...new Set(
+      [
+        ...(stack?.info?.deployed_services ?? []),
+        ...(stack?.info?.latest_services ?? []),
+      ].map((s) => s.service_name),
+    ),
+  ].sort();
   const config = stack?.config;
   const name = stack?.name;
-  const global_disabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const swarmsExist = useRead("ListSwarms", {}).data?.length ? true : false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.StackConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.StackConfig>>({
     key: `stack-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateStack");
   const { getIntegration } = useWebhookIntegrations();
@@ -98,7 +108,8 @@ export default function StackConfig({
 
   if (!config) return null;
 
-  const disabled = global_disabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
 
   const runBuild = update.run_build ?? config.run_build;
   const autoOrPollUpdates =
@@ -144,82 +155,12 @@ export default function StackConfig({
   const currSwarmId = update.swarm_id ?? config.swarm_id;
   const currServerId = update.server_id ?? config.server_id;
 
-  const swarmServerGroup: ConfigGroupArgs<Types.StackConfig>[] = [
-    {
-      label: "Swarm",
-      labelHidden: true,
-      hidden: !swarmsExist || !!currServerId,
-      fields: {
-        swarm_id: (swarm_id, set) => {
-          return (
-            <ConfigItem
-              label={
-                swarm_id ? (
-                  <Group fz="h3" fw="bold">
-                    Swarm:
-                    <ResourceLink
-                      type="Swarm"
-                      id={swarm_id}
-                      fz="h3"
-                      iconSize="1.2rem"
-                    />
-                  </Group>
-                ) : (
-                  "Select Swarm"
-                )
-              }
-              description="Select the Swarm to deploy on."
-            >
-              <ResourceSelector
-                type="Swarm"
-                selected={swarm_id}
-                onSelect={(swarm_id) => set({ swarm_id, server_id: "" })}
-                disabled={disabled}
-                clearable
-              />
-            </ConfigItem>
-          );
-        },
-      },
-    },
-    {
-      label: "Server",
-      labelHidden: true,
-      hidden: swarmsExist && !!currSwarmId,
-      fields: {
-        server_id: (server_id, set) => {
-          return (
-            <ConfigItem
-              label={
-                server_id ? (
-                  <Group fz="h3" fw="bold">
-                    Server:
-                    <ResourceLink
-                      type="Server"
-                      id={server_id}
-                      fz="h3"
-                      iconSize="1.2rem"
-                    />
-                  </Group>
-                ) : (
-                  "Select Server"
-                )
-              }
-              description="Select the Server to deploy on."
-            >
-              <ResourceSelector
-                type="Server"
-                selected={server_id}
-                onSelect={(server_id) => set({ server_id, swarm_id: "" })}
-                disabled={disabled}
-                clearable
-              />
-            </ConfigItem>
-          );
-        },
-      },
-    },
-  ];
+  const swarmServerGroup = deployTargetGroups<Types.StackConfig>({
+    disabled,
+    swarmsExist,
+    swarmId: currSwarmId,
+    serverId: currServerId,
+  });
 
   const chooseMode: ConfigGroupArgs<Types.StackConfig> = {
     label: "Choose Mode",
@@ -275,13 +216,15 @@ export default function StackConfig({
       additional_env_files:
         (mode === "Files On Server" || mode === "Git Repo") &&
         ((values, set) => {
-          const files = (values ?? []).map((v: any) =>
+          // Plain paths are the older format (eg. in a saved draft).
+          const entries: (Types.AdditionalEnvFile | string)[] = values ?? [];
+          const files = entries.map((v) =>
             typeof v === "string" ? { path: v, track: true } : v,
           );
           return (
             <ConfigItem label="Additional Env Files">
               <Stack>
-                {files.map((file: any, i: number) => (
+                {files.map((file, i) => (
                   <Group key={i}>
                     <TextInput
                       value={file.path || ""}
@@ -319,11 +262,12 @@ export default function StackConfig({
                     </Group>
                     {!disabled && (
                       <ActionIcon
+                        aria-label="Remove env file"
                         color="red"
                         onClick={() => {
                           set({
                             additional_env_files: files.filter(
-                              (_: any, idx: number) => idx !== i,
+                              (_, idx) => idx !== i,
                             ),
                           });
                         }}
@@ -371,7 +315,7 @@ export default function StackConfig({
           description="Add other config files to associate with the Stack, and edit in the UI. Relative to 'Run Directory'."
         >
           <StackConfigFiles
-            id={id}
+            services={allServices}
             value={value}
             set={set}
             disabled={disabled}
@@ -417,13 +361,16 @@ export default function StackConfig({
                 }
                 disabled={disabled}
                 w="fit-content"
+                maw={{ base: "100%", xs: 400 }}
+                styles={multiSelectStyles()}
                 searchable
                 clearable
               />
             </ConfigItem>
           ),
         auto_update: {
-          description: "Trigger a redeploy if a newer image is found.",
+          description:
+            "Trigger a redeploy if a newer image is found. The redeploy always pulls, regardless of Pre Pull Images.",
         },
         auto_update_all_services: (value, set) => {
           return (
@@ -441,23 +388,23 @@ export default function StackConfig({
       },
     },
     {
-      label: "Links",
+      label: "Alerts",
       labelHidden: true,
       fields: {
-        links: (values, set) => (
-          <ConfigList
-            label="Links"
-            addLabel="Add Link"
-            description="Add quick links in the resource header"
-            field="links"
-            values={values ?? []}
-            set={set}
-            disabled={disabled}
-            placeholder="Input link"
-          />
-        ),
+        send_alerts: {
+          label: "Send State Change Alerts",
+          description: currSwarmId
+            ? "Send an alert when the stack is deployed to or removed from the Swarm."
+            : "Send an alert when the stack state changes (containers starting, stopping, crashing).",
+        },
+        send_unhealthy_alerts: {
+          description: currSwarmId
+            ? "Send an alert when a service's tasks don't match their desired state."
+            : "Send an alert when a service's container is running, but failing its healthcheck.",
+        },
       },
     },
+    linksGroup<Types.StackConfig>(disabled),
   ];
 
   const advanced: ConfigGroupArgs<Types.StackConfig>[] = [
@@ -469,6 +416,135 @@ export default function StackConfig({
           placeholder: "Compose project name",
           description:
             "Optionally set a different compose project name. If importing existing stack, this should match the compose project name on your host.",
+        },
+      },
+    },
+    {
+      label: "Ignore Services",
+      labelHidden: true,
+      fields: {
+        ignore_services: (values, set) => (
+          <ConfigItem
+            label="Ignore Services"
+            description="If your compose file has init services that exit early, ignore them here so your stack will report the correct health."
+          >
+            <MultiSelect
+              leftSection={<ICONS.Service size="1rem" />}
+              placeholder={values?.length ? "Add services" : "Select services"}
+              value={values}
+              data={allServices}
+              onChange={(ignore_services) => set({ ignore_services })}
+              disabled={disabled}
+              w="fit-content"
+              maw={{ base: "100%", xs: 400 }}
+              styles={multiSelectStyles()}
+              searchable
+              clearable
+            />
+          </ConfigItem>
+        ),
+      },
+    },
+    {
+      label: "Pull Images",
+      labelHidden: true,
+      fields: {
+        registry_provider: (provider, set) => {
+          return (
+            <ProviderSelectorConfig
+              description="Login to a registry for private image access."
+              accountType="docker"
+              selected={provider}
+              disabled={disabled}
+              onSelect={(registry_provider) => set({ registry_provider })}
+            />
+          );
+        },
+        registry_account: (value, set) => {
+          const server_id = update.server_id || config.server_id;
+          const provider = update.registry_provider ?? config.registry_provider;
+          if (!provider) {
+            return null;
+          }
+          return (
+            <AccountSelectorConfig
+              id={server_id}
+              type={server_id ? "Server" : "None"}
+              accountType="docker"
+              provider={provider}
+              selected={value}
+              onSelect={(registry_account) => set({ registry_account })}
+              disabled={disabled}
+              placeholder="None"
+            />
+          );
+        },
+        auto_pull: {
+          label: "Pre Pull Images",
+          hidden: !!currSwarmId,
+          description:
+            "Run 'docker compose pull --ignore-buildable' before redeploying the Stack. Services with a 'build' section are skipped. Otherwise, use 'pull_policy' in docker compose file. Auto Update always pulls, regardless of this setting.",
+        },
+      },
+    },
+    {
+      label: "Build Images",
+      hidden: !!currSwarmId,
+      labelHidden: true,
+      fields: {
+        run_build: {
+          label: "Pre Build Images",
+          description:
+            "Run 'docker compose build' before redeploying the Stack. Otherwise, can use '--build' as an Extra Arg.",
+        },
+        build_extra_args: (value, set) =>
+          runBuild && (
+            <ConfigItem
+              label="Build Extra Args"
+              description="Add extra args inserted after 'docker compose build'"
+            >
+              {!disabled && (
+                <AddExtraArg
+                  type="StackBuild"
+                  onSelect={(suggestion) =>
+                    set({
+                      build_extra_args: [
+                        ...(update.build_extra_args ??
+                          config.build_extra_args ??
+                          []),
+                        suggestion,
+                      ],
+                    })
+                  }
+                  disabled={disabled}
+                />
+              )}
+              <InputList
+                field="build_extra_args"
+                values={value ?? []}
+                set={set}
+                disabled={disabled}
+                placeholder="--extra-arg=value"
+              />
+            </ConfigItem>
+          ),
+      },
+    },
+    {
+      label: "Destroy",
+      labelHidden: true,
+      fields: {
+        force_recreate: {
+          label: "Force Recreate",
+          description: currSwarmId
+            ? "Run 'docker service update --force' on every service after the deploy, restarting them (rolling) even when their spec is unchanged."
+            : "Add '--force-recreate' to 'docker compose up', recreating the containers even when the compose config and images are unchanged. Unlike Destroy Before Deploy, the network and anonymous volumes are kept.",
+        },
+        destroy_before_deploy: {
+          label: "Destroy Before Deploy",
+          description: currSwarmId
+            ? "Run 'docker stack rm' before redeploying the Stack."
+            : "Run 'docker compose down' before redeploying the Stack. Note: a partial (per service) deploy removes just the given services ('compose rm -sf'), keeping the project network and any services which 'depends_on' them running.",
         },
       },
     },
@@ -547,6 +623,8 @@ export default function StackConfig({
                 }
                 disabled={disabled}
                 w="fit-content"
+                maw={{ base: "100%", xs: 400 }}
+                styles={multiSelectStyles()}
                 clearable
               />
             </ConfigItem>
@@ -607,127 +685,6 @@ export default function StackConfig({
             )}
           </ConfigItem>
         ),
-      },
-    },
-    {
-      label: "Ignore Services",
-      labelHidden: true,
-      fields: {
-        ignore_services: (values, set) => (
-          <ConfigItem
-            label="Ignore Services"
-            description="If your compose file has init services that exit early, ignore them here so your stack will report the correct health."
-          >
-            <MultiSelect
-              leftSection={<ICONS.Service size="1rem" />}
-              placeholder={values?.length ? "Add services" : "Select services"}
-              value={values}
-              data={allServices}
-              onChange={(ignore_services) => set({ ignore_services })}
-              disabled={disabled}
-              w="fit-content"
-              searchable
-              clearable
-            />
-          </ConfigItem>
-        ),
-      },
-    },
-    {
-      label: "Pull Images",
-      labelHidden: true,
-      fields: {
-        registry_provider: (provider, set) => {
-          return (
-            <ProviderSelectorConfig
-              description="Login to a registry for private image access."
-              accountType="docker"
-              selected={provider}
-              disabled={disabled}
-              onSelect={(registry_provider) => set({ registry_provider })}
-            />
-          );
-        },
-        registry_account: (value, set) => {
-          const server_id = update.server_id || config.server_id;
-          const provider = update.registry_provider ?? config.registry_provider;
-          if (!provider) {
-            return null;
-          }
-          return (
-            <AccountSelectorConfig
-              id={server_id}
-              type={server_id ? "Server" : "None"}
-              accountType="docker"
-              provider={provider}
-              selected={value}
-              onSelect={(registry_account) => set({ registry_account })}
-              disabled={disabled}
-              placeholder="None"
-            />
-          );
-        },
-        auto_pull: {
-          label: "Pre Pull Images",
-          hidden: !!currSwarmId,
-          description:
-            "Ensure 'docker compose pull' is run before redeploying the Stack. Otherwise, use 'pull_policy' in docker compose file.",
-        },
-      },
-    },
-    {
-      label: "Build Images",
-      hidden: !!currSwarmId,
-      labelHidden: true,
-      fields: {
-        run_build: {
-          label: "Pre Build Images",
-          description:
-            "Ensure 'docker compose build' is run before redeploying the Stack. Otherwise, can use '--build' as an Extra Arg.",
-        },
-        build_extra_args: (value, set) =>
-          runBuild && (
-            <ConfigItem
-              label="Build Extra Args"
-              description="Add extra args inserted after 'docker compose build'"
-            >
-              {!disabled && (
-                <AddExtraArg
-                  type="StackBuild"
-                  onSelect={(suggestion) =>
-                    set({
-                      build_extra_args: [
-                        ...(update.build_extra_args ??
-                          config.build_extra_args ??
-                          []),
-                        suggestion,
-                      ],
-                    })
-                  }
-                  disabled={disabled}
-                />
-              )}
-              <InputList
-                field="build_extra_args"
-                values={value ?? []}
-                set={set}
-                disabled={disabled}
-                placeholder="--extra-arg=value"
-              />
-            </ConfigItem>
-          ),
-      },
-    },
-    {
-      label: "Destroy",
-      labelHidden: true,
-      fields: {
-        destroy_before_deploy: {
-          label: "Destroy Before Deploy",
-          description: `Ensure '${
-            currSwarmId ? "docker stack rm" : "docker compose down"
-          }' is run before redeploying the Stack.`,
-        },
       },
     },
   ];
@@ -894,37 +851,39 @@ export default function StackConfig({
           ),
           contentHidden: !show.webhooks,
           fields: {
-            ["Guard" as any]: () => {
-              if (update.branch ?? config.branch) {
-                return null;
-              }
-              return (
-                <ConfigItem label="Configure Branch">
-                  <Text>Must configure Branch before webhooks will work.</Text>
-                </ConfigItem>
-              );
-            },
-            ["Builder" as any]: () => (
-              <WebhookBuilder gitProvider={gitProvider} />
-            ),
-            ["Deploy" as any]: () =>
-              (update.branch ?? config.branch) && (
-                <CopyWebhookUrl
-                  label="Webhook URL - Deploy"
-                  integration={webhookIntegration}
-                  path={`/stack/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/deploy`}
-                />
-              ),
+            ...renderOnlyFields({
+              Guard: () => {
+                if (update.branch ?? config.branch) {
+                  return null;
+                }
+                return (
+                  <ConfigItem label="Configure Branch">
+                    <Text>
+                      Must configure Branch before webhooks will work.
+                    </Text>
+                  </ConfigItem>
+                );
+              },
+              Builder: () => <WebhookBuilder gitProvider={gitProvider} />,
+              Deploy: () =>
+                (update.branch ?? config.branch) && (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Deploy"
+                    integration={webhookIntegration}
+                    path={webhookPath(
+                      "stack",
+                      { idOrName, id, name },
+                      "deploy",
+                    )}
+                  />
+                ),
+            }),
             webhook_force_deploy: {
               description:
                 "Usually the Stack won't deploy unless there are changes to the files. Use this to force deploy.",
             },
             webhook_enabled: true,
-            webhook_secret: {
-              description:
-                "Provide a custom webhook secret for this resource, or use the global default.",
-              placeholder: "Input custom secret",
-            },
+            webhook_secret: WEBHOOK_SECRET_FIELD,
           },
         },
       ],

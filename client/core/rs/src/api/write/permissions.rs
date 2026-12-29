@@ -92,6 +92,9 @@ pub type UpdatePermissionOnResourceTypeResponse = NoData;
 pub fn update_user_base_permissions() {}
 
 /// **Admin only.** Update a user's "base" permissions, eg. "enabled".
+/// Enabling a disabled user with a login token needs a recent login
+/// (`reauthentication_window_seconds`, else `403 Reauthentication
+/// required`); disabling never does.
 /// Response: [NoData].
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
@@ -103,6 +106,8 @@ pub struct UpdateUserBasePermissions {
   /// The target user.
   pub user_id: String,
   /// If specified, will update users enabled state.
+  /// Refused for Workload users: their trusted issuer rule
+  /// (and its issuer) define whether they are enabled.
   pub enabled: Option<bool>,
   /// If specified, will update user's ability to create servers.
   pub create_servers: Option<bool>,
@@ -128,6 +133,9 @@ pub type UpdateUserBasePermissionsResponse = NoData;
 pub fn update_user_admin() {}
 
 /// **Super Admin only.** Update's whether a user is admin.
+/// Making a user an admin with a login token needs a recent login
+/// (`reauthentication_window_seconds`, else `403 Reauthentication
+/// required`); taking it away never does.
 /// Response: [NoData].
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]

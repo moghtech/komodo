@@ -6,7 +6,7 @@ export interface OrganizationSelectorProps extends Omit<
   "onSelect"
 > {
   organizations: string[];
-  selected: string;
+  selected: string | undefined;
   onSelect: (organization: string) => void;
   disabled: boolean;
   showLabel?: boolean;

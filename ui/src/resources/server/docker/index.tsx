@@ -1,3 +1,4 @@
+import { serverVersionMismatch } from "@/lib/server-version";
 import { atom, useAtom } from "jotai";
 import { ReactNode, useMemo } from "react";
 import { useServer } from "..";
@@ -38,20 +39,7 @@ export default function ServerDockerResources({
     key: "server-info-view-v1",
     defaultValue: "Containers",
   });
-
-  if ([Types.ServerState.NotOk, Types.ServerState.Disabled].includes(state)) {
-    return (
-      <Section titleOther={titleOther}>
-        <Center h="20vh">
-          <Stack align="center" justify="center" gap="0">
-            <Text fz="h2">Server unreachable</Text>
-            <Text c="dimmed">Docker resources are not available</Text>
-          </Stack>
-        </Center>
-      </Section>
-    );
-  }
-
+  
   const tabsNoContent = useMemo<TabNoContent[]>(
     () => [
       {
@@ -74,11 +62,25 @@ export default function ServerDockerResources({
     [],
   );
 
+  if ([Types.ServerState.NotOk, Types.ServerState.Disabled].includes(state)) {
+    return (
+      <Section titleOther={titleOther}>
+        <Center h="20vh">
+          <Stack align="center" justify="center" gap="0">
+            <Text fz="h2">Server unreachable</Text>
+            <Text c="dimmed">Docker resources are not available</Text>
+          </Stack>
+        </Center>
+      </Section>
+    );
+  }
+
+
   const Selector = (
     <MobileFriendlyTabsSelector
       tabs={tabsNoContent}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as ServerDockerView)}
     />
   );
 
@@ -103,7 +105,7 @@ export default function ServerDockerResources({
       <Tabs
         color={serverStateIntention(
           state,
-          !!coreVersion && !!info?.version && coreVersion !== info.version,
+          serverVersionMismatch(coreVersion, info?.version),
         )}
         value={view}
       >

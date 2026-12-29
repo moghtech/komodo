@@ -61,7 +61,7 @@ pub type GetSwarmResponse = Swarm;
   description = "List Swarms matching optional query.",
   request_body(content = ListSwarms),
   responses(
-    (status = 200, description = "The list of swarms", body = ListSwarmsResponse),
+    (status = 200, description = "The list of swarms", body = [crate::entities::swarm::SwarmListItemSchema]),
   ),
 )]
 pub fn list_swarms() {}
@@ -76,6 +76,10 @@ pub fn list_swarms() {}
 pub struct ListSwarms {
   /// Optional structured query to filter Swarms.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::swarm::SwarmQuerySchema)
+  )]
   pub query: SwarmQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -85,7 +89,7 @@ pub struct ListSwarms {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -116,7 +120,7 @@ pub type ListSwarmsResponse = Vec<SwarmListItem>;
   description = "List Swarms matching optional query.",
   request_body(content = ListFullSwarms),
   responses(
-    (status = 200, description = "The list of swarms", body = ListFullSwarmsResponse),
+    (status = 200, description = "The list of swarms", body = [crate::entities::swarm::SwarmSchema]),
   ),
 )]
 pub fn list_full_swarms() {}
@@ -131,6 +135,10 @@ pub fn list_full_swarms() {}
 pub struct ListFullSwarms {
   /// optional structured query to filter swarms.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::swarm::SwarmQuerySchema)
+  )]
   pub query: SwarmQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -140,7 +148,7 @@ pub struct ListFullSwarms {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -229,7 +237,7 @@ pub struct GetSwarmsSummaryResponse {
 #[utoipa::path(
   post,
   path = "/InspectSwarm",
-  description = "Inspect information about the swarm.",
+  description = "Inspect information about the swarm. Needs the Inspect permission on the Swarm; `JoinTokens` only with Write (null otherwise).",
   request_body(content = InspectSwarm),
   responses(
     (status = 200, description = "The swarm inspect info", body = InspectSwarmResponse),
@@ -239,6 +247,14 @@ pub fn inspect_swarm() {}
 
 /// Inspect information about the swarm.
 /// Response: [SwarmInspectInfo].
+///
+/// Needs Read and the Inspect permission on the Swarm. The
+/// `JoinTokens`, which let a machine join the swarm (as a manager
+/// with the manager token), are only returned to admins and users
+/// with Write on the Swarm: for everyone else they are null, which
+/// says nothing about the swarm's tokens. For them, every secret
+/// Komodo knows is also masked as its `<NAME>` in every text of the
+/// answer.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -263,7 +279,7 @@ pub type InspectSwarmResponse = SwarmInspectInfo;
   description = "List nodes part of the target Swarm.",
   request_body(content = ListSwarmNodes),
   responses(
-    (status = 200, description = "The list of swarm nodes", body = ListSwarmNodesResponse),
+    (status = 200, description = "The list of swarm nodes", body = [SwarmNodeListItem]),
   ),
 )]
 pub fn list_swarm_nodes() {}
@@ -301,6 +317,10 @@ pub fn inspect_swarm_node() {}
 
 /// Inspect a Swarm node.
 /// Response: [SwarmNode].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -327,7 +347,7 @@ pub type InspectSwarmNodeResponse = SwarmNode;
   description = "List services on the target Swarm.",
   request_body(content = ListSwarmServices),
   responses(
-    (status = 200, description = "The list of swarm services", body = ListSwarmServicesResponse),
+    (status = 200, description = "The list of swarm services", body = [SwarmServiceListItem]),
   ),
 )]
 pub fn list_swarm_services() {}
@@ -365,6 +385,11 @@ pub fn inspect_swarm_service() {}
 
 /// Inspect a Swarm service.
 /// Response: [SwarmService].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, labels, healthcheck, mounts).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -504,7 +529,7 @@ pub type SearchSwarmServiceLogResponse = Log;
   description = "List tasks on the target Swarm.",
   request_body(content = ListSwarmTasks),
   responses(
-    (status = 200, description = "The list of swarm tasks", body = ListSwarmTasksResponse),
+    (status = 200, description = "The list of swarm tasks", body = [SwarmTaskListItem]),
   ),
 )]
 pub fn list_swarm_tasks() {}
@@ -542,6 +567,11 @@ pub fn inspect_swarm_task() {}
 
 /// Inspect a Swarm task.
 /// Response: [SwarmTask].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, labels, healthcheck, mounts).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -568,7 +598,7 @@ pub type InspectSwarmTaskResponse = SwarmTask;
   description = "List secrets on the target Swarm.",
   request_body(content = ListSwarmSecrets),
   responses(
-    (status = 200, description = "The list of swarm secrets", body = ListSwarmSecretsResponse),
+    (status = 200, description = "The list of swarm secrets", body = [SwarmSecretListItem]),
   ),
 )]
 pub fn list_swarm_secrets() {}
@@ -606,6 +636,10 @@ pub fn inspect_swarm_secret() {}
 
 /// Inspect a Swarm secret.
 /// Response: [SwarmSecret].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -632,7 +666,7 @@ pub type InspectSwarmSecretResponse = SwarmSecret;
   description = "List configs on the target Swarm.",
   request_body(content = ListSwarmConfigs),
   responses(
-    (status = 200, description = "The list of swarm configs", body = ListSwarmConfigsResponse),
+    (status = 200, description = "The list of swarm configs", body = [SwarmConfigListItem]),
   ),
 )]
 pub fn list_swarm_configs() {}
@@ -670,6 +704,11 @@ pub fn inspect_swarm_config() {}
 
 /// Inspect a config on the target Swarm.
 /// Response: [InspectSwarmConfigResponse].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer
+/// (its data and labels).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -696,7 +735,7 @@ pub type InspectSwarmConfigResponse = SwarmConfigDetails;
   description = "List stacks on the target Swarm.",
   request_body(content = ListSwarmStacks),
   responses(
-    (status = 200, description = "The list of swarm stacks", body = ListSwarmStacksResponse),
+    (status = 200, description = "The list of swarm stacks", body = [SwarmStackListItem]),
   ),
 )]
 pub fn list_swarm_stacks() {}
@@ -734,6 +773,10 @@ pub fn inspect_swarm_stack() {}
 
 /// Inspect a stack on the target Swarm.
 /// Response: [SwarmStackLists].
+///
+/// Needs the Inspect permission on the Swarm. For users without
+/// Write on the Swarm (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -760,7 +803,7 @@ pub type InspectSwarmStackResponse = SwarmStack;
   description = "List the networks on the swarm.",
   request_body(content = ListSwarmNetworks),
   responses(
-    (status = 200, description = "The list of swarm networks", body = ListSwarmNetworksResponse),
+    (status = 200, description = "The list of swarm networks", body = [NetworkListItem]),
   ),
 )]
 pub fn list_swarm_networks() {}

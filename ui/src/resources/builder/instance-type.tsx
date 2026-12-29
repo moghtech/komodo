@@ -5,7 +5,7 @@ import { Group } from "@mantine/core";
 import { DividedChildren } from "mogh_ui";
 
 export default function BuilderInstanceType({ id }: { id: string }) {
-  let info = useBuilder(id)?.info;
+  const info = useBuilder(id)?.info;
   if (info?.builder_type === "Server") {
     return (
       <DividedChildren wrap="nowrap" gap="xs">

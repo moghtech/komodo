@@ -45,7 +45,7 @@ pub type GetUserGroupResponse = UserGroup;
   description = "List all user groups which user can see.",
   request_body(content = ListUserGroups),
   responses(
-    (status = 200, description = "The list of user groups", body = ListUserGroupsResponse),
+    (status = 200, description = "The list of user groups", body = [UserGroup]),
   ),
 )]
 pub fn list_user_groups() {}

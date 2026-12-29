@@ -1,15 +1,12 @@
 use anyhow::Context;
-use database::mongo_indexed::doc;
-use database::mungos::{
-  by_id::update_one_by_id, mongodb::bson::to_document,
-};
+use database::bson::Document;
 use formatting::format_serror;
 use komodo_client::{
   api::write::*,
   entities::{
-    NoData, Operation, RepoExecutionArgs, komodo_timestamp,
+    NoData, Operation,
     permission::PermissionLevel,
-    repo::{Repo, RepoInfo},
+    repo::Repo,
     server::Server,
     to_path_compatible_name,
     update::{Log, Update},
@@ -19,14 +16,13 @@ use mogh_resolver::Resolve;
 use periphery_client::api;
 
 use crate::{
-  config::core_config,
   helpers::{
-    git_token, periphery_client,
+    reachable_periphery_client,
     update::{add_update, make_update},
   },
   permission::get_check_permissions,
   resource,
-  state::{action_states, db_client},
+  state::action_states,
 };
 
 use super::WriteArgs;
@@ -38,12 +34,14 @@ impl Resolve<WriteArgs> for CreateRepo {
     fields(
       operator = user.id,
       repo = self.name,
-      config = serde_json::to_string(&self.config).unwrap(),
+      config = resource::secrets::redacted_partial_json::<Repo>(
+        &self.config
+      ),
     )
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Repo> {
     resource::create::<Repo>(&self.name, self.config, None, user)
       .await
@@ -62,14 +60,22 @@ impl Resolve<WriteArgs> for CopyRepo {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Repo> {
-    let Repo { config, .. } = get_check_permissions::<Repo>(
+    let mut source = get_check_permissions::<Repo>(
       &self.id,
       user,
       PermissionLevel::Read.into(),
     )
     .await?;
+    // The secrets are copied if the user can write to the source,
+    // otherwise they are redacted (and cleared on create).
+    resource::secrets::open_or_redact_for_user::<Repo>(
+      &mut source,
+      user,
+    )
+    .await?;
+    let Repo { config, .. } = source;
     resource::create::<Repo>(&self.name, config.into(), None, user)
       .await
   }
@@ -86,7 +92,7 @@ impl Resolve<WriteArgs> for DeleteRepo {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Repo> {
     Ok(resource::delete::<Repo>(&self.id, user).await?)
   }
@@ -99,12 +105,14 @@ impl Resolve<WriteArgs> for UpdateRepo {
     fields(
       operator = user.id,
       repo = self.id,
-      update = serde_json::to_string(&self.config).unwrap()
+      update = resource::secrets::redacted_partial_json::<Repo>(
+        &self.config
+      )
     )
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Repo> {
     Ok(resource::update::<Repo>(&self.id, self.config, user).await?)
   }
@@ -122,7 +130,7 @@ impl Resolve<WriteArgs> for RenameRepo {
   )]
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<Update> {
     let repo = get_check_permissions::<Repo>(
       &self.id,
@@ -148,26 +156,24 @@ impl Resolve<WriteArgs> for RenameRepo {
     let _action_guard =
       action_state.update(|state| state.renaming = true)?;
 
-    let name = to_path_compatible_name(&self.name);
+    let name = resource::validated_new_name::<Repo>(&self.name)?;
+
+    // Resolved before the name is written, so a missing
+    // or unreachable Server leaves the Repo unchanged.
+    let server =
+      resource::get_stored::<Server>(&repo.config.server_id).await?;
+    let periphery =
+      reachable_periphery_client(&server, "rename repo").await?;
 
     let mut update = make_update(&repo, Operation::RenameRepo, user);
 
-    update_one_by_id(
-      &db_client().repos,
-      &repo.id,
-      database::mungos::update::Update::Set(
-        doc! { "name": &name, "updated_at": komodo_timestamp() },
-      ),
-      None,
-    )
-    .await
-    .context("Failed to update Repo name on db")?;
+    // A taken name is refused here (409), before the directory is
+    // renamed.
+    resource::write_name::<Repo>(&repo.id, &name, Document::new())
+      .await?;
+    resource::refresh_cache_after_write().await;
 
-    let server =
-      resource::get::<Server>(&repo.config.server_id).await?;
-
-    let log = match periphery_client(&server)
-      .await?
+    let log = match periphery
       .request(api::git::RenameRepo {
         curr_name: to_path_compatible_name(&repo.name),
         new_name: name.clone(),
@@ -198,7 +204,7 @@ impl Resolve<WriteArgs> for RenameRepo {
 impl Resolve<WriteArgs> for RefreshRepoCache {
   async fn resolve(
     self,
-    WriteArgs { user }: &WriteArgs,
+    WriteArgs { user, .. }: &WriteArgs,
   ) -> mogh_error::Result<NoData> {
     // Even though this is a write request, this doesn't change any config. Anyone that can execute the
     // repo should be able to do this.
@@ -208,62 +214,7 @@ impl Resolve<WriteArgs> for RefreshRepoCache {
       PermissionLevel::Execute.into(),
     )
     .await?;
-
-    if repo.config.git_provider.is_empty()
-      || repo.config.repo.is_empty()
-    {
-      // Nothing to do
-      return Ok(NoData {});
-    }
-
-    let mut clone_args: RepoExecutionArgs = (&repo).into();
-    let repo_path =
-      clone_args.unique_path(&core_config().repo_directory)?;
-    clone_args.destination = Some(repo_path.display().to_string());
-
-    let access_token = if let Some(username) = &clone_args.account {
-      git_token(&clone_args.provider, username, |https| {
-          clone_args.https = https
-        })
-        .await
-        .with_context(
-          || format!("Failed to get git token in call to db. Stopping run. | {} | {username}", clone_args.provider),
-        )?
-    } else {
-      None
-    };
-
-    let (res, _) = git::pull_or_clone(
-      clone_args,
-      &core_config().repo_directory,
-      access_token,
-    )
-    .await
-    .with_context(|| {
-      format!("Failed to update repo at {repo_path:?}")
-    })?;
-
-    let info = RepoInfo {
-      last_pulled_at: repo.info.last_pulled_at,
-      last_built_at: repo.info.last_built_at,
-      built_hash: repo.info.built_hash,
-      built_message: repo.info.built_message,
-      latest_hash: res.commit_hash,
-      latest_message: res.commit_message,
-    };
-
-    let info = to_document(&info)
-      .context("failed to serialize repo info to bson")?;
-
-    db_client()
-      .repos
-      .update_one(
-        doc! { "name": &repo.name },
-        doc! { "$set": { "info": info } },
-      )
-      .await
-      .context("failed to update repo info on db")?;
-
+    resource::refresh_repo_cache(repo).await?;
     Ok(NoData {})
   }
 }

@@ -1,9 +1,11 @@
 import * as monaco from "monaco-editor";
 import { configureMonacoYaml } from "monaco-yaml";
+import { editorClientFiles } from "@/lib/client-files";
 
 /**
- * Don't need to await to continue app render,
- * will apply in background when ready.
+ * Configures Monaco for Komodo. Run once, when the first editor mounts
+ * (components/monaco-editor.tsx), not awaited by it: the editor shows
+ * at once and gets the schema / declarations when they arrive.
  */
 export default async function initMonaco() {
   configureMonacoYaml(monaco, {
@@ -18,20 +20,19 @@ export default async function initMonaco() {
       },
     ],
   });
-  
-  const promises = ["lib", "responses", "types", "terminal"].map((file) =>
-    Promise.all(
-      [".js", ".d.ts"].map((extension) =>
-        fetch(`/client/${file}${extension}`)
-          .then((res) => res.text())
-          .then((dts) =>
-            monaco.typescript.typescriptDefaults.addExtraLib(
-              dts,
-              `file:///client/${file}${extension}`,
-            ),
-          ),
+
+  // The client Core serves (ui/fix_public_client.mjs): its modules,
+  // and mogh_auth_client's declarations beside them, which the client's
+  // declarations import as `./mogh_auth_client.<module>.js`.
+  const promises: Promise<unknown>[] = editorClientFiles().map((file) =>
+    fetch(`/client/${file}`)
+      .then((res) => res.text())
+      .then((dts) =>
+        monaco.typescript.typescriptDefaults.addExtraLib(
+          dts,
+          `file:///client/${file}`,
+        ),
       ),
-    ),
   );
   promises.push(
     Promise.all(

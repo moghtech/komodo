@@ -53,6 +53,10 @@ pub struct ListAlerts {
   /// }
   /// ```
   /// This will filter to only include open alerts that have CRITICAL level on those two servers.
+  ///
+  /// For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
+  /// `$regex`, `$elemMatch`): operators evaluating expressions
+  /// (`$expr`, `$where`, `$function`...) are refused with `400`.
   #[cfg_attr(feature = "utoipa", schema(value_type = serde_json::Value))]
   pub query: Option<MongoDocument>,
   /// Retrieve older results by incrementing the page.

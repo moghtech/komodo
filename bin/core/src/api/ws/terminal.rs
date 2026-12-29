@@ -8,7 +8,8 @@ use bytes::Bytes;
 use colored::Colorize;
 use futures_util::{SinkExt, StreamExt as _};
 use komodo_client::{
-  api::terminal::ConnectTerminalQuery, entities::user::User,
+  api::terminal::ConnectTerminalQuery,
+  entities::{terminal::TerminalTarget, user::User},
 };
 use mogh_auth_server::request_ip::RequestIp;
 use periphery_client::api::terminal::DisconnectTerminal;
@@ -16,38 +17,58 @@ use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-  helpers::terminal::setup_target_for_user,
+  auth::{ApiListener, Credential},
+  helpers::terminal::{
+    check_target_permission, setup_target_for_user,
+  },
   periphery::{PeripheryClient, terminal::ConnectTerminalResponse},
   state::periphery_connections,
 };
 
-#[instrument("ConnectTerminal", skip(ws))]
+/// The largest message a client can send on a terminal socket, read
+/// before the login too: the login, then keystrokes and pastes.
+/// Below the 16 MiB Periphery takes.
+const MAX_TERMINAL_MESSAGE_BYTES: usize = 1024 * 1024;
+
+#[instrument("ConnectTerminal", skip(ws, signed))]
 pub async fn handler(
   RequestIp(ip): RequestIp,
+  listener: ApiListener,
+  super::MaybeSignedLogin(signed): super::MaybeSignedLogin,
   Qs(query): Qs<ConnectTerminalQuery>,
   ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-  ws.on_upgrade(move |socket| async move {
-    let Some((mut client_socket, user)) =
-      super::user_ws_login(socket, ip).await
-    else {
-      return;
-    };
-
-    let (periphery, response) =
-      match setup_forwarding(query, &user).await {
-        Ok(response) => response,
-        Err(e) => {
-          let _ = client_socket
-            .send(ws::Message::text(format!("ERROR: {e:#}")))
-            .await;
-          let _ = client_socket.close().await;
-          return;
-        }
+  ws.max_message_size(MAX_TERMINAL_MESSAGE_BYTES)
+    .max_frame_size(MAX_TERMINAL_MESSAGE_BYTES)
+    .on_upgrade(move |socket| async move {
+      let Some((mut client_socket, user, credential)) =
+        super::user_ws_login(socket, ip, listener, signed).await
+      else {
+        return;
       };
 
-    forward_ws_channel(periphery, client_socket, response).await
-  })
+      let (periphery, target, response) =
+        match setup_forwarding(query, &user).await {
+          Ok(response) => response,
+          Err(e) => {
+            let _ = client_socket
+              .send(ws::Message::text(format!("ERROR: {e:#}")))
+              .await;
+            let _ = client_socket.close().await;
+            return;
+          }
+        };
+
+      forward_ws_channel(
+        periphery,
+        client_socket,
+        response,
+        &user.id,
+        &credential,
+        &target,
+      )
+      .await
+    })
 }
 
 async fn setup_forwarding(
@@ -57,11 +78,32 @@ async fn setup_forwarding(
     init,
   }: ConnectTerminalQuery,
   user: &User,
-) -> anyhow::Result<(PeripheryClient, ConnectTerminalResponse)> {
+) -> anyhow::Result<(
+  PeripheryClient,
+  TerminalTarget,
+  ConnectTerminalResponse,
+)> {
   let (target, terminal, periphery) =
     setup_target_for_user(target, terminal, init, user).await?;
-  let response = periphery.connect_terminal(terminal, target).await?;
-  Ok((periphery, response))
+  let response =
+    periphery.connect_terminal(terminal, target.clone()).await?;
+  Ok((periphery, target, response))
+}
+
+/// The socket outlives the login which opened it, and every
+/// keystroke acts on the target. Checked again on every keep-alive
+/// ping: a credential which no longer authenticates (a login token
+/// expired, an api key deleted or its whitelist narrowed past the
+/// socket's ip, an Action's run over), a user deleted
+/// or disabled (eg. the workload user of a disabled trusted issuer
+/// rule), whose login session ended, or no longer permitted to use
+/// the target's terminals, is disconnected.
+async fn check_terminal_access(
+  credential: &Credential,
+  target: &TerminalTarget,
+) -> anyhow::Result<()> {
+  let user = super::check_user_valid(credential).await?;
+  check_target_permission(target, &user).await
 }
 
 async fn forward_ws_channel(
@@ -72,6 +114,9 @@ async fn forward_ws_channel(
     sender: periphery_sender,
     receiver: mut periphery_receiver,
   }: ConnectTerminalResponse,
+  user_id: &str,
+  credential: &Credential,
+  target: &TerminalTarget,
 ) {
   let (mut client_send, mut client_receive) = client_socket.split();
   let cancel = CancellationToken::new();
@@ -122,13 +167,28 @@ async fn forward_ws_channel(
     loop {
       // Already adheres to cancellation token
       let recv = tokio::select! {
-        // Websocket keep-alive ping
+        // Websocket keep-alive ping, and access check
         _ = keep_alive.tick() => {
           if client_send
             .send(ws::Message::Ping(Bytes::new()))
             .await
             .is_err()
           {
+            break;
+          }
+          if let Err(e) =
+            check_terminal_access(credential, target).await
+          {
+            warn!(
+              "Disconnecting terminal of user {user_id}: access check failed | {e:#}"
+            );
+            // No details: the user may no longer be allowed any.
+            let _ = client_send
+              .send(ws::Message::text(format!(
+                "\r\n\n{}: Terminal access was revoked, or could not be checked",
+                "ERROR".red().bold()
+              )))
+              .await;
             break;
           }
           continue;

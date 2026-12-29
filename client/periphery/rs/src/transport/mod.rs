@@ -121,6 +121,12 @@ impl RequestMessage {
   ) -> anyhow::Result<WithChannel<T>> {
     self.0.map_decode()
   }
+
+  /// The channel and the request JSON, as is: a request which
+  /// doesn't parse can still be answered on its channel.
+  pub fn into_parts(self) -> (Uuid, Vec<u8>) {
+    (self.0.channel, self.0.data.into_vec())
+  }
 }
 
 impl RequestMessage {

@@ -111,6 +111,9 @@ export interface ActionConfig {
     /**
      * Typescript file contents using pre-initialized `komodo` client.
      * Supports variable / secret interpolation.
+     *
+     * Returned as is to users with Write on the Action, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     file_contents?: string;
     /**
@@ -187,7 +190,10 @@ export interface ResourceQuery<T> {
      * all terms to match.
      */
     terms?: string[];
-    /** List of exact names to return */
+    /**
+     * The resources to return, each given by its exact name or its
+     * id: a resource matches when its name or its id is in the list.
+     */
     names?: string[];
     /** Pass Vec of tag ids or tag names */
     tags?: string[];
@@ -330,9 +336,13 @@ export interface AlerterConfig {
     /**
      * Only send alerts on specific resources.
      * If empty, will send alerts for all resources.
+     * Listing a resource needs Read on it.
      */
     resources?: ResourceTarget[];
-    /** DON'T send alerts on these resources. */
+    /**
+     * DON'T send alerts on these resources.
+     * Listing a resource needs Read on it.
+     */
     except_resources?: ResourceTarget[];
     /** Scheduled maintenance windows during which alerts will be suppressed. */
     maintenance_windows?: MaintenanceWindow[];
@@ -442,6 +452,7 @@ export declare enum Operation {
     RefreshStackCache = "RefreshStackCache",
     PullStack = "PullStack",
     DeployStack = "DeployStack",
+    CancelStackDeploy = "CancelStackDeploy",
     StartStack = "StartStack",
     RestartStack = "RestartStack",
     PauseStack = "PauseStack",
@@ -463,6 +474,7 @@ export declare enum Operation {
     RenameDeployment = "RenameDeployment",
     DeleteDeployment = "DeleteDeployment",
     Deploy = "Deploy",
+    CancelDeploy = "CancelDeploy",
     PullDeployment = "PullDeployment",
     StartDeployment = "StartDeployment",
     RestartDeployment = "RestartDeployment",
@@ -520,15 +532,27 @@ export declare enum Operation {
     GlobalAutoUpdate = "GlobalAutoUpdate",
     RotateAllServerKeys = "RotateAllServerKeys",
     RotateCoreKeys = "RotateCoreKeys",
+    RotateEncryptionKey = "RotateEncryptionKey",
     CreateVariable = "CreateVariable",
     UpdateVariableValue = "UpdateVariableValue",
+    /**
+     * A Variable made secret, or no longer secret (which discloses
+     * its value to every user from then on).
+     */
+    UpdateVariableIsSecret = "UpdateVariableIsSecret",
     DeleteVariable = "DeleteVariable",
     CreateGitProviderAccount = "CreateGitProviderAccount",
     UpdateGitProviderAccount = "UpdateGitProviderAccount",
     DeleteGitProviderAccount = "DeleteGitProviderAccount",
     CreateDockerRegistryAccount = "CreateDockerRegistryAccount",
     UpdateDockerRegistryAccount = "UpdateDockerRegistryAccount",
-    DeleteDockerRegistryAccount = "DeleteDockerRegistryAccount"
+    DeleteDockerRegistryAccount = "DeleteDockerRegistryAccount",
+    CreateLoginProvider = "CreateLoginProvider",
+    UpdateLoginProvider = "UpdateLoginProvider",
+    DeleteLoginProvider = "DeleteLoginProvider",
+    CreateTrustedIssuer = "CreateTrustedIssuer",
+    UpdateTrustedIssuer = "UpdateTrustedIssuer",
+    DeleteTrustedIssuer = "DeleteTrustedIssuer"
 }
 /** Represents the output of some command being run */
 export interface Log {
@@ -586,7 +610,12 @@ export interface Update {
     operator: string;
     /** The target resource to which this update refers */
     target: ResourceTarget;
-    /** Logs produced as the operation is performed */
+    /**
+     * Logs produced as the operation is performed. Their texts are
+     * masked for users without Write on the target, and some hidden
+     * without the Inspect permission (see
+     * [GetUpdate][crate::api::read::GetUpdate]).
+     */
     logs: Log[];
     /** The time the operation completed. */
     end_ts?: I64;
@@ -597,15 +626,31 @@ export interface Update {
      * - `Complete`
      */
     status: UpdateStatus;
+    /**
+     * Whether the run found nothing to do, eg. a `DeployStackIfChanged`
+     * which detected no changes. The Update records that the check ran,
+     * and the lists of what happened (the topbar) leave it out: query
+     * `{ "no_op": { "$in": [false, null] } }` (`null` matches the Updates
+     * from before this field existed).
+     */
+    no_op?: boolean;
     /** An optional version on the update, ie build version or deployed version. */
     version?: Version;
     /** An optional commit hash associated with the update, ie cloned hash or deployed hash. */
     commit_hash?: string;
     /** Some unstructured, operation specific data. Not for general usage. */
     other_data?: string;
-    /** If the update is for resource config update, give the previous toml contents */
+    /**
+     * If the update is for resource config update, give the previous toml contents.
+     * Masked for users without Write on the target (see
+     * [GetUpdate][crate::api::read::GetUpdate]).
+     */
     prev_toml?: string;
-    /** If the update is for resource config update, give the current (at time of Update) toml contents */
+    /**
+     * If the update is for resource config update, give the current (at time of Update) toml contents.
+     * Masked for users without Write on the target (see
+     * [GetUpdate][crate::api::read::GetUpdate]).
+     */
     current_toml?: string;
 }
 export type BoxUpdate = Update;
@@ -717,7 +762,11 @@ export interface BuildConfig {
      * The first registry in this list will be used with attached Deployments.
      */
     image_registry?: ImageRegistryConfig[];
-    /** Whether to skip secret interpolation in the build_args. */
+    /**
+     * Whether to skip the interpolation of Variables and secrets into
+     * the Build fields (build args, secret args, labels, the Dockerfile,
+     * the pre build command, and extra args).
+     */
     skip_secret_interp?: boolean;
     /** Whether to use buildx to build (eg `docker buildx build ...`) */
     use_buildx?: boolean;
@@ -728,6 +777,9 @@ export interface BuildConfig {
     /**
      * UI defined dockerfile contents.
      * Supports variable / secret interpolation.
+     *
+     * Returned as is to users with Write on the Build, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     dockerfile?: string;
     /**
@@ -747,6 +799,10 @@ export interface BuildConfig {
      * RUN --mount=type=secret,id=SECRET_KEY \
      * SECRET_KEY=$(cat /run/secrets/SECRET_KEY) ...
      * ```
+     *
+     * Returned as is to users with Write on the Build. Everyone else
+     * gets them redacted (`##############`), and they are redacted in
+     * the Update logs and a Sync's pending view, like a secret.
      */
     secret_args?: string;
     /** Docker labels */
@@ -761,7 +817,13 @@ export interface BuildInfo {
     built_message?: string;
     /**
      * The last built dockerfile contents.
-     * This is updated whenever Komodo successfully runs the build.
+     * This is updated whenever Komodo successfully runs the build: the
+     * UI defined dockerfile, or the one on the host / in the repo as
+     * read right after the build (null when the repo had moved on to
+     * another commit by then).
+     * Returned as is with Write on the Build, masked with only the
+     * Inspect permission, null without either (see
+     * [GetBuild][crate::api::read::GetBuild]).
      */
     built_contents?: string;
     /** The absolute path to the file */
@@ -770,9 +832,17 @@ export interface BuildInfo {
      * The remote dockerfile contents, whether on host or in repo.
      * This is updated whenever Komodo refreshes the build cache.
      * It will be empty if the dockerfile is defined directly in the build config.
+     * Returned as is with Write on the Build, masked with only the
+     * Inspect permission, null without either (see
+     * [GetBuild][crate::api::read::GetBuild]).
      */
     remote_contents?: string;
-    /** If there was an error in getting the remote contents, it will be here. */
+    /**
+     * If there was an error in getting the remote contents, it will be here.
+     * Returned as is with Write on the Build, masked with only the
+     * Inspect permission, null without either (see
+     * [GetBuild][crate::api::read::GetBuild]).
+     */
     remote_error?: string;
     /** Latest remote short commit hash, or null. */
     latest_hash?: string;
@@ -799,6 +869,8 @@ export interface BuildListItemInfo {
     version: Version;
     /** The builder attached to build. */
     builder_id: string;
+    /** The name of the builder attached to build. */
+    builder_name?: string;
     /** Whether build is in files on host mode. */
     files_on_host: boolean;
     /** Whether build has UI defined dockerfile contents */
@@ -895,6 +967,9 @@ export type Execution =
     type: "BatchDeployStackIfChanged";
     params: BatchDeployStackIfChanged;
 } | {
+    type: "CancelStackDeploy";
+    params: CancelStackDeploy;
+} | {
     type: "PullStack";
     params: PullStack;
 } | {
@@ -932,6 +1007,9 @@ export type Execution =
 } | {
     type: "BatchDeploy";
     params: BatchDeploy;
+} | {
+    type: "CancelDeploy";
+    params: CancelDeploy;
 } | {
     type: "PullDeployment";
     params: PullDeployment;
@@ -1137,6 +1215,9 @@ export type Execution =
     type: "RotateCoreKeys";
     params: RotateCoreKeys;
 } | {
+    type: "RotateEncryptionKey";
+    params: RotateEncryptionKey;
+} | {
     type: "Sleep";
     params: Sleep;
 };
@@ -1242,8 +1323,8 @@ export interface GitProviderAccount {
     /** The account username */
     username?: string;
     /**
-     * The token in plain text on the db.
-     * If the database / host can be accessed this is insecure.
+     * The account's access token. Encrypted on the database with
+     * Core's encryption key (see `encryption_key` in the Core config).
      */
     token?: string;
 }
@@ -1267,8 +1348,8 @@ export interface ImageRegistryAccount {
     /** The account username */
     username?: string;
     /**
-     * The token in plain text on the db.
-     * If the database / host can be accessed this is insecure.
+     * The account's access token. Encrypted on the database with
+     * Core's encryption key (see `encryption_key` in the Core config).
      */
     token?: string;
 }
@@ -1281,28 +1362,16 @@ export type UserConfig =
         password: string;
     };
 }
-/** User that logs in via Google Oauth */
+/**
+ * User that signed up through an external login provider.
+ * The logins themselves are [User::external_logins],
+ * this marks which provider the user came from.
+ * Empty `provider_id` if that login is no longer linked.
+ */
  | {
-    type: "Google";
+    type: "External";
     data: {
-        google_id: string;
-        avatar: string;
-    };
-}
-/** User that logs in via Github Oauth */
- | {
-    type: "Github";
-    data: {
-        github_id: string;
-        avatar: string;
-    };
-}
-/** User that logs in via Oidc provider */
- | {
-    type: "Oidc";
-    data: {
-        provider: string;
-        user_id: string;
+        provider_id: string;
     };
 }
 /** Non-human managed user, can have it's own permissions / api keys */
@@ -1311,22 +1380,99 @@ export type UserConfig =
     data: {
         description: string;
     };
+}
+/**
+ * The user of a workload identity rule, which only acts
+ * through short lived tokens gained by token exchange.
+ * The rule fully defines its admin status and groups.
+ */
+ | {
+    type: "Workload";
+    data: {
+        /** The id of the trusted issuer. */
+        issuer_id: string;
+        /** The id of the matched rule of the issuer. */
+        rule_id: string;
+        /** The subject of the last exchanged token. */
+        subject?: string;
+    };
 };
 export type LinkedLoginsMap = Record<UserConfig["type"], UserConfig>;
+/** A users login through an external login provider. */
+export interface UserExternalLogin {
+    /**
+     * The id of the login provider.
+     * The providers configured in the Core config use
+     * the reserved ids `oidc`, `github`, and `google`.
+     */
+    provider_id: string;
+    /**
+     * The id of the user at the provider
+     * (OIDC subject, Github user id, Google subject).
+     * Only unique per provider.
+     */
+    external_id: string;
+    /** The users avatar at the provider. */
+    avatar_url?: string;
+    /**
+     * The ids of the UserGroups this login added the user to,
+     * through the providers group mapping. These are removed
+     * again when the provider stops reporting the group.
+     */
+    user_groups?: string[];
+    /**
+     * Whether this login owns the users admin status: its provider
+     * made the user admin through its admin groups, or reports the
+     * user as admin while another login owns it. Admin status granted
+     * inside Komodo is never owned by a login. Owned admin status is
+     * taken away when the provider reports the user as not admin, the
+     * login is unlinked, or its provider is deleted, unless another
+     * login owns it too.
+     */
+    admin?: boolean;
+    /** Unix timestamp in milliseconds when the login was linked. */
+    linked_at?: I64;
+}
 export interface UserTotpConfig {
-    /** TOTP shared secret, encrypted */
+    /** TOTP shared secret, encrypted at rest. */
     secret: string;
     /** Unix timestamp in milliseconds when secret confirmed */
     confirmed_at: I64;
-    /** Hashed recovery codes. */
+    /** Hashed recovery codes, encrypted at rest. */
     recovery_codes: string[];
+    /**
+     * The last accepted TOTP time step, to reject reuse
+     * of an already accepted code within its window.
+     */
+    last_step?: I64;
 }
 export type JsonValue = any;
 export interface UserPasskeyConfig {
-    /** Passkey config for 2fa. The exact schema is not public. */
+    /**
+     * Passkey config for 2fa. The exact schema is not public.
+     * Stored as an encrypted JSON string.
+     */
     passkey?: JsonValue;
     /** Unix timestamp in milliseconds when key created */
     created_at: I64;
+}
+/**
+ * Ends a user's login sessions (the login tokens of the UI and
+ * `km`) issued before [UserSessions::valid_after]. Api keys are
+ * separate credentials, these don't end them.
+ */
+export interface UserSessions {
+    /**
+     * Login sessions issued before this time (unix seconds) are ended,
+     * except the [UserSessions::kept] one.
+     */
+    valid_after?: I64;
+    /**
+     * The SHA-256 (hex) of the login token of the one session issued
+     * before `valid_after` which isn't ended: the one which changed
+     * the password or 2FA. Empty when every session was ended.
+     */
+    kept?: string;
 }
 export interface User {
     /**
@@ -1337,7 +1483,11 @@ export interface User {
     _id?: MongoId;
     /** The globally unique username for the user. */
     username: string;
-    /** Whether user is enabled / able to access the api. */
+    /**
+     * Whether user is enabled / able to access the api.
+     * A Workload user is enabled while its trusted issuer
+     * rule and the issuer are.
+     */
     enabled?: boolean;
     /** Can give / take other users admin priviledges. */
     super_admin?: boolean;
@@ -1351,15 +1501,27 @@ export interface User {
     config: UserConfig;
     /**
      * Additional linked login methods.
-     * May not contain 'Service' type config.
+     * Only holds a 'Local' login (a password set on
+     * a user who signed up through a login provider).
      */
     linked_logins?: LinkedLoginsMap;
+    /**
+     * The users logins through external login providers,
+     * at most one per provider. This is the source of truth
+     * for external logins, including the primary one.
+     */
+    external_logins?: UserExternalLogin[];
     /** TOTP 2fa credentials */
     totp?: UserTotpConfig;
     /** WebAuthn Passkey 2fa credentials */
     passkey?: UserPasskeyConfig;
     /** Allow external / third party logins to skip 2fa. */
     external_skip_2fa: boolean;
+    /**
+     * Ends the user's login sessions issued before a time:
+     * on a password or 2FA change, and on request (log out everywhere).
+     */
+    sessions?: UserSessions;
     /** When the user last opened updates dropdown. */
     last_update_view?: I64;
     /** Recently viewed ids */
@@ -1371,6 +1533,15 @@ export interface User {
 export type CreateLocalUserResponse = User;
 export type CreateProcedureResponse = Procedure;
 export type CreateServiceUserResponse = User;
+/**
+ * ⚠️ DO NOT USE DIRECTLY
+ * This is a copy of [mogh_auth_client::api::manage::CreateSigningKeyResponse] for local typeshare.
+ * Use the one from mogh auth instead.
+ */
+export interface CreateSigningKeyResponse {
+    private_key?: string;
+}
+export type CreateSigningKeyForServiceUserResponse = CreateSigningKeyResponse;
 /**
  * A non-secret global variable which can be interpolated into deployment
  * environment variable values and build argument values.
@@ -1389,9 +1560,10 @@ export interface Variable {
      * If marked as secret, the variable value will be hidden in updates / logs.
      * Additionally the value will not be served in read requests by non admin users.
      *
-     * Note that the value is NOT encrypted in the database, and will likely show up in database logs.
-     * The security of these variables comes down to the security
-     * of the database (system level encryption, network isolation, etc.)
+     * The value of a secret variable is encrypted on the database with
+     * Core's encryption key (see `encryption_key` in the Core config),
+     * so database backups hold it as ciphertext. The value of a plain
+     * variable is stored as it is.
      */
     is_secret?: boolean;
 }
@@ -1410,6 +1582,15 @@ export type DeleteImageRegistryAccountResponse = ImageRegistryAccount;
 export interface OnboardingKey {
     /** Unique public key associated the creation private key. */
     public_key: string;
+    /**
+     * The fingerprint of the post-quantum (ML-DSA-65) key of the
+     * private key, when it has one: a key Komodo generated from v2.4
+     * on, or a chosen PKCS#8 key which carries one (`km key gen`).
+     * A login with the onboarding key has to prove it too, which
+     * takes Periphery v2.4 or newer. Empty for a key without one:
+     * the X25519 key alone is accepted.
+     */
+    post_quantum?: string;
     /** Disable the onboarding key when not in use. */
     enabled?: boolean;
     /** Expiry of key, or 0 if never expires */
@@ -1420,7 +1601,10 @@ export interface OnboardingKey {
     onboarded?: string[];
     /** Timestamp of key creation */
     created_at?: I64;
-    /** Default tags to give to Servers created with this key. */
+    /**
+     * Default tags to give to Servers created with this key, by name
+     * (renaming a tag renames it here, deleting one removes it).
+     */
     tags?: string[];
     /**
      * Allows the Onboarding Key to be used to:
@@ -1440,6 +1624,7 @@ export interface OnboardingKey {
 }
 export type DeleteOnboardingKeyResponse = OnboardingKey;
 export type DeleteProcedureResponse = Procedure;
+export type DeleteSigningKeyForServiceUserResponse = NoData;
 export type DeleteUserResponse = User;
 export type DeleteVariableResponse = Variable;
 export type DeploymentImage = 
@@ -1525,6 +1710,11 @@ export interface DeploymentConfig {
     auto_update?: boolean;
     /** Whether to send ContainerStateChange alerts for this deployment. */
     send_alerts: boolean;
+    /**
+     * Whether to send ContainerUnhealthy alerts for this deployment,
+     * opened when the container is running but failing its healthcheck.
+     */
+    send_unhealthy_alerts: boolean;
     /** Configure quick links that are displayed in the resource header */
     links?: string[];
     /**
@@ -1577,7 +1767,12 @@ export interface DeploymentConfig {
      * Maps files / folders on host to files / folders in container.
      */
     volumes?: string;
-    /** The environment variables passed to the container / service. */
+    /**
+     * The environment variables passed to the container / service.
+     *
+     * Returned as is to users with Write on the Deployment, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
+     */
     environment?: string;
     /** The docker labels given to the container. */
     labels?: string;
@@ -1624,13 +1819,23 @@ export declare enum DeploymentState {
     Removing = "removing",
     /** Server mode only. Container is paused */
     Paused = "paused",
-    /** Server mode only. Container is exited */
+    /**
+     * Server mode: Container is exited.
+     * Swarm mode: The service exists, but runs no tasks
+     * (scaled to 0 replicas, or a job which finished).
+     */
     Exited = "exited",
     /** Server mode only. Container is dead */
     Dead = "dead",
-    /** Swarm mode only. Some tasks don't match their desired state. */
+    /**
+     * Swarm mode: Some tasks don't match their desired state.
+     * Server mode: Container is running, but its healthcheck reports `unhealthy`.
+     */
     Unhealthy = "unhealthy",
-    /** The deployment is not deployed (no matching Container / Service) */
+    /**
+     * The deployment is not deployed:
+     * no matching Container / Service.
+     */
     NotDeployed = "not_deployed",
     /** Server / Swarm not reachable for status */
     Unknown = "unknown"
@@ -1690,6 +1895,7 @@ export interface DeploymentQuerySpecifics {
     states?: DeploymentState[];
 }
 export type DeploymentQuery = ResourceQuery<DeploymentQuerySpecifics>;
+export type EndUserSessionsResponse = NoData;
 /** Response containing pretty formatted toml contents. */
 export interface TomlResponse {
     toml: string;
@@ -1758,7 +1964,11 @@ export type AlertData =
         name: string;
     };
 }
-/** A server could not be reached. */
+/**
+ * A swarm is not healthy: some of its nodes / tasks don't match
+ * their desired state, all are down, or no manager could be
+ * reached.
+ */
  | {
     type: "SwarmUnhealthy";
     data: {
@@ -1773,6 +1983,26 @@ export type AlertData =
 /** A server could not be reached. */
  | {
     type: "ServerUnreachable";
+    data: {
+        /** The id of the server */
+        id: string;
+        /** The name of the server */
+        name: string;
+        /** The region of the server */
+        region?: string;
+        /** The error data */
+        err?: _Serror;
+    };
+}
+/**
+ * A server's Periphery answers, but Docker on it doesn't list the
+ * containers (the daemon is stopped or hangs, its socket can't be
+ * reached, or Periphery has no Docker client), so the states of
+ * the Stacks and Deployments on it are unknown. Only for a server
+ * with at least one of them.
+ */
+ | {
+    type: "ServerDockerUnavailable";
     data: {
         /** The id of the server */
         id: string;
@@ -1873,6 +2103,29 @@ export type AlertData =
         to: DeploymentState;
     };
 }
+/**
+ * A Deployment's container is running, but its Docker healthcheck reports unhealthy.
+ * In Swarm mode, the service's tasks don't match their desired state.
+ * Opened once the deployment has been continuously unhealthy for `unhealthy_alert_dwell`,
+ * and resolved once it is healthy again.
+ */
+ | {
+    type: "ContainerUnhealthy";
+    data: {
+        /** The id of the deployment */
+        id: string;
+        /** The name of the deployment */
+        name: string;
+        /** The server id of server that the deployment is on */
+        server_id?: string;
+        /** The server name */
+        server_name?: string;
+        /** The swarm id of swarm that the deployment is on */
+        swarm_id?: string;
+        /** The swarm name */
+        swarm_name?: string;
+    };
+}
 /** A Deployment has an image update available */
  | {
     type: "DeploymentImageUpdateAvailable";
@@ -1933,6 +2186,31 @@ export type AlertData =
         from: StackState;
         /** The current stack state */
         to: StackState;
+    };
+}
+/**
+ * One or more of a Stack's containers are running, but their Docker healthcheck reports unhealthy.
+ * In Swarm mode, some services' tasks don't match their desired state.
+ * Opened once a service has been continuously unhealthy for `unhealthy_alert_dwell`,
+ * and resolved once all services are healthy again.
+ */
+ | {
+    type: "StackUnhealthy";
+    data: {
+        /** The id of the stack */
+        id: string;
+        /** The name of the stack */
+        name: string;
+        /** The server id of server that the stack is on */
+        server_id?: string;
+        /** The server name */
+        server_name?: string;
+        /** The swarm id of swarm that the stack is on */
+        swarm_id?: string;
+        /** The swarm name */
+        swarm_name?: string;
+        /** The unhealthy services */
+        services: string[];
     };
 }
 /** A Stack has an image update available */
@@ -2124,9 +2402,9 @@ export type GetImageRegistryAccountResponse = ImageRegistryAccount;
 export declare enum Timelength {
     /** `1-sec` */
     OneSecond = "1-sec",
-    /** `1-sec` */
+    /** `2-sec` */
     TwoSeconds = "2-sec",
-    /** `1-sec` */
+    /** `3-sec` */
     ThreeSeconds = "3-sec",
     /** `5-sec` */
     FiveSeconds = "5-sec",
@@ -2179,7 +2457,11 @@ export declare enum Timelength {
 export interface PeripheryInformation {
     /** The Periphery version. */
     version: string;
-    /** The public key of Periphery */
+    /**
+     * The public key of Periphery, as it reports it (its claim): the
+     * X25519 key alone. The key it logged in with is the Server list
+     * item's `public_key`.
+     */
     public_key: string;
     /** Whether terminals are disabled on this Periphery server */
     terminals_disabled: boolean;
@@ -2270,6 +2552,9 @@ export interface RepoConfig {
      * which is given relative to the run directory.
      *
      * If it is empty, no file will be written.
+     *
+     * Returned as is to users with Write on the Repo, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     environment?: string;
     /**
@@ -2304,7 +2589,11 @@ export interface ResourceSyncActionState {
 export type GetResourceSyncActionStateResponse = ResourceSyncActionState;
 /** The sync configuration. */
 export interface ResourceSyncConfig {
-    /** Choose a Komodo Repo (Resource) to source the sync files. */
+    /**
+     * Choose a Komodo Repo (Resource) to source the sync files.
+     * The sync then follows wherever the Repo points, so Write on
+     * the Repo is equivalent to Write on this sync (and so to Admin).
+     */
     linked_repo?: string;
     /** The git provider domain. Default: github.com */
     git_provider: string;
@@ -2342,10 +2631,11 @@ export interface ResourceSyncConfig {
     files_on_host?: boolean;
     /**
      * The path of the resource file(s) to sync.
-     * - If Files on Host, this is relative to the configured `sync_directory` in core config.
+     * - If Files on Host, this is relative to the directory of the Sync, `<sync_directory>/<sync name>` (default `/syncs/<sync name>`).
      * - If Git Repo based, this is relative to the root of the repo.
      * Can be a specific file, or a directory containing multiple files / folders.
-     * See [https://komo.do/docs/sync-resources](https://komo.do/docs/sync-resources) for more information.
+     * Required for both: without a path nothing is read, which is a file error.
+     * See [https://komo.do/docs/automate/sync-resources](https://komo.do/docs/automate/sync-resources) for more information.
      */
     resource_path?: string[];
     /**
@@ -2361,6 +2651,17 @@ export interface ResourceSyncConfig {
      * not declared in the resource files
      */
     delete?: boolean;
+    /**
+     * Lets a `delete` / `managed` sync whose files declare nothing it
+     * manages (no resources, nor Variables / User Groups when it
+     * includes those) run its delete pass anyway, deleting every
+     * resource, Variable and User Group it includes. Without it such a
+     * run refuses the delete pass, and the pending view shows why: an
+     * empty file, a file renamed or moved away from the resource path,
+     * or an empty directory reads as nothing declared.
+     * Default: false
+     */
+    allow_empty_delete?: boolean;
     /**
      * Whether sync should include resources.
      * Default: true
@@ -2380,7 +2681,13 @@ export interface ResourceSyncConfig {
      * Default: true
      */
     pending_alert: boolean;
-    /** Manage the file contents in the UI. */
+    /**
+     * Manage the file contents in the UI.
+     *
+     * Returned as is to users with Write on the Sync, masked for
+     * everyone else (the secrets Komodo knows, and the ones the file
+     * declares, shown as `##############`).
+     */
     file_contents?: string;
 }
 export type DiffData = 
@@ -2453,9 +2760,19 @@ export interface ResourceSyncInfo {
     pending_hash?: string;
     /** The commit message which produced these pending updates. */
     pending_message?: string;
-    /** The current sync files */
+    /**
+     * The current sync files.
+     * Returned as is with Write on the Sync, masked with only the
+     * Inspect permission, empty without either (see
+     * [GetResourceSync][crate::api::read::GetResourceSync]).
+     */
     remote_contents?: SyncFileContents[];
-    /** Any read errors in files by path */
+    /**
+     * Any read errors in files by path.
+     * Returned as is with Write on the Sync, masked with only the
+     * Inspect permission, empty without either (see
+     * [GetResourceSync][crate::api::read::GetResourceSync]).
+     */
     remote_errors?: SyncFileContents[];
 }
 export type ResourceSync = Resource<ResourceSyncConfig, ResourceSyncInfo>;
@@ -2490,6 +2807,22 @@ export interface ServerActionState {
     destroying_containers: number;
 }
 export type GetServerActionStateResponse = ServerActionState;
+/** The resources on one Server, see [GetServerResourceCounts]. */
+export interface ServerResourceCounts {
+    /** The Server id, as given. */
+    server_id: string;
+    /** The Stacks on the Server. */
+    stacks: I64;
+    /** The Deployments on the Server. */
+    deployments: I64;
+    /** The Repos on the Server. */
+    repos: I64;
+}
+/**
+ * One [ServerResourceCounts] per given server id, in the given
+ * order.
+ */
+export type GetServerResourceCountsResponse = ServerResourceCounts[];
 /** Server configuration. */
 export interface ServerConfig {
     /**
@@ -2525,13 +2858,6 @@ export interface ServerConfig {
      */
     auto_rotate_keys: boolean;
     /**
-     * Deprecated. Use private / public keys instead.
-     * An optional override passkey to use
-     * to authenticate with periphery agent.
-     * If this is empty, will use passkey in core config.
-     */
-    passkey?: string;
-    /**
      * Sometimes the system stats reports a mount path that is not desired.
      * Use this field to filter it out from the report.
      */
@@ -2548,7 +2874,12 @@ export interface ServerConfig {
      * default: true
      */
     stats_monitoring: boolean;
-    /** Whether to send alerts about the servers reachability */
+    /**
+     * Whether to send alerts about the servers reachability: the
+     * Periphery can't be reached (ServerUnreachable), or it answers but
+     * Docker on it doesn't list the containers of the Stacks /
+     * Deployments on it (ServerDockerUnavailable).
+     */
     send_unreachable_alerts: boolean;
     /** Whether to send alerts about the servers CPU status */
     send_cpu_alerts: boolean;
@@ -2577,14 +2908,46 @@ export interface ServerInfo {
     /**
      * If a Periphery fails to authenticate to Core
      * for a disconnected server with invalid Periphery public key,
-     * it will be stored here to accept the connection later on.
+     * it will be stored here to accept the connection later on:
+     * the key it proved to hold, followed by a `.` and the
+     * fingerprint of its post-quantum key when it proved one.
      */
     attempted_public_key?: string;
     /**
      * The expected public key associated with
-     * private key of the periphery agent.
+     * private key of the periphery agent. When empty, the key of the
+     * Server's first login is pinned here (outbound: the Periphery
+     * answering at its address; inbound: a key of the Core config's
+     * `periphery_public_keys`), unless another Server has that key: a
+     * Periphery is the identity of one Server.
      */
     public_key?: string;
+    /**
+     * The fingerprint of the post-quantum (ML-DSA-65) key pinned
+     * with `public_key`: Periphery has to prove both to log in, so
+     * its X25519 private key alone (computed from the public key by
+     * a quantum computer some day) logs nobody in. Pinned the first
+     * time the Periphery proves one (v2.4 or newer), or set with the
+     * key (`<public key>.<fingerprint>`). Empty while none is pinned:
+     * the X25519 key alone is accepted.
+     */
+    public_key_post_quantum?: string;
+    /**
+     * The next public key of a Periphery key rotation in progress
+     * (RotateServerKeys, RotateAllServerKeys), accepted as well as
+     * `public_key`: Periphery switches to it after Core stored it, so
+     * a step of the rotation failing midway leaves the Server
+     * reachable. It becomes the `public_key` when the rotation
+     * completes, or Periphery logs in with it. Empty without a
+     * rotation in progress.
+     */
+    pending_public_key?: string;
+    /**
+     * The fingerprint of the post-quantum key pinned with
+     * `pending_public_key` (see `public_key_post_quantum`), as
+     * Periphery named it when it began the rotation.
+     */
+    pending_public_key_post_quantum?: string;
 }
 export type Server = Resource<ServerConfig, ServerInfo>;
 export type GetServerResponse = Server;
@@ -2597,6 +2960,12 @@ export interface StackActionState {
     unpausing: boolean;
     stopping: boolean;
     destroying: boolean;
+    /**
+     * The RunStackService runs in progress. They don't make the Stack
+     * busy: a run may last as long as its command, and Stop / Destroy
+     * must still be able to end it.
+     */
+    running_services?: number;
 }
 export type GetStackActionStateResponse = StackActionState;
 export type GetStackLogResponse = Log;
@@ -2616,7 +2985,14 @@ export interface AdditionalEnvFile {
     track: boolean;
 }
 export declare enum StackFileRequires {
-    /** Diff requires service redeploy. */
+    /**
+     * Diff requires service redeploy.
+     *
+     * A config file lives outside the compose config, so its contents
+     * do not change `docker compose config` and a plain `compose up`
+     * would find nothing to do. The redeploy therefore passes
+     * `--force-recreate` to actually replace the running containers.
+     */
     Redeploy = "Redeploy",
     /** Diff requires service restart */
     Restart = "Restart",
@@ -2660,8 +3036,15 @@ export interface StackConfig {
     project_name?: string;
     /**
      * Whether to automatically `compose pull` before redeploying stack.
-     * Ensured latest images are deployed.
-     * Will fail if the compose file specifies a locally build image.
+     * Ensures the latest images are deployed.
+     *
+     * The pull passes `--ignore-buildable`, so services with a `build`
+     * section are skipped rather than failing the pull. Note this also
+     * means a service declaring both `image` and `build` is not pulled.
+     *
+     * Note. Auto Update ignores this and always pulls. Without a pull
+     * `compose up` finds nothing to do, and the same image update
+     * would be rediscovered on every poll.
      *
      * Note. Not used in Swarm mode.
      */
@@ -2680,6 +3063,8 @@ export interface StackConfig {
      * newer images are found. Will implicitly
      * enable `poll_for_updates`, you don't need to
      * enable both.
+     *
+     * The redeploy always pulls, regardless of `auto_pull`.
      */
     auto_update?: boolean;
     /**
@@ -2695,7 +3080,30 @@ export interface StackConfig {
      * Manual checks still include all services.
      */
     auto_update_skip_services?: string[];
-    /** Whether to run `docker compose down` before `compose up`. */
+    /**
+     * Whether to pass `--force-recreate` to `docker compose up`.
+     * Recreates the containers even if the compose config and images
+     * are unchanged, eg. to pick up changes to a bind mounted config file.
+     *
+     * Unlike `destroy_before_deploy`, the project network and any
+     * anonymous volumes are preserved, and services are recreated
+     * one at a time rather than the whole Stack being taken down first.
+     *
+     * In Swarm mode, every service of the Stack is restarted after
+     * `docker stack deploy` with `docker service update --force`
+     * (rolling, following each service's update config).
+     */
+    force_recreate?: boolean;
+    /**
+     * Whether to run `docker compose down` before `compose up`.
+     *
+     * Note. A partial (per service) deploy removes just the given
+     * services (`compose rm -sf`) rather than taking down the whole
+     * project, so the project network and any services which
+     * `depends_on` them keep running.
+     *
+     * Note. In Swarm mode this runs `docker stack rm` instead.
+     */
     destroy_before_deploy?: boolean;
     /** Whether to skip secret interpolation into the stack environment variables. */
     skip_secret_interp?: boolean;
@@ -2764,12 +3172,18 @@ export interface StackConfig {
      * Relative to the run directory root.
      * Default: .env
      *
-     * Note. Not used in Swarm mode.
+     * In Swarm mode, where `docker stack deploy` has no `--env-file`,
+     * the env files are read the way `docker compose --env-file` reads
+     * them, and passed as the environment of `docker stack deploy`.
      */
     env_file_path: string;
     /**
      * Add additional env files to attach with `--env-file`.
-     * Relative to the run directory root.
+     * Relative to the run directory root. They come before the
+     * `env_file_path` file, which overrides them.
+     *
+     * In Swarm mode, they are read the way `docker compose --env-file`
+     * reads them, and passed as the environment of `docker stack deploy`.
      *
      * Note. It is already included as an `additional_file`.
      * Don't add it again there.
@@ -2787,6 +3201,11 @@ export interface StackConfig {
     config_files?: StackFileDependency[];
     /** Whether to send StackStateChange alerts for this stack. */
     send_alerts: boolean;
+    /**
+     * Whether to send StackUnhealthy alerts for this stack,
+     * opened when a service's container is running but failing its healthcheck.
+     */
+    send_unhealthy_alerts: boolean;
     /** Used with `registry_account` to login to a registry before docker compose up. */
     registry_provider?: string;
     /** Used with `registry_provider` to login to a registry before docker compose up. */
@@ -2832,7 +3251,8 @@ export interface StackConfig {
     compose_cmd_wrapper_include: string[];
     /**
      * Ignore certain services declared in the compose file when checking
-     * the stack status. For example, an init service might be exited, but the
+     * the stack status (container state and healthcheck results).
+     * For example, an init service might be exited, but the
      * stack should be healthy. This init service should be in `ignore_services`
      */
     ignore_services?: string[];
@@ -2841,6 +3261,9 @@ export interface StackConfig {
      * If this is empty, it will fall back to checking git config for
      * repo based compose file.
      * Supports variable / secret interpolation.
+     *
+     * Returned as is to users with Write on the Stack, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     file_contents?: string;
     /**
@@ -2850,7 +3273,11 @@ export interface StackConfig {
      *
      * If it is empty, no file will be written.
      *
-     * Note. Not used in Swarm mode.
+     * In Swarm mode they are used for interpolation the same way,
+     * see `env_file_path`.
+     *
+     * Returned as is to users with Write on the Stack, masked for
+     * everyone else (the secrets Komodo knows shown as `<NAME>`).
      */
     environment?: string;
 }
@@ -2881,8 +3308,8 @@ export interface StackServiceNames {
      * This stores only 1. and 2., ie stacko-mongo.
      * Containers will be matched via regex like `^container_name-?[0-9]*$``
      *
-     * Note. Setting container_name is not supported by Swarm,
-     * so will always be 1. and 2. in Swarm mode.
+     * Note. Setting container_name is not supported by Swarm. In Swarm
+     * mode this is the Swarm service name, `{stack}_{service}`.
      */
     container_name: string;
     /** The services image. */
@@ -2930,16 +3357,27 @@ export interface StackInfo {
     /**
      * The deployed compose / additional file contents.
      * This is updated whenever Komodo successfully deploys the stack.
+     * Returned as is with Write on the Stack, masked with only the
+     * Inspect permission, null without either (see
+     * [GetStack][crate::api::read::GetStack]).
      */
     deployed_contents?: FileContents[];
     /**
-     * The deployed service names.
-     * This is updated whenever it is empty, or deployed contents is updated.
+     * The deployed services: their names, container names and images
+     * as Komodo last deployed them.
+     * This is updated whenever Komodo successfully deploys the stack
+     * (a deploy of only some services updates those services and the
+     * ones they depend on), and when a destroy of some services takes
+     * down ones which were removed from its files (dropped; an empty
+     * list once none is left). Null until a deploy succeeds.
      */
     deployed_services?: StackServiceNames[];
     /**
      * The output of `docker compose config`.
      * This is updated whenever Komodo successfully deploys the stack.
+     * Returned as is with Write on the Stack, masked with only the
+     * Inspect permission, null without either (see
+     * [GetStack][crate::api::read::GetStack]).
      */
     deployed_config?: string;
     /**
@@ -2951,9 +3389,17 @@ export interface StackInfo {
      * The remote compose / additional file contents, whether on host or in repo.
      * This is updated whenever Komodo refreshes the stack cache.
      * It will be empty if the file is defined directly in the stack config.
+     * Returned as is with Write on the Stack, masked with only the
+     * Inspect permission, null without either (see
+     * [GetStack][crate::api::read::GetStack]).
      */
     remote_contents?: StackRemoteFileContents[];
-    /** If there was an error in getting the remote contents, it will be here. */
+    /**
+     * If there was an error in getting the remote contents, it will be here.
+     * Returned as is with Write on the Stack, masked with only the
+     * Inspect permission, null without either (see
+     * [GetStack][crate::api::read::GetStack]).
+     */
     remote_errors?: FileContents[];
     /** Latest commit hash, or null */
     latest_hash?: string;
@@ -4388,6 +4834,13 @@ export interface SwarmServiceListItem {
     ID?: string;
     /** Name of the service. */
     Name?: string;
+    /**
+     * The Swarm stack the service is of (its
+     * `com.docker.stack.namespace` label), empty for a service which
+     * isn't of a stack. `null` when reported by an older Periphery,
+     * which doesn't tell.
+     */
+    Stack?: string;
     /** The image associated with service */
     Image?: string;
     /** Runtime is the type of runtime specified for the task executor. */
@@ -4731,6 +5184,12 @@ export interface SwarmInspectInfo {
     DefaultAddrPool?: string[];
     /** SubnetSize specifies the subnet size of the networks created from the default subnet pool. */
     SubnetSize?: number;
+    /**
+     * The tokens to join the swarm as a worker or a manager. Komodo
+     * returns them ([InspectSwarm][crate::api::read::InspectSwarm])
+     * only to admins and users with Write on the Swarm: null for
+     * everyone else.
+     */
     JoinTokens?: JoinTokens;
 }
 export type InspectSwarmResponse = SwarmInspectInfo;
@@ -4984,6 +5443,12 @@ export interface ContainerListItem {
     state: ContainerStateStatusEnum;
     /** Additional human-readable status of this container (e.g. `Exit 0`) */
     status?: string;
+    /**
+     * The healthcheck status of this container.
+     * `none` if no healthcheck is configured,
+     * `Empty` if reported by an older Periphery.
+     */
+    health?: HealthStatusEnum;
     /** The network mode */
     network_mode?: string;
     /** The network names attached to container */
@@ -4994,6 +5459,13 @@ export interface ContainerListItem {
     volumes?: string[];
     /** The container stats, if they can be retreived. */
     stats?: ContainerStats;
+    /**
+     * The compose project the container is of (its
+     * `com.docker.compose.project` label), empty for a container
+     * which compose didn't create. `null` when reported by an older
+     * Periphery, which doesn't tell.
+     */
+    compose_project?: string;
     /**
      * The labels attached to container.
      * It's too big to send with container list,
@@ -5009,7 +5481,10 @@ export type ListAllContainersResponse = ContainerListItem[];
 export declare enum StackServiceState {
     /** (Swarm) All tasks OK */
     Healthy = "Healthy",
-    /** (Swarm) Some tasks don't match desired state */
+    /**
+     * (Swarm) Some tasks don't match desired state.
+     * (Container) Container is running, but its healthcheck reports `unhealthy`.
+     */
     Unhealthy = "Unhealthy",
     /** (Swarm) All tasks down. */
     Down = "Down",
@@ -5050,6 +5525,16 @@ export interface StackService {
     state: StackServiceState;
     /** The service image digests */
     image_digests?: ImageDigest[];
+    /**
+     * Whether the latest files declare the service, but no deploy of
+     * the Stack brought it up (eg. it was just added to the files, or
+     * is of an inactive profile). Such a service is listed without
+     * counting for the state of the Stack, shows no image update, and
+     * auto update doesn't deploy it: Komodo's deploys don't touch it.
+     * False for the services of a Stack Komodo never deployed (eg. an
+     * imported one), which are all taken as deployed.
+     */
+    not_deployed?: boolean;
 }
 export type ListAllStackServicesResponse = StackService[];
 /** An api key used to authenticate requests via request headers. */
@@ -5062,10 +5547,29 @@ export interface ApiKey {
     user_id: string;
     /** Name associated with the api key for management */
     name: string;
+    /**
+     * Whether the api key authenticates requests. A disabled (or
+     * expired) key is refused like an unknown one (`401`), before its
+     * secret is checked: uncounted by the auth rate limit whatever the
+     * secret, and at no bcrypt cost. It keeps its secret:
+     * `UpdateApiKey` enables it again.
+     */
+    enabled: boolean;
     /** Timestamp of key creation */
     created_at: I64;
+    /**
+     * Timestamp of the last update (`UpdateApiKey`), the creation
+     * time for a key never updated. `0` for a key from before 2.4.
+     */
+    updated_at?: I64;
     /** Expiry of key, or 0 if never expires */
     expires: I64;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests using this api key are accepted.
+     * Empty (the default) means all ips are allowed.
+     */
+    cidr_whitelist?: string[];
 }
 export type ListApiKeysForServiceUserResponse = ApiKey[];
 export type ListApiKeysResponse = ApiKey[];
@@ -5262,6 +5766,8 @@ export interface RepoListItemInfo {
     server_name?: string;
     /** The builder that builds the repo. */
     builder_id: string;
+    /** The name of the builder that builds the repo. */
+    builder_name?: string;
     /** Repo last cloned / pulled timestamp in ms. */
     last_pulled_at: I64;
     /** Repo last built timestamp in ms. */
@@ -5432,8 +5938,10 @@ export interface ServerListItemInfo {
     /** The server's state. */
     state: ServerState;
     /**
-     * If there is an error reaching
-     * the server, message will be given here.
+     * The error reaching the server (its state is then `NotOk`), or
+     * the error of its Docker failing to list the containers: the
+     * server is then still `Ok` (its stats and the rest still work),
+     * while its Stacks / Deployments are `Unknown`.
      */
     err?: _Serror;
     /** System stats, if available */
@@ -5455,7 +5963,10 @@ export interface ServerListItemInfo {
     external_address?: string;
     /** Host public ip, if it could be resolved. */
     public_ip?: string;
-    /** Whether server is configured to send disconnected alerts. */
+    /**
+     * Whether server is configured to send disconnected alerts
+     * (also Docker unavailable).
+     */
     send_unreachable_alerts: boolean;
     /** Whether server is configured to send cpu alerts. */
     send_cpu_alerts: boolean;
@@ -5467,11 +5978,20 @@ export interface ServerListItemInfo {
     send_version_mismatch_alerts: boolean;
     /** The Komodo Periphery version. */
     version?: string;
-    /** The public key of Periphery */
+    /**
+     * The Periphery public key the Server's connection logged in
+     * with (the key Periphery proved it holds), else the one pinned on
+     * the Server. Never the key Periphery reports of itself.
+     *
+     * Followed by a `.` and the fingerprint of Periphery's
+     * post-quantum (ML-DSA-65) key when it proved one (Periphery from
+     * v2.4 on), or one is pinned: `<public key>.<fingerprint>`.
+     */
     public_key?: string;
     /**
      * If a Periphery fails to authenticate to Core with invalid Periphery public key,
-     * it will be stored here to accept the connection later on.
+     * it will be stored here to accept the connection later on. In
+     * the form of `public_key`: what the Periphery proved to hold.
      */
     attempted_public_key?: string;
     /**
@@ -5484,6 +6004,74 @@ export interface ServerListItemInfo {
 }
 export type ServerListItem = ResourceListItem<ServerListItemInfo>;
 export type ListServersResponse = ServerListItem[];
+/**
+ * A key pair a user signs requests with (the auth api's
+ * `CreateSigningKey`), an Ed25519 pair. The user keeps the private
+ * key and signs each request with it (`X-API-PUBLIC-KEY` /
+ * `X-API-HOST` / `X-API-TIMESTAMP` / `X-API-NONCE` /
+ * `X-API-SIGNATURE`); Core keeps the public key only, verifies the
+ * signature with it, and recognizes the signer by it.
+ *
+ * The private key also has an ML-DSA-65 (post-quantum) key, derived
+ * from it, which clients sign with too (`X-API-PQ-PUBLIC-KEY`, and
+ * both signatures in `X-API-SIGNATURE`). Once Core keeps that key's
+ * fingerprint ([SigningKey::post_quantum]) the key is enrolled, and
+ * Core's `signed_request_post_quantum_signatures` says whether a
+ * request signed with the Ed25519 key alone is still taken.
+ *
+ * Like an api key, a signing key carries the full permissions of
+ * its user, and can expire and be limited to source ips.
+ */
+export interface SigningKey {
+    /**
+     * The public key requests are signed with (base64 spki der),
+     * unique among every signing key.
+     */
+    public_key: string;
+    /** User associated with the signing key */
+    user_id: string;
+    /** Name associated with the signing key for management */
+    name: string;
+    /**
+     * Whether the signing key authenticates requests. A disabled key
+     * is refused like an unknown one (`401`, uncounted by the auth
+     * rate limit once its signature verified): `UpdateSigningKey`
+     * enables it again.
+     */
+    enabled: boolean;
+    /** Timestamp of key creation */
+    created_at: I64;
+    /**
+     * Timestamp of the last update (`UpdateSigningKey`), the
+     * creation time for a key never updated. `0` for a key from
+     * before 2.4.
+     */
+    updated_at?: I64;
+    /** Expiry of key, or 0 if never expires */
+    expires: I64;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests signed with this key are accepted.
+     * Empty (the default) means all ips are allowed.
+     */
+    cidr_whitelist?: string[];
+    /**
+     * The fingerprint of the post-quantum (ML-DSA-65) key which goes
+     * with the public key (the base64 sha256 of its spki der, 44
+     * characters): the key is enrolled, its requests have to be signed
+     * with that key too (unless
+     * `signed_request_post_quantum_signatures` is `optional`), and a
+     * request signed with another post-quantum key is refused. Set
+     * when Core generates the key pair, when the key is registered as
+     * `<public key>.<fingerprint>`, or by its first request signed
+     * with both keys, and never changed after: to take it back, delete
+     * the key and create it again.
+     * `None` for a key which is not enrolled.
+     */
+    post_quantum?: string;
+}
+export type ListSigningKeysForServiceUserResponse = SigningKey[];
+export type ListSigningKeysResponse = SigningKey[];
 export type ListStackServicesResponse = StackService[];
 export declare enum StackState {
     /** The stack is currently re/deploying */
@@ -5492,7 +6080,10 @@ export declare enum StackState {
     Running = "running",
     /** All containers are paused */
     Paused = "paused",
-    /** All contianers are stopped */
+    /**
+     * All containers are stopped. In Swarm mode: the stack's
+     * services exist, but run no tasks (scaled to 0, or finished jobs).
+     */
     Stopped = "stopped",
     /** All containers are created */
     Created = "created",
@@ -5502,7 +6093,10 @@ export declare enum StackState {
     Dead = "dead",
     /** All containers are removing */
     Removing = "removing",
-    /** The containers are in a mix of states */
+    /**
+     * The containers are in a mix of states, a service is missing its container,
+     * or a running container's healthcheck reports `unhealthy`.
+     */
     Unhealthy = "unhealthy",
     /** The stack is not deployed */
     Down = "down",
@@ -5539,9 +6133,10 @@ export interface StackListItemInfo {
     /** A string given by docker conveying the status of the stack. */
     status?: string;
     /**
-     * The services that are part of the stack.
-     * If deployed, will be `deployed_services`.
-     * Otherwise, its `latest_services`
+     * The services that are part of the stack: every service its
+     * latest files declare (`latest_services`), and the
+     * `deployed_services` they don't declare. With none of its
+     * deployed services on the host, only the `latest_services`.
      */
     services: StackServiceWithUpdate[];
     /** Whether stack has auto_update_all_services enabled. */
@@ -5846,6 +6441,8 @@ export interface SwarmQuerySpecifics {
     servers: string[];
 }
 export type SwarmQuery = ResourceQuery<SwarmQuerySpecifics>;
+/** The updated api key, without its secret. */
+export type UpdateApiKeyResponse = ApiKey;
 export type UpdateGitProviderAccountResponse = GitProviderAccount;
 export type UpdateImageRegistryAccountResponse = ImageRegistryAccount;
 export type UpdateOnboardingKeyResponse = OnboardingKey;
@@ -5854,6 +6451,8 @@ export type UpdatePermissionOnTargetResponse = NoData;
 export type UpdateProcedureResponse = Procedure;
 export type UpdateResourceMetaResponse = NoData;
 export type UpdateServiceUserDescriptionResponse = User;
+/** The updated signing key. */
+export type UpdateSigningKeyResponse = SigningKey;
 export type UpdateUserAdminResponse = NoData;
 export type UpdateUserBasePermissionsResponse = NoData;
 export type UpdateVariableDescriptionResponse = Variable;
@@ -5927,6 +6526,10 @@ export interface AwsBuilderConfig {
     /**
      * An expected public key associated with Periphery private key.
      * If empty, doesn't validate Periphery public key.
+     *
+     * Given as Periphery logs it at startup: with the fingerprint of
+     * its post-quantum key behind it (`<public key>.<fingerprint>`),
+     * Periphery has to prove both.
      */
     periphery_public_key?: string;
     /** Whether to validate the Periphery tls certificates. */
@@ -6116,6 +6719,21 @@ export interface BatchDeployStack {
      * If empty, skips tag filtering.
      */
     tags?: string[];
+    /**
+     * Override the Stack's `auto_pull` for this run only.
+     * If null, the Stack config is used.
+     */
+    auto_pull?: boolean;
+    /**
+     * Override the Stack's `force_recreate` for this run only.
+     * If null, the Stack config is used.
+     */
+    force_recreate?: boolean;
+    /**
+     * Override the Stack's `destroy_before_deploy` for this run only.
+     * If null, the Stack config is used.
+     */
+    destroy_before_deploy?: boolean;
 }
 /** Deploys multiple Stacks if changed in parallel that match pattern. Response: [BatchExecutionResponse]. */
 export interface BatchDeployStackIfChanged {
@@ -6137,6 +6755,21 @@ export interface BatchDeployStackIfChanged {
      * If empty, skips tag filtering.
      */
     tags?: string[];
+    /**
+     * Override the Stack's `auto_pull` for this run only.
+     * If null, the Stack config is used.
+     */
+    auto_pull?: boolean;
+    /**
+     * Override the Stack's `force_recreate` for this run only.
+     * If null, the Stack config is used.
+     */
+    force_recreate?: boolean;
+    /**
+     * Override the Stack's `destroy_before_deploy` for this run only.
+     * If null, the Stack config is used.
+     */
+    destroy_before_deploy?: boolean;
 }
 /** Destroys multiple Deployments in parallel that match pattern. Response: [BatchExecutionResponse]. */
 export interface BatchDestroyDeployment {
@@ -6332,6 +6965,28 @@ export interface CancelBuild {
     /** Can be id or name */
     build: string;
 }
+/**
+ * Cancels the deploy of the target Deployment ([Deploy]).
+ * Only does anything if the Deployment is `deploying` when called.
+ * Response: [Update]
+ *
+ * The step the deploy is on is stopped: its processes get `SIGTERM`,
+ * and `SIGKILL` after 10 seconds if they still run. The steps after
+ * it don't run. What it did until then stays as it
+ * is: a deploy cancelled during the image pull leaves the running
+ * container as it is, one cancelled while that container is stopped
+ * and removed leaves the Deployment without a running one. The
+ * deploy's Update shows the steps which ran.
+ *
+ * The Update of the cancel completes once the deploy is over (the
+ * Deployment can be deployed again), successful when it stopped the
+ * deploy. Needs Periphery v2.4.0 or newer on the Server: with an
+ * older one the cancel fails, and the deploy goes on.
+ */
+export interface CancelDeploy {
+    /** Name or id */
+    deployment: string;
+}
 /** Cancels the target procedure run. Response: [Update] */
 export interface CancelProcedure {
     /** Id or name */
@@ -6352,6 +7007,46 @@ export interface CancelProcedure {
 export interface CancelRepoBuild {
     /** Can be id or name */
     repo: string;
+}
+/**
+ * Cancels the deploy of the target stack
+ * ([DeployStack] / [DeployStackIfChanged]).
+ * Only does anything if the stack is `deploying` when called.
+ * Response: [Update]
+ *
+ * The step the deploy is on is stopped: its processes get `SIGTERM`,
+ * and `SIGKILL` after 10 seconds if they still run. The steps after
+ * it don't run. Nothing is rolled back:
+ * - Cancelled during the pre deploy command, `docker compose build`
+ * or `pull`, the running services are left as they are.
+ * - Cancelled during `docker compose up`, services can be left
+ * down. Compose replaces the changed services one by one (stops
+ * and removes each old container) before it starts them: one it
+ * created or replaced but did not start yet is left with a new
+ * container which does not run, the one it was replacing with its
+ * old container stopped, and one it did not get to keeps its old
+ * container. Compose leaves the new container of the one it was
+ * replacing under a temporary name (`<id>_<container name>`),
+ * which the deploy removes, so that the next deploy brings the
+ * service up under its own name. With `destroy_before_deploy`,
+ * the services are down already when `docker compose up` starts.
+ * - Cancelled during the post deploy command, the services run the
+ * new version and are recorded as deployed. The deploy still ends
+ * as cancelled.
+ * - In Swarm mode, cancelled while the old stack is removed (with
+ * `destroy_before_deploy`, or when the project name changed), the
+ * stack is left removed.
+ *
+ * The deploy's Update shows the steps which ran.
+ *
+ * The Update of the cancel completes once the deploy is over (the
+ * stack can be deployed again), successful when it stopped the
+ * deploy. Needs Periphery v2.4.0 or newer on the Server: with an
+ * older one the cancel fails, and the deploy goes on.
+ */
+export interface CancelStackDeploy {
+    /** Id or name */
+    stack: string;
 }
 /** Checks for newer image than what is deployed. Response: [CheckDeploymentForUpdateResponse] */
 export interface CheckDeploymentForUpdate {
@@ -6775,14 +7470,21 @@ export interface CopyResourceSync {
 }
 /**
  * Creates a new server with given `name` and the configuration
- * of the server at the given `id`. Response: [Server].
+ * of the server at the given `id`. The `address` is copied only for
+ * a user with Write on the source, otherwise the copy has none (an
+ * inbound Server). The Periphery public key is never copied.
+ * Response: [Server].
  */
 export interface CopyServer {
     /** The name of the new server. */
     name: string;
     /** The id of the server to copy. */
     id: string;
-    /** Initial public key to assign to Server. */
+    /**
+     * Initial public key to assign to Server, as
+     * [CreateServer]'s. A key another Server has already is refused
+     * (`409`).
+     */
     public_key?: string;
 }
 /**
@@ -6833,6 +7535,12 @@ export interface CreateApiKeyForServiceUser {
      * Default is 0, which means no expiry.
      */
     expires?: I64;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests using this api key are accepted.
+     * Empty (the default) means all ips are allowed.
+     */
+    cidr_whitelist?: string[];
 }
 /** Create a build. Response: [Build]. */
 export interface CreateBuild {
@@ -6866,7 +7574,14 @@ export interface CreateDeployment {
     /** Optional partial config to initialize the deployment with. */
     config?: _PartialDeploymentConfig;
 }
-/** Create a Deployment from an existing container. Response: [Deployment]. */
+/**
+ * Create a Deployment from an existing container. Response: [Deployment].
+ *
+ * Needs the Inspect and Attach permissions on the Server. The
+ * container is copied as the user can inspect it: for users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * copied as its `<NAME>`.
+ */
 export interface CreateDeploymentFromContainer {
     /** The name or id of the existing container. */
     name: string;
@@ -6937,7 +7652,10 @@ export interface CreateOnboardingKey {
     expires?: I64;
     /**
      * Optionally specify an existing private key, otherwise
-     * generate fresh key. This key is not stored directly,
+     * generate fresh key (also when empty). It must be PKCS#8 (PEM
+     * or base64 DER, as `km key gen` writes it) or exactly 32 raw
+     * bytes, else the request is refused (400): a shorter value would
+     * be a key anyone can guess. This key is not stored directly,
      * only the public key.
      */
     private_key?: string;
@@ -6990,7 +7708,17 @@ export interface CreateServer {
     name: string;
     /** Optional partial config to initialize the server with. */
     config?: _PartialServerConfig;
-    /** Initial public key to assign to Server. */
+    /**
+     * Initial public key to assign to Server. A key another Server
+     * has already is refused (`409`): a Periphery is the identity of
+     * one Server. Without one, the key of the Server's first login is
+     * pinned.
+     *
+     * Given as Periphery logs it at startup, `<public key>` or
+     * `<public key>.<fingerprint>`: with the fingerprint of its
+     * post-quantum key, the Server's logins have to prove both from
+     * the first one.
+     */
     public_key?: string;
 }
 /**
@@ -7002,6 +7730,45 @@ export interface CreateServiceUser {
     username: string;
     /** A description for the service user. */
     description: string;
+}
+/**
+ * **Admin only**. Create a signing key for a service user: a key
+ * pair whose public key Core stores, and whose private key signs
+ * the requests. Without `public_key`, Core generates the pair,
+ * stores it enrolled for post-quantum signatures, and returns the
+ * private key once.
+ * Response: [CreateSigningKeyResponse].
+ */
+export interface CreateSigningKeyForServiceUser {
+    /** Must be service user */
+    user_id: string;
+    /** The name for the signing key */
+    name: string;
+    /**
+     * A unix timestamp in millseconds specifying signing key expire time.
+     * Default is 0, which means no expiry.
+     */
+    expires?: I64;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests signed with this key are accepted.
+     * Empty (the default) means all ips are allowed.
+     */
+    cidr_whitelist?: string[];
+    /**
+     * Optionally provide a pre-existing public key: an Ed25519
+     * key (spki, base64 or pem), alone or followed by `.` and the
+     * fingerprint of its post-quantum key
+     * (`<public key>.<fingerprint>`), which enrolls the key from the
+     * start (see Core's `signed_request_post_quantum_signatures`).
+     * Alone, the key is enrolled by its first request signed with both
+     * keys: the key for a client which signs with the Ed25519 key
+     * alone. Otherwise, a private key will be generated and returned
+     * in the response, and the key stored enrolled. Core's
+     * `signed_request_post_quantum_signatures = "required"` refuses a
+     * public key without its fingerprint (`400`).
+     */
+    public_key?: string;
 }
 /** Create a stack. Response: [Stack]. */
 export interface CreateStack {
@@ -7027,7 +7794,10 @@ export interface CreateSwarmConfig {
     swarm: string;
     /** The name of the config to create */
     name: string;
-    /** The data to store in the config */
+    /**
+     * The data to store in the config, exactly as given: nothing is
+     * trimmed or added, eg. no trailing newline. Cannot be empty.
+     */
     data: string;
     /** Docker labels to give the config */
     labels?: string[];
@@ -7035,18 +7805,22 @@ export interface CreateSwarmConfig {
     template_driver?: string;
 }
 /**
- * `docker config create [OPTIONS] CONFIG file|-`
+ * `docker secret create [OPTIONS] SECRET [file|-]`
  *
- * https://docs.docker.com/reference/cli/docker/config/create/
+ * https://docs.docker.com/reference/cli/docker/secret/create/
  */
 export interface CreateSwarmSecret {
     /** Name or id */
     swarm: string;
     /** The name of the secret to create */
     name: string;
-    /** The data to store in the secret */
+    /**
+     * The data to store in the secret, exactly as given: nothing is
+     * trimmed or added, eg. no trailing newline. Must be empty with a
+     * `driver`, and cannot be empty without one.
+     */
     data: string;
-    /** Optional custom secret driver */
+    /** Optional custom secret driver, which provides the value. */
     driver?: string;
     /** Docker labels to give the secret */
     labels?: string[];
@@ -7250,6 +8024,17 @@ export interface DeleteServer {
     id: string;
 }
 /**
+ * **Admin only.** Delete a signing key for a service user.
+ * Response: [NoData].
+ */
+export interface DeleteSigningKeyForServiceUser {
+    /**
+     * The public key of the signing key to delete, as listed, or
+     * with the fingerprint of its post-quantum key.
+     */
+    public_key: string;
+}
+/**
  * Deletes the stack at the given id, and returns the deleted stack.
  * Response: [Stack]
  */
@@ -7355,6 +8140,21 @@ export interface DeployStack {
      * Only used if the stack needs to be taken down first.
      */
     stop_time?: number;
+    /**
+     * Override the Stack's `auto_pull` for this run only.
+     * If null, the Stack config is used.
+     */
+    auto_pull?: boolean;
+    /**
+     * Override the Stack's `force_recreate` for this run only.
+     * If null, the Stack config is used.
+     */
+    force_recreate?: boolean;
+    /**
+     * Override the Stack's `destroy_before_deploy` for this run only.
+     * If null, the Stack config is used.
+     */
+    destroy_before_deploy?: boolean;
 }
 /**
  * Checks deployed contents vs latest contents,
@@ -7369,6 +8169,21 @@ export interface DeployStackIfChanged {
      * Only used if the stack needs to be taken down first.
      */
     stop_time?: number;
+    /**
+     * Override the Stack's `auto_pull` for this run only.
+     * If null, the Stack config is used.
+     */
+    auto_pull?: boolean;
+    /**
+     * Override the Stack's `force_recreate` for this run only.
+     * If null, the Stack config is used.
+     */
+    force_recreate?: boolean;
+    /**
+     * Override the Stack's `destroy_before_deploy` for this run only.
+     * If null, the Stack config is used.
+     */
+    destroy_before_deploy?: boolean;
 }
 /**
  * Stops and destroys the container on the target server.
@@ -7426,6 +8241,20 @@ export interface DockerLists {
     images: ImageListItem[];
     volumes: VolumeListItem[];
     projects: ComposeProject[];
+}
+/**
+ * End all of a user's login sessions (the login tokens of the UI
+ * and `km`), logging them out everywhere. Ending your own sessions
+ * ends the one making the request too. Api keys are separate
+ * credentials, they keep working.
+ *
+ * Any user can end their own sessions. Ending another user's
+ * is admin only, and an admin's needs a Super Admin.
+ * Response: [NoData].
+ */
+export interface EndUserSessions {
+    /** User id or username. Empty for the calling user. */
+    user?: string;
 }
 export interface EnvironmentVar {
     variable: string;
@@ -7539,6 +8368,14 @@ export interface ResourcesToml {
 /**
  * Get sync toml for all resources which the user has permissions to view.
  * Response: [TomlResponse].
+ *
+ * A resource is exported as it is to admins and users with Write
+ * on it. For everyone else its secrets (webhook secret, Alerter
+ * url, Build secret args) are exported as `##############`, and so
+ * is each environment or file of it which holds a secret Komodo
+ * knows. The values of secret Variables are exported as
+ * `##############` to non admins. A Sync keeps the current value of
+ * whatever a sync file sets to `##############`.
  */
 export interface ExportAllResourcesToToml {
     /**
@@ -7571,6 +8408,8 @@ export interface ExportAllResourcesToToml {
 /**
  * Get sync toml for specific resources, variables, and user groups.
  * Response: [TomlResponse].
+ *
+ * Secrets are exported as [ExportAllResourcesToToml] exports them.
  */
 export interface ExportResourcesToToml {
     /** The targets to include in the export. */
@@ -7685,7 +8524,16 @@ export interface GetAlertersSummary {
 export interface GetAlertersSummaryResponse {
     total: number;
 }
-/** Get a specific build. Response: [Build]. */
+/**
+ * Get a specific build. Response: [Build].
+ *
+ * The cached dockerfile contents on `info` (`built_contents`,
+ * `remote_contents`, `remote_error`) are a permission outcome: as
+ * they are for admins and users with Write on the Build, masked for
+ * users with only the Inspect permission (the secrets Komodo knows
+ * replaced by their `<NAME>`, so not to be written back as they
+ * are), and null for everyone else.
+ */
 export interface GetBuild {
     /** Id or name */
     build: string;
@@ -7819,7 +8667,14 @@ export interface GetCoreInfoResponse {
     enable_fancy_toml: boolean;
     /** TZ identifier Core is using, if manually set. */
     timezone: string;
-    /** Public key for Core / Periphery authentication. */
+    /**
+     * Public key for Core / Periphery authentication, followed by a
+     * `.` and the fingerprint of Core's post-quantum (ML-DSA-65) key
+     * when its private key has one: `<public key>.<fingerprint>`. A
+     * Periphery pinning this form requires both from Core's first
+     * login. For a Periphery before v2.4, give it the part before
+     * the `.`.
+     */
     public_key: string;
     /** Default pagination limit for the UI to use. */
     default_pagination_limit: U64;
@@ -8077,7 +8932,16 @@ export interface GetResourceMatchingContainer {
 export interface GetResourceMatchingContainerResponse {
     resource?: ResourceTarget;
 }
-/** Get a specific sync. Response: [ResourceSync]. */
+/**
+ * Get a specific sync. Response: [ResourceSync].
+ *
+ * The cached sync files on `info` (`remote_contents`,
+ * `remote_errors`) are a permission outcome: as they are for admins
+ * and users with Write on the Sync, masked for users with only the
+ * Inspect permission (secret values as `[REDACTED]`, so not to be
+ * written back as they are), and empty for everyone else. The
+ * pending changes are masked the same way without Write.
+ */
 export interface GetResourceSync {
     /** Id or name */
     sync: string;
@@ -8118,6 +8982,17 @@ export interface GetServerActionState {
     /** Id or name */
     server: string;
 }
+/**
+ * Counts the Stacks, Deployments and Repos on each of the given
+ * Servers (their `server_id`), of those the user can read: what
+ * `ListStacks`, `ListDeployments` and `ListRepos` list for the
+ * Server (`server_ids`), without listing them.
+ * Response: [GetServerResourceCountsResponse].
+ */
+export interface GetServerResourceCounts {
+    /** The Server ids to count the resources of. */
+    server_ids: string[];
+}
 /** Get the state of the target server. Response: [GetServerStateResponse]. */
 export interface GetServerState {
     /** Id or name */
@@ -8147,7 +9022,16 @@ export interface GetServersSummaryResponse {
     /** The number of disabled servers. */
     disabled: I64;
 }
-/** Get a specific stack. Response: [Stack]. */
+/**
+ * Get a specific stack. Response: [Stack].
+ *
+ * The cached file contents on `info` (`deployed_contents`,
+ * `deployed_config`, `remote_contents`, `remote_errors`) are a
+ * permission outcome: as they are for admins and users with Write
+ * on the Stack, masked for users with only the Inspect permission
+ * (the secrets Komodo knows replaced by their `<NAME>`, so not to be
+ * written back as they are), and null for everyone else.
+ */
 export interface GetStack {
     /** Id or name */
     stack: string;
@@ -8281,6 +9165,15 @@ export interface GetTag {
 /**
  * Get all data for the target update.
  * Response: [Update].
+ *
+ * The texts (`prev_toml`, `current_toml`, and each log's `command`,
+ * `stdout` and `stderr`) are a permission outcome: as stored for
+ * admins and users with Write on the Update's target, otherwise
+ * masked with the secrets Komodo knows (each shown as its `<NAME>`).
+ * Without the Inspect permission either, the output of the logs
+ * quoting file contents (a resolved compose config, a file or
+ * dockerfile written) reads "Hidden: needs Inspect on the <type>.".
+ * A user's own SendAlert Update is returned as stored.
  */
 export interface GetUpdate {
     /** The update id. */
@@ -8352,6 +9245,14 @@ export interface GlobalAutoUpdate {
 /**
  * Inspect a container on the server. Response: [Container].
  *
+ * Needs the Inspect permission on the Server. The answer holds the
+ * container's environment, with the secrets interpolated: for users
+ * without Write on the Server (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts). A keyword of the answer (eg. a container state) stays as
+ * it is, also when a secret has the same value: it is no secret.
+ *
  * Pre v2.3.0, called `InspectDockerContainer`
  */
 export interface InspectContainer {
@@ -8363,6 +9264,16 @@ export interface InspectContainer {
 /**
  * Inspect the docker container associated with the Deployment.
  * Response: [Container].
+ *
+ * Needs the Inspect permission on the Deployment. The answer holds the
+ * environment as deployed, with the secrets interpolated: for users
+ * without Write on the Deployment (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts), as in the Deployment's config. A keyword of the answer (eg. a
+ * container state) stays as it is, also when a secret has the same
+ * value: it is no secret. The Server's and the Swarm's own inspect
+ * requests mask the same way, by Write on the Server / Swarm.
  */
 export interface InspectDeploymentContainer {
     /** Id or name */
@@ -8371,6 +9282,16 @@ export interface InspectDeploymentContainer {
 /**
  * Inspect the swarm service associated with the Deployment.
  * Response: [SwarmService].
+ *
+ * Needs the Inspect permission on the Deployment. The answer holds the
+ * environment as deployed, with the secrets interpolated: for users
+ * without Write on the Deployment (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts), as in the Deployment's config. A keyword of the answer (eg. a
+ * container state) stays as it is, also when a secret has the same
+ * value: it is no secret. The Server's and the Swarm's own inspect
+ * requests mask the same way, by Write on the Server / Swarm.
  */
 export interface InspectDeploymentSwarmService {
     /** Id or name */
@@ -8378,6 +9299,11 @@ export interface InspectDeploymentSwarmService {
 }
 /**
  * Inspect a container image on the server. Response: [Image].
+ *
+ * Needs the Inspect permission on the Server. For users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectContainer` masks it.
  *
  * Pre v2.3.0, called `InspectDockerImage`
  */
@@ -8390,6 +9316,11 @@ export interface InspectImage {
 /**
  * Inspect a container network on the server. Response: [InspectNetworkResponse].
  *
+ * Needs the Inspect permission on the Server. For users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectContainer` masks it.
+ *
  * Pre v2.3.0, called `InspectDockerNetwork`
  */
 export interface InspectNetwork {
@@ -8401,6 +9332,16 @@ export interface InspectNetwork {
 /**
  * Inspect a docker container associated with a Stack.
  * Response: [Container].
+ *
+ * Needs the Inspect permission on the Stack. The answer holds the
+ * environment as deployed, with the secrets interpolated: for users
+ * without Write on the Stack (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts), as in the Stack's config. A keyword of the answer (eg. a
+ * container state) stays as it is, also when a secret has the same
+ * value: it is no secret. The Server's and the Swarm's own inspect
+ * requests mask the same way, by Write on the Server / Swarm.
  */
 export interface InspectStackContainer {
     /** Id or name */
@@ -8411,6 +9352,11 @@ export interface InspectStackContainer {
 /**
  * Inspect swarm info associated with a Stack.
  * Response: [SwarmStack].
+ *
+ * Needs the Inspect permission on the Stack. For users without
+ * Write on the Stack (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectStackSwarmService` masks it.
  */
 export interface InspectStackSwarmInfo {
     /** Id or name */
@@ -8419,6 +9365,16 @@ export interface InspectStackSwarmInfo {
 /**
  * Inspect a swarm service associated with a Stack.
  * Response: [SwarmService].
+ *
+ * Needs the Inspect permission on the Stack. The answer holds the
+ * environment as deployed, with the secrets interpolated: for users
+ * without Write on the Stack (admins aside), every secret Komodo
+ * knows is masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, entrypoint, labels, healthcheck,
+ * mounts), as in the Stack's config. A keyword of the answer (eg. a
+ * container state) stays as it is, also when a secret has the same
+ * value: it is no secret. The Server's and the Swarm's own inspect
+ * requests mask the same way, by Write on the Server / Swarm.
  */
 export interface InspectStackSwarmService {
     /** Id or name */
@@ -8429,6 +9385,14 @@ export interface InspectStackSwarmService {
 /**
  * Inspect information about the swarm.
  * Response: [SwarmInspectInfo].
+ *
+ * Needs Read and the Inspect permission on the Swarm. The
+ * `JoinTokens`, which let a machine join the swarm (as a manager
+ * with the manager token), are only returned to admins and users
+ * with Write on the Swarm: for everyone else they are null, which
+ * says nothing about the swarm's tokens. For them, every secret
+ * Komodo knows is also masked as its `<NAME>` in every text of the
+ * answer.
  */
 export interface InspectSwarm {
     /** Id or name */
@@ -8437,6 +9401,11 @@ export interface InspectSwarm {
 /**
  * Inspect a config on the target Swarm.
  * Response: [InspectSwarmConfigResponse].
+ *
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer
+ * (its data and labels).
  */
 export interface InspectSwarmConfig {
     /** Id or name */
@@ -8447,6 +9416,10 @@ export interface InspectSwarmConfig {
 /**
  * Inspect a Swarm node.
  * Response: [SwarmNode].
+ *
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer.
  */
 export interface InspectSwarmNode {
     /** Id or name */
@@ -8457,6 +9430,10 @@ export interface InspectSwarmNode {
 /**
  * Inspect a Swarm secret.
  * Response: [SwarmSecret].
+ *
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer.
  */
 export interface InspectSwarmSecret {
     /** Id or name */
@@ -8467,6 +9444,11 @@ export interface InspectSwarmSecret {
 /**
  * Inspect a Swarm service.
  * Response: [SwarmService].
+ *
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, labels, healthcheck, mounts).
  */
 export interface InspectSwarmService {
     /** Id or name */
@@ -8477,6 +9459,10 @@ export interface InspectSwarmService {
 /**
  * Inspect a stack on the target Swarm.
  * Response: [SwarmStackLists].
+ *
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer.
  */
 export interface InspectSwarmStack {
     /** Id or name */
@@ -8487,6 +9473,11 @@ export interface InspectSwarmStack {
 /**
  * Inspect a Swarm task.
  * Response: [SwarmTask].
+ *
+ * Needs the Inspect permission on the Swarm. For users without
+ * Write on the Swarm (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer
+ * (environment, command, args, labels, healthcheck, mounts).
  */
 export interface InspectSwarmTask {
     /** Id or name */
@@ -8496,6 +9487,11 @@ export interface InspectSwarmTask {
 }
 /**
  * Inspect a container volume on the server. Response: [Volume].
+ *
+ * Needs the Inspect permission on the Server. For users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectContainer` masks it.
  *
  * Pre v2.3.0, called `InspectDockerVolume`
  */
@@ -8529,7 +9525,7 @@ export interface ListActions {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8545,6 +9541,79 @@ export interface ListActions {
     sort_by?: ActionSortBy;
     /** Reverse the sort direction. */
     sort_desc?: boolean;
+}
+/**
+ * List all resources the user can read which currently have
+ * an operation in progress, grouped by resource type.
+ * Response: [ListActiveResourcesResponse].
+ *
+ * Includes:
+ * - Stacks: `Deploying`, `Restarting`, `Removing`
+ * - Deployments: `Deploying`, `Restarting`, `Removing`
+ * - Builds: `Building`
+ * - Repos: `Cloning`, `Pulling`, `Building`
+ * - Procedures: `Running`
+ * - Actions: `Running`
+ * - In progress `GlobalAutoUpdate` updates (admins only)
+ */
+export interface ListActiveResources {
+}
+/** Minimal representation of an action performed by Komodo. */
+export interface UpdateListItem {
+    /** The id of the update */
+    id: string;
+    /** Which operation was run */
+    operation: Operation;
+    /** The starting time of the operation */
+    start_ts: I64;
+    /** Whether the operation was successful */
+    success: boolean;
+    /** The username of the user performing update */
+    username: string;
+    /**
+     * The user id that triggered the update.
+     *
+     * Also can take these values for operations triggered automatically:
+     * - `Procedure`: The operation was triggered as part of a procedure run
+     * - `Github`: The operation was triggered by a github webhook
+     * - `Auto Redeploy`: The operation (always `Deploy`) was triggered by an attached build finishing.
+     */
+    operator: string;
+    /** The target resource to which this update refers */
+    target: ResourceTarget;
+    /**
+     * The status of the update
+     * - `Queued`
+     * - `InProgress`
+     * - `Complete`
+     */
+    status: UpdateStatus;
+    /** Whether the run found nothing to do (see [Update::no_op]). */
+    no_op?: boolean;
+    /** An optional version on the update, ie build version or deployed version. */
+    version?: Version;
+    /** Some unstructured, operation specific data. Not for general usage. */
+    other_data?: string;
+}
+/** Response for [ListActiveResources]. */
+export interface ListActiveResourcesResponse {
+    /** Stacks which are `Deploying`, `Restarting`, or `Removing`. */
+    stacks: StackListItem[];
+    /** Deployments which are `Deploying`, `Restarting`, or `Removing`. */
+    deployments: DeploymentListItem[];
+    /** Builds which are `Building`. */
+    builds: BuildListItem[];
+    /** Repos which are `Cloning`, `Pulling`, or `Building`. */
+    repos: RepoListItem[];
+    /** Procedures which are `Running`. */
+    procedures: ProcedureListItem[];
+    /** Actions which are `Running`. */
+    actions: ActionListItem[];
+    /**
+     * `GlobalAutoUpdate` updates which are `InProgress`.
+     * Only populated for admins.
+     */
+    global_auto_updates: UpdateListItem[];
 }
 export declare enum AlerterSortBy {
     /** Sort by name. Default. */
@@ -8566,7 +9635,7 @@ export interface ListAlerters {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8613,6 +9682,10 @@ export interface ListAlerts {
      * }
      * ```
      * This will filter to only include open alerts that have CRITICAL level on those two servers.
+     *
+     * For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
+     * `$regex`, `$elemMatch`): operators evaluating expressions
+     * (`$expr`, `$where`, `$function`...) are refused with `400`.
      */
     query?: MongoDocument;
     /**
@@ -8672,7 +9745,7 @@ export interface ListAllContainers {
     /**
      * Set the limit for number of containers per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8712,7 +9785,7 @@ export interface ListAllStackServices {
     /**
      * Set the limit for number of services per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8773,7 +9846,7 @@ export interface ListBuilders {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8810,7 +9883,7 @@ export interface ListBuilds {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8902,7 +9975,7 @@ export interface ListDeployments {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8931,7 +10004,7 @@ export interface ListFullActions {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8952,7 +10025,7 @@ export interface ListFullAlerters {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8972,7 +10045,7 @@ export interface ListFullBuilders {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -8981,7 +10054,12 @@ export interface ListFullBuilders {
      */
     limit?: U64;
 }
-/** List builds matching optional query. Response: [ListFullBuildsResponse]. */
+/**
+ * List builds matching optional query. Response: [ListFullBuildsResponse].
+ *
+ * As [GetBuild], each one's cached file contents on `info`
+ * depend on the user's permission on it.
+ */
 export interface ListFullBuilds {
     /** optional structured query to filter builds. */
     query?: BuildQuery;
@@ -8993,7 +10071,7 @@ export interface ListFullBuilds {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9017,7 +10095,7 @@ export interface ListFullDeployments {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9038,7 +10116,7 @@ export interface ListFullProcedures {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9059,7 +10137,7 @@ export interface ListFullRepos {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9068,7 +10146,12 @@ export interface ListFullRepos {
      */
     limit?: U64;
 }
-/** List syncs matching optional query. Response: [ListFullResourceSyncsResponse]. */
+/**
+ * List syncs matching optional query. Response: [ListFullResourceSyncsResponse].
+ *
+ * As [GetResourceSync], each one's cached sync files on `info`
+ * depend on the user's permission on it.
+ */
 export interface ListFullResourceSyncs {
     /** optional structured query to filter syncs. */
     query?: ResourceSyncQuery;
@@ -9080,7 +10163,7 @@ export interface ListFullResourceSyncs {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9101,7 +10184,7 @@ export interface ListFullServers {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9110,7 +10193,12 @@ export interface ListFullServers {
      */
     limit?: U64;
 }
-/** List stacks matching optional query. Response: [ListFullStacksResponse]. */
+/**
+ * List stacks matching optional query. Response: [ListFullStacksResponse].
+ *
+ * As [GetStack], each one's cached file contents on `info`
+ * depend on the user's permission on it.
+ */
 export interface ListFullStacks {
     /** optional structured query to filter stacks. */
     query?: StackQuery;
@@ -9122,7 +10210,7 @@ export interface ListFullStacks {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9143,7 +10231,7 @@ export interface ListFullSwarms {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9163,13 +10251,17 @@ export interface ListGitProviderAccounts {
     username?: string;
 }
 /**
- * List the git providers available in Core / Periphery config files.
+ * List the git providers available in Core / Periphery config files,
+ * and the stored git provider accounts. Open to every user: the
+ * accounts are listed by username, never with a token.
  * Response: [ListGitProvidersFromConfigResponse].
  *
  * Includes:
  * - providers in core config
+ * - providers on the optional Server or Builder (none from a Server
+ * which can't be reached now: the rest is still listed)
+ * - the stored accounts (Settings > Providers, `ListGitProviderAccounts`)
  * - providers configured on builds, repos, syncs
- * - providers on the optional Server or Builder
  */
 export interface ListGitProvidersFromConfig {
     /**
@@ -9181,6 +10273,11 @@ export interface ListGitProvidersFromConfig {
 /**
  * Get image history from the server. Response: [ListImageHistoryResponse].
  *
+ * Needs the Inspect permission on the Server. For users without
+ * Write on the Server (admins aside), every secret Komodo knows is
+ * masked as its `<NAME>` in every text of the answer, as
+ * `InspectContainer` masks it.
+ *
  * Pre v2.3.0, called `ListDockerImageHistory`
  */
 export interface ListImageHistory {
@@ -9190,13 +10287,16 @@ export interface ListImageHistory {
     image: string;
 }
 /**
- * List the image registry providers available in Core / Periphery config files.
+ * List the image registry providers available in Core / Periphery config files,
+ * and the stored image registry accounts. Open to every user: the
+ * accounts are listed by username, never with a token.
  * Response: [ListImageRegistriesFromConfigResponse].
  *
  * Includes:
  * - registries in core config
- * - registries configured on builds, deployments
- * - registries on the optional Server or Builder
+ * - registries on the optional Server or Builder (none from a
+ * Server which can't be reached now: the rest is still listed)
+ * - the stored accounts (Settings > Providers, `ListImageRegistryAccounts`)
  *
  * Pre v2.3.0, called `ListDockerRegistriesFromConfig`
  */
@@ -9228,6 +10328,88 @@ export interface ListImageRegistryAccounts {
 export interface ListImages {
     /** Id or name */
     server: string;
+}
+/**
+ * List login records, most recent first, 100 per page.
+ * Non admins can only list their own logins.
+ * Response: [ListLoginRecordsResponse]
+ */
+export interface ListLoginRecords {
+    /** Filter by user id or username. */
+    user?: string;
+    /** Filter by login provider id. */
+    provider_id?: string;
+    /** Filter by trusted issuer id. */
+    issuer_id?: string;
+    /** The page of records, starting at 0. */
+    page?: number;
+}
+/** How a login authenticated the user. */
+export type LoginRecordKind = 
+/** Username and password. */
+{
+    type: "Local";
+    data: {};
+}
+/**
+ * Through an external login provider,
+ * either at its login page or by token exchange.
+ */
+ | {
+    type: "Provider";
+    data: {
+        provider_id: string;
+        provider_name: string;
+    };
+}
+/**
+ * A workloads token exchanged, verified by
+ * a trusted issuer and matched to one of its rules.
+ */
+ | {
+    type: "Workload";
+    data: {
+        issuer_id: string;
+        issuer_name: string;
+        rule_id: string;
+        rule_name: string;
+        /**
+         * Unix timestamp in milliseconds when the token issued for
+         * this exchange expires. `0` on records from before this
+         * was recorded.
+         */
+        expires_at?: I64;
+    };
+};
+/** The second factor a login was completed with. */
+export declare enum LoginSecondFactor {
+    Passkey = "Passkey",
+    Totp = "Totp",
+    /** A TOTP recovery code. */
+    TotpRecovery = "TotpRecovery"
+}
+/** A record of a user logging in. */
+export interface LoginRecord {
+    /** The Mongo ID of the record. */
+    _id?: MongoId;
+    /** The id of the user who logged in. */
+    user_id: string;
+    /** The username at the time of the login. */
+    username: string;
+    /** The client ip the login came from. */
+    ip: string;
+    /** Unix timestamp in milliseconds of the login. */
+    ts: I64;
+    /** How the user was authenticated. */
+    kind: LoginRecordKind;
+    /** The second factor the login was completed with, if any. */
+    second_factor?: LoginSecondFactor;
+}
+/** Response for [ListLoginRecords]. */
+export interface ListLoginRecordsResponse {
+    records: LoginRecord[];
+    /** The next page, if there are more records. */
+    next_page?: number;
 }
 /**
  * List the container networks on the server. Response: [ListNetworksResponse].
@@ -9271,7 +10453,7 @@ export interface ListProcedures {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9310,7 +10492,7 @@ export interface ListRepos {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9349,7 +10531,7 @@ export interface ListResourceSyncs {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9398,7 +10580,7 @@ export interface ListSchedules {
     /**
      * Set the limit for number of schedules per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9417,11 +10599,16 @@ export interface ListSchedules {
 /**
  * List the secret keys (not values) in the core configuration file.
  * Response: [ListSecretsResponse].
+ *
+ * With a Server or Builder target, also the secret keys of that
+ * Periphery (or of the Builder's first Server, or an AWS Builder's).
+ * A Server which can't be reached now adds none: the rest is still
+ * listed.
  */
 export interface ListSecrets {
     /**
      * Accepts an optional Server or Builder target to expand the core list with
-     * providers available on that specific resource.
+     * the secrets available on that specific resource.
      */
     target?: ResourceTarget;
 }
@@ -9457,7 +10644,7 @@ export interface ListServers {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9473,6 +10660,23 @@ export interface ListServers {
     sort_by?: ServerSortBy;
     /** Reverse the sort direction. */
     sort_desc?: boolean;
+}
+/**
+ * Gets list of signing keys for the calling user (created with the
+ * auth api's `CreateSigningKey`).
+ * Response: [ListSigningKeysResponse]
+ */
+export interface ListSigningKeys {
+}
+/**
+ * **Admin only.**
+ * Gets list of signing keys for the user.
+ * Will still fail if you call for a user_id that isn't a service user.
+ * Response: [ListSigningKeysForServiceUserResponse]
+ */
+export interface ListSigningKeysForServiceUser {
+    /** Id or username */
+    user: string;
 }
 /** Lists a specific stacks services (the containers). Response: [ListStackServicesResponse]. */
 export interface ListStackServices {
@@ -9501,7 +10705,7 @@ export interface ListStacks {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9594,7 +10798,7 @@ export interface ListSwarms {
     /**
      * Set the limit for number of resources per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9628,6 +10832,12 @@ export interface ListSystemProcesses {
  * Response: [ListTagsResponse].
  */
 export interface ListTags {
+    /**
+     * An optional mongo query to filter the tags.
+     * For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
+     * `$regex`, `$elemMatch`): operators evaluating expressions
+     * (`$expr`, `$where`, `$function`...) are refused with `400`.
+     */
     query?: MongoDocument;
 }
 export declare enum TerminalSortBy {
@@ -9664,7 +10874,7 @@ export interface ListTerminals {
     /**
      * Set the limit for number of terminals per-page.
      * If not provided, uses the Core config
-     * `default_pagination_limit` (default: 30).
+     * `default_pagination_limit` (default: 50).
      *
      * Passing `limit: 0` returns all results (unlimited).
      *
@@ -9685,48 +10895,29 @@ export interface ListTerminals {
  * More recent updates will be returned first.
  */
 export interface ListUpdates {
-    /** An optional mongo query to filter the updates. */
+    /**
+     * An optional mongo query to filter the updates.
+     * The texts of an update (its tomls, and each log's command and
+     * output) are stored encrypted, so no query matches on them, an
+     * admin's included: filter on eg. `operation`, `target`, `status`,
+     * `logs.stage` or `logs.success`, then read the texts of the
+     * updates found with [GetUpdate].
+     * For non admins it may only match on values (eg. `$and`, `$or`, `$in`,
+     * `$regex`, `$elemMatch`): operators evaluating expressions
+     * (`$expr`, `$where`, `$function`...) are refused with `400`. Nor
+     * may it name the texts, which [GetUpdate] masks for users without
+     * Write (`prev_toml`, `current_toml`, `sealed` where they are
+     * stored encrypted, the `logs` as a whole, a log's `command`,
+     * `stdout` or `stderr`): the logs can be matched on `logs.stage`,
+     * `logs.success`, `logs.start_ts` and `logs.end_ts` (also inside
+     * `$elemMatch`).
+     */
     query?: MongoDocument;
     /**
      * Page of updates. Default is 0, which is the most recent data.
      * Use with the `next_page` field of the response.
      */
     page?: number;
-}
-/** Minimal representation of an action performed by Komodo. */
-export interface UpdateListItem {
-    /** The id of the update */
-    id: string;
-    /** Which operation was run */
-    operation: Operation;
-    /** The starting time of the operation */
-    start_ts: I64;
-    /** Whether the operation was successful */
-    success: boolean;
-    /** The username of the user performing update */
-    username: string;
-    /**
-     * The user id that triggered the update.
-     *
-     * Also can take these values for operations triggered automatically:
-     * - `Procedure`: The operation was triggered as part of a procedure run
-     * - `Github`: The operation was triggered by a github webhook
-     * - `Auto Redeploy`: The operation (always `Deploy`) was triggered by an attached build finishing.
-     */
-    operator: string;
-    /** The target resource to which this update refers */
-    target: ResourceTarget;
-    /**
-     * The status of the update
-     * - `Queued`
-     * - `InProgress`
-     * - `Complete`
-     */
-    status: UpdateStatus;
-    /** An optional version on the update, ie build version or deployed version. */
-    version?: Version;
-    /** Some unstructured, operation specific data. Not for general usage. */
-    other_data?: string;
 }
 /** Response for [ListUpdates]. */
 export interface ListUpdatesResponse {
@@ -9921,7 +11112,12 @@ export interface PullRepo {
     /** Id or name */
     repo: string;
 }
-/** Pulls images for the target stack. `docker compose pull`. Response: [Update] */
+/**
+ * Pulls images for the target stack. `docker compose pull`. Response: [Update]
+ *
+ * Passes `--ignore-buildable`, so services with a `build` section
+ * are skipped rather than failing the pull.
+ */
 export interface PullStack {
     /** Id or name */
     stack: string;
@@ -10250,12 +11446,18 @@ export interface RestartStack {
 export interface RotateAllServerKeys {
 }
 /**
- * **Admin only.** Rotates the Core private key,
- * and all Server public keys.
+ * **Admin only.** Rotates the Core private key, in two phases: every
+ * reachable Server's Periphery first accepts Core's next public key
+ * too, then Core switches to it, and the Peripheries drop the
+ * previous one. A reachable Server which can't take the next key (an
+ * error, or a Periphery older than Core) aborts the rotation: Core
+ * keeps its key. A Core restart at any point leaves every Periphery
+ * able to log in.
  * Response: [Update].
  *
- * If any Server is `NotOk`, this will fail.
- * To proceed anyways, pass `force: true`.
+ * If any Server is `NotOk`, this will fail before anything changes.
+ * To proceed anyways, pass `force: true`: the Servers not reached are
+ * named in the Update, their Peripheries need the new key by hand.
  */
 export interface RotateCoreKeys {
     /**
@@ -10264,6 +11466,23 @@ export interface RotateCoreKeys {
      * (alias: `f`)
      */
     force?: boolean;
+}
+/**
+ * **Admin only.** Rotates the database encryption key
+ * when `encryption_key` is a `file:` path (the default).
+ * Response: [Update].
+ *
+ * Generates a new key, writes it to the key file, keeps the
+ * previous key at `<key file>.old`, and re-encrypts every
+ * stored secret under the new key. Back up the new key file
+ * afterwards. The previous key at `<key file>.old` is needed to
+ * restore database backups taken before the rotation.
+ *
+ * A key given directly in the config is rotated through the
+ * config instead: set `last_encryption_key` to the current key and
+ * `encryption_key` to the new one, then restart Core.
+ */
+export interface RotateEncryptionKey {
 }
 /**
  * Rotates the private / public keys for the server.
@@ -10293,7 +11512,10 @@ export interface RotateSwarmConfig {
     swarm: string;
     /** Config name */
     config: string;
-    /** The new config data as a string */
+    /**
+     * The new config data, stored exactly as given: nothing is trimmed
+     * or added, eg. no trailing newline. Cannot be empty.
+     */
     data: string;
 }
 /**
@@ -10316,7 +11538,11 @@ export interface RotateSwarmSecret {
     swarm: string;
     /** Secret name */
     secret: string;
-    /** The new secret data as a string */
+    /**
+     * The new secret data, stored exactly as given: nothing is trimmed
+     * or added, eg. no trailing newline. Must be empty for a secret
+     * with a driver, and cannot be empty otherwise.
+     */
     data: string;
 }
 /** Runs the target Action. Response: [Update] */
@@ -10355,7 +11581,11 @@ export interface RunProcedure {
     /** Id or name */
     procedure: string;
 }
-/** Runs a one-time command against a service using `docker compose run`. Response: [Update] */
+/**
+ * Runs a one-time command against a service using `docker compose run`.
+ * Requires Execute on the Stack and Terminal permission.
+ * Response: [Update]
+ */
 export interface RunStackService {
     /** Id or name */
     stack: string;
@@ -10792,6 +12022,46 @@ export interface UpdateAlerter {
     config: _PartialAlerterConfig;
 }
 /**
+ * Update an api key: rename it (`name`), disable or enable it
+ * (`enabled`), or change its source ip whitelist
+ * (`cidr_whitelist`). Only the fields given change.
+ * Response: [UpdateApiKeyResponse].
+ *
+ * A user updates their own keys. An admin also updates a service
+ * user's keys. Any other key is refused (`403`), whether it exists
+ * or not.
+ *
+ * A disabled key is refused (`401`) like an unknown one, though
+ * before its secret is checked (no bcrypt) and not counted against
+ * the client's auth rate limit, whatever the secret (the key id is
+ * no guess), and a connection opened with it (a terminal,
+ * the update stream) closes; enabling it brings it back, with the
+ * same key and secret. Enabling a key again, or a whitelist letting
+ * in addresses the stored one does not, needs, from a login
+ * session, a login within `reauthentication_window_seconds` (`403
+ * Reauthentication required ...`, as creating a key does); api keys
+ * and signing keys pass, and disabling, narrowing and renaming never
+ * ask.
+ */
+export interface UpdateApiKey {
+    /** The api key to update (its `key`). */
+    key: string;
+    /**
+     * Rename the api key. Validated like the name `CreateApiKey`
+     * takes (at most 200 characters, `400` otherwise).
+     */
+    name?: string;
+    /** Whether the api key authenticates requests. */
+    enabled?: boolean;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests using this api key are accepted.
+     * Empty means all ips are allowed. Invalid entries are refused
+     * (`400`).
+     */
+    cidr_whitelist?: string[];
+}
+/**
  * Update the build at the given id, and return the updated build.
  * Response: [Build].
  *
@@ -11010,14 +12280,45 @@ export interface UpdateServer {
     config: _PartialServerConfig;
 }
 /**
- * Updates the Server with an explicit Public Key.
+ * Updates the Server with an explicit Public Key. A key another
+ * Server has already (as its key, or the next key of its rotation)
+ * is refused (`409`): a Periphery is the identity of one Server. The
+ * other Server is named only to a user who can read it.
+ *
+ * A key given with a fingerprint (`<public key>.<fingerprint>`)
+ * pins that post-quantum key with it, in place of the one pinned
+ * before. One which the Core config's `periphery_public_keys` give
+ * with other fingerprints is refused (`400`).
+ *
+ * A key the Server has, given alone, keeps the post-quantum key
+ * pinned with it: only `remove_post_quantum` removes it, and the
+ * next one the Periphery proves is pinned then. Any other key given
+ * alone replaces the Server's key and its post-quantum key. So
+ * saving the Server's `attempted_public_key` accepts a Periphery
+ * which was refused for its post-quantum key, with
+ * `remove_post_quantum` when it proved none (eg. its key file
+ * replaced by one from before v2.4).
+ *
+ * The Update tells what became of the post-quantum key. A
+ * connection of the Server which logged in with a key it no longer
+ * accepts is closed.
  * Response: [Update]
  */
 export interface UpdateServerPublicKey {
     /** Server Id or name */
     server: string;
-    /** Spki base64 public key */
+    /**
+     * Spki base64 public key (or pem), alone or followed by a `.`
+     * and the fingerprint of the post-quantum key: as Periphery logs
+     * it at startup, and as the Server shows its keys.
+     */
     public_key: string;
+    /**
+     * Remove the post-quantum key pinned with `public_key`, when the
+     * key is given without a fingerprint. Without this it is kept, so
+     * saving a key again never removes it unnoticed.
+     */
+    remove_post_quantum?: boolean;
 }
 /**
  * **Admin only.** Update a service user's description.
@@ -11028,6 +12329,48 @@ export interface UpdateServiceUserDescription {
     username: string;
     /** A new description for the service user. */
     description: string;
+}
+/**
+ * Update a signing key: rename it (`name`), disable or enable it
+ * (`enabled`), or change its source ip whitelist
+ * (`cidr_whitelist`). Only the fields given change; the public key
+ * can't: create another key. Response: [UpdateSigningKeyResponse].
+ *
+ * A user updates their own keys. An admin also updates a service
+ * user's keys. Any other key is refused (`403`), whether it exists
+ * or not.
+ *
+ * A disabled key is refused (`401`) like an unknown one, though
+ * not counted against the client's auth rate limit (its signature
+ * verified: no guess), and a connection opened with it (a terminal,
+ * the update stream) closes; enabling it brings it back. Enabling a
+ * key again, or a whitelist letting in addresses the stored one
+ * does not, needs, from a login session, a login within
+ * `reauthentication_window_seconds` (`403 Reauthentication required
+ * ...`, as creating a key does); api keys and signing keys pass, and
+ * disabling, narrowing and renaming never ask.
+ */
+export interface UpdateSigningKey {
+    /**
+     * The signing key to update (its `public_key`, base64 spki der
+     * as listed, or with the fingerprint of its post-quantum key).
+     */
+    public_key: string;
+    /**
+     * Rename the signing key. Validated like the name
+     * `CreateSigningKey` takes (at most 200 characters, `400`
+     * otherwise).
+     */
+    name?: string;
+    /** Whether the signing key authenticates requests. */
+    enabled?: boolean;
+    /**
+     * Whitelist of CIDR ranges (eg `10.0.0.0/8`) or ip addresses
+     * from which requests signed with this key are accepted.
+     * Empty means all ips are allowed. Invalid entries are refused
+     * (`400`).
+     */
+    cidr_whitelist?: string[];
 }
 /**
  * Update the stack at the given id, and return the updated stack.
@@ -11095,6 +12438,9 @@ export interface UpdateTagColor {
 }
 /**
  * **Super Admin only.** Update's whether a user is admin.
+ * Making a user an admin with a login token needs a recent login
+ * (`reauthentication_window_seconds`, else `403 Reauthentication
+ * required`); taking it away never does.
  * Response: [NoData].
  */
 export interface UpdateUserAdmin {
@@ -11105,12 +12451,19 @@ export interface UpdateUserAdmin {
 }
 /**
  * **Admin only.** Update a user's "base" permissions, eg. "enabled".
+ * Enabling a disabled user with a login token needs a recent login
+ * (`reauthentication_window_seconds`, else `403 Reauthentication
+ * required`); disabling never does.
  * Response: [NoData].
  */
 export interface UpdateUserBasePermissions {
     /** The target user. */
     user_id: string;
-    /** If specified, will update users enabled state. */
+    /**
+     * If specified, will update users enabled state.
+     * Refused for Workload users: their trusted issuer rule
+     * (and its issuer) define whether they are enabled.
+     */
     enabled?: boolean;
     /** If specified, will update user's ability to create servers. */
     create_servers?: boolean;
@@ -11145,17 +12498,14 @@ export interface UrlBuilderConfig {
     /**
      * An expected public key associated with Periphery private key.
      * If empty, doesn't validate Periphery public key.
+     *
+     * Given as Periphery logs it at startup: with the fingerprint of
+     * its post-quantum key behind it (`<public key>.<fingerprint>`),
+     * Periphery has to prove both.
      */
     periphery_public_key?: string;
     /** Whether to validate the Periphery tls certificates. */
     insecure_tls: boolean;
-    /**
-     * Deprecated. Use private / public keys instead.
-     * An optional override passkey to use
-     * to authenticate with periphery agent.
-     * If this is empty, will use passkey in core config.
-     */
-    passkey?: string;
 }
 /** Update dockerfile contents in Files on Server or Git Repo mode. Response: [Update]. */
 export interface WriteBuildFileContents {
@@ -11190,7 +12540,10 @@ export interface WriteSyncFileContents {
     /** The contents to write. */
     contents: string;
 }
-/** Days of the week */
+/**
+ * Days of the week. Parses the full names (as the UI and the
+ * serialized form write them), lowercase names and abbreviations.
+ */
 export declare enum DayOfWeek {
     Monday = "Monday",
     Tuesday = "Tuesday",
@@ -11212,6 +12565,9 @@ export type ExecuteRequest = {
 } | {
     type: "BatchDeployStackIfChanged";
     params: BatchDeployStackIfChanged;
+} | {
+    type: "CancelStackDeploy";
+    params: CancelStackDeploy;
 } | {
     type: "PullStack";
     params: PullStack;
@@ -11248,6 +12604,9 @@ export type ExecuteRequest = {
 } | {
     type: "BatchDeploy";
     params: BatchDeploy;
+} | {
+    type: "CancelDeploy";
+    params: CancelDeploy;
 } | {
     type: "PullDeployment";
     params: PullDeployment;
@@ -11437,10 +12796,16 @@ export type ExecuteRequest = {
 } | {
     type: "RotateCoreKeys";
     params: RotateCoreKeys;
+} | {
+    type: "RotateEncryptionKey";
+    params: RotateEncryptionKey;
 };
 /**
  * One representative IANA zone for each distinct base UTC offset in the tz database.
  * https://en.wikipedia.org/wiki/List_of_tz_database_time_zones.
+ *
+ * And `America/Vancouver`: British Columbia has had no daylight saving
+ * time since November 2026, so no other zone listed here follows it.
  *
  * The `serde`/`strum` renames ensure the canonical identifier is used
  * when serializing or parsing from a string such as `"Etc/UTC"`.
@@ -11458,6 +12823,8 @@ export declare enum IanaTimezone {
     AmericaAnchorage = "America/Anchorage",
     /** UTC−08:00 */
     AmericaLosAngeles = "America/Los_Angeles",
+    /** UTC−07:00, without daylight saving time (British Columbia) */
+    AmericaVancouver = "America/Vancouver",
     /** UTC−07:00 */
     AmericaDenver = "America/Denver",
     /** UTC−06:00 */
@@ -11539,6 +12906,9 @@ export type ReadRequest = {
     type: "ListImageRegistriesFromConfig";
     params: ListImageRegistriesFromConfig;
 } | {
+    type: "ListActiveResources";
+    params: ListActiveResources;
+} | {
     type: "GetSwarmsSummary";
     params: GetSwarmsSummary;
 } | {
@@ -11604,6 +12974,9 @@ export type ReadRequest = {
 } | {
     type: "GetServersSummary";
     params: GetServersSummary;
+} | {
+    type: "GetServerResourceCounts";
+    params: GetServerResourceCounts;
 } | {
     type: "GetServer";
     params: GetServer;
@@ -11703,6 +13076,9 @@ export type ReadRequest = {
 } | {
     type: "InspectStackSwarmService";
     params: InspectStackSwarmService;
+} | {
+    type: "InspectStackSwarmInfo";
+    params: InspectStackSwarmInfo;
 } | {
     type: "ListStacks";
     params: ListStacks;
@@ -11899,6 +13275,15 @@ export type ReadRequest = {
     type: "ListApiKeysForServiceUser";
     params: ListApiKeysForServiceUser;
 } | {
+    type: "ListSigningKeys";
+    params: ListSigningKeys;
+} | {
+    type: "ListSigningKeysForServiceUser";
+    params: ListSigningKeysForServiceUser;
+} | {
+    type: "ListLoginRecords";
+    params: ListLoginRecords;
+} | {
     type: "ListPermissions";
     params: ListPermissions;
 } | {
@@ -11969,9 +13354,14 @@ export declare enum SpecificPermission {
     Attach = "Attach",
     /**
      * On **Server**
-     * - Access the `container inspect` apis
+     * - Access the `docker inspect` apis: containers, images (and their history),
+     * networks and volumes
      * On **Stack / Deployment**
      * - Access `container inspect` apis for associated containers
+     * On **Stack / Build / Resource Sync**
+     * - See the file contents cached on the info: a Stack's remote / deployed
+     * files and resolved compose config, a Build's dockerfile, a Sync's files
+     * (users with Write see them too)
      */
     Inspect = "Inspect",
     /**
@@ -12242,6 +13632,9 @@ export type WriteRequest = {
     type: "CreateLocalUser";
     params: CreateLocalUser;
 } | {
+    type: "EndUserSessions";
+    params: EndUserSessions;
+} | {
     type: "DeleteUser";
     params: DeleteUser;
 } | {
@@ -12256,6 +13649,18 @@ export type WriteRequest = {
 } | {
     type: "DeleteApiKeyForServiceUser";
     params: DeleteApiKeyForServiceUser;
+} | {
+    type: "CreateSigningKeyForServiceUser";
+    params: CreateSigningKeyForServiceUser;
+} | {
+    type: "DeleteSigningKeyForServiceUser";
+    params: DeleteSigningKeyForServiceUser;
+} | {
+    type: "UpdateApiKey";
+    params: UpdateApiKey;
+} | {
+    type: "UpdateSigningKey";
+    params: UpdateSigningKey;
 } | {
     type: "CreateUserGroup";
     params: CreateUserGroup;

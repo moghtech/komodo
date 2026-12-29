@@ -140,7 +140,7 @@ pub struct RotateAllServerKeys {}
 #[utoipa::path(
   post,
   path = "/RotateCoreKeys",
-  description = "Rotates the Core private key and all Server public keys.",
+  description = "Rotates the Core private key, in two phases: every reachable Server's Periphery first accepts the next Core public key, then Core switches to it. Fails before anything changes while a Server is NotOk, unless `force`; a Server which can't take the next key aborts the rotation, and Core keeps its key.",
   request_body(content = RotateCoreKeys),
   responses(
     (status = 200, description = "The update", body = Update),
@@ -148,12 +148,18 @@ pub struct RotateAllServerKeys {}
 )]
 pub fn rotate_core_keys() {}
 
-/// **Admin only.** Rotates the Core private key,
-/// and all Server public keys.
+/// **Admin only.** Rotates the Core private key, in two phases: every
+/// reachable Server's Periphery first accepts Core's next public key
+/// too, then Core switches to it, and the Peripheries drop the
+/// previous one. A reachable Server which can't take the next key (an
+/// error, or a Periphery older than Core) aborts the rotation: Core
+/// keeps its key. A Core restart at any point leaves every Periphery
+/// able to log in.
 /// Response: [Update].
 ///
-/// If any Server is `NotOk`, this will fail.
-/// To proceed anyways, pass `force: true`.
+/// If any Server is `NotOk`, this will fail before anything changes.
+/// To proceed anyways, pass `force: true`: the Servers not reached are
+/// named in the Update, their Peripheries need the new key by hand.
 #[typeshare]
 #[derive(
   Debug, Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,
@@ -171,3 +177,41 @@ pub struct RotateCoreKeys {
   #[clap(long, short, alias = "f", default_value_t = false)]
   pub force: bool,
 }
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/RotateEncryptionKey",
+  description = "Rotates the database encryption key, when encryption_key is a `file:` path.",
+  request_body(content = RotateEncryptionKey),
+  responses(
+    (status = 200, description = "The update", body = Update),
+  ),
+)]
+pub fn rotate_encryption_key() {}
+
+/// **Admin only.** Rotates the database encryption key
+/// when `encryption_key` is a `file:` path (the default).
+/// Response: [Update].
+///
+/// Generates a new key, writes it to the key file, keeps the
+/// previous key at `<key file>.old`, and re-encrypts every
+/// stored secret under the new key. Back up the new key file
+/// afterwards. The previous key at `<key file>.old` is needed to
+/// restore database backups taken before the rotation.
+///
+/// A key given directly in the config is rotated through the
+/// config instead: set `last_encryption_key` to the current key and
+/// `encryption_key` to the new one, then restart Core.
+#[typeshare]
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, Resolve, Parser,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[empty_traits(KomodoExecuteRequest)]
+#[response(Update)]
+#[error(mogh_error::Error)]
+pub struct RotateEncryptionKey {}

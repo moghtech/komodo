@@ -60,14 +60,16 @@ export const DOCKER_LINK_ICONS: {
   }>;
 } = {
   Container: ({ serverId, name, size = "1rem" }) => {
-    const state =
-      useRead("ListContainers", { server: serverId }).data?.find(
-        (container) => container.name === name,
-      )?.state ?? Types.ContainerStateStatusEnum.Empty;
+    const container = useRead("ListContainers", {
+      server: serverId,
+    }).data?.find((container) => container.name === name);
+    const state = container?.state ?? Types.ContainerStateStatusEnum.Empty;
     return (
       <ICONS.Container
         size={size}
-        color={hexColorByIntention(containerStateIntention(state))}
+        color={hexColorByIntention(
+          containerStateIntention(state, container?.health),
+        )}
       />
     );
   },

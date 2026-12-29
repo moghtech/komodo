@@ -1,10 +1,10 @@
 import { useRead } from "@/lib/hooks";
 import { ConfirmModal, ConfirmModalProps } from "mogh_ui";
 
-export interface ConfirmModalWithDisableProps extends Omit<
+export type ConfirmModalWithDisableProps = Omit<
   ConfirmModalProps,
   "disableModal"
-> {}
+>;
 
 export default function ConfirmModalWithDisable({
   ...props

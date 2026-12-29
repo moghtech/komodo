@@ -58,7 +58,7 @@ fn args_parser(args: &str) -> anyhow::Result<JsonObject> {
   description = "Runs multiple Actions in parallel that match pattern.",
   request_body(content = BatchRunAction),
   responses(
-    (status = 200, description = "The batch execution updates", body = BatchExecutionResponse),
+    (status = 200, description = "The batch execution updates", body = [super::BatchExecutionResponseItem]),
   ),
 )]
 pub fn batch_run_action() {}

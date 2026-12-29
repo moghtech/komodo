@@ -1,11 +1,13 @@
+import { SearchPicker } from "mogh_ui";
 import { Types } from "komodo_client";
 import { PROCEDURE_EXECUTIONS } from "./executions";
 import { filterBySplit } from "mogh_ui";
 import { Button, ButtonProps, Combobox, ComboboxProps } from "@mantine/core";
 import { ChevronsUpDown } from "lucide-react";
 import { fmtUpperCamelcase } from "mogh_ui";
-import { ICONS } from "@/lib/icons";
 import { useSearchCombobox } from "mogh_ui";
+import { useUser } from "@/lib/hooks";
+import { stageExecutionTypes } from "@/lib/procedure";
 
 export interface ProcedureExecutionSelectorProps extends ComboboxProps {
   type: Types.Execution["type"];
@@ -23,17 +25,21 @@ export default function ProcedureExecutionSelector({
   targetProps,
   ...comboboxProps
 }: ProcedureExecutionSelectorProps) {
-  const executionTypes = Object.keys(PROCEDURE_EXECUTIONS).filter(
-    (c) => !["None"].includes(c),
+  // Not the ones Core refuses a non admin's save with (lib/procedure.ts).
+  const admin = !!useUser().data?.admin;
+  const executionTypes = stageExecutionTypes(
+    Object.keys(PROCEDURE_EXECUTIONS),
+    admin,
   );
 
-  const { search, setSearch, combobox } = useSearchCombobox();
+  const picker = useSearchCombobox();
+  const { search, combobox } = picker;
 
   const filtered = filterBySplit(executionTypes, search, (item) => item);
 
   return (
-    <Combobox
-      store={combobox}
+    <SearchPicker
+      picker={picker}
       width={300}
       position={position}
       onOptionSubmit={(type, props) => {
@@ -42,8 +48,8 @@ export default function ProcedureExecutionSelector({
         combobox.closeDropdown();
       }}
       {...comboboxProps}
-    >
-      <Combobox.Target>
+      empty={filtered.length === 0}
+      target={
         <Button
           justify="space-between"
           rightSection={<ChevronsUpDown size="1rem" />}
@@ -55,26 +61,14 @@ export default function ProcedureExecutionSelector({
         >
           {fmtUpperCamelcase(type)}
         </Button>
-      </Combobox.Target>
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" style={{ marginRight: 6 }} />}
-          placeholder="Search"
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {!search && <Combobox.Option value="None">None</Combobox.Option>}
-          {filtered.map((type) => (
-            <Combobox.Option key={type} value={type}>
-              {fmtUpperCamelcase(type)}
-            </Combobox.Option>
-          ))}
-          {filtered.length === 0 && (
-            <Combobox.Empty>No results.</Combobox.Empty>
-          )}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+    >
+      {!search && <Combobox.Option value="None">None</Combobox.Option>}
+      {filtered.map((type) => (
+        <Combobox.Option key={type} value={type}>
+          {fmtUpperCamelcase(type)}
+        </Combobox.Option>
+      ))}
+    </SearchPicker>
   );
 }

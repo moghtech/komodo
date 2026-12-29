@@ -9,13 +9,14 @@ use komodo_client::{
     read::ListBuildVersions,
   },
   entities::{
-    ResourceTarget,
+    ResourceTarget, Version,
+    build::Build,
     deployment::{
       Deployment, DeploymentConfig, DeploymentImage, DeploymentState,
       PartialDeploymentConfig,
     },
     stack::{
-      PartialStackConfig, Stack, StackConfig,
+      PartialStackConfig, Stack, StackConfig, StackInfo,
       StackRemoteFileContents, StackState,
     },
     sync::SyncDeployTarget,
@@ -25,14 +26,12 @@ use komodo_client::{
   },
 };
 use mogh_resolver::Resolve;
-use uuid::Uuid;
 
 use crate::{
   api::{
-    execute::{ExecuteArgs, ExecuteRequest},
+    execute::{ExecuteRequest, run_inline},
     read::ReadArgs,
   },
-  helpers::update::init_execution_update,
   state::{deployment_status_cache, stack_status_cache},
 };
 
@@ -83,54 +82,51 @@ pub async fn deploy_from_cache(
       })
       .collect::<HashMap<_, _>>();
 
+    // Only a dependency cycle leaves nothing ready to deploy
+    // (refused when building the cache), stop rather than loop.
+    if good_to_deploy.is_empty() {
+      log.push_str(&format!(
+        "\n{}: nothing left can deploy in round {}, the remaining ones wait on each other",
+        colored("ERROR", Color::Red),
+        bold(round)
+      ));
+      logs.push(Log::error("Sync Deploy", log));
+      return;
+    }
+
     // Deploy the ones ready for deployment
     let res = join_all(good_to_deploy.iter().map(
       |(target, reason)| async move {
-        let id = Uuid::new_v4();
-        let res = async {
-          match &target {
-            ResourceTarget::Deployment(name) => {
-              let req = ExecuteRequest::Deploy(Deploy {
+        let res = match &target {
+          ResourceTarget::Deployment(name) => {
+            run_inline(
+              Deploy {
                 deployment: name.to_string(),
                 stop_signal: None,
                 stop_time: None,
-              });
-
-              let update = init_execution_update(&req, user).await?;
-              let ExecuteRequest::Deploy(req) = req else {
-                unreachable!()
-              };
-              req
-                .resolve(&ExecuteArgs {
-                  user: user.to_owned(),
-                  update,
-                  task_id: id,
-                })
-                .await
-            }
-            ResourceTarget::Stack(name) => {
-              let req = ExecuteRequest::DeployStack(DeployStack {
+              },
+              ExecuteRequest::Deploy,
+              user,
+            )
+            .await
+          }
+          ResourceTarget::Stack(name) => {
+            run_inline(
+              DeployStack {
                 stack: name.to_string(),
                 services: Vec::new(),
                 stop_time: None,
-              });
-
-              let update = init_execution_update(&req, user).await?;
-              let ExecuteRequest::DeployStack(req) = req else {
-                unreachable!()
-              };
-              req
-                .resolve(&ExecuteArgs {
-                  user: user.to_owned(),
-                  update,
-                  task_id: id,
-                })
-                .await
-            }
-            _ => unreachable!(),
+                auto_pull: None,
+                force_recreate: None,
+                destroy_before_deploy: None,
+              },
+              ExecuteRequest::DeployStack,
+              user,
+            )
+            .await
           }
-        }
-        .await;
+          _ => unreachable!(),
+        };
         (target, reason, res)
       },
     ))
@@ -141,22 +137,35 @@ pub async fn deploy_from_cache(
     // Log results of deploy
     for (target, reason, res) in res {
       let (resource, name) = target.extract_variant_id();
-      if let Err(e) = res {
-        has_error = true;
-        log.push_str(&format!(
-          "\n{}: failed to deploy {resource} '{}' in round {} | {:#}",
-          colored("ERROR", Color::Red),
-          bold(name),
-          bold(round),
-          e.error
-        ));
-      } else {
-        log.push_str(&format!(
-          "\n{}: deployed {resource} '{}' in round {} with reason: {reason}",
-          muted("INFO"),
-          bold(name),
-          bold(round)
-        ));
+      match res {
+        Err(e) => {
+          has_error = true;
+          log.push_str(&format!(
+            "\n{}: failed to deploy {resource} '{}' in round {} | {e:#}",
+            colored("ERROR", Color::Red),
+            bold(name),
+            bold(round),
+          ));
+        }
+        // A finished execution with success = false is a failed deploy.
+        Ok(update) if !update.success => {
+          has_error = true;
+          log.push_str(&format!(
+            "\n{}: failed to deploy {resource} '{}' in round {} | see update {}",
+            colored("ERROR", Color::Red),
+            bold(name),
+            bold(round),
+            update.id
+          ));
+        }
+        Ok(_) => {
+          log.push_str(&format!(
+            "\n{}: deployed {resource} '{}' in round {} with reason: {reason}",
+            muted("INFO"),
+            bold(name),
+            bold(round)
+          ));
+        }
       }
     }
 
@@ -213,12 +222,58 @@ pub async fn get_updates_for_view(
 type ToDeployCacheInner =
   HashMap<ResourceTarget, Option<(String, Vec<ResourceTarget>)>>;
 
-/// Maps build ids to latest versions as string.
-type BuildVersionCache = HashMap<String, String>;
+/// Maps build ids to the Build and its latest version.
+type BuildVersionCache = HashMap<String, CachedBuild>;
+
+/// A Build attached to Deployments in the sync.
+struct CachedBuild {
+  build: Build,
+  /// The version of its latest successful build,
+  /// `None` when it was never built.
+  latest_version: Option<Version>,
+}
+
+impl CachedBuild {
+  async fn load(build_id: &str) -> anyhow::Result<CachedBuild> {
+    let build = crate::resource::get::<Build>(build_id)
+      .await
+      .context("failed to get build")?;
+    let latest_version = (ListBuildVersions {
+      build: build.id.clone(),
+      limit: Some(1),
+      ..Default::default()
+    })
+    .resolve(&ReadArgs {
+      user: sync_user().to_owned(),
+    })
+    .await
+    .map_err(|e| e.error)
+    .context("failed to get build versions")?
+    .pop()
+    .map(|version| version.version);
+    Ok(CachedBuild {
+      build,
+      latest_version,
+    })
+  }
+}
+
+/// The tag of a container / service image reference, as Docker shows
+/// it: `name:tag`, or `name:tag@sha256:...` for a Swarm service.
+/// `None` without a tag. (Docker shows the image id for a container
+/// whose tag was since moved to another image, which matches no tag.)
+fn image_reference_tag(image: &str) -> Option<&str> {
+  let image = image.split_once('@').map_or(image, |(name, _)| name);
+  // A ':' before the last '/' is a registry port.
+  let (_, tag) = image.rsplit_once(':')?;
+  (!tag.contains('/')).then_some(tag)
+}
 
 pub async fn build_deploy_cache(
   params: SyncDeployParams<'_>,
 ) -> anyhow::Result<ToDeployCache> {
+  check_after_cycles(params)?;
+
   let mut cache = ToDeployCacheInner::new();
   let mut build_version_cache = BuildVersionCache::new();
 
@@ -323,7 +378,9 @@ fn build_cache_for_deployment<'a>(
       .get_or_insert_default(&original.id)
       .await
       .curr;
-    let state = status.state;
+    // The lifecycle state ignores healthcheck results, so a running
+    // container failing its healthcheck only redeploys if its config changed.
+    let state = status.lifecycle_state;
 
     match state {
       DeploymentState::Unknown => {
@@ -346,6 +403,9 @@ fn build_cache_for_deployment<'a>(
         Deployment::validate_diff(&mut diff);
         // Needs to only check config fields that affect docker run
         let changed = diff.server_id.is_some()
+          || diff.swarm_id.is_some()
+          || diff.custom_name.is_some()
+          || diff.replicas.is_some()
           || diff.image.is_some()
           || diff.image_registry_account.is_some()
           || diff.skip_secret_interp.is_some()
@@ -389,61 +449,54 @@ fn build_cache_for_deployment<'a>(
     if let DeploymentImage::Build { build_id, version } =
       &original.config.image
     {
-      // check if version is none, ie use latest build
-      if !version.is_none() {
-        let deployed_version = status
-          .container
-          .as_ref()
-          .and_then(|c| c.image.as_ref()?.split(':').next_back())
-          .unwrap_or("0.0.0");
-        match build_version_cache.get(build_id) {
-          Some(version) if deployed_version != version => {
-            cache.insert(
-              target,
-              Some((
-                format!("build has new version: {version}"),
-                after,
-              )),
-            );
-            return Ok(());
-          }
-          // Build version is the same, still need to check 'after'
-          Some(_) => {}
-          None => {
-            let Some(version) = (ListBuildVersions {
-              build: build_id.to_string(),
-              limit: Some(1),
-              ..Default::default()
-            })
-            .resolve(&ReadArgs {
-              user: sync_user().to_owned(),
-            })
-            .await
-            .map_err(|e| e.error)
-            .context("failed to get build versions")?
-            .pop() else {
-              // The build has never been built.
-              // Skip deploy regardless of 'after' (it can't be deployed)
-              // Not sure how this would be reached on Running deployment...
-              cache.insert(target, None);
-              return Ok(());
-            };
-            let version = version.version.to_string();
-            build_version_cache
-              .insert(build_id.to_string(), version.clone());
-            if deployed_version != version {
-              // Same as 'Some' case out of the cache
-              cache.insert(
-                target,
-                Some((
-                  format!("build has new version: {version}"),
-                  after,
-                )),
-              );
-              return Ok(());
-            }
-          }
-        }
+      // A Swarm mode Deployment runs as a service, not a container.
+      let deployed_tag = status
+        .container
+        .as_ref()
+        .and_then(|container| container.image.as_deref())
+        .or_else(|| {
+          status
+            .service
+            .as_ref()
+            .and_then(|service| service.image.as_deref())
+        })
+        .and_then(image_reference_tag);
+      if !build_version_cache.contains_key(build_id) {
+        let build = CachedBuild::load(build_id).await?;
+        build_version_cache.insert(build_id.to_string(), build);
+      }
+      let build = &build_version_cache[build_id];
+      let (version, reason) = if !version.is_none() {
+        // Pinned to a specific build version.
+        // Only redeploy if the deployed tag differs from the pin.
+        (
+          *version,
+          format!(
+            "deployed version does not match pinned version: {version}"
+          ),
+        )
+      } else {
+        // Tracking the latest build version, redeploy
+        // if the build has a newer version than deployed.
+        let Some(latest_version) = build.latest_version else {
+          // The build has never been built.
+          // Skip deploy regardless of 'after' (it can't be deployed)
+          // Not sure how this would be reached on Running deployment...
+          cache.insert(target, None);
+          return Ok(());
+        };
+        (
+          latest_version,
+          format!("build has new version: {latest_version}"),
+        )
+      };
+      // The tag Deploy would run (the same one, with the
+      // image_tag postfix, or the commit / latest tags).
+      let expected_tag =
+        build.build.get_deployment_image_tag(version);
+      if deployed_tag != Some(expected_tag.as_str()) {
+        cache.insert(target, Some((reason, after)));
+        return Ok(());
       }
     };
 
@@ -511,7 +564,9 @@ fn build_cache_for_stack<'a>(
       .get_or_insert_default(&original.id)
       .await
       .curr;
-    let state = status.state;
+    // The lifecycle state ignores healthcheck results, so a running
+    // container failing its healthcheck only redeploys if its config changed.
+    let state = status.lifecycle_state;
 
     match state {
       StackState::Unknown => {
@@ -522,12 +577,19 @@ fn build_cache_for_stack<'a>(
       StackState::Running => {
         // Here can diff the changes, to see if they merit a redeploy.
 
-        // See if any remote contents don't match deployed contents
+        // See if any remote contents don't match deployed contents.
+        // The cached contents are stored encrypted: opened to compare.
+        let mut info = StackInfo {
+          deployed_contents: original.info.deployed_contents.clone(),
+          remote_contents: original.info.remote_contents.clone(),
+          ..Default::default()
+        };
+        crate::resource::contents::open_info::<Stack>(
+          &original.id,
+          &mut info,
+        );
         #[allow(clippy::single_match)]
-        match (
-          &original.info.deployed_contents,
-          &original.info.remote_contents,
-        ) {
+        match (&info.deployed_contents, &info.remote_contents) {
           (Some(deployed_contents), Some(remote_contents)) => {
             for StackRemoteFileContents {
               path,
@@ -578,6 +640,8 @@ fn build_cache_for_stack<'a>(
         Stack::validate_diff(&mut diff);
         // Needs to only check config fields that affect docker compose command
         let changed = diff.server_id.is_some()
+          || diff.swarm_id.is_some()
+          || diff.config_files.is_some()
           || diff.project_name.is_some()
           || diff.run_directory.is_some()
           || diff.file_paths.is_some()
@@ -633,130 +697,33 @@ fn build_cache_for_stack<'a>(
 async fn insert_target_using_after_list<'a>(
   target: ResourceTarget,
   after: Vec<ResourceTarget>,
-  SyncDeployParams {
-    deployments,
-    deployment_map,
-    stacks,
-    stack_map,
-  }: SyncDeployParams<'a>,
+  params: SyncDeployParams<'a>,
   cache: &'a mut ToDeployCacheInner,
   build_version_cache: &'a mut BuildVersionCache,
 ) -> anyhow::Result<()> {
   for parent in &after {
+    if !cache.contains_key(parent) {
+      // Recurse to add the parent to cache, then check it below.
+      // A parent not in the sync won't be deploying (cross-sync
+      // deploy dependencies are not currently supported).
+      if !build_cache_for(parent, params, cache, build_version_cache)
+        .await?
+      {
+        continue;
+      }
+    }
     match cache.get(parent) {
       Some(Some(_)) => {
-        // a parent will deploy
-        let (variant, name) = parent.extract_variant_id();
-        cache.insert(
-          target.to_owned(),
-          Some((
-            format!(
-              "{variant} parent dependency '{}' is deploying",
-              bold(name)
-            ),
-            after,
-          )),
-        );
+        let parent = parent.clone();
+        mark_deploying_after_parent(cache, target, &parent, after);
         return Ok(());
       }
       // The parent will not deploy, do nothing here.
       Some(None) => {}
       None => {
-        match parent {
-          ResourceTarget::Deployment(name) => {
-            let Some(parent_deployment) =
-              deployments.iter().find(|d| &d.name == name)
-            else {
-              // The parent is not in the sync, so won't be deploying
-              // Note that cross-sync deploy dependencies are not currently supported.
-              continue;
-            };
-            // Recurse to add the parent to cache, then check again.
-            build_cache_for_deployment(
-              parent_deployment,
-              SyncDeployParams {
-                deployments,
-                deployment_map,
-                stacks,
-                stack_map,
-              },
-              cache,
-              build_version_cache,
-            )
-            .await?;
-            match cache.get(parent) {
-              Some(Some(_)) => {
-                // Same as the 'Some' case above
-                let (variant, name) = parent.extract_variant_id();
-                cache.insert(
-                  target.to_owned(),
-                  Some((
-                    format!(
-                      "{variant} parent dependency '{}' is deploying",
-                      bold(name)
-                    ),
-                    after,
-                  )),
-                );
-                return Ok(());
-              }
-              // The parent will not deploy, do nothing here.
-              Some(None) => {}
-              None => {
-                return Err(anyhow!(
-                  "Did not find parent in cache after build recursion. This should not happen."
-                ));
-              }
-            }
-          }
-          ResourceTarget::Stack(name) => {
-            let Some(parent_stack) =
-              stacks.iter().find(|d| &d.name == name)
-            else {
-              // The parent is not in the sync, so won't be deploying
-              // Note that cross-sync deploy dependencies are not currently supported.
-              continue;
-            };
-            // Recurse to add the parent to cache, then check again.
-            build_cache_for_stack(
-              parent_stack,
-              SyncDeployParams {
-                deployments,
-                deployment_map,
-                stacks,
-                stack_map,
-              },
-              cache,
-              build_version_cache,
-            )
-            .await?;
-            match cache.get(parent) {
-              Some(Some(_)) => {
-                // Same as the 'Some' case above
-                let (variant, name) = parent.extract_variant_id();
-                cache.insert(
-                  target.to_owned(),
-                  Some((
-                    format!(
-                      "{variant} parent dependency '{}' is deploying",
-                      bold(name)
-                    ),
-                    after,
-                  )),
-                );
-                return Ok(());
-              }
-              // The parent will not deploy, do nothing here.
-              Some(None) => {}
-              None => {
-                return Err(anyhow!(
-                  "Did not find parent in cache after build recursion. This should not happen."
-                ));
-              }
-            }
-          }
-          _ => unreachable!(),
-        }
+        return Err(anyhow!(
+          "Did not find parent in cache after build recursion. This should not happen."
+        ));
       }
     }
   }
@@ -764,6 +731,177 @@ async fn insert_target_using_after_list<'a>(
   // If it has reached here, its not deploying
   cache.insert(target, None);
   Ok(())
+}
+
+/// Adds the `parent` Deployment / Stack of the sync to the cache.
+/// Returns false when the sync doesn't declare it.
+async fn build_cache_for<'a>(
+  parent: &ResourceTarget,
+  params: SyncDeployParams<'a>,
+  cache: &'a mut ToDeployCacheInner,
+  build_version_cache: &'a mut BuildVersionCache,
+) -> anyhow::Result<bool> {
+  match parent {
+    ResourceTarget::Deployment(name) => {
+      let Some(parent) =
+        params.deployments.iter().find(|d| &d.name == name)
+      else {
+        return Ok(false);
+      };
+      build_cache_for_deployment(
+        parent,
+        params,
+        cache,
+        build_version_cache,
+      )
+      .await?;
+    }
+    ResourceTarget::Stack(name) => {
+      let Some(parent) =
+        params.stacks.iter().find(|s| &s.name == name)
+      else {
+        return Ok(false);
+      };
+      build_cache_for_stack(
+        parent,
+        params,
+        cache,
+        build_version_cache,
+      )
+      .await?;
+    }
+    _ => unreachable!(),
+  }
+  Ok(true)
+}
+
+/// Marks `target` as deploying, because its `parent`
+/// dependency is deploying.
+fn mark_deploying_after_parent(
+  cache: &mut ToDeployCacheInner,
+  target: ResourceTarget,
+  parent: &ResourceTarget,
+  after: Vec<ResourceTarget>,
+) {
+  let (variant, name) = parent.extract_variant_id();
+  cache.insert(
+    target,
+    Some((
+      format!(
+        "{variant} parent dependency '{}' is deploying",
+        bold(name)
+      ),
+      after,
+    )),
+  );
+}
+
+/// Refuses `after` dependencies which form a cycle (including a
+/// resource listed in its own `after`): no deploy order satisfies
+/// them, and building the deploy cache would recurse forever.
+/// Only resources with `deploy = true` walk their `after` list.
+fn check_after_cycles(
+  SyncDeployParams {
+    deployments,
+    deployment_map,
+    stacks,
+    stack_map,
+  }: SyncDeployParams<'_>,
+) -> anyhow::Result<()> {
+  let mut graph =
+    HashMap::<ResourceTarget, Vec<ResourceTarget>>::new();
+  for deployment in deployments.iter().filter(|d| d.deploy) {
+    graph.insert(
+      ResourceTarget::Deployment(deployment.name.clone()),
+      get_after_as_resource_targets(
+        &deployment.name,
+        &deployment.after,
+        deployment_map,
+        deployments,
+        stack_map,
+        stacks,
+      )?,
+    );
+  }
+  for stack in stacks.iter().filter(|s| s.deploy) {
+    graph.insert(
+      ResourceTarget::Stack(stack.name.clone()),
+      get_after_as_resource_targets(
+        &stack.name,
+        &stack.after,
+        deployment_map,
+        deployments,
+        stack_map,
+        stacks,
+      )?,
+    );
+  }
+  match find_cycle(&graph) {
+    Some(cycle) => Err(anyhow!(
+      "The 'after' dependencies form a cycle, which no deploy order satisfies: {}",
+      cycle
+        .iter()
+        .map(|target| {
+          let (variant, name) = target.extract_variant_id();
+          format!("{variant} '{name}'")
+        })
+        .collect::<Vec<_>>()
+        .join(" -> ")
+    )),
+    None => Ok(()),
+  }
+}
+
+/// A cycle in the graph, as the path which closes it
+/// (the first node repeated at the end), if there is one.
+fn find_cycle(
+  graph: &HashMap<ResourceTarget, Vec<ResourceTarget>>,
+) -> Option<Vec<ResourceTarget>> {
+  #[derive(Clone, Copy, PartialEq)]
+  enum Mark {
+    Visiting,
+    Done,
+  }
+  let mut marks = HashMap::<&ResourceTarget, Mark>::new();
+  for start in graph.keys() {
+    if marks.contains_key(start) {
+      continue;
+    }
+    // Depth first, iterative: (node, index of its next edge).
+    let mut path = vec![(start, 0)];
+    marks.insert(start, Mark::Visiting);
+    while let Some((node, next_edge)) = path.last_mut() {
+      let edges = graph.get(*node).map(Vec::as_slice).unwrap_or(&[]);
+      let Some(next) = edges.get(*next_edge) else {
+        marks.insert(*node, Mark::Done);
+        path.pop();
+        continue;
+      };
+      *next_edge += 1;
+      match marks.get(next) {
+        Some(Mark::Done) => {}
+        Some(Mark::Visiting) => {
+          // `next` is on the path: the cycle runs from it to here.
+          let from = path.iter().position(|(n, _)| *n == next)?;
+          let mut cycle = path[from..]
+            .iter()
+            .map(|(n, _)| (*n).clone())
+            .collect::<Vec<_>>();
+          cycle.push(next.clone());
+          return Some(cycle);
+        }
+        None => {
+          // A target outside the sync has no edges, it ends here.
+          let Some((next, _)) = graph.get_key_value(next) else {
+            continue;
+          };
+          marks.insert(next, Mark::Visiting);
+          path.push((next, 0));
+        }
+      }
+    }
+  }
+  None
 }
 
 fn get_after_as_resource_targets(
@@ -783,7 +921,7 @@ fn get_after_as_resource_targets(
       None => {
         if deployments
           .iter()
-          .any(|deployment| deployment.name.as_str() == resource_name)
+          .any(|deployment| deployment.name.as_str() == name)
         {
           Ok(ResourceTarget::Deployment(name.clone()))
         } else {
@@ -792,7 +930,7 @@ fn get_after_as_resource_targets(
             None => {
               if stacks
                 .iter()
-                .any(|stack| stack.name.as_str() == resource_name)
+                .any(|stack| stack.name.as_str() == name)
               {
                 Ok(ResourceTarget::Stack(name.clone()))
               } else {
@@ -804,4 +942,89 @@ fn get_after_as_resource_targets(
       }
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn graph(
+    edges: &[(&str, &[&str])],
+  ) -> HashMap<ResourceTarget, Vec<ResourceTarget>> {
+    edges
+      .iter()
+      .map(|(node, after)| {
+        (
+          ResourceTarget::Deployment(node.to_string()),
+          after
+            .iter()
+            .map(|a| ResourceTarget::Deployment(a.to_string()))
+            .collect(),
+        )
+      })
+      .collect()
+  }
+
+  fn names(cycle: Vec<ResourceTarget>) -> Vec<String> {
+    cycle
+      .into_iter()
+      .map(|t| t.extract_variant_id().1.to_string())
+      .collect()
+  }
+
+  #[test]
+  fn reads_the_tag_of_deployed_images() {
+    assert_eq!(image_reference_tag("app:1.2.3"), Some("1.2.3"));
+    assert_eq!(
+      image_reference_tag("ghcr.io/org/app:1.2.3-dev"),
+      Some("1.2.3-dev")
+    );
+    assert_eq!(
+      image_reference_tag("registry:5000/org/app:latest"),
+      Some("latest")
+    );
+    // Swarm service images carry the digest.
+    assert_eq!(
+      image_reference_tag("org/app:1.2.3@sha256:0123abcd"),
+      Some("1.2.3")
+    );
+    // No tag.
+    assert_eq!(image_reference_tag("registry:5000/org/app"), None);
+    assert_eq!(image_reference_tag("org/app@sha256:0123abcd"), None);
+    assert_eq!(image_reference_tag("app"), None);
+  }
+
+  #[test]
+  fn finds_after_cycles() {
+    // No cycle: a chain, a diamond, and a target outside the sync.
+    assert!(
+      find_cycle(&graph(&[
+        ("a", &["b"]),
+        ("b", &["c", "d"]),
+        ("c", &["d"]),
+        ("d", &["outside"]),
+      ]))
+      .is_none()
+    );
+    // Self reference.
+    assert_eq!(
+      names(find_cycle(&graph(&[("a", &["a"])])).unwrap()),
+      ["a", "a"]
+    );
+    // Two and three long, behind a node which isn't in the cycle.
+    let cycle = names(
+      find_cycle(&graph(&[("a", &["b"]), ("b", &["a"])])).unwrap(),
+    );
+    assert!(cycle == ["a", "b", "a"] || cycle == ["b", "a", "b"]);
+    let cycle = find_cycle(&graph(&[
+      ("x", &["a"]),
+      ("a", &["b"]),
+      ("b", &["c"]),
+      ("c", &["a"]),
+    ]))
+    .unwrap();
+    assert_eq!(cycle.len(), 4);
+    assert_eq!(cycle.first(), cycle.last());
+    assert!(!names(cycle).contains(&String::from("x")));
+  }
 }

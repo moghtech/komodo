@@ -12,13 +12,20 @@ use crate::deserializers::{
 };
 
 use super::{
-  I64, ResourceTarget,
+  I64, ResourceTarget, default_branch, default_git_https,
+  default_git_provider, default_webhook_enabled,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
 #[typeshare]
 pub type ResourceSyncListItem =
   ResourceListItem<ResourceSyncListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ResourceSyncListItemSchema, "ResourceSyncListItem", ResourceSyncListItem,
+  deps: [ResourceSyncListItemInfo]
+);
 
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,10 +92,9 @@ pub enum ResourceSyncState {
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = ResourceSync)]
-pub struct ResourceSyncSchema(
-  #[schema(inline)] pub Resource<ResourceSyncConfig, ResourceSyncInfo>,
+super::resource::alias_schema!(
+  ResourceSyncSchema, "ResourceSync", ResourceSync,
+  deps: [ResourceSyncConfig, ResourceSyncInfo]
 );
 
 #[typeshare]
@@ -128,10 +134,16 @@ pub struct ResourceSyncInfo {
   /// The commit message which produced these pending updates.
   pub pending_message: Option<String>,
 
-  /// The current sync files
+  /// The current sync files.
+  /// Returned as is with Write on the Sync, masked with only the
+  /// Inspect permission, empty without either (see
+  /// [GetResourceSync][crate::api::read::GetResourceSync]).
   #[serde(default)]
   pub remote_contents: Vec<SyncFileContents>,
-  /// Any read errors in files by path
+  /// Any read errors in files by path.
+  /// Returned as is with Write on the Sync, masked with only the
+  /// Inspect permission, empty without either (see
+  /// [GetResourceSync][crate::api::read::GetResourceSync]).
   #[serde(default)]
   pub remote_errors: Vec<SyncFileContents>,
 }
@@ -197,6 +209,8 @@ pub type _PartialResourceSyncConfig = PartialResourceSyncConfig;
 #[partial(skip_serializing_none, from, diff)]
 pub struct ResourceSyncConfig {
   /// Choose a Komodo Repo (Resource) to source the sync files.
+  /// The sync then follows wherever the Repo points, so Write on
+  /// the Repo is equivalent to Write on this sync (and so to Admin).
   #[serde(default)]
   #[builder(default)]
   pub linked_repo: String,
@@ -259,10 +273,11 @@ pub struct ResourceSyncConfig {
   pub files_on_host: bool,
 
   /// The path of the resource file(s) to sync.
-  ///  - If Files on Host, this is relative to the configured `sync_directory` in core config.
+  ///  - If Files on Host, this is relative to the directory of the Sync, `<sync_directory>/<sync name>` (default `/syncs/<sync name>`).
   ///  - If Git Repo based, this is relative to the root of the repo.
   /// Can be a specific file, or a directory containing multiple files / folders.
-  /// See [https://komo.do/docs/sync-resources](https://komo.do/docs/sync-resources) for more information.
+  /// Required for both: without a path nothing is read, which is a file error.
+  /// See [https://komo.do/docs/automate/sync-resources](https://komo.do/docs/automate/sync-resources) for more information.
   #[serde(default, deserialize_with = "string_list_deserializer")]
   #[partial_attr(serde(
     default,
@@ -285,6 +300,18 @@ pub struct ResourceSyncConfig {
   #[serde(default)]
   #[builder(default)]
   pub delete: bool,
+
+  /// Lets a `delete` / `managed` sync whose files declare nothing it
+  /// manages (no resources, nor Variables / User Groups when it
+  /// includes those) run its delete pass anyway, deleting every
+  /// resource, Variable and User Group it includes. Without it such a
+  /// run refuses the delete pass, and the pending view shows why: an
+  /// empty file, a file renamed or moved away from the resource path,
+  /// or an empty directory reads as nothing declared.
+  /// Default: false
+  #[serde(default)]
+  #[builder(default)]
+  pub allow_empty_delete: bool,
 
   /// Whether sync should include resources.
   /// Default: true
@@ -321,6 +348,10 @@ pub struct ResourceSyncConfig {
   pub pending_alert: bool,
 
   /// Manage the file contents in the UI.
+  ///
+  /// Returned as is to users with Write on the Sync, masked for
+  /// everyone else (the secrets Komodo knows, and the ones the file
+  /// declares, shown as `##############`).
   #[serde(default, deserialize_with = "file_contents_deserializer")]
   #[partial_attr(serde(
     default,
@@ -345,22 +376,6 @@ impl ResourceSyncConfig {
       .count()
       == 0
   }
-}
-
-fn default_git_provider() -> String {
-  String::from("github.com")
-}
-
-fn default_git_https() -> bool {
-  true
-}
-
-fn default_branch() -> String {
-  String::from("main")
-}
-
-fn default_webhook_enabled() -> bool {
-  true
 }
 
 fn default_include_resources() -> bool {
@@ -390,6 +405,7 @@ impl Default for ResourceSyncConfig {
       include_variables: Default::default(),
       include_user_groups: Default::default(),
       delete: Default::default(),
+      allow_empty_delete: Default::default(),
       webhook_enabled: default_webhook_enabled(),
       webhook_secret: Default::default(),
       pending_alert: default_pending_alert(),
@@ -432,6 +448,12 @@ pub struct ResourceSyncActionState {
 #[typeshare]
 pub type ResourceSyncQuery =
   ResourceQuery<ResourceSyncQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ResourceSyncQuerySchema, "ResourceSyncQuery", ResourceSyncQuery,
+  deps: [ResourceSyncQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

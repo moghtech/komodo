@@ -1,6 +1,7 @@
 import { ReactNode } from "react";
 import { useServerDockerSearch } from ".";
 import { useDockerSelectionState, useRead } from "@/lib/hooks";
+import { dockerSelectKey } from "@/lib/docker-selection";
 import DockerBatchExecutions from "@/components/docker/batch-executions";
 import { filterBySplit } from "mogh_ui";
 import { fmtSizeBytes, Section } from "mogh_ui";
@@ -18,10 +19,14 @@ export default function ServerImages({
   titleOther: ReactNode;
 }) {
   const [search, setSearch] = useServerDockerSearch();
-  const selectionState = useDockerSelectionState("Image");
   const images =
     useRead("ListImages", { server: id }, { refetchInterval: 10_000 }).data ??
     [];
+  // This Server's rows only (lib/docker-selection.ts).
+  const selectionState = useDockerSelectionState(
+    "Image",
+    images.map(({ name }) => dockerSelectKey(id, name)),
+  );
 
   const allInUse = images.every((image) => image.in_use);
 
@@ -29,12 +34,9 @@ export default function ServerImages({
 
   return (
     <Section titleOther={titleOther}>
-      <Group justify="space-between">
-        <Group>
-          <DockerBatchExecutions type="Image" />
-          {!allInUse && <Prune serverId={id} type="Images" />}
-        </Group>
-
+      <Group>
+        <DockerBatchExecutions type="Image" />
+        {!allInUse && <Prune serverId={id} type="Images" />}
         <SearchInput value={search} onSearch={setSearch} />
       </Group>
 
@@ -43,7 +45,7 @@ export default function ServerImages({
         tableKey="server-images"
         data={filtered}
         selectOptions={{
-          selectKey: ({ name }) => `${id} ${name}`,
+          selectKey: ({ name }) => dockerSelectKey(id, name),
           state: selectionState,
         }}
         columns={[

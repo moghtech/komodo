@@ -104,7 +104,12 @@ impl<T: CastBytes> Decode<Option<T>> for EncodedResponse<T> {
           "Decoded error message over Core-Periphery communication channel",
         ))
       }
-      _ => Ok(None),
+      2 => Ok(None),
+      // A mis-framed message must fail fast, rather than
+      // silently being treated as still pending.
+      other => Err(anyhow::anyhow!(
+        "Invalid response tag byte {other}, expected 0 (Ok), 1 (Err) or 2 (Pending)"
+      )),
     }
   }
 }
@@ -125,5 +130,23 @@ impl<T> From<Response<T>> for AnyhowResult<Option<T>> {
       Response::Err(e) => Err(e),
       Response::Pending => Ok(None),
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn unknown_response_tag_is_an_error() {
+    let ok: AnyhowResult<Option<Vec<u8>>> =
+      EncodedResponse::from_vec(vec![1, 2, 0]).decode();
+    assert_eq!(ok.unwrap(), Some(vec![1, 2]));
+    let pending: AnyhowResult<Option<Vec<u8>>> =
+      EncodedResponse::from_vec(vec![2]).decode();
+    assert!(pending.unwrap().is_none());
+    let bad: AnyhowResult<Option<Vec<u8>>> =
+      EncodedResponse::from_vec(b"{}".to_vec()).decode();
+    assert!(bad.is_err());
   }
 }

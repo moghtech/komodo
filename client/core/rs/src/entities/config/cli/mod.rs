@@ -6,7 +6,7 @@ use crate::{
   deserializers::string_list_deserializer,
   entities::{
     config::{DatabaseConfig, empty_or_redacted},
-    logger::{LogConfig, LogLevel, StdioLogMode},
+    logger::{self, LogConfig, LogLevel, StdioLogMode},
   },
 };
 
@@ -27,7 +27,8 @@ pub struct Env {
   /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
   #[serde(
     default = "default_config_paths",
-    alias = "komodo_cli_config_path"
+    alias = "komodo_cli_config_path",
+    deserialize_with = "super::env_list"
   )]
   pub komodo_cli_config_paths: Vec<PathBuf>,
   /// If specifying folders, use this to narrow down which
@@ -38,7 +39,8 @@ pub struct Env {
   /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
   #[serde(
     default = "default_config_keywords",
-    alias = "komodo_cli_config_keyword"
+    alias = "komodo_cli_config_keyword",
+    deserialize_with = "super::env_list"
   )]
   pub komodo_cli_config_keywords: Vec<String>,
   /// Will merge nested config object (eg. database) across multiple
@@ -56,7 +58,8 @@ pub struct Env {
   /// Extra logs during cli config load.
   #[serde(default)]
   pub komodo_cli_debug_startup: bool,
-  // Override `default_profile`.
+  /// Override `default_profile`: the profile used when `-p` isn't
+  /// given.
   pub komodo_cli_default_profile: Option<String>,
   /// Override `host` and `KOMODO_HOST`.
   pub komodo_cli_host: Option<String>,
@@ -64,6 +67,12 @@ pub struct Env {
   pub komodo_cli_key: Option<String>,
   /// Override `cli_secret`
   pub komodo_cli_secret: Option<String>,
+  /// Override `cli_secret` from file
+  pub komodo_cli_secret_file: Option<PathBuf>,
+  /// Override `cli_signing_key`
+  pub komodo_cli_signing_key: Option<String>,
+  /// Override `cli_signing_key` from file
+  pub komodo_cli_signing_key_file: Option<PathBuf>,
   /// Override `table_borders`
   pub komodo_cli_table_borders: Option<CliTableBorders>,
   /// Override `backups_folder`
@@ -74,6 +83,8 @@ pub struct Env {
   /// Override `database_target_uri`
   #[serde(alias = "komodo_cli_database_copy_uri")]
   pub komodo_cli_database_target_uri: Option<String>,
+  /// Override `database_target_uri` from file
+  pub komodo_cli_database_target_uri_file: Option<PathBuf>,
   /// Override `database_target_address`
   #[serde(alias = "komodo_cli_database_copy_address")]
   pub komodo_cli_database_target_address: Option<String>,
@@ -83,6 +94,8 @@ pub struct Env {
   /// Override `database_target_password`
   #[serde(alias = "komodo_cli_database_copy_password")]
   pub komodo_cli_database_target_password: Option<String>,
+  /// Override `database_target_password` from file
+  pub komodo_cli_database_target_password_file: Option<PathBuf>,
   /// Override `database_target_db_name`
   #[serde(alias = "komodo_cli_database_copy_db_name")]
   pub komodo_cli_database_target_db_name: Option<String>,
@@ -104,8 +117,6 @@ pub struct Env {
   pub komodo_cli_logging_opentelemetry_service_name: Option<String>,
   /// Override `logging.opentelemetry_scope_name`
   pub komodo_cli_logging_opentelemetry_scope_name: Option<String>,
-  /// Override `pretty_startup_config`
-  pub komodo_cli_pretty_startup_config: Option<bool>,
 
   // ================
   // Same as Core env
@@ -138,6 +149,51 @@ pub struct Env {
   /// Override `database.db_name`
   #[serde(alias = "komodo_mongo_db_name")]
   pub komodo_database_db_name: Option<String>,
+}
+
+impl Env {
+  /// The old names of variables, kept working for older installs,
+  /// as `(current, old)`. Core and km share the database ones: Core
+  /// runs `km database backup` with its own environment. See
+  /// [super::drop_shadowed_env_aliases].
+  pub const ALIASES: &[(&str, &str)] = &[
+    ("komodo_cli_config_paths", "komodo_cli_config_path"),
+    ("komodo_cli_config_keywords", "komodo_cli_config_keyword"),
+    (
+      "komodo_cli_database_target_uri",
+      "komodo_cli_database_copy_uri",
+    ),
+    (
+      "komodo_cli_database_target_address",
+      "komodo_cli_database_copy_address",
+    ),
+    (
+      "komodo_cli_database_target_username",
+      "komodo_cli_database_copy_username",
+    ),
+    (
+      "komodo_cli_database_target_password",
+      "komodo_cli_database_copy_password",
+    ),
+    (
+      "komodo_cli_database_target_db_name",
+      "komodo_cli_database_copy_db_name",
+    ),
+    ("komodo_database_uri", "komodo_mongo_uri"),
+    ("komodo_database_uri_file", "komodo_mongo_uri_file"),
+    ("komodo_database_address", "komodo_mongo_address"),
+    ("komodo_database_username", "komodo_mongo_username"),
+    (
+      "komodo_database_username_file",
+      "komodo_mongo_username_file",
+    ),
+    ("komodo_database_password", "komodo_mongo_password"),
+    (
+      "komodo_database_password_file",
+      "komodo_mongo_password_file",
+    ),
+    ("komodo_database_db_name", "komodo_mongo_db_name"),
+  ];
 }
 
 fn default_config_paths() -> Vec<PathBuf> {
@@ -197,6 +253,20 @@ pub struct CliConfig {
   /// The api secret for the CLI to use
   #[serde(alias = "secret", skip_serializing_if = "Option::is_none")]
   pub cli_secret: Option<String>,
+  /// The private key of a signing key for the CLI to use instead of
+  /// an api key (the `private_key` of `km create signing-key` or the
+  /// profile page, pkcs8 pem or base64 der), or `file:/path/to/key`.
+  /// Every request is signed with it and the post-quantum (ML-DSA-65)
+  /// key derived from it, which enrolls the key at Core with its
+  /// first request (see Core's
+  /// `signed_request_post_quantum_signatures`); the key is never
+  /// sent. When set, it is used over `cli_key` / `cli_secret`, unless
+  /// `km x --key` names an api key. (alias: `signing_key`)
+  #[serde(
+    alias = "signing_key",
+    skip_serializing_if = "Option::is_none"
+  )]
+  pub cli_signing_key: Option<String>,
   /// The format for the tables.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub table_borders: Option<CliTableBorders>,
@@ -213,8 +283,12 @@ pub struct CliConfig {
   /// or 0 to disable backup pruning.
   /// Default: `14`
   ///
-  /// After every backup, the CLI will prune the oldest backups
-  /// if there are more backups than `max_backups`
+  /// After every backup, a failed one too, the CLI prunes the
+  /// backups folder: it keeps the newest `max_backups` complete
+  /// backups, and the newest `max_backups` failed ones (which never
+  /// push a complete one out). A backup made before v2.4 (neither
+  /// `STARTED` nor `COMPLETE` in its folder) goes only once
+  /// `max_backups` complete backups are newer.
   #[serde(default = "default_max_backups")]
   pub max_backups: u16,
   // Same as Core
@@ -281,6 +355,7 @@ impl Default for CliConfig {
       config_aliases: Default::default(),
       cli_key: Default::default(),
       cli_secret: Default::default(),
+      cli_signing_key: Default::default(),
       cli_logging: default_log_config(),
       table_borders: Default::default(),
       backups_folder: default_backups_folder(),
@@ -307,7 +382,15 @@ impl CliConfig {
         .cli_secret
         .as_ref()
         .map(|cli_secret| empty_or_redacted(cli_secret)),
-      cli_logging: self.cli_logging.clone(),
+      // A key file is named, the key itself never shown.
+      cli_signing_key: self.cli_signing_key.as_ref().map(|key| {
+        if key.trim().starts_with("file:") {
+          key.clone()
+        } else {
+          empty_or_redacted(key)
+        }
+      }),
+      cli_logging: logger::sanitized(&self.cli_logging),
       table_borders: self.table_borders,
       backups_folder: self.backups_folder.clone(),
       max_backups: self.max_backups,
@@ -336,4 +419,85 @@ pub enum CliTableBorders {
   Inside,
   /// All borders
   All,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn env(vars: &[(&str, &str)]) -> Result<Env, envy::Error> {
+    envy::from_iter(
+      vars
+        .iter()
+        .map(|(var, value)| (var.to_string(), value.to_string())),
+    )
+  }
+
+  /// Each listed alias is one of the field (both set fail as a
+  /// duplicate field), and the current name wins.
+  #[test]
+  fn env_aliases_give_way_to_the_current_name() {
+    for (current, old) in Env::ALIASES {
+      let vars = [
+        (current.to_uppercase(), String::from("current")),
+        (old.to_uppercase(), String::from("old")),
+      ];
+      let e = envy::from_iter::<_, Env>(vars.clone()).unwrap_err();
+      assert!(
+        e.to_string().contains("duplicate field"),
+        "{current} | {old} | {e}"
+      );
+      let (vars, dropped) =
+        super::super::drop_shadowed_env_aliases(vars, Env::ALIASES);
+      assert_eq!(
+        dropped,
+        [super::super::ShadowedEnvAlias {
+          current: current.to_uppercase(),
+          old: old.to_uppercase()
+        }]
+      );
+      envy::from_iter::<_, Env>(vars).unwrap();
+    }
+    // The old name alone still works.
+    let old = env(&[("KOMODO_MONGO_PASSWORD", "pw")]).unwrap();
+    assert_eq!(old.komodo_database_password.as_deref(), Some("pw"));
+  }
+
+  #[test]
+  fn sanitized_config_redacts_the_otlp_credentials() {
+    let config = CliConfig {
+      cli_logging: LogConfig {
+        otlp_endpoint: String::from(
+          "https://123456:hunter2@otlp-gateway.grafana.net/otlp",
+        ),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let sanitized = config.sanitized();
+    assert!(!format!("{sanitized:?}").contains("hunter2"));
+    assert!(
+      sanitized
+        .cli_logging
+        .otlp_endpoint
+        .ends_with("@otlp-gateway.grafana.net/otlp")
+    );
+  }
+
+  #[test]
+  fn env_lists_are_trimmed() {
+    let env = env(&[
+      ("KOMODO_CLI_CONFIG_PATHS", "/a, /b ,"),
+      ("KOMODO_CLI_CONFIG_KEYWORDS", " *komodo.cli*.* , other"),
+    ])
+    .unwrap();
+    assert_eq!(
+      env.komodo_cli_config_paths,
+      [PathBuf::from("/a"), PathBuf::from("/b")]
+    );
+    assert_eq!(
+      env.komodo_cli_config_keywords,
+      ["*komodo.cli*.*", "other"]
+    );
+  }
 }

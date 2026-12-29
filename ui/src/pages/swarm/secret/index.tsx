@@ -13,20 +13,20 @@ export default function SwarmSecret() {
     id: string;
     secret: string;
   };
-  const _secret = decodeURIComponent(__secret);
+  // React Router decodes params: decoding again threw on a "%".
+  const _secret = __secret;
   const swarm = useSwarm(swarmId);
-  const inUse = useRead("ListSwarmSecrets", { swarm: swarmId }).data?.find(
-    (secret) => secret.ID === _secret || secret.Name === _secret,
-  )?.InUse;
+  // The list only needs Read on the Swarm, Inspect is for the Inspect tab.
   const {
-    data: secret,
+    data: secrets,
     isPending,
     isError,
-  } = useRead("InspectSwarmSecret", {
-    swarm: swarmId,
-    secret: _secret,
-  });
-  useSetTitle(`${swarm?.name} | Secret | ${secret?.Spec?.Name ?? "Unknown"}`);
+  } = useRead("ListSwarmSecrets", { swarm: swarmId });
+  const secret = secrets?.find(
+    (secret) => secret.ID === _secret || secret.Name === _secret,
+  );
+  const inUse = secret?.InUse;
+  useSetTitle(`${swarm?.name} | Secret | ${secret?.Name ?? "Unknown"}`);
 
   const intent = inUse ? "Good" : "Critical";
 
@@ -35,17 +35,17 @@ export default function SwarmSecret() {
       isPending={isPending}
       error={
         isError
-          ? "Failed to inspect swarm secret."
+          ? "Failed to list swarm secrets."
           : !secret
             ? `No swarm secret found with given name: ${_secret}`
             : undefined
       }
     >
       <ResourceSubPage
-        entityTypeName="Swarm Config"
+        entityTypeName="Swarm Secret"
         parentType="Swarm"
         parentId={swarmId}
-        name={secret?.Spec?.Name}
+        name={secret?.Name}
         icon={ICONS.SwarmSecret}
         intent={intent}
         state={
@@ -61,7 +61,7 @@ export default function SwarmSecret() {
               swarmId={swarmId}
               type="Secret"
               resourceId={secret.ID}
-              resourceName={secret.Spec?.Name}
+              resourceName={secret.Name}
               disabled={inUse}
             />
           )

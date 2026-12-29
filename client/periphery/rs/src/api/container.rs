@@ -1,10 +1,7 @@
 use komodo_client::entities::{
   SearchCombinator, TerminationSignal,
   deployment::Deployment,
-  docker::{
-    container::{Container, ContainerStats},
-    stats::FullContainerStats,
-  },
+  docker::container::{Container, ContainerStats},
   update::Log,
 };
 use mogh_resolver::Resolve;
@@ -65,24 +62,6 @@ pub struct GetContainerStats {
 
 //
 
-#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
-#[response(Vec<ContainerStats>)]
-#[error(anyhow::Error)]
-pub struct GetContainerStatsList {}
-
-//
-
-//
-
-#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
-#[response(FullContainerStats)]
-#[error(anyhow::Error)]
-pub struct GetFullContainerStats {
-  pub name: String,
-}
-
-//
-
 // =======
 // ACTIONS
 // =======
@@ -101,6 +80,11 @@ pub struct RunContainer {
   /// Propogate any secret replacers from core interpolation.
   #[serde(default)]
   pub replacers: Vec<(String, String)>,
+  /// Stop before touching the running container when the image pull
+  /// fails, instead of running the image already on the host.
+  /// For auto updates, which only deploy to get a newer image.
+  #[serde(default)]
+  pub require_pull: bool,
 }
 
 //

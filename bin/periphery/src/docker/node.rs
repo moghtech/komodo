@@ -4,6 +4,7 @@ use komodo_client::entities::docker::node::*;
 
 use super::{
   DockerClient, convert_platform, convert_resource_object,
+  url_path_name,
 };
 
 impl DockerClient {
@@ -37,7 +38,7 @@ impl DockerClient {
   ) -> anyhow::Result<SwarmNode> {
     self
       .docker
-      .inspect_node(node_name)
+      .inspect_node(url_path_name("node", node_name)?)
       .await
       .map(convert_node)
       .with_context(|| {

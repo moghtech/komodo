@@ -25,9 +25,10 @@ pub struct Variable {
   /// If marked as secret, the variable value will be hidden in updates / logs.
   /// Additionally the value will not be served in read requests by non admin users.
   ///
-  /// Note that the value is NOT encrypted in the database, and will likely show up in database logs.
-  /// The security of these variables comes down to the security
-  /// of the database (system level encryption, network isolation, etc.)
+  /// The value of a secret variable is encrypted on the database with
+  /// Core's encryption key (see `encryption_key` in the Core config),
+  /// so database backups hold it as ciphertext. The value of a plain
+  /// variable is stored as it is.
   #[serde(default)]
   pub is_secret: bool,
 }

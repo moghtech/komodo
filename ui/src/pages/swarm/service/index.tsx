@@ -14,7 +14,8 @@ export default function SwarmService() {
     id: string;
     service: string;
   };
-  const _service = decodeURIComponent(__service);
+  // React Router decodes params: decoding again threw on a "%".
+  const _service = __service;
   const swarm = useSwarm(swarmId);
   const {
     data: services,

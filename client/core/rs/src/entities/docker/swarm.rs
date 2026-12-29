@@ -47,6 +47,10 @@ pub struct SwarmInspectInfo {
   #[serde(rename = "SubnetSize")]
   pub subnet_size: Option<u32>,
 
+  /// The tokens to join the swarm as a worker or a manager. Komodo
+  /// returns them ([InspectSwarm][crate::api::read::InspectSwarm])
+  /// only to admins and users with Write on the Swarm: null for
+  /// everyone else.
   #[serde(rename = "JoinTokens")]
   pub join_tokens: Option<JoinTokens>,
 }

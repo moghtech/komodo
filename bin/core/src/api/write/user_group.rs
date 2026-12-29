@@ -1,4 +1,7 @@
-use std::{collections::HashMap, str::FromStr};
+use std::{
+  collections::{HashMap, HashSet},
+  str::FromStr,
+};
 
 use anyhow::{Context, anyhow};
 use database::mungos::{
@@ -8,13 +11,22 @@ use database::mungos::{
 };
 use komodo_client::{
   api::write::*,
-  entities::{komodo_timestamp, user_group::UserGroup},
+  entities::{komodo_timestamp, user::User, user_group::UserGroup},
 };
 use mogh_error::AddStatusCodeError;
 use mogh_resolver::Resolve;
 use reqwest::StatusCode;
 
-use crate::state::db_client;
+use crate::{
+  helpers::{
+    query::{id_or_name_filter, id_or_username_filter},
+    status::{
+      NotFoundContext as _, conflict_on_duplicate, request_object_id,
+    },
+    validations::validated_user_group_name,
+  },
+  state::db_client,
+};
 
 use super::WriteArgs;
 
@@ -29,7 +41,7 @@ impl Resolve<WriteArgs> for CreateUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(
@@ -38,7 +50,7 @@ impl Resolve<WriteArgs> for CreateUserGroup {
       );
     }
     let user_group = UserGroup {
-      name: self.name,
+      name: validated_user_group_name(&self.name)?,
       id: Default::default(),
       everyone: Default::default(),
       users: Default::default(),
@@ -48,8 +60,13 @@ impl Resolve<WriteArgs> for CreateUserGroup {
     let db = db_client();
     let id = db
       .user_groups
-      .insert_one(user_group)
+      .insert_one(&user_group)
       .await
+      .map_err(|e| {
+        conflict_on_duplicate(e, || {
+          format!("User group '{}' already exists", user_group.name)
+        })
+      })
       .context("failed to create UserGroup on db")?
       .inserted_id
       .as_object_id()
@@ -75,7 +92,7 @@ impl Resolve<WriteArgs> for RenameUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(
@@ -83,19 +100,26 @@ impl Resolve<WriteArgs> for RenameUserGroup {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
+    request_object_id(&self.id)?;
+    let name = validated_user_group_name(&self.name)?;
     let db = db_client();
     update_one_by_id(
       &db.user_groups,
       &self.id,
-      doc! { "$set": { "name": self.name } },
+      doc! { "$set": { "name": &name } },
       None,
     )
     .await
+    .map_err(|e| {
+      conflict_on_duplicate(e, || {
+        format!("User group '{name}' already exists")
+      })
+    })
     .context("failed to rename UserGroup on db")?;
     let res = find_one_by_id(&db.user_groups, &self.id)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
+      .not_found_context("no user group with given id")?;
     Ok(res)
   }
 }
@@ -111,7 +135,7 @@ impl Resolve<WriteArgs> for DeleteUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(
@@ -120,12 +144,14 @@ impl Resolve<WriteArgs> for DeleteUserGroup {
       );
     }
 
+    request_object_id(&self.id)?;
+
     let db = db_client();
 
     let ug = find_one_by_id(&db.user_groups, &self.id)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no UserGroup found with given id")?;
+      .not_found_context("no UserGroup found with given id")?;
 
     delete_one_by_id(&db.user_groups, &self.id, None)
       .await
@@ -134,7 +160,7 @@ impl Resolve<WriteArgs> for DeleteUserGroup {
     db.permissions
       .delete_many(doc! {
         "user_target.type": "UserGroup",
-        "user_target.id": self.id,
+        "user_target.id": &ug.id,
       })
       .await
       .context("failed to clean up UserGroups permissions. User Group has been deleted")?;
@@ -155,46 +181,15 @@ impl Resolve<WriteArgs> for AddUserToUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
-    if !admin.admin {
-      return Err(
-        anyhow!("This call is admin only")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    let db = db_client();
-
-    let filter = match ObjectId::from_str(&self.user) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "username": &self.user },
-    };
-    let user = db
-      .users
-      .find_one(filter)
-      .await
-      .context("failed to query mongo for users")?
-      .context("no matching user found")?;
-
-    let filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
-    db.user_groups
-      .update_one(
-        filter.clone(),
-        doc! { "$addToSet": { "users": &user.id } },
-      )
-      .await
-      .context("failed to add user to group on db")?;
-    let res = db
-      .user_groups
-      .find_one(filter)
-      .await
-      .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
-    Ok(res)
+    change_membership(
+      admin,
+      &self.user_group,
+      &self.user,
+      Membership::Add,
+    )
+    .await
   }
 }
 
@@ -210,47 +205,81 @@ impl Resolve<WriteArgs> for RemoveUserFromUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
-    if !admin.admin {
-      return Err(
-        anyhow!("This call is admin only")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-
-    let db = db_client();
-
-    let filter = match ObjectId::from_str(&self.user) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "username": &self.user },
-    };
-    let user = db
-      .users
-      .find_one(filter)
-      .await
-      .context("failed to query mongo for users")?
-      .context("no matching user found")?;
-
-    let filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
-    db.user_groups
-      .update_one(
-        filter.clone(),
-        doc! { "$pull": { "users": &user.id } },
-      )
-      .await
-      .context("failed to add user to group on db")?;
-    let res = db
-      .user_groups
-      .find_one(filter)
-      .await
-      .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
-    Ok(res)
+    change_membership(
+      admin,
+      &self.user_group,
+      &self.user,
+      Membership::Remove,
+    )
+    .await
   }
+}
+
+#[derive(Clone, Copy)]
+enum Membership {
+  Add,
+  Remove,
+}
+
+/// Add / RemoveUserFromUserGroup: the user (by id or username) joins
+/// or leaves the group (by id or name), which is returned. Admin
+/// only, and never a workload user, whose groups come from its
+/// trusted issuer rule.
+async fn change_membership(
+  admin: &User,
+  user_group: &str,
+  user: &str,
+  membership: Membership,
+) -> mogh_error::Result<UserGroup> {
+  if !admin.admin {
+    return Err(
+      anyhow!("This call is admin only")
+        .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+
+  let db = db_client();
+
+  let user = db
+    .users
+    .find_one(id_or_username_filter(user))
+    .await
+    .context("failed to query mongo for users")?
+    .not_found_context("no matching user found")?;
+
+  if user.is_workload() {
+    return Err(
+      anyhow!(
+        "The groups of a Workload user are defined by its trusted issuer rule."
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+
+  let (update, failed) = match membership {
+    Membership::Add => (
+      doc! { "$addToSet": { "users": &user.id } },
+      "failed to add user to group on db",
+    ),
+    Membership::Remove => (
+      doc! { "$pull": { "users": &user.id } },
+      "failed to remove user from group on db",
+    ),
+  };
+  let filter = id_or_name_filter(user_group);
+  db.user_groups
+    .update_one(filter.clone(), update)
+    .await
+    .context(failed)?;
+  let res = db
+    .user_groups
+    .find_one(filter)
+    .await
+    .context("failed to query db for UserGroups")?
+    .not_found_context("no user group with given id")?;
+  Ok(res)
 }
 
 impl Resolve<WriteArgs> for SetUsersInUserGroup {
@@ -265,7 +294,7 @@ impl Resolve<WriteArgs> for SetUsersInUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(
@@ -278,25 +307,45 @@ impl Resolve<WriteArgs> for SetUsersInUserGroup {
 
     let all_users = find_collect(&db.users, None, None)
       .await
-      .context("failed to query db for users")?
+      .context("failed to query db for users")?;
+    let workload_users = all_users
+      .iter()
+      .filter(|u| u.is_workload())
+      .map(|u| u.id.clone())
+      .collect::<HashSet<_>>();
+    let all_users = all_users
       .into_iter()
       .map(|u| (u.username, u.id))
       .collect::<HashMap<_, _>>();
 
-    // Make sure all users are user ids
-    let users = self
+    let filter = id_or_name_filter(&self.user_group);
+
+    // Make sure all users are user ids.
+    // Workload users memberships are defined by their
+    // trusted issuer rule: keep the existing ones,
+    // and ignore any passed.
+    let mut users = self
       .users
       .into_iter()
       .filter_map(|user| match ObjectId::from_str(&user) {
         Ok(_) => Some(user),
         Err(_) => all_users.get(&user).cloned(),
       })
+      .filter(|user| !workload_users.contains(user))
       .collect::<Vec<_>>();
-
-    let filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
+    if let Some(existing) = db
+      .user_groups
+      .find_one(filter.clone())
+      .await
+      .context("failed to query db for UserGroups")?
+    {
+      users.extend(
+        existing
+          .users
+          .into_iter()
+          .filter(|user| workload_users.contains(user)),
+      );
+    }
     db.user_groups
       .update_one(filter.clone(), doc! { "$set": { "users": users } })
       .await
@@ -306,7 +355,7 @@ impl Resolve<WriteArgs> for SetUsersInUserGroup {
       .find_one(filter)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
+      .not_found_context("no user group with given id")?;
     Ok(res)
   }
 }
@@ -323,7 +372,7 @@ impl Resolve<WriteArgs> for SetEveryoneUserGroup {
   )]
   async fn resolve(
     self,
-    WriteArgs { user: admin }: &WriteArgs,
+    WriteArgs { user: admin, .. }: &WriteArgs,
   ) -> mogh_error::Result<UserGroup> {
     if !admin.admin {
       return Err(
@@ -334,10 +383,7 @@ impl Resolve<WriteArgs> for SetEveryoneUserGroup {
 
     let db = db_client();
 
-    let filter = match ObjectId::from_str(&self.user_group) {
-      Ok(id) => doc! { "_id": id },
-      Err(_) => doc! { "name": &self.user_group },
-    };
+    let filter = id_or_name_filter(&self.user_group);
     db.user_groups
       .update_one(
         filter.clone(),
@@ -350,7 +396,24 @@ impl Resolve<WriteArgs> for SetEveryoneUserGroup {
       .find_one(filter)
       .await
       .context("failed to query db for UserGroups")?
-      .context("no user group with given id")?;
+      .not_found_context("no user group with given id")?;
     Ok(res)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Refused before any lookup.
+  #[tokio::test]
+  async fn membership_changes_are_admin_only() {
+    let user = User::default();
+    for membership in [Membership::Add, Membership::Remove] {
+      let e = change_membership(&user, "group", "user", membership)
+        .await
+        .unwrap_err();
+      assert_eq!(e.status, StatusCode::FORBIDDEN);
+    }
   }
 }

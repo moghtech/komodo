@@ -1,29 +1,19 @@
-use std::{collections::HashMap, str::FromStr, sync::OnceLock};
+use std::{collections::HashMap, sync::OnceLock};
 
-use anyhow::Context;
-use database::mongo_indexed::Indexed;
-use database::mungos::{
-  bulk_update::{self, BulkUpdate},
-  find::find_collect,
-  mongodb::bson::{doc, oid::ObjectId, to_bson},
-};
 use komodo_client::entities::{
   ResourceTarget,
   alert::{Alert, AlertData, AlertDataVariant, SeverityLevel},
-  komodo_timestamp,
   swarm::{Swarm, SwarmState},
 };
 
 use crate::{
-  alert::send_alerts,
   helpers::maintenance::is_in_maintenance,
-  monitor::alert::AlertBuffer,
-  state::{db_client, swarm_status_cache},
+  monitor::alert::{
+    AlertBuffer, OpenAlerts, SendAlerts, open_new_alerts,
+    resolve_alerts, update_alerts, with_error,
+  },
+  state::swarm_status_cache,
 };
-
-type SendAlerts = bool;
-type OpenAlertMap<T = AlertDataVariant> =
-  HashMap<ResourceTarget, HashMap<T, Alert>>;
 
 /// Global alert buffer instance
 fn alert_buffer() -> &'static AlertBuffer {
@@ -34,16 +24,13 @@ fn alert_buffer() -> &'static AlertBuffer {
 pub async fn alert_swarms(
   ts: i64,
   mut swarms: HashMap<String, Swarm>,
+  open_alerts: Option<&OpenAlerts>,
 ) {
-  let swarm_statuses = swarm_status_cache().get_values().await;
-
-  let open_alerts = match get_open_alerts().await {
-    Ok(alerts) => alerts,
-    Err(e) => {
-      error!("{e:#}");
-      return;
-    }
+  let Some(open_alerts) = open_alerts else {
+    return;
   };
+
+  let swarm_statuses = swarm_status_cache().get_values().await;
 
   let mut alerts_to_open = Vec::<(Alert, SendAlerts)>::new();
   let mut alerts_to_update = Vec::<(Alert, SendAlerts)>::new();
@@ -56,6 +43,7 @@ pub async fn alert_swarms(
       continue;
     };
     let swarm_alerts = open_alerts
+      .alerts
       .get(&ResourceTarget::Swarm(swarm_status.id.clone()));
 
     // Check if swarm is in maintenance mode
@@ -118,25 +106,13 @@ pub async fn alert_swarms(
         Some(alert),
         true,
       ) => {
-        // update alert err
-        let mut alert = alert.clone();
-        let (id, name) = match alert.data {
-          AlertData::SwarmUnhealthy { id, name, .. } => (id, name),
-          data => {
-            error!(
-              "got incorrect alert data in SwarmStatus handler. got {data:?}"
-            );
-            continue;
-          }
-        };
-        alert.data = AlertData::SwarmUnhealthy {
-          id,
-          name,
-          err: swarm_status.err.clone(),
-        };
-
-        // Never send this alert, severity is always 'Critical'
-        alerts_to_update.push((alert, false));
+        // Rewritten only when the error changed.
+        if let Some(alert) =
+          with_error(alert, swarm_status.err.as_ref())
+        {
+          // Never send this alert, severity is always 'Critical'
+          alerts_to_update.push((alert, false));
+        }
       }
 
       (
@@ -167,173 +143,4 @@ pub async fn alert_swarms(
     update_alerts(&alerts_to_update),
     resolve_alerts(&alerts_to_close),
   );
-}
-
-async fn open_new_alerts(alerts: &[(Alert, SendAlerts)]) {
-  if alerts.is_empty() {
-    return;
-  }
-
-  let db = db_client();
-
-  let open = || async {
-    let ids = db
-      .alerts
-      .insert_many(alerts.iter().map(|(alert, _)| alert))
-      .await?
-      .inserted_ids
-      .into_iter()
-      .filter_map(|(index, id)| {
-        alerts.get(index)?.1.then(|| id.as_object_id())
-      })
-      .flatten()
-      .collect::<Vec<_>>();
-    anyhow::Ok(ids)
-  };
-
-  let ids_to_send = match open().await {
-    Ok(ids) => ids,
-    Err(e) => {
-      error!("failed to open alerts on db | {e:?}");
-      return;
-    }
-  };
-
-  let alerts = match find_collect(
-    &db.alerts,
-    doc! { "_id": { "$in": ids_to_send } },
-    None,
-  )
-  .await
-  {
-    Ok(alerts) => alerts,
-    Err(e) => {
-      error!("failed to pull created alerts from mongo | {e:?}");
-      return;
-    }
-  };
-
-  send_alerts(&alerts).await
-}
-
-async fn update_alerts(alerts: &[(Alert, SendAlerts)]) {
-  if alerts.is_empty() {
-    return;
-  }
-
-  let open = || async {
-    let updates = alerts.iter().map(|(alert, _)| {
-        let update = BulkUpdate {
-          query: doc! { "_id": ObjectId::from_str(&alert.id).context("failed to convert alert id to ObjectId")? },
-          update: doc! { "$set": to_bson(alert).context("failed to convert alert to bson")? }
-        };
-        anyhow::Ok(update)
-      })
-      .filter_map(|update| match update {
-        Ok(update) => Some(update),
-        Err(e) => {
-          warn!("failed to generate bulk update for alert | {e:#}");
-          None
-        }
-      }).collect::<Vec<_>>();
-
-    bulk_update::bulk_update(
-      &db_client().db,
-      Alert::default_collection_name(),
-      &updates,
-      false,
-    )
-    .await
-    .context("failed to bulk update alerts")?;
-
-    anyhow::Ok(())
-  };
-
-  let alerts = alerts
-    .iter()
-    .filter(|(_, send)| *send)
-    .map(|(alert, _)| alert)
-    .cloned()
-    .collect::<Vec<_>>();
-
-  let (res, _) = tokio::join!(open(), send_alerts(&alerts));
-
-  if let Err(e) = res {
-    error!("failed to create alerts on db | {e:#}");
-  }
-}
-
-async fn resolve_alerts(alerts: &[(Alert, SendAlerts)]) {
-  if alerts.is_empty() {
-    return;
-  }
-
-  let close = || async move {
-    let alert_ids = alerts
-      .iter()
-      .map(|(alert, _)| {
-        ObjectId::from_str(&alert.id)
-          .context("failed to convert alert id to ObjectId")
-      })
-      .collect::<anyhow::Result<Vec<_>>>()?;
-
-    db_client()
-      .alerts
-      .update_many(
-        doc! { "_id": { "$in": &alert_ids } },
-        doc! {
-          "$set": {
-            "resolved": true,
-            "resolved_ts": komodo_timestamp()
-          }
-        },
-      )
-      .await
-      .context("failed to resolve alerts on db")
-      .inspect_err(|e| warn!("{e:#}"))
-      .ok();
-
-    let ts = komodo_timestamp();
-
-    let closed = alerts
-      .iter()
-      .filter(|(_, send)| *send)
-      .map(|(alert, _)| {
-        let mut alert = alert.clone();
-
-        alert.resolved = true;
-        alert.resolved_ts = Some(ts);
-        alert.level = SeverityLevel::Ok;
-
-        alert
-      })
-      .collect::<Vec<_>>();
-
-    send_alerts(&closed).await;
-
-    anyhow::Ok(())
-  };
-
-  if let Err(e) = close().await {
-    error!("failed to resolve alerts | {e:#?}");
-  }
-}
-
-async fn get_open_alerts() -> anyhow::Result<OpenAlertMap> {
-  let alerts = find_collect(
-    &db_client().alerts,
-    doc! { "resolved": false },
-    None,
-  )
-  .await
-  .context("failed to get open alerts from db")?;
-
-  let mut map = OpenAlertMap::new();
-
-  for alert in alerts {
-    let inner = map.entry(alert.target.clone()).or_default();
-    inner.insert((&alert.data).into(), alert);
-  }
-
-  Ok(map)
 }

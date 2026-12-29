@@ -41,6 +41,27 @@ pub fn db_client() -> &'static database::Client {
   })
 }
 
+/// For an ignored test running Core's own code (which reads
+/// [db_client]) against the throwaway MongoDB at
+/// `KOMODO_TEST_MONGO_URI`: a database of its own (`name`, emptied
+/// first) with Komodo's collections and indexes. The client is bound
+/// to the runtime of the test which makes it (its connections end
+/// with it), so one test of a run does this: it panics when the
+/// client is set already.
+#[cfg(test)]
+pub async fn init_test_db_client(
+  name: &str,
+) -> &'static database::Client {
+  let db = crate::helpers::index_use::live_database(name).await;
+  let client = database::Client::from_database(db)
+    .await
+    .expect("Failed to create the collections");
+  if DB_CLIENT.set(client).is_err() {
+    panic!("db_client was set already: one test of a run sets it");
+  }
+  db_client()
+}
+
 /// Must be called in app startup sequence.
 pub async fn init_db_client() {
   let init = async {
@@ -65,9 +86,54 @@ pub async fn init_db_client() {
 
 /// server id => connection
 pub fn periphery_connections() -> &'static PeripheryConnections {
+  #[cfg(test)]
+  if let Some(own) = own_periphery_connections::current() {
+    return own;
+  }
   static CONNECTIONS: OnceLock<PeripheryConnections> =
     OnceLock::new();
   CONNECTIONS.get_or_init(Default::default)
+}
+
+/// Periphery connections of a test's own, in place of the ones the
+/// tests share ([periphery_connections]).
+#[cfg(test)]
+pub mod own_periphery_connections {
+  use std::cell::Cell;
+
+  use crate::connection::PeripheryConnections;
+
+  thread_local! {
+    static OWN: Cell<Option<&'static PeripheryConnections>> =
+      const { Cell::new(None) };
+  }
+
+  /// While held, [super::periphery_connections] gives the test which
+  /// took it Periphery connections of its own.
+  #[must_use]
+  pub struct Own;
+
+  impl Drop for Own {
+    fn drop(&mut self) {
+      OWN.with(|own| own.set(None));
+    }
+  }
+
+  /// Gives the test which calls it Periphery connections of its own,
+  /// on its thread, where a `#[tokio::test]` runs all its tasks. A
+  /// test with paused time needs them: while it waits a moment for
+  /// the lock of the shared ones, which another test holds, its
+  /// runtime is idle, so its time jumps ahead to its next timer.
+  pub fn take() -> Own {
+    let own: &'static PeripheryConnections =
+      Box::leak(Box::default());
+    OWN.with(|cell| cell.set(Some(own)));
+    Own
+  }
+
+  pub(super) fn current() -> Option<&'static PeripheryConnections> {
+    OWN.with(|own| own.get())
+  }
 }
 
 pub fn action_states() -> &'static ActionStates {
@@ -78,6 +144,8 @@ pub fn action_states() -> &'static ActionStates {
 #[derive(Default, Debug)]
 pub struct History<Curr: Default, Prev> {
   pub curr: Curr,
+  /// For the Stack / Deployment status caches,
+  /// this is the previous lifecycle state.
   pub prev: Option<Prev>,
 }
 
@@ -111,6 +179,13 @@ pub struct CachedServerStatus {
   pub docker: Option<DockerLists>,
   /// Store the error in reaching periphery
   pub err: Option<mogh_error::Serror>,
+  /// How many Stacks and Deployments on the Server (not in Swarm mode)
+  /// the status refresh left Unknown because Periphery answered
+  /// without Docker lists (its Docker didn't list the containers, or
+  /// it has no Docker client). 0 otherwise. The
+  /// ServerDockerUnavailable alert is about them: a Server with none
+  /// opens no alert.
+  pub docker_unknown: usize,
 }
 
 pub type ServerStatusCache =
@@ -126,8 +201,11 @@ pub fn server_status_cache() -> &'static ServerStatusCache {
 pub struct CachedStackStatus {
   /// The stack id
   pub id: String,
-  /// The stack state
+  /// The stack state, considering healthcheck results.
   pub state: StackState,
+  /// The stack state, ignoring healthcheck results.
+  /// Used to decide whether a redeploy / update would change anything.
+  pub lifecycle_state: StackState,
   /// The services connected to the stack
   pub services: Vec<StackService>,
 }
@@ -145,7 +223,11 @@ pub fn stack_status_cache() -> &'static StackStatusCache {
 pub struct CachedDeploymentStatus {
   /// The deployment id
   pub id: String,
+  /// The deployment state, considering healthcheck results.
   pub state: DeploymentState,
+  /// The deployment state, ignoring healthcheck results.
+  /// Used to decide whether a redeploy / update would change anything.
+  pub lifecycle_state: DeploymentState,
   pub container: Option<ContainerListItem>,
   pub service: Option<SwarmServiceListItem>,
   pub image_digests: Option<Vec<ImageDigest>>,
@@ -176,6 +258,11 @@ pub fn build_state_cache() -> &'static BuildStateCache {
 pub struct CachedRepoStatus {
   pub latest_hash: Option<String>,
   pub latest_message: Option<String>,
+  /// When the commit was read from Periphery (ms), 0 if never.
+  pub checked_at: i64,
+  /// The Repo's `info.last_pulled_at` when the commit was read: a
+  /// Clone / Pull run by Komodo since changes it.
+  pub pulled_at: i64,
 }
 
 pub type RepoStatusCache = CloneCache<String, Arc<CachedRepoStatus>>;

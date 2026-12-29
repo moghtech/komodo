@@ -1,4 +1,4 @@
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { usePermissions, useRead } from "@/lib/hooks";
 import { Section } from "mogh_ui";
 import { Center, Text } from "@mantine/core";

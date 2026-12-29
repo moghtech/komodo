@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use formatting::format_serror;
@@ -9,7 +9,13 @@ use komodo_client::entities::{
   update::Log,
 };
 
-use crate::{config::core_config, helpers::git_token};
+use crate::{
+  config::core_config,
+  helpers::{
+    git_token,
+    validations::{contained_path, is_not_found, read_capped_file},
+  },
+};
 
 #[derive(Default)]
 pub struct RemoteComposeContents {
@@ -46,24 +52,33 @@ pub async fn get_repo_compose_contents(
     });
   }
 
-  let run_directory = repo_path.join(&stack.config.run_directory);
-  // This will remove any intermediate '/./' which can be a problem for some OS.
-  let run_directory = run_directory.components().collect::<PathBuf>();
-
   let mut successful = Vec::new();
   let mut errored = Vec::new();
 
   for file in stack.all_file_dependencies() {
-    let file_path = run_directory.join(&file.path);
-    if !file_path.exists()
+    let file_path = match contained_path(
+      &repo_path,
+      Path::new(&stack.config.run_directory).join(&file.path),
+    ) {
+      Ok(file_path) => file_path,
+      Err(e) => {
+        errored.push(FileContents {
+          path: file.path,
+          contents: format_serror(&e.into()),
+        });
+        continue;
+      }
+    };
+    // If file does not exist, will show up in err case so the log is handled.
+    // Only a regular file up to 1 MiB is read.
+    let contents = read_capped_file(&file_path).await;
+    if let Err(e) = &contents
+      && is_not_found(e)
       && let Some(missing_files) = &mut missing_files
     {
       missing_files.push(file.path.clone());
     }
-    // If file does not exist, will show up in err case so the log is handled
-    match fs::read_to_string(&file_path).with_context(|| {
-      format!("Failed to read file contents from {file_path:?}")
-    }) {
+    match contents {
       Ok(contents) => successful.push(StackRemoteFileContents {
         path: file.path,
         contents,

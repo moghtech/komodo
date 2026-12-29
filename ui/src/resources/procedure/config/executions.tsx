@@ -1,29 +1,36 @@
 import ContainerSelector from "@/components/docker/container-selector";
-import { MonacoEditor } from "mogh_ui";
+import { ConfigNumberInput, fmtUpperCamelcase } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import StackServiceSelector from "@/components/stack-service-selector";
-import { useRead } from "@/lib/hooks";
-import { textToEnv } from "@/lib/utils";
+import { useRead, useUser } from "@/lib/hooks";
+import { sendAlertAlertersRequired } from "@/lib/procedure";
+import { multiSelectStyles } from "@/lib/utils";
+import { envToText, parseCommandArgs, textToEnv } from "@/lib/parse";
 import ResourceSelector from "@/resources/selector";
+import { UsableResource } from "@/resources";
+import ResourceMultiSelector from "@/resources/multi-selector";
 import { ICONS } from "@/lib/icons";
 import { EnableSwitch } from "mogh_ui";
 import { TextUpdateModal } from "mogh_ui";
 import {
   Button,
+  Code,
   Group,
   Modal,
   MultiSelect,
+  Select,
   SimpleGrid,
   Stack,
   Switch,
   Text,
+  Textarea,
   TextInput,
 } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
-import { notifications } from "@mantine/notifications";
 import { Types } from "komodo_client";
 import { CheckCircle } from "lucide-react";
-import { useEffect, useState } from "react";
-import { quote as shellQuote, parse as shellParse } from "shell-quote";
+import { FC, useEffect, useMemo, useState } from "react";
+import { quote as shellQuote } from "shell-quote";
 import TagMultiSelector from "@/components/tags/multi-selector";
 
 export type ExecutionType = Types.Execution["type"];
@@ -67,50 +74,343 @@ export type ProcedureExecutions = {
   };
 };
 
+/** The props of an execution's editor, for a type known at runtime. */
+type ExecutionEditorProps = {
+  params: Types.Execution["params"];
+  setParams: (params: Types.Execution["params"]) => void;
+  disabled: boolean;
+};
+
+/**
+ * The editor of an execution, for a type known at runtime. Types
+ * without one (eg. `TestAlerter` or the Swarm executions, which a sync
+ * or the API can put in a stage) show and edit their params as JSON.
+ */
+export function ExecutionEditor({
+  type,
+  ...props
+}: ExecutionEditorProps & { type: ExecutionType }) {
+  // Each execution type's component takes the params of that type,
+  // TypeScript can't pair them up for a type known at runtime.
+  const Component = (
+    PROCEDURE_EXECUTIONS as Partial<
+      Record<ExecutionType, { Component: unknown }>
+    >
+  )[type]?.Component as FC<ExecutionEditorProps> | undefined;
+  if (!Component) return <ExecutionParamsJson type={type} {...props} />;
+  return <Component {...props} />;
+}
+
+/** Edits the params of an execution without an editor of its own as JSON. */
+function ExecutionParamsJson({
+  type,
+  params,
+  setParams,
+  disabled,
+}: ExecutionEditorProps & { type: ExecutionType }) {
+  return (
+    <JsonObjectEditor
+      title={`${fmtUpperCamelcase(type)} (JSON)`}
+      note="There is no editor for this execution here, its params are shown as JSON."
+      // Not labelled with the params: they can hold secrets (eg.
+      // `CreateSwarmSecret`).
+      buttonLabel={`${disabled ? "View" : "Edit"} Params (JSON)`}
+      value={params}
+      onUpdate={(params) => setParams(params as Types.Execution["params"])}
+      disabled={disabled}
+    />
+  );
+}
+
+/**
+ * A JSON object edited in a dialog: invalid JSON, or JSON which isn't
+ * an object, is shown as an error and keeps the dialog open with the
+ * text as typed (a parse error thrown from the update closed nothing
+ * and said nothing, the error only reached the console).
+ */
+function JsonObjectEditor({
+  title,
+  note,
+  buttonLabel,
+  value,
+  onUpdate,
+  disabled,
+}: {
+  title: string;
+  note?: string;
+  buttonLabel: string;
+  value: object | undefined;
+  onUpdate: (value: Record<string, unknown>) => void;
+  disabled: boolean;
+}) {
+  const [opened, { open, close }] = useDisclosure();
+  const [text, setText] = useState("");
+  const [error, setError] = useState<string>();
+  const update = () => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (e) {
+      setError(`Invalid JSON: ${e instanceof Error ? e.message : e}`);
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      setError("This must be a JSON object");
+      return;
+    }
+    onUpdate(parsed as Record<string, unknown>);
+    close();
+  };
+  return (
+    <>
+      <Modal
+        opened={opened}
+        onClose={close}
+        title={<Text fz="h2">{title}</Text>}
+        size="xl"
+      >
+        <Stack>
+          {note && (
+            <Text c="dimmed" size="sm">
+              {note}
+            </Text>
+          )}
+          <MonacoEditor
+            value={text}
+            onValueChange={(text) => {
+              setText(text);
+              setError(undefined);
+            }}
+            language="json"
+            readOnly={disabled}
+          />
+          {error && (
+            <Text c="red" size="sm">
+              {error}
+            </Text>
+          )}
+          {!disabled && (
+            <Group justify="end">
+              <Button
+                leftSection={<CheckCircle size="1rem" />}
+                onClick={update}
+              >
+                Update
+              </Button>
+            </Group>
+          )}
+        </Stack>
+      </Modal>
+      <Button
+        variant="outline"
+        onClick={() => {
+          setText(JSON.stringify(value ?? {}, undefined, 2));
+          setError(undefined);
+          open();
+        }}
+      >
+        {buttonLabel}
+      </Button>
+    </>
+  );
+}
+
+/** How a saved Run Stack Service command shows in the editor. */
+function runCommandText(command: string[] | undefined) {
+  return command?.length ? shellQuote(command) : "";
+}
+
+/** How the saved Run Stack Service env shows in the editor. */
+function runEnvText(env: Record<string, string> | undefined) {
+  return env ? envToText(env) : "  # VARIABLE = value\n";
+}
+
+function runEnvFromText(text: string) {
+  const vars = textToEnv(text).filter(({ variable }) => variable);
+  if (!vars.length) return undefined;
+  return Object.fromEntries(
+    vars.map(({ variable, value }) => [variable, value]),
+  );
+}
+
+// Most executions take their target in one of four shapes: one
+// resource, a batch pattern + tags, a Stack and some of its services,
+// a Server and one of its containers. One editor each, the table below
+// pairs them with the execution types.
+
+/** The editor entry of an execution type. */
+type EditorEntry<T extends ProcedureMinExecutionType> = ProcedureExecutions[T];
+
+/** The props of an editor shared by several execution types. */
+interface SharedEditorProps<P> {
+  params: P;
+  setParams: (params: P) => void;
+  disabled: boolean;
+}
+
+/** An execution of one resource, picked under `key` of its params. */
+function resourceEditor<T extends ProcedureMinExecutionType>(
+  type: UsableResource,
+  key: keyof ProcedureExecutionParams<T> & string,
+): EditorEntry<T> {
+  const Component = ({
+    params,
+    setParams,
+    disabled,
+  }: SharedEditorProps<Record<string, unknown>>) => (
+    <ResourceSelector
+      type={type}
+      selected={params[key] as string | undefined}
+      onSelect={(id) => setParams({ ...params, [key]: id })}
+      disabled={disabled}
+    />
+  );
+  return { params: { [key]: "" }, Component } as unknown as EditorEntry<T>;
+}
+
+/** A batch execution: the resources matching a pattern and / or tags. */
+function batchEditor<T extends ProcedureMinExecutionType>(
+  /** The resources, plural, eg. "stacks". */
+  noun: string,
+): EditorEntry<T> {
+  const Component = ({
+    params,
+    setParams,
+    disabled,
+  }: SharedEditorProps<{ pattern?: string; tags?: string[] }>) => (
+    <Group>
+      <TextUpdateModal
+        title={`Match ${noun}`}
+        value={
+          params.pattern ||
+          `# Match ${noun} by name, id, wildcard, or \\regex\\.\n`
+        }
+        onUpdate={(pattern) => setParams({ ...params, pattern })}
+        disabled={disabled}
+        useMonaco
+        monacoLanguage="string_list"
+      />
+      <TagMultiSelector
+        title="Match Tags"
+        value={params.tags ?? []}
+        onChange={(tags) => setParams({ ...params, tags })}
+        disabled={disabled}
+        useName
+      />
+    </Group>
+  );
+  return {
+    params: { pattern: "", tags: [] },
+    Component,
+  } as unknown as EditorEntry<T>;
+}
+
+/**
+ * A Stack and some of its services (none picked: all of them). The
+ * services are those of the Stack picked: they are cleared when it
+ * changes (a service of the old Stack failed the stage at run time),
+ * and only fetched once there is one.
+ */
+function StackServicesEditor({
+  params,
+  setParams,
+  disabled,
+}: SharedEditorProps<{ stack?: string; services?: string[] }>) {
+  const allServices = useRead(
+    "ListStackServices",
+    { stack: params.stack ?? "" },
+    { enabled: !!params.stack },
+  ).data?.map((s) => s.service);
+  return (
+    <Group>
+      <ResourceSelector
+        type="Stack"
+        selected={params.stack}
+        onSelect={(stack) =>
+          setParams(
+            stack === params.stack
+              ? params
+              : { ...params, stack, services: [] },
+          )
+        }
+        disabled={disabled}
+      />
+      <MultiSelect
+        leftSection={<ICONS.Service size="1rem" />}
+        placeholder={params.services?.length ? undefined : "All services"}
+        value={params.services ?? []}
+        data={allServices ?? []}
+        onChange={(services) => setParams({ ...params, services })}
+        styles={multiSelectStyles()}
+        maw={{ base: "100%", xs: 400 }}
+        searchable
+        clearable
+        disabled={disabled}
+        aria-label="Services"
+      />
+    </Group>
+  );
+}
+
+function stackServicesEditor<
+  T extends ProcedureMinExecutionType,
+>(): EditorEntry<T> {
+  return {
+    params: { stack: "", services: [] },
+    Component: StackServicesEditor,
+  } as unknown as EditorEntry<T>;
+}
+
+/**
+ * A Server and one of its containers, cleared when the Server changes
+ * (a container of the old Server would stay picked).
+ */
+function ContainerEditor({
+  params,
+  setParams,
+  disabled,
+}: SharedEditorProps<{ server?: string; container?: string }>) {
+  return (
+    <Group>
+      <ResourceSelector
+        type="Server"
+        selected={params.server}
+        onSelect={(server) =>
+          setParams(
+            server === params.server
+              ? params
+              : { ...params, server, container: "" },
+          )
+        }
+        disabled={disabled}
+      />
+      <ContainerSelector
+        serverId={params.server ?? ""}
+        selected={params.container}
+        onSelect={(container) => setParams({ ...params, container })}
+        disabled={disabled}
+      />
+    </Group>
+  );
+}
+
+function containerEditor<
+  T extends ProcedureMinExecutionType,
+>(): EditorEntry<T> {
+  return {
+    params: { server: "", container: "" },
+    Component: ContainerEditor,
+  } as unknown as EditorEntry<T>;
+}
+
 export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
   None: {
     params: {},
     Component: () => <></>,
   },
   // Procedure
-  RunProcedure: {
-    params: { procedure: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Procedure"
-        selected={params.procedure}
-        onSelect={(procedure) => setParams({ procedure })}
-        disabled={disabled}
-      />
-    ),
-  },
-  BatchRunProcedure: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match procedures"
-          value={
-            params.pattern ||
-            "# Match procedures by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
+  RunProcedure: resourceEditor<"RunProcedure">("Procedure", "procedure"),
+  BatchRunProcedure: batchEditor<"BatchRunProcedure">("procedures"),
   // Action
   RunAction: {
     params: { action: "", args: {} },
@@ -119,620 +419,69 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         <ResourceSelector
           type="Action"
           selected={params.action}
-          onSelect={(action) => setParams({ action, args: params.args })}
+          onSelect={(action) => setParams({ ...params, action })}
           disabled={disabled}
         />
-        <TextUpdateModal
+        <JsonObjectEditor
           title="Action Arguments (JSON)"
-          value={JSON.stringify(params.args ?? {}, undefined, 2)}
-          onUpdate={(args) =>
-            setParams({ action: params.action, args: JSON.parse(args) })
-          }
+          buttonLabel="Arguments"
+          value={params.args}
+          onUpdate={(args) => setParams({ ...params, args })}
           disabled={disabled}
-          useMonaco
-          monacoLanguage="json"
         />
       </Group>
     ),
   },
-  BatchRunAction: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match actions"
-          value={
-            params.pattern ||
-            "# Match actions by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
+  BatchRunAction: batchEditor<"BatchRunAction">("actions"),
   // Build
-  RunBuild: {
-    params: { build: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Build"
-        selected={params.build}
-        onSelect={(build) => setParams({ build })}
-        disabled={disabled}
-      />
-    ),
-  },
-  BatchRunBuild: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match builds"
-          value={
-            params.pattern ||
-            "# Match builds by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
-  CancelBuild: {
-    params: { build: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Build"
-        selected={params.build}
-        onSelect={(build) => setParams({ build })}
-        disabled={disabled}
-      />
-    ),
-  },
+  RunBuild: resourceEditor<"RunBuild">("Build", "build"),
+  BatchRunBuild: batchEditor<"BatchRunBuild">("builds"),
+  CancelBuild: resourceEditor<"CancelBuild">("Build", "build"),
   // Deployment
-  Deploy: {
-    params: { deployment: "" },
-    Component: ({ params, setParams, disabled }) => {
-      return (
-        <ResourceSelector
-          type="Deployment"
-          selected={params.deployment}
-          onSelect={(deployment) => setParams({ deployment })}
-          disabled={disabled}
-        />
-      );
-    },
-  },
-  BatchDeploy: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match deployments"
-          value={
-            params.pattern ||
-            "# Match deployments by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
-  PullDeployment: {
-    params: { deployment: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Deployment"
-        selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
-        disabled={disabled}
-      />
-    ),
-  },
-  StartDeployment: {
-    params: { deployment: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Deployment"
-        selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
-        disabled={disabled}
-      />
-    ),
-  },
-  RestartDeployment: {
-    params: { deployment: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Deployment"
-        selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
-        disabled={disabled}
-      />
-    ),
-  },
-  PauseDeployment: {
-    params: { deployment: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Deployment"
-        selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
-        disabled={disabled}
-      />
-    ),
-  },
-  UnpauseDeployment: {
-    params: { deployment: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Deployment"
-        selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
-        disabled={disabled}
-      />
-    ),
-  },
-  StopDeployment: {
-    params: { deployment: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Deployment"
-        selected={params.deployment}
-        onSelect={(id) => setParams({ deployment: id })}
-        disabled={disabled}
-      />
-    ),
-  },
-  DestroyDeployment: {
-    params: { deployment: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Deployment"
-        selected={params.deployment}
-        onSelect={(deployment) => setParams({ deployment })}
-        disabled={disabled}
-      />
-    ),
-  },
-  BatchDestroyDeployment: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match deployments"
-          value={
-            params.pattern ||
-            "# Match deployments by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
+  Deploy: resourceEditor<"Deploy">("Deployment", "deployment"),
+  BatchDeploy: batchEditor<"BatchDeploy">("deployments"),
+  CancelDeploy: resourceEditor<"CancelDeploy">("Deployment", "deployment"),
+  PullDeployment: resourceEditor<"PullDeployment">("Deployment", "deployment"),
+  StartDeployment: resourceEditor<"StartDeployment">(
+    "Deployment",
+    "deployment",
+  ),
+  RestartDeployment: resourceEditor<"RestartDeployment">(
+    "Deployment",
+    "deployment",
+  ),
+  PauseDeployment: resourceEditor<"PauseDeployment">(
+    "Deployment",
+    "deployment",
+  ),
+  UnpauseDeployment: resourceEditor<"UnpauseDeployment">(
+    "Deployment",
+    "deployment",
+  ),
+  StopDeployment: resourceEditor<"StopDeployment">("Deployment", "deployment"),
+  DestroyDeployment: resourceEditor<"DestroyDeployment">(
+    "Deployment",
+    "deployment",
+  ),
+  BatchDestroyDeployment: batchEditor<"BatchDestroyDeployment">("deployments"),
   // Stack
-  DeployStack: {
-    params: { stack: "", services: [] },
-    Component: ({ params, setParams, disabled }) => {
-      const allServices = useRead("ListStackServices", {
-        stack: params.stack,
-      }).data?.map((s) => s.service);
-      return (
-        <Group>
-          <ResourceSelector
-            type="Stack"
-            selected={params.stack}
-            onSelect={(id) =>
-              setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
-              )
-            }
-            disabled={disabled}
-          />
-          <MultiSelect
-            leftSection={<ICONS.Service size="1rem" />}
-            placeholder={params.services?.length ? undefined : "All services"}
-            value={params.services}
-            data={allServices}
-            onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
-            searchable
-            clearable
-          />
-        </Group>
-      );
-    },
-  },
-  BatchDeployStack: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match stacks"
-          value={
-            params.pattern ||
-            "# Match stacks by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
-  DeployStackIfChanged: {
-    params: { stack: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Stack"
-        selected={params.stack}
-        onSelect={(id) => setParams({ stack: id })}
-        disabled={disabled}
-      />
-    ),
-  },
-  BatchDeployStackIfChanged: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match stacks"
-          value={
-            params.pattern ||
-            "# Match stacks by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
-  PullStack: {
-    params: { stack: "" },
-    Component: ({ params, setParams, disabled }) => {
-      const allServices = useRead("ListStackServices", {
-        stack: params.stack,
-      }).data?.map((s) => s.service);
-      return (
-        <Group>
-          <ResourceSelector
-            type="Stack"
-            selected={params.stack}
-            onSelect={(id) =>
-              setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
-              )
-            }
-            disabled={disabled}
-          />
-          <MultiSelect
-            leftSection={<ICONS.Service size="1rem" />}
-            placeholder={params.services?.length ? undefined : "All services"}
-            value={params.services}
-            data={allServices}
-            onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
-            searchable
-            clearable
-          />
-        </Group>
-      );
-    },
-  },
-  BatchPullStack: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match stacks"
-          value={
-            params.pattern ||
-            "# Match stacks by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
-  StartStack: {
-    params: { stack: "" },
-    Component: ({ params, setParams, disabled }) => {
-      const allServices = useRead("ListStackServices", {
-        stack: params.stack,
-      }).data?.map((s) => s.service);
-      return (
-        <Group>
-          <ResourceSelector
-            type="Stack"
-            selected={params.stack}
-            onSelect={(id) =>
-              setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
-              )
-            }
-            disabled={disabled}
-          />
-          <MultiSelect
-            leftSection={<ICONS.Service size="1rem" />}
-            placeholder={params.services?.length ? undefined : "All services"}
-            value={params.services}
-            data={allServices}
-            onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
-            searchable
-            clearable
-          />
-        </Group>
-      );
-    },
-  },
-  RestartStack: {
-    params: { stack: "" },
-    Component: ({ params, setParams, disabled }) => {
-      const allServices = useRead("ListStackServices", {
-        stack: params.stack,
-      }).data?.map((s) => s.service);
-      return (
-        <Group>
-          <ResourceSelector
-            type="Stack"
-            selected={params.stack}
-            onSelect={(id) =>
-              setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
-              )
-            }
-            disabled={disabled}
-          />
-          <MultiSelect
-            leftSection={<ICONS.Service size="1rem" />}
-            placeholder={params.services?.length ? undefined : "All services"}
-            value={params.services}
-            data={allServices}
-            onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
-            searchable
-            clearable
-          />
-        </Group>
-      );
-    },
-  },
-  PauseStack: {
-    params: { stack: "" },
-    Component: ({ params, setParams, disabled }) => {
-      const allServices = useRead("ListStackServices", {
-        stack: params.stack,
-      }).data?.map((s) => s.service);
-      return (
-        <Group>
-          <ResourceSelector
-            type="Stack"
-            selected={params.stack}
-            onSelect={(id) =>
-              setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
-              )
-            }
-            disabled={disabled}
-          />
-          <MultiSelect
-            leftSection={<ICONS.Service size="1rem" />}
-            placeholder={params.services?.length ? undefined : "All services"}
-            value={params.services}
-            data={allServices}
-            onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
-            searchable
-            clearable
-          />
-        </Group>
-      );
-    },
-  },
-  UnpauseStack: {
-    params: { stack: "" },
-    Component: ({ params, setParams, disabled }) => {
-      const allServices = useRead("ListStackServices", {
-        stack: params.stack,
-      }).data?.map((s) => s.service);
-      return (
-        <Group>
-          <ResourceSelector
-            type="Stack"
-            selected={params.stack}
-            onSelect={(id) =>
-              setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
-              )
-            }
-            disabled={disabled}
-          />
-          <MultiSelect
-            leftSection={<ICONS.Service size="1rem" />}
-            placeholder={params.services?.length ? undefined : "All services"}
-            value={params.services}
-            data={allServices}
-            onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
-            searchable
-            clearable
-          />
-        </Group>
-      );
-    },
-  },
-  StopStack: {
-    params: { stack: "" },
-    Component: ({ params, setParams, disabled }) => {
-      const allServices = useRead("ListStackServices", {
-        stack: params.stack,
-      }).data?.map((s) => s.service);
-      return (
-        <Group>
-          <ResourceSelector
-            type="Stack"
-            selected={params.stack}
-            onSelect={(id) =>
-              setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
-              )
-            }
-            disabled={disabled}
-          />
-          <MultiSelect
-            leftSection={<ICONS.Service size="1rem" />}
-            placeholder={params.services?.length ? undefined : "All services"}
-            value={params.services}
-            data={allServices}
-            onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
-            searchable
-            clearable
-          />
-        </Group>
-      );
-    },
-  },
-  DestroyStack: {
-    params: { stack: "" },
-    Component: ({ params, setParams, disabled }) => {
-      const allServices = useRead("ListStackServices", {
-        stack: params.stack,
-      }).data?.map((s) => s.service);
-      return (
-        <Group>
-          <ResourceSelector
-            type="Stack"
-            selected={params.stack}
-            onSelect={(id) =>
-              setParams(
-                id ? { ...params, stack: id } : { stack: id, services: [] },
-              )
-            }
-            disabled={disabled}
-          />
-          <MultiSelect
-            leftSection={<ICONS.Service size="1rem" />}
-            placeholder={params.services?.length ? undefined : "All services"}
-            value={params.services}
-            data={allServices}
-            onChange={(services) => setParams({ ...params, services })}
-            styles={{ inputField: { width: 130 } }}
-            searchable
-            clearable
-          />
-        </Group>
-      );
-    },
-  },
-  BatchDestroyStack: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match stacks"
-          value={
-            params.pattern ||
-            "# Match stacks by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
+  DeployStack: stackServicesEditor<"DeployStack">(),
+  BatchDeployStack: batchEditor<"BatchDeployStack">("stacks"),
+  DeployStackIfChanged: resourceEditor<"DeployStackIfChanged">(
+    "Stack",
+    "stack",
+  ),
+  BatchDeployStackIfChanged: batchEditor<"BatchDeployStackIfChanged">("stacks"),
+  CancelStackDeploy: resourceEditor<"CancelStackDeploy">("Stack", "stack"),
+  PullStack: stackServicesEditor<"PullStack">(),
+  BatchPullStack: batchEditor<"BatchPullStack">("stacks"),
+  StartStack: stackServicesEditor<"StartStack">(),
+  RestartStack: stackServicesEditor<"RestartStack">(),
+  PauseStack: stackServicesEditor<"PauseStack">(),
+  UnpauseStack: stackServicesEditor<"UnpauseStack">(),
+  StopStack: stackServicesEditor<"StopStack">(),
+  DestroyStack: stackServicesEditor<"DestroyStack">(),
+  BatchDestroyStack: batchEditor<"BatchDestroyStack">("stacks"),
   RunStackService: {
     params: {
       stack: "",
@@ -754,9 +503,7 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       const [stack, setStack] = useState(params.stack ?? "");
       const [service, setService] = useState(params.service ?? "");
       const [commandText, setCommand] = useState(
-        params.command && params.command.length
-          ? shellQuote(params.command)
-          : "",
+        runCommandText(params.command),
       );
       const [no_tty, setNoTty] = useState(!!params.no_tty);
       const [no_deps, setNoDeps] = useState(!!params.no_deps);
@@ -766,23 +513,12 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
       const [user, setUser] = useState(params.user ?? "");
       const [entrypoint, setEntrypoint] = useState(params.entrypoint ?? "");
       const [pull, setPull] = useState(!!params.pull);
-      const env_text = (
-        params.env
-          ? Object.entries(params.env)
-              .map(([k, v]) => `${k}=${v}`)
-              .join("\n")
-          : "  # VARIABLE = value\n"
-      ) as string;
-      const [envText, setEnvText] = useState(env_text);
+      const [envText, setEnvText] = useState(runEnvText(params.env));
 
       useEffect(() => {
         setStack(params.stack ?? "");
         setService(params.service ?? "");
-        setCommand(
-          params.command && params.command.length
-            ? shellQuote(params.command)
-            : "",
-        );
+        setCommand(runCommandText(params.command));
         setNoTty(!!params.no_tty);
         setNoDeps(!!params.no_deps);
         setDetach(!!params.detach);
@@ -791,35 +527,27 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
         setUser(params.user ?? "");
         setEntrypoint(params.entrypoint ?? "");
         setPull(!!params.pull);
-        setEnvText(
-          params.env
-            ? Object.entries(params.env)
-                .map(([k, v]) => `${k}=${v}`)
-                .join("\n")
-            : "  # VARIABLE = value\n",
-        );
+        setEnvText(runEnvText(params.env));
       }, [params]);
 
+      const parsedCommand = useMemo(
+        () => parseCommandArgs(commandText),
+        [commandText],
+      );
+
       const onConfirm = () => {
-        const envArray = textToEnv(envText);
-        const env = envArray.length
-          ? envArray.reduce<Record<string, string>>(
-              (acc, { variable, value }) => {
-                if (variable) acc[variable] = value;
-                return acc;
-              },
-              {},
-            )
-          : undefined;
-        const parsed = commandText.trim()
-          ? shellParse(commandText.trim()).map((tok) =>
-              typeof tok === "string" ? tok : ((tok as any).op ?? String(tok)),
-            )
-          : [];
+        if (parsedCommand.error !== undefined) return;
         setParams({
+          ...params,
           stack,
           service,
-          command: parsed.length ? (parsed as string[]) : undefined,
+          // Text left as it was keeps the saved command / env as they are.
+          command:
+            commandText === runCommandText(params.command)
+              ? params.command
+              : parsedCommand.args.length
+                ? parsedCommand.args
+                : undefined,
           no_tty: no_tty ? true : undefined,
           no_deps: no_deps ? true : undefined,
           service_ports: service_ports ? true : undefined,
@@ -828,16 +556,17 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
           entrypoint: entrypoint || undefined,
           pull: pull ? true : undefined,
           detach: detach ? true : undefined,
-          env,
-        } as any);
+          env:
+            envText === runEnvText(params.env)
+              ? params.env
+              : runEnvFromText(envText),
+        });
         close();
       };
 
       return (
         <>
-          <Button disabled={disabled} onClick={open}>
-            Configure
-          </Button>
+          <Button onClick={open}>Configure</Button>
 
           <Modal
             opened={opened}
@@ -874,12 +603,36 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
 
               <Stack gap="0">
                 <Text>Command</Text>
-                <TextInput
+                {/* Multiline, so a saved argument with a newline (eg. a
+                    `sh -c` script) shows and saves as it is. */}
+                <Textarea
                   placeholder="Enter command (Optional)"
                   value={commandText}
                   onChange={(e) => setCommand(e.target.value)}
                   disabled={disabled}
+                  autosize
+                  minRows={1}
+                  maxRows={10}
+                  error={parsedCommand.error}
                 />
+                <Text size="sm" c="dimmed" mt="0.25rem">
+                  Split into arguments like a shell does, but nothing is
+                  expanded: <Code>$VAR</Code>, <Code>*</Code> and <Code>#</Code>{" "}
+                  are passed as written. No shell runs the command, use eg.{" "}
+                  <Code>sh -c '...'</Code> for one.
+                </Text>
+                {!!parsedCommand.args?.length && (
+                  <Group gap="0.3rem" mt="0.4rem">
+                    <Text size="sm" c="dimmed">
+                      Arguments:
+                    </Text>
+                    {parsedCommand.args.map((arg, i) => (
+                      <Code key={i} style={{ whiteSpace: "pre-wrap" }}>
+                        {arg}
+                      </Code>
+                    ))}
+                  </Group>
+                )}
               </Stack>
 
               <SimpleGrid cols={{ base: 1, sm: 2 }}>
@@ -915,6 +668,10 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
 
               <Stack gap="0">
                 <Text>Extra Env</Text>
+                <Text size="sm" c="dimmed">
+                  One <Code>KEY=value</Code> per line, the value as written
+                  (quotes included).
+                </Text>
                 <MonacoEditor
                   value={envText}
                   onValueChange={setEnvText}
@@ -986,7 +743,11 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
               </Stack>
 
               {!disabled && (
-                <Button onClick={onConfirm} leftSection={<CheckCircle />}>
+                <Button
+                  onClick={onConfirm}
+                  leftSection={<CheckCircle />}
+                  disabled={parsedCommand.error !== undefined}
+                >
                   Confirm
                 </Button>
               )}
@@ -997,424 +758,43 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
     },
   },
   // Repo
-  CloneRepo: {
-    params: { repo: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Repo"
-        selected={params.repo}
-        onSelect={(repo) => setParams({ repo })}
-        disabled={disabled}
-      />
-    ),
-  },
-  BatchCloneRepo: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match repos"
-          value={
-            params.pattern ||
-            "# Match repos by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
-  PullRepo: {
-    params: { repo: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Repo"
-        selected={params.repo}
-        onSelect={(repo) => setParams({ repo })}
-        disabled={disabled}
-      />
-    ),
-  },
-  BatchPullRepo: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match repos"
-          value={
-            params.pattern ||
-            "# Match repos by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
-  BuildRepo: {
-    params: { repo: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Repo"
-        selected={params.repo}
-        onSelect={(repo) => setParams({ repo })}
-        disabled={disabled}
-      />
-    ),
-  },
-  BatchBuildRepo: {
-    params: { pattern: "", tags: [] },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <TextUpdateModal
-          title="Match repos"
-          value={
-            params.pattern ||
-            "# Match repos by name, id, wildcard, or \\regex\\.\n"
-          }
-          onUpdate={(pattern) =>
-            setParams({ ...params, pattern })
-          }
-          disabled={disabled}
-          useMonaco
-          monacoLanguage="string_list"
-        />
-        <TagMultiSelector
-          title="Match Tags"
-          value={params.tags ?? []}
-          onChange={(tags) => setParams({ ...params, tags })}
-          disabled={disabled}
-          useName
-        />
-      </Group>
-    ),
-  },
-  CancelRepoBuild: {
-    params: { repo: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Repo"
-        selected={params.repo}
-        onSelect={(repo) => setParams({ repo })}
-        disabled={disabled}
-      />
-    ),
-  },
+  CloneRepo: resourceEditor<"CloneRepo">("Repo", "repo"),
+  BatchCloneRepo: batchEditor<"BatchCloneRepo">("repos"),
+  PullRepo: resourceEditor<"PullRepo">("Repo", "repo"),
+  BatchPullRepo: batchEditor<"BatchPullRepo">("repos"),
+  BuildRepo: resourceEditor<"BuildRepo">("Repo", "repo"),
+  BatchBuildRepo: batchEditor<"BatchBuildRepo">("repos"),
+  CancelRepoBuild: resourceEditor<"CancelRepoBuild">("Repo", "repo"),
   // Server
-  StartContainer: {
-    params: { server: "", container: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <ResourceSelector
-          type="Server"
-          selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
-          disabled={disabled}
-        />
-        <ContainerSelector
-          serverId={params.server}
-          selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
-          disabled={disabled}
-        />
-      </Group>
-    ),
-  },
-  RestartContainer: {
-    params: { server: "", container: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <ResourceSelector
-          type="Server"
-          selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
-          disabled={disabled}
-        />
-        <ContainerSelector
-          serverId={params.server}
-          selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
-          disabled={disabled}
-        />
-      </Group>
-    ),
-  },
-  PauseContainer: {
-    params: { server: "", container: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <ResourceSelector
-          type="Server"
-          selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
-          disabled={disabled}
-        />
-        <ContainerSelector
-          serverId={params.server}
-          selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
-          disabled={disabled}
-        />
-      </Group>
-    ),
-  },
-  UnpauseContainer: {
-    params: { server: "", container: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <ResourceSelector
-          type="Server"
-          selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
-          disabled={disabled}
-        />
-        <ContainerSelector
-          serverId={params.server}
-          selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
-          disabled={disabled}
-        />
-      </Group>
-    ),
-  },
-  StopContainer: {
-    params: { server: "", container: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <ResourceSelector
-          type="Server"
-          selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
-          disabled={disabled}
-        />
-        <ContainerSelector
-          serverId={params.server}
-          selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
-          disabled={disabled}
-        />
-      </Group>
-    ),
-  },
-  DestroyContainer: {
-    params: { server: "", container: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <Group>
-        <ResourceSelector
-          type="Server"
-          selected={params.server}
-          onSelect={(server) =>
-            setParams({ server, container: params.container })
-          }
-          disabled={disabled}
-        />
-        <ContainerSelector
-          serverId={params.server}
-          selected={params.container}
-          onSelect={(container) =>
-            setParams({ server: params.server, container })
-          }
-          disabled={disabled}
-        />
-      </Group>
-    ),
-  },
-  StartAllContainers: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
-        disabled={disabled}
-      />
-    ),
-  },
-  RestartAllContainers: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
-        disabled={disabled}
-      />
-    ),
-  },
-  PauseAllContainers: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
-        disabled={disabled}
-      />
-    ),
-  },
-  UnpauseAllContainers: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
-        disabled={disabled}
-      />
-    ),
-  },
-  StopAllContainers: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(id) => setParams({ server: id })}
-        disabled={disabled}
-      />
-    ),
-  },
-  PruneContainers: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(server) => setParams({ server })}
-        disabled={disabled}
-      />
-    ),
-  },
-  PruneNetworks: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(server) => setParams({ server })}
-        disabled={disabled}
-      />
-    ),
-  },
-  PruneImages: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(server) => setParams({ server })}
-        disabled={disabled}
-      />
-    ),
-  },
-  PruneVolumes: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(server) => setParams({ server })}
-        disabled={disabled}
-      />
-    ),
-  },
-  PruneDockerBuilders: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(server) => setParams({ server })}
-        disabled={disabled}
-      />
-    ),
-  },
-  PruneBuildx: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(server) => setParams({ server })}
-        disabled={disabled}
-      />
-    ),
-  },
-  PruneSystem: {
-    params: { server: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="Server"
-        selected={params.server}
-        onSelect={(server) => setParams({ server })}
-        disabled={disabled}
-      />
-    ),
-  },
-  RunSync: {
-    params: { sync: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="ResourceSync"
-        selected={params.sync}
-        onSelect={(id) => setParams({ sync: id })}
-        disabled={disabled}
-      />
-    ),
-  },
-  CommitSync: {
-    params: { sync: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <ResourceSelector
-        type="ResourceSync"
-        selected={params.sync}
-        onSelect={(id) => setParams({ sync: id })}
-        disabled={disabled}
-      />
-    ),
-  },
+  StartContainer: containerEditor<"StartContainer">(),
+  RestartContainer: containerEditor<"RestartContainer">(),
+  PauseContainer: containerEditor<"PauseContainer">(),
+  UnpauseContainer: containerEditor<"UnpauseContainer">(),
+  StopContainer: containerEditor<"StopContainer">(),
+  DestroyContainer: containerEditor<"DestroyContainer">(),
+  StartAllContainers: resourceEditor<"StartAllContainers">("Server", "server"),
+  RestartAllContainers: resourceEditor<"RestartAllContainers">(
+    "Server",
+    "server",
+  ),
+  PauseAllContainers: resourceEditor<"PauseAllContainers">("Server", "server"),
+  UnpauseAllContainers: resourceEditor<"UnpauseAllContainers">(
+    "Server",
+    "server",
+  ),
+  StopAllContainers: resourceEditor<"StopAllContainers">("Server", "server"),
+  PruneContainers: resourceEditor<"PruneContainers">("Server", "server"),
+  PruneNetworks: resourceEditor<"PruneNetworks">("Server", "server"),
+  PruneImages: resourceEditor<"PruneImages">("Server", "server"),
+  PruneVolumes: resourceEditor<"PruneVolumes">("Server", "server"),
+  PruneDockerBuilders: resourceEditor<"PruneDockerBuilders">(
+    "Server",
+    "server",
+  ),
+  PruneBuildx: resourceEditor<"PruneBuildx">("Server", "server"),
+  PruneSystem: resourceEditor<"PruneSystem">("Server", "server"),
+  RunSync: resourceEditor<"RunSync">("ResourceSync", "sync"),
+  CommitSync: resourceEditor<"CommitSync">("ResourceSync", "sync"),
 
   ClearRepoCache: {
     params: {},
@@ -1426,16 +806,17 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
   },
   GlobalAutoUpdate: {
     params: { skip_auto_update: false },
+    // A labelled switch (keyboard and screen readers reach it), it was
+    // a Switch without onChange in a clickable group.
     Component: ({ params, setParams, disabled }) => (
-      <Group
-        style={{ cursor: "pointer" }}
-        onClick={() =>
-          setParams({ skip_auto_update: !params.skip_auto_update })
+      <Switch
+        label="Skip redeploy"
+        checked={!!params.skip_auto_update}
+        onChange={(e) =>
+          setParams({ ...params, skip_auto_update: e.currentTarget.checked })
         }
-      >
-        <Switch checked={params.skip_auto_update} disabled={disabled} />
-        Skip redeploy
-      </Group>
+        disabled={disabled}
+      />
     ),
   },
   RotateAllServerKeys: {
@@ -1445,65 +826,104 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
   RotateCoreKeys: {
     params: {},
     Component: ({ params, setParams, disabled }) => (
-      <Group
-        style={{ cursor: !disabled ? "pointer" : undefined }}
-        onClick={() => {
-          if (!disabled) {
-            setParams({ force: !params.force });
-          }
-        }}
-      >
-        Force:
-        <Switch checked={params.force} disabled={disabled} />
-      </Group>
+      <Switch
+        label="Force"
+        labelPosition="left"
+        checked={!!params.force}
+        onChange={(e) =>
+          setParams({ ...params, force: e.currentTarget.checked })
+        }
+        disabled={disabled}
+      />
     ),
+  },
+  RotateEncryptionKey: {
+    params: {},
+    Component: () => <></>,
   },
 
   SendAlert: {
     params: { message: "" },
-    Component: ({ params, setParams, disabled }) => (
-      <TextUpdateModal
-        title="Alert message"
-        value={params.message}
-        placeholder="Configure custom alert message"
-        onUpdate={(message) => setParams({ message })}
-        disabled={disabled}
-        useMonaco
-        monacoLanguage={undefined}
-      />
-    ),
+    Component: ({ params, setParams, disabled }) => {
+      const admin = !!useUser().data?.admin;
+      return (
+        <Group>
+          <Select
+            aria-label="Alert level"
+            value={params.level ?? Types.SeverityLevel.Ok}
+            onChange={(level) =>
+              level &&
+              setParams({ ...params, level: level as Types.SeverityLevel })
+            }
+            data={Object.values(Types.SeverityLevel)}
+            disabled={disabled}
+            w={130}
+          />
+          <TextUpdateModal
+            title="Alert message"
+            value={params.message}
+            placeholder="Configure custom alert message"
+            onUpdate={(message) => setParams({ ...params, message })}
+            disabled={disabled}
+            useMonaco
+            monacoLanguage={undefined}
+          />
+          <TextUpdateModal
+            title="Alert details"
+            value={params.details}
+            placeholder="Optional details"
+            onUpdate={(details) => setParams({ ...params, details })}
+            disabled={disabled}
+            useMonaco
+            monacoLanguage={undefined}
+            target={(open) => (
+              <Button variant="outline" onClick={open}>
+                Details
+              </Button>
+            )}
+          />
+          {/* Core stores the Alerters by id: shown by name. */}
+          <ResourceMultiSelector
+            type="Alerter"
+            value={params.alerters ?? []}
+            onChange={(alerters) => setParams({ ...params, alerters })}
+            placeholder={
+              admin ? "Alerters with Custom alerts" : "Alerters to send to"
+            }
+            disabled={disabled}
+            byId
+            // Empty sends to every Alerter, which only an admin may
+            // configure: Core refuses the save.
+            error={
+              sendAlertAlertersRequired(params.alerters, admin)
+                ? "Required"
+                : undefined
+            }
+          />
+        </Group>
+      );
+    },
   },
 
   Sleep: {
     params: { duration_ms: 0 },
-    Component: ({ params, setParams, disabled }) => {
-      const [internal, setInternal] = useState(
-        params.duration_ms?.toString() ?? "",
-      );
-      useEffect(() => {
-        setInternal(params.duration_ms?.toString() ?? "");
-      }, [params.duration_ms]);
-      const durationMs = Number(internal);
-      return (
-        <TextInput
-          placeholder="Duration in milliseconds"
-          value={internal}
-          onChange={(e) => setInternal(e.target.value)}
-          onBlur={() => {
-            const duration_ms = Number(internal);
-            if (duration_ms) {
-              setParams({ duration_ms });
-            } else {
-              notifications.show({
-                message: "Duration must be valid number",
-                color: "red",
-              });
-            }
-          }}
-          disabled={disabled}
-          error={!durationMs ? "Duration must be a valid number" : undefined}
-        />
-      );
-    },
+    // Whole milliseconds (`duration_ms` is an i64): an emptied input
+    // isn't saved, and a focus / blur alone writes nothing (the hand
+    // written field wrote the stage on every blur, took 1.5, which then
+    // failed the save, and flagged the default 0 as invalid).
+    Component: ({ params, setParams, disabled }) => (
+      <ConfigNumberInput
+        value={params.duration_ms}
+        onValueChange={(duration_ms) => setParams({ ...params, duration_ms })}
+        min={0}
+        max={Number.MAX_SAFE_INTEGER}
+        allowDecimal={false}
+        rightSection="ms"
+        placeholder="Duration in milliseconds"
+        aria-label="Sleep duration in milliseconds"
+        disabled={disabled}
+        w={200}
+      />
+    ),
   },
 };

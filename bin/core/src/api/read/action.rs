@@ -1,4 +1,3 @@
-use anyhow::Context;
 use komodo_client::{
   api::read::*,
   entities::{
@@ -13,9 +12,9 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::query::{get_action_state, get_all_tags},
-  permission::get_check_permissions,
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  state::{action_state_cache, action_states},
+  state::{action_state_cache, action_states, all_resources_cache},
 };
 
 use super::{ReadArgs, list_limit};
@@ -25,14 +24,18 @@ impl Resolve<ReadArgs> for GetAction {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Action> {
-    Ok(
-      get_check_permissions::<Action>(
-        &self.action,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut action = get_check_permissions::<Action>(
+      &self.action,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Action>(
+      &mut action,
+      user,
+    )
+    .await?;
+    Ok(action)
   }
 }
 
@@ -100,7 +103,7 @@ impl Resolve<ReadArgs> for ListFullActions {
     };
     let states = self.query.specific.states.clone();
     let limit = list_limit(self.limit);
-    Ok(
+    let mut resources =
       resource::list_full_for_user_filtered::<Action, _>(
         self.query,
         limit,
@@ -121,8 +124,19 @@ impl Resolve<ReadArgs> for ListFullActions {
           }
         },
       )
-      .await?,
+      .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Action>(
+      &mut resources,
+      user,
+    );
+    // The script masked without Write.
+    resource::contents::config_contents_list_for_user::<Action>(
+      &mut resources,
+      user,
     )
+    .await?;
+    Ok(resources)
   }
 }
 
@@ -152,16 +166,13 @@ impl Resolve<ReadArgs> for GetActionsSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetActionsSummaryResponse> {
-    let actions = resource::list_full_for_user::<Action>(
-      Default::default(),
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let actions = cached_resources_for_user::<Action>(
+      &all,
       user,
       PermissionLevel::Read.into(),
-      &[],
     )
-    .await
-    .context("failed to get actions from db")?;
+    .await?;
 
     let mut res = GetActionsSummaryResponse::default();
 

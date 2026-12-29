@@ -29,7 +29,7 @@ impl DockerClient {
   ) -> anyhow::Result<SwarmTask> {
     self
       .docker
-      .inspect_task(task_id)
+      .inspect_task(url_path_name("task", task_id)?)
       .await
       .map(convert_task)
       .with_context(|| {

@@ -1,4 +1,5 @@
 import { useRead } from "@/lib/hooks";
+import { providerDomainOptions, providersRead } from "@/lib/providers";
 import { ConfigItem } from "mogh_ui";
 import { Button, Group, Select, SelectProps, TextInput } from "@mantine/core";
 import { useState } from "react";
@@ -23,14 +24,8 @@ export default function ProviderSelector({
   showLabel,
   ...selectorProps
 }: ProviderSelectorProps) {
-  const [dbRequest, configRequest]:
-    | ["ListGitProviderAccounts", "ListGitProvidersFromConfig"]
-    | ["ListImageRegistryAccounts", "ListImageRegistriesFromConfig"] =
-    accountType === "git"
-      ? ["ListGitProviderAccounts", "ListGitProvidersFromConfig"]
-      : ["ListImageRegistryAccounts", "ListImageRegistriesFromConfig"];
-  const dbProviders = useRead(dbRequest, {}).data;
-  const configProviders = useRead(configRequest, {}).data;
+  // Holds the stored accounts' domains too ([providersRead]).
+  const providers = useRead(providersRead(accountType), {}).data;
   const [customMode, setCustomMode] = useState(false);
 
   if (customMode) {
@@ -52,28 +47,13 @@ export default function ProviderSelector({
     );
   }
 
-  const domains = new Set<string>();
-  selected && domains.add(selected);
-  for (const provider of dbProviders ?? []) {
-    domains.add(provider.domain);
-  }
-  for (const provider of configProviders ?? []) {
-    domains.add(provider.domain);
-  }
-  const providers = ["None", ...domains];
-  providers.sort();
-
-  if (showCustom) {
-    providers.push("Custom");
-  }
-
   return (
     <Select
       placeholder="Select Provider"
       label={showLabel && "Domain"}
       value={selected || "None"}
       disabled={disabled}
-      data={providers}
+      data={providerDomainOptions(providers, selected, showCustom)}
       onChange={(value) => {
         if (value === "Custom") {
           onSelect("");

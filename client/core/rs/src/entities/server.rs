@@ -21,10 +21,9 @@ use super::{
 };
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Server)]
-pub struct ServerSchema(
-  #[schema(inline)] pub Resource<ServerConfig, ServerInfo>,
+super::resource::alias_schema!(
+  ServerSchema, "Server", Server,
+  deps: [ServerConfig, ServerInfo]
 );
 
 #[typeshare]
@@ -33,14 +32,22 @@ pub type Server = Resource<ServerConfig, ServerInfo>;
 #[typeshare]
 pub type ServerListItem = ResourceListItem<ServerListItemInfo>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ServerListItemSchema, "ServerListItem", ServerListItem,
+  deps: [ServerListItemInfo]
+);
+
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ServerListItemInfo {
   /// The server's state.
   pub state: ServerState,
-  /// If there is an error reaching
-  /// the server, message will be given here.
+  /// The error reaching the server (its state is then `NotOk`), or
+  /// the error of its Docker failing to list the containers: the
+  /// server is then still `Ok` (its stats and the rest still work),
+  /// while its Stacks / Deployments are `Unknown`.
   pub err: Option<_Serror>,
   /// System stats, if available
   pub stats: Option<MinimalSystemStats>,
@@ -59,7 +66,8 @@ pub struct ServerListItemInfo {
   pub external_address: Option<String>,
   /// Host public ip, if it could be resolved.
   pub public_ip: Option<String>,
-  /// Whether server is configured to send disconnected alerts.
+  /// Whether server is configured to send disconnected alerts
+  /// (also Docker unavailable).
   pub send_unreachable_alerts: bool,
   /// Whether server is configured to send cpu alerts.
   pub send_cpu_alerts: bool,
@@ -71,10 +79,17 @@ pub struct ServerListItemInfo {
   pub send_version_mismatch_alerts: bool,
   /// The Komodo Periphery version.
   pub version: Option<String>,
-  /// The public key of Periphery
+  /// The Periphery public key the Server's connection logged in
+  /// with (the key Periphery proved it holds), else the one pinned on
+  /// the Server. Never the key Periphery reports of itself.
+  ///
+  /// Followed by a `.` and the fingerprint of Periphery's
+  /// post-quantum (ML-DSA-65) key when it proved one (Periphery from
+  /// v2.4 on), or one is pinned: `<public key>.<fingerprint>`.
   pub public_key: Option<String>,
   /// If a Periphery fails to authenticate to Core with invalid Periphery public key,
-  /// it will be stored here to accept the connection later on.
+  /// it will be stored here to accept the connection later on. In
+  /// the form of `public_key`: what the Periphery proved to hold.
   pub attempted_public_key: Option<String>,
   /// Whether server is configured to send unreachable alerts.
   /// Whether terminals are disabled for this Server.
@@ -89,13 +104,42 @@ pub struct ServerListItemInfo {
 pub struct ServerInfo {
   /// If a Periphery fails to authenticate to Core
   /// for a disconnected server with invalid Periphery public key,
-  /// it will be stored here to accept the connection later on.
+  /// it will be stored here to accept the connection later on:
+  /// the key it proved to hold, followed by a `.` and the
+  /// fingerprint of its post-quantum key when it proved one.
   #[serde(default)]
   pub attempted_public_key: String,
   /// The expected public key associated with
-  /// private key of the periphery agent.
+  /// private key of the periphery agent. When empty, the key of the
+  /// Server's first login is pinned here (outbound: the Periphery
+  /// answering at its address; inbound: a key of the Core config's
+  /// `periphery_public_keys`), unless another Server has that key: a
+  /// Periphery is the identity of one Server.
   #[serde(default)]
   pub public_key: String,
+  /// The fingerprint of the post-quantum (ML-DSA-65) key pinned
+  /// with `public_key`: Periphery has to prove both to log in, so
+  /// its X25519 private key alone (computed from the public key by
+  /// a quantum computer some day) logs nobody in. Pinned the first
+  /// time the Periphery proves one (v2.4 or newer), or set with the
+  /// key (`<public key>.<fingerprint>`). Empty while none is pinned:
+  /// the X25519 key alone is accepted.
+  #[serde(default)]
+  pub public_key_post_quantum: String,
+  /// The next public key of a Periphery key rotation in progress
+  /// (RotateServerKeys, RotateAllServerKeys), accepted as well as
+  /// `public_key`: Periphery switches to it after Core stored it, so
+  /// a step of the rotation failing midway leaves the Server
+  /// reachable. It becomes the `public_key` when the rotation
+  /// completes, or Periphery logs in with it. Empty without a
+  /// rotation in progress.
+  #[serde(default)]
+  pub pending_public_key: String,
+  /// The fingerprint of the post-quantum key pinned with
+  /// `pending_public_key` (see `public_key_post_quantum`), as
+  /// Periphery named it when it began the rotation.
+  #[serde(default)]
+  pub pending_public_key_post_quantum: String,
 }
 
 #[typeshare(serialized_as = "Partial<ServerConfig>")]
@@ -156,14 +200,6 @@ pub struct ServerConfig {
   #[partial_default(default_auto_rotate_keys())]
   pub auto_rotate_keys: bool,
 
-  /// Deprecated. Use private / public keys instead.
-  /// An optional override passkey to use
-  /// to authenticate with periphery agent.
-  /// If this is empty, will use passkey in core config.
-  #[serde(default)]
-  #[builder(default)]
-  pub passkey: String,
-
   /// Sometimes the system stats reports a mount path that is not desired.
   /// Use this field to filter it out from the report.
   #[serde(default, deserialize_with = "string_list_deserializer")]
@@ -197,7 +233,10 @@ pub struct ServerConfig {
   #[partial_default(default_stats_monitoring())]
   pub stats_monitoring: bool,
 
-  /// Whether to send alerts about the servers reachability
+  /// Whether to send alerts about the servers reachability: the
+  /// Periphery can't be reached (ServerUnreachable), or it answers but
+  /// Docker on it doesn't list the containers of the Stacks /
+  /// Deployments on it (ServerDockerUnavailable).
   #[serde(default = "default_send_alerts")]
   #[builder(default = "default_send_alerts()")]
   #[partial_default(default_send_alerts())]
@@ -342,7 +381,6 @@ impl Default for ServerConfig {
       send_disk_alerts: default_send_alerts(),
       send_version_mismatch_alerts: default_send_alerts(),
       region: Default::default(),
-      passkey: Default::default(),
       cpu_warning: default_cpu_warning(),
       cpu_critical: default_cpu_critical(),
       mem_warning: default_mem_warning(),
@@ -436,7 +474,9 @@ pub struct ServerHealth {
 pub struct PeripheryInformation {
   /// The Periphery version.
   pub version: String,
-  /// The public key of Periphery
+  /// The public key of Periphery, as it reports it (its claim): the
+  /// X25519 key alone. The key it logged in with is the Server list
+  /// item's `public_key`.
   pub public_key: String,
   /// Whether terminals are disabled on this Periphery server
   pub terminals_disabled: bool,
@@ -513,6 +553,12 @@ pub enum ServerState {
 /// Server-specific query
 #[typeshare]
 pub type ServerQuery = ResourceQuery<ServerQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  ServerQuerySchema, "ServerQuery", ServerQuery,
+  deps: [ServerQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

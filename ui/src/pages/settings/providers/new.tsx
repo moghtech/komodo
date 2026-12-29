@@ -4,6 +4,7 @@ import {
   Button,
   Group,
   Modal,
+  PasswordInput,
   Stack,
   Switch,
   Text,
@@ -19,11 +20,20 @@ export default function NewProviderAccount({
 }: {
   type: "GitProvider" | "ImageRegistry";
 }) {
-  const [opened, { open, close }] = useDisclosure();
+  const [opened, { open, close: _close }] = useDisclosure();
   const [domain, setDomain] = useState("");
   const [https, setHttps] = useState(true);
   const [username, setUsername] = useState("");
   const [token, setToken] = useState("");
+  // The dialog stays mounted with the page: without a reset the next
+  // account opened with the previous one's fields, token included.
+  const close = () => {
+    setDomain("");
+    setHttps(true);
+    setUsername("");
+    setToken("");
+    _close();
+  };
   const invalidate = useInvalidate();
   const { mutate: create, isPending } = useWrite(`Create${type}Account`, {
     onSuccess: () => {
@@ -36,7 +46,14 @@ export default function NewProviderAccount({
 
   const form: Array<
     | undefined
-    | [string, string, (e: ChangeEvent<HTMLInputElement>) => void, false]
+    | [
+        string,
+        string,
+        (e: ChangeEvent<HTMLInputElement>) => void,
+        false,
+        /** Masked, as the accounts table masks it. */
+        secret?: true,
+      ]
     | [string, boolean, (checked: boolean) => void, true]
   > = [
     [
@@ -59,6 +76,7 @@ export default function NewProviderAccount({
       token,
       (e: ChangeEvent<HTMLInputElement>) => setToken(e.target.value),
       false,
+      true,
     ],
   ];
   const accountType =
@@ -76,9 +94,8 @@ export default function NewProviderAccount({
           {form.map((item) => {
             if (!item) return;
 
-            const [title, value, onChange, bool] = item;
-
-            if (bool) {
+            if (item[3]) {
+              const [title, value, onChange] = item;
               return (
                 <Group key={title} justify="space-between">
                   {title}
@@ -90,13 +107,18 @@ export default function NewProviderAccount({
               );
             }
 
+            const [title, value, onChange, , secret] = item;
+            const Input = secret ? PasswordInput : TextInput;
             return (
               <Group key={title} justify="space-between">
                 {title}
-                <TextInput
+                <Input
                   placeholder={`Input ${title.toLowerCase()}`}
                   value={value}
                   onChange={onChange}
+                  // Next to a Username: never the browser's saved
+                  // login password.
+                  autoComplete={secret ? "new-password" : undefined}
                   w={{ base: 200, lg: 300 }}
                 />
               </Group>

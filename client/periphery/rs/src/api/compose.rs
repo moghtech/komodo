@@ -1,5 +1,5 @@
 use komodo_client::entities::{
-  FileContents, RepoExecutionResponse, SearchCombinator,
+  FileContents, SearchCombinator,
   repo::Repo,
   stack::{Stack, StackFileDependency, StackRemoteFileContents},
   update::Log,
@@ -104,30 +104,9 @@ pub struct WriteComposeContentsToHost {
 
 //
 
-/// Write and commit compose contents.
-/// Only works with git repo based stacks.
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
-#[response(RepoExecutionResponse)]
-#[error(anyhow::Error)]
-pub struct WriteCommitComposeContents {
-  /// The stack to write to.
-  pub stack: Stack,
-  /// Optional linked repo.
-  pub repo: Option<Repo>,
-  /// The username of user which committed the file.
-  pub username: Option<String>,
-  /// Relative to the stack folder + run directory.
-  pub file_path: String,
-  /// The contents to write.
-  pub contents: String,
-  /// If provided, use it to login in. Otherwise check periphery local git providers.
-  pub git_token: Option<String>,
-}
-
-//
-
-/// Rewrites the compose directory, pulls any images, takes down existing containers,
-/// and runs docker compose up. Response: [ComposePullResponse]
+/// Writes the Stack (its files, or the clone / pull of its repo), and
+/// pulls its images with `docker compose pull`, unless `write_only`.
+/// Response: [ComposePullResponse]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[response(ComposePullResponse)]
 #[error(anyhow::Error)]
@@ -147,6 +126,13 @@ pub struct ComposePull {
   /// Propogate any secret replacers from core interpolation.
   #[serde(default)]
   pub replacers: Vec<(String, String)>,
+  /// Only write the Stack, without logging in to the registry or
+  /// pulling the images: for the restart of DeployStackIfChanged,
+  /// which needs the latest files on the host, not the images.
+  /// Defaults to false, so a request without it (an older Core) pulls
+  /// as before. An older Periphery ignores it and pulls anyway.
+  #[serde(default)]
+  pub write_only: bool,
 }
 
 /// Response for [ComposePull]

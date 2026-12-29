@@ -1,18 +1,26 @@
 import { useMemo } from "react";
 import { useFullResourceSync, useResourceSync } from ".";
-import { useResourceSyncTabsView } from "./hooks";
+import { ResourceSyncTabsView, useResourceSyncTabsView } from "./hooks";
 import { MobileFriendlyTabsSelector, TabNoContent } from "mogh_ui";
 import { Tabs } from "@mantine/core";
 import ResourceSyncConfig from "./config";
 import { resourceSyncStateIntention } from "@/lib/color";
 import ResourceSyncInfo from "./info";
 import ResourceSyncPending from "./pending";
+import { usePermissions } from "@/lib/hooks";
+import { syncFilesHidden } from "@/lib/sync";
 
 export default function ResourceSyncTabs({ id }: { id: string }) {
   const info = useResourceSync(id)?.info;
   const sync = useFullResourceSync(id);
+  const { level, specific } = usePermissions({
+    type: "ResourceSync",
+    id,
+  });
+  // Core only returns the sync files with Write or Inspect on the Sync.
+  const infoDisabled = syncFilesHidden(level, specific);
   const { view, setView, hideInfo, showExecute, showCommit } =
-    useResourceSyncTabsView(sync);
+    useResourceSyncTabsView(sync, infoDisabled);
 
   const tabsNoContent = useMemo<TabNoContent[]>(
     () => [
@@ -22,6 +30,7 @@ export default function ResourceSyncTabs({ id }: { id: string }) {
       {
         value: "Info",
         hidden: hideInfo,
+        disabled: infoDisabled,
       },
       {
         value: "Execute",
@@ -33,14 +42,14 @@ export default function ResourceSyncTabs({ id }: { id: string }) {
         disabled: !showCommit,
       },
     ],
-    [hideInfo, sync?.config?.managed, showExecute, showCommit],
+    [hideInfo, infoDisabled, sync?.config?.managed, showExecute, showCommit],
   );
 
   const Selector = (
     <MobileFriendlyTabsSelector
       tabs={tabsNoContent}
       value={view}
-      onValueChange={setView as any}
+      onValueChange={(value) => setView(value as ResourceSyncTabsView)}
     />
   );
 

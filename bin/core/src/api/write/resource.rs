@@ -46,38 +46,44 @@ impl Resolve<WriteArgs> for UpdateResourceMeta {
         );
       }
       ResourceTarget::Swarm(id) => {
-        resource::update_meta::<Swarm>(&id, meta, args).await?;
+        resource::update_meta::<Swarm>(&id, meta, &args.user).await?;
       }
       ResourceTarget::Server(id) => {
-        resource::update_meta::<Server>(&id, meta, args).await?;
+        resource::update_meta::<Server>(&id, meta, &args.user)
+          .await?;
       }
       ResourceTarget::Stack(id) => {
-        resource::update_meta::<Stack>(&id, meta, args).await?;
+        resource::update_meta::<Stack>(&id, meta, &args.user).await?;
       }
       ResourceTarget::Deployment(id) => {
-        resource::update_meta::<Deployment>(&id, meta, args).await?;
+        resource::update_meta::<Deployment>(&id, meta, &args.user)
+          .await?;
       }
       ResourceTarget::Build(id) => {
-        resource::update_meta::<Build>(&id, meta, args).await?;
+        resource::update_meta::<Build>(&id, meta, &args.user).await?;
       }
       ResourceTarget::Repo(id) => {
-        resource::update_meta::<Repo>(&id, meta, args).await?;
+        resource::update_meta::<Repo>(&id, meta, &args.user).await?;
       }
       ResourceTarget::Procedure(id) => {
-        resource::update_meta::<Procedure>(&id, meta, args).await?;
+        resource::update_meta::<Procedure>(&id, meta, &args.user)
+          .await?;
       }
       ResourceTarget::Action(id) => {
-        resource::update_meta::<Action>(&id, meta, args).await?;
+        resource::update_meta::<Action>(&id, meta, &args.user)
+          .await?;
       }
       ResourceTarget::ResourceSync(id) => {
-        resource::update_meta::<ResourceSync>(&id, meta, args)
+        resource::update_meta::<ResourceSync>(&id, meta, &args.user)
           .await?;
       }
       ResourceTarget::Builder(id) => {
-        resource::update_meta::<Builder>(&id, meta, args).await?;
+        resource::update_meta::<Builder>(&id, meta, &args.user)
+          .await?;
       }
       ResourceTarget::Alerter(id) => {
-        resource::update_meta::<Alerter>(&id, meta, args).await?;
+        resource::update_meta::<Alerter>(&id, meta, &args.user)
+          .await?;
       }
     }
     Ok(UpdateResourceMetaResponse {})

@@ -1,7 +1,7 @@
 use anyhow::Context;
 use bytes::Bytes;
 use futures_util::{
-  SinkExt, StreamExt, TryStreamExt,
+  Sink, SinkExt, Stream, StreamExt, TryStreamExt,
   stream::{SplitSink, SplitStream},
 };
 use tokio::net::TcpStream;
@@ -120,12 +120,7 @@ impl TerminalWebsocket {
     &mut self,
     message: TerminalStdinMessage,
   ) -> anyhow::Result<()> {
-    let message = message.into_terminal_message()?.into_ws_message();
-    self
-      .0
-      .send(message)
-      .await
-      .context("Failed to forward stdin message")
+    send_stdin_message(&mut self.0, message).await
   }
 
   pub async fn send_stdin_bytes(
@@ -149,22 +144,49 @@ impl TerminalWebsocket {
   pub async fn receive_stdout(
     &mut self,
   ) -> anyhow::Result<Option<Bytes>> {
-    loop {
-      match self.0.try_next().await.context("Websocket read error")? {
-        Some(tungstenite::Message::Binary(bytes)) => {
-          return Ok(Some(bytes));
-        }
-        Some(tungstenite::Message::Text(text)) => {
-          return Ok(Some(text.into()));
-        }
-        Some(tungstenite::Message::Close(_)) | None => {
-          return Ok(None);
-        }
-        // Can ignore these message types
-        Some(tungstenite::Message::Ping(_))
-        | Some(tungstenite::Message::Pong(_))
-        | Some(tungstenite::Message::Frame(_)) => continue,
+    receive_stdout(&mut self.0).await
+  }
+}
+
+/// Sends a stdin message (bytes to forward, or a resize) to the
+/// terminal, through the whole socket or its write half.
+async fn send_stdin_message<S>(
+  sink: &mut S,
+  message: TerminalStdinMessage,
+) -> anyhow::Result<()>
+where
+  S: Sink<tungstenite::Message, Error = tungstenite::Error> + Unpin,
+{
+  let message = message.into_terminal_message()?.into_ws_message();
+  sink
+    .send(message)
+    .await
+    .context("Failed to forward stdin message")
+}
+
+/// The next output of the terminal, `None` once it closed, from the
+/// whole socket or its read half.
+async fn receive_stdout<S>(
+  stream: &mut S,
+) -> anyhow::Result<Option<Bytes>>
+where
+  S: Stream<Item = tungstenite::Result<tungstenite::Message>> + Unpin,
+{
+  loop {
+    match stream.try_next().await.context("Websocket read error")? {
+      Some(tungstenite::Message::Binary(bytes)) => {
+        return Ok(Some(bytes));
       }
+      Some(tungstenite::Message::Text(text)) => {
+        return Ok(Some(text.into()));
+      }
+      Some(tungstenite::Message::Close(_)) | None => {
+        return Ok(None);
+      }
+      // Can ignore these message types
+      Some(tungstenite::Message::Ping(_))
+      | Some(tungstenite::Message::Pong(_))
+      | Some(tungstenite::Message::Frame(_)) => continue,
     }
   }
 }
@@ -181,12 +203,7 @@ impl TerminalWebsocketSink {
     &mut self,
     message: TerminalStdinMessage,
   ) -> anyhow::Result<()> {
-    let message = message.into_terminal_message()?.into_ws_message();
-    self
-      .0
-      .send(message)
-      .await
-      .context("Failed to forward stdin message")
+    send_stdin_message(&mut self.0, message).await
   }
 
   pub async fn send_stdin_bytes(
@@ -217,22 +234,34 @@ impl TerminalWebsocketStream {
   pub async fn receive_stdout(
     &mut self,
   ) -> anyhow::Result<Option<Bytes>> {
-    loop {
-      match self.0.try_next().await.context("Websocket read error")? {
-        Some(tungstenite::Message::Binary(bytes)) => {
-          return Ok(Some(bytes));
-        }
-        Some(tungstenite::Message::Text(text)) => {
-          return Ok(Some(text.into()));
-        }
-        Some(tungstenite::Message::Close(_)) | None => {
-          return Ok(None);
-        }
-        // Can ignore these message types
-        Some(tungstenite::Message::Ping(_))
-        | Some(tungstenite::Message::Pong(_))
-        | Some(tungstenite::Message::Frame(_)) => continue,
-      }
-    }
+    receive_stdout(&mut self.0).await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use futures_util::stream;
+
+  use super::*;
+
+  /// The output of the terminal, until it closes; control messages
+  /// are skipped.
+  #[tokio::test]
+  async fn stdout_skips_control_messages() {
+    let mut messages = stream::iter([
+      Ok(tungstenite::Message::Ping(Bytes::new())),
+      Ok(tungstenite::Message::Binary(Bytes::from_static(b"out"))),
+      Ok(tungstenite::Message::Text("text".into())),
+      Ok(tungstenite::Message::Close(None)),
+    ]);
+    assert_eq!(
+      receive_stdout(&mut messages).await.unwrap().as_deref(),
+      Some(&b"out"[..])
+    );
+    assert_eq!(
+      receive_stdout(&mut messages).await.unwrap().as_deref(),
+      Some(&b"text"[..])
+    );
+    assert!(receive_stdout(&mut messages).await.unwrap().is_none());
   }
 }

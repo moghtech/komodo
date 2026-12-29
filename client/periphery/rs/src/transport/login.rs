@@ -48,14 +48,13 @@ pub enum LoginMessage {
   /// over its public key to initialize the Server with
   /// allowed connection.
   PublicKey(SpkiPublicKey),
-  /// Used during Core -> Periphery connections.
-  /// If Periphery hasn't set `core_public_keys`,
-  /// will fall back to passkey auth
-  /// for backward compatability with v1
+  /// The first message of every Core -> Periphery connection, sent
+  /// by Periphery. `true` used to ask Core for the legacy passkey
+  /// login, which v2.4 removed: Periphery always sends `false`, and
+  /// Core refuses `true` (from a Periphery before v2.4 which only
+  /// has `passkeys` configured). Still sent and read so Core and
+  /// Periphery of different versions can log in.
   V1PasskeyFlow(bool),
-  /// Core will send the passkey to Periphery to validate
-  /// in the V1PasskeyLogin flow.
-  V1Passkey(Vec<u8>),
 }
 
 impl Encode<EncodedTransportMessage> for LoginMessage {
@@ -77,7 +76,6 @@ impl Encode<EncodedTransportMessage> for LoginMessage {
         let byte = if passkey_flow { 1 } else { 0 };
         vec![byte]
       }
-      LoginMessage::V1Passkey(bytes) => bytes,
     };
     bytes.push(variant_byte);
     let inner = InnerEncodedLoginMessage(bytes);
@@ -149,15 +147,6 @@ impl Decode<LoginMessage> for EncodedLoginMessage {
         };
         LoginMessage::V1PasskeyFlow(passkey_login)
       }
-
-      V1Passkey => {
-        if bytes.is_empty() {
-          return Err(anyhow!(
-            "Got empty LoginMessage V1Passkey bytes"
-          ));
-        }
-        LoginMessage::V1Passkey(bytes)
-      }
     };
 
     Ok(message)
@@ -175,7 +164,8 @@ impl LoginMessageVariant {
       4 => PublicKey,
       // V1
       5 => V1PasskeyFlow,
-      6 => V1Passkey,
+      // 6 was V1Passkey (the passkey itself), removed in v2.4.
+      // Not reused: versions before v2.4 read it as the passkey.
       other => {
         return Err(anyhow!(
           "Got unrecognized LoginMessageVariant byte: {other}"
@@ -195,7 +185,55 @@ impl LoginMessageVariant {
       PublicKey => 4,
       // V1
       V1PasskeyFlow => 5,
-      V1Passkey => 6,
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Core and Periphery of different versions log in with each
+  /// other: the variant bytes never change meaning.
+  #[test]
+  fn variant_bytes_are_stable() {
+    use LoginMessageVariant::*;
+    for (byte, variant) in [
+      (0, Success),
+      (1, Nonce),
+      (2, Handshake),
+      (3, OnboardingFlow),
+      (4, PublicKey),
+      (5, V1PasskeyFlow),
+    ] {
+      assert_eq!(variant.as_byte(), byte);
+      assert_eq!(
+        LoginMessageVariant::from_byte(byte).unwrap(),
+        variant
+      );
+    }
+    // The removed V1Passkey isn't read, nor its byte reused.
+    assert!(LoginMessageVariant::from_byte(6).is_err());
+  }
+
+  /// The first message of a Core -> Periphery login is still read
+  /// by both sides, for a Core or Periphery before v2.4.
+  #[test]
+  fn v1_passkey_flow_round_trips() {
+    for passkey_flow in [false, true] {
+      let message = LoginMessage::V1PasskeyFlow(passkey_flow)
+        .encode()
+        .decode()
+        .unwrap();
+      let TransportMessage::Login(message) = message else {
+        panic!("Expected a login message");
+      };
+      let LoginMessage::V1PasskeyFlow(decoded) =
+        message.decode().unwrap()
+      else {
+        panic!("Expected V1PasskeyFlow");
+      };
+      assert_eq!(decoded, passkey_flow);
     }
   }
 }

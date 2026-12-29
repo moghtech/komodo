@@ -1,6 +1,5 @@
-import { usePermissions, useRead, useWrite } from "@/lib/hooks";
+import { useWrite, useLocalDraft, useConfigCanWrite } from "@/lib/hooks";
 import { Config } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
 import { Types } from "komodo_client";
 import AlerterConfigEndpoint from "./endpoint";
 import AlerterConfigAlertTypes from "./alert-types";
@@ -9,21 +8,23 @@ import ConfigMaintenanceWindows from "@/components/maintenance-windows";
 import { useFullAlerter } from "..";
 
 export default function AlerterConfig({ id }: { id: string }) {
-  const { canWrite } = usePermissions({ type: "Alerter", id });
+  const canWrite = useConfigCanWrite({ type: "Alerter", id });
   const config = useFullAlerter(id)?.config;
-  const global_disabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
   const { mutateAsync } = useWrite("UpdateAlerter");
-  const [update, setUpdate] = useLocalStorage<Partial<Types.AlerterConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.AlerterConfig>>({
     key: `alerter-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
 
   if (!config) return null;
-  const disabled = global_disabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
 
   return (
     <Config
+      // The endpoint url is the credential of most endpoints.
+      secretKeys={["endpoint"]}
       disabled={disabled}
       original={config}
       update={update}

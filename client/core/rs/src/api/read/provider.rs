@@ -46,7 +46,7 @@ pub type GetGitProviderAccountResponse = GitProviderAccount;
   description = "List git provider accounts matching optional query.",
   request_body(content = ListGitProviderAccounts),
   responses(
-    (status = 200, description = "The list of git provider accounts", body = ListGitProviderAccountsResponse),
+    (status = 200, description = "The list of git provider accounts", body = [GitProviderAccount]),
   ),
 )]
 pub fn list_git_provider_accounts() {}
@@ -109,7 +109,7 @@ pub type GetImageRegistryAccountResponse = ImageRegistryAccount;
   description = "List image registry accounts matching optional query.",
   request_body(content = ListImageRegistryAccounts),
   responses(
-    (status = 200, description = "The list of image registry accounts", body = ListImageRegistryAccountsResponse),
+    (status = 200, description = "The list of image registry accounts", body = [ImageRegistryAccount]),
   ),
 )]
 pub fn list_image_registry_accounts() {}

@@ -50,6 +50,8 @@ export default function SpecificPermissionsSection({
       <DataTable
         tableKey="specific-permissions-v1"
         data={tableData}
+        // The level select of a row is stateful: key it by its target.
+        getRowId={(p) => `${p.resource_target.type}:${p.resource_target.id}`}
         columns={[
           {
             accessorKey: "resource_target.type",
@@ -134,7 +136,7 @@ export default function SpecificPermissionsSection({
         ]}
       />
     );
-  }, [showAll, resourceType, permissions]);
+  }, [showAll, resourceType, permissions, update, userTarget]);
 
   return (
     <Section

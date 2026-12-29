@@ -1,0 +1,14 @@
+{
+  "name": "komodo-ui-lint",
+  "private": true,
+  "description": "ESLint for the Komodo UI. A package of its own because the UI builds with TypeScript 7, which has no JavaScript API, and typescript-eslint parses with TypeScript up to 6.0.",
+  "type": "module",
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.12.0",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "globals": "17.13.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.71.1"
+  }
+}

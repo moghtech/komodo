@@ -99,7 +99,7 @@
         {
             "label": "Init TS Client",
             "type": "shell",
-            "command": "yarn && yarn build && yarn link",
+            "command": "npm install && npm run build",
             "options": {
                 "cwd": "${workspaceFolder}/client/core/ts",
             },
@@ -108,7 +108,7 @@
         {
             "label": "Init UI Client",
             "type": "shell",
-            "command": "yarn link komodo_client && yarn install",
+            "command": "npm install",
             "options": {
                 "cwd": "${workspaceFolder}/ui",
             },
@@ -127,7 +127,7 @@
         {
             "label": "Build UI",
             "type": "shell",
-            "command": "yarn build",
+            "command": "npm run build",
             "options": {
                 "cwd": "${workspaceFolder}/ui",
             },
@@ -150,7 +150,7 @@
         {
             "label": "Run UI",
             "type": "shell",
-            "command": "yarn dev",
+            "command": "npm run dev",
             "options": {
                 "cwd": "${workspaceFolder}/ui",
             },

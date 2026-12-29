@@ -35,7 +35,6 @@ pub struct Tag {
 
   #[serde(default)]
   #[builder(default)]
-  #[cfg_attr(feature = "mongo", index)]
   pub owner: String,
 
   /// Hex color code with alpha for UI display

@@ -1,11 +1,12 @@
 import { fmtDateWithMinutes, fmtDuration, fmtUpperCamelcase } from "mogh_ui";
 import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
 import { ResourceComponents, UsableResource } from "@/resources";
-import { ActionIcon, Drawer, Group, Stack, Text } from "@mantine/core";
+import { ActionIcon, Button, Drawer, Group, Stack, Text } from "@mantine/core";
+import ErrorBoundary from "@/components/error-boundary";
 import { ICONS } from "@/lib/icons";
 import { Clock, Link2 } from "lucide-react";
 import { CopyButton } from "mogh_ui";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import { LoadingScreen } from "mogh_ui";
 import { atom, useAtom } from "jotai";
 import ResourceLink from "@/resources/link";
@@ -35,10 +36,11 @@ export default function AlertDetails({
   // https://github.com/remix-run/react-router/discussions/9788#discussioncomment-4604278
   const navTo = (useLocation().key === "default" ? "/" : -1) as To;
   const nav = useNavigate();
+  const onClose = __alertId ? () => nav(navTo) : close;
   return (
     <Drawer
       opened={!!alertId}
-      onClose={__alertId ? () => nav(navTo) : close}
+      onClose={onClose}
       styles={{
         content: {
           flex: "none",
@@ -49,7 +51,27 @@ export default function AlertDetails({
       }}
       withCloseButton={false}
     >
-      {alertId && <AlertDetailsContent id={alertId} close={close} />}
+      {/* The drawer is mounted outside the page's boundary: an
+          alert failing to render must not unmount the app. */}
+      {alertId && (
+        <ErrorBoundary
+          label="this alert"
+          resetKey={alertId}
+          actions={
+            <Button variant="outline" onClick={onClose}>
+              Close
+            </Button>
+          }
+        >
+          <AlertDetailsContent
+            id={alertId}
+            close={onClose}
+            // On the standalone page the link navigates on its own,
+            // in drawer mode the drawer must be dismissed as well.
+            onNavigate={__alertId ? undefined : close}
+          />
+        </ErrorBoundary>
+      )}
     </Drawer>
   );
 }
@@ -57,9 +79,11 @@ export default function AlertDetails({
 export function AlertDetailsContent({
   id,
   close,
+  onNavigate,
 }: {
   id: string;
   close: () => void;
+  onNavigate?: () => void;
 }) {
   const { data: alert } = useRead(
     "GetAlert",
@@ -107,7 +131,7 @@ export function AlertDetailsContent({
             <ResourceLink
               type={alert.target.type as UsableResource}
               id={alert.target.id}
-              onClick={close}
+              onClick={onNavigate}
               fz="md"
             />
           ) : (
@@ -140,7 +164,10 @@ export function AlertDetailsContent({
         {isAdmin && !alert.resolved && (
           <ConfirmButton
             icon={<ICONS.Delete size="1rem" />}
-            onClick={() => closeAlert({ id: alert?._id?.$oid! })}
+            onClick={() => {
+              const alertId = alert._id?.$oid;
+              if (alertId) closeAlert({ id: alertId });
+            }}
             loading={closePending}
             confirmProps={{ variant: "filled", color: "red" }}
           >

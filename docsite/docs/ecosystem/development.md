@@ -11,8 +11,7 @@ Running Komodo from [source](https://github.com/moghtech/komodo) requires either
     * [MongoDB](https://www.mongodb.com/) or [FerretDB](https://www.ferretdb.com/) available locally.
     * On Debian/Ubuntu: `apt install build-essential pkg-config libssl-dev` required to build the rust source.
 * Web UI
-    * [Node](https://nodejs.org/en) >= 18.18 + NPM
-        * [Yarn](https://yarnpkg.com/) - (Tip: use `corepack enable` after installing `node` to use `yarn`)
+    * [Node](https://nodejs.org/en) >= 26 + NPM
     * [typeshare](https://github.com/1password/typeshare)
     * [Deno](https://deno.com/) >= 2.0.2
 
@@ -49,18 +48,21 @@ Add `.dev/core.config.toml` with the following contents:
 ```toml
 host = "http://localhost:9120"
 private_key = "file:.dev/keys/core.key"
+encryption_key = "file:.dev/keys/encryption.key"
 local_auth = true
 enable_new_users = true
-jwt_secret = "a_random_secret"
+jwt_secret = "a_random_dev_secret_of_at_least_32_bytes"
 first_server_address = "http://localhost:8120"
 cors_allowed_origins = ["http://localhost:5173"]
 cors_allow_credentials = true
-session_allow_cross_site = true
 
 database.address = "localhost:27017"
 database.username = "komodo"
 database.password = "komodo"
 ```
+
+The UI dev server (`localhost:5173`) and Core (`localhost:9120`) are the same site (the port doesn't count),
+so the login session cookie works without `session_allow_cross_site`.
 
 Add `.dev/periphery.config.toml`:
 
@@ -105,6 +107,7 @@ run dev-core
 
 ```sh
 run dev-periphery
+```
 
 ```sh
 run dev-ui      # Start in dev (watch) mode

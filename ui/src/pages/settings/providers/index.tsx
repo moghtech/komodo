@@ -15,7 +15,6 @@ import { DataTable, SortableHeader } from "mogh_ui";
 import DeleteProviderAccount from "./delete";
 import ProvidersFromConfig from "./from-config";
 import { CopyButton } from "mogh_ui";
-import { Types } from "komodo_client";
 import { SharedTextUpdate, useSharedTextUpdateData } from "mogh_ui";
 import { SearchInput } from "mogh_ui";
 
@@ -71,7 +70,7 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
           )
         }
       >
-        <Group justify="space-between">
+        <Group>
           <NewProviderAccount type={type} />
           <SearchInput value={search} onSearch={setSearch} />
         </Group>
@@ -87,6 +86,7 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
                 <SortableHeader column={column} title="Domain" />
               ),
               cell: ({ row }) => {
+                const id = row.original._id?.$oid;
                 return (
                   <Group gap="sm" wrap="nowrap">
                     <Button
@@ -97,32 +97,17 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
                           value: row.original.domain ?? "",
                           placeholder: "Input domain, eg. git.komo.do",
                           titleRight:
-                            type === "GitProvider" ? (
-                              <Group gap="xs">
-                                <Text c="dimmed">Use HTTPS:</Text>
-                                <Switch
-                                  title="Use HTTPS"
-                                  checked={
-                                    (row.original as Types.GitProviderAccount)
-                                      .https
-                                  }
-                                  onChange={(e) =>
-                                    updateAccount({
-                                      id: row.original._id?.$oid!,
-                                      account: { https: e.target.checked },
-                                    })
-                                  }
-                                />
-                              </Group>
+                            type === "GitProvider" && id ? (
+                              <GitAccountHttpsSwitch
+                                id={id}
+                                disabled={disabled}
+                              />
                             ) : undefined,
                           onUpdate: (domain) => {
-                            if (row.original.domain === domain) {
+                            if (!id || row.original.domain === domain) {
                               return;
                             }
-                            updateAccount({
-                              id: row.original._id?.$oid!,
-                              account: { domain },
-                            });
+                            updateAccount({ id, account: { domain } });
                           },
                         });
                       }}
@@ -144,6 +129,7 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
                 <SortableHeader column={column} title="Username" />
               ),
               cell: ({ row }) => {
+                const id = row.original._id?.$oid;
                 return (
                   <Group gap="sm" wrap="nowrap">
                     <Button
@@ -154,13 +140,10 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
                           value: row.original.username ?? "",
                           placeholder: "Input account username",
                           onUpdate: (username) => {
-                            if (row.original.username === username) {
+                            if (!id || row.original.username === username) {
                               return;
                             }
-                            updateAccount({
-                              id: row.original._id?.$oid!,
-                              account: { username },
-                            });
+                            updateAccount({ id, account: { username } });
                           },
                         });
                       }}
@@ -182,6 +165,7 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
                 <SortableHeader column={column} title="Token" />
               ),
               cell: ({ row }) => {
+                const id = row.original._id?.$oid;
                 return (
                   <Group gap="sm" wrap="nowrap">
                     <Button
@@ -193,13 +177,10 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
                           value: row.original.token ?? "",
                           placeholder: "Input account token",
                           onUpdate: (token) => {
-                            if (row.original.token === token) {
+                            if (!id || row.original.token === token) {
                               return;
                             }
-                            updateAccount({
-                              id: row.original._id?.$oid!,
-                              account: { token },
-                            });
+                            updateAccount({ id, account: { token } });
                           },
                         });
                       }}
@@ -217,12 +198,10 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
             },
             {
               header: "Delete",
-              cell: ({ row }) => (
-                <DeleteProviderAccount
-                  type={type}
-                  id={row.original._id?.$oid!}
-                />
-              ),
+              cell: ({ row }) => {
+                const id = row.original._id?.$oid;
+                return id && <DeleteProviderAccount type={type} id={id} />;
+              },
             },
           ]}
         />
@@ -235,5 +214,41 @@ function Providers({ type }: { type: "GitProvider" | "ImageRegistry" }) {
         disabled={disabled}
       />
     </>
+  );
+}
+
+/**
+ * The dialog keeps the node it was opened with, so this looks the
+ * account up itself, to follow it as it is updated.
+ */
+function GitAccountHttpsSwitch({
+  id,
+  disabled,
+}: {
+  id: string;
+  disabled: boolean;
+}) {
+  const account = useRead("ListGitProviderAccounts", {}).data?.find(
+    (account) => account._id?.$oid === id,
+  );
+  const inv = useInvalidate();
+  const { mutate, isPending } = useWrite("UpdateGitProviderAccount", {
+    onSuccess: () => {
+      inv(["ListGitProviderAccounts"], ["GetGitProviderAccount"]);
+      notifications.show({ message: "Updated account" });
+    },
+  });
+  return (
+    <Group gap="xs">
+      <Text c="dimmed">Use HTTPS:</Text>
+      <Switch
+        title="Use HTTPS"
+        checked={account?.https ?? false}
+        disabled={disabled || !account || isPending}
+        onChange={(e) =>
+          mutate({ id, account: { https: e.currentTarget.checked } })
+        }
+      />
+    </Group>
   );
 }

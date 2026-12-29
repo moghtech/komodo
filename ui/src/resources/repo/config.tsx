@@ -1,12 +1,14 @@
+import { linksGroup } from "@/components/config/links";
+import { WEBHOOK_SECRET_FIELD } from "@/components/webhook/secret";
+import { webhookPath } from "@/lib/webhook";
 import {
-  usePermissions,
-  useRead,
   useWebhookIdOrName,
   useWebhookIntegrations,
   useWrite,
+  useLocalDraft,
+  useConfigCanWrite,
 } from "@/lib/hooks";
-import { Config, ConfigItem, ConfigList } from "mogh_ui";
-import { useLocalStorage } from "@mantine/hooks";
+import { Config, ConfigItem } from "mogh_ui";
 import { Types } from "komodo_client";
 import ResourceLink from "@/resources/link";
 import ResourceSelector from "@/resources/selector";
@@ -14,10 +16,11 @@ import { Group, Stack, Text } from "@mantine/core";
 import { ProviderSelectorConfig } from "@/components/config/provider-selector";
 import { AccountSelectorConfig } from "@/components/config/account-selector";
 import SecretsSearch from "@/components/config/secrets-search";
-import { MonacoEditor } from "mogh_ui";
+import { MonacoEditor } from "@/components/monaco-editor";
 import SystemCommand from "@/components/config/system-command";
 import { ReactNode } from "react";
 import CopyWebhookUrl from "@/components/webhook/copy-url";
+import { renderOnlyFields } from "@/lib/utils";
 import WebhookBuilder from "@/components/webhook/builder";
 import { useFullRepo } from ".";
 
@@ -28,15 +31,14 @@ export default function RepoConfig({
   id: string;
   titleOther?: ReactNode;
 }) {
-  const { canWrite } = usePermissions({ type: "Repo", id });
+  const canWrite = useConfigCanWrite({ type: "Repo", id });
   const repo = useFullRepo(id);
   const config = repo?.config;
   const name = repo?.name;
-  const global_disabled =
-    useRead("GetCoreInfo", {}).data?.ui_write_disabled ?? false;
-  const [update, setUpdate] = useLocalStorage<Partial<Types.RepoConfig>>({
+  const [update, setUpdate] = useLocalDraft<Partial<Types.RepoConfig>>({
     key: `repo-${id}-update-v1`,
     defaultValue: {},
+    readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateRepo");
   const { getIntegration } = useWebhookIntegrations();
@@ -44,7 +46,8 @@ export default function RepoConfig({
 
   if (!config) return null;
 
-  const disabled = global_disabled || !canWrite;
+  // `canWrite` includes `ui_write_disabled` (also for admins).
+  const disabled = !canWrite;
 
   const gitProvider = update.git_provider ?? config.git_provider;
   const webhookIntegration = getIntegration(gitProvider);
@@ -254,70 +257,49 @@ export default function RepoConfig({
           },
           {
             label: "Webhooks",
-            description: `Copy the webhook given here, and  your ${webhookIntegration}-style repo provider to send webhooks to Komodo`,
+            description: `Copy the webhook given here, and configure your ${webhookIntegration}-style repo provider to send webhooks to Komodo`,
             fields: {
-              ["Guard" as any]: () => {
-                if (update.branch ?? config.branch) {
-                  return null;
-                }
-                return (
-                  <ConfigItem label="Configure Branch">
-                    <Text>
-                      Must configure Branch before webhooks will work.
-                    </Text>
-                  </ConfigItem>
-                );
-              },
-              ["Builder" as any]: () => (
-                <WebhookBuilder gitProvider={gitProvider} />
-              ),
-              ["Pull" as any]: () => (
-                <CopyWebhookUrl
-                  label="Webhook URL - Pull"
-                  integration={webhookIntegration}
-                  path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/pull`}
-                />
-              ),
-              ["Clone" as any]: () => (
-                <CopyWebhookUrl
-                  label="Webhook URL - Clone"
-                  integration={webhookIntegration}
-                  path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/clone`}
-                />
-              ),
-              ["Build" as any]: () => (
-                <CopyWebhookUrl
-                  label="Webhook URL - Build"
-                  integration={webhookIntegration}
-                  path={`/repo/${idOrName === "Id" ? id : encodeURIComponent(name ?? "...")}/build`}
-                />
-              ),
+              ...renderOnlyFields({
+                Guard: () => {
+                  if (update.branch ?? config.branch) {
+                    return null;
+                  }
+                  return (
+                    <ConfigItem label="Configure Branch">
+                      <Text>
+                        Must configure Branch before webhooks will work.
+                      </Text>
+                    </ConfigItem>
+                  );
+                },
+                Builder: () => <WebhookBuilder gitProvider={gitProvider} />,
+                Pull: () => (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Pull"
+                    integration={webhookIntegration}
+                    path={webhookPath("repo", { idOrName, id, name }, "pull")}
+                  />
+                ),
+                Clone: () => (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Clone"
+                    integration={webhookIntegration}
+                    path={webhookPath("repo", { idOrName, id, name }, "clone")}
+                  />
+                ),
+                Build: () => (
+                  <CopyWebhookUrl
+                    label="Webhook URL - Build"
+                    integration={webhookIntegration}
+                    path={webhookPath("repo", { idOrName, id, name }, "build")}
+                  />
+                ),
+              }),
               webhook_enabled: true,
-              webhook_secret: {
-                description:
-                  "Provide a custom webhook secret for this resource, or use the global default.",
-                placeholder: "Input custom secret",
-              },
+              webhook_secret: WEBHOOK_SECRET_FIELD,
             },
           },
-          {
-            label: "Links",
-            labelHidden: true,
-            fields: {
-              links: (values, set) => (
-                <ConfigList
-                  label="Links"
-                  addLabel="Add Link"
-                  description="Add quick links in the resource header"
-                  field="links"
-                  values={values ?? []}
-                  set={set}
-                  disabled={disabled}
-                  placeholder="Input link"
-                />
-              ),
-            },
-          },
+          linksGroup<Types.RepoConfig>(disabled),
         ],
       }}
     />

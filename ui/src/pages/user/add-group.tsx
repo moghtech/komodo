@@ -1,8 +1,5 @@
-import {
-  useInvalidate,
-  useRead,
-  useWrite,
-} from "@/lib/hooks";
+import { SearchPicker } from "mogh_ui";
+import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import { filterBySplit } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import { Button, Combobox, ComboboxProps, Group, Text } from "@mantine/core";
@@ -18,7 +15,8 @@ export default function UserAddUserGroup({
   position = "bottom-start",
   ...comboboxProps
 }: UserAddUserGroupProps) {
-  const { search, setSearch, combobox } = useSearchCombobox();
+  const picker = useSearchCombobox();
+  const { search, combobox } = picker;
 
   const groups = useRead("ListUserGroups", {}).data?.filter(
     (group) =>
@@ -42,8 +40,8 @@ export default function UserAddUserGroup({
   const filtered = filterBySplit(groups, search, (item) => item.name);
 
   return (
-    <Combobox
-      store={combobox}
+    <SearchPicker
+      picker={picker}
       width={300}
       position={position}
       onOptionSubmit={(user_group) => {
@@ -51,8 +49,9 @@ export default function UserAddUserGroup({
         addUser({ user: userId, user_group });
       }}
       {...comboboxProps}
-    >
-      <Combobox.Target>
+      empty={filtered.length === 0}
+      searchPlaceholder="search..."
+      target={
         <Button
           onClick={() => combobox.toggleDropdown()}
           leftSection={<ICONS.Add size="1rem" />}
@@ -60,29 +59,20 @@ export default function UserAddUserGroup({
         >
           Add Group
         </Button>
-      </Combobox.Target>
-
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" style={{ marginRight: 6 }} />}
-          placeholder="search..."
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((group) => (
-            <Combobox.Option key={group._id?.$oid!} value={group._id?.$oid!}>
-              <Group gap="xs">
-                <ICONS.UserGroup size="1rem" />
-                <Text>{group.name}</Text>
-              </Group>
-            </Combobox.Option>
-          ))}
-          {filtered.length === 0 && (
-            <Combobox.Empty>No results.</Combobox.Empty>
-          )}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+    >
+      {filtered.map((group) => {
+        const groupId = group._id?.$oid;
+        if (groupId === undefined) return null;
+        return (
+          <Combobox.Option key={groupId} value={groupId}>
+            <Group gap="xs">
+              <ICONS.UserGroup size="1rem" />
+              <Text>{group.name}</Text>
+            </Group>
+          </Combobox.Option>
+        );
+      })}
+    </SearchPicker>
   );
 }

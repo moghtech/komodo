@@ -9,6 +9,7 @@ import ResourceSelector from "@/resources/selector";
 import ContainerSelector from "@/components/docker/container-selector";
 import StackServiceSelector from "@/components/stack-service-selector";
 import { useShiftKeyListener } from "mogh_ui";
+import { terminalLink } from "@/lib/links";
 
 const TERMINAL_TYPES: Types.TerminalTarget["type"][] = [
   "Server",
@@ -249,8 +250,11 @@ function CreateServerTerminal({
   };
   useEffect(() => {
     if (changed) return;
-    setServer(firstServer);
-  }, [opened, firstServer]);
+    // Use the raw setter here: the wrapped one marks the value
+    // as user-changed, which would block applying the default
+    // when the list query resolves after mount.
+    _setServer(firstServer);
+  }, [opened, firstServer, changed]);
   return (
     <CreateTerminalLayout
       type={type}
@@ -261,7 +265,7 @@ function CreateServerTerminal({
         command: baseRequest.command,
       })}
       onSuccess={(terminal) => {
-        nav(`/servers/${server}/terminal/${terminal.name}`);
+        nav(terminalLink(terminal));
         close();
       }}
       nodes={[
@@ -309,8 +313,11 @@ function CreateContainerTerminal({
   };
   useEffect(() => {
     if (changed) return;
-    setParams({ ...params, server: firstServer });
-  }, [opened, firstServer]);
+    // Use the raw setter here: the wrapped one marks the value
+    // as user-changed, which would block applying the default
+    // when the list query resolves after mount.
+    _setParams((params) => ({ ...params, server: firstServer }));
+  }, [opened, firstServer, changed]);
   return (
     <CreateTerminalLayout
       type={type}
@@ -325,9 +332,7 @@ function CreateContainerTerminal({
         mode: baseRequest.mode,
       })}
       onSuccess={(terminal) => {
-        nav(
-          `/servers/${params.server}/container/${params.container}/terminal/${terminal.name}`,
-        );
+        nav(terminalLink(terminal));
         close();
         setParams({ server: firstServer, container: "" });
       }}
@@ -393,8 +398,11 @@ function CreateStackServiceTerminal({
   };
   useEffect(() => {
     if (changed) return;
-    setParams({ ...params, stack: firstStack });
-  }, [opened, firstStack]);
+    // Use the raw setter here: the wrapped one marks the value
+    // as user-changed, which would block applying the default
+    // when the list query resolves after mount.
+    _setParams((params) => ({ ...params, stack: firstStack }));
+  }, [opened, firstStack, changed]);
   return (
     <CreateTerminalLayout
       type={type}
@@ -409,9 +417,7 @@ function CreateStackServiceTerminal({
         mode: baseRequest.mode,
       })}
       onSuccess={(terminal) => {
-        nav(
-          `/stacks/${params.stack}/service/${params.service}/terminal/${terminal.name}`,
-        );
+        nav(terminalLink(terminal));
         close();
         setParams({ stack: firstStack, service: "" });
       }}
@@ -462,7 +468,14 @@ function CreateDeploymentTerminal({
   const nav = useNavigate();
   const firstDeployment =
     (useRead("ListDeployments", {
-      query: { specific: { states: [Types.DeploymentState.Running] } },
+      query: {
+        specific: {
+          states: [
+            Types.DeploymentState.Running,
+            Types.DeploymentState.Unhealthy,
+          ],
+        },
+      },
       limit: 1,
     }).data ?? [])[0]?.id ?? "";
   const [deployment, _setDeployment] = useState(firstDeployment);
@@ -473,8 +486,11 @@ function CreateDeploymentTerminal({
   };
   useEffect(() => {
     if (changed) return;
-    setDeployment(firstDeployment);
-  }, [opened, firstDeployment]);
+    // Use the raw setter here: the wrapped one marks the value
+    // as user-changed, which would block applying the default
+    // when the list query resolves after mount.
+    _setDeployment(firstDeployment);
+  }, [opened, firstDeployment, changed]);
   return (
     <CreateTerminalLayout
       type={type}
@@ -486,7 +502,7 @@ function CreateDeploymentTerminal({
         mode: baseRequest.mode,
       })}
       onSuccess={(terminal) => {
-        nav(`/deployments/${deployment}/terminal/${terminal.name}`);
+        nav(terminalLink(terminal));
         close();
       }}
       nodes={[

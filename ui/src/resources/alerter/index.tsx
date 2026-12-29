@@ -26,11 +26,8 @@ export function useFullAlerter(id: string) {
 export const AlerterComponents: RequiredResourceComponents<
   Types.AlerterConfig,
   undefined,
-  Types.AlerterListItemInfo,
-  Types.AlerterQuerySpecifics
+  Types.AlerterListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListAlerters", { query, limit, page }).data,
   useListItem: useAlerter,
   useFull: useFullAlerter,
 
@@ -105,6 +102,4 @@ export const AlerterComponents: RequiredResourceComponents<
   },
 
   Config: AlerterConfig,
-
-  Page: {},
 };

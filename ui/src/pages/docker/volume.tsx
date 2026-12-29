@@ -10,7 +10,6 @@ import { ConfirmButton } from "mogh_ui";
 import { DataTable } from "mogh_ui";
 import { Section } from "mogh_ui";
 import { Center, Group, Loader, Text } from "@mantine/core";
-import { Types } from "komodo_client";
 import { useNavigate, useParams } from "react-router-dom";
 
 export default function Volume() {
@@ -40,19 +39,29 @@ function VolumeInner({
   useSetTitle(`${server?.name} | Volume | ${volumeName}`);
   const nav = useNavigate();
 
-  const { specific } = usePermissions({
+  // Volume inspect needs the Inspect permission on the Server.
+  // Without it, the page shows what the volume list carries.
+  const { specificInspect } = usePermissions({
     type: "Server",
     id: serverId,
   });
 
-  const {
-    data: volume,
-    isPending,
-    isError,
-  } = useRead("InspectVolume", {
-    server: serverId,
-    volume: volumeName,
-  });
+  const inspect = useRead(
+    "InspectVolume",
+    { server: serverId, volume: volumeName },
+    { enabled: specificInspect },
+  );
+  const list = useRead(
+    "ListVolumes",
+    { server: serverId },
+    { enabled: !specificInspect },
+  );
+  const volume = specificInspect ? inspect.data : undefined;
+  const listItem = specificInspect
+    ? undefined
+    : list.data?.find((volume) => volume.name === volumeName);
+  const isPending = specificInspect ? inspect.isPending : list.isPending;
+  const isError = specificInspect ? inspect.isError : list.isError;
 
   const { mutate: deleteVolume, isPending: deletePending } = useExecute(
     "DeleteVolume",
@@ -85,7 +94,7 @@ function VolumeInner({
     );
   }
 
-  if (!volume) {
+  if (!volume && !listItem) {
     return (
       <Center h="30vh">
         <Text>No volume found with given name: {volumeName}</Text>
@@ -97,6 +106,14 @@ function VolumeInner({
 
   const intention = unused ? "Critical" : "Good";
 
+  const scope = volume?.Scope ?? listItem?.scope;
+  const details = {
+    Driver: volume?.Driver ?? listItem?.driver,
+    Scope: scope,
+    CreatedAt: volume?.CreatedAt ?? listItem?.created,
+    Size: volume?.UsageData?.Size ?? listItem?.size,
+  };
+
   return (
     <ResourceSubPage
       entityTypeName="Volume"
@@ -107,10 +124,10 @@ function VolumeInner({
       intent={intention}
       state={unused ? "Unused" : "In Use"}
       info={
-        volume.Scope && (
+        scope && (
           <Group gap="xs">
             <Text c="dimmed">Scope:</Text>
-            <Text>{volume.Scope}</Text>
+            <Text>{scope}</Text>
           </Group>
         )
       }
@@ -131,11 +148,11 @@ function VolumeInner({
         <ContainersSection serverId={serverId} containers={containers} />
       )}
 
-      {/* TOP LEVEL NETWORK INFO */}
+      {/* TOP LEVEL VOLUME INFO */}
       <Section title="Details" icon={<ICONS.Info size="1.3rem" />}>
         <DataTable
           tableKey="volume-info"
-          data={[volume]}
+          data={[details]}
           columns={[
             {
               accessorKey: "Driver",
@@ -150,19 +167,17 @@ function VolumeInner({
               header: "Created At",
             },
             {
-              accessorKey: "UsageData.Size",
+              accessorKey: "Size",
               header: "Used Size",
             },
           ]}
         />
-        {volume.Options && (
+        {volume?.Options && (
           <DockerOptions options={Object.entries(volume.Options)} />
         )}
       </Section>
 
-      {specific.includes(Types.SpecificPermission.Inspect) && (
-        <InspectSection json={volume} showToggle />
-      )}
+      {volume && <InspectSection json={volume} showToggle />}
 
       <DockerLabelsSection labels={volume?.Labels} />
     </ResourceSubPage>

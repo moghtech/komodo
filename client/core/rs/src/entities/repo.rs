@@ -16,12 +16,20 @@ use crate::{
 };
 
 use super::{
-  EnvironmentVar, SystemCommand, environment_vars_from_str,
+  EnvironmentVar, SystemCommand, default_branch, default_git_https,
+  default_git_provider, default_webhook_enabled,
+  environment_vars_from_str,
   resource::{Resource, ResourceListItem, ResourceQuery},
 };
 
 #[typeshare]
 pub type RepoListItem = ResourceListItem<RepoListItemInfo>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  RepoListItemSchema, "RepoListItem", RepoListItem,
+  deps: [RepoListItemInfo]
+);
 
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -34,6 +42,9 @@ pub struct RepoListItemInfo {
   pub server_name: String,
   /// The builder that builds the repo.
   pub builder_id: String,
+  /// The name of the builder that builds the repo.
+  #[serde(default)]
+  pub builder_name: String,
   /// Repo last cloned / pulled timestamp in ms.
   pub last_pulled_at: I64,
   /// Repo last built timestamp in ms.
@@ -90,10 +101,9 @@ pub enum RepoState {
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Repo)]
-pub struct RepoSchema(
-  #[schema(inline)] pub Resource<RepoConfig, RepoInfo>,
+super::resource::alias_schema!(
+  RepoSchema, "Repo", Repo,
+  deps: [RepoConfig, RepoInfo]
 );
 
 #[typeshare]
@@ -239,6 +249,9 @@ pub struct RepoConfig {
   /// which is given relative to the run directory.
   ///
   /// If it is empty, no file will be written.
+  ///
+  /// Returned as is to users with Write on the Repo, masked for
+  /// everyone else (the secrets Komodo knows shown as `<NAME>`).
   #[serde(default, deserialize_with = "env_vars_deserializer")]
   #[partial_attr(serde(
     default,
@@ -272,24 +285,8 @@ impl RepoConfig {
   }
 }
 
-fn default_git_provider() -> String {
-  String::from("github.com")
-}
-
-fn default_git_https() -> bool {
-  true
-}
-
-fn default_branch() -> String {
-  String::from("main")
-}
-
 fn default_env_file_path() -> String {
   String::from(".env")
-}
-
-fn default_webhook_enabled() -> bool {
-  true
 }
 
 impl Default for RepoConfig {
@@ -343,6 +340,12 @@ pub struct RepoActionState {
 
 #[typeshare]
 pub type RepoQuery = ResourceQuery<RepoQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  RepoQuerySchema, "RepoQuery", RepoQuery,
+  deps: [RepoQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(

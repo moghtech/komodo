@@ -7,9 +7,10 @@ import {
   Routes,
   useLocation,
 } from "react-router-dom";
-import { LoadingScreen, useAuthState } from "mogh_ui";
-import { useUser } from "@/lib/hooks";
-import { MoghAuth } from "komodo_client";
+import { Center, Loader, Stack, Text } from "@mantine/core";
+import { LoadingScreen, useAuthState, useResetOnUserChange } from "mogh_ui";
+import { type RequestError } from "komodo_client";
+import { isRefusedToken, sendableJwt, useJwt, useUser } from "@/lib/hooks";
 import App from "@/app";
 
 const Login = lazy(() => import("@/pages/login"));
@@ -25,6 +26,8 @@ const Resource = lazy(() => import("@/pages/resource"));
 const Profile = lazy(() => import("@/pages/profile"));
 const User = lazy(() => import("@/pages/user"));
 const UserGroup = lazy(() => import("@/pages/user-group"));
+const LoginProvider = lazy(() => import("@/pages/login-provider"));
+const TrustedIssuer = lazy(() => import("@/pages/trusted-issuer"));
 const Schedules = lazy(() => import("@/pages/schedules"));
 const Stats = lazy(() => import("@/pages/stats"));
 const Terminals = lazy(() => import("@/pages/terminals"));
@@ -43,6 +46,9 @@ const SwarmConfig = lazy(() => import("@/pages/swarm/config"));
 const SwarmSecret = lazy(() => import("@/pages/swarm/secret"));
 
 export const Router = () => {
+  // Drop the previous user's cached data when this tab's user changes,
+  // also on a sign out in another tab.
+  useResetOnUserChange();
   // Handle exchange token loop to avoid showing login flash
   const { jwt_redeem_ready, passkey_pending, totp } = useAuthState();
 
@@ -67,6 +73,14 @@ export const Router = () => {
             <Route path="schedules" element={<Schedules />} />
             <Route path="profile" element={<Profile />} />
             <Route path="settings" element={<Settings />} />
+            <Route
+              path="settings/login-providers/:id"
+              element={<LoginProvider />}
+            />
+            <Route
+              path="settings/trusted-issuers/:id"
+              element={<TrustedIssuer />}
+            />
             <Route path="user-groups/:id" element={<UserGroup />} />
             <Route path="users/:id" element={<User />} />
             <Route path="updates">
@@ -126,29 +140,33 @@ export const Router = () => {
 };
 
 const RequireAuth = () => {
-  const { data: user, error } = useUser();
+  const { data: user, error, failureCount, failureReason } = useUser();
+  // Reactive: a sign out in another tab leaves at once.
+  const jwt = useJwt();
   const location = useLocation();
 
-  if (
-    (error as { error?: TypeError } | undefined)?.error?.message?.startsWith(
-      "NetworkError",
-    )
-  ) {
-    // Will just show the spinner without navigate to login,
-    // which won't help because its not a login issue.
-    return <LoadingScreen />;
-  }
-
-  if (!MoghAuth.LOGIN_TOKENS.jwt() || error) {
-    if (location.pathname === "/") {
+  // Only a token Core refused (401 / 403) needs logging in again.
+  // It isn't sent again (see `useUser`).
+  if (!sendableJwt(jwt) || isRefusedToken(error)) {
+    // Back to the same url after logging in, fragment included
+    // (eg. the filters kept there), like mogh_ui's reauthentication.
+    const backto = location.pathname + location.search + location.hash;
+    if (backto === "/") {
       return <Navigate to="/login" replace />;
     }
-    const backto = encodeURIComponent(location.pathname + location.search);
-    return <Navigate to={`/login?backto=${backto}`} replace />;
+    return (
+      <Navigate to={`/login?backto=${encodeURIComponent(backto)}`} replace />
+    );
   }
 
-  if (!user) {
-    return <LoadingScreen />;
+  // Any other failure isn't a login issue (eg. Core restarting behind
+  // a proxy, which answers 502 / 503 / 504 meanwhile, or the network):
+  // `useUser` retries until Core answers, wait for it. A user already
+  // loaded stays on the page through a single failure (the next try
+  // is 2s later), so a blip doesn't unmount it.
+  const failure = failureReason ?? error;
+  if (!user || (failure && failureCount >= 2)) {
+    return <WaitingForCore failure={failure} />;
   }
 
   if (!user.enabled) {
@@ -156,4 +174,44 @@ const RequireAuth = () => {
   }
 
   return <Outlet />;
+};
+
+/** The longest part of Core's (or a proxy's) error shown while waiting. */
+const MAX_FAILURE_LENGTH = 200;
+
+/** The spinner shown until Core answers, with why it hasn't yet. */
+const WaitingForCore = ({ failure }: { failure: unknown }) => {
+  if (!failure) return <LoadingScreen />;
+  const { status, result } = failure as Partial<RequestError>;
+  let detail: string;
+  if (status === 1) {
+    detail = "Core can't be reached.";
+  } else if (typeof result?.error === "string" && result.error) {
+    detail =
+      result.error.length > MAX_FAILURE_LENGTH
+        ? result.error.slice(0, MAX_FAILURE_LENGTH) + "..."
+        : result.error;
+  } else {
+    detail = "Core didn't answer.";
+  }
+  return (
+    <Center mt="30vh" px="md">
+      <Stack align="center" gap="sm" maw={480}>
+        <Loader size="xl" />
+        <Stack align="center" gap="0">
+          <Text fw={500} mt="sm">
+            Waiting for Komodo Core
+          </Text>
+          <Text
+            c="dimmed"
+            fz="sm"
+            ta="center"
+            style={{ overflowWrap: "anywhere" }}
+          >
+            {detail}
+          </Text>
+        </Stack>
+      </Stack>
+    </Center>
+  );
 };

@@ -11,10 +11,11 @@ import { useDisclosure } from "@mantine/hooks";
 import { tagColor } from "@/lib/color";
 import { Types } from "komodo_client";
 import UpdateList from "@/components/updates/list";
+import { NOT_NO_OP_QUERY } from "@/lib/utils";
 
 export default function TopbarUpdates() {
   const [opened, { open, close }] = useDisclosure();
-  const updates = useRead("ListUpdates", {}).data;
+  const updates = useRead("ListUpdates", { query: NOT_NO_OP_QUERY }).data;
 
   const lastOpened = useUser().data?.last_update_view;
   const unseenUpdate = updates?.updates.some(
@@ -63,6 +64,7 @@ export default function TopbarUpdates() {
       </Menu.Target>
       <Menu.Dropdown>
         <UpdateList
+          query={NOT_NO_OP_QUERY}
           showAllLink="/updates"
           onUpdateClick={close}
           mah="min(500px, calc(100vh - 90px))"

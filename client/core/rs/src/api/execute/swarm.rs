@@ -204,12 +204,14 @@ pub struct CreateSwarmConfig {
   pub swarm: String,
   /// The name of the config to create
   pub name: String,
-  /// The data to store in the config
+  /// The data to store in the config, exactly as given: nothing is
+  /// trimmed or added, eg. no trailing newline. Cannot be empty.
   pub data: String,
   /// Docker labels to give the config
   #[serde(default)]
   pub labels: Vec<String>,
   /// Optional custom template driver
+  #[arg(long, short = 't')]
   pub template_driver: Option<String>,
 }
 
@@ -254,7 +256,8 @@ pub struct RotateSwarmConfig {
   pub swarm: String,
   /// Config name
   pub config: String,
-  /// The new config data as a string
+  /// The new config data, stored exactly as given: nothing is trimmed
+  /// or added, eg. no trailing newline. Cannot be empty.
   pub data: String,
 }
 
@@ -307,12 +310,12 @@ pub struct RemoveSwarmConfigs {
 )]
 pub fn create_swarm_secret() {}
 
-/// `docker config create [OPTIONS] CONFIG file|-`
+/// `docker secret create [OPTIONS] SECRET [file|-]`
 ///
-/// https://docs.docker.com/reference/cli/docker/config/create/
+/// https://docs.docker.com/reference/cli/docker/secret/create/
 #[typeshare]
 #[derive(
-  Serialize, Deserialize, Debug, Clone, PartialEq, Resolve, Parser,
+  Serialize, Deserialize, Clone, PartialEq, Resolve, Parser,
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -324,14 +327,23 @@ pub struct CreateSwarmSecret {
   pub swarm: String,
   /// The name of the secret to create
   pub name: String,
-  /// The data to store in the secret
+  /// The data to store in the secret, exactly as given: nothing is
+  /// trimmed or added, eg. no trailing newline. Must be empty with a
+  /// `driver`, and cannot be empty without one.
+  #[arg(
+    default_value = "-",
+    help = SWARM_SECRET_DATA_HELP,
+    long_help = SWARM_SECRET_DATA_HELP
+  )]
   pub data: String,
-  /// Optional custom secret driver
+  /// Optional custom secret driver, which provides the value.
+  #[arg(long, short = 'd')]
   pub driver: Option<String>,
   /// Docker labels to give the secret
   #[serde(default)]
   pub labels: Vec<String>,
   /// Optional custom template driver
+  #[arg(long, short = 't')]
   pub template_driver: Option<String>,
 }
 
@@ -364,7 +376,7 @@ pub fn rotate_swarm_secret() {}
 /// 5. `Update` services to use actual (not `tmp`) secret again.
 #[typeshare]
 #[derive(
-  Serialize, Deserialize, Debug, Clone, PartialEq, Resolve, Parser,
+  Serialize, Deserialize, Clone, PartialEq, Resolve, Parser,
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -376,8 +388,74 @@ pub struct RotateSwarmSecret {
   pub swarm: String,
   /// Secret name
   pub secret: String,
-  /// The new secret data as a string
+  /// The new secret data, stored exactly as given: nothing is trimmed
+  /// or added, eg. no trailing newline. Must be empty for a secret
+  /// with a driver, and cannot be empty otherwise.
+  #[arg(
+    default_value = "-",
+    help = SWARM_SECRET_DATA_HELP,
+    long_help = SWARM_SECRET_DATA_HELP
+  )]
   pub data: String,
+}
+
+/// The `km` help of the swarm secret `data` argument, which isn't
+/// the data itself: the process list and shell history would show it.
+const SWARM_SECRET_DATA_HELP: &str = "Where to read the secret data \
+  from: `-` (the default) to type it (hidden, twice) or pipe it in, or \
+  `file:/path/to/data`. One trailing line ending is dropped. Empty (`\"\"`) \
+  for a secret with a driver";
+
+/// Shows the size of the `data` only: it is the secret, and the
+/// request is recorded in tracing spans and logs, and printed by `km`.
+impl std::fmt::Debug for CreateSwarmSecret {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let CreateSwarmSecret {
+      swarm,
+      name,
+      data,
+      driver,
+      labels,
+      template_driver,
+    } = self;
+    f.debug_struct("CreateSwarmSecret")
+      .field("swarm", swarm)
+      .field("name", name)
+      .field("data", &RedactedData(data))
+      .field("driver", driver)
+      .field("labels", labels)
+      .field("template_driver", template_driver)
+      .finish()
+  }
+}
+
+/// Shows the size of the `data` only, see [CreateSwarmSecret].
+impl std::fmt::Debug for RotateSwarmSecret {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let RotateSwarmSecret {
+      swarm,
+      secret,
+      data,
+    } = self;
+    f.debug_struct("RotateSwarmSecret")
+      .field("swarm", swarm)
+      .field("secret", secret)
+      .field("data", &RedactedData(data))
+      .finish()
+  }
+}
+
+/// Secret data in a `Debug` output: its size, never its contents.
+struct RedactedData<'a>(&'a str);
+
+impl std::fmt::Debug for RedactedData<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    if self.0.is_empty() {
+      write!(f, "<empty>")
+    } else {
+      write!(f, "<redacted, {} bytes>", self.0.len())
+    }
+  }
 }
 
 //
@@ -411,4 +489,38 @@ pub struct RemoveSwarmSecrets {
   pub swarm: String,
   /// Secret names or ids
   pub secrets: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn swarm_secret_debug_leaves_out_the_data() {
+    let create = CreateSwarmSecret {
+      swarm: String::from("swarm"),
+      name: String::from("db_password"),
+      data: String::from("hunter2"),
+      driver: None,
+      labels: vec![String::from("team=a")],
+      template_driver: None,
+    };
+    let debug = format!("{create:?}");
+    assert!(!debug.contains("hunter2"), "{debug}");
+    assert!(
+      debug.contains("db_password") && debug.contains("7 bytes")
+    );
+    let rotate = RotateSwarmSecret {
+      swarm: String::from("swarm"),
+      secret: String::from("db_password"),
+      data: String::from("hunter2"),
+    };
+    let debug = format!("{rotate:#?}");
+    assert!(!debug.contains("hunter2"), "{debug}");
+    let empty = RotateSwarmSecret {
+      data: String::new(),
+      ..rotate
+    };
+    assert!(format!("{empty:?}").contains("<empty>"));
+  }
 }

@@ -48,7 +48,8 @@ export default function AlertCard({
   };
 
   const onClick = () => {
-    openDetails(alert._id?.$oid!);
+    const alertId = alert._id?.$oid;
+    if (alertId) openDetails(alertId);
     _onClick?.();
   };
 

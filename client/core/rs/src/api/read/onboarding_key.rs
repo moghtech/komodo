@@ -15,7 +15,7 @@ use super::KomodoReadRequest;
   description = "**Admin only.** Gets list of onboarding keys.",
   request_body(content = ListOnboardingKeys),
   responses(
-    (status = 200, description = "The list of onboarding keys", body = ListOnboardingKeysResponse),
+    (status = 200, description = "The list of onboarding keys", body = [OnboardingKey]),
   ),
 )]
 pub fn list_onboarding_keys() {}

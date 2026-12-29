@@ -11,7 +11,7 @@ const Sidebar = ({ close }: { close: () => void }) => {
   return (
     <Stack justify="space-between" gap="md" h="96%" m="xl" mt="24" mr="md">
       {/* TOP AREA (scrolling) */}
-      <ScrollArea>
+      <ScrollArea scrollbars="y">
         <Stack gap="0.15rem" mr="md">
           <SidebarLink
             label="Dashboard"

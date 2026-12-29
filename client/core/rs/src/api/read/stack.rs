@@ -22,7 +22,7 @@ use super::KomodoReadRequest;
 #[utoipa::path(
   post,
   path = "/GetStack",
-  description = "Get a specific stack.",
+  description = "Get a specific stack. The cached file contents on `info` need Write (or Inspect: masked), null otherwise.",
   request_body(content = GetStack),
   responses(
     (status = 200, description = "The stack", body = crate::entities::stack::StackSchema),
@@ -31,6 +31,13 @@ use super::KomodoReadRequest;
 pub fn get_stack() {}
 
 /// Get a specific stack. Response: [Stack].
+///
+/// The cached file contents on `info` (`deployed_contents`,
+/// `deployed_config`, `remote_contents`, `remote_errors`) are a
+/// permission outcome: as they are for admins and users with Write
+/// on the Stack, masked for users with only the Inspect permission
+/// (the secrets Komodo knows replaced by their `<NAME>`, so not to be
+/// written back as they are), and null for everyone else.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -55,7 +62,7 @@ pub type GetStackResponse = Stack;
   description = "List stacks matching optional query.",
   request_body(content = ListStacks),
   responses(
-    (status = 200, description = "The list of stacks", body = ListStacksResponse),
+    (status = 200, description = "The list of stacks", body = [crate::entities::stack::StackListItemSchema]),
   ),
 )]
 pub fn list_stacks() {}
@@ -70,6 +77,10 @@ pub fn list_stacks() {}
 pub struct ListStacks {
   /// optional structured query to filter stacks.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::stack::StackQuerySchema)
+  )]
   pub query: StackQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -79,7 +90,7 @@ pub struct ListStacks {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -107,15 +118,18 @@ pub type ListStacksResponse = Vec<StackListItem>;
 #[utoipa::path(
   post,
   path = "/ListFullStacks",
-  description = "List stacks matching optional query.",
+  description = "List stacks matching optional query. The cached file contents on `info` need Write (or Inspect: masked), null otherwise.",
   request_body(content = ListFullStacks),
   responses(
-    (status = 200, description = "The list of stacks", body = ListFullStacksResponse),
+    (status = 200, description = "The list of stacks", body = [crate::entities::stack::StackSchema]),
   ),
 )]
 pub fn list_full_stacks() {}
 
 /// List stacks matching optional query. Response: [ListFullStacksResponse].
+///
+/// As [GetStack], each one's cached file contents on `info`
+/// depend on the user's permission on it.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -125,6 +139,10 @@ pub fn list_full_stacks() {}
 pub struct ListFullStacks {
   /// optional structured query to filter stacks.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::stack::StackQuerySchema)
+  )]
   pub query: StackQuery,
 
   /// Retrieve more results by incrementing the page.
@@ -134,7 +152,7 @@ pub struct ListFullStacks {
 
   /// Set the limit for number of resources per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -155,7 +173,7 @@ pub type ListFullStacksResponse = Vec<Stack>;
   description = "Lists a specific stacks services (the containers).",
   request_body(content = ListStackServices),
   responses(
-    (status = 200, description = "The list of services", body = ListStackServicesResponse),
+    (status = 200, description = "The list of services", body = [StackService]),
   ),
 )]
 pub fn list_stack_services() {}
@@ -185,7 +203,7 @@ pub type ListStackServicesResponse = Vec<StackService>;
   description = "List all stack services on the target servers / stacks.",
   request_body(content = ListAllStackServices),
   responses(
-    (status = 200, description = "The list of stack services", body = ListAllStackServicesResponse),
+    (status = 200, description = "The list of stack services", body = [StackService]),
   ),
 )]
 pub fn list_all_stack_services() {}
@@ -223,7 +241,7 @@ pub struct ListAllStackServices {
 
   /// Set the limit for number of services per-page.
   /// If not provided, uses the Core config
-  /// `default_pagination_limit` (default: 30).
+  /// `default_pagination_limit` (default: 50).
   ///
   /// Passing `limit: 0` returns all results (unlimited).
   ///
@@ -241,7 +259,7 @@ pub type ListAllStackServicesResponse = Vec<StackService>;
 #[utoipa::path(
   post,
   path = "/InspectStackContainer",
-  description = "Inspect a docker container associated with a Stack.",
+  description = "Inspect a docker container associated with a Stack. Needs the Inspect permission; without Write on the Stack, the secrets Komodo knows are masked (`<NAME>`) in every text of the answer.",
   request_body(content = InspectStackContainer),
   responses(
     (status = 200, description = "The container", body = InspectStackContainerResponse),
@@ -251,6 +269,16 @@ pub fn inspect_stack_container() {}
 
 /// Inspect a docker container associated with a Stack.
 /// Response: [Container].
+///
+/// Needs the Inspect permission on the Stack. The answer holds the
+/// environment as deployed, with the secrets interpolated: for users
+/// without Write on the Stack (admins aside), every secret Komodo
+/// knows is masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, entrypoint, labels, healthcheck,
+/// mounts), as in the Stack's config. A keyword of the answer (eg. a
+/// container state) stays as it is, also when a secret has the same
+/// value: it is no secret. The Server's and the Swarm's own inspect
+/// requests mask the same way, by Write on the Server / Swarm.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -274,7 +302,7 @@ pub type InspectStackContainerResponse = Container;
 #[utoipa::path(
   post,
   path = "/InspectStackSwarmService",
-  description = "Inspect a swarm service associated with a Stack.",
+  description = "Inspect a swarm service associated with a Stack. Needs the Inspect permission; without Write on the Stack, the secrets Komodo knows are masked (`<NAME>`) in every text of the answer.",
   request_body(content = InspectStackSwarmService),
   responses(
     (status = 200, description = "The swarm service", body = InspectStackSwarmServiceResponse),
@@ -284,6 +312,16 @@ pub fn inspect_stack_swarm_service() {}
 
 /// Inspect a swarm service associated with a Stack.
 /// Response: [SwarmService].
+///
+/// Needs the Inspect permission on the Stack. The answer holds the
+/// environment as deployed, with the secrets interpolated: for users
+/// without Write on the Stack (admins aside), every secret Komodo
+/// knows is masked as its `<NAME>` in every text of the answer
+/// (environment, command, args, entrypoint, labels, healthcheck,
+/// mounts), as in the Stack's config. A keyword of the answer (eg. a
+/// container state) stays as it is, also when a secret has the same
+/// value: it is no secret. The Server's and the Swarm's own inspect
+/// requests mask the same way, by Write on the Server / Swarm.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -317,6 +355,11 @@ pub fn inspect_stack_swarm_info() {}
 
 /// Inspect swarm info associated with a Stack.
 /// Response: [SwarmStack].
+///
+/// Needs the Inspect permission on the Stack. For users without
+/// Write on the Stack (admins aside), every secret Komodo knows is
+/// masked as its `<NAME>` in every text of the answer, as
+/// `InspectStackSwarmService` masks it.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -438,7 +481,7 @@ pub type SearchStackLogResponse = Log;
   description = "Gets a list of existing values used as extra args across other stacks.",
   request_body(content = ListCommonStackExtraArgs),
   responses(
-    (status = 200, description = "The list of extra args", body = ListCommonStackExtraArgsResponse),
+    (status = 200, description = "The list of extra args", body = [String]),
   ),
 )]
 pub fn list_common_stack_extra_args() {}
@@ -454,6 +497,10 @@ pub fn list_common_stack_extra_args() {}
 pub struct ListCommonStackExtraArgs {
   /// optional structured query to filter stacks.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::stack::StackQuerySchema)
+  )]
   pub query: StackQuery,
 }
 
@@ -469,7 +516,7 @@ pub type ListCommonStackExtraArgsResponse = Vec<String>;
   description = "Gets a list of existing values used as build extra args across other stacks.",
   request_body(content = ListCommonStackBuildExtraArgs),
   responses(
-    (status = 200, description = "The list of build extra args", body = ListCommonStackBuildExtraArgsResponse),
+    (status = 200, description = "The list of build extra args", body = [String]),
   ),
 )]
 pub fn list_common_stack_build_extra_args() {}
@@ -485,6 +532,10 @@ pub fn list_common_stack_build_extra_args() {}
 pub struct ListCommonStackBuildExtraArgs {
   /// optional structured query to filter stacks.
   #[serde(default)]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = crate::entities::stack::StackQuerySchema)
+  )]
   pub query: StackQuery,
 }
 

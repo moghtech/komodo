@@ -1,6 +1,3 @@
-use anyhow::Context;
-use database::mongo_indexed::Document;
-use database::mungos::mongodb::bson::doc;
 use komodo_client::{
   api::read::*,
   entities::{
@@ -12,9 +9,9 @@ use mogh_resolver::Resolve;
 
 use crate::{
   helpers::query::get_all_tags,
-  permission::{get_check_permissions, list_resource_ids_for_user},
+  permission::{cached_resources_for_user, get_check_permissions},
   resource,
-  state::db_client,
+  state::all_resources_cache,
 };
 
 use super::{ReadArgs, list_limit};
@@ -24,14 +21,18 @@ impl Resolve<ReadArgs> for GetAlerter {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<Alerter> {
-    Ok(
-      get_check_permissions::<Alerter>(
-        &self.alerter,
-        user,
-        PermissionLevel::Read.into(),
-      )
-      .await?,
+    let mut alerter = get_check_permissions::<Alerter>(
+      &self.alerter,
+      user,
+      PermissionLevel::Read.into(),
     )
+    .await?;
+    resource::secrets::open_or_redact_for_user::<Alerter>(
+      &mut alerter,
+      user,
+    )
+    .await?;
+    Ok(alerter)
   }
 }
 
@@ -86,17 +87,21 @@ impl Resolve<ReadArgs> for ListFullAlerters {
       get_all_tags(None).await?
     };
     let limit = list_limit(self.limit);
-    Ok(
-      resource::list_full_for_user::<Alerter>(
-        self.query,
-        limit as i64,
-        self.page.saturating_mul(limit),
-        user,
-        PermissionLevel::Read.into(),
-        &all_tags,
-      )
-      .await?,
+    let mut resources = resource::list_full_for_user::<Alerter>(
+      self.query,
+      limit as i64,
+      self.page.saturating_mul(limit),
+      user,
+      PermissionLevel::Read.into(),
+      &all_tags,
     )
+    .await?;
+    // Secrets opened for admins, redacted for everyone else.
+    resource::secrets::open_or_redact_list::<Alerter>(
+      &mut resources,
+      user,
+    );
+    Ok(resources)
   }
 }
 
@@ -105,25 +110,14 @@ impl Resolve<ReadArgs> for GetAlertersSummary {
     self,
     ReadArgs { user }: &ReadArgs,
   ) -> mogh_error::Result<GetAlertersSummaryResponse> {
-    let query = match list_resource_ids_for_user::<Alerter>(
-      Default::default(),
-      None,
-      None,
+    let all = all_resources_cache().load_full();
+    let total = cached_resources_for_user::<Alerter>(
+      &all,
       user,
       PermissionLevel::Read.into(),
     )
     .await?
-    {
-      Some(ids) => doc! {
-        "_id": { "$in": ids }
-      },
-      None => Document::new(),
-    };
-    let total = db_client()
-      .alerters
-      .count_documents(query)
-      .await
-      .context("failed to count all alerter documents")?;
+    .len();
     let res = GetAlertersSummaryResponse {
       total: total as u32,
     };

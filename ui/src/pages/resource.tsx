@@ -18,19 +18,26 @@ import { DividedChildren, EntityPage } from "mogh_ui";
 import { Section, PageBreadcrumbs } from "mogh_ui";
 import { Group, Stack, Text } from "@mantine/core";
 import { Types } from "komodo_client";
-import { Link, useParams } from "react-router-dom";
+import { Link, Navigate, useParams } from "react-router-dom";
 import { resourceTypeCrumb, usableResourcePath } from "@/lib/utils";
 import ResourceDescription from "@/resources/description";
 import ResourceNotFound from "@/resources/not-found";
 import NewResource from "@/resources/new";
 
 export default function Resource() {
-  const type = useResourceParamType()!;
+  const type = useResourceParamType();
   const id = useParams().id as string;
 
-  if (!type || !id) return null;
+  // A first segment naming no resource type (eg. /settings/login-providers,
+  // a typo): the list page shows Not Found for it too.
+  if (!type) return <ResourceNotFound type={undefined} />;
+  if (!id) return null;
 
-  return <ResourceInner type={type} id={id} />;
+  // Keyed by the resource: the route keeps the page mounted when it
+  // moves to another resource whose list item is cached. What the
+  // components of the page keep (an open dialog, the text of a field)
+  // belongs to the resource before, and would be saved on this one.
+  return <ResourceInner key={`${type}:${id}`} type={type} id={id} />;
 }
 
 function ResourceInner({ type, id }: { type: UsableResource; id: string }) {
@@ -48,6 +55,14 @@ function ResourceInner({ type, id }: { type: UsableResource; id: string }) {
   if (!type || !id) return null;
 
   if (!resource) {
+    // A url naming the resource (a link built from a name, or typed):
+    // the lookup above also matches names, show it under its id.
+    const named = resources?.find((item) => item.name === id);
+    if (named) {
+      return (
+        <Navigate to={`/${usableResourcePath(type)}/${named.id}`} replace />
+      );
+    }
     if (resources) return <ResourceNotFound type={type} />;
     else return null;
   }
@@ -110,9 +125,6 @@ function ResourceInner({ type, id }: { type: UsableResource; id: string }) {
             </Group>
           </Section>
         )}
-        {Object.entries(RC.Page).map(([key, Component]) => (
-          <Component key={key} id={id} />
-        ))}
         <RC.Config id={id} />
       </Stack>
     </EntityPage>

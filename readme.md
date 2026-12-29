@@ -1,30 +1,26 @@
 # Komodo 🦎
 
-A tool to build and deploy software across many servers. 
+A tool to build and deploy software across many servers.
 
 🦎 [See the docs](https://komo.do)
 
 🦎 [Try the Demo](https://demo.komo.do) - Login: `demo` : `demo`
 
-🦎 [See the Build Server](https://build.mogh.tech)  - Login: `komodo` : `komodo`
+🦎 [See the Build Server](https://build.mogh.tech) - Login: `komodo` : `komodo`
 
 🦎 [Join the Discord](https://discord.gg/DRqE8Fvg5c)
 
+🦎 [Check out Cicada](https://docs.mogh.tech/cicada): Securely deliver secrets and configuration files straight to your applications, including Komodo.
+
 ## About
 
-The Komodo dragon is the largest living member of the [*Monitor* family of lizards](https://en.wikipedia.org/wiki/Monitor_lizard).
+The Komodo dragon is the largest living member of the [_Monitor_ family of lizards](https://en.wikipedia.org/wiki/Monitor_lizard).
 
 There is no limit to the number of servers you can connect, and there will never be. There is no limit to what API you can use for automation, and there never will be.
 
 ## Disclaimer
 
-Warning. This is open source software (GPL-V3), and while we make a best effort to ensure releases are stable and bug-free,
-there are no warranties. Use at your own risk.
-
-## Links
-
-- [periphery setup](https://github.com/moghtech/komodo/blob/main/scripts/readme.md)
-- [roadmap](https://github.com/moghtech/komodo/blob/main/roadmap.md)
+Warning. This is open source software (GPL-V3), and while we make a best effort to ensure releases are stable and bug-free, there are no warranties. Use at your own risk.
 
 ## Screenshots
 

@@ -1,3 +1,4 @@
+import { serverVersionMismatch } from "@/lib/server-version";
 import { serverStateIntention } from "@/lib/color";
 import { useExecute, useListItem, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
@@ -6,11 +7,10 @@ import { Types } from "komodo_client";
 import { StatusBadge } from "mogh_ui";
 import ServerTable from "./table";
 import NewResource from "@/resources/new";
-import { ConfirmButton, hexColorByIntention } from "mogh_ui";
+import { ConfirmButton, CopyButton, hexColorByIntention } from "mogh_ui";
 import { Prune } from "./executions";
 import ServerVersion from "./version";
 import { Box, Group, HoverCard } from "@mantine/core";
-import { notifications } from "@mantine/notifications";
 import ConfirmServerPubkey from "./confirm-pubkey";
 import ServerTabs from "./tabs";
 import { fmtUpperCamelcase } from "mogh_ui";
@@ -43,11 +43,8 @@ export function useFullServer(id: string | undefined) {
 export const ServerComponents: RequiredResourceComponents<
   Types.ServerConfig,
   Types.ServerInfo,
-  Types.ServerListItemInfo,
-  Types.ServerQuerySpecifics
+  Types.ServerListItemInfo
 > = {
-  useList: (query, limit, page) =>
-    useRead("ListServers", { query, limit, page }).data,
   useListItem: useServer,
   useFull: useFullServer,
 
@@ -112,8 +109,7 @@ export const ServerComponents: RequiredResourceComponents<
         hexColorByIntention(
           serverStateIntention(
             state,
-            (info.version && coreVersion && info.version !== coreVersion) ||
-              false,
+            serverVersionMismatch(coreVersion, info.version),
           ),
         );
     return <ICONS.Server size={size} color={color} />;
@@ -122,21 +118,16 @@ export const ServerComponents: RequiredResourceComponents<
   ResourcePageHeader: ({ id }) => {
     const coreVersion = useRead("GetVersion", {}).data?.version;
     const server = useServer(id);
-    const versionMismatch =
-      !!coreVersion &&
-      !!server?.info.version &&
-      coreVersion !== server.info.version;
+    const versionMismatch = serverVersionMismatch(
+      coreVersion,
+      server?.info.version,
+    );
     return (
       <ResourceHeader
         type="Server"
         id={id}
         resource={server}
-        intent={serverStateIntention(
-          server?.info.state,
-          !!coreVersion &&
-            !!server?.info.version &&
-            coreVersion !== server.info.version,
-        )}
+        intent={serverStateIntention(server?.info.state, versionMismatch)}
         icon={ICONS.Server}
         name={server?.name}
         state={
@@ -157,7 +148,7 @@ export const ServerComponents: RequiredResourceComponents<
         text={info?.state}
         intent={serverStateIntention(
           info?.state,
-          !!coreVersion && !!info?.version && coreVersion !== info.version,
+          serverVersionMismatch(coreVersion, info?.version),
         )}
       />
     );
@@ -166,27 +157,21 @@ export const ServerComponents: RequiredResourceComponents<
     ServerVersion,
     PublicIp: ({ id }) => {
       const publicIp = useServer(id)?.info.public_ip;
+      // A copy button (a keyboard target, and mogh_ui's clipboard
+      // fallback), the IP was a clickable group only a mouse reached.
       return (
-        <HoverCard position="bottom-start">
-          <HoverCard.Target>
-            <Group
-              gap="xs"
-              onClick={() => {
-                publicIp &&
-                  navigator.clipboard
-                    .writeText(publicIp)
-                    .then(() =>
-                      notifications.show({ message: "Copied public IP" }),
-                    );
-              }}
-              style={{ cursor: "pointer" }}
-            >
-              <ICONS.IP size="1rem" />
-              {publicIp ?? "Unknown IP"}
-            </Group>
-          </HoverCard.Target>
-          <HoverCard.Dropdown>Public IP (click to copy)</HoverCard.Dropdown>
-        </HoverCard>
+        <Group gap="xs" wrap="nowrap">
+          <ICONS.IP size="1rem" />
+          {publicIp ?? "Unknown IP"}
+          {publicIp && (
+            <CopyButton
+              content={publicIp}
+              label="public IP"
+              size="0.9rem"
+              buttonSize="sm"
+            />
+          )}
+        </Group>
       );
     },
     Cpu: ({ id }) => {
@@ -202,7 +187,8 @@ export const ServerComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Group gap="xs">
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Group gap="xs" tabIndex={0}>
               <ICONS.Cpu size="1rem" />
               {coreCount
                 ? `${coreCount} Core${coreCount === 1 ? "" : "s"}`
@@ -231,7 +217,8 @@ export const ServerComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Group gap="xs">
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Group gap="xs" tabIndex={0}>
               <ICONS.LoadAvg size="1rem" />
               {one?.toFixed(2) ?? "N/A"}
             </Group>
@@ -255,7 +242,8 @@ export const ServerComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Group gap="xs">
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Group gap="xs" tabIndex={0}>
               <ICONS.Memory size="1rem" />
               {stats?.mem_total_gb.toFixed(2).concat(" GB") ?? "N/A"}
             </Group>
@@ -283,7 +271,8 @@ export const ServerComponents: RequiredResourceComponents<
       return (
         <HoverCard position="bottom-start">
           <HoverCard.Target>
-            <Group gap="xs">
+            {/* Focusable: the card also opens on keyboard focus. */}
+            <Group gap="xs" tabIndex={0}>
               <ICONS.Disk size="1rem" />
               {diskTotalGb?.toFixed(2).concat(" GB") ?? "N/A"}
             </Group>
@@ -460,6 +449,4 @@ export const ServerComponents: RequiredResourceComponents<
   },
 
   Config: ServerTabs,
-
-  Page: {},
 };

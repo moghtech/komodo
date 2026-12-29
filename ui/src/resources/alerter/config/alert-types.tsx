@@ -1,36 +1,12 @@
 import { fmtUpperCamelcase } from "mogh_ui";
-import { ICONS } from "@/lib/icons";
 import { ConfigItem } from "mogh_ui";
-import { Badge, Group, Select } from "@mantine/core";
+import { Group, Pill, Select } from "@mantine/core";
 import { Types } from "komodo_client";
+import { alertTypesOf } from "@/lib/targets";
 
-const ALERT_TYPES: Types.AlertData["type"][] = [
-  // Server
-  "ServerVersionMismatch",
-  "ServerUnreachable",
-  "ServerCpu",
-  "ServerMem",
-  "ServerDisk",
-  // Swarm
-  "SwarmUnhealthy",
-  // Stack
-  "StackStateChange",
-  "StackImageUpdateAvailable",
-  "StackAutoUpdated",
-  // Deployment
-  "ContainerStateChange",
-  "DeploymentImageUpdateAvailable",
-  "DeploymentAutoUpdated",
-  // Misc
-  "ScheduleRun",
-  "BuildFailed",
-  "ResourceSyncPendingUpdates",
-  "RepoBuildFailed",
-  "ActionFailed",
-  "ProcedureFailed",
-  "AwsBuilderTerminationFailed",
-  "Custom",
-] as const;
+// Every alert type an Alerter can filter on (a test alert goes to the
+// Alerter tested whatever its filter), from the type checked map.
+const ALERT_TYPES = alertTypesOf(undefined).filter((type) => type !== "Test");
 
 export default function AlerterConfigAlertTypes({
   alertTypes,
@@ -49,6 +25,7 @@ export default function AlerterConfigAlertTypes({
       <Group wrap="nowrap">
         <Select
           placeholder="Add Filter"
+          disabled={disabled}
           value={null}
           onChange={(type) =>
             set([...alertTypes, type as Types.AlertData["type"]])
@@ -59,21 +36,23 @@ export default function AlerterConfigAlertTypes({
           ).map((type) => ({ value: type, label: fmtUpperCamelcase(type) }))}
           searchable
         />
-        <Group>
+        {/* Pills with a real remove button (a keyboard target with a
+            name), the badges were clickable only by mouse. */}
+        <Pill.Group>
           {alertTypes.map((type) => (
-            <Badge
-              style={{ cursor: "pointer" }}
-              onClick={() => {
-                if (disabled) return;
-                set(alertTypes.filter((t) => t !== type));
-              }}
-              rightSection={<ICONS.Remove size="1rem" color="red" />}
+            <Pill
+              key={type}
               size="lg"
+              withRemoveButton={!disabled}
+              onRemove={() => set(alertTypes.filter((t) => t !== type))}
+              removeButtonProps={{
+                "aria-label": `Remove ${fmtUpperCamelcase(type)}`,
+              }}
             >
               {fmtUpperCamelcase(type)}
-            </Badge>
+            </Pill>
           ))}
-        </Group>
+        </Pill.Group>
       </Group>
     </ConfigItem>
   );

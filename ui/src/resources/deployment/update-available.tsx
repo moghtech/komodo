@@ -13,13 +13,41 @@ import { ICONS } from "@/lib/icons";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
 import { hexColorByIntention } from "mogh_ui";
 
-export default function DeploymentUpdateAvailable({
-  id,
-  small,
-}: {
-  id: string;
-  small?: boolean;
-}) {
+/**
+ * The Deployment's list item when an update can apply to it: deployed
+ * (its state known) and not from a Build (a Build redeploys it).
+ */
+function useUpdatableDeployment(id: string) {
+  const deployment = useDeployment(id);
+  const info = deployment?.info;
+  const state = info?.state ?? Types.DeploymentState.Unknown;
+  return !info ||
+    info.build_id ||
+    [Types.DeploymentState.NotDeployed, Types.DeploymentState.Unknown].includes(
+      state,
+    )
+    ? undefined
+    : deployment;
+}
+
+/**
+ * The small "update available" badge of the Deployments table rows and
+ * the dashboard cards: list item data only. (It was the header component
+ * with `small`, which read the user's permission on the Deployment
+ * first: a GetPermission per row for a non admin, again on each window
+ * focus.)
+ */
+export function DeploymentUpdateAvailableBadge({ id }: { id: string }) {
+  const info = useUpdatableDeployment(id)?.info;
+  if (!info?.update_available) return null;
+  return <UpdateAvailableHoverCard small />;
+}
+
+/**
+ * The header's "update available": the redeploy and "Check" for a user
+ * who may execute the Deployment, else the badge.
+ */
+export default function DeploymentUpdateAvailable({ id }: { id: string }) {
   const { canExecute } = usePermissions({ type: "Deployment", id });
   const { mutateAsync: deploy, isPending } = useExecute("Deploy");
   const inv = useInvalidate();
@@ -36,55 +64,18 @@ export default function DeploymentUpdateAvailable({
   const deploying = useRead(
     "GetDeploymentActionState",
     { deployment: id },
-    { refetchInterval: 5_000, enabled: !small && canExecute },
+    { refetchInterval: 5_000, enabled: canExecute },
   ).data?.deploying;
   const pending = isPending || deploying;
 
-  const deployment = useDeployment(id);
+  const deployment = useUpdatableDeployment(id);
   const info = deployment?.info;
-  const state = info?.state ?? Types.DeploymentState.Unknown;
-  if (
-    !info ||
-    info.build_id ||
-    [Types.DeploymentState.NotDeployed, Types.DeploymentState.Unknown].includes(
-      state,
-    )
-  ) {
+  if (!deployment || !info) {
     return null;
   }
 
-  if (small || !canExecute) {
-    if (!info?.update_available) {
-      return null;
-    }
-    return (
-      <Box>
-        <HoverCard>
-          <HoverCard.Target>
-            {small ? (
-              <ActionIcon
-                variant="outline"
-                bd={"1px solid " + hexColorByIntention("Neutral")}
-                size="md"
-              >
-                <ICONS.UpdateAvailable size="1rem" />
-              </ActionIcon>
-            ) : (
-              <Button
-                variant="outline"
-                bd={"1px solid " + hexColorByIntention("Neutral")}
-                leftSection={<ICONS.UpdateAvailable size="1rem" />}
-              >
-                Update Available
-              </Button>
-            )}
-          </HoverCard.Target>
-          <HoverCard.Dropdown>
-            There is a newer image available.
-          </HoverCard.Dropdown>
-        </HoverCard>
-      </Box>
-    );
+  if (!canExecute) {
+    return info.update_available ? <UpdateAvailableHoverCard /> : null;
   }
 
   return (
@@ -127,5 +118,35 @@ export default function DeploymentUpdateAvailable({
         </Box>
       )}
     </>
+  );
+}
+
+function UpdateAvailableHoverCard({ small }: { small?: boolean }) {
+  return (
+    <Box>
+      <HoverCard>
+        <HoverCard.Target>
+          {small ? (
+            <ActionIcon
+              variant="outline"
+              bd={"1px solid " + hexColorByIntention("Neutral")}
+              size="md"
+              aria-label="Update available"
+            >
+              <ICONS.UpdateAvailable size="1rem" />
+            </ActionIcon>
+          ) : (
+            <Button
+              variant="outline"
+              bd={"1px solid " + hexColorByIntention("Neutral")}
+              leftSection={<ICONS.UpdateAvailable size="1rem" />}
+            >
+              Update Available
+            </Button>
+          )}
+        </HoverCard.Target>
+        <HoverCard.Dropdown>There is a newer image available.</HoverCard.Dropdown>
+      </HoverCard>
+    </Box>
   );
 }

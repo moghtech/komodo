@@ -1,6 +1,6 @@
 import {
   useExecute,
-  useInvalidate,
+  useInvalidateActionStateAfter,
   usePermissions,
   useRead,
 } from "@/lib/hooks";
@@ -9,23 +9,11 @@ import { useBuilder } from "../builder";
 import { Types } from "komodo_client";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
-import { EXECUTION_ACTION_STATE_REQUERY_MS } from "@/lib/utils";
-
-const useInvalidateActionState = () => {
-  const invalidate = useInvalidate();
-  return {
-    onSuccess: () =>
-      setTimeout(
-        () => invalidate(["GetRepoActionState"]),
-        EXECUTION_ACTION_STATE_REQUERY_MS,
-      ),
-  };
-};
 
 export function CloneRepo({ id }: { id: string }) {
   const { mutate, isPending } = useExecute(
     "CloneRepo",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetRepoActionState"),
   );
   const cloning = useRead(
     "GetRepoActionState",
@@ -52,7 +40,7 @@ export function CloneRepo({ id }: { id: string }) {
 export function PullRepo({ id }: { id: string }) {
   const { mutate, isPending } = useExecute(
     "PullRepo",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetRepoActionState"),
   );
   const pulling = useRead(
     "GetRepoActionState",
@@ -92,19 +80,24 @@ export function BuildRepo({ id }: { id: string }) {
   }).data;
   const { mutate: run_mutate, isPending: runPending } = useExecute(
     "BuildRepo",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetRepoActionState"),
   );
   const { mutate: cancel_mutate, isPending: cancelPending } = useExecute(
     "CancelRepoBuild",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetRepoActionState"),
   );
 
   const repo = useRepo(id);
+  // BuildRepo needs Execute on the Repo only, and Builders are often
+  // admin managed: whether one is attached is the Repo's `builder_id`,
+  // not a Builder the user can read (the button was missing then).
   const builder = useBuilder(repo?.info.builder_id);
+  // A Server Builder's build can't be cancelled; an unreadable Builder
+  // (`undefined`) counts as cancellable, and Core decides.
   const canCancel = builder?.info.builder_type !== "Server";
 
   // Don't show if builder not attached
-  if (!builder) return null;
+  if (!repo?.info.builder_id) return null;
 
   // make sure hidden without perms.
   // not usually necessary, but this button also used in deployment actions.

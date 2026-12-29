@@ -1,7 +1,8 @@
 import TagsFilter from "@/components/tags/filter";
 import {
-  komodo_client,
+  readQueryOptions,
   useDebouncedTermSearch,
+  useIsAuthenticated,
   useRead,
   useSetTitle,
   useTagsFilter,
@@ -22,16 +23,30 @@ import {
 import { useLocalStorage } from "@mantine/hooks";
 import { keepPreviousData, useQueries } from "@tanstack/react-query";
 import { Types } from "komodo_client";
-import { ChartLine, Download, Upload } from "lucide-react";
+import { ChartLine } from "lucide-react";
 import {
-  fmtSizeBytes,
   fmtUpperCamelcase,
   InfoCard,
   Page,
   SearchInput,
   Section,
-  StatBar,
 } from "mogh_ui";
+import {
+  fmtChartTime,
+  historicalRefetchMs,
+  StatType,
+  statValue,
+} from "@/lib/stat-charts";
+import {
+  CHART_TOOLTIP,
+  fmtStatTick,
+  fmtStatValue,
+  GranularitySelect,
+  isNetworkStat,
+  STAT_TYPES,
+} from "@/resources/server/stats/charts";
+import { StatBar } from "mogh_ui";
+import { usagePercent } from "@/lib/stats";
 import { ReactNode, useMemo } from "react";
 import {
   CartesianGrid,
@@ -64,23 +79,6 @@ const SERVER_COLORS = [
 /** Beyond this many series, lines become unreadable and colors would repeat. */
 const MAX_CHART_SERVERS = SERVER_COLORS.length;
 
-type StatType =
-  | "Cpu"
-  | "Memory"
-  | "Disk"
-  | "Load Average"
-  | "Network Ingress"
-  | "Network Egress";
-
-const STAT_TYPES: [StatType, ReactNode][] = [
-  ["Load Average", <ICONS.LoadAvg size="1.1rem" />],
-  ["Cpu", <ICONS.Cpu size="1.1rem" />],
-  ["Memory", <ICONS.Memory size="1.1rem" />],
-  ["Disk", <ICONS.Disk size="1.1rem" />],
-  ["Network Ingress", <Download size="1.1rem" />],
-  ["Network Egress", <Upload size="1.1rem" />],
-];
-
 export default function Stats() {
   useSetTitle("Stats");
 
@@ -101,17 +99,18 @@ export default function Stats() {
     defaultValue: Types.ServerSortBy.LoadAverage,
   });
 
-  const servers =
-    useRead(
-      "ListServers",
-      {
-        query: { terms, tags },
-        limit: 0,
-        sort_by: sortBy,
-        sort_desc: true,
-      },
-      { refetchInterval: 30_000, placeholderData: keepPreviousData },
-    ).data ?? [];
+  const serversData = useRead(
+    "ListServers",
+    {
+      query: { terms, tags },
+      limit: 0,
+      sort_by: sortBy,
+      sort_desc: true,
+    },
+    { refetchInterval: 30_000, placeholderData: keepPreviousData },
+  ).data;
+  // A stable empty list while loading, for the memos below.
+  const servers = useMemo(() => serversData ?? [], [serversData]);
 
   // Stable color per server, keyed on the full (unfiltered) list
   // so the assignment survives filtering.
@@ -147,7 +146,7 @@ export default function Stats() {
           </Section>
         </>
       ),
-    [servers, filteredServers],
+    [servers, filteredServers, serverColors],
   );
 
   return (
@@ -155,40 +154,36 @@ export default function Stats() {
       title="Stats"
       icon={ICONS.Stats}
       description="System stats across all servers."
+      mb="30vh"
     >
-      <Stack>
-        <Group justify="space-between">
-          <Group w={{ base: "100%", xs: "fit-content" }}>
-            <ResourceMultiSelector
-              type="Server"
-              value={selectedServers}
-              onChange={setSelectedServers}
-            />
-            <Select
-              value={sortBy}
-              onChange={(s) => setSortBy(s ?? Types.ServerSortBy.LoadAverage)}
-              data={[
-                Types.ServerSortBy.LoadAverage,
-                Types.ServerSortBy.Cpu,
-                Types.ServerSortBy.Memory,
-                Types.ServerSortBy.Disk,
-                Types.ServerSortBy.Network,
-              ].map((s) => ({ value: s, label: fmtUpperCamelcase(s) }))}
-              allowDeselect={false}
-              leftSection={
-                <Text c="dimmed" size="sm" ml="2">
-                  Sort By:
-                </Text>
-              }
-              leftSectionWidth={64}
-              leftSectionPointerEvents="none"
-            />
-          </Group>
-
-          <Group w={{ base: "100%", xs: "fit-content" }}>
-            <TagsFilter />
-            <SearchInput value={search} onSearch={setSearch} />
-          </Group>
+      <Stack gap="xl">
+        <Group w={{ base: "100%", xs: "fit-content" }}>
+          <ResourceMultiSelector
+            type="Server"
+            value={selectedServers}
+            onChange={setSelectedServers}
+          />
+          <Select
+            value={sortBy}
+            onChange={(s) => setSortBy(s ?? Types.ServerSortBy.LoadAverage)}
+            data={[
+              Types.ServerSortBy.LoadAverage,
+              Types.ServerSortBy.Cpu,
+              Types.ServerSortBy.Memory,
+              Types.ServerSortBy.Disk,
+              Types.ServerSortBy.Network,
+            ].map((s) => ({ value: s, label: fmtUpperCamelcase(s) }))}
+            allowDeselect={false}
+            leftSection={
+              <Text c="dimmed" size="sm" ml="2">
+                Sort By:
+              </Text>
+            }
+            leftSectionWidth={64}
+            leftSectionPointerEvents="none"
+          />
+          <SearchInput value={search} onSearch={setSearch} />
+          <TagsFilter />
         </Group>
 
         {Content}
@@ -209,10 +204,11 @@ function CurrentStatsSummary({ servers }: { servers: Types.ServerListItem[] }) {
   // The list items already carry the latest stats,
   // no per server stats queries needed.
   const stats = servers.flatMap((server) => server.info.stats ?? []);
+  // Unknown (N/A) without a reachable server, not a healthy 0 %.
   const cpu =
     stats.length > 0
       ? stats.reduce((acc, s) => acc + s.cpu_perc, 0) / stats.length
-      : 0;
+      : undefined;
   const memUsed = stats.reduce((acc, s) => acc + s.mem_used_gb, 0);
   const memTotal = stats.reduce((acc, s) => acc + s.mem_total_gb, 0);
   const diskUsed = stats.reduce((acc, s) => acc + s.disk_used_gb, 0);
@@ -268,7 +264,7 @@ function CurrentStatsSummary({ servers }: { servers: Types.ServerListItem[] }) {
               </>
             )
           }
-          percentage={memTotal > 0 ? (memUsed / memTotal) * 100 : 0}
+          percentage={usagePercent(memUsed, memTotal)}
           warning={75}
           critical={90}
         />
@@ -283,7 +279,7 @@ function CurrentStatsSummary({ servers }: { servers: Types.ServerListItem[] }) {
               </>
             )
           }
-          percentage={diskTotal > 0 ? (diskUsed / diskTotal) * 100 : 0}
+          percentage={usagePercent(diskUsed, diskTotal)}
           warning={75}
           critical={90}
         />
@@ -299,30 +295,25 @@ function HistoricalStats({
   servers: Types.ServerListItem[];
   serverColors: Map<string, string>;
 }) {
-  const [granularity, setGranularity] = useStatsGranularity();
+  const [granularity] = useStatsGranularity();
+  const authenticated = useIsAuthenticated();
 
   const chartServers = servers
     .filter((server) => server.info.state === Types.ServerState.Ok)
     .slice(0, MAX_CHART_SERVERS);
 
+  // Each like `useRead`: held while the token is doubted, and a 401
+  // doubts it for the others (they were sent with the dead token every
+  // few seconds, counting against Core's auth rate limit).
   const historicalQueries = useQueries({
-    queries: chartServers.map((server) => ({
-      queryKey: [
+    queries: chartServers.map((server) =>
+      readQueryOptions(
         "GetHistoricalServerStats",
         { server: server.id, granularity },
-      ],
-      queryFn: () =>
-        komodo_client().read("GetHistoricalServerStats", {
-          server: server.id,
-          granularity,
-        }),
-      refetchInterval:
-        granularity === Types.Timelength.FiveSeconds
-          ? 5_000
-          : granularity === Types.Timelength.FifteenSeconds
-            ? 10_000
-            : 15_000,
-    })),
+        authenticated,
+        { refetchInterval: historicalRefetchMs(granularity) },
+      ),
+    ),
   });
 
   const series = chartServers.map((server, i) => ({
@@ -339,25 +330,7 @@ function HistoricalStats({
       icon={<ChartLine size="1.3rem" />}
       titleRight={
         <Group ml={{ sm: "xl" }}>
-          <Select
-            value={granularity}
-            onChange={(granularity) =>
-              granularity && setGranularity(granularity as Types.Timelength)
-            }
-            data={[
-              Types.Timelength.FiveSeconds,
-              Types.Timelength.FifteenSeconds,
-              Types.Timelength.ThirtySeconds,
-              Types.Timelength.OneMinute,
-              Types.Timelength.FiveMinutes,
-              Types.Timelength.FifteenMinutes,
-              Types.Timelength.ThirtyMinutes,
-              Types.Timelength.OneHour,
-              Types.Timelength.SixHours,
-              Types.Timelength.OneDay,
-            ]}
-            w={120}
-          />
+          <GranularitySelect />
         </Group>
       }
     >
@@ -402,7 +375,7 @@ function MultiServerStatChart({
     for (const { name, stats } of series) {
       for (const record of stats) {
         const entry = byTs.get(record.ts) ?? { date: record.ts };
-        entry[name] = getStat(record, type);
+        entry[name] = statValue(record, type);
         byTs.set(record.ts, entry);
       }
     }
@@ -413,31 +386,9 @@ function MultiServerStatChart({
   const maxTime = chartData[chartData.length - 1]?.date ?? 0;
   const timeDiff = maxTime - minTime;
 
-  const isNetwork = type === "Network Ingress" || type === "Network Egress";
+  const isNetwork = isNetworkStat(type);
   const isLoadAvg = type === "Load Average";
   const isPercent = !isNetwork && !isLoadAvg;
-
-  const yTickFormatter = (value: number) => {
-    if (isNetwork) return fmtSizeBytes(value);
-    if (isLoadAvg) return value.toFixed(1);
-    return `${value.toFixed(0)}%`;
-  };
-
-  const xTickFormatter = (ts: number) => {
-    const date = new Date(ts);
-    if (timeDiff < 2 * 60 * 60 * 1000) {
-      return date.toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-    }
-    return date.toLocaleString([], {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  };
 
   return (
     <Stack gap={4} className="bordered-light" p="md" bdrs="md">
@@ -466,14 +417,14 @@ function MultiServerStatChart({
               dataKey="date"
               type="number"
               domain={["dataMin", "dataMax"]}
-              tickFormatter={xTickFormatter}
+              tickFormatter={(ts: number) => fmtChartTime(ts, timeDiff)}
               tick={{ fontSize: 10, fill: "var(--mantine-color-dimmed)" }}
               axisLine={false}
               tickLine={false}
               minTickGap={60}
             />
             <YAxis
-              tickFormatter={yTickFormatter}
+              tickFormatter={(value: number) => fmtStatTick(type, value)}
               tick={{ fontSize: 10, fill: "var(--mantine-color-dimmed)" }}
               axisLine={false}
               tickLine={false}
@@ -485,25 +436,13 @@ function MultiServerStatChart({
               wrapperStyle={{ fontSize: 11, paddingTop: 4 }}
             />
             <Tooltip
-              contentStyle={{
-                backgroundColor: "var(--mantine-color-dark-7)",
-                border: "1px solid var(--mantine-color-dark-4)",
-                borderRadius: "var(--mantine-radius-sm)",
-                fontSize: 12,
-              }}
-              labelStyle={{ color: "var(--mantine-color-dimmed)" }}
-              labelFormatter={(label) => new Date(Number(label)).toLocaleString()}
+              {...CHART_TOOLTIP}
               // List the busiest server first.
               itemSorter={(item) => -Number(item.value)}
-              formatter={(value, name) => {
-                const v = Number(value);
-                const formatted = isNetwork
-                  ? fmtSizeBytes(v)
-                  : isLoadAvg
-                    ? v.toFixed(2)
-                    : `${v.toFixed(1)}%`;
-                return [formatted, name];
-              }}
+              formatter={(value, name) => [
+                fmtStatValue(type, Number(value)),
+                name,
+              ]}
             />
             {series.map(({ name, color }) => (
               <Line
@@ -523,25 +462,4 @@ function MultiServerStatChart({
       )}
     </Stack>
   );
-}
-
-function getStat(stat: Types.SystemStatsRecord, type: StatType) {
-  switch (type) {
-    case "Cpu":
-      return stat.cpu_perc || 0;
-    case "Memory":
-      return stat.mem_total_gb > 0
-        ? (100 * stat.mem_used_gb) / stat.mem_total_gb
-        : 0;
-    case "Disk":
-      return stat.disk_total_gb > 0
-        ? (100 * stat.disk_used_gb) / stat.disk_total_gb
-        : 0;
-    case "Network Ingress":
-      return stat.network_ingress_bytes || 0;
-    case "Network Egress":
-      return stat.network_egress_bytes || 0;
-    case "Load Average":
-      return stat.load_average?.one ?? 0;
-  }
 }

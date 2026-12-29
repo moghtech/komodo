@@ -1,3 +1,4 @@
+import { SearchPicker } from "mogh_ui";
 import { useRead } from "@/lib/hooks";
 import { filterBySplit } from "mogh_ui";
 import { Button, Combobox } from "@mantine/core";
@@ -16,7 +17,8 @@ export default function AddExtraArg({
   disabled,
 }: AddExtraArgProps) {
   const suggestions = useRead(`ListCommon${type}ExtraArgs`, {}).data ?? [];
-  const { search, setSearch, combobox } = useSearchCombobox();
+  const picker = useSearchCombobox();
+  const { search, combobox } = picker;
 
   if (suggestions.length === 0) {
     return (
@@ -34,8 +36,8 @@ export default function AddExtraArg({
   const filtered = filterBySplit(suggestions, search, (item) => item);
 
   return (
-    <Combobox
-      store={combobox}
+    <SearchPicker
+      picker={picker}
       disabled={disabled}
       onOptionSubmit={(suggestion) => {
         onSelect(suggestion);
@@ -43,8 +45,7 @@ export default function AddExtraArg({
       }}
       width={250}
       position="bottom-start"
-    >
-      <Combobox.Target>
+      target={
         <Button
           onClick={() => combobox.openDropdown()}
           leftSection={<ICONS.Add size="1rem" />}
@@ -53,29 +54,14 @@ export default function AddExtraArg({
         >
           Add Extra Arg
         </Button>
-      </Combobox.Target>
-
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" />}
-          placeholder="Search"
-          styles={{
-            section: {
-              marginRight: 4,
-            },
-          }}
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          <Combobox.Option value={search}>Custom Extra Arg</Combobox.Option>
-          {filtered.map((suggestion) => (
-            <Combobox.Option key={suggestion} value={suggestion}>
-              {suggestion}
-            </Combobox.Option>
-          ))}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+    >
+      <Combobox.Option value={search}>Custom Extra Arg</Combobox.Option>
+      {filtered.map((suggestion) => (
+        <Combobox.Option key={suggestion} value={suggestion}>
+          {suggestion}
+        </Combobox.Option>
+      ))}
+    </SearchPicker>
   );
 }

@@ -209,35 +209,6 @@ pub struct CreateSwarmService {
   pub replacers: Vec<(String, String)>,
 }
 
-/// `docker service update [OPTIONS] SERVICE`
-///
-/// https://docs.docker.com/reference/cli/docker/service/create/
-#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
-#[response(Log)]
-#[error(anyhow::Error)]
-pub struct UpdateSwarmService {
-  /// The service name / id
-  pub service: String,
-  /// The image may require login to another registry
-  pub registry_account: Option<String>,
-  pub registry_token: Option<String>,
-  pub image: Option<String>,
-  pub replicas: Option<u32>,
-  pub rollback: bool,
-  pub extra_args: Vec<String>,
-}
-
-/// `docker service rollback SERVICE`
-///
-/// https://docs.docker.com/reference/cli/docker/service/rollback/
-#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
-#[response(Log)]
-#[error(anyhow::Error)]
-pub struct RollbackSwarmService {
-  /// The service name / id
-  pub service: String,
-}
-
 /// `docker service rm SERVICE [SERVICE...]`
 ///
 /// https://docs.docker.com/reference/cli/docker/service/rm/

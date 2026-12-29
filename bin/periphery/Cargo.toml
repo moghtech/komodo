@@ -25,21 +25,20 @@ transport.workspace = true
 encoding.workspace = true
 command.workspace = true
 mogh_config.workspace = true
-mogh_logger.workspace = true
+mogh_logger = { workspace = true, features = ["init", "custom_ca"] }
 mogh_cache.workspace = true
-mogh_pki.workspace = true
+mogh_pki = { workspace = true, features = ["hybrid"] }
+mogh_rate_limit.workspace = true
 git.workspace = true
 # mogh
 mogh_error = { workspace = true, features = ["axum"] }
 async_timing_util.workspace = true
 mogh_resolver.workspace = true
-svi.workspace = true
 # external
 hickory-resolver.workspace = true
 serde_yaml_ng.workspace = true
 data-encoding.workspace = true
 futures-util.workspace = true
-tokio-stream.workspace = true
 portable-pty.workspace = true
 shell-escape.workspace = true
 urlencoding.workspace = true
@@ -50,6 +49,7 @@ colored.workspace = true
 tracing.workspace = true
 bollard.workspace = true
 sysinfo.workspace = true
+libc.workspace = true
 dotenvy.workspace = true
 anyhow.workspace = true
 rustls.workspace = true
@@ -60,5 +60,7 @@ strum.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap.workspace = true
-envy.workspace = true
+sha2.workspace = true
 uuid.workspace = true
+hex.workspace = true
+zeroize.workspace = true

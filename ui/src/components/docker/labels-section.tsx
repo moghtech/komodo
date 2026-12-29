@@ -20,7 +20,10 @@ export default function DockerLabelsSection({
   ...props
 }: DockerLabelsSectionProps) {
   const [search, setSearch] = useState("");
-  const entries = labels ? Object.entries(labels) : [];
+  const entries = useMemo(
+    () => (labels ? Object.entries(labels) : []),
+    [labels],
+  );
   const filtered = useMemo(
     () => filterMultitermBySplit(entries, search, (item) => item),
     [entries, search],

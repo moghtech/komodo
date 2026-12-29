@@ -27,6 +27,13 @@ pub struct SwarmServiceListItem {
   #[serde(rename = "Name")]
   pub name: Option<String>,
 
+  /// The Swarm stack the service is of (its
+  /// `com.docker.stack.namespace` label), empty for a service which
+  /// isn't of a stack. `null` when reported by an older Periphery,
+  /// which doesn't tell.
+  #[serde(rename = "Stack", default)]
+  pub stack: Option<String>,
+
   /// The image associated with service
   #[serde(rename = "Image")]
   pub image: Option<String>,

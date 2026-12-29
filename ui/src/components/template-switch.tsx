@@ -28,11 +28,10 @@ export default function TemplateSwitch({
     <LabelledSwitch
       label="Template"
       checked={resource?.template}
+      // It looked toggleable and silently did nothing without Write.
+      disabled={!canWrite || isPending}
       onCheckedChange={(template) =>
-        canWrite &&
-        resource &&
-        !isPending &&
-        mutate({ target: { type, id }, template })
+        resource && mutate({ target: { type, id }, template })
       }
     />
   );

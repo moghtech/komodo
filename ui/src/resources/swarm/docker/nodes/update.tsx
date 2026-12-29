@@ -1,4 +1,5 @@
-import { useExecute, useRead } from "@/lib/hooks";
+import { useExecute, usePermissions, useRead } from "@/lib/hooks";
+import { multiSelectStyles } from "@/lib/utils";
 import {
   Button,
   Group,
@@ -19,14 +20,19 @@ import { LabelsGroup } from "mogh_ui";
 
 export interface UpdateSwarmNodeProps {
   swarm: string;
+  /** The node ids. */
   nodes: string[];
+  /** How the nodes are named for people (hostnames). */
+  labels: string[];
 }
 
 export default function UpdateSwarmNodes({
   swarm,
   nodes,
+  labels,
 }: UpdateSwarmNodeProps) {
   const [opened, { open, close }] = useDisclosure();
+  const { canExecute } = usePermissions({ type: "Swarm", id: swarm });
   const { data: inspect, isPending } = useRead(
     "InspectSwarmNode",
     { swarm, node: nodes[0] },
@@ -88,7 +94,7 @@ export default function UpdateSwarmNodes({
           close();
           resetForm();
         }}
-        title={`Update Node${nodes.length === 1 ? "" : "s"}: ${nodes.join(", ")}`}
+        title={`Update Node${nodes.length === 1 ? "" : "s"}: ${labels.join(", ")}`}
         size="xl"
       >
         {nodes.length === 1 && isPending ? (
@@ -138,14 +144,16 @@ export default function UpdateSwarmNodes({
                 placeholder="key=value"
                 value={labelsToAdd}
                 onChange={setLabelsToAdd}
+                styles={multiSelectStyles()}
               />
 
               <TagsInput
                 label="Labels to Remove"
                 placeholder="key"
-                data={currentLabels.map(([key, _]) => key)}
+                data={currentLabels.map(([key]) => key)}
                 value={labelsToRemove}
                 onChange={setLabelsToRemove}
+                styles={multiSelectStyles()}
               />
 
               {currentLabels.length > 0 && (
@@ -177,7 +185,7 @@ export default function UpdateSwarmNodes({
 
       <Button
         onClick={open}
-        disabled={!nodes.length}
+        disabled={!nodes.length || !canExecute}
         rightSection={<ICONS.Edit size="1rem" />}
         justify="space-between"
         w={{ base: "100%", xs: 190 }}

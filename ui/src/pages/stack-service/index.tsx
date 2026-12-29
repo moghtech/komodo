@@ -12,6 +12,7 @@ import { useStack } from "@/resources/stack";
 import { useContainerPortsMap, useRead, useSetTitle } from "@/lib/hooks";
 import { Types } from "komodo_client";
 import { containerStateIntention, swarmStateIntention } from "@/lib/color";
+import { fmtContainerState } from "@/lib/formatting";
 import { ICONS } from "@/lib/icons";
 import ResourceLink from "@/resources/link";
 import SwarmResourceLink from "@/components/swarm/link";
@@ -72,15 +73,16 @@ function StackServiceInner({
 
   const portsMap = useContainerPortsMap(container?.ports ?? []);
 
+  const containerState =
+    container?.state ?? Types.ContainerStateStatusEnum.Empty;
+
   const state = swarmService?.State
     ? swarmService?.State
-    : (container?.state ?? Types.ContainerStateStatusEnum.Empty);
+    : fmtContainerState(containerState, container?.health);
 
   const intention = swarmService?.State
     ? swarmStateIntention(swarmService.State)
-    : containerStateIntention(
-        container?.state ?? Types.ContainerStateStatusEnum.Empty,
-      );
+    : containerStateIntention(containerState, container?.health);
 
   return (
     <ResourceSubPage

@@ -30,6 +30,14 @@ pub fn export_all_resources_to_toml() {}
 
 /// Get sync toml for all resources which the user has permissions to view.
 /// Response: [TomlResponse].
+///
+/// A resource is exported as it is to admins and users with Write
+/// on it. For everyone else its secrets (webhook secret, Alerter
+/// url, Build secret args) are exported as `##############`, and so
+/// is each environment or file of it which holds a secret Komodo
+/// knows. The values of secret Variables are exported as
+/// `##############` to non admins. A Sync keeps the current value of
+/// whatever a sync file sets to `##############`.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -82,6 +90,8 @@ pub fn export_resources_to_toml() {}
 
 /// Get sync toml for specific resources, variables, and user groups.
 /// Response: [TomlResponse].
+///
+/// Secrets are exported as [ExportAllResourcesToToml] exports them.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

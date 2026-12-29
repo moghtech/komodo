@@ -1,209 +1,95 @@
-use std::sync::OnceLock;
+//! The `logging` section of the Core, Periphery and km configs: the
+//! config types of `mogh_logger`, and Komodo's own side of them
+//! ([LOG_APP]). A binary installs its logger with
+//! `mogh_logger::init(config.logging.with_app(LOG_APP))`.
 
-use serde::{Deserialize, Serialize};
+pub use mogh_logger::{LogApp, LogLevel, StdioLogMode};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LogConfig {
-  /// The logging level. default: info
-  #[serde(default)]
-  pub level: LogLevel,
+/// The logging config (`[logging]` / `[cli_logging]`). Fields left out
+/// of the config get their defaults; the OpenTelemetry service and
+/// scope names default to empty, which exports as "Komodo"
+/// ([LOG_APP]'s name). Periphery's service name defaults to
+/// "Periphery" instead (set when its config sets none, or a blank
+/// one), so its traces are told apart from Core's. The config's
+/// `Debug` redacts the credentials of `otlp_endpoint`, see
+/// [sanitized].
+pub type LogConfig = mogh_logger::LoggingConfig;
 
-  /// Controls logging to stdout / stderr
-  #[serde(default)]
-  pub stdio: StdioLogMode,
+/// What Komodo's binaries log, next to the operator's [LogConfig].
+pub const LOG_APP: LogApp<'static> = LogApp {
+  name: "Komodo",
+  // The Komodo release (the client is versioned with it).
+  version: Some(env!("CARGO_PKG_VERSION")),
+  // Everything else is filtered out: every library which logs in
+  // Komodo's processes is listed.
+  targets: &[
+    "km",
+    "core",
+    "periphery",
+    "database",
+    // The Core - Periphery connection's login failures.
+    "transport",
+    // km's retried polls of an execution.
+    "komodo_client",
+    // The application loader the binaries embed (mogh_config's
+    // `cicada` feature): its refreshes, refusals and the reason of an
+    // exit on change, and its device's link, key rotation and
+    // recovery key warnings.
+    "cicada_loader",
+    "cicada_client",
+    "mogh_pki",
+    "mogh_server",
+    "mogh_auth_server",
+    "mogh_supporter",
+    // The server errors whose details are hidden from clients
+    // (mogh_error's `hide_server_error_details`).
+    "mogh_error",
+    // A request with forwarding headers from a peer which is not a
+    // trusted proxy (the `trusted_proxies` which misses the proxy).
+    "mogh_request_ip",
+  ],
+};
 
-  /// Use tracing-subscriber's pretty logging output option.
-  #[serde(default)]
-  pub pretty: bool,
-
-  /// Including information about the log location (ie the function which produced the log).
-  /// Tracing refers to this as the 'target'. (default: false)
-  #[serde(default = "default_location")]
-  pub location: bool,
-
-  /// Logs use ansi colors for readability. (default: true)
-  #[serde(default = "default_ansi")]
-  pub ansi: bool,
-
-  /// Logs include timestamps. (default: true)
-  #[serde(default = "default_timestamps")]
-  pub timestamps: bool,
-
-  /// Enable opentelemetry exporting
-  #[serde(default)]
-  pub otlp_endpoint: String,
-
-  #[serde(default = "default_opentelemetry_service_name")]
-  pub opentelemetry_service_name: String,
-
-  #[serde(default = "default_opentelemetry_scope_name")]
-  pub opentelemetry_scope_name: String,
-}
-
-fn default_opentelemetry_service_name() -> String {
-  String::from("Komodo")
-}
-
-fn default_opentelemetry_scope_name() -> String {
-  String::from("Komodo")
-}
-
-fn default_location() -> bool {
-  false
-}
-
-fn default_ansi() -> bool {
-  true
-}
-
-fn default_timestamps() -> bool {
-  true
-}
-
-impl Default for LogConfig {
-  fn default() -> Self {
-    Self {
-      level: Default::default(),
-      stdio: Default::default(),
-      pretty: Default::default(),
-      location: default_location(),
-      ansi: default_ansi(),
-      timestamps: default_timestamps(),
-      otlp_endpoint: Default::default(),
-      opentelemetry_service_name: default_opentelemetry_service_name(
-      ),
-      opentelemetry_scope_name: default_opentelemetry_scope_name(),
-    }
+/// The config for the startup log and `km config`: the
+/// `otlp_endpoint` without the credentials of its userinfo
+/// (`https://user:token@collector`, the way to authenticate to a
+/// collector such as Grafana Cloud's) or its query
+/// (`mogh_logger::redact_url_credentials`).
+pub fn sanitized(config: &LogConfig) -> LogConfig {
+  LogConfig {
+    otlp_endpoint: mogh_logger::redact_url_credentials(
+      &config.otlp_endpoint,
+    ),
+    ..config.clone()
   }
 }
 
-fn default_log_config() -> &'static LogConfig {
-  static DEFAULT_LOG_CONFIG: OnceLock<LogConfig> = OnceLock::new();
-  DEFAULT_LOG_CONFIG.get_or_init(Default::default)
-}
+#[cfg(test)]
+mod tests {
+  use super::*;
 
-impl LogConfig {
-  pub fn is_default(&self) -> bool {
-    self == default_log_config()
-  }
-}
-
-#[derive(
-  Debug,
-  Clone,
-  Copy,
-  Default,
-  PartialEq,
-  Eq,
-  Hash,
-  Serialize,
-  Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum LogLevel {
-  Trace,
-  Debug,
-  #[default]
-  Info,
-  Warn,
-  Error,
-}
-
-impl From<LogLevel> for tracing::Level {
-  fn from(value: LogLevel) -> Self {
-    match value {
-      LogLevel::Trace => tracing::Level::TRACE,
-      LogLevel::Debug => tracing::Level::DEBUG,
-      LogLevel::Info => tracing::Level::INFO,
-      LogLevel::Warn => tracing::Level::WARN,
-      LogLevel::Error => tracing::Level::ERROR,
-    }
-  }
-}
-
-impl From<tracing::Level> for LogLevel {
-  fn from(value: tracing::Level) -> Self {
-    match value.as_str() {
-      "trace" => LogLevel::Trace,
-      "debug" => LogLevel::Debug,
-      "info" => LogLevel::Info,
-      "warn" => LogLevel::Warn,
-      "error" => LogLevel::Error,
-      _ => LogLevel::Info,
-    }
-  }
-}
-
-#[derive(
-  Debug,
-  Clone,
-  Copy,
-  Default,
-  PartialEq,
-  Eq,
-  Hash,
-  Serialize,
-  Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum StdioLogMode {
-  #[default]
-  Standard,
-  Json,
-  None,
-}
-
-#[cfg(feature = "logger")]
-impl mogh_logger::LogConfig for &LogConfig {
-  fn targets(&self) -> &[String] {
-    use std::sync::LazyLock;
-
-    static TARGETS: LazyLock<Vec<String>> = LazyLock::new(|| {
-      [
-        "km",
-        "core",
-        "periphery",
-        "database",
-        "mogh_pki",
-        "mogh_server",
-        "mogh_auth_server",
-      ]
-      .into_iter()
-      .map(str::to_string)
-      .collect()
-    });
-    &TARGETS
-  }
-
-  fn level(&self) -> tracing::Level {
-    self.level.into()
-  }
-  fn location(&self) -> bool {
-    self.location
-  }
-  fn ansi(&self) -> bool {
-    self.ansi
-  }
-  fn timestamps(&self) -> bool {
-    self.timestamps
-  }
-  fn opentelemetry_scope_name(&self) -> String {
-    self.opentelemetry_scope_name.clone()
-  }
-  fn opentelemetry_service_name(&self) -> String {
-    self.opentelemetry_service_name.clone()
-  }
-  fn otlp_endpoint(&self) -> &str {
-    &self.otlp_endpoint
-  }
-  fn pretty(&self) -> bool {
-    self.pretty
-  }
-  fn stdio(&self) -> mogh_logger::StdioLogMode {
-    match self.stdio {
-      StdioLogMode::Standard => mogh_logger::StdioLogMode::Standard,
-      StdioLogMode::Json => mogh_logger::StdioLogMode::Json,
-      StdioLogMode::None => mogh_logger::StdioLogMode::None,
+  /// Only the targets are logged: the libraries which log in
+  /// Komodo's processes (Core, Periphery, km) are all among them, the
+  /// loader embedded through mogh_config's `cicada` feature included.
+  #[test]
+  fn the_libraries_which_log_are_targets() {
+    for target in [
+      "km",
+      "core",
+      "periphery",
+      "database",
+      "transport",
+      "komodo_client",
+      "cicada_loader",
+      "cicada_client",
+      "mogh_pki",
+      "mogh_server",
+      "mogh_auth_server",
+      "mogh_supporter",
+      "mogh_error",
+      "mogh_request_ip",
+    ] {
+      assert!(LOG_APP.targets.contains(&target), "{target}");
     }
   }
 }

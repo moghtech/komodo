@@ -1,0 +1,409 @@
+# Authentication
+
+Users can log in with a username and password (Local) or with an external login provider (OIDC, GitHub, or Google), plus an optional second factor (TOTP, Passkey). Machines can authenticate with [signing / API keys](../ecosystem/api.md#authentication) or [trusted issuer tokens](#trusted-issuers).
+
+:::tip
+Every configuration option on this page has a `KOMODO_*` environment variable form. See [Config files](./advanced.mdx#config-files).
+:::
+
+## Registration
+
+New user registrations are controlled by these options.
+
+| Option                                   | Effect                                                                                                                               |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `enable_new_users = true`                | New sign-ups are enabled immediately. By default they are registered but disabled until an admin enables them on their user page.    |
+| `disable_user_registration = true`       | No sign-ups at all after the first user, with a password or through any provider. Stored providers can refuse sign-ups individually. |
+| `disable_local_user_registration = true` | No sign-ups with a username and password. Providers may still sign users up.                                                         |
+| `disable_oidc_user_registration = true`  | No sign-ups through the OIDC provider in the config file.                                                                            |
+
+:::info
+The first user created on a Komodo instance always becomes an enabled **super admin**. Komodo can also create this user from the config, along with a signing key for use with hands-free bootstrapping automations. See [First login](./index.mdx#first-login).
+:::
+
+## Local login
+
+Local login is disabled by default and turned on with `local_auth = true`. The example `core.env` enables this option, as the [init admin](./index.mdx#init-admin) needs it to log in.
+
+```toml title="core.config.toml"
+local_auth = true
+```
+
+- Passwords must be at least `min_password_length` characters (default `8`) and at most 72 bytes. The limit comes from bcrypt, which only uses the first 72 bytes.
+- Usernames must be ASCII letters and digits, plus `.`, `_`, `@`, and `-`.
+- A locked out user gets a new password or their second factor removed with the [CLI](../ecosystem/cli.mdx), run with the database config: `km update user <username> password` or `km update user <username> clear2fa`.
+
+## External login
+
+External login providers can be configured in the config file / environment, or setup in the UI and stored on the database.
+
+| Source                    | Providers                                                | Managed                                              |
+| ------------------------- | -------------------------------------------------------- | ---------------------------------------------------- |
+| Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed as read-only everywhere else   |
+| Database                  | Any number of each kind                                  | Super admins manage on the **Settings / Login** page |
+
+### From the config file
+
+```toml title="core.config.toml"
+oidc_enabled = true
+oidc_provider = "https://your-provider.internal/application/o/komodo"
+oidc_client_id = "komodo"
+oidc_client_secret = "..."   # optional with PKCE-only providers
+
+github_oauth_enabled = true
+github_oauth_client_id = "..."
+github_oauth_client_secret = "..."
+
+google_oauth_enabled = true
+google_oauth_client_id = "..."
+google_oauth_client_secret = "..."
+```
+
+- Register the redirect URIs ([below](#redirect-uri)) at the providers.
+- Each provider's settings are now flat keys (`oidc_enabled`, `github_oauth_enabled`). The nested form used in v2.3 and before (`oidc.enabled = true`) is still supported as well.
+
+### Stored on the database
+
+Any number of OIDC / GitHub / Google providers can be stored on the database. **Only super admins** can manage them on the **Settings / Login** page. Any client secrets are stored [encrypted](../configuration/encryption.md) and never returned by the API.
+
+#### URL slug
+
+- Every provider must have its own unique slug. It used as an identifier in the redirect URI: `{host}/auth/external/{slug}/callback`.
+- The slug defaults to the url-formatted name (`Company SSO` → `company-sso`).
+- The config-based providers use the premade slugs `oidc`, `github`, `google`.
+- No database-sourced provider can use the the above slugs while they are taken by config-based providers.
+
+### Redirect URI
+
+Register the redirect URI when setting up the provider.
+
+| Provider                | Redirect URI to register               |
+| ----------------------- | -------------------------------------- |
+| `oidc` (config)         | `{host}/auth/oidc/callback`            |
+| `github_oauth` (config) | `{host}/auth/github/callback`          |
+| `google_oauth` (config) | `{host}/auth/google/callback`          |
+| A stored provider       | `{host}/auth/external/{slug}/callback` |
+
+:::info
+Komodo builds a provider's redirect URI from `host` (`KOMODO_HOST`), so it must match the URL where your users reach Komodo, including the scheme (`http://` or `https://`).
+:::
+
+### Usernames
+
+A user signing up through an external provider will get the provider's `preferred_username` as their username. Usernames are made valid where needed: every character which _is not_ ASCII letters and digits, `.`, `_`, and `@` gets turned into `-` (`John Smith` signs up as `John-Smith`). A username which has already been taken gets a random suffix added to maintain uniqueness. Users are linked by the provider user id, so usernames can be changed at any time after signup.
+
+## OIDC Settings
+
+In addition to the standard `enabled`, `client_id`, and `client_secret` fields, OIDC providers have additional settings:
+
+| Setting                     | Effect                                                                                                                                                                         |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `oidc_provider`             | Required. URL of the OIDC provider, as it is reached directly by Komodo Core.                                                                                                  |
+| `oidc_redirect_host`        | Optional. Use when users reach the login provider on a different URL than `provider`.                                                                                          |
+| `oidc_additional_audiences` | Optional. For providers stamping audiences beyond the client id. Fixes the `Invalid audiences` error.                                                                          |
+| `oidc_use_full_email`       | Optional. Default false. Setting to true keeps the `@domain` in usernames.                                                                                                     |
+| `oidc_auto_redirect`        | Optional. Default false. Setting to true sends unauthenticated users straight to the provider for external login. The login page stays reachable at `/login?disableAutoLogin`. |
+
+:::note
+An OIDC provider's `provider` and `redirect_host` may not carry credentials. A URL like `https://user:password@sso.example.com` is rejected.
+:::
+
+### OIDC group mapping
+
+A user's [UserGroups](../configuration/permissioning.md) in Komodo can follow the groups the OIDC provider reports. The permissions granted to those UserGroups then apply to the user. The groups coming from the provider can additionally restrict who may log into Komodo, and make users admins.
+
+| Setting                  | Effect                                                                                                                                                                                         |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `oidc_groups_claim`      | The groups the provider reports are added to the user, as the existing UserGroups of the same name. Groups an earlier login added which the provider no longer reports are removed.            |
+| `oidc_allowed_groups`    | Restricts who can log in. Only users in one of these groups may log in, sign up, or link the provider. Everyone else is refused, including users the provider reports no groups for.           |
+| `oidc_admin_groups`      | Users in one of these groups are made Komodo admins (and created enabled). The admin status is removed again on a login where the provider reports their groups and they are in none of these. |
+| `oidc_additional_scopes` | Scopes the claim needs beyond `openid`, `profile`, and `email`, such as `roles`. The `groups` scope is requested by itself when the claim is `groups` and the provider advertises the scope.   |
+
+```toml title="core.config.toml"
+oidc_groups_claim = "groups"
+oidc_allowed_groups = ["komodo"]
+oidc_admin_groups = ["komodo-admins"]
+oidc_additional_scopes = []
+```
+
+- UserGroups are never created by the mapping. Only existing UserGroups with the exact same name as a group the provider reports are used.
+- A group that was granted to a user manually (inside Komodo) is never removed even when an OIDC provider later drops it, and neither is a group which a different login provider granted to the user. The same goes for admin status granted inside Komodo. Similarly, unlinking a login or deleting a stored provider takes away all groups and admin status that provider had previously applied.
+- Setting `oidc_allowed_groups` or `oidc_admin_groups` without `oidc_groups_claim` reads the `groups` claim.
+
+:::warning
+The mapping happens only at login time, so a change at the provider reaches Komodo on the user's next OIDC login. Admins can end a users sessions immediately by navigating to their user page and double clicking the "End Sessions" button.
+:::
+
+### OIDC token exchange
+
+With token exchange enabled for the OIDC provider (`oidc_token_exchange_enabled = true`), an external provider's token can be exchanged directly for a Komodo token. This can be used with CLIs or scripts to complete third party login without requiring any redirects or browser interaction. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` ([RFC 8693 token exchange](https://www.rfc-editor.org/rfc/rfc8693)). The same options exist for Google (`google_oauth_token_exchange_*`) and for stored providers.
+
+```mermaid
+sequenceDiagram
+  participant CLI
+  participant IdP as Identity provider
+  participant Core as Komodo Core
+  CLI->>IdP: device flow, the CLI's client id
+  IdP-->>CLI: ID token
+  CLI->>Core: POST /auth/token, subject_token = ID token
+  Core->>IdP: signing keys (discovery)
+  Core-->>CLI: Komodo token
+  CLI->>Core: API requests, Authorization: Bearer
+```
+
+```toml title="core.config.toml"
+oidc_token_exchange_enabled = true
+oidc_token_exchange_audiences = ["komodo-cli"]   # other client ids at the provider whose tokens are accepted
+oidc_token_exchange_max_token_age_secs = 300     # 0 accepts tokens until they expire
+```
+
+The exchange request is form encoded, unlike the rest of the API.
+
+```bash
+curl -X POST https://komodo.example.com/auth/token \
+  --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+  --data-urlencode "subject_token=$ID_TOKEN" \
+  --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token"
+# (or subject_token_type=urn:ietf:params:oauth:token-type:jwt)
+# returns => { "access_token": "<komodo token>", "token_type": "Bearer", "expires_in": 86400,
+#      "issued_token_type": "urn:ietf:params:oauth:token-type:access_token" }
+```
+
+:::warning
+Whoever holds a valid token of a user can log in as them. Only enable token exchange where it is needed, and keep the audiences narrow.
+:::
+
+### Authentik
+
+Check out the [Authentik integration docs](https://integrations.goauthentik.io/infrastructure/komodo/).
+
+### Keycloak
+
+- Create an [OIDC client](https://www.keycloak.org/docs/latest/server_admin/index.html#proc-creating-oidc-client_server_administration_guide) in Keycloak.
+  - Note down the `Client ID` that you enter (e.g.: "komodo"), you will need it for Komodo configuration
+  - `Valid Redirect URIs`: use `<KOMODO_HOST>/auth/oidc/callback` and substitute `<KOMODO_HOST>` with your Komodo url.
+  - Turn `Client authentication` to `On`.
+  - After you finished creating the client, open it and go to `Credentials` tab and copy the `Client Secret`
+- Edit your environment variables for komodo core docker container and set the following:
+  - `KOMODO_OIDC_ENABLED=true`
+  - `KOMODO_OIDC_PROVIDER=https://<your Keycloak url>/realms/master` or replace `master` with another realm if you don't want to use the default one
+  - `KOMODO_OIDC_CLIENT_ID=...` what you specified as `Client ID`
+  - `KOMODO_OIDC_CLIENT_SECRET=...` that you copied from Keycloak
+- To [map groups](#oidc-group-mapping), **either**:
+  - Use realm roles: turn on `Add to ID token` for the `realm roles` mapper (`Client scopes` > `roles` > `Mappers` > `realm roles`), and use `KOMODO_OIDC_GROUPS_CLAIM=realm_access.roles`. By default Keycloak puts the realm roles only in the access token while Komodo expects them in the ID token.
+  - Add a `Group Membership` mapper to the client's dedicated scope (token claim name `groups`, `Full group path` off) and use `KOMODO_OIDC_GROUPS_CLAIM=groups`.
+
+## Trusted issuers
+
+A **trusted issuer** is a platform whose signed tokens Komodo trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Komodo token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what groups those tokens grant. Super admins manage trusted issuers and their rules on the **Settings / Login** page.
+
+```mermaid
+sequenceDiagram
+  participant Job as CI job
+  participant Platform as CI platform
+  participant Core as Komodo Core
+  Job->>Platform: request a token, audience = Komodo's URL
+  Platform-->>Job: signed platform token
+  Job->>Core: POST /auth/token, subject_token = platform token
+  Core->>Platform: issuer keys (Discovery)
+  Note over Core: first enabled rule whose claims all match
+  Core-->>Job: short-lived Komodo token (token_ttl_secs)
+  Job->>Core: API requests as the rule's user
+```
+
+#### Issuer example
+
+```json title="POST /auth/manage/CreateTrustedIssuer"
+{
+  "name": "GitHub Actions",
+  "enabled": true,
+  "issuer": "https://token.actions.githubusercontent.com",
+  // Specific to this Komodo, not the platform default.
+  "audiences": ["https://komodo.example.com"],
+  "max_token_age_secs": 300,
+  "rules": [
+    {
+      // The user is named 'workload-deploy'.
+      "name": "deploy",
+      "enabled": true,
+      "claims": [
+        // The repository id cannot be renamed or reused.
+        { "claim": "repository_id", "pattern": "123456789" },
+        { "claim": "ref", "pattern": "refs/heads/main" }
+      ],
+      "groups": ["deployers"],
+      "token_ttl_secs": 900
+    }
+  ]
+}
+```
+
+- `audiences` should uniquely identify the Komodo instance. Usually the instance URL is the best choice.
+- `max_token_age_secs` adds an additional bound for how long after its issue time (`iat`) a platform token can still be exchanged for a Komodo token. Setting `0` (the default) adds no Komodo-side expiry. The platform-side token expiry (`exp`) is always enforced.
+
+#### CI Example
+
+A CI job requests its token for Komodo's audience, exchanges it for a Komodo token, and uses the Komodo token to deploy a Stack.
+
+```yaml title=".github/workflows/deploy.yml"
+permissions:
+  id-token: write # lets the job request an OIDC token
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Komodo
+        run: |
+
+          # Get a platform token issued for Komodo's audience.
+          PLATFORM_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://komodo.example.com" | jq -r .value)
+
+          # Exchange the platform token for a short-lived Komodo token.
+          KOMODO_TOKEN=$(curl -sS -X POST https://komodo.example.com/auth/token \
+            --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+            --data-urlencode "subject_token=$PLATFORM_TOKEN" \
+            --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:jwt" \
+            | jq -r .access_token)
+
+          echo "::add-mask::$KOMODO_TOKEN"
+          echo "KOMODO_JWT=$KOMODO_TOKEN" >> "$GITHUB_ENV"
+
+      - name: Deploy a Stack
+        run: |
+
+          ## Use the Komodo token to deploy a Stack, as 'workload-deploy'
+          curl -sS -X POST https://komodo.example.com/execute/DeployStack \
+            -H "Authorization: Bearer $KOMODO_JWT" \
+            -H "Content-Type: application/json" \
+            -d '{ "stack": "my-stack" }'
+```
+
+### Issuer keys
+
+Komodo validates platform tokens against the trusted issuer's keys, which can be configured in a few different ways with `keys`. Prefer `Discovery` whenever the issuer serves its keys on a public endpoint.
+
+- `{ "source": "Discovery", "params": {} }` (the default): Komodo fetches the keys named by the issuer's discovery document (`{issuer}/.well-known/openid-configuration`). Use with GitHub Actions, GitLab, and other platforms exposing their discovery endpoint publicly.
+- `{ "source": "JwksUri", "params": "https://..." }`: Komodo fetches the key set (JWKS) from this URL, for an issuer without a discovery endpoint but reachable keys.
+- `{ "source": "Static", "params": "<jwks json>" }`: A static key set (JWKS json) is stored alongside the issuer, as a last resort for issuers Komodo cannot reach directly.
+
+### Rule matching
+
+A token is checked against the issuer's enabled rules in their defined order, and matches the first time it fulfills all of a rule's claim requirements. A token matching no rule is refused. Here are some examples:
+
+```json title="POST /auth/manage/CreateTrustedIssuer"
+{
+  "name": "GitHub Actions",
+  "enabled": true,
+  "issuer": "https://token.actions.githubusercontent.com",
+  "audiences": ["https://komodo.example.com"],
+  // Rules are checked in the order they are defined. Komodo rejects a
+  // rule without a claim that identifies the workload.
+  "rules": [
+    // The first rule.
+    // Pushes to `main` of the app's repository deploy production: the CI job
+    // is a member of the `app1-prod` UserGroup, whose permissions cover the
+    // production Stacks.
+    {
+      "name": "app1 deploy",
+      "enabled": true,
+      "claims": [
+        // A condition names a claim and a pattern its value has to match.
+        // Prefer claims which cannot be renamed or reused:
+        // the repository's id survives a rename, its name does not.
+        { "claim": "repository_id", "pattern": "123456789" },
+        { "claim": "ref", "pattern": "refs/heads/main" }
+      ],
+      "groups": ["app1-prod"]
+    },
+    // The second rule.
+    // Pull requests trigger builds of the same repository
+    // but instead are granted the `app1-dev` UserGroup.
+    {
+      "name": "app1 pull requests",
+      "enabled": true,
+      "claims": [
+        { "claim": "repository_id", "pattern": "123456789" },
+        // `*` matches any run of characters (wildcard): every pull request.
+        // Make sure to keep these as narrow as possible.
+        { "claim": "ref", "pattern": "refs/pull/*/merge" }
+      ],
+      "groups": ["app1-dev"]
+    },
+    // The third rule.
+    // The infrastructure repository manages Komodo itself, as an admin.
+    {
+      "name": "infrastructure",
+      "enabled": true,
+      "claims": [
+        { "claim": "repository_id", "pattern": "987654321" },
+        { "claim": "ref", "pattern": "refs/heads/main" }
+      ],
+      "admin": true,
+      "token_ttl_secs": 1800
+    }
+  ]
+}
+```
+
+:::info
+Komodo refuses a rule without claims, with a pattern of only `*`, or otherwise made only of unrestrictive claims.
+:::
+
+### Workload users
+
+Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. The rule's groups grant a workload access just like other users, through the [permissions](../configuration/permissioning.md) of its UserGroups.
+
+- **Groups, admin status, and enabled state** are managed strictly on the issuer rule and are re-applied on every token exchange.
+- **Workload users cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins are allowed.
+- **A rule with `"admin": true`** makes the user an admin. A workload user cannot make credentials (service users, API keys, signing keys, local users, or onboarding keys), also when it is an admin. Give admin only to workloads that must have it.
+- **Komodo gives each rule an `id`** when you add the rule. The `id` identifies the rule's user. A rule that you delete and add again gets a new user.
+- **Every exchange is recorded as a login** on the **Settings / Login** page.
+
+### Changing rules
+
+Changes to an issuer rule apply immediately to already issued workload tokens.
+
+- **Editing groups or admin** will apply to the rule's user, immediately affecting any associated workload's access grants.
+- **Disabling a rule or its issuer** will disable the rule's user, cutting off workload access. The rule no longer matches for new exchanges and tokens it already issued will be refused. Enabling the rule (and issuer) again gives the same user its access back. This is one way to stop a compromised workload.
+- **Removing a rule or an issuer** deletes any users associated with the rules. Immediately cuts off access, as above.
+- **Narrowing a rule's `claims`** only narrows the token exchanges going forward. A workload which was already issued a token but no longer matches the rule may still keep acting as its user until the token expires. Disable or remove the rule to cut them off immediately.
+
+## Two-factor authentication
+
+Users can setup **passkey** and **TOTP** two-factor authentication from the profile page once signed in. The second factor can optionally apply to external logins too. This can be changed by setting **Skip 2FA for external logins**, also on the profile page.
+
+## Sessions
+
+```toml title="core.config.toml"
+jwt_secret = "..."   # at least 32 random bytes, empty means a random secret generated each startup
+jwt_ttl = "1-day"
+```
+
+The `jwt_secret` signs every session token, and whoever knows it can issue a token for any user. Use _at least_ 32 random bytes (recommended: `openssl rand -base64 48`). Komodo refuses to start with a shorter one. With an empty `jwt_secret`, Komodo generates a random secret on each start, so all existing sessions are invalidated whenever Komodo restarts. Set a fixed secret to keep users logged in across restarts.
+
+### Recent login
+
+Changes to login credentials (such updating password or adding a signing key) require a **recent login**. A session older than `reauthentication_window_seconds` gets `403` _Reauthentication required_ and has to log in again, including their second factor. A leaked session token outside of this small window is then not enough to take over an account permanently, nor to mint a service user, a local user, an onboarding key, or an API key or signing key for a service user. A recent login is also necessary to make another user an admin, to enable a disabled user, re-enable an signing or API key, or expand a key's CIDR whitelist.
+
+### Login errors
+
+- A failed external login sends the browser back to the login page with the reason. Possibilites are that registration could be disabled, the user could not be in an allowed group, or they could be denied at the provider.
+- A failure on Komodo's side, such as an unreachable provider, sends _Login failed, see the server logs for details_, with the details in Komodo's log.
+- The browser does not get sent straight back to an `auto_redirect` provider.
+
+### Rate limiting
+
+Login attempts are rate limited per client (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`. It can be disabled with `auth_rate_limit_disabled = true`. Second factor checks are additionally rate limited, but by the user instead of the IP. Failed token exchanges count too, and hosted CI runners share IPs, so keep the limit generous if workloads run on them. See [Rate limiting](./advanced.mdx#rate-limiting) and the [trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies) the client IP is taken from.
+
+### Cross-site UI
+
+When the UI is hosted on a different URL than Komodo, set all three: `session_allow_cross_site` switches the cookie to `SameSite=None` so the login flows work cross-site. Browsers accept a `SameSite=None` cookie only when it is `Secure`, so this needs an `https` `host` (or `localhost`), and Komodo warns at startup otherwise. Another origin of the same site (`ui.example.com` next to `komodo.example.com`, or another port of `localhost`) needs only the CORS options, since the default `SameSite=Lax` cookie goes along with its requests already.
+
+```toml title="core.config.toml"
+cors_allowed_origins = ["https://ui.example.org"]   # the UI's origin
+cors_allow_credentials = true
+session_allow_cross_site = true                     # SameSite=None: needs an https host (or localhost)
+```

@@ -6,21 +6,13 @@ import {
   Text,
 } from "@mantine/core";
 import { useEffect, useRef, useState, useMemo } from "react";
-import Convert from "ansi-to-html";
 import { ChevronsDown } from "lucide-react";
+import { logLineToHtml } from "@/lib/log-html";
 
 export interface LogViewerProps extends ScrollAreaProps {
   log: string | undefined;
   autoScroll?: boolean;
 }
-
-const convert = new Convert({
-  fg: "#d4d4d4",
-  bg: "#1e1e1e",
-  newline: false,
-  escapeXML: true,
-  stream: false,
-});
 
 export default function LogViewer({
   log,
@@ -35,15 +27,6 @@ export default function LogViewer({
   const lines = useMemo(() => {
     return log ? log.split("\n") : undefined;
   }, [log]);
-
-  // Convert ANSI codes to HTML
-  const renderLine = (line: string) => {
-    try {
-      return convert.toHtml(line);
-    } catch {
-      return line; // Fallback to plain text if conversion fails
-    }
-  };
 
   // Auto-scroll to bottom when new content arrives
   useEffect(() => {
@@ -104,7 +87,9 @@ export default function LogViewer({
               containIntrinsicSize: "auto 1.5em",
             }}
             dangerouslySetInnerHTML={{
-              __html: renderLine(line) || "&nbsp;",
+              // Escaped text and ANSI color spans only, also when
+              // the line is too long to convert.
+              __html: logLineToHtml(line) || "&nbsp;",
             }}
           />
         ))}

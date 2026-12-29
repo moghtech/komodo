@@ -1,8 +1,6 @@
-import { ConfigItem } from "mogh_ui";
-import { Group, Select, TextInput } from "@mantine/core";
-import { notifications } from "@mantine/notifications";
+import { ConfigItem, ConfigNumberInput } from "mogh_ui";
+import { Select } from "@mantine/core";
 import { Types } from "komodo_client";
-import { useEffect, useState } from "react";
 
 export function TerminationSignal({
   arg,
@@ -29,6 +27,9 @@ export function TerminationSignal({
   );
 }
 
+/** Core's `termination_timeout` is an i32. */
+const MAX_TIMEOUT_SECONDS = 2_147_483_647;
+
 export function TerminationTimeout({
   arg,
   set,
@@ -38,36 +39,23 @@ export function TerminationTimeout({
   set: (input: Partial<Types.DeploymentConfig>) => void;
   disabled: boolean;
 }) {
-  const [input, setInput] = useState(arg.toString());
-  useEffect(() => {
-    setInput(arg.toString());
-  }, [arg]);
-  const num = Number(input);
-  const error = num || num === 0 ? undefined : "Timeout must be a number";
   return (
-    <ConfigItem label="Termination timeout">
-      <Group gap="xs">
-        <TextInput
-          w={100}
-          placeholder="time in seconds"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onBlur={(e) => {
-            const num = Number(e.target.value);
-            if (num || num === 0) {
-              set({ termination_timeout: num });
-            } else {
-              notifications.show({
-                message: "Termination timeout must be a number",
-                color: "red",
-              });
-            }
-          }}
-          error={error}
-          disabled={disabled}
-        />
-        seconds
-      </Group>
+    <ConfigItem
+      label="Termination timeout"
+      description="Seconds 'docker stop' waits for the container to stop before killing it."
+    >
+      <ConfigNumberInput
+        w={160}
+        value={arg}
+        onValueChange={(termination_timeout) => set({ termination_timeout })}
+        min={0}
+        max={MAX_TIMEOUT_SECONDS}
+        allowDecimal={false}
+        rightSection="seconds"
+        rightSectionWidth={70}
+        aria-label="Termination timeout in seconds"
+        disabled={disabled}
+      />
     </ConfigItem>
   );
 }

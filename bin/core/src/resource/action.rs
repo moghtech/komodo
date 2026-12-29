@@ -1,10 +1,7 @@
 use std::time::Duration;
 
-use anyhow::Context;
-use database::mungos::{
-  find::find_collect,
-  mongodb::{Collection, bson::doc, options::FindOneOptions},
-};
+use database::encryption::FieldId;
+use database::mungos::mongodb::Collection;
 use komodo_client::entities::{
   NoData, Operation, ResourceTarget, ResourceTargetVariant,
   action::{
@@ -18,12 +15,18 @@ use komodo_client::entities::{
 };
 
 use crate::{
-  helpers::query::{get_action_state, get_last_run_at},
+  encryption::{ACTION_FILE_CONTENTS, ACTION_WEBHOOK_SECRET},
+  helpers::{
+    query::{StateRuns, get_action_state, get_last_run_at},
+    update::UpdateRun,
+  },
   schedule::{
     cancel_schedule, get_schedule_item_info, update_schedule,
   },
   state::{action_state_cache, action_states, db_client},
 };
+
+use super::build::resource_ids;
 
 impl super::KomodoResource for Action {
   type Config = ActionConfig;
@@ -41,9 +44,52 @@ impl super::KomodoResource for Action {
     ResourceTarget::Action(id.into())
   }
 
+  fn config_secrets(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(ACTION_WEBHOOK_SECRET, &mut config.webhook_secret)]
+  }
+
+  fn partial_config_secrets(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .webhook_secret
+      .iter_mut()
+      .map(|secret| (ACTION_WEBHOOK_SECRET, secret))
+      .collect()
+  }
+
+  /// The script, which can hold anything (and interpolates the
+  /// secret Variables when it runs).
+  fn config_contents(
+    config: &mut Self::Config,
+  ) -> Vec<(FieldId, &mut String)> {
+    vec![(ACTION_FILE_CONTENTS, &mut config.file_contents)]
+  }
+
+  fn partial_config_contents(
+    config: &mut Self::PartialConfig,
+  ) -> Vec<(FieldId, &mut String)> {
+    config
+      .file_contents
+      .iter_mut()
+      .map(|value| (ACTION_FILE_CONTENTS, value))
+      .collect()
+  }
+
   fn coll() -> &'static Collection<Resource<Self::Config, Self::Info>>
   {
     &db_client().actions
+  }
+
+  fn cached(
+    all: &crate::helpers::all_resources::AllResourcesById,
+  ) -> &std::collections::HashMap<
+    String,
+    Resource<Self::Config, Self::Info>,
+  > {
+    &all.actions
   }
 
   async fn to_list_item(
@@ -51,7 +97,7 @@ impl super::KomodoResource for Action {
   ) -> Self::ListItem {
     let (state, last_run_at) = tokio::join!(
       get_action_state(&action.id),
-      get_last_run_at::<Action>(&action.id)
+      get_last_run_at(&ACTION_LAST_RUNS, &action.id)
     );
     let (next_scheduled_run, schedule_error) = get_schedule_item_info(
       &ResourceTarget::Action(action.id.clone()),
@@ -106,7 +152,7 @@ impl super::KomodoResource for Action {
     _update: &mut Update,
   ) -> anyhow::Result<()> {
     update_schedule(created);
-    refresh_action_state_cache().await;
+    refresh_action_state(&created.id).await;
     Ok(())
   }
 
@@ -171,13 +217,11 @@ pub fn spawn_action_state_refresh_loop() {
 
 pub async fn refresh_action_state_cache() {
   let _ = async {
-    let actions = find_collect(&db_client().actions, None, None)
-      .await
-      .context("Failed to get Actions from db")?;
+    let ids = resource_ids(&db_client().actions).await?;
     let cache = action_state_cache();
-    for action in actions {
-      let state = get_action_state_from_db(&action.id).await;
-      cache.insert(action.id, state).await;
+    for id in ids {
+      let state = get_action_state_from_db(&id).await;
+      cache.insert(id, state).await;
     }
     anyhow::Ok(())
   }
@@ -187,30 +231,54 @@ pub async fn refresh_action_state_cache() {
   });
 }
 
+/// Reads the state of one Action back from its Updates.
+pub async fn refresh_action_state(id: &str) {
+  let state = get_action_state_from_db(id).await;
+  action_state_cache().insert(id.to_string(), state).await;
+}
+
+/// Records the state a finished RunAction leaves its Action in: its
+/// result, known from its finalized Update without a query. Called
+/// before the Update's final broadcast (clients requery the state
+/// on it).
+pub async fn set_action_state(id: &str, finished: &Update) {
+  action_state_cache()
+    .insert(
+      id.to_string(),
+      action_state(Some(&UpdateRun::from(finished))),
+    )
+    .await;
+}
+
+/// The state the latest run gives an Action.
+fn action_state(latest_run: Option<&UpdateRun>) -> ActionState {
+  match latest_run {
+    Some(run) if !run.success => ActionState::Failed,
+    _ => ActionState::Ok,
+  }
+}
+
+/// The run an Action's state is read from: its latest one.
+pub const ACTION_RUNS: StateRuns = StateRuns {
+  target: ResourceTargetVariant::Action,
+  operations: &[Operation::RunAction],
+  latest: 1,
+  complete_only: false,
+};
+
+/// The run an Action's last run time is read from: its latest
+/// completed one.
+pub const ACTION_LAST_RUNS: StateRuns = StateRuns {
+  target: ResourceTargetVariant::Action,
+  operations: &[Operation::RunAction],
+  latest: 1,
+  complete_only: true,
+};
+
 async fn get_action_state_from_db(id: &str) -> ActionState {
   async {
-    let state = db_client()
-      .updates
-      .find_one(doc! {
-        "target.type": "Action",
-        "target.id": id,
-        "operation": "RunAction"
-      })
-      .with_options(
-        FindOneOptions::builder()
-          .sort(doc! { "start_ts": -1 })
-          .build(),
-      )
-      .await?
-      .map(|u| {
-        if u.success {
-          ActionState::Ok
-        } else {
-          ActionState::Failed
-        }
-      })
-      .unwrap_or(ActionState::Ok);
-    anyhow::Ok(state)
+    let runs = ACTION_RUNS.read(id).await?;
+    anyhow::Ok(action_state(runs.first()))
   }
   .await
   .inspect_err(|e| {

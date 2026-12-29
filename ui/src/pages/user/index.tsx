@@ -7,22 +7,36 @@ import {
   PageBreadcrumbs,
   Section,
 } from "mogh_ui";
-import { Group, Stack } from "@mantine/core";
+import { Alert, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import { UserCheck, UserMinus } from "lucide-react";
-import { useParams } from "react-router-dom";
+import { LogOut, UserCheck, UserMinus } from "lucide-react";
+import { Link, useParams } from "react-router-dom";
 import UserMemberGroups from "./member-groups";
 import SpecificPermissionsSection from "@/components/permissions/specific-section";
 import ApiKeysSection from "@/components/api-keys/section";
+import SigningKeysSection from "@/components/signing-keys/section";
 import BasePermissionsSection from "@/components/permissions/base-section";
 import UserHeader from "@/components/user/header";
+import LoginRecordsTable from "@/components/login-records/table";
+import { ICONS } from "@/lib/icons";
 
 export default function User() {
+  const userId = useParams().id as string;
+  // Keyed by the user, like the resource page: the route keeps the page
+  // mounted when it moves to another user. A dialog which is open then
+  // (eg. for a new signing key) would act on the next user.
+  return <UserInner key={userId} userId={userId} />;
+}
+
+function UserInner({ userId }: { userId: string }) {
   const adminUser = useUser().data;
   const inv = useInvalidate();
-  const userId = useParams().id as string;
   const { data: users, isPending } = useRead("ListUsers", {});
   const user = users?.find((user) => user._id?.$oid === userId);
+  // The admin status, groups and whether a workload user is enabled
+  // are defined by its trusted issuer rule, Core refuses changes.
+  const workload =
+    user?.config.type === "Workload" ? user.config.data : undefined;
   const { mutate: updateBase } = useWrite("UpdateUserBasePermissions", {
     onSuccess: () => {
       inv(["FindUser"]);
@@ -33,6 +47,16 @@ export default function User() {
       });
     },
   });
+  const { mutate: endSessions, isPending: endingSessions } = useWrite(
+    "EndUserSessions",
+    {
+      onSuccess: () =>
+        notifications.show({
+          message: "Ended the user's login sessions",
+          color: "green",
+        }),
+    },
+  );
   const { mutate: updateAdmin } = useWrite("UpdateUserAdmin", {
     onSuccess: () => {
       inv(["FindUser"]);
@@ -64,10 +88,46 @@ export default function User() {
       >
         <UserHeader user={user} />
         <Stack mt="lg" gap="xl">
-          {user?._id?.$oid !== adminUser?._id?.$oid &&
+          {workload && (
+            <Alert icon={<ICONS.Workload size="1rem" />} color="grape">
+              <Stack gap="xs">
+                <Text>
+                  This is the user of a workload identity rule. Workloads whose
+                  token matches the rule act as this user through short lived
+                  tokens, it has no login of its own. Its admin status, groups
+                  and whether it is enabled are defined by the rule: disable the
+                  rule (or its issuer) to disable the user.
+                </Text>
+                {adminUser?.super_admin ? (
+                  <Link
+                    to={`/settings/trusted-issuers/${workload.issuer_id}`}
+                    className="hover-underline"
+                  >
+                    <b>Manage the trusted issuer</b>
+                  </Link>
+                ) : (
+                  <Text c="dimmed">
+                    Only super admins can manage trusted issuers.
+                  </Text>
+                )}
+              </Stack>
+            </Alert>
+          )}
+
+          {!workload &&
+            user?._id?.$oid !== adminUser?._id?.$oid &&
             (!user?.admin || (!user.super_admin && adminUser?.super_admin)) && (
               <Section title="User Permissions" titleFz="h3" withBorder>
                 <Group>
+                  <ConfirmButton
+                    icon={<LogOut className="w-4 h-4" />}
+                    variant="filled"
+                    color="red"
+                    loading={endingSessions}
+                    onClick={() => endSessions({ user: userId })}
+                  >
+                    End Sessions
+                  </ConfirmButton>
                   <ConfirmButton
                     icon={
                       user?.enabled ? (
@@ -128,13 +188,19 @@ export default function User() {
               </Section>
             )}
 
-          {user?.enabled && !user.admin && <UserMemberGroups userId={userId} />}
-
-          {user?.config.type === "Service" && (
-            <ApiKeysSection userId={userId} mt="md" />
+          {user?.enabled && !user.admin && (
+            <UserMemberGroups userId={userId} readOnly={!!workload} />
           )}
 
-          {user?.enabled && !user.admin && (
+          {user?.config.type === "Service" && (
+            <>
+              {/* In the profile's order. */}
+              <SigningKeysSection userId={userId} mt="md" />
+              <ApiKeysSection userId={userId} mt="md" />
+            </>
+          )}
+
+          {user?.enabled && !user.admin && !workload && (
             <>
               <BasePermissionsSection
                 userTarget={{ type: "User", id: userId }}
@@ -145,6 +211,15 @@ export default function User() {
                 mt="md"
               />
             </>
+          )}
+
+          {adminUser?.admin && (
+            <LoginRecordsTable
+              title="Recent Logins"
+              titleFz="h3"
+              user={userId}
+              withBorder
+            />
           )}
         </Stack>
       </EntityPage>

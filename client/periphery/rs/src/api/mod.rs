@@ -1,11 +1,12 @@
 use komodo_client::entities::{
-  FileContents,
+  FileContents, NoData,
   config::{GitProvider, ImageRegistry},
   stack::{StackRemoteFileContents, StackServiceNames},
   update::Log,
 };
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub mod build;
 pub mod compose;
@@ -85,6 +86,32 @@ pub struct ListSecrets {}
 #[response(Log)]
 #[error(anyhow::Error)]
 pub struct PruneSystem {}
+
+/// Cancels the deploy of a Stack or Deployment running on the
+/// host: a [ComposeUp](compose::ComposeUp),
+/// [DeploySwarmStack](swarm::DeploySwarmStack),
+/// [RunContainer](container::RunContainer) or
+/// [CreateSwarmService](swarm::CreateSwarmService). The step it is
+/// on is stopped (`SIGTERM`, then `SIGKILL` after a grace), and the
+/// steps after it don't run: the deploy request then returns the
+/// logs of what ran until then. Errors when no
+/// deploy of it (the one of `request`, when given) is running.
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[response(NoData)]
+#[error(anyhow::Error)]
+pub struct CancelDeploy {
+  /// The id of the Stack / Deployment being deployed.
+  pub id: String,
+  /// The id of the deploy request to cancel: the channel Core sent
+  /// it on, which Periphery handles it by. Only that deploy is
+  /// cancelled, so a cancel which arrives after its deploy ended
+  /// can't stop the next deploy of the Stack / Deployment. Without
+  /// it, the deploy of `id` running is cancelled, whichever it is.
+  #[serde(default)]
+  pub request: Option<Uuid>,
+}
+
+//
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeployStackResponse {

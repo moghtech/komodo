@@ -1,21 +1,16 @@
-import { useExecute, useInvalidate, useRead } from "@/lib/hooks";
+import { serviceContainerActions } from "@/lib/stack-actions";
+import {
+  useExecute,
+  useInvalidateActionStateAfter,
+  useIsCancelling,
+  useRead,
+} from "@/lib/hooks";
 import { Types } from "komodo_client";
 import { useStack } from ".";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
-import { EXECUTION_ACTION_STATE_REQUERY_MS } from "@/lib/utils";
-
-const useInvalidateActionState = () => {
-  const invalidate = useInvalidate();
-  return {
-    onSuccess: () =>
-      setTimeout(
-        () => invalidate(["GetStackActionState"]),
-        EXECUTION_ACTION_STATE_REQUERY_MS,
-      ),
-  };
-};
+import { stackIsUp } from "@/lib/utils";
 
 export const DeployStack = ({
   id,
@@ -28,21 +23,51 @@ export const DeployStack = ({
   const state = stack?.info.state;
   const { mutateAsync: deploy, isPending } = useExecute(
     "DeployStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
+  );
+  const { mutate: cancel, isPending: cancelPending } = useExecute(
+    "CancelStackDeploy",
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const deploying = useRead(
     "GetStackActionState",
     { stack: id },
     { refetchInterval: 5_000 },
   ).data?.deploying;
+  // The whole Stack, or some of its services, deploys.
+  const cancelling = useIsCancelling(
+    { type: "Stack", id },
+    [Types.Operation.DeployStack, Types.Operation.DeployStackService],
+    Types.Operation.CancelStackDeploy,
+  );
   const services = useRead("ListStackServices", { stack: id }).data;
   const container_state =
     (service
       ? services?.find((s) => s.service === service)?.container?.state
       : undefined) ?? Types.ContainerStateStatusEnum.Empty;
 
-  if (!stack || state === Types.StackState.Unknown) {
+  // Swarm mode only deploys the whole Stack.
+  if (
+    !stack ||
+    state === Types.StackState.Unknown ||
+    (service !== undefined && !!stack.info.swarm_id)
+  ) {
     return null;
+  }
+
+  // The deploy in progress is the Stack's, also on a service's page.
+  if (deploying) {
+    return (
+      <ConfirmButton
+        variant="filled"
+        color="red"
+        icon={<ICONS.Cancel size="1rem" />}
+        onClick={() => cancel({ stack: id })}
+        loading={cancelPending || cancelling}
+      >
+        Cancel Deploy
+      </ConfirmButton>
+    );
   }
   const deployed =
     state !== undefined &&
@@ -65,7 +90,7 @@ export const DeployStack = ({
           deploy({ stack: id, services: service ? [service] : [] })
         }
         disabled={isPending}
-        loading={isPending || deploying}
+        loading={isPending}
       >
         Deploy
       </ConfirmModalWithDisable>
@@ -77,7 +102,7 @@ export const DeployStack = ({
       icon={<ICONS.Deploy size="1rem" />}
       onClick={() => deploy({ stack: id, services: service ? [service] : [] })}
       disabled={isPending}
-      loading={isPending || deploying}
+      loading={isPending}
     >
       Deploy
     </ConfirmButton>
@@ -95,7 +120,7 @@ export const DestroyStack = ({
   const state = stack?.info.state;
   const { mutateAsync: destroy, isPending } = useExecute(
     "DestroyStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const destroying = useRead(
     "GetStackActionState",
@@ -109,10 +134,11 @@ export const DestroyStack = ({
       : undefined) ?? Types.ContainerStateStatusEnum.Empty;
 
   if (
-    !stack || service !== undefined
+    !stack ||
+    (service !== undefined
       ? container_state === Types.ContainerStateStatusEnum.Empty
       : state === undefined ||
-        [Types.StackState.Unknown, Types.StackState.Down].includes(state!)
+        [Types.StackState.Unknown, Types.StackState.Down].includes(state!))
   ) {
     return null;
   }
@@ -142,7 +168,7 @@ export const PullStack = ({
   const stack = useStack(id);
   const { mutate: pull, isPending: pullPending } = useExecute(
     "PullStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const actionState = useRead(
     "GetStackActionState",
@@ -181,7 +207,7 @@ export const RestartStack = ({
   const state = stack?.info.state;
   const { mutateAsync: restart, isPending: restartPending } = useExecute(
     "RestartStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const actionState = useRead(
     "GetStackActionState",
@@ -200,7 +226,7 @@ export const RestartStack = ({
     stack?.info.project_missing ||
     (service && container_state !== Types.ContainerStateStatusEnum.Running) ||
     // Only show if running or unhealthy
-    (state !== Types.StackState.Running && state !== Types.StackState.Unhealthy)
+    !stackIsUp(state)
   ) {
     return null;
   }
@@ -231,11 +257,11 @@ export const StartStopStack = ({
   const state = stack?.info.state ?? Types.StackState.Unknown;
   const { mutate: start, isPending: startPending } = useExecute(
     "StartStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const { mutateAsync: stop, isPending: stopPending } = useExecute(
     "StopStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const actionState = useRead(
     "GetStackActionState",
@@ -256,15 +282,12 @@ export const StartStopStack = ({
     return null;
   }
 
-  const showStart = service
-    ? ((container_state &&
-        container_state !== Types.ContainerStateStatusEnum.Running) ??
-      false)
+  const serviceActions = service && serviceContainerActions(container_state);
+  const showStart = serviceActions
+    ? serviceActions.start
     : state !== Types.StackState.Running;
-  const showStop = service
-    ? ((container_state &&
-        container_state !== Types.ContainerStateStatusEnum.Exited) ??
-      false)
+  const showStop = serviceActions
+    ? serviceActions.stop
     : state !== Types.StackState.Stopped;
 
   return (
@@ -309,11 +332,11 @@ export const PauseUnpauseStack = ({
   const state = stack?.info.state;
   const { mutate: unpause, isPending: unpausePending } = useExecute(
     "UnpauseStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const { mutateAsync: pause, isPending: pausePending } = useExecute(
     "PauseStack",
-    useInvalidateActionState(),
+    useInvalidateActionStateAfter("GetStackActionState"),
   );
   const actionState = useRead(
     "GetStackActionState",
@@ -330,10 +353,14 @@ export const PauseUnpauseStack = ({
     return null;
   }
 
-  if (
-    (service && container_state === Types.ContainerStateStatusEnum.Paused) ||
-    state === Types.StackState.Paused
-  ) {
+  // A service page by its container, the Stack page by the Stack.
+  const serviceActions = service && serviceContainerActions(container_state);
+  const showUnpause = serviceActions
+    ? serviceActions.unpause
+    : state === Types.StackState.Paused;
+  const showPause = serviceActions ? serviceActions.pause : stackIsUp(state);
+
+  if (showUnpause) {
     return (
       <ConfirmButton
         icon={<ICONS.Start size="1rem" />}
@@ -347,10 +374,7 @@ export const PauseUnpauseStack = ({
       </ConfirmButton>
     );
   }
-  if (
-    (service && container_state === Types.ContainerStateStatusEnum.Running) ||
-    state === Types.StackState.Running
-  ) {
+  if (showPause) {
     return (
       <ConfirmModalWithDisable
         confirmText={`${stack?.name}${service ? ` - ${service}` : ""}`}

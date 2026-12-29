@@ -18,6 +18,12 @@ use super::resource::{Resource, ResourceListItem, ResourceQuery};
 #[typeshare]
 pub type SwarmListItem = ResourceListItem<SwarmListItemInfo>;
 
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  SwarmListItemSchema, "SwarmListItem", SwarmListItem,
+  deps: [SwarmListItemInfo]
+);
+
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -59,10 +65,9 @@ pub enum SwarmState {
 }
 
 #[cfg(feature = "utoipa")]
-#[derive(utoipa::ToSchema)]
-#[schema(as = Swarm)]
-pub struct SwarmSchema(
-  #[schema(inline)] pub Resource<SwarmConfig, SwarmInfo>,
+super::resource::alias_schema!(
+  SwarmSchema, "Swarm", Swarm,
+  deps: [SwarmConfig, SwarmInfo]
 );
 
 #[typeshare]
@@ -144,6 +149,12 @@ pub struct SwarmActionState {}
 
 #[typeshare]
 pub type SwarmQuery = ResourceQuery<SwarmQuerySpecifics>;
+
+#[cfg(feature = "utoipa")]
+super::resource::alias_schema!(
+  SwarmQuerySchema, "SwarmQuery", SwarmQuery,
+  deps: [SwarmQuerySpecifics]
+);
 
 #[typeshare]
 #[derive(
