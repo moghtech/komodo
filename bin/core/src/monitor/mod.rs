@@ -21,7 +21,7 @@ use mogh_error::Serror;
 use periphery_client::api::{
   self, git::GetLatestCommit, poll::PollStatusResponse,
 };
-use tokio::sync::OwnedMutexGuard;
+use tokio::{sync::OwnedMutexGuard, time::Instant};
 
 use crate::{
   config::monitoring_interval,
@@ -162,7 +162,8 @@ where
 /// time, and the background ones to one a second: the monitoring
 /// loop skips a Server whose refresh is in progress or started less
 /// than a second ago, while a forced refresh (eg. right after a
-/// deploy) waits for the one in progress, then refreshes anyway.
+/// deploy) waits for the one in progress. All those waiting then
+/// share one refresh.
 pub struct RefreshGate(TimeoutCache<String, ()>);
 
 /// Held for the length of a refresh, see [RefreshGate::enter].
@@ -175,19 +176,26 @@ impl RefreshGate {
 
   /// Enters the refresh of `id`, for as long as the guard is held.
   /// `None` when not `force`d and its refresh is in progress, or
-  /// started less than a second ago.
+  /// started less than a second ago. When `force`d, `None` once a
+  /// refresh which started after this call is done.
   pub async fn enter(
     &self,
     id: &str,
     force: bool,
   ) -> Option<RefreshGuard> {
+    let asked = Instant::now();
     let entry = self.0.get_lock(id.to_string()).await;
     let mut guard = match entry.clone().try_lock_owned() {
       Ok(guard) => guard,
       Err(_) if force => entry.lock_owned().await,
       Err(_) => return None,
     };
-    if !force && guard.is_fresh() {
+    let done = if force {
+      guard.last_set().is_some_and(|started| started > asked)
+    } else {
+      guard.is_fresh()
+    };
+    if done {
       return None;
     }
     // From its start: the next background refresh
@@ -250,6 +258,14 @@ fn refresh_server_cache_with(
     else {
       return false;
     };
+
+    // As stored now: an edit may share this refresh.
+    let stored = if force {
+      crate::resource::get::<Server>(&server.id).await.ok()
+    } else {
+      None
+    };
+    let server = stored.as_ref().unwrap_or(server);
 
     let now = komodo_timestamp();
 
@@ -609,6 +625,36 @@ mod tests {
     assert!(gate.enter("s", true).await.is_some());
     tokio::time::advance(Duration::from_millis(1_001)).await;
     assert!(gate.enter("s", false).await.is_some());
+  }
+
+  /// However many forced refreshes wait for the one in progress, one
+  /// more follows, and none of them returns before it is done.
+  #[tokio::test(start_paused = true)]
+  async fn waiting_forced_refreshes_share_one() {
+    let gate = RefreshGate::new();
+    let in_progress = gate.enter("s", true).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let refresh = Duration::from_millis(10);
+    let waiting =
+      futures_util::future::join_all((0..100).map(|_| async {
+        let entered = gate.enter("s", true).await;
+        if entered.is_some() {
+          tokio::time::sleep(refresh).await;
+        }
+        (entered.is_some(), Instant::now())
+      }));
+    let (waiting, released) = tokio::join!(waiting, async {
+      tokio::time::sleep(refresh).await;
+      drop(in_progress);
+      Instant::now()
+    });
+    assert_eq!(waiting.iter().filter(|(own, _)| *own).count(), 1);
+    assert!(
+      waiting.iter().all(|(_, done)| *done >= released + refresh)
+    );
+    // Nothing in progress: always one of its own.
+    assert!(gate.enter("s", true).await.is_some());
+    assert!(gate.enter("s", true).await.is_some());
   }
 
   /// A deleted Server / Swarm leaves nothing behind, also when its

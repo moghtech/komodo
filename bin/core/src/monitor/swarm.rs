@@ -103,6 +103,14 @@ async fn refresh_swarm_cache_with(
     return false;
   };
 
+  // As stored now: an edit may share this refresh.
+  let stored = if force {
+    crate::resource::get::<Swarm>(&swarm.id).await.ok()
+  } else {
+    None
+  };
+  let swarm = stored.as_ref().unwrap_or(swarm);
+
   let resources = match hosted {
     Some(hosted) => hosted,
     None => HostedResources::of_swarm(swarm).await,
