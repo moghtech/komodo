@@ -19,6 +19,7 @@ export const SOCKET_INVALIDATE_INTERVAL_MS = 500;
  * [SOCKET_INVALIDATE_INTERVAL_MS], so the last message is always
  * followed by a refetch. A flush restarts a refetch in flight: that
  * one may have started before the change the message announces.
+ * A hidden tab refetches once it is shown again.
  */
 export function coalescedInvalidator(
   qc: Pick<QueryClient, "invalidateQueries">,
@@ -32,8 +33,13 @@ export function coalescedInvalidator(
     lastFlush = Date.now();
     const keys = [...pending.values()];
     pending.clear();
+    // A hidden tab only marks its queries stale: React Query refetches
+    // the ones on screen once, when the tab is shown again.
+    const hidden = globalThis.document?.visibilityState === "hidden";
     for (const queryKey of keys) {
-      qc.invalidateQueries({ queryKey });
+      qc.invalidateQueries(
+        hidden ? { queryKey, refetchType: "none" } : { queryKey },
+      );
     }
   };
   return (...keys: QueryKey[]) => {
