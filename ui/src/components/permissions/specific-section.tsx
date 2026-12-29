@@ -2,7 +2,8 @@ import { useInvalidate, useWrite } from "@/lib/hooks";
 import { levelSortingFn } from "@/lib/utils";
 import { ResourceComponents, UsableResource } from "@/resources";
 import ResourceLink from "@/resources/link";
-import { DataTable, SortableHeader } from "mogh_ui";
+import { SortableHeader } from "mogh_ui";
+import PagedDataTable from "@/components/paged-data-table";
 import { SearchInput } from "mogh_ui";
 import { Section, SectionProps } from "mogh_ui";
 import { Group, Text } from "@mantine/core";
@@ -47,8 +48,9 @@ export default function SpecificPermissionsSection({
           (showAll ? true : permission.level !== Types.PermissionLevel.None),
       ) ?? [];
     return (
-      <DataTable
+      <PagedDataTable
         tableKey="specific-permissions-v1"
+        resetKey={`${search}:${resourceType}:${showAll}`}
         data={tableData}
         // The level select of a row is stateful: key it by its target.
         getRowId={(p) => `${p.resource_target.type}:${p.resource_target.id}`}
@@ -136,7 +138,7 @@ export default function SpecificPermissionsSection({
         ]}
       />
     );
-  }, [showAll, resourceType, permissions, update, userTarget]);
+  }, [showAll, search, resourceType, permissions, update, userTarget]);
 
   return (
     <Section
