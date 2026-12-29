@@ -353,10 +353,8 @@ pub fn spawn_build_state_refresh_loop() {
 pub async fn refresh_build_state_cache() {
   let _ = async {
     let ids = resource_ids(&db_client().builds).await?;
-    let cache = build_state_cache();
     for id in ids {
-      let state = get_build_state_from_db(&id).await;
-      cache.insert(id, state).await;
+      refresh_build_state(&id).await;
     }
     anyhow::Ok(())
   }
@@ -366,10 +364,14 @@ pub async fn refresh_build_state_cache() {
   });
 }
 
-/// Reads the state of one Build back from its Updates.
+/// Reads the state of one Build back from its Updates. The last
+/// known state stays when they can't be read ([BuildState::Unknown]):
+/// a failed query says nothing about the Build.
 pub async fn refresh_build_state(id: &str) {
   let state = get_build_state_from_db(id).await;
-  build_state_cache().insert(id.to_string(), state).await;
+  if state != BuildState::Unknown {
+    build_state_cache().insert(id.to_string(), state).await;
+  }
 }
 
 /// Records the state a finished RunBuild leaves its Build in, before
@@ -683,5 +685,55 @@ mod tests {
       deciding(Some(&pull), Some(&ok_build), Some(&cancel)),
       Some((2, false))
     );
+  }
+
+  /// It sets the process-wide database client, so run it alone:
+  /// `KOMODO_TEST_MONGO_URI=... cargo test -p komodo_core failed_read_keeps -- --ignored`.
+  #[tokio::test]
+  #[ignore = "needs a throwaway MongoDB at KOMODO_TEST_MONGO_URI"]
+  async fn a_failed_read_keeps_the_last_state_on_mongodb() {
+    crate::state::init_test_db_client("build_state_failed_read")
+      .await;
+    let build = Build {
+      id: database::bson::oid::ObjectId::new().to_hex(),
+      name: "build".into(),
+      ..Default::default()
+    };
+    let client = db_client();
+    client.builds.insert_one(&build).await.unwrap();
+    let state = || async {
+      refresh_build_state_cache().await;
+      get_build_state(&build.id).await
+    };
+    let run = |success: bool, start_ts: i64| Update {
+      target: ResourceTarget::Build(build.id.clone()),
+      operation: Operation::RunBuild,
+      start_ts,
+      success,
+      ..Default::default()
+    };
+    // The latest run (a string sorts after every number),
+    // which fails to deserialize.
+    let updates = client.updates.clone_with_type::<Document>();
+    let unreadable = doc! {
+      "target": { "type": "Build", "id": &build.id },
+      "operation": "RunBuild",
+      "start_ts": "unreadable",
+    };
+
+    // Never read: there is no state to keep.
+    updates.insert_one(&unreadable).await.unwrap();
+    assert_eq!(state().await, BuildState::Unknown);
+
+    updates.delete_one(unreadable.clone()).await.unwrap();
+    client.updates.insert_one(run(false, 1)).await.unwrap();
+    assert_eq!(state().await, BuildState::Failed);
+
+    updates.insert_one(&unreadable).await.unwrap();
+    client.updates.insert_one(run(true, 2)).await.unwrap();
+    assert_eq!(state().await, BuildState::Failed);
+
+    updates.delete_one(unreadable).await.unwrap();
+    assert_eq!(state().await, BuildState::Ok);
   }
 }
