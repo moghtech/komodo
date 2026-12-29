@@ -12,7 +12,9 @@ use komodo_client::entities::{
 
 use crate::{
   config::core_config,
-  helpers::{git_token, query::get_id_to_tags},
+  helpers::{
+    git_token, query::get_id_to_tags, repo_cache::hold_repo,
+  },
 };
 
 use super::file::{MatchTags, extend_resources};
@@ -98,6 +100,7 @@ async fn get_repo(
   let repo_path =
     clone_args.unique_path(&core_config().repo_directory)?;
   clone_args.destination = Some(repo_path.display().to_string());
+  let _in_use = hold_repo(&repo_path).await;
 
   let (
     RepoExecutionResponse {

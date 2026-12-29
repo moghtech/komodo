@@ -44,6 +44,7 @@ use crate::{
       check_key_file_outside_docker_secrets, rotate_core_keys,
     },
     query::find_swarm_or_server,
+    repo_cache::hold_all_repos,
     status::NotFound,
     update::update_update,
   },
@@ -85,6 +86,8 @@ impl Resolve<ExecuteArgs> for ClearRepoCache {
       .context("Clear already in progress...")?;
 
     let mut update = update.clone();
+
+    let _all = hold_all_repos().await;
 
     let mut contents =
       tokio::fs::read_dir(&core_config().repo_directory)

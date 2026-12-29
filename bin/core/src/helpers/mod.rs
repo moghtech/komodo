@@ -46,6 +46,7 @@ pub mod matcher;
 pub mod prune;
 pub mod query;
 pub mod refusal;
+pub mod repo_cache;
 pub mod source_file;
 pub mod status;
 pub mod swarm;

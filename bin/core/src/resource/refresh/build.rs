@@ -18,6 +18,7 @@ use crate::{
   helpers::{
     builder::with_builder_periphery,
     git_token,
+    repo_cache::hold_repo,
     validations::{contained_path, read_capped_file},
   },
   periphery::PeripheryClient,
@@ -180,6 +181,7 @@ async fn get_git_remote(
   let config = core_config();
   let repo_path = clone_args.unique_path(&config.repo_directory)?;
   clone_args.destination = Some(repo_path.display().to_string());
+  let _in_use = hold_repo(&repo_path).await;
 
   let access_token = if let Some(username) = &clone_args.account {
     git_token(&clone_args.provider, username, |https| {
