@@ -44,7 +44,9 @@ mod variable;
 
 pub use {
   deployment::check_deployment_for_update_inner,
-  stack::check_stack_for_update_inner,
+  stack::{
+    check_stack_for_update_inner, clear_stack_alert_sent_cache,
+  },
 };
 
 pub struct WriteArgs {

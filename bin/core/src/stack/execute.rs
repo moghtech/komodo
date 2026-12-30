@@ -278,9 +278,14 @@ impl ExecuteCompose for DestroyStack {
     services: &[String],
     log: &Log,
   ) -> bool {
-    log.success
-      && !services.is_empty()
-      && forget_removed_services(stack).await
+    if !log.success {
+      return false;
+    }
+    crate::api::write::clear_stack_alert_sent_cache(
+      &stack.id, services,
+    )
+    .await;
+    !services.is_empty() && forget_removed_services(stack).await
   }
 }
 

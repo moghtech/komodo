@@ -1754,6 +1754,7 @@ pub async fn clear_detached_status(target: ResourceTarget) {
   match &target {
     ResourceTarget::Stack(id) => {
       stack_status_cache().remove(id).await;
+      crate::api::write::clear_stack_alert_sent_cache(id, &[]).await;
     }
     ResourceTarget::Deployment(id) => {
       deployment_status_cache().remove(id).await;

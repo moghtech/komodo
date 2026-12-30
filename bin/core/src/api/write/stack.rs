@@ -52,7 +52,10 @@ use crate::{
     },
     setup_stack_execution,
   },
-  state::{db_client, image_digest_cache, stack_status_cache},
+  state::{
+    CachedStackStatus, db_client, image_digest_cache,
+    stack_status_cache,
+  },
 };
 
 use super::WriteArgs;
@@ -583,6 +586,147 @@ async fn save_checked_digests(
   Ok(updated)
 }
 
+/// Clears cached update alerts for a Stack (all services when
+/// `services` is empty, or only the named services otherwise).
+pub async fn clear_stack_alert_sent_cache(
+  stack_id: &str,
+  services: &[String],
+) {
+  clear_alert_cache(stack_alert_sent_cache(), stack_id, services)
+    .await;
+}
+
+async fn clear_alert_cache(
+  alert_cache: &SetCache<(String, String)>,
+  stack_id: &str,
+  services: &[String],
+) {
+  alert_cache
+    .retain(|(cached_stack_id, service)| {
+      cached_stack_id != stack_id
+        || (!services.is_empty() && !services.contains(service))
+    })
+    .await;
+}
+
+/// Evaluates a Stack's services against its latest checked digests
+/// and updates `alert_cache`, returning `(services, services_to_alert)`.
+///
+/// - When the Stack is not running (or its status is missing), clears
+///   all cached alert entries for this Stack.
+/// - When auto-update is active (`!skip_auto_update && auto_update`),
+///   conservatively clears all cached alert entries for this Stack so
+///   subsequent `skip_auto_update` calls still alert.
+/// - Otherwise (`skip_auto_update || !auto_update`), retains only
+///   cached entries for this Stack's services that still have an
+///   update available (clearing up-to-date and removed services) and
+///   inserts newly outdated services to emit alerts for.
+///
+/// Entries belonging to other Stacks are always preserved.
+async fn evaluate_stack_updates(
+  alert_cache: &SetCache<(String, String)>,
+  stack: &Stack,
+  status: Option<&CachedStackStatus>,
+  skip_auto_update: bool,
+) -> (Vec<StackServiceWithUpdate>, Vec<StackServiceWithUpdate>) {
+  let Some(status) = status else {
+    clear_alert_cache(alert_cache, &stack.id, &[]).await;
+    return (
+      extract_services_from_stack(stack)
+        .into_iter()
+        .map(|service| StackServiceWithUpdate {
+          latest_image: find_latest_image(
+            &service.service_name,
+            &service.image,
+            &stack.info.latest_services,
+          ),
+          service: service.service_name,
+          image: service.image,
+          update_available: false,
+        })
+        .collect(),
+      Vec::new(),
+    );
+  };
+
+  // Uses the lifecycle state (ignoring healthcheck results),
+  // an update may be the fix for an unhealthy container.
+  if status.lifecycle_state != StackState::Running {
+    clear_alert_cache(alert_cache, &stack.id, &[]).await;
+    return (
+      status
+        .services
+        .iter()
+        .map(|service| StackServiceWithUpdate {
+          latest_image: find_latest_image(
+            &service.service,
+            &service.image,
+            &stack.info.latest_services,
+          ),
+          service: service.service.clone(),
+          image: service.image.clone(),
+          update_available: false,
+        })
+        .collect(),
+      Vec::new(),
+    );
+  }
+
+  let services = status
+    .services
+    .iter()
+    .map(|service| {
+      // Not for a service no deploy of the Stack brought up: no
+      // alert, and auto update doesn't deploy it (see
+      // [service_update_available]).
+      StackServiceWithUpdate {
+        service: service.service.clone(),
+        image: service.image.clone(),
+        update_available: service_update_available(
+          service,
+          &stack.info.latest_services,
+        ),
+        latest_image: find_latest_image(
+          &service.service,
+          &service.image,
+          &stack.info.latest_services,
+        ),
+      }
+    })
+    .collect::<Vec<_>>();
+
+  if !skip_auto_update && stack.config.auto_update {
+    // Conservatively remove from alert cache so 'skip_auto_update'
+    // doesn't cause alerts not to be sent on subsequent calls.
+    clear_alert_cache(alert_cache, &stack.id, &[]).await;
+    return (services, Vec::new());
+  }
+
+  // Remove cached entries for services that are now up to date
+  // or no longer present on the Stack, keeping other Stacks intact.
+  alert_cache
+    .retain(|(cached_stack_id, cached_service)| {
+      cached_stack_id != &stack.id
+        || services.iter().any(|service| {
+          service.update_available
+            && service.service == *cached_service
+        })
+    })
+    .await;
+
+  let mut services_to_alert = Vec::new();
+  for service in services.iter().filter(|s| s.update_available) {
+    if alert_cache
+      .insert((stack.id.clone(), service.service.clone()))
+      .await
+    {
+      services_to_alert.push(service.clone());
+    }
+  }
+
+  (services, services_to_alert)
+}
+
 /// First refresh stack cache, then save
 /// latest available 'image_digest' for stack services
 /// to database.
@@ -701,118 +845,44 @@ pub async fn check_stack_for_update_inner(
       .await?;
 
   let alert_cache = stack_alert_sent_cache();
+  let status = stack_status_cache().get(&stack.id).await;
+  let (services, services_to_alert) = evaluate_stack_updates(
+    alert_cache,
+    &stack,
+    status.as_deref().map(|s| &s.curr),
+    skip_auto_update,
+  )
+  .await;
 
-  let Some(status) = stack_status_cache().get(&stack.id).await else {
-    alert_cache
-      .retain(|(stack_id, _)| stack_id != &stack.id)
-      .await;
-    return Ok(CheckStackForUpdateResponse {
-      services: extract_services_from_stack(&stack)
-        .into_iter()
-        .map(|service| StackServiceWithUpdate {
-          latest_image: find_latest_image(
-            &service.service_name,
-            &service.image,
-            &stack.info.latest_services,
-          ),
-          service: service.service_name,
-          image: service.image,
-          update_available: false,
-        })
-        .collect(),
-      stack: stack.id,
-    });
-  };
-
-  // Uses the lifecycle state (ignoring healthcheck results),
-  // an update may be the fix for an unhealthy container.
-  if status.curr.lifecycle_state != StackState::Running {
-    alert_cache
-      .retain(|(stack_id, _)| stack_id != &stack.id)
-      .await;
-    return Ok(CheckStackForUpdateResponse {
-      stack: stack.id,
-      services: status
-        .curr
-        .services
-        .iter()
-        .map(|service| StackServiceWithUpdate {
-          latest_image: find_latest_image(
-            &service.service,
-            &service.image,
-            &stack.info.latest_services,
-          ),
-          service: service.service.clone(),
-          image: service.image.clone(),
-          update_available: false,
-        })
-        .collect(),
-    });
-  }
-
-  let mut services = Vec::new();
-
-  for service in status.curr.services.iter() {
-    // Not for a service no deploy of the Stack brought up: no alert,
-    // and auto update doesn't deploy it (see
-    // [service_update_available]).
-    let service_with_update = StackServiceWithUpdate {
-      service: service.service.clone(),
-      image: service.image.clone(),
-      update_available: service_update_available(
-        service,
-        &stack.info.latest_services,
-      ),
-      latest_image: find_latest_image(
-        &service.service,
-        &service.image,
-        &stack.info.latest_services,
-      ),
+  for service in services_to_alert {
+    let ts = komodo_timestamp();
+    let alert = Alert {
+      id: Default::default(),
+      ts,
+      resolved: true,
+      resolved_ts: ts.into(),
+      level: SeverityLevel::Ok,
+      target: ResourceTarget::Stack(stack.id.clone()),
+      data: AlertData::StackImageUpdateAvailable {
+        id: stack.id.clone(),
+        name: stack.name.clone(),
+        swarm_name: swarm_or_server.swarm_name().map(str::to_string),
+        swarm_id: swarm_or_server.swarm_id().map(str::to_string),
+        server_name: swarm_or_server
+          .server_name()
+          .map(str::to_string),
+        server_id: swarm_or_server.server_id().map(str::to_string),
+        service: service.service,
+        image: service.image,
+      },
     };
-
-    if service_with_update.update_available
-      && (skip_auto_update || !stack.config.auto_update)
-      && !alert_cache
-        .contains(&(stack.id.clone(), service.service.clone()))
-        .await
-    {
-      // Send service update available alert
-      alert_cache
-        .insert((stack.id.clone(), service.service.clone()))
-        .await;
-      let ts = komodo_timestamp();
-      let alert = Alert {
-        id: Default::default(),
-        ts,
-        resolved: true,
-        resolved_ts: ts.into(),
-        level: SeverityLevel::Ok,
-        target: ResourceTarget::Stack(stack.id.clone()),
-        data: AlertData::StackImageUpdateAvailable {
-          id: stack.id.clone(),
-          name: stack.name.clone(),
-          swarm_name: swarm_or_server
-            .swarm_name()
-            .map(str::to_string),
-          swarm_id: swarm_or_server.swarm_id().map(str::to_string),
-          server_name: swarm_or_server
-            .server_name()
-            .map(str::to_string),
-          server_id: swarm_or_server.server_id().map(str::to_string),
-          service: service.service.clone(),
-          image: service.image.clone(),
-        },
-      };
-      let res = db_client().alerts.insert_one(&alert).await;
-      if let Err(e) = res {
-        error!(
-          "Failed to record StackImageUpdateAvailable to db | {e:#}"
-        );
-      }
-      send_alerts(&[alert]).await;
+    let res = db_client().alerts.insert_one(&alert).await;
+    if let Err(e) = res {
+      error!(
+        "Failed to record StackImageUpdateAvailable to db | {e:#}"
+      );
     }
-
-    services.push(service_with_update);
+    send_alerts(&[alert]).await;
   }
 
   let services_with_update = services
@@ -830,12 +900,6 @@ pub async fn check_stack_for_update_inner(
       services,
     });
   }
-
-  // Conservatively remove from alert cache so 'skip_auto_update'
-  // doesn't cause alerts not to be sent on subsequent calls.
-  alert_cache
-    .retain(|(stack_id, _)| stack_id != &stack.id)
-    .await;
 
   let deploy_services = if stack.config.auto_update_all_services
     // Swarm stacks don't support individual service deploy
@@ -1215,6 +1279,451 @@ mod tests {
     assert_eq!(
       to_bson(&updated).unwrap(),
       to_bson(&now[..]).unwrap()
+    );
+  }
+
+  fn stack_with(
+    id: &str,
+    auto_update: bool,
+    latest_services: Vec<StackServiceNames>,
+  ) -> Stack {
+    use komodo_client::entities::stack::{StackConfig, StackInfo};
+    Stack {
+      id: id.to_string(),
+      name: format!("stack-{id}"),
+      config: StackConfig {
+        auto_update,
+        ..Default::default()
+      },
+      info: StackInfo {
+        latest_services,
+        ..Default::default()
+      },
+      ..Default::default()
+    }
+  }
+
+  fn running_service(
+    name: &str,
+    image: &str,
+    digest: &str,
+  ) -> komodo_client::entities::stack::StackService {
+    komodo_client::entities::stack::StackService {
+      service: name.to_string(),
+      image: image.to_string(),
+      image_digests: Some(vec![ImageDigest::new(image, digest)]),
+      ..Default::default()
+    }
+  }
+
+  fn status_with(
+    id: &str,
+    lifecycle_state: StackState,
+    services: Vec<komodo_client::entities::stack::StackService>,
+  ) -> CachedStackStatus {
+    CachedStackStatus {
+      id: id.to_string(),
+      state: lifecycle_state,
+      lifecycle_state,
+      services,
+    }
+  }
+
+  fn alerted_names(alerts: &[StackServiceWithUpdate]) -> Vec<&str> {
+    alerts.iter().map(|s| s.service.as_str()).collect()
+  }
+
+  /// #1805: with auto_update: false, an alert is sent once when an
+  /// update is found, deduplicated while still outdated, cleared
+  /// once manually deployed (update_available: false), and sent
+  /// again when a subsequent newer update appears.
+  #[tokio::test]
+  async fn alert_cache_clears_after_manual_deploy_and_alerts_again() {
+    let cache = SetCache::<(String, String)>::default();
+    let stack_id = "stack-1";
+
+    // 1. First update detected (running v1, latest v2) -> alert & cached
+    let stack_v2 = stack_with(
+      stack_id,
+      false,
+      vec![service("api", "api:1", Some("v2"))],
+    );
+    let running_v1 = status_with(
+      stack_id,
+      StackState::Running,
+      vec![running_service("api", "api:1", "v1")],
+    );
+    let (services, alerts) = evaluate_stack_updates(
+      &cache,
+      &stack_v2,
+      Some(&running_v1),
+      false,
+    )
+    .await;
+    assert!(services[0].update_available);
+    assert_eq!(alerted_names(&alerts), ["api"]);
+    assert!(
+      cache
+        .contains(&(stack_id.to_string(), "api".to_string()))
+        .await
+    );
+
+    // 2. Repeated check while still outdated -> deduplicated
+    let (services, alerts) = evaluate_stack_updates(
+      &cache,
+      &stack_v2,
+      Some(&running_v1),
+      false,
+    )
+    .await;
+    assert!(services[0].update_available);
+    assert!(alerts.is_empty());
+
+    // 3. After manual deploy (running v2, latest v2) -> cache cleared
+    let running_v2 = status_with(
+      stack_id,
+      StackState::Running,
+      vec![running_service("api", "api:1", "v2")],
+    );
+    let (services, alerts) = evaluate_stack_updates(
+      &cache,
+      &stack_v2,
+      Some(&running_v2),
+      false,
+    )
+    .await;
+    assert!(!services[0].update_available);
+    assert!(alerts.is_empty());
+    assert!(
+      !cache
+        .contains(&(stack_id.to_string(), "api".to_string()))
+        .await
+    );
+
+    // 4. Subsequent newer update (running v2, latest v3) -> alerts again!
+    let stack_v3 = stack_with(
+      stack_id,
+      false,
+      vec![service("api", "api:1", Some("v3"))],
+    );
+    let (services, alerts) = evaluate_stack_updates(
+      &cache,
+      &stack_v3,
+      Some(&running_v2),
+      false,
+    )
+    .await;
+    assert!(services[0].update_available);
+    assert_eq!(alerted_names(&alerts), ["api"]);
+  }
+
+  /// Multi-service stack: deploying one service clears only that
+  /// service's cache entry while another still-outdated service stays
+  /// deduplicated; other stacks' entries are never touched.
+  #[tokio::test]
+  async fn multi_service_and_other_stack_isolation() {
+    let cache = SetCache::<(String, String)>::default();
+    cache
+      .insert(("other-stack".to_string(), "db".to_string()))
+      .await;
+
+    let stack = stack_with(
+      "stack-1",
+      false,
+      vec![
+        service("api", "api:1", Some("v2")),
+        service("web", "web:1", Some("v2")),
+      ],
+    );
+    let both_old = status_with(
+      "stack-1",
+      StackState::Running,
+      vec![
+        running_service("api", "api:1", "v1"),
+        running_service("web", "web:1", "v1"),
+      ],
+    );
+    let (_, alerts) =
+      evaluate_stack_updates(&cache, &stack, Some(&both_old), false)
+        .await;
+    assert_eq!(alerted_names(&alerts), ["api", "web"]);
+
+    // Manual deploy of only `api`: `api` cleared, `web` stays cached
+    let api_updated = status_with(
+      "stack-1",
+      StackState::Running,
+      vec![
+        running_service("api", "api:1", "v2"),
+        running_service("web", "web:1", "v1"),
+      ],
+    );
+    let (_, alerts) = evaluate_stack_updates(
+      &cache,
+      &stack,
+      Some(&api_updated),
+      false,
+    )
+    .await;
+    assert!(alerts.is_empty());
+    assert!(
+      !cache
+        .contains(&("stack-1".to_string(), "api".to_string()))
+        .await
+    );
+    assert!(
+      cache
+        .contains(&("stack-1".to_string(), "web".to_string()))
+        .await
+    );
+    assert!(
+      cache
+        .contains(&("other-stack".to_string(), "db".to_string()))
+        .await
+    );
+
+    // Newer update for `api` alerts again while `web` stays deduplicated
+    let stack_api_v3 = stack_with(
+      "stack-1",
+      false,
+      vec![
+        service("api", "api:1", Some("v3")),
+        service("web", "web:1", Some("v2")),
+      ],
+    );
+    let (_, alerts) = evaluate_stack_updates(
+      &cache,
+      &stack_api_v3,
+      Some(&api_updated),
+      false,
+    )
+    .await;
+    assert_eq!(alerted_names(&alerts), ["api"]);
+    assert!(
+      cache
+        .contains(&("other-stack".to_string(), "db".to_string()))
+        .await
+    );
+  }
+
+  /// Removed services have their stale cache entries pruned so
+  /// re-adding a service of the same name doesn't silence alerts.
+  #[tokio::test]
+  async fn removed_service_is_pruned_from_alert_cache() {
+    let cache = SetCache::<(String, String)>::default();
+    cache
+      .insert(("stack-1".to_string(), "old-worker".to_string()))
+      .await;
+    cache
+      .insert(("other-stack".to_string(), "old-worker".to_string()))
+      .await;
+
+    let stack = stack_with(
+      "stack-1",
+      false,
+      vec![service("api", "api:1", Some("v1"))],
+    );
+    let running = status_with(
+      "stack-1",
+      StackState::Running,
+      vec![running_service("api", "api:1", "v1")],
+    );
+    let (_, alerts) =
+      evaluate_stack_updates(&cache, &stack, Some(&running), false)
+        .await;
+    assert!(alerts.is_empty());
+    assert!(
+      !cache
+        .contains(&("stack-1".to_string(), "old-worker".to_string()))
+        .await
+    );
+    assert!(
+      cache
+        .contains(&(
+          "other-stack".to_string(),
+          "old-worker".to_string()
+        ))
+        .await
+    );
+  }
+
+  /// Non-running stacks (down / stopped / missing status) clear their
+  /// own alert cache entries without affecting other stacks.
+  #[tokio::test]
+  async fn non_running_stack_clears_only_own_cache_entries() {
+    let cache = SetCache::<(String, String)>::default();
+    cache
+      .insert(("stack-1".to_string(), "api".to_string()))
+      .await;
+    cache
+      .insert(("other-stack".to_string(), "api".to_string()))
+      .await;
+
+    let stack = stack_with(
+      "stack-1",
+      false,
+      vec![service("api", "api:1", Some("v2"))],
+    );
+    let stopped = status_with(
+      "stack-1",
+      StackState::Stopped,
+      vec![running_service("api", "api:1", "v1")],
+    );
+    let (services, alerts) =
+      evaluate_stack_updates(&cache, &stack, Some(&stopped), false)
+        .await;
+    assert!(!services[0].update_available);
+    assert!(alerts.is_empty());
+    assert!(
+      !cache
+        .contains(&("stack-1".to_string(), "api".to_string()))
+        .await
+    );
+    assert!(
+      cache
+        .contains(&("other-stack".to_string(), "api".to_string()))
+        .await
+    );
+
+    // Missing status also clears only this stack
+    cache
+      .insert(("stack-1".to_string(), "api".to_string()))
+      .await;
+    let (_, alerts) =
+      evaluate_stack_updates(&cache, &stack, None, false).await;
+    assert!(alerts.is_empty());
+    assert!(
+      !cache
+        .contains(&("stack-1".to_string(), "api".to_string()))
+        .await
+    );
+    assert!(
+      cache
+        .contains(&("other-stack".to_string(), "api".to_string()))
+        .await
+    );
+  }
+
+  /// auto_update: true vs skip_auto_update: true:
+  /// - skip_auto_update: true alerts and caches
+  /// - auto_update: true (skip_auto_update: false) clears cache both
+  ///   when updates are available and when all services are up to date
+  #[tokio::test]
+  async fn auto_update_and_skip_auto_update_cache_behavior() {
+    let cache = SetCache::<(String, String)>::default();
+    cache
+      .insert(("other-stack".to_string(), "api".to_string()))
+      .await;
+
+    let stack = stack_with(
+      "stack-1",
+      true,
+      vec![service("api", "api:1", Some("v2"))],
+    );
+    let running_v1 = status_with(
+      "stack-1",
+      StackState::Running,
+      vec![running_service("api", "api:1", "v1")],
+    );
+
+    // skip_auto_update: true -> alerts and caches
+    let (_, alerts) =
+      evaluate_stack_updates(&cache, &stack, Some(&running_v1), true)
+        .await;
+    assert_eq!(alerted_names(&alerts), ["api"]);
+    assert!(
+      cache
+        .contains(&("stack-1".to_string(), "api".to_string()))
+        .await
+    );
+
+    // auto_update: true with no updates available -> still clears cache!
+    let running_v2 = status_with(
+      "stack-1",
+      StackState::Running,
+      vec![running_service("api", "api:1", "v2")],
+    );
+    let (_, alerts) = evaluate_stack_updates(
+      &cache,
+      &stack,
+      Some(&running_v2),
+      false,
+    )
+    .await;
+    assert!(alerts.is_empty());
+    assert!(
+      !cache
+        .contains(&("stack-1".to_string(), "api".to_string()))
+        .await
+    );
+
+    // Re-cache via skip_auto_update: true, then auto_update: true with
+    // update available -> clears cache and does not send update-available alert
+    let (_, alerts) =
+      evaluate_stack_updates(&cache, &stack, Some(&running_v1), true)
+        .await;
+    assert_eq!(alerted_names(&alerts), ["api"]);
+    let (_, alerts) = evaluate_stack_updates(
+      &cache,
+      &stack,
+      Some(&running_v1),
+      false,
+    )
+    .await;
+    assert!(alerts.is_empty());
+    assert!(
+      !cache
+        .contains(&("stack-1".to_string(), "api".to_string()))
+        .await
+    );
+    assert!(
+      cache
+        .contains(&("other-stack".to_string(), "api".to_string()))
+        .await
+    );
+  }
+
+  /// Clearing alert cache for a partial deploy clears only deployed
+  /// services; empty service list clears all services for that stack.
+  #[tokio::test]
+  async fn clear_alert_cache_scoped_to_stack_and_services() {
+    let cache = SetCache::<(String, String)>::default();
+    cache
+      .insert(("stack-1".to_string(), "api".to_string()))
+      .await;
+    cache
+      .insert(("stack-1".to_string(), "web".to_string()))
+      .await;
+    cache
+      .insert(("stack-2".to_string(), "api".to_string()))
+      .await;
+
+    clear_alert_cache(&cache, "stack-1", &["api".to_string()]).await;
+    assert!(
+      !cache
+        .contains(&("stack-1".to_string(), "api".to_string()))
+        .await
+    );
+    assert!(
+      cache
+        .contains(&("stack-1".to_string(), "web".to_string()))
+        .await
+    );
+    assert!(
+      cache
+        .contains(&("stack-2".to_string(), "api".to_string()))
+        .await
+    );
+
+    clear_alert_cache(&cache, "stack-1", &[]).await;
+    assert!(
+      !cache
+        .contains(&("stack-1".to_string(), "web".to_string()))
+        .await
+    );
+    assert!(
+      cache
+        .contains(&("stack-2".to_string(), "api".to_string()))
+        .await
     );
   }
 }

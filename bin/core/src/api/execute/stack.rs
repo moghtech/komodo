@@ -326,6 +326,24 @@ impl Resolve<ExecuteArgs> for DeployStack {
     // `compose up`) is recorded below like any other deploy's.
     cancels.record(&mut update);
 
+    let stack_id = stack.id.clone();
+    let brought_up = if deployed && partial {
+      // Along with the ones they depend on, which compose
+      // brings up with them unless told not to.
+      let no_deps =
+        stack.config.extra_args.iter().any(|arg| arg == "--no-deps");
+      if no_deps {
+        requested.clone()
+      } else {
+        with_dependencies(
+          &requested,
+          merged_config.as_deref().unwrap_or_default(),
+        )
+      }
+    } else {
+      Vec::new()
+    };
+
     // The file contents and the resolved compose config can hold
     // secrets in plaintext. They are stored encrypted
     // (resource::contents), and opened / masked / removed by
@@ -377,21 +395,6 @@ impl Resolve<ExecuteArgs> for DeployStack {
           // their images. All of them, or the requested ones, with
           // the others as recorded before.
           Some(if partial {
-            // Along with the ones they depend on, which compose
-            // brings up with them unless told not to.
-            let no_deps = stack
-              .config
-              .extra_args
-              .iter()
-              .any(|arg| arg == "--no-deps");
-            let brought_up = if no_deps {
-              requested.clone()
-            } else {
-              with_dependencies(
-                &requested,
-                merged_config.as_deref().unwrap_or_default(),
-              )
-            };
             record_deployed_services(
               stack
                 .info
@@ -499,6 +502,14 @@ impl Resolve<ExecuteArgs> for DeployStack {
       SwarmOrServer::Server(server) => {
         refresh_server_cache(&server, true).await;
       }
+    }
+
+    if deployed {
+      crate::api::write::clear_stack_alert_sent_cache(
+        &stack_id,
+        if nothing_deployed { &[] } else { &brought_up },
+      )
+      .await;
     }
 
     update.finalize();
@@ -1897,7 +1908,16 @@ impl Resolve<ExecuteArgs> for DestroyStack {
         )
         .await
         {
-          Ok(log) => update.logs.push(log),
+          Ok(log) => {
+            if log.success {
+              crate::api::write::clear_stack_alert_sent_cache(
+                &stack.id,
+                &[],
+              )
+              .await;
+            }
+            update.logs.push(log);
+          }
           Err(e) => update.push_error_log(
             "Destroy Stack",
             format_serror(
