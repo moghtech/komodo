@@ -645,9 +645,22 @@ async fn forward_execute_command_on_terminal_response(
       }
       Some(Err(e)) => {
         warn!("Got stdout stream error | {e:?}");
+        // Eg. a line which is not UTF-8. Core's stream
+        // would otherwise stay open with nothing to end it.
+        let e = anyhow::Error::from(e)
+          .context("Failed to read the terminal output");
+        let _ = sender.send_terminal(channel, Err(e)).await;
         break;
       }
       None => {
+        // The terminal exited before the command finished:
+        // the stream ends without an exit code.
+        if let Err(e) = sender
+          .send_terminal(channel, Ok(END_OF_OUTPUT.into()))
+          .await
+        {
+          warn!("Got ws_sender send error on END_OF_OUTPUT | {e:?}");
+        }
         clean_up_terminals().await;
         break;
       }
@@ -666,11 +679,12 @@ mod tests {
 
   use super::*;
 
-  /// The output of an execution's stream, until the end marker.
+  /// The output of an execution's stream, until the end marker,
+  /// or the error it ended with.
   async fn read_execution(
     channel: Uuid,
     receiver: &mut Receiver<EncodedTransportMessage>,
-  ) -> String {
+  ) -> anyhow::Result<String> {
     let mut output = String::new();
     loop {
       let message = receiver.recv().await.unwrap();
@@ -684,9 +698,9 @@ mod tests {
         data,
       } = message.decode().unwrap();
       assert_eq!(message_channel, channel);
-      let data = data.unwrap();
+      let data = data?;
       if data == END_OF_OUTPUT.as_bytes() {
-        return output;
+        return Ok(output);
       }
       output.push_str(&String::from_utf8(data).unwrap());
     }
@@ -697,7 +711,7 @@ mod tests {
   async fn execute(
     terminal: Arc<PeripheryTerminal>,
     command: &str,
-  ) -> String {
+  ) -> anyhow::Result<String> {
     let channel = Uuid::new_v4();
     let (stdout, execution) =
       setup_execute_command_on_terminal(channel, &terminal, command)
@@ -791,7 +805,7 @@ mod tests {
     });
     terminal_triggers().send(&channel).await.unwrap();
     assert_eq!(
-      read_execution(channel, &mut receiver).await,
+      read_execution(channel, &mut receiver).await.unwrap(),
       format!(
         "own output\n{END_OF_OUTPUT}{other}\n{END_OF_OUTPUT}\n{KOMODO_EXIT_CODE}3\n"
       )
@@ -815,6 +829,7 @@ mod tests {
       execute(terminal.clone(), "echo first-out; sleep 1; false"),
       execute(terminal.clone(), "echo second-out")
     );
+    let (first, second) = (first.unwrap(), second.unwrap());
     assert!(first.contains("first-out"), "{first}");
     assert!(!first.contains("second-out"), "{first}");
     assert!(
@@ -832,6 +847,45 @@ mod tests {
       "k5-7-concurrent-executions",
     )
     .await;
+  }
+
+  /// The stream of an execution also ends when the shell dies
+  /// before the command finished, and when its output can't be read.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn interrupted_executions_end_their_stream() {
+    let target = TerminalTarget::Server { server: None };
+    let terminal = create_terminal(
+      String::from("interrupted-executions"),
+      target.clone(),
+      Some(String::from("sh")),
+      TerminalRecreateMode::Always,
+    )
+    .await
+    .unwrap();
+
+    // Not UTF-8. The terminal stays usable.
+    let e = execute(terminal.clone(), "printf '\\377\\n'")
+      .await
+      .unwrap_err();
+    assert!(
+      format!("{e:#}").contains("Failed to read the terminal output"),
+      "{e:#}"
+    );
+    let output =
+      execute(terminal.clone(), "echo still-here").await.unwrap();
+    assert!(
+      output.contains(&format!("{KOMODO_EXIT_CODE}0")),
+      "{output}"
+    );
+
+    // The shell is killed: the output so far, and no exit code.
+    let output = execute(terminal.clone(), "echo before; kill -9 $$")
+      .await
+      .unwrap();
+    assert!(output.contains("before"), "{output}");
+    assert!(!output.contains(KOMODO_EXIT_CODE), "{output}");
+
+    delete_terminal(&target, "interrupted-executions").await;
   }
 
   /// A connection which fell behind the terminal's output skips
