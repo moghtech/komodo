@@ -82,12 +82,18 @@ pub(crate) async fn pull_locked(
     return res;
   }
 
-  let checkout = run_komodo_standard_command(
+  // Checking out can lazy-fetch blobs of a blobless clone from the
+  // promisor remote, so it needs the network environment (auth,
+  // stall limits) like the fetch above.
+  let mut checkout = run_komodo_standard_command(
     "Checkout branch",
     format!("git checkout -f {}", args.branch),
-    CommandOptions::default().path(res.path.as_ref()),
+    network_command_options(Some(&res.path), &env),
   )
   .await;
+  if let Some(auth) = &auth {
+    auth.sanitize(&mut checkout);
+  }
   res.logs.push(checkout);
   if !all_logs_success(&res.logs) {
     return res;
@@ -108,12 +114,16 @@ pub(crate) async fn pull_locked(
   }
 
   if let Some(commit) = args.commit {
-    let reset_log = run_komodo_standard_command(
+    // Same lazy fetch as the checkout above.
+    let mut reset_log = run_komodo_standard_command(
       "Set commit",
       format!("git reset --hard {commit}"),
-      CommandOptions::default().path(res.path.as_ref()),
+      network_command_options(Some(&res.path), &env),
     )
     .await;
+    if let Some(auth) = &auth {
+      auth.sanitize(&mut reset_log);
+    }
     res.logs.push(reset_log);
     if !all_logs_success(&res.logs) {
       return res;

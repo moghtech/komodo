@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::Context;
-use command::{CommandOptions, run_komodo_standard_command};
+use command::run_komodo_standard_command;
 use formatting::format_serror;
 use komodo_client::entities::{
   RepoExecutionArgs, RepoExecutionResponse, all_logs_success,
@@ -89,8 +89,16 @@ pub(crate) async fn clone_locked(
     }
   }
 
-  let command =
-    format!("git clone {url} {} -b {}", fresh.display(), args.branch);
+  // Blobless: only the checked out tree's blobs are downloaded, the
+  // rest of the history is fetched on demand. A full clone of a
+  // large repo can outlast the network timeout Core sets (see
+  // set_network_timeout), and then never completes: every refresh
+  // downloads it again and discards it at the cap.
+  let command = format!(
+    "git clone --filter=blob:none {url} {} -b {}",
+    fresh.display(),
+    args.branch
+  );
   let env = network_env(auth.as_ref()).await;
   let mut log = run_komodo_standard_command(
     "Clone Repo",
@@ -106,14 +114,19 @@ pub(crate) async fn clone_locked(
   if all_logs_success(&res.logs)
     && let Some(commit) = &args.commit
   {
-    res.logs.push(
-      run_komodo_standard_command(
-        "Set commit",
-        format!("git reset --hard {commit}"),
-        CommandOptions::default().path(fresh.as_path()),
-      )
-      .await,
-    );
+    // Resetting to a pinned commit lazy-fetches its blobs from the
+    // promisor remote, so it needs the network environment (auth,
+    // stall limits) like the clone itself.
+    let mut log = run_komodo_standard_command(
+      "Set commit",
+      format!("git reset --hard {commit}"),
+      network_command_options(Some(fresh.as_path()), &env),
+    )
+    .await;
+    if let Some(auth) = &auth {
+      auth.sanitize(&mut log);
+    }
+    res.logs.push(log);
   }
 
   if !all_logs_success(&res.logs) {

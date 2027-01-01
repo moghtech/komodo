@@ -234,6 +234,61 @@ mod tests {
     assert!(!marker.exists(), "cloned afresh");
   }
 
+  /// The first clone is blobless, so a large history does not have
+  /// to fit inside the network timeout, and the steps which then
+  /// lazy-fetch blobs (pull, resetting to a pinned commit) work
+  /// against the authenticated remote.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn first_clone_is_blobless_and_lazy_fetches_work() {
+    let dir = dir("blobless");
+    let remote = TestRemote::start(&dir, SECRET).await;
+    let repos = dir.join("repos");
+    let args = remote.args("blobless");
+    let path = args.path(&repos);
+
+    let res = crate::clone(args.clone(), &repos, Some(SECRET.into()))
+      .await
+      .unwrap();
+    assert!(all_logs_success(&res.logs), "{:#?}", res.logs);
+    assert_eq!(
+      run_git(
+        &path,
+        &["config", "--get", "remote.origin.partialclonefilter"]
+      ),
+      "blob:none"
+    );
+    assert_eq!(
+      std::fs::read_to_string(path.join("file.toml")).unwrap(),
+      "remote contents\n"
+    );
+    let first = run_git(&path, &["rev-parse", "HEAD"]);
+
+    remote.advance(&dir, "newer contents\n");
+    let res = crate::pull(args.clone(), &repos, Some(SECRET.into()))
+      .await
+      .unwrap();
+    assert!(all_logs_success(&res.logs), "{:#?}", res.logs);
+    assert_eq!(
+      std::fs::read_to_string(path.join("file.toml")).unwrap(),
+      "newer contents\n"
+    );
+
+    // Back to the pinned first commit: its blobs were never in the
+    // clone, they are lazy-fetched with the auth environment.
+    let pinned = RepoExecutionArgs {
+      commit: Some(first),
+      ..args
+    };
+    let res = crate::pull(pinned, &repos, Some(SECRET.into()))
+      .await
+      .unwrap();
+    assert!(all_logs_success(&res.logs), "{:#?}", res.logs);
+    assert_eq!(
+      std::fs::read_to_string(path.join("file.toml")).unwrap(),
+      "remote contents\n"
+    );
+  }
+
   /// A write to the clone isn't followed by a reused pull from before
   /// it: the pull right after reports the pushed commit.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
