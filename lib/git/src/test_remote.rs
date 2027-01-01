@@ -119,6 +119,8 @@ impl TestRemote {
     let bare = dir.join("remote/repo.git");
     std::fs::create_dir_all(&bare).unwrap();
     run_git(&bare, &["init", "--bare", "--initial-branch", "main"]);
+    // Like the big hosts: allow partial (blobless) clones.
+    run_git(&bare, &["config", "uploadpack.allowFilter", "true"]);
     let seed = dir.join("seed");
     run_git(dir, &["clone", path_str(&bare), "seed"]);
     commit_file(&seed, "file.toml", "remote contents\n");
